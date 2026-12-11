@@ -69,6 +69,7 @@ from .hermes_bridge import (
     bind_scope_owner,
 )
 from .work_packet import _clip, _steps_in_scope, compile_work_packet
+from . import proc_tree as _proc_tree
 from .cancel_steer import (
     _get_executor,
     mark_launch_finished,
@@ -358,6 +359,7 @@ def _submit_persistent_child_turn(
         worker_conn: Any = None
         worker_close = False
         effective_wake_text = wakeup_text
+        lane_lease = ""
         try:
             if _SHUTTING_DOWN:
                 with _RUNNERS_LOCK:
@@ -603,6 +605,12 @@ def _submit_persistent_child_turn(
             # R-08: bind this run generation to the steps it now owns and carry the token
             # in a contextvar for the whole turn so hive_submit can fence stale owners.
             run_context_token = RUN_TOKEN_CTX.set(int(run_token or 0))
+            # OS-05: open the lane's OS process lease for the whole turn so every shell,
+            # server and browser this lane spawns is registered and cancel can kill its tree.
+            with contextlib.suppress(Exception):
+                lane_lease = _proc_tree.begin_lane_run(
+                    scope_id, canon_sid, run_token=int(run_token or 0), label="persistent-lane"
+                )
             with contextlib.suppress(Exception):
                 stamp_step_run_generation(conn, scope_id, canon_sid, run_token)
 
@@ -694,6 +702,10 @@ def _submit_persistent_child_turn(
             mark_launch_finished(scope_id, canon_sid)
             with contextlib.suppress(Exception):
                 RUN_TOKEN_CTX.reset(run_context_token)
+            # OS-05: close the process lease at the turn boundary (live leftover processes stay
+            # registered so a later scope close/cancel can still terminate them).
+            with contextlib.suppress(Exception):
+                _proc_tree.end_lane_run(scope_id, canon_sid, lease=lane_lease)
             unregister_active_child(scope_id, canon_sid, run_token=run_token)
             _release_parked_child_ram(active_child)
             active_child = None

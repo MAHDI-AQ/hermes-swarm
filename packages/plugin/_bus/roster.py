@@ -535,6 +535,12 @@ def roster_park(
             return {"parked": False, "roster": m, "unread_mentions": []}
         now = _b._now()
         st = next_state if next_state in (_b.STATE_WAITING, _b.STATE_IDLE, _b.STATE_SLEEPING, _b.STATE_ERROR) else _b.STATE_WAITING
+        # A clean turn end parks a *live* teammate: waiting/idle/sleeping marks a turn
+        # boundary, not a stop. stopped_ts means "no longer live" (retired/dormant/error)
+        # and must stay NULL here, so a park that lands after a concurrent wake or reopen
+        # can never resurrect a stale stopped_ts on a live member; the turn-end stamp
+        # lives in last_turn_end_ts instead.
+        stop_ts = now if st == _b.STATE_ERROR else None
         cur_row = conn.execute(
             "SELECT COALESCE(MAX(last_read), 0) AS n FROM cursors WHERE scope_id=? AND child_session IN (?, ?)",
             (scope_id, cs, child_session),
@@ -543,7 +549,7 @@ def roster_park(
         conn.execute(
             "UPDATE roster SET state=?, tip_session_id=CASE WHEN ?!='' THEN ? ELSE tip_session_id END,"
             " stopped_ts=?, last_seen_ts=?, last_turn_end_ts=?, last_wake_seq=? WHERE scope_id=? AND child_session=? AND state!='retired'",
-            (st, tip_session_id or "", tip_session_id or "", now, now, now, new_wake_seq, scope_id, cs),
+            (st, tip_session_id or "", tip_session_id or "", stop_ts, now, now, new_wake_seq, scope_id, cs),
         )
         if release_claims:
             rel_ids = tuple(dict.fromkeys(x for x in (cs, child_session, tip_session_id or str(m.get("tip_session_id") or "")) if x))
@@ -555,6 +561,57 @@ def roster_park(
         unread = _b.unread_mentions_for(conn, scope_id, cs, after_seq=new_wake_seq, include_broadcast=False)
         return {"parked": True, "roster": member_row(conn, scope_id, cs), "unread_mentions": unread}
     return _b._run_immediate(conn, _op)
+
+def roster_apply_stale_recovery(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    *,
+    observed_last_seen_ts: Any,
+    from_states: tuple[str, ...] = ("active", "spawning"),
+    target_state: str = STATE_WAITING,
+    pending_wake: int | None = 0,
+    stamp_stopped: bool = True,
+    orphaned: int | None = None,
+    now: float | None = None,
+) -> bool:
+    """Requeue a member a sweep observed as stale, fenced on that observation.
+
+    The watchdog reads roster rows at the start of a pass and only takes its recovery
+    transaction later (after claim release and step retries), so a wake or reopen can
+    commit in between. Guarding the UPDATE on the observed ``last_seen_ts`` makes this a
+    compare-and-swap: when the row was heartbeated or woken since the snapshot the update
+    matches nothing and the live member is left alone. Without that fence a stale decision
+    could park a live member again and resurrect a stale ``stopped_ts``.
+
+    ``stamp_stopped`` keeps orphan semantics for a genuinely dead owner; ``orphaned=None``
+    leaves the column untouched.
+    """
+    if not (scope_id and child_session and from_states):
+        return False
+    ts = float(now if now is not None else _b._now())
+    ph = ",".join("?" * len(from_states))
+    sets: list[str] = ["state=?", "pending_wake=COALESCE(?, pending_wake)"]
+    args: list[Any] = [target_state, pending_wake]
+    if orphaned is not None:
+        sets.append("orphaned=?")
+        args.append(int(1 if orphaned else 0))
+    if stamp_stopped:
+        sets.append("stopped_ts=COALESCE(stopped_ts, ?)")
+        args.append(ts)
+    else:
+        sets.append("stopped_ts=NULL")
+    sets.append("last_seen_ts=?")
+    args.append(ts)
+    sql = (
+        "UPDATE roster SET " + ", ".join(sets)
+        + f" WHERE scope_id=? AND child_session=? AND state IN ({ph}) AND last_seen_ts IS ?"
+    )
+    def _op() -> bool:
+        cur = conn.execute(sql, (*args, scope_id, child_session, *from_states, observed_last_seen_ts))
+        return bool(cur.rowcount)
+    return bool(_b._run_immediate(conn, _op))
+
 
 def reconcile_stale_active_on_boot(conn: sqlite3.Connection, boot_ts: float, *, active_sessions: Any = None) -> int:
     """Reconcile prior-epoch / dead-PID / owner_pid=0 stale spawning/active/waiting rows, mark orphaned=1, set pending_wake=1, never burn max_attempts."""

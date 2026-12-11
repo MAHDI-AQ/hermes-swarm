@@ -39,10 +39,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      # Keep this list identical to CONTRIBUTING.md "Development setup".
+      # PyYAML alone runs the plugin; the suite also imports fastapi / starlette
+      # (through httpx), ruamel.yaml and jsonschema at collection time.
       - name: Install Python test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest fastapi httpx ruamel.yaml pyyaml jsonschema
+          python -m pip install pytest pyyaml fastapi httpx ruamel.yaml jsonschema
 
       - uses: actions/setup-node@v4
         with:
@@ -72,9 +75,14 @@ jobs:
       - name: Plugin test suite (bus, tools, hooks, board, installer)
         env:
           HERMES_HOME: ${{ runner.temp }}/ci-hermes-home
-        run: python -m pytest packages/plugin/tests -q --tb=short
+        run: python -m pytest packages/plugin/tests -q --tb=short 2>&1 | tee "$RUNNER_TEMP/pytest.txt"
 
-      - name: Plugin registration smoke (plugins doctor or direct import)
+      # The host's own validator (`hermes plugins doctor`) runs in the
+      # `host-doctor` job, which installs the real CLI. This step proves
+      # manifest and registration on every OS without needing the host binary,
+      # and it fails closed: there is no "CLI missing, quietly skip the doctor"
+      # branch any more.
+      - name: Plugin registration smoke (direct import)
         env:
           HERMES_HOME: ${{ runner.temp }}/ci-hermes-home
         run: |
@@ -83,7 +91,6 @@ jobs:
           import json
           import os
           import re
-          import shutil
           import subprocess
           import sys
           import types
@@ -95,24 +102,6 @@ jobs:
           plugin = home / "plugins" / "hermes-swarm"
           desktop = home / "desktop-plugins" / "hermes-swarm"
 
-          # 1. Authoritative check when the host CLI exists on the runner.
-          hermes = shutil.which("hermes")
-          if hermes:
-              proc = subprocess.run(
-                  [hermes, "plugins", "doctor", "hermes-swarm", "--ci"],
-                  capture_output=True,
-                  text=True,
-              )
-              print((proc.stdout or "").strip())
-              if proc.returncode != 0:
-                  print((proc.stderr or "").strip(), file=sys.stderr)
-                  print("hermes plugins doctor: FAILED", file=sys.stderr)
-                  sys.exit(proc.returncode)
-              print("hermes plugins doctor: OK")
-          else:
-              print("hermes CLI not installed on this runner -> direct import/registration smoke")
-
-          # 2. Direct smoke: always runs, so registration is proven even without the CLI.
           problems = []
           manifest = yaml.safe_load((plugin / "plugin.yaml").read_text(encoding="utf-8"))
           package = json.loads((desktop / ".hermes-package.json").read_text(encoding="utf-8"))
@@ -193,3 +182,243 @@ jobs:
           if [ -f "$HOME_DIR/plugins/hermes-swarm/.install-manifest.json" ]; then
             python -c "import json,sys; d=json.load(open(sys.argv[1])); print('installed version:', d['version'], '| files:', len(d['files']), '| partial_locked:', d.get('partial_locked'))" "$HOME_DIR/plugins/hermes-swarm/.install-manifest.json"
           fi
+
+      # Evidence is retained. The audit found the earlier green run published no
+      # artifacts, so a reader could not check what that SHA actually produced.
+      - name: Write CI receipt
+        if: always()
+        run: |
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "ref=${{ github.ref }}"
+            echo "os=${{ matrix.os }}"
+            echo "python=${{ matrix.python }}"
+            echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('packages/plugin/plugin.yaml', encoding='utf-8'))['version'])" 2>/dev/null || echo unknown)"
+            echo "summary=$(grep -E '^[0-9]+ (passed|failed)' "$RUNNER_TEMP/pytest.txt" 2>/dev/null | tail -1 || echo 'suite did not finish')"
+          } > "$RUNNER_TEMP/ci-receipt.txt"
+          cat "$RUNNER_TEMP/ci-receipt.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-receipt-${{ matrix.os }}-py${{ matrix.python }}
+          path: |
+            ${{ runner.temp }}/ci-receipt.txt
+            ${{ runner.temp }}/pytest.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+  # The host's own plugin validator on a stock runner. The previous workflow
+  # called `hermes plugins doctor` only when the binary happened to exist, which
+  # never happened on GitHub-hosted runners, so host registration was never
+  # exercised. This job installs the CLI with the documented bootstrap and fails
+  # when the binary is absent instead of falling back to the import smoke.
+  host-doctor:
+    name: host doctor · ubuntu-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install installer dependencies
+        run: python -m pip install --upgrade pip pyyaml
+
+      - name: Install the Hermes host CLI (non-interactive bootstrap)
+        env:
+          HOST_HOME: ${{ runner.temp }}/host-home
+        run: |
+          curl -fsSL https://hermes-agent.nousresearch.com/install.sh -o "$RUNNER_TEMP/install-hermes.sh"
+          bash "$RUNNER_TEMP/install-hermes.sh" \
+            --non-interactive \
+            --skip-browser \
+            --skip-computer-use \
+            --no-gateway-service \
+            --hermes-home "$HOST_HOME" \
+            --dir "$HOST_HOME/src"
+          # The bootstrap publishes the launcher in these two locations.
+          if [ -d "$HOST_HOME/src/.hermes/bin" ]; then
+            echo "$HOST_HOME/src/.hermes/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "$HOME/.local/bin" ]; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Require the host CLI (no silent fallback)
+        run: |
+          if ! command -v hermes >/dev/null 2>&1; then
+            echo "::error::The Hermes host CLI is not on PATH after the bootstrap. The doctor gate is required; fix the install step instead of skipping it."
+            exit 1
+          fi
+          command -v hermes
+          hermes --version
+
+      - name: Install the plugin into a throwaway HERMES_HOME
+        env:
+          PLUGIN_HOME: ${{ runner.temp }}/plugin-home
+        run: |
+          python scripts/install.py --hermes-home "$PLUGIN_HOME" --dry-run
+          python scripts/install.py --hermes-home "$PLUGIN_HOME"
+          python scripts/install.py --hermes-home "$PLUGIN_HOME" --verify
+
+      - name: hermes plugins doctor (installed tree)
+        env:
+          PLUGIN_HOME: ${{ runner.temp }}/plugin-home
+          HERMES_HOME: ${{ runner.temp }}/host-home
+        run: |
+          set -o pipefail
+          hermes plugins doctor "$PLUGIN_HOME/plugins/hermes-swarm" --ci | tee "$RUNNER_TEMP/doctor.txt"
+
+      # A check that only ever passed is unproven: a manifest with an unknown
+      # hook must make this exact command exit non-zero.
+      - name: Negative fixture (doctor must reject a broken manifest)
+        env:
+          PLUGIN_HOME: ${{ runner.temp }}/plugin-home
+          HERMES_HOME: ${{ runner.temp }}/host-home
+        run: |
+          BROKEN="$RUNNER_TEMP/broken-plugin"
+          rm -rf "$BROKEN"
+          cp -R "$PLUGIN_HOME/plugins/hermes-swarm" "$BROKEN"
+          python - "$BROKEN/plugin.yaml" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          needle = "provides_hooks:"
+          if needle not in text:
+              raise SystemExit("negative fixture cannot run: provides_hooks missing from plugin.yaml")
+          path.write_text(text.replace(needle, needle + "\n  - not_a_real_hook", 1), encoding="utf-8")
+          print("injected unknown hook into the fixture manifest")
+          PY
+          if hermes plugins doctor "$BROKEN" --ci > "$RUNNER_TEMP/doctor-negative.txt" 2>&1; then
+            echo "::error::doctor accepted a manifest that declares an unknown hook; the doctor gate is not proving anything"
+            cat "$RUNNER_TEMP/doctor-negative.txt"
+            exit 1
+          fi
+          echo "doctor correctly rejected the broken manifest:"
+          cat "$RUNNER_TEMP/doctor-negative.txt"
+
+      - name: Write doctor receipt
+        if: always()
+        run: |
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "ref=${{ github.ref }}"
+            echo "hermes=$(hermes --version 2>/dev/null || echo 'CLI missing')"
+            echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('packages/plugin/plugin.yaml', encoding='utf-8'))['version'])")"
+          } > "$RUNNER_TEMP/doctor-receipt.txt"
+          cat "$RUNNER_TEMP/doctor-receipt.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: host-doctor-receipt
+          path: |
+            ${{ runner.temp }}/doctor-receipt.txt
+            ${{ runner.temp }}/doctor.txt
+            ${{ runner.temp }}/doctor-negative.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Keeps the documents a marketplace visitor reads from drifting away from the
+  # tree: one canonical version, one canonical collected-test count, and no
+  # broken relative links in the entry-point documents.
+  docs:
+    name: docs consistency · ubuntu-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install doc-check dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pyyaml fastapi httpx ruamel.yaml jsonschema
+
+      - name: Version lockstep, count location and relative links
+        run: |
+          python -m pytest packages/plugin/tests --collect-only -q > "$RUNNER_TEMP/collect.txt" 2>&1
+          tail -2 "$RUNNER_TEMP/collect.txt"
+          python - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          root = Path.cwd()
+          problems = []
+
+          manifest = yaml.safe_load((root / "packages/plugin/plugin.yaml").read_text(encoding="utf-8"))
+          version = str(manifest["version"]).strip()
+          desktop_version = str(
+              (yaml.safe_load((root / "packages/desktop/.hermes-package.json").read_text(encoding="utf-8")) or {}).get("version", "")
+          ).strip()
+
+          print(f"canonical version: {version} (desktop: {desktop_version})")
+          if desktop_version != version:
+              problems.append(f"desktop package version {desktop_version!r} != plugin.yaml {version!r}")
+
+          for skill in ("swarm", "swarm-cooperation"):
+              text = (root / f"packages/plugin/skills/{skill}/SKILL.md").read_text(encoding="utf-8")
+              match = re.search(r"^version:\s*['\"]?([^'\"\r\n]+)", text, re.MULTILINE)
+              if not match or match.group(1).strip() != version:
+                  problems.append(f"bundled skill {skill} version drift")
+
+          for doc in ("README.md", "docs/SUPPORT-MATRIX.md"):
+              if version not in (root / doc).read_text(encoding="utf-8"):
+                  problems.append(f"{doc} does not mention the canonical version {version}")
+
+          matrix = (root / "docs/SUPPORT-MATRIX.md").read_text(encoding="utf-8")
+          if not re.search(r"\b\d+ (?:tests? collected|collected)\b", matrix):
+              problems.append("docs/SUPPORT-MATRIX.md no longer records a collected-test count")
+
+          # Counts are a snapshot of one recorded run and live only in the matrix;
+          # a second copy in the entry-point docs is how the old numbers drifted.
+          count_re = re.compile(r"\b\d{2,4}\s+(?:tests?\s+)?(?:passed|collected|skipped)\b")
+          for doc in ("README.md", "CONTRIBUTING.md"):
+              for match in count_re.finditer((root / doc).read_text(encoding="utf-8")):
+                  problems.append(
+                      f"{doc} quotes a test count ({match.group(0).strip()!r}); "
+                      "keep counts in docs/SUPPORT-MATRIX.md only"
+                  )
+
+          link_re = re.compile(r"\]\(([^)\s]+)\)")
+          for doc in ("README.md", "CONTRIBUTING.md", "docs/SUPPORT-MATRIX.md"):
+              for target in link_re.findall((root / doc).read_text(encoding="utf-8")):
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  path = target.split("#", 1)[0]
+                  if path and not (root / doc).parent.joinpath(path).resolve().exists():
+                      problems.append(f"{doc}: broken relative link {target}")
+
+          if problems:
+              print("docs consistency: FAILED")
+              for problem in problems:
+                  print(f"  - {problem}")
+              sys.exit(1)
+          print("docs consistency: OK")
+          PY

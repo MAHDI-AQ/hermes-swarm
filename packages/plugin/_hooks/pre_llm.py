@@ -376,6 +376,13 @@ def _on_pre_llm_call(
     """KV-cache safe turn-start hook with O(1) RAM cold-session short-circuit."""
     if not session_id:
         return None
+    # OPS-02: tag every later plugin record with this session (and its scope once known).
+    try:
+        from . import logs as _logs
+
+        _logs.set_session_context(session_id)
+    except Exception:
+        pass
     try:
         rearmed = _rearm_take(session_id)
         role_hint = _rs._role_hint_take(session_id)

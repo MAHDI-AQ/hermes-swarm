@@ -357,7 +357,8 @@ const testState = {
   openedSessions: [],
   sayCalls: [],
   restCalls: [],
-  revokedUrls: []
+  revokedUrls: [],
+  stateThrow: false
 }
 
 if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function' && !URL.__hswSpyInstalled) {
@@ -422,6 +423,7 @@ const ctx = {
       return hit ? { ...hit } : { ok: false, error: 'artifact_not_found' }
     }
     if (url.startsWith('/state')) {
+      if (testState.stateThrow) throw new Error('gateway unreachable (503)')
       const qStr = url.includes('?') ? url.slice(url.indexOf('?') + 1) : ''
       const qp = new URLSearchParams(qStr)
       const boardBefore = Number(qp.get('board_before')) || 0
@@ -512,13 +514,32 @@ function RootApp() {
   )
 }
 
-const root = createRoot(document.getElementById('mount-top'))
+let root = createRoot(document.getElementById('mount-top'))
 
 window.__HSW_TEST = {
   openedSessions: testState.openedSessions,
   sayCalls: testState.sayCalls,
   restCalls: testState.restCalls,
   revokedUrls: testState.revokedUrls,
+  setStateThrow(flag) {
+    testState.stateThrow = Boolean(flag)
+  },
+  setStateData(next) {
+    testState.stateData = next
+  },
+  hardRemount(initialState, initialTelemetry, initialTranscripts = {}) {
+    testState.stateData = initialState
+    if (initialTelemetry) testState.telemetryData = initialTelemetry
+    testState.transcriptByMember = initialTranscripts
+    try {
+      root.unmount()
+    } catch {
+      /* not mounted yet */
+    }
+    SdkNs.queryClient.clear()
+    root = createRoot(document.getElementById('mount-top'))
+    root.render(createElement(RootApp))
+  },
   mount(initialState, initialTelemetry, initialTranscripts = {}) {
     testState.stateData = initialState
     if (initialTelemetry) testState.telemetryData = initialTelemetry
@@ -823,6 +844,34 @@ function makeStressState() {
     tree_counts: { active: 3, members: 5 },
     counts: { active: 3, members: 5, messages: 12 },
     board_head_seq: 12,
+    capacity: {
+      profile: 'depth',
+      configured: true,
+      active: 3,
+      active_sessions: 5,
+      decode_slots: 4,
+      context_limit: 200000,
+      tps_class: 'nominal-range',
+      parked: 1,
+      queued: 2,
+      queued_by_context: { '<=limit': 2, '>limit': 0, unspecified: 0 },
+      queued_by_class: { control: 0, verify: 0, lead: 0, worker: 2, helper: 0 },
+      latency_class: 'nominal',
+      degraded_latency_factor: 2,
+      used_by_class: { control: 1, verify: 0, lead: 1, worker: 1, helper: 0 },
+      preemptions: 0,
+      wait_p95: 0.42,
+      reservations: { control: 1, verify: 1, lead: 1, elastic: 2 },
+      restore_latency_s: 2,
+      total: 4,
+      retired: 0,
+      leases: 3,
+      deadlocks: 0,
+      leases_expired: 0,
+      unparks: 0,
+      draining: false,
+      pending_profile: null
+    },
     slice_revs: { overview: 1, members: 1, board: 1, graph: 1, activity: 1 },
     awaiting: {
       needs_you: false,
@@ -1198,6 +1247,8 @@ try {
     '.hsw-band',
     '.hsw-panel',
     '.hsw-head',
+    '.hsw-cap-strip',
+    '.hsw-cap-profile',
     '.hsw-tabs',
     '.hsw-breadcrumbs',
     '.hsw-ws-card',
@@ -1250,6 +1301,42 @@ try {
     await page.waitForTimeout(80)
     issues = await measureOverflow(OVERFLOW_SELECTORS)
     assertCheck(`Overflow [${w}px] Overview`, issues.length === 0, issues.slice(0, 3).join('; '))
+    if (w === 760) {
+      const cap = await page.evaluate(() => {
+        const strip = document.querySelector('.hsw-cap-strip')
+        const badge = document.querySelector('.hsw-cap-profile')
+        const val = f => {
+          const el = document.querySelector(`.hsw-cap-item[data-cap-field="${f}"] .hsw-cap-v`)
+          return el ? el.textContent.trim() : ''
+        }
+        return {
+          strip: Boolean(strip),
+          state: strip ? strip.getAttribute('data-capacity-state') : '',
+          profile: badge ? badge.getAttribute('data-cap-profile') : '',
+          active: val('active'),
+          queued: val('queued'),
+          parked: val('parked'),
+          decode: val('decode_slots'),
+          context: val('context_limit'),
+          latency: val('latency_class'),
+          wait: val('wait_p95')
+        }
+      })
+      assertCheck(
+        `Capacity strip [${w}px] renders configured host capacity & profile badge`,
+        cap.strip &&
+          cap.state === 'configured' &&
+          cap.profile === 'depth' &&
+          cap.active === '3/5' &&
+          cap.queued === '2' &&
+          cap.parked === '1' &&
+          cap.decode === '4' &&
+          cap.context === '200k' &&
+          cap.latency === 'nominal' &&
+          cap.wait === '420ms',
+        JSON.stringify(cap)
+      )
+    }
     if (screenshotsDir && (w === 340 || w === 1200)) {
       await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, `${w === 1200 ? '1024' : w}_overview.png`) })
     }
@@ -4521,6 +4608,119 @@ try {
 
   assertCheck('Zero console errors during Chromium verification', consoleErrors.length === 0, consoleErrors.join(' | '))
   assertCheck('Zero uncaught page errors during Chromium verification', pageErrors.length === 0, pageErrors.join(' | '))
+
+  // ── v25 UI-03 / UI-07: live first-load degradation, retry, transport & version skew ──
+  const errCountBeforeDegrade = consoleErrors.length
+  const pageErrCountBeforeDegrade = pageErrors.length
+  const degradeState = { ...makeStressState(), v: 99 }
+  await page.evaluate(st => {
+    window.__HSW_TEST.setWidth(760)
+    window.__HSW_TEST.setStateThrow(true)
+    window.__HSW_TEST.hardRemount(null)
+    window.__HSW_DEGRADE_STATE = st
+  }, degradeState)
+  await page.waitForSelector('[data-hsw-standby="error"]', { timeout: 5000 })
+  const errorChip = await page.evaluate(() => {
+    const chip = document.querySelector('[data-hsw-standby="error"]')
+    const retry = document.querySelector('[data-band-retry="1"]')
+    return {
+      text: chip ? chip.innerText : '',
+      hasRetry: Boolean(retry),
+      bytes: (document.getElementById('mount-top') || {}).innerHTML?.length || 0
+    }
+  })
+  assertCheck(
+    'UI-03 first-load 503 renders an error chip with the real reason + Retry (never 0 bytes)',
+    errorChip.bytes > 0 && errorChip.hasRetry && /gateway unreachable/.test(errorChip.text),
+    JSON.stringify(errorChip)
+  )
+
+  // The gateway comes back before the retry: only the refetch may recover the surface.
+  await page.evaluate(() => {
+    window.__HSW_TEST.setStateThrow(false)
+    window.__HSW_TEST.setStateData(window.__HSW_DEGRADE_STATE)
+  })
+  await page.click('[data-band-retry="1"]')
+  await page.waitForSelector('.hsw-band', { timeout: 5000 })
+  const recovered = await page.evaluate(() => {
+    const badge = document.querySelector('.hsw-band [data-transport]')
+    return {
+      band: Boolean(document.querySelector('.hsw-band')),
+      standby: Boolean(document.querySelector('[data-hsw-standby]')),
+      transport: badge ? badge.getAttribute('data-transport') : ''
+    }
+  })
+  assertCheck(
+    'UI-03 Retry recovers into the live band and the standby chip disappears',
+    recovered.band && !recovered.standby,
+    JSON.stringify(recovered)
+  )
+  assertCheck(
+    'UI-03 the band labels the active transport (ws / sse / poll)',
+    ['ws', 'sse', 'poll'].includes(recovered.transport),
+    JSON.stringify(recovered)
+  )
+
+  await page.evaluate(() =>
+    window.__HSW_TEST.pushWs({ type: 'hello', state: window.__HSW_DEGRADE_STATE, telemetry: null })
+  )
+  await page
+    .waitForFunction(
+      () => {
+        const badge = document.querySelector('.hsw-band [data-transport]')
+        return Boolean(badge) && badge.getAttribute('data-transport') === 'ws'
+      },
+      null,
+      { timeout: 5000 }
+    )
+    .catch(() => {})
+  const wsBadge = await page.evaluate(() => {
+    const badge = document.querySelector('.hsw-band [data-transport]')
+    return badge ? badge.getAttribute('data-transport') : ''
+  })
+  assertCheck('UI-03 a ws hello frame upgrades the transport badge to ws', wsBadge === 'ws', wsBadge)
+
+  await page.evaluate(() => window.__HSW_TEST.setScenario(window.__HSW_DEGRADE_STATE))
+  await page.waitForSelector('.hsw-version-banner', { timeout: 5000 })
+  const skewBanner = await page.evaluate(() => {
+    const el = document.querySelector('.hsw-version-banner')
+    return {
+      text: el ? el.innerText : '',
+      skew: el ? el.getAttribute('data-version-skew') : '',
+      expected: el ? el.getAttribute('data-version-expected') : '',
+      band: Boolean(document.querySelector('.hsw-band'))
+    }
+  })
+  assertCheck(
+    'UI-07 a v:99 payload shows the API skew banner naming both versions and keeps the band usable',
+    skewBanner.skew === '99' &&
+      skewBanner.expected === '3' &&
+      skewBanner.band &&
+      /v99/.test(skewBanner.text) &&
+      /v3/.test(skewBanner.text),
+    JSON.stringify(skewBanner)
+  )
+  assertCheck(
+    'Zero new console/page errors during the first-load degradation checks',
+    consoleErrors.length === errCountBeforeDegrade && pageErrors.length === pageErrCountBeforeDegrade,
+    [...consoleErrors.slice(errCountBeforeDegrade), ...pageErrors.slice(pageErrCountBeforeDegrade)].join(' | ')
+  )
+
+  // A session outside any swarm must stay silent: no chip flash, no error text.
+  await page.evaluate(() => {
+    window.__HSW_TEST.setStateData({ ok: false, error: 'no swarm room in this session yet' })
+    window.__HSW_TEST.hardRemount({ ok: false, error: 'no swarm room in this session yet' })
+  })
+  await page.waitForTimeout(1200)
+  const noRoomDom = await page.evaluate(() => ({
+    html: (document.getElementById('mount-top') || {}).innerHTML || '',
+    chip: Boolean(document.querySelector('[data-hsw-standby]'))
+  }))
+  assertCheck(
+    'UI-03 a chat with no swarm room still renders nothing (no chip flash, no false error)',
+    noRoomDom.html.trim() === '' && !noRoomDom.chip,
+    JSON.stringify(noRoomDom).slice(0, 200)
+  )
 } finally {
   await closeBrowserSafely(browser, browserPid)
   server.close()

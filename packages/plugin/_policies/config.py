@@ -33,6 +33,9 @@ CONFIG_CHOICES: dict[str, tuple[str, ...]] = {
     "tier3_overnight_policy": ("queue", "block"),
     "activation_mode": ("dynamic", "explicit", "slash_only", "off"),
     "claims_enforce": ("auto", "off", "warn", "refuse"),
+    # Profile presets (P3…P128): mirrored from ``_bus.profiles.PROFILE_NAMES``;
+    # tests/test_v25_profiles.py enforces the lockstep.
+    "profile": ("P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"),
 }
 
 CONFIG_DEFAULTS: dict[str, Any] = {
@@ -61,6 +64,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "record_globs": "",
     "activation_mode": "dynamic",
     "claims_enforce": "auto",
+    "profile": "P5",
     "retention_days": 14,
     "swarm_model_tiers": {},
 }

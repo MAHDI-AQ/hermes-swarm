@@ -1,0 +1,396 @@
+{
+  "status": "PASS",
+  "verifier_path": "docs/v25/findings/reverify3-capacity-scrub.json",
+  "audit_id": "v25-2026-12-11-reverify3",
+  "verifier": "independent read-only reverify (generic capacity + personal-data scrub)",
+  "commit_under_test": "3857258",
+  "branch": "v25-production-readiness",
+  "workspace_state": {
+    "note": "The shared working tree was clean when the task started but drifted during verification (concurrent edits to spawn.py, plugin.yaml, desktop sources and new untracked profile files). Every capacity/scrub observation below was therefore taken from a pristine `git archive` export of 3857258 into the scratch area, not from the live working tree.",
+    "archive_check": "spawn.py, capacity.py, plugin.yaml and base_slices.py in the export are byte-identical (EOL-normalised) to `git show 3857258:<path>`.",
+    "repo_writes": "one file only: this findings document"
+  },
+  "environment": {
+    "os": "Windows 11",
+    "python": "3.11.15 (C:/tmp/venv-swarm)",
+    "probe_isolation": "throwaway HERMES_HOME + workspace per probe under the Hermes scratch dir; temp SQLite only; no install, no live DB, no swarm tools, no model calls"
+  },
+  "fixtures": {
+    "note": "All numbers are synthetic generic fixtures (N active sessions, D decode slots, C context limit); none describe a host or owner profile.",
+    "N": [3, 4, 6, 8],
+    "D": [1, 2, 8],
+    "C": ["40k", "50k"],
+    "catalog": "wide/deep with synthetic context limits 40k/120k",
+    "budgets": "C, 2.5C and 5C"
+  },
+  "methods": {
+    "generic_engine": "packages/plugin/_bus/capacity.py imported directly by file path with a temp HERMES_HOME; public API driven with fake clock and temp YAML/env config; no plugin host.",
+    "integration": "plugin package loaded the way the host loader does (tests/_kit), registered on a host-shaped ctx, real hive_scope / hive_spawn / board_state.payload_for driven against a temp SQLite DB.",
+    "scrub": "every file in the frozen export (309 files) scanned for absolute home paths, GPU/model/throughput markers, capacity-profile literals and e-mail addresses; hits classified (placeholder vs real) with the machine user read at runtime, never written.",
+    "corroboration": "the repository's own capacity tests were also run against the frozen export: 54 passed in 3.03s (corroboration only; not the basis of any verdict)."
+  },
+  "results": [
+    {
+      "id": "GEN-1",
+      "area": "defaults",
+      "verdict": "PASS",
+      "claim": "The shipped capacity profile defaults to unconfigured: no engine values and no profile catalog.",
+      "observed": {
+        "profile_fields": {"profile": "", "active_sessions": 0, "decode_slots": 0, "context_limit": 0, "tps_class": "", "profiles": {}, "max_parked": 0},
+        "configured": false,
+        "reserves": {"control": 0, "verify": 0, "lead": 0, "elastic": 0},
+        "DEFAULT_CAPACITY_PROFILE": "same zeroed fields with auto_pump=false and lease_ttl_s only"
+      }
+    },
+    {
+      "id": "GEN-2",
+      "area": "profiles",
+      "verdict": "PASS",
+      "claim": "depth/breadth exist only as opaque label constants; there are no built-in decode profiles.",
+      "observed": {
+        "labels": {"DEPTH": "depth", "BREADTH": "breadth"},
+        "builtin_profiles": {},
+        "decode_profiles_empty_catalog": {},
+        "route_profile_with_no_limit": "returns the current (empty) label"
+      }
+    },
+    {
+      "id": "GEN-3",
+      "area": "unconfigured",
+      "verdict": "PASS",
+      "claim": "active_sessions=0 means unlimited/unconfigured, not a ceiling of zero.",
+      "observed": {
+        "spawned": 64,
+        "granted": 64,
+        "active": 64,
+        "slot_table_grew_to": 64,
+        "board_configured": false,
+        "board_active_sessions": 0
+      }
+    },
+    {
+      "id": "GEN-4",
+      "area": "unconfigured",
+      "verdict": "PASS",
+      "claim": "admit() returns a typed skip (no ceiling applied) when the host configured nothing.",
+      "observed": {"status": "noop", "reason": "capacity_unconfigured", "governor_configured": false, "governor_active": 0}
+    },
+    {
+      "id": "GEN-5",
+      "area": "host-config",
+      "verdict": "PASS",
+      "claim": "A host config.yaml capacity profile is read and marks the governor configured.",
+      "observed": {
+        "configured": true,
+        "profile": "synthetic label",
+        "active_sessions": "N (fixture)",
+        "decode_slots": "D (fixture)",
+        "context_limit": "C (fixture)",
+        "tps_class": "synthetic label",
+        "max_parked": "fixture",
+        "catalog": ["synthetic label"],
+        "reserves_sum_to_N": true
+      }
+    },
+    {
+      "id": "GEN-6",
+      "area": "host-config",
+      "verdict": "PASS",
+      "claim": "The host env-JSON layer overrides the file and can supply an arbitrary profile catalog.",
+      "observed": {
+        "configured": true,
+        "active_sessions": "N from env (fixture)",
+        "catalog": ["wide", "deep"],
+        "decode_slots": "D of the active label",
+        "context_limit": "C of the active label",
+        "tps_class": "label value from the catalog",
+        "reserves": "derived from N and sum to N"
+      }
+    },
+    {
+      "id": "GEN-7",
+      "area": "context-routing",
+      "verdict": "PASS",
+      "claim": "Routing uses only configured limits: fits->current, above current but within a wider profile->queue for that profile, above every profile->typed split fallback; the budget is never altered.",
+      "observed": {
+        "fit_status": "granted",
+        "fit_budget_unchanged": true,
+        "over_current_status": "queued",
+        "over_current_reason": "profile_context_wait",
+        "over_current_required_profile": "deep",
+        "over_current_budget_unchanged": true,
+        "over_all_status": "fallback",
+        "over_all_reason": "context_exceeds_profiles",
+        "over_all_budget_unchanged": true,
+        "fallback_mentions_split": true,
+        "pending_budgets": ["2.5C (fixture) unchanged"]
+      }
+    },
+    {
+      "id": "GEN-8",
+      "area": "board-labels",
+      "verdict": "PASS",
+      "claim": "queued_by_context is labelled relative to the configured limit and both labels occur.",
+      "observed": {
+        "labels": ["<=limit", ">limit", "unspecified"],
+        "at_or_below_limit_queued": 1,
+        "above_limit_queued": 1,
+        "unspecified": 0
+      }
+    },
+    {
+      "id": "GEN-9",
+      "area": "board-slice",
+      "verdict": "PASS",
+      "claim": "Board _CAPACITY_SLICE_DEFAULTS keys all exist and deep-equal the generic governor's board payload with no governor and with an empty-profile governor.",
+      "observed": {
+        "missing_keys": [],
+        "mismatches": {},
+        "defaults_configured": false,
+        "defaults_active_sessions": 0,
+        "defaults_profile": "",
+        "defaults_queued_by_context": {"<=limit": 0, ">limit": 0, "unspecified": 0}
+      }
+    },
+    {
+      "id": "GEN-10",
+      "area": "board-slice",
+      "verdict": "PASS",
+      "claim": "The board capacity slice defaults contain zero engine values.",
+      "observed": {"token_counts": [], "gpu_names": [], "throughput_claims": []}
+    },
+    {
+      "id": "GEN-11",
+      "area": "reservations",
+      "verdict": "PASS",
+      "claim": "Control, verify and lead reservations are derived from the configured ceiling and cannot be starved.",
+      "observed": {
+        "derived_reserves_fit_N": true,
+        "worker_filled_room": "N active",
+        "control": "granted",
+        "verify": "granted",
+        "lead": "granted",
+        "active_after": "unchanged at N",
+        "preemptions": "at least 3 (borrowers parked, not killed)",
+        "used_by_class": "control, verify and lead each >= 1"
+      }
+    },
+    {
+      "id": "GEN-12",
+      "area": "roles",
+      "verdict": "PASS",
+      "claim": "There is no role cap: 200 defined roles against a configured ceiling yield grants plus queue positions and zero rejections.",
+      "observed": {
+        "role_count": ">= 200",
+        "granted": 8,
+        "queued": 192,
+        "other_statuses": [],
+        "fallbacks_or_capacity_full": 0
+      }
+    },
+    {
+      "id": "GEN-13",
+      "area": "source-scan",
+      "verdict": "PASS",
+      "claim": "capacity.py contains no engine/machine literals or absolute home paths.",
+      "observed": {"token_counts": [], "gpu": [], "model_names": [], "home_paths": []}
+    },
+    {
+      "id": "SPAWN-1",
+      "area": "hive_spawn-unconfigured",
+      "verdict": "PASS",
+      "claim": "With no host capacity hive_spawn never consults an admission ceiling: every spawn launches and no capacity fields are returned.",
+      "observed": {
+        "spawns": 6,
+        "statuses": "6/6 launched",
+        "capacity_keys_in_payload": [],
+        "board_configured": false,
+        "board_active_sessions": 0,
+        "governor_present": true,
+        "governor_configured": false,
+        "governor_active": 0,
+        "governor_origin": "lifecycle attach_session creates an empty per-room governor; admission is still skipped"
+      }
+    },
+    {
+      "id": "SPAWN-2",
+      "area": "hive_spawn-configured",
+      "verdict": "PASS",
+      "claim": "With a configured ceiling the (N+1)th spawn is queued with a position, not launched and not rejected.",
+      "observed": {
+        "worker_1": "launched",
+        "worker_2": "launched",
+        "worker_3": {"ok": true, "launched": false, "status": "queued", "queued": true, "queue": "capacity", "position": 1, "capacity_reason": "active_sessions_full"},
+        "queued_capacity_snapshot": "active=N, active_sessions=N, configured=true",
+        "step_state": "pending with work_packet.capacity_queued.position = 1"
+      }
+    },
+    {
+      "id": "SPAWN-3",
+      "area": "hive_spawn-reservation",
+      "verdict": "PASS",
+      "claim": "A control spawn is admitted on a worker-filled ceiling by parking a borrower.",
+      "observed": {
+        "second_coordinator": "launched",
+        "active": "unchanged at N",
+        "preemptions": ">= 1",
+        "used_by_class.control": ">= 2",
+        "queued": 1,
+        "profile_fields": "profile label, D and C come from the configured catalog"
+      }
+    },
+    {
+      "id": "SPAWN-3B",
+      "area": "hive_spawn-reservation",
+      "verdict": "PASS",
+      "claim": "Verify and lead reservations are honoured on a near-full room (no starvation).",
+      "observed": {
+        "reserves": {"control": 1, "verify": 1, "lead": 1, "elastic": 1},
+        "verify": "launched",
+        "lead": "launched",
+        "active": "= N",
+        "used_by_class": {"control": 1, "verify": 1, "lead": 1, "worker": 1, "helper": 0},
+        "queued": 0,
+        "preemptions": 0
+      }
+    },
+    {
+      "id": "SPAWN-4",
+      "area": "hive_spawn-surplus",
+      "verdict": "PASS",
+      "claim": "A ten-lane surplus queues with no capacity rejection and no role/member cap.",
+      "observed": {
+        "statuses": "10/10 queued",
+        "ok": "all true",
+        "error_codes": [],
+        "queued": ">= 1",
+        "active": "unchanged at N"
+      }
+    },
+    {
+      "id": "SPAWN-5",
+      "area": "hive_spawn-context",
+      "verdict": "PASS",
+      "claim": "An over-size context is a typed split fallback; it holds no slot and is never truncated.",
+      "observed": {
+        "ok": false,
+        "error_code": "capacity_fallback",
+        "capacity_reason": "context_exceeds_profiles",
+        "fallback": "asks the caller to split the task; states context is never truncated",
+        "capacity_context_limit": "C of the configured profile",
+        "queued_count_unchanged": true
+      }
+    },
+    {
+      "id": "BOARD-1",
+      "area": "board-payload",
+      "verdict": "PASS",
+      "claim": "The board payload carries the capacity slice, a stable slice rev and the generic context/class labels.",
+      "observed": {
+        "slice_revs.capacity": "present and non-empty",
+        "queued_by_context_keys": ["<=limit", ">limit", "unspecified"],
+        "used_by_class_keys": ["control", "verify", "lead", "worker", "helper"],
+        "capacity_keys_present": ["profile", "configured", "active", "active_sessions", "decode_slots", "context_limit", "tps_class", "parked", "queued", "latency_class", "preemptions", "wait_p95", "reservations"]
+      }
+    },
+    {
+      "id": "BOARD-2",
+      "area": "board-defaults",
+      "verdict": "PASS",
+      "claim": "After capacity is dropped, a freshly built board payload renders the unconfigured generic capacity object.",
+      "observed": {
+        "configured": false,
+        "profile": "",
+        "active_sessions": 0,
+        "decode_slots": 0,
+        "context_limit": 0,
+        "tps_class": "",
+        "queued_by_context": {"<=limit": 0, ">limit": 0, "unspecified": 0},
+        "latency_class": "nominal",
+        "rooms_before_reset": ["sc-conf", "sc-res"],
+        "rooms_after_reset": [],
+        "stale_cached_slice_before_cache_clear": "previous configured snapshot served from the board full-payload cache (see residual R1)"
+      }
+    },
+    {
+      "id": "SPAWN-6",
+      "area": "hive_spawn-reset",
+      "verdict": "PASS",
+      "claim": "Dropping capacity restores unconfigured launch behaviour immediately.",
+      "observed": {"spawn": "launched", "governor_rooms": []}
+    },
+    {
+      "id": "SCRUB-personal",
+      "area": "scrub",
+      "verdict": "PASS",
+      "claim": "No personal data in the tracked tree beyond public repository URLs.",
+      "observed": {
+        "files_scanned": 309,
+        "real_absolute_home_paths": 0,
+        "generic_placeholder_path_patterns": 5,
+        "generic_pattern_files": [
+          "packages/plugin/_hooks/telemetry_budget.py (temp-path regex)",
+          "docs/v25/findings/reverify2-api.json (probe evidence, escaped fixture)",
+          "packages/plugin/tests/test_v25_api_hardening.py (synthetic probe path)",
+          "packages/plugin/tests/test_v25_api_residuals.py (synthetic probe path, two lines)"
+        ],
+        "machine_username_occurrences": 8,
+        "machine_username_outside_public_repo_urls": 0,
+        "note": "all 8 occurrences are the public GitHub org path inside clone/advisory/actions/doc links; no local home path and no credential",
+        "posix_home_paths": 0,
+        "non_placeholder_email_domains": 0
+      }
+    },
+    {
+      "id": "SCRUB-engine",
+      "area": "scrub",
+      "verdict": "PASS",
+      "claim": "No owner engine values in capacity surfaces (manifest, governor, board slice, skills, installer).",
+      "observed": {
+        "capacity_surface_nonzero_profile_literals": 0,
+        "runtime_capacity_profile_literals_excluding_evidence": 0,
+        "gpu_names": 0,
+        "throughput_claims": 0,
+        "evidence_only_fixture_literals": "docs/v25/findings/reverify2-capacity-residuals.json (previous verifier's synthetic probe record)",
+        "test_fixture_profile_literals": 38,
+        "test_fixture_note": "synthetic N/D/C fixtures in capacity tests only; not shipped defaults",
+        "model_name_hits": 16,
+        "model_name_locations": ["packages/plugin/_bus/verification.py", "packages/plugin/_policies/capability.py"],
+        "model_name_note": "model-family classifier vocabulary, not capacity or hardware configuration"
+      }
+    }
+  ],
+  "residuals": [
+    {
+      "id": "R1",
+      "severity": "P3",
+      "title": "Board full-payload cache can serve a stale capacity slice after a capacity-only change",
+      "detail": "The board's fast path is keyed on room DB watermarks plus live-stream/UI signatures; capacity is process state and is not part of that key. After dropping/resetting capacity with no DB write in between, the previously built payload (configured=true, active=N, queued) was returned until the slice cache was cleared; a freshly built payload showed the correct unconfigured object. Normal spawn/park/retire paths write steps/roster and therefore invalidate the cache; lease-TTL expiry or an out-of-band config reload with no DB write is the realistic exposure. Cosmetic/latency only: admission itself is never governed by this cache."
+    },
+    {
+      "id": "R2",
+      "severity": "P3",
+      "title": "admit() materialises an empty governor for a room even when capacity is unconfigured",
+      "detail": "A direct capacity.admit() call registers a per-room governor before returning the typed noop. hive_spawn does not hit this (it checks `configured` before calling admit), but lifecycle attach_session does create one empty, unconfigured governor per room. It holds no lease, serves no ceiling, is bounded by the registry's 64-room LRU and is evicted when empty/parked/queued counts are zero."
+    },
+    {
+      "id": "R3",
+      "severity": "P3",
+      "title": "Admission state is process-local",
+      "detail": "REGISTRY/leases live in memory, so a second host process reading the same room renders the unconfigured/default capacity object and cannot see another process's leases. docs/architecture/07 assigns cross-process lease persistence to the integration wave; within one gateway process behaviour is consistent. Not a regression, recorded so the scope is explicit."
+    },
+    {
+      "id": "R4",
+      "severity": "INFO",
+      "title": "Scrub review notes (no action required)",
+      "detail": "Five absolute-path hits are placeholder/temp-path patterns (a temp-path regex and escaped synthetic fixture paths) with no real user segment. Sixteen model-name hits are family classifiers in verification/capability policy. Size-cap integers (8k/16k/64k/256k) are truncation/queue caps, not capacity profiles. None is an owner value."
+    }
+  ],
+  "limits": [
+    "Integration probes run against a host-shaped ctx, not the Desktop UI; the same tools/hooks are what the host calls.",
+    "The frozen commit was verified from a git-archive export because the shared working tree drifted during the run; hash parity for the inspected files is recorded above.",
+    "No live swarm, no model calls, no installs, no git writes, no repo database.",
+    "Synthetic fixture numbers appear only as N/D/C placeholders in this document."
+  ],
+  "summary": "PASS on frozen 3857258. Capacity is generic and unconfigured by default: profile '', active_sessions 0, decode_slots 0, context_limit 0, tps_class '', empty profile catalog, configured=false, zero reserves. active_sessions=0 admits without a ceiling (64/64 granted, board still configured=false), and admit() returns capacity_unconfigured. depth/breadth are opaque labels only; there are no built-in decode profiles. A host config.yaml and the env-JSON layer both configure a real profile (arbitrary catalog, derived reserves summing to N), and context routing uses those configured limits: fits->current, over-current->queued with profile_context_wait/required_profile (budget intact), above-all->typed split fallback (budget intact); nothing is truncated. Board _CAPACITY_SLICE_DEFAULTS has every key the governor emits, deep-equals the unconfigured payload (with and without a governor), and carries only <=limit/>limit/unspecified labels; both labels occur in a live queue. hive_spawn skips admission when unconfigured (six launches, no capacity fields, no ceiling; lifecycle attach leaves an empty unconfigured governor), and when configured it queues the (N+1)th with position 1, honours control/verify/lead reserved seats (control preempts a borrower; verify and lead launch into their seats), and never caps roles or lanes (200 roles -> 8 granted/192 queued/0 rejected; ten-lane surplus all ok). Scrub of 309 tracked files: zero real personal home paths, zero machine-username uses outside public GitHub org URLs (all 8 are clone/advisory/actions links), zero GPU/throughput markers, zero email domains outside placeholders, and zero owner engine values in capacity surfaces; model-family names and size caps are unrelated policy/limit vocabulary. 54 repository capacity tests also pass against the frozen export. Three P3 residuals: a board full-payload cache can serve a stale capacity slice after a capacity-only change until a DB watermark changes; admit()/lifecycle attach leaves an empty unconfigured governor per room; leases are process-local."
+}

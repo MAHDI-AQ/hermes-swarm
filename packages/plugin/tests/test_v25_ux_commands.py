@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -507,6 +508,200 @@ def test_launch_reply_points_at_the_human_surface(ux_env):
     assert "launch queued" in out.lower(), out
     assert "/swarm status" in out, out
     assert "/swarm-status" not in out, out
+
+
+# ── P1-2 (cont.): the seat profile is visible, or silently absent ────────────
+
+# docs/architecture/08-profile-ladder.md — the presets the plugin ships with.
+LADDER = {
+    "P3": ("Pocket", 3),
+    "P5": ("Squad", 5),
+    "P7": ("Team", 7),
+    "P9": ("Program", 9),
+    "P12": ("Studio", 12),
+    "P16": ("Crew", 16),
+    "P24": ("Division", 24),
+    "P32": ("Enterprise", 32),
+    "P48": ("Federation", 48),
+    "P64": ("Corporation", 64),
+    "P128": ("Portfolio", 128),
+}
+
+
+@pytest.fixture()
+def no_profile_module(ux_env, monkeypatch: pytest.MonkeyPatch):
+    """Pin the lookup to the in-repo ladder (this checkout ships no host module)."""
+    monkeypatch.setattr(ux_env["commands"], "_profile_mod", lambda: None)
+    return ux_env
+
+
+def _digest(**extra: Any) -> dict[str, Any]:
+    payload = {
+        "ok": True,
+        "state": "open",
+        "goal_preview": "Add a settings page with tests",
+        "counts": {"done": 1},
+        "steps_total": 3,
+        "member_counts": {"active": 2},
+    }
+    payload.update(extra)
+    return payload
+
+
+def _profile_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if ln.startswith("Profile")]
+
+
+def test_seat_ladder_covers_every_documented_preset():
+    from _kit import load as _load
+
+    commands = _load("commands")
+    assert dict(commands._SEAT_LADDER) == LADDER
+    seats = [seats for _, seats in LADDER.values()]
+    assert seats == sorted(seats), "the ladder must stay ordered small to large"
+
+
+@pytest.mark.parametrize("code", list(LADDER))
+def test_every_preset_names_itself_and_its_seats(no_profile_module, code):
+    name, seats = LADDER[code]
+    text = no_profile_module["commands"]._render_digest(_digest(profile=code))
+    lines = _profile_lines(text)
+    assert lines == [f"Profile    {code} {name} · {seats} seats"], text
+
+
+def test_profile_is_read_from_the_board_before_config(no_profile_module, monkeypatch: pytest.MonkeyPatch):
+    env = no_profile_module
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": "P3"})
+    text = env["commands"]._render_digest(
+        _digest(profile={"code": "P12", "name": "Studio", "seats": 12})
+    )
+    assert "P12 Studio · 12 seats" in text, text
+    assert "P3" not in "".join(_profile_lines(text)), text
+
+
+def test_profile_falls_back_to_config_when_the_board_is_silent(no_profile_module, monkeypatch: pytest.MonkeyPatch):
+    env = no_profile_module
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": "P9"})
+    text = env["commands"]._render_digest(_digest())
+    assert "Profile    P9 Program · 9 seats" in text, text
+
+
+def test_profile_accepts_a_preset_name_or_seat_count(no_profile_module, monkeypatch: pytest.MonkeyPatch):
+    env = no_profile_module
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": "studio"})
+    assert "P12 Studio · 12 seats" in env["commands"]._render_digest(_digest())
+
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": 128})
+    assert "P128 Portfolio · 128 seats" in env["commands"]._render_digest(_digest())
+
+
+def test_profile_module_is_used_when_config_is_silent(ux_env, monkeypatch: pytest.MonkeyPatch):
+    """A host module owns the ladder: its active profile and wider presets are used."""
+    env = ux_env
+    fake = types.SimpleNamespace(
+        PROFILES={**LADDER, "P96": {"display_name": "Syndicate", "seats": 96}},
+        current_profile=lambda config=None: "P96",
+    )
+    monkeypatch.setattr(env["commands"], "_profile_mod", lambda: fake)
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {})
+    text = env["commands"]._render_digest(_digest())
+    assert "Profile    P96 Syndicate · 96 seats" in text, text
+
+
+def test_config_beats_the_module_default_but_the_board_beats_both(ux_env, monkeypatch: pytest.MonkeyPatch):
+    env = ux_env
+    fake = types.SimpleNamespace(PROFILES=LADDER, current_profile=lambda config=None: "P128")
+    monkeypatch.setattr(env["commands"], "_profile_mod", lambda: fake)
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"profile": "P9"})
+    assert "Profile    P9 Program · 9 seats" in env["commands"]._render_digest(_digest())
+
+    text = env["commands"]._render_digest(_digest(seat_profile="P16"))
+    assert "Profile    P16 Crew · 16 seats" in text, text
+
+
+def test_shipped_ladder_module_is_the_source_of_truth(no_profile_module):
+    """The built-in fallback table must stay in lockstep with `_bus/profiles.py`."""
+    import importlib
+
+    from _kit import PKG, load as _load
+
+    commands = _load("commands")
+    try:
+        profiles = importlib.import_module(f"{PKG}._bus.profiles")
+    except Exception as exc:  # module not shipped in this tree — nothing to pin
+        pytest.skip(f"host profile module absent: {exc}")
+    assert tuple(commands._SEAT_LADDER) == tuple(profiles.PROFILE_NAMES)
+    for code in profiles.PROFILE_NAMES:
+        preset = profiles.PROFILES[code]
+        assert commands._SEAT_LADDER[code] == (preset.display_name, preset.seats), code
+
+
+def test_status_shows_the_profile_the_config_selects(ux_env, monkeypatch: pytest.MonkeyPatch):
+    """End-to-end through the real `_bus/profiles.py` ladder and the `profile` setting."""
+    env = ux_env
+    commands = env["commands"]
+    if commands._profile_mod() is None:  # pragma: no cover - host without the module
+        pytest.skip("host profile module absent")
+
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"profile": "P24"})
+    digest = commands._render_digest(_digest())
+    assert "Profile    P24 Division · 24 seats" in digest, digest
+
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"profile": "p128"})
+    assert "Profile    P128 Portfolio · 128 seats" in commands._render_digest(_digest())
+
+
+def test_status_renders_without_any_profile_source(no_profile_module, monkeypatch: pytest.MonkeyPatch):
+    env = no_profile_module
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {})
+    text = env["commands"]._render_digest(_digest())
+    assert not _profile_lines(text), text
+    assert text.startswith("Swarm · "), text
+    assert "Phase" in text and "Needs you" in text and "Next" in text, text
+
+
+def test_unknown_profile_value_is_ignored_not_surfaced(no_profile_module, monkeypatch: pytest.MonkeyPatch):
+    env = no_profile_module
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": "turbo-mode"})
+    text = env["commands"]._render_digest(_digest())
+    assert not _profile_lines(text), text
+    assert "turbo-mode" not in text, text
+
+
+def test_a_custom_seat_count_still_shows_its_size(no_profile_module, monkeypatch: pytest.MonkeyPatch):
+    env = no_profile_module
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": 21})
+    text = env["commands"]._render_digest(_digest())
+    assert "Profile    custom · 21 seats" in text, text
+
+
+def test_profile_lookup_failures_never_break_status(ux_env, monkeypatch: pytest.MonkeyPatch):
+    env = ux_env
+
+    def _boom() -> Any:
+        raise RuntimeError("no seat module here")
+
+    monkeypatch.setattr(env["commands"], "_profile_mod", _boom)
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": "P7"})
+    text = env["commands"]._render_digest(_digest())
+    assert text.startswith("Swarm · "), text
+    assert "Needs you" in text, text
+
+
+def test_live_status_shows_the_profile_and_verbose_keeps_the_board(ux_env, monkeypatch: pytest.MonkeyPatch):
+    env = ux_env
+    sid = "sess_profile_status"
+    scope_id = _open(env, sid, "sw-ux-profile", goal="Harden the checkout flow")
+    monkeypatch.setattr(env["rs"], "get_runtime_config", lambda **_: {"swarm_profile": "P24"})
+
+    digest = env["ctx"].commands["swarm"]["fn"]("status", session_id=sid)
+    assert "Profile    P24 Division · 24 seats" in digest, digest
+    assert scope_id not in digest, digest
+    _assert_no_plumbing(digest, "/swarm status with a profile")
+
+    board = env["ctx"].commands["swarm"]["fn"]("status --verbose", session_id=sid)
+    assert "Profile    P24 Division · 24 seats" in board, board
+    assert scope_id in board and "Phase" in board, board
 
 
 # ── P0-1: the first-run path ─────────────────────────────────────────────────

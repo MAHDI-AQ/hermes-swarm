@@ -9,7 +9,31 @@ const EN = {
     closed: 'closed',
     cancelled: 'cancelled',
     unread: n => `${n} unread`,
-    offline: 'offline'
+    offline: 'offline',
+    connecting: 'Connecting to swarm…',
+    connectingHint: 'waiting for the first state payload',
+    loadErrorTitle: 'Swarm state unavailable',
+    retry: 'Retry',
+    open: 'Open'
+  },
+  transport: {
+    label: 'Live channel',
+    ws: 'ws',
+    sse: 'sse',
+    poll: 'poll',
+    wsTitle: 'Live websocket — updates stream in instantly',
+    sseTitle: 'SSE fallback — the socket is down, events still stream over HTTP',
+    pollTitle: 'Polling fallback — socket and stream are down, state refreshes every few seconds'
+  },
+  notice: {
+    versionTitle: 'Version mismatch',
+    apiLine: (got, want) => `gateway API ${got}, this cockpit expects ${want}`,
+    pluginLine: (got, want) => `plugin ${got}, cockpit ${want}`,
+    partialLine: 'the gateway answered without the v3 state contract (counts, roster, status)',
+    versionFix: 'Restart the Hermes gateway (then reopen this chat) so both halves match. Views stay read-only until then.',
+    versionPill: (got, want) => `${got}≠${want}`,
+    versionBandTitle: (got, want) =>
+      `Gateway state API ${got} does not match the cockpit's ${want}. Restart the gateway or reinstall the plugin.`
   },
   common: {
     assistant: 'assistant'
@@ -34,6 +58,28 @@ const EN = {
     exportHint: 'Export swarm bundle (JSON)',
     close: 'Close the swarm panel',
     resize: 'Resize the swarm panel'
+  },
+  capacity: {
+    label: 'Capacity',
+    configured: 'configured',
+    unconfigured: 'unconfigured',
+    active: 'active',
+    activeTitle: 'Active sessions out of the configured ceiling',
+    queued: 'queued',
+    queuedTitle: 'Requests waiting for an active slot',
+    parked: 'parked',
+    parkedTitle: 'Parked sessions the host can restore',
+    decode: 'decode',
+    decodeTitle: 'Parallel decode slots reported by the host',
+    context: 'context',
+    contextTitle: 'Per-agent context limit of the active profile',
+    latency: 'latency',
+    latencyTitle: 'Latency class reported by the host: nominal or degraded',
+    waitP95: 'wait p95',
+    waitP95Title: '95th percentile queue wait',
+    notReported: 'Not reported by the host',
+    profile: 'profile',
+    profileTitle: profile => `Active engine profile: ${profile}`
   },
   tab: { overview: 'Overview', board: 'Board', members: 'Members', files: 'Files', graph: 'Graph' },
   scope: {
@@ -130,7 +176,12 @@ const EN = {
     orphanedBadge: 'Interrupted',
     orphanedHint: reason => (reason ? `Session interrupted (${reason}) — click Recover to resume` : 'Session interrupted — click Recover to resume'),
     recover: 'Recover',
-    recoveredAck: 'Recovery queued'
+    recoveredAck: 'Recovery queued',
+    empty: 'No teammates in this room yet',
+    emptyHint: 'Members show up here the moment @coordinator spawns a teammate for this scope. If you just started the swarm, give it a second and it will appear.',
+    windowed: (shown, total) => `Showing ${shown} of ${total} members`,
+    showMore: n => `Show ${n} more`,
+    showAll: 'Show all'
   },
   attachments: {
     image: 'Image',
@@ -468,7 +519,31 @@ const AR = {
     closed: 'مغلق',
     cancelled: 'ملغى',
     unread: n => `${n} غير مقروء`,
-    offline: 'غير متصل'
+    offline: 'غير متصل',
+    connecting: 'جارٍ الاتصال بالسرب…',
+    connectingHint: 'بانتظار أول حزمة حالة',
+    loadErrorTitle: 'حالة السرب غير متاحة',
+    retry: 'إعادة المحاولة',
+    open: 'فتح'
+  },
+  transport: {
+    label: 'القناة الحيّة',
+    ws: 'ws',
+    sse: 'sse',
+    poll: 'poll',
+    wsTitle: 'اتصال مباشر عبر WebSocket — التحديثات تصل فوراً',
+    sseTitle: 'بديل SSE — الاتصال المباشر متوقف والأحداث تُبثّ عبر HTTP',
+    pollTitle: 'بديل الاستطلاع — تُحدَّث الحالة كل بضع ثوانٍ'
+  },
+  notice: {
+    versionTitle: 'تعارض في الإصدار',
+    apiLine: (got, want) => `واجهة البوابة ${got} واللوحة تتوقع ${want}`,
+    pluginLine: (got, want) => `الإضافة ${got} واللوحة ${want}`,
+    partialLine: 'أجابت البوابة دون عقد الحالة v3 (الأعداد وقائمة الأعضاء والحالة)',
+    versionFix: 'أعد تشغيل بوابة Hermes ثم افتح هذه المحادثة مجدداً ليتطابق الشقّان. تبقى العروض للقراءة فقط حتى ذلك الحين.',
+    versionPill: (got, want) => `${got}≠${want}`,
+    versionBandTitle: (got, want) =>
+      `واجهة الحالة ${got} لا تطابق ${want} في اللوحة. أعد تشغيل البوابة أو ثبّت الإضافة مجدداً.`
   },
   common: {
     assistant: 'المساعد'
@@ -493,6 +568,28 @@ const AR = {
     exportHint: 'تصدير حزمة السرب (JSON)',
     close: 'إغلاق لوحة السرب',
     resize: 'تغيير ارتفاع لوحة السرب'
+  },
+  capacity: {
+    label: 'السعة',
+    configured: 'مُهيّأة',
+    unconfigured: 'غير مُهيّأة',
+    active: 'نشط',
+    activeTitle: 'الجلسات النشطة من السقف المُهيّأ',
+    queued: 'في الانتظار',
+    queuedTitle: 'طلبات تنتظر خانة نشطة',
+    parked: 'موقوفة',
+    parkedTitle: 'جلسات موقوفة يستطيع المضيف استعادتها',
+    decode: 'فك',
+    decodeTitle: 'خانات الفك المتوازي كما يبلّغها المضيف',
+    context: 'السياق',
+    contextTitle: 'حد السياق لكل وكيل في الملف النشط',
+    latency: 'الاستجابة',
+    latencyTitle: 'فئة الاستجابة من المضيف: طبيعية أو متدهورة',
+    waitP95: 'انتظار p95',
+    waitP95Title: 'الشريحة المئوية 95 لانتظار الطابور',
+    notReported: 'غير مُبلّغ من المضيف',
+    profile: 'الملف',
+    profileTitle: profile => `ملف المحرك النشط: ${profile}`
   },
   tab: { overview: 'نظرة عامة', board: 'اللوحة', members: 'الأعضاء', files: 'الملفات', graph: 'الرسم' },
   scope: {
@@ -589,7 +686,12 @@ const AR = {
     orphanedBadge: 'متوقف فجأة',
     orphanedHint: reason => (reason ? `انقطعت الجلسة (${reason}) — اضغط استعادة للمتابعة` : 'انقطعت الجلسة — اضغط استعادة للمتابعة'),
     recover: 'استعادة',
-    recoveredAck: 'تم إرسال طلب الاستعادة'
+    recoveredAck: 'تم إرسال طلب الاستعادة',
+    empty: 'لا يوجد أعضاء في هذه الغرفة بعد',
+    emptyHint: 'يظهر الأعضاء هنا بمجرد أن يُنشئ @coordinator عضواً لهذا النطاق. إن كنت قد بدأت السرب للتوّ فامنحه لحظة.',
+    windowed: (shown, total) => `يُعرض ${shown} من ${total} عضواً`,
+    showMore: n => `إظهار ${n} أخرى`,
+    showAll: 'إظهار الكل'
   },
   attachments: {
     image: 'صورة',

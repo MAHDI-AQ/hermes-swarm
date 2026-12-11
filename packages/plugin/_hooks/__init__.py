@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import activity, config, db_conn, db_queries, facade, session_maps, state, telemetry_store
+from . import activity, config, db_conn, db_queries, facade, logs, session_maps, state, telemetry_store
 
 RUNTIME_SUBMODULES = (
     state,
@@ -13,6 +13,14 @@ RUNTIME_SUBMODULES = (
     db_queries,
     telemetry_store,
 )
+
+# OPS-02: every plugin record carries swarm_scope/swarm_session/swarm_swarm. The filter
+# only adds attributes — the host still owns handlers, rotation, and redaction.
+try:
+    logs.install_correlation_filter()
+except Exception:
+    pass
+
 __all__ = [
     "RUNTIME_SUBMODULES",
     "activity",
@@ -20,6 +28,7 @@ __all__ = [
     "db_conn",
     "db_queries",
     "facade",
+    "logs",
     "session_maps",
     "state",
     "telemetry_store",

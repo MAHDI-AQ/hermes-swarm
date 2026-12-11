@@ -283,11 +283,56 @@ check('SwarmActionButton renders Swarm pill when no open swarm exists',
 )
 
 // 2. rich v7.1 Persistent-Teammates state fixture
-const makeState = (scopeId, { allRetired = false, needsYou = true, closed = false, internalOnly = false } = {}) => {
+const capacityFixture = {
+  profile: 'depth',
+  configured: true,
+  active: 2,
+  active_sessions: 6,
+  decode_slots: 4,
+  context_limit: 200000,
+  tps_class: 'nominal-range',
+  parked: 0,
+  queued: 1,
+  queued_by_context: { '<=limit': 1, '>limit': 0, unspecified: 0 },
+  queued_by_class: { control: 0, verify: 0, lead: 0, worker: 1, helper: 0 },
+  latency_class: 'nominal',
+  degraded_latency_factor: 2,
+  used_by_class: { control: 1, verify: 0, lead: 0, worker: 1, helper: 0 },
+  preemptions: 0,
+  wait_p95: 0.42,
+  reservations: { control: 1, verify: 1, lead: 1, elastic: 3 },
+  restore_latency_s: 2,
+  total: 3,
+  retired: 0,
+  leases: 2,
+  deadlocks: 0,
+  leases_expired: 0,
+  unparks: 0,
+  draining: false,
+  pending_profile: null
+}
+
+const makeState = (scopeId, { allRetired = false, needsYou = true, closed = false, internalOnly = false, capacityUnconfigured = false } = {}) => {
   const effectiveNeedsYou = !closed && !internalOnly && needsYou
   return {
     ok: true,
     v: 3,
+    capacity: capacityUnconfigured
+      ? {
+          ...capacityFixture,
+          profile: '',
+          configured: false,
+          active: 0,
+          active_sessions: 0,
+          decode_slots: 0,
+          context_limit: 0,
+          tps_class: '',
+          parked: 0,
+          queued: 0,
+          latency_class: 'nominal',
+          wait_p95: 0
+        }
+      : capacityFixture,
     root_swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
     swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
     active_scope: {
@@ -671,6 +716,40 @@ const expandedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check('auto-selects scope_id=all when no single scope chosen', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=all')), recordedRestCalls.join(', '))
 check('expanded draws the panel', expandedOverview.includes('hsw-panel'))
 check('panel has ALL 5 Antigravity tabs', ['Overview', 'Board', 'Members', 'Files', 'Graph'].every(x => expandedOverview.includes(x)))
+const capField = field => {
+  const m = expandedOverview.match(
+    new RegExp(`data-cap-field="${field}"[^>]*>[\\s\\S]*?<span class="hsw-cap-v[^"]*">([^<]*)</span>`)
+  )
+  return m ? m[1] : ''
+}
+check(
+  'Capacity strip renders configured host capacity (state · active · queued · parked)',
+  expandedOverview.includes('hsw-cap-strip') &&
+    expandedOverview.includes('data-capacity-state="configured"') &&
+    capField('state') === 'configured' &&
+    capField('active') === '2/6' &&
+    capField('queued') === '1' &&
+    capField('parked') === '0'
+)
+check(
+  'Capacity strip reads decode slots, context limit, latency class & wait p95 from the payload',
+  capField('decode_slots') === '4' &&
+    capField('context_limit') === '200k' &&
+    capField('latency_class') === 'nominal' &&
+    capField('wait_p95') === '420ms'
+)
+check(
+  'Header shows the active engine profile badge from capacity.profile',
+  expandedOverview.includes('hsw-cap-profile') && expandedOverview.includes('data-cap-profile="depth"')
+)
+
+stateOpts = { capacityUnconfigured: true }
+const expandedNoCapacity = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'Capacity strip and profile badge hide when capacity is unconfigured',
+  !expandedNoCapacity.includes('hsw-cap-strip') && !expandedNoCapacity.includes('hsw-cap-profile')
+)
+stateOpts = {}
 check(
   'panel drops legacy Agents/Steps/Inbox/Claims tabs',
   !expandedOverview.includes('>Agents<') &&
@@ -2226,6 +2305,148 @@ check(
     !approvalHtml.includes('<img') &&
     approvalHtml.includes('&lt;script&gt;')
 )
+
+// ── v25 UI-06 / UI-07 / UI-03 regression guards ─────────────────────────────
+// UI-06: older transcript pages now obey the same 1200-item ceiling as live merges.
+const { mergeTranscriptData } = mod
+let olderLane = { ok: true, items: [], head: 0, oldest_id: 0, has_more_older: true }
+for (let page = 0; page < 20; page++) {
+  const base = 3000 - page * 100
+  const items = Array.from({ length: 100 }, (_, i) => ({
+    id: base - i,
+    role: 'assistant',
+    content: `older page ${page} item ${i}`
+  }))
+  olderLane = mergeTranscriptData(olderLane, { ok: true, items, has_more_older: true }, '', { isOlderPage: true })
+}
+check(
+  'UI-06 20 older pages of 100 items stay at the 1200-item hard cap (newest side trimmed)',
+  olderLane.items.length === 1200 && olderLane.items[0].id === 1001 && olderLane.items[1199].id === 2200,
+  `len=${olderLane.items.length} first=${olderLane.items[0] && olderLane.items[0].id} last=${olderLane.items[1199] && olderLane.items[1199].id}`
+)
+check(
+  'UI-06 trimming older pages never rewinds the lane head',
+  olderLane.head === 3000,
+  String(olderLane.head)
+)
+let liveLane = { ok: true, items: [], head: 0 }
+for (let page = 0; page < 15; page++) {
+  liveLane = mergeTranscriptData(liveLane, {
+    ok: true,
+    items: Array.from({ length: 100 }, (_, i) => ({ id: page * 100 + i + 1, role: 'assistant', content: 'live' }))
+  }, '', { isIncremental: true })
+}
+check(
+  'UI-06 live merges keep the newest 1200 items (tail preserved, head at latest id)',
+  liveLane.items.length === 1200 && liveLane.items[1199].id === 1500,
+  `len=${liveLane.items.length} last=${liveLane.items[1199] && liveLane.items[1199].id}`
+)
+
+// UI-06: the member grid mounts a bounded window instead of one card per member.
+const bigRosterState = makeState('all')
+bigRosterState.members = Array.from({ length: 200 }, (_, i) => ({
+  ...makeState('all').members[0],
+  session: `bulk-${i}`,
+  name: `bulk-${i}`,
+  role: `bulk-${i}`,
+  scope_id: '',
+  scope_label: '',
+  pod_label: 'Bulk Pod',
+  display_state: 'working',
+  state: 'working',
+  triage_tier: 'active',
+  is_lead: i === 0,
+  last_seen_s: i
+}))
+const prevBulkHandler = queryHandler
+queryHandler = () => ({ data: bigRosterState, isError: false })
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
+const bigRosterHtml = renderToStaticMarkup(h(surface, { ctx }))
+const bigRosterCards = (bigRosterHtml.match(/hsw-member-card/g) || []).length
+const bigRosterMatrix = (bigRosterHtml.match(/hsw-matrix-cell/g) || []).length
+check(
+  'UI-06 200-member roster mounts a 120-cell window with an explicit Show more control',
+  bigRosterCards === 120 &&
+    bigRosterMatrix === 120 &&
+    bigRosterHtml.includes('data-window-more="1"') &&
+    bigRosterHtml.includes('Showing 120 of 200 members') &&
+    bigRosterHtml.includes('Show 80 more'),
+  `cards=${bigRosterCards} cells=${bigRosterMatrix} more=${bigRosterHtml.includes('data-window-more="1"')} label=${bigRosterHtml.includes('Showing 120 of 200 members')} btn=${bigRosterHtml.includes('Show 80 more')}`
+)
+
+// UI-07: a zero-member room explains itself instead of rendering a blank pane.
+const emptyRosterState = makeState('all')
+emptyRosterState.members = []
+queryHandler = () => ({ data: emptyRosterState, isError: false })
+const emptyRosterHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'UI-07 zero-member room renders the members.empty blank state (EN)',
+  emptyRosterHtml.includes('data-members-empty="1"') &&
+    emptyRosterHtml.includes('No teammates in this room yet') &&
+    emptyRosterHtml.includes('@coordinator spawns a teammate')
+)
+
+// UI-07: API contract skew is announced, and read-only tabs keep rendering.
+const skewedState = {
+  ok: true,
+  v: 99,
+  viewer: { session: 'rt-this-chat' },
+  status: {},
+  counts: {},
+  members: [{ session: 'a', name: 'a' }]
+}
+queryHandler = () => ({ data: skewedState, isError: false })
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const skewedHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'UI-07 a v:99 gateway renders a version-mismatch banner naming both versions (no blank render)',
+  skewedHtml.includes('data-version-skew="99"') &&
+    skewedHtml.includes('data-version-expected="3"') &&
+    skewedHtml.includes('hsw-version-banner') &&
+    skewedHtml.includes('gateway API v99, this cockpit expects v3') &&
+    skewedHtml.includes('Restart the Hermes gateway') &&
+    skewedHtml.includes('hsw-band') &&
+    skewedHtml.length > 200,
+  `bytes=${skewedHtml.length}`
+)
+
+const v3State = makeState('all')
+queryHandler = () => ({ data: v3State, isError: false })
+const v3Html = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'UI-07 a matching v:3 payload renders no version banner',
+  !v3Html.includes('hsw-version-banner') && !v3Html.includes('data-version-skew')
+)
+
+// UI-03: first-load failure and in-flight load are visible, and a no-room session stays silent.
+queryHandler = () => ({ data: undefined, isError: true, isLoading: false, error: new Error('gateway unreachable') })
+const firstLoadErrorHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'UI-03 first-load /state failure renders a visible error chip with the server text and Retry',
+  firstLoadErrorHtml.includes('data-hsw-standby="error"') &&
+    firstLoadErrorHtml.includes('Swarm state unavailable') &&
+    firstLoadErrorHtml.includes('gateway unreachable') &&
+    firstLoadErrorHtml.includes('data-band-retry="1"') &&
+    firstLoadErrorHtml.includes('Retry') &&
+    firstLoadErrorHtml.length > 100,
+  `bytes=${firstLoadErrorHtml.length}`
+)
+
+queryHandler = () => ({ data: undefined, isLoading: true, isError: false })
+const firstLoadPendingHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'UI-03 in-flight first load renders a connecting chip instead of 0 bytes',
+  firstLoadPendingHtml.includes('data-hsw-standby="loading"') &&
+    firstLoadPendingHtml.includes('Connecting to swarm') &&
+    firstLoadPendingHtml.includes('data-transport'),
+  `bytes=${firstLoadPendingHtml.length}`
+)
+
+queryHandler = () => ({ data: { ok: false, error: 'no swarm room in this session yet' }, isError: false })
+const noRoomHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('UI-03 a resolved no-room session still renders nothing at all', noRoomHtml === '', JSON.stringify(noRoomHtml).slice(0, 120))
+
+queryHandler = prevBulkHandler
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

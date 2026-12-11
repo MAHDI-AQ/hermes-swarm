@@ -1,0 +1,149 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "cross-platform",
+  "commit": "3857258",
+  "domain": "OS",
+  "findings": [
+    {
+      "question_id": "OS-01",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Windows path spellings normalise consistently, but a junctioned worktree root turns every lane write into a false 'worktree-isolated' block",
+      "evidence": {
+        "kind": "command",
+        "detail": "Matrix over the path layer and the real pre_tool_call gate (CPython 3.11.15, Windows 11, LongPathsEnabled=1). path_utils: native/forward/upper/mixed-separator/\\\\?\\/verbatim-forward/MSYS /c//dot-segment spellings of one file collapse to a single norm_case_key; is_within_root is case-insensitive on the same root and rejects a sibling-prefix dir, a '..' escape, an empty path and an embedded NUL; cross-root UNC vs drive is False; ADS 'file:evil', '::$DATA' and trailing dot/space are flagged, plain paths are not. Real fixtures: 301-char path writes and reads back (no truncation, norm keeps full length); a .venv/node_modules junction inside a worktree is exempt while a junction into HERMES_HOME is refused; writes into a worktree 'dist' junction that points outside the worktree are blocked while src writes are allowed; a 284-char path and an Arabic-named file are allowed inside the worktree and blocked outside, through native, forward-slash, verbatim and MSYS spellings. The failure: when the assigned worktree path is itself an NTFS junction (mklink /J wt_junction wt_real), write_file to <junction>/src/a.py is refused as worktree-isolated while the identical file at <real>/src/a.py is allowed. primary_gates._is_target_in_dirs rejects any target with a reparse/symlink ancestor before comparing resolved variants, so a legitimately junctioned checkout or a project under a redirected parent cannot be edited at all.",
+        "file_line": "packages/plugin/_guard/primary_gates.py:857-862",
+        "command": "python probe: path_utils normalisation/containment + real _on_pre_tool_call write_file gate with a mklink /J worktree root (CPython 3.11.15, Windows 11)",
+        "repro": "mklink /J <tmp>/wt_junction <tmp>/wt_real; roster_upsert(worktree_path=<tmp>/wt_junction, allowed_paths=['src/**']); _on_pre_tool_call('write_file', {'path': '<tmp>/wt_junction/src/a.py'}) -> block; the same file via <tmp>/wt_real/src/a.py -> None (allow).",
+        "output": "via_junction=block 'Worker is worktree-isolated'; via_real=allow; outside=block; mklink_rc=0; long_inside(284)=allow, long_outside=block, unicode=allow, junction-escape writes=block, .venv junction exemption=allow"
+      },
+      "impact": "A project or worktree that lives below an NTFS junction (redirected profile folder, D: -> C: mapping, OneDrive-style redirection) is unusable: every edit is refused with a message that blames worktree isolation instead of the reparse point.",
+      "fix": "In _is_target_in_dirs, build the resolved variants first and only reject the reparse ancestor when no variant resolves inside the assigned dirs; or skip an ancestor whose realpath is inside worktree_root/project_root.",
+      "test": "Gate test with a real mklink /J worktree root: write through the junction spelling must be allowed while a junction escaping the worktree stays blocked.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-02",
+      "verdict": "UNVERIFIED",
+      "severity": "P1",
+      "title": "macOS case-insensitive APFS and TCC-protected paths are unmeasured; claim and glob keys are case-sensitive on every POSIX host",
+      "evidence": {
+        "kind": "reasoning",
+        "detail": "No macOS host was available to this audit (Windows 11 + WSL2 Ubuntu only), so every macOS row stays UNVERIFIED rather than PASS. Static evidence gathered on this checkout: (1) .github/workflows/ci.yml defines ubuntu-latest/macos-latest/windows-latest on Python 3.11, but docs/SUPPORT-MATRIX.md:110-114 records no CI run, so no macOS result exists in the tree; (2) store_schema.normalize_claim_item uses os.path.normcase, which is identity on POSIX (measured on Linux), so on a default case-insensitive APFS volume 'src/Auth.py' and 'src/auth.py' become different claim keys and an overlap between two lanes is not detected; (3) capability.match_path_glob is called with case_insensitive=(os.name=='nt'), so allowed-path globs are case-sensitive on macOS even though the filesystem is not; (4) positive signal: primary_gates.py:713 already allow-lists the /var/folders -> /private/var symlink for temp paths, which is macOS-specific. TCC-protected directories (Desktop/Documents/Downloads) were not exercised: the expected failure is a bare PermissionError from the store or a worktree, and no code path names the OS privacy setting.",
+        "file_line": "packages/plugin/store_schema.py:330-335",
+        "repro": "Needs a macOS runner: create src/Auth.py, claim 'src/Auth.py' from lane A, then claim 'src/auth.py' from lane B and assert the second claim is refused; repeat for a write through the differently-cased path.",
+        "command": "no macOS runner available (Windows 11 + WSL2 only); static read of claim/glob normalisation and CI matrix"
+      },
+      "impact": "On macOS two lanes can hold 'the same' file under different casing and write it concurrently, and a lane can be denied a path it legitimately owns; neither is detectable on the Windows/Linux matrix.",
+      "fix": "Key claims and glob matches with a filesystem-aware case fold (probe the volume, e.g. compare st_ino of two casings, or fold on darwin) instead of os.name.",
+      "test": "macOS CI job: case-collision claim test plus a TCC-denied directory test asserting a typed, actionable refusal.",
+      "confidence": "medium"
+    },
+    {
+      "question_id": "OS-03",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Read-only home fails with a raw traceback and a fail-open hook, and a symlinked worktree root blocks every write on Linux",
+      "evidence": {
+        "kind": "command",
+        "detail": "Measured in WSL2 Ubuntu (Python 3.14.4) as a non-root user. (a) Read-only home: with HERMES_HOME on a 0555 directory, mkdir/write raise PermissionError and sqlite3.connect raises OperationalError 'unable to open database file'; scaling the same home to an existing 0444 database raises sqlite3.OperationalError 'attempt to write a readonly database' from both connect and scope_open. (b) Installer: scripts/install.py --hermes-home <0555-parent>/home exits 1 with a raw PermissionError traceback from copy_tree (dst.parent.mkdir), not an actionable message. (c) Hooks: pre_tool_call catches every exception and returns None (fail-open), so with an unwritable store the swarm silently degrades to no gating instead of reporting the store failure. (d) Symlinked worktree root: roster worktree_path=/tmp/x/wt_link (symlink -> wt_real); write_file to wt_link/src/a.py is refused ('Worker is worktree-isolated') while wt_real/src/a.py is allowed. (e) Permissions: the store is created 0644 inside a 0755 directory (umask 022), and temp roots are discovered correctly (/tmp plus TMPDIR when set).",
+        "file_line": "scripts/install.py:674-675",
+        "command": "WSL2 Ubuntu probe as uid 1000: install.copy_tree into a 0555 home, bus.connect/scope_open on a 0444 store, gate with a symlinked worktree root",
+        "repro": "chmod 555 <hermes_home>; run scripts/install.py --hermes-home <hermes_home> -> traceback, rc 1. Separately: ln -s wt_real wt_link; roster worktree_path=wt_link; write_file wt_link/src/a.py -> block, wt_real/src/a.py -> allow.",
+        "output": "readonly_home: PermissionError [Errno 13] ... /home/x; sqlite: OperationalError unable to open database file; readonly db write: OperationalError attempt to write a readonly database; install rc=1 with PermissionError traceback; via_symlink=block, via_real=allow; db mode 0o644, dir 0o755"
+      },
+      "impact": "Linux users on immutable/read-only or sandboxed homes (NixOS, container images, corporate policy) get a traceback from install and, if the store becomes unwritable later, a swarm whose gates silently stop enforcing; users whose workspace is a symlink cannot edit anything in their lane.",
+      "fix": "Detect a non-writable home/store up front and exit with a named remedy (and never fail open on a store error while a scope is armed); resolve the target path through realpath before the reparse-ancestor test so a symlinked worktree root matches its own real path.",
+      "test": "Linux CI: install into a 0555 home asserts a typed error and rc!=0; gate test with a symlinked worktree root asserts the write is allowed.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-04",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "A UTF-8 BOM before the first `plugins:` key makes install append a second plugins block and silently drop other enabled plugins",
+      "evidence": {
+        "kind": "command",
+        "detail": "install.patch_config reads config.yaml with encoding='utf-8' (BOM kept as U+FEFF) and install._blocks matches '^plugins:' with re.match. When the file starts with EF BB BF directly followed by 'plugins:', the first-line match fails, _ensure_plugins_structure appends a fresh 'plugins:/enabled:/disabled:' block at the end and enables hermes-swarm there. The file then contains two top-level `plugins:` mappings; patch_config validates it with yaml.safe_load, which accepts duplicate keys last-wins and reports success. Effective result measured on a config that enabled other-plugin: effective_enabled=['hermes-swarm'] - other-plugin is gone. The same run preserves the BOM on disk and reports '(backup config.yaml.bak-hermes-swarm)'; a loader that rejects duplicate keys (ruamel round-trip) would fail to load the whole config instead. Newline handling: a CRLF file survives as CRLF (14 CRLF, 0 LF) but an LF-only file is rewritten entirely as CRLF on Windows (9 CRLF, 0 LF), i.e. the write is a whole-file EOL normalisation. The repo ships no .sh/.ps1 entrypoints (208 .py files, zero shell scripts), and CPython accepts CRLF source, so an EOL-only change cannot break an entrypoint; CRLF alone, BOM'd plugin.yaml and BOM'd SKILL.md frontmatter all parse and version-detect fine (24.0.0), so the defect is specific to a BOM in front of the first key install edits.",
+        "file_line": "scripts/install.py:398-438",
+        "command": "python probe: install.enable_plugin/patch_config over LF, CRLF, BOM and BOM+CRLF config fixtures; plugin.yaml/SKILL.md frontmatter versions",
+        "repro": "printf '\\xef\\xbb\\xbfplugins:\\n  enabled:\\n    - other-plugin\\n' > <home>/config.yaml; python -c \"import install; install.patch_config(Path('<home>'), True, False)\"; then read plugins.enabled - it contains only hermes-swarm and the file holds two `plugins:` mappings.",
+        "output": "bom_first_byte: blocks=2 file-level, effective_enabled=['hermes-swarm'], other_kept=False, swarm_added=True, parses=True, exit 0; patch_config_bom_crlf: has_bom_bytes=True, crlf=14; lf_input_on_windows: crlf=9 lf_only=0"
+      },
+      "impact": "Windows editors and PowerShell commonly write UTF-8 with BOM; after such an edit the installer reports success while every other plugin the user had enabled stops loading (or, with a strict YAML loader, the whole config fails to parse).",
+      "fix": "Read config with utf-8-sig (and write back with the same BOM/EOL it had), or strip a leading U+FEFF before block matching; refuse to write when a top-level key would be duplicated.",
+      "test": "Fixture config with BOM + CRLF + a second enabled plugin: enable must keep one plugins block, preserve other-plugin and the BOM, and --verify must pass.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-05",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Tree-kill works when handed a PID, but nothing registers lane processes, so cancel/shutdown kill nothing; detached children survive and are reported as success",
+      "evidence": {
+        "kind": "command",
+        "detail": "Primitive (Windows 11): a registered parent with a grandchild is killed by taskkill /T (/F after the grace pass); both PIDs are dead afterwards; os.getpid() and os.getppid() are refused as protected; a dead PID returns ok/already_dead; dead PIDs are pruned from the lane registry. Primitive (WSL2 Linux): killpg+SIGKILL kills a bash parent and its backgrounded sleep child in one call; a child that traps SIGTERM is escalated (escalated=true, survivors=[]); self is refused. Gap 1 - no production registration: the only callers of register_lane_process are tests; cancel_steer only consumes lane_process_pids/kill_lane_processes (cancel_steer.py:541,595,708,951), so every cancel/close/shutdown report is attempted=0 and lane_cancel_status returns lane_pids={} / safe_to_delete=true even while a child shell is alive. Gap 2 - detached children: a process started through `cmd /c start '' /b python child.py` is not in the taskkill tree; after kill_process_tree on the launcher the detached child is still alive while the result says ok=true, survivors=[] (it also carries a stale non-fatal taskkill stderr string). Consequence: worktree deletion is allowed under a live child (the retain-on-survivor rule never fires), which is the exact case the module documents as unsafe.",
+        "file_line": "packages/plugin/_runner/proc_tree.py:110-130",
+        "command": "python probes: proc_tree.kill_process_tree / kill_lane_processes on Windows and WSL2, plus a caller scan for register_lane_process",
+        "repro": "Windows: start `cmd /c start '' /b python -c \"import os,time;open(r'<tmp>/d.pid','w').write(str(os.getpid()));time.sleep(120)\"`, then kill_process_tree(launcher_pid) -> result ok=True survivors=[], detached pid still alive. Wiring: grep register_lane_process packages/plugin --include=*.py shows no non-test caller.",
+        "output": "tree: ok=True method=taskkill escalated=True survivors=[] after=[dead, dead]; detached: ok=True survivors=[] detached_survived=True; linux: ok=True method=killpg+sigkill grandchild dead; sigterm-ignorer escalated=True"
+      },
+      "impact": "Cancelling or closing a swarm leaves the teammate's shells, servers and browsers running on both Windows and POSIX, and the worktree is deleted underneath them, so a cancelled lane can keep writing into a path that has been repurposed.",
+      "fix": "Register every PID a lane starts (terminal/browser_exec wrappers, child_turn spawn) and treat an empty registry for an active lane as unknown rather than safe; kill by job object (Windows) or by scanning descendants plus process group, and report a detached survivor instead of ok=true.",
+      "test": "Cancel a lane that runs `sleep`/a local server: assert lane_cancel_status.lane_pids is non-empty, survivors are reported, and safe_to_delete is false until the process is gone; repeat with a `start`-detached child.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Locked-file upgrade preserves siblings and the locked file, records partial_locked and retries cleanly; POSIX replaces atomically",
+      "evidence": {
+        "kind": "command",
+        "detail": "Windows 11, real handle on one installed file: copy_tree stages the new tree, the directory swap fails, the per-file fallback records locked=['a.txt'], leaves a.txt at v1, updates b.txt and sub/c.txt to v2, keeps obsolete.txt (pruning is skipped when anything is locked), leaves no *.new-<pid> files, and writes .install-manifest.json with partial_locked=['a.txt']. Re-running after the handle is released swaps cleanly: locked=[], a.txt=v2, obsolete.txt pruned, manifest has no partial_locked, all hashes match the source, no staging/old directories remain. os.replace onto an open file raises WinError 5 and renaming a directory with an open file raises WinError 5, which is exactly the branch the fallback handles; a 0444 file is removed by _rmtree_safe (attribute cleared). POSIX (WSL2): os.replace over an open file succeeds, so an upgrade never reports a lock; a tree the user cannot chmod is returned as a locked list instead of raising, and SQLite uses busy_timeout=15000 (bounded retry) with WAL. Residual (not part of the verdict): install.py/uninstall.py take no cross-process lock (the only O_EXCL lockfile in the tree is the git repo lock), so two concurrent installs can interleave per-file replaces; and on POSIX a permission-denied path is reported as 'locked', which sends the user after the wrong cause.",
+        "file_line": "scripts/install.py:648-770",
+        "command": "python probes: install.copy_tree with a real open handle then retry, _rmtree_safe on a 0444 file, os.replace over an open file on both OSes",
+        "repro": "Open <dst>/a.txt for reading, run install.copy_tree(src, dst, False, version='1.2.3'): returns ['a.txt'], siblings updated, obsolete kept, manifest partial_locked=['a.txt']; close the handle and re-run: returns [], obsolete pruned, hashes match."
+      },
+      "impact": "A live Hermes session holding an installed file open cannot corrupt an upgrade: the locked file stays usable, everything else lands, and the receipt names the file. Concurrent installs by two users/terminals remain unserialised.",
+      "fix": "Add an installer-wide lockfile (O_EXCL + bounded wait) around patch_config+copy_tree; on POSIX distinguish EACCES from EBUSY in the locked report.",
+      "test": "Concurrent-install test (two processes, same home) asserting one waits or fails cleanly with a mixed tree impossible; POSIX EACCES test asserting the message says permission, not lock.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-07",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "cmd/PowerShell verbs and aliases (rd, move, copy, md, attrib, ri, mi, sc) are not classified mutating, so Windows lanes escape the confinement that blocks the POSIX spelling",
+      "evidence": {
+        "kind": "command",
+        "detail": "Real pre_tool_call verdicts for a worktree-clamped coder, every command writing outside its worktree: rm -f <proj>/src/a.py -> block, del /f /q -> block, Remove-Item -> block, but rd /s /q <proj>/src -> ALLOW, move -> ALLOW, copy -> ALLOW, md -> ALLOW, attrib -> ALLOW, PS aliases ri/mi/sc -> ALLOW. Same differential for a read-only verifier: rmdir /s /q -> block while rd /s /q -> allow; Remove-Item -> block while ri -> allow; Set-Content -> block while sc -> allow; move-item -> block while mi -> allow. Cause: _MUTATING_SHELL_PATTERNS lists rm|del|erase|rmdir|mkdir|mv|cp|tee|touch|chmod|chown|truncate|dd and the long-form PowerShell cmdlets, but not the cmd.exe builtins/aliases (rd, ren, move, copy, md, attrib, icacls) nor the PowerShell aliases (ri, ni, mi, ci, sc, del for Remove-Item); a non-mutating classification exits before any worktree/role/claim check (pre_tool.py:2080-2084). What does work: PowerShell -EncodedCommand / -e / pwsh -EncodedCommand payloads are decoded and blocked (true for UTF-16LE), bash/zsh spellings (rm, mv, cp, mkdir, sed -i, chmod, truncate, print >, noglob rm) are classified, and Windows-path spellings of a read-only command (cat 'C:\\...\\a.py', type, git -C) are not falsely blocked; the same path in native/forward/upper/verbatim/MSYS spellings produced identical verdicts.",
+        "file_line": "packages/plugin/_guard/shell_lex.py:28-37",
+        "command": "python probe: real _on_pre_tool_call terminal verdicts for POSIX, cmd and PowerShell spellings of the same delete/move/copy/mkdir",
+        "repro": "roster a coder with worktree_path=<wt>, allowed_paths=['src/**']; _on_pre_tool_call('terminal', {'command': 'rm -rf <proj>/src'}) -> block; the same operation as 'rd /s /q <proj>/src' or \"mi '<proj>/src/a.py' '<home>/x.py'\" -> None (allow).",
+        "output": "delete_tree_posix=block, delete_tree_cmd(rmdir)=block, delete_tree_cmd_alias(rd)=allow; move_posix=block, move_cmd=allow, move_ps_alias(mi)=allow; copy_posix=block, copy_cmd=allow; mkdir_posix=block, md=allow; chmod=block, attrib=allow; ps-encoded=block"
+      },
+      "impact": "On Windows a lane can delete, move or copy files outside its worktree and a verifier can mutate files it is supposed to judge, simply by using the shell dialect the user's OS defaults to; the identical intent in POSIX spelling is refused.",
+      "fix": "Classify by resolved verb: add cmd builtins/aliases (rd, ren, move, copy, md, attrib, icacls, robocopy) and the PowerShell alias set, and resolve aliases through Get-Alias semantics or refuse unmodelled verbs for confined/read-only roles.",
+      "test": "Table-driven gate test asserting the POSIX, cmd and PowerShell spellings of delete/move/copy/mkdir receive the same verdict for a worktree-clamped coder and a read-only verifier.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-08",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Timestamps are stored as epoch seconds and rendered in local time by Intl; display strings are never parsed back",
+      "evidence": {
+        "kind": "command",
+        "detail": "Node 26 with TZ=UTC vs Asia/Riyadh on packages/desktop/src/02-formatters.js: one epoch value renders '10:46 AM' under UTC and '1:46 PM' under Riyadh (clockOf uses Intl.DateTimeFormat with no timeZone, so the user's zone is used); epoch seconds and epoch milliseconds both resolve; clockOf(0), clockOf('not-a-date') and clockOf('2026-12-11T14:00:00+03:00') all return '' rather than a bogus/1970 time - the formatter never parses a display string. Storage is numeric: bus/board rows use time.time() floats and ordering is 'ORDER BY ts/_ts' on those floats (claims, campaigns, scopes), so locale never affects ordering; board 'generated_at' is datetime.now().astimezone().isoformat() with an explicit offset and is not consumed by the cockpit. Numbers/currency use Intl.NumberFormat(undefined) (host locale): 1234 -> '1,234', 1234567 -> '1.235M', money is hard-coded '$'; with an explicit ar-SA locale the same value would render '١٬٢٣٤٬٥٦٧'. So an Arabic cockpit on an en-US host shows Latin digits and separators - consistent and parseable, but not localised to the UI language.",
+        "file_line": "packages/desktop/src/02-formatters.js:36-44",
+        "command": "node probe of packages/desktop/src/02-formatters.js under TZ=UTC vs Asia/Riyadh, plus a python check of timestamp storage",
+        "output": "UTC: clock_epoch_seconds=10:46 AM; Riyadh: 1:46 PM; clock_zero='', clock_bad_input='', clock_iso_local=''; num_1234=1,234; num_1234567=1.235M; intl_ar_sa=١٬٢٣٤٬٥٦٧"
+      },
+      "impact": "No off-UTC or locale defect in storage or display. Minor polish: the cockpit's number/date formatting follows the OS locale rather than the app's Arabic UI, so digits and separators can look English inside an RTL Arabic board.",
+      "fix": "Pass the cockpit's active locale (or an explicit numberingSystem) to Intl.NumberFormat/DateTimeFormat instead of undefined.",
+      "test": "Desktop test rendering an Arabic locale with an en-US host locale, asserting the expected digit set and separators.",
+      "confidence": "high"
+    }
+  ]
+}

@@ -1,0 +1,116 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "marketplace",
+  "commit": "3857258",
+  "domain": "MKT",
+  "findings": [
+    {
+      "question_id": "MKT-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "README cold-start installs into an empty home in ~1s and --verify exits 0",
+      "evidence": {
+        "kind": "command",
+        "detail": "Frozen export of 3857258 (309 tracked files) audited from a clean directory. Followed README.md:75-104 verbatim with PyYAML present: install.py --dry-run rc 0 (printed plugin, desktop, both skills and config targets), install rc 0 in 1s (141 plugin + 2 desktop + 8 skill files + config.yaml), --verify rc 0 'files=151', config.yaml contains plugins.enabled=[hermes-swarm] and allow_gateway_injection=true, both skills installed. The installer printed the documented 'Installed. Two things left' screen with the /swarm examples. All relative links in README/QUICKSTART/CONTRIBUTING/SECURITY/PRIVACY/SUPPORT-MATRIX resolve (0 missing), and the only user-specific-looking strings are the public project clone URL, not author paths. Limits: no clean OS profile and no live /swarm turn; macOS/Linux remain UNVERIFIED.",
+        "command": "python scripts/install.py --hermes-home <tmp> --dry-run; python scripts/install.py --hermes-home <tmp>; python scripts/install.py --hermes-home <tmp> --verify",
+        "output": "dry rc=0; install rc=0 elapsed=1s; verify: OK (home=<tmp>, version=24.0.0, files=151, skills=['swarm', 'swarm-cooperation'])"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "MIT license and local-only privacy, telemetry and retention claims match the code",
+      "evidence": {
+        "kind": "command",
+        "detail": "LICENSE is MIT ('Copyright (c) 2026 Hermes Swarm Contributors') and packages/plugin/plugin.yaml:5 declares license: MIT; README, PRIVACY and SECURITY agree. PRIVACY.md lists every local store, states no analytics/crash reporting/phone-home, documents retention_days (default 14, 0 = forever) and deletion steps; plugin.yaml:139-143 confirms default 14. _hooks/db_queries.py opens the host state.db with '?mode=ro'. A scan of runtime packages/plugin for requests/httpx/urllib/socket found no non-loopback endpoint: the only network code is a 0.5s loopback CDP call used to close browser tabs a scope opened, which does not transmit data off-machine. Minor residual: PRIVACY does not mention that loopback tab cleanup, but the 'nothing leaves the machine' claim is accurate.",
+        "command": "grep -rnE '(https?://|requests\\.|httpx\\.|urlopen|socket\\.socket)' packages/plugin --include='*.py' | grep -v /tests/; sed -n '55,63p' PRIVACY.md; sed -n '139,143p' packages/plugin/plugin.yaml",
+        "output": "no non-loopback URL; only urllib.request in _hooks/db_queries.py:874 opening http://127.0.0.1:<port>/json/*; retention_days default: 14; state.db opened with mode=ro"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "No live secrets, PII, personal home paths or media in tracked files or the installed tree",
+      "evidence": {
+        "kind": "command",
+        "detail": "Scanned all 309 tracked files of 3857258 and the 156-file installed tree. Credential-shaped matches are six truncated fixtures only: sk-sec...1234 (test_v20_mission_control_ade.py:119), ghp_AB...2345, AKIAIO...MPLE, xoxb-1...ghij (test_v25_security_redteam.py:788-790), and two ghp_ZY...DCBA redaction assertions (:806,:812). No .env, .pem, .key or .p12 file is tracked; no PNG/JPG/WebP/MP4 assets are tracked. The only Windows home-shaped paths are synthetic placeholders (<home>/example, <home>/v25probe) used as guard-test inputs; no real user name, internal hostname or machine path appears. Installed tree contains no tests/, __pycache__, .pyc, node_modules or source maps. Residual: the runtime package ships packages/plugin/conftest.py, a five-line pytest-root shim with no fixtures (P3 hygiene, not a secret or PII).",
+        "command": "grep -rnIE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[bap]-|BEGIN .*PRIVATE KEY)' .; find . -name '.env*' -o -name '*.pem' -o -name '*.key'; find . -type f \\( -name '*.png' -o -name '*.jpg' -o -name '*.webp' -o -name '*.mp4' \\); find <installed-home> -type d -name tests -o -name __pycache__ -o -name '*.pyc'",
+        "output": "6 credential-shaped matches, all truncated fake fixtures; 0 .env/.pem/.key; 0 image/video assets; installed: only conftest.py, no tests/__pycache__/.pyc"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-04",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "No CI run on the candidate, and the doctor gate is skipped on stock runners",
+      "evidence": {
+        "kind": "command",
+        "detail": "ci.yml defines a ubuntu/macos/windows matrix on Python 3.11 with desktop build, SSR checks, install -> --verify into a throwaway home, the pytest suite and a registration smoke. The one recorded run, 48718007883, is green on all three OSes at 5e931e8 (2m41s, 3 jobs) but that commit is 26 commits behind 3857258 and the run page shows 'Artifacts -' (nothing retained). No run exists for the candidate. The doctor step is gated on shutil.which('hermes') (ci.yml:98-113); no workflow step installs the host CLI, so on GitHub-hosted runners it always prints 'hermes CLI not installed on this runner -> direct import/registration smoke' and the host's own doctor command is never executed. README.md:188 says CI has not run, while docs/v25/audit-ledger.md:104 cites the green run.",
+        "command": "git rev-list --count 5e931e8..3857258; grep -n \"shutil.which\\|pip install\" .github/workflows/ci.yml",
+        "output": "26 commits after the last green run; ci.yml:45 installs pytest fastapi httpx ruamel.yaml pyyaml jsonschema but no hermes host; ci.yml:98-113 conditionally calls 'hermes plugins doctor' only when the binary exists",
+        "repro": "git rev-list --count 5e931e8..3857258 => 26; open the repository Actions page for branch v25-production-readiness and there is no run for 3857258; grep shows no step that installs 'hermes', so the doctor branch is unreachable on hosted runners"
+      },
+      "impact": "The release SHA has no three-OS receipt, and the plugin-registration portion of CI is proven only by a local import shim that never exercises the host's doctor/registration path. A plugin that installs but fails host registration can still show a green matrix, and macOS/Linux behavior on the candidate is unmeasured.",
+      "fix": "Trigger CI on the frozen candidate and record the run URL plus retained artifacts; add a job that installs the Hermes host (or run doctor on a runner that has it) and fail when the CLI is absent instead of silently falling back to the import smoke.",
+      "test": "CI assertion: `hermes plugins doctor hermes-swarm --ci` runs and exits 0 in all three matrix jobs on the release SHA; a negative fixture with a broken manifest must fail the same job.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-05",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Release status, CI history and test counts contradict each other; support matrix is 29 commits stale",
+      "evidence": {
+        "kind": "file_line",
+        "file_line": "docs/SUPPORT-MATRIX.md:4-6",
+        "detail": "SUPPORT-MATRIX.md:4-6 pins its verification pass to commit 1de7161, which is 29 commits behind 3857258, and still calls it 'the current tree'. Test counts disagree three ways: SUPPORT-MATRIX.md:61/:87 says 364 passed/3 skipped, CONTRIBUTING.md:60-63 says 365 passed/1 skipped/1 xfailed, ARCHITECTURE.md:59 says 317 collected from 45 pytest files; the frozen tree collects 676 tests from 67 files and passes 673/3. Release status is also contradictory: README.md:12 calls 24.0.0 'the current release', but the GitHub releases page says 'There aren't any releases here' and tags stop at v21.0.0, while MARKETPLACE-CHECKLIST item 33 records that no listing or published release exists. CI status contradicts itself: README.md:188 says CI has not run, docs/v25/audit-ledger.md:104 cites green run 48718007883.",
+        "command": "git rev-list --count 1de7161..3857258; pytest --collect-only -q; curl -s https://api.github.com/repos/<owner>/hermes-swarm/releases",
+        "output": "29 commits behind; 676 tests collected (67 test files); releases API/page returns no releases; last tag v21.0.0",
+        "repro": "git rev-list --count 1de7161..3857258 => 29; python -m pytest packages/plugin/tests --collect-only -q => 676 tests collected; compare SUPPORT-MATRIX:61 (364/3), CONTRIBUTING:60 (365/1/1), ARCHITECTURE:59 (317); open the repository Releases page => 'There aren't any releases here'"
+      },
+      "impact": "A marketplace visitor cannot tell which platform/version is actually supported, whether 24.0.0 is downloadable, or whether CI is green. Support and changelog claims are pinned to superseded counts, so a buyer or contributor may trust a row that no longer reflects the release.",
+      "fix": "Regenerate SUPPORT-MATRIX, ARCHITECTURE and CONTRIBUTING counts from the frozen SHA; state one CI run URL consistently; either publish a v24.0.0 tag/release or label 24.0.0 'unreleased' in README and SECURITY; add the release date/known limitations to the changelog entry.",
+      "test": "Docs-consistency check in CI: the SHA named in SUPPORT-MATRIX equals `git rev-parse HEAD`, every quoted pass/skip/collected count equals `pytest --collect-only`, and README's release claim matches `gh release list` output.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-06",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Documented contributor setup cannot collect the test suite (8 ModuleNotFoundError)",
+      "evidence": {
+        "kind": "command",
+        "detail": "CONTRIBUTING.md:22-28 tells a contributor to run `uv venv --python 3.11` and `uv pip install pyyaml pytest`, then CONTRIBUTING.md:50 says `pytest packages/plugin/tests -q --tb=short`. In a clean 3.11 venv with exactly those two packages, collection exits 2 with 8 errors: No module named 'fastapi' (test_board_ui, test_v10_next_level, test_v11_ade, test_v12_flagship_ade, test_v19_worktrees_packs_oracles, test_v20_mission_control_ade, test_v24_wave2_board_perf) and No module named 'starlette' (test_v18_loops_and_graphs); 631 tests collected, 8 errors. CI installs the missing packages at ci.yml:45 (fastapi httpx ruamel.yaml jsonschema) but CONTRIBUTING never mentions them. With the CI dependency set installed, the same frozen tree passes 673 passed, 3 skipped, so the defect is the documented setup, not the code.",
+        "command": "uv venv --python 3.11 <venv>; uv pip install --python <venv>/Scripts/python.exe pyyaml pytest; <venv>/Scripts/python.exe -m pytest packages/plugin/tests -q --collect-only",
+        "output": "8 errors during collection; ModuleNotFoundError: No module named 'fastapi' / 'starlette'; 631 tests collected; rc=2 (CI dependency set instead: 673 passed, 3 skipped, rc=0)",
+        "repro": "Create a 3.11 venv with only pyyaml+pytest as CONTRIBUTING says, run `python -m pytest packages/plugin/tests -q` => 8 collection errors before any test executes; add fastapi httpx ruamel.yaml jsonschema => full suite green"
+      },
+      "impact": "A new contributor's first documented command fails before running a single test, and the missing packages are only discoverable by reading the CI workflow. This is the exact private-context dependency CONTRIBUTING claims not to need.",
+      "fix": "Add a requirements-dev.txt (pytest, pyyaml, fastapi, httpx, ruamel.yaml, jsonschema) and reference it from both CONTRIBUTING.md and ci.yml, or put the full pip line in CONTRIBUTING's setup block.",
+      "test": "CI job (or scripts/check_docs_setup.py): build a venv using only the CONTRIBUTING commands, run `pytest --collect-only -q`, and require exit 0 with the documented collected count.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-07",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "No issue or PR templates and no code of conduct; advisory channel unverified",
+      "evidence": {
+        "kind": "command",
+        "detail": "`find .github -type f` at 3857258 returns only .github/workflows/ci.yml. There is no .github/ISSUE_TEMPLATE/ directory, no .github/pull_request_template.md and no CODE_OF_CONDUCT.md. SECURITY.md is present and realistic (supported 24.0.x, private GitHub advisory URL, in/out-of-scope, no bounty, best-effort response), but MARKETPLACE-CHECKLIST item 17 marks the advisory channel UNVERIFIED because repository permissions/advisory enablement were never checked. CONTRIBUTING defines PR expectations, but nothing enforces them at submission time.",
+        "command": "find .github -type f; ls .github/ISSUE_TEMPLATE; ls .github/pull_request_template.md; ls CODE_OF_CONDUCT.md",
+        "output": ".github/workflows/ci.yml only; ISSUE_TEMPLATE/pull_request_template.md/CODE_OF_CONDUCT.md all 'No such file or directory'",
+        "repro": "ls .github/ISSUE_TEMPLATE .github/pull_request_template.md CODE_OF_CONDUCT.md at 3857258 => all missing; find .github -type f => ci.yml only"
+      },
+      "impact": "Issues and PRs arrive with no required environment, reproduction or evidence fields, so the project's own truthfulness rules are not surfaced where contributors act; reporters may paste vulnerability details into a public issue because no structured security path is offered; there is no conduct channel, which a marketplace listing implies.",
+      "fix": "Add bug/feature issue forms that require version, OS, command and evidence; add a PR template mirroring CONTRIBUTING's test/version rules; add CODE_OF_CONDUCT.md; verify private advisories are enabled or name a monitored contact path.",
+      "test": "test_marketplace_hygiene: assert .github/ISSUE_TEMPLATE/*.yml, .github/pull_request_template.md and CODE_OF_CONDUCT.md exist, and have CI fetch SECURITY.md's advisory URL (or a documented alternative) to prove the channel is live.",
+      "confidence": "high"
+    }
+  ]
+}

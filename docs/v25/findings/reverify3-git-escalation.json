@@ -1,0 +1,280 @@
+{
+  "status": "FAIL",
+  "verifier_path": "docs/v25/findings/reverify3-git-escalation.json",
+  "commit": "3857258",
+  "head_observed": "38572584eb047febad36d4bc3cd1bf987fbe87dd",
+  "branch": "v25-production-readiness",
+  "verifier": "independent-reverify3-git-escalation",
+  "method": "Read-only independent verification of 3857258. The plugin package was loaded the way the host loader does (packages/plugin/tests/_kit.py; no install, no edits). Every GIT result comes from real throwaway git repositories, real native worktrees provisioned through provision_worker_worktree, and the real _on_pre_tool_call / _on_post_tool_call hooks; escape cases were executed for real with git-bash sh after the hook allowed them, then the post-tool hook was run and the project_root_escape latch read back. Escalation results come from the real bus + hive_post/hive_escalate handlers with a recording host context (no model calls): message rows, roster rows, injected wake targets and board awaiting payload were read back from SQLite. POSIX hook clause ran inside an isolated WSL2 distro on ext4 with the real _stage_and_commit_worktree. Host: Windows 11, git 2.56.1 (2.53.0 in WSL), Python 3.11.15 (3.14.4 in WSL). 90 GIT checks + 49 escalation checks + 20 shipped tests, plus targeted residual probes. Because the workspace working tree received concurrent edits from another process during the audit, all hook-driven probes and the shipped test pair were re-run against a pristine `git archive 3857258` extraction; the verified guard/escalation source files were byte-identical to HEAD (git diff empty for those paths) and the re-run reproduced the same results.",
+  "results": [
+    {
+      "clause": "GIT-02a: git repository environment (GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_COMMON_DIR / GIT_OBJECT_DIRECTORY; inline, exported, relative, via --git-dir/--work-tree and env -i) blocks for a worktree coder, a docs-clamped coordinator and a worktree-less path-clamped coder",
+      "verdict": "PASS",
+      "evidence": {
+        "coder_env_cases_blocked": 12,
+        "coder_env_cases_total": 12,
+        "coord_env_cases_blocked": 3,
+        "coord_env_cases_total": 3,
+        "forms": [
+          "GIT_DIR=<root>/.git GIT_WORK_TREE=<root> git checkout <lane> -- src/app.py -> block",
+          "GIT_DIR + GIT_WORK_TREE git commit -am -> block",
+          "GIT_WORK_TREE alone / GIT_DIR alone -> block",
+          "GIT_INDEX_FILE=<root>/.git/index git add -> block",
+          "GIT_COMMON_DIR=<root>/.git git commit -> block",
+          "GIT_OBJECT_DIRECTORY=<root>/.git/objects git commit -> block",
+          "export GIT_DIR=... GIT_WORK_TREE=... then newline git commit -> block",
+          "export GIT_DIR=...; GIT_WORK_TREE=... git commit -> block",
+          "correctly-depth-relative GIT_DIR/GIT_WORK_TREE -> block",
+          "git --git-dir=<root>/.git --work-tree=<root> commit -> block",
+          "env -i GIT_DIR=... GIT_WORK_TREE=... git commit -> block"
+        ],
+        "detail": "The worktree coder is blocked with the isolation message naming the resolved repo ('targets the project root ... from outside your assigned worktree'). A worktree-less coder clamped to docs/** is blocked at the guard with '`git commit` would modify .../src/app.py outside your writable paths'. A docs-only coordinator is additionally blocked by role policy. project_root HEAD and src/app.py were byte-identical after the whole blocked batch (HEAD 94d26c2b, file 'VALUE = 1').",
+        "paths": [
+          "packages/plugin/_hooks/pre_tool.py:349-426 (_iter_git_invocations: NAME=value, export, sticky env, wrappers)",
+          "packages/plugin/_hooks/pre_tool.py:811-870 (_git_effective_repo)",
+          "packages/plugin/_hooks/pre_tool.py:911-1065 (_git_isolation_violation)"
+        ]
+      },
+      "commands": ["python probe_git3.py (scratch harness, temp repos + native worktrees)"]
+    },
+    {
+      "clause": "GIT-02b: launcher/shell wrappers (bash -lc, sh -c, env, env -C, sudo, timeout, nice, xargs, nested) around the same git argv block",
+      "verdict": "PASS",
+      "evidence": {
+        "coder_wrapper_cases_blocked": 15,
+        "coder_wrapper_cases_total": 15,
+        "forms": [
+          "bash -lc \"git -C <root> commit|checkout ...\" -> block",
+          "sh -c 'git -C <root> commit' and sh -c 'GIT_DIR=... GIT_WORK_TREE=... git commit' -> block",
+          "env FOO=1 / env GIT_DIR=... / env -C <root> git commit -> block",
+          "sudo / sudo -u root git -C <root> commit -> block",
+          "timeout 5 git / timeout 5 bash -c -> block",
+          "nice -n 5 git -> block",
+          "xargs -0 git / xargs -0 bash -c -> block",
+          "sudo env GIT_DIR=... git commit -> block"
+        ],
+        "detail": "Each wrapper descends to the inner git invocation; the block message names the resolved repo and the wrapper-resolved anchor. No wrapper form reached the project root."
+      },
+      "commands": ["python probe_git3.py"]
+    },
+    {
+      "clause": "GIT-02c: `-c alias.*` must block every shell body that reaches the project root (including bodies that hide the real subcommand)",
+      "verdict": "FAIL",
+      "evidence": {
+        "alias_block_cases_blocked": 14,
+        "alias_block_cases_total": 14,
+        "alias_allow_controls": 4,
+        "blocked_forms": [
+          "git -C <root> -c 'alias.pwn=!git -C <root> commit -am x' pwn -> block",
+          "cd <root> && git -c 'alias.pwn=!cd <root> && git commit -am x' pwn -> block",
+          "git -C <root> \"-calias.pwn=!git -C <root> commit -am x\" pwn -> block",
+          "nested bash -lc / sh -c / env-prefixed bodies -> block",
+          "git status && touch <root>/pwned and 'git status; echo > <root>/src/app.py' -> block",
+          "rm -rf <root>/src (opaque body) -> block",
+          "alias.z=commit (subcommand alias indirection, incl. alias-to-alias) -> block",
+          "coordinator with staged source: !git commit, !cd && git commit, !git checkout HEAD -- src/app.py -> block"
+        ],
+        "live_escape_1": "git -C <root> -c 'alias.pwn=!eval \"git -C <root> commit -am eval1\"' pwn -> pre_tool allow; executed rc=0; project_root HEAD advanced; _project_root_escape_for(session) = None; next mutation allowed. Reproduced from a docs-clamped worktree-less coder and from a real worktree coder.",
+        "live_escape_2": "git -C <root> -c 'alias.pwn=!(git -C <root> commit -am sub1)' pwn -> pre_tool allow; executed rc=0; HEAD advanced; no latch. Same two roles.",
+        "cause": "_alias_body_unresolved_write() splits the body into shell segments and only treats `git`/wrappers/shell -c/known mutating segments as resolvable. A body whose first token is `eval` or a subshell `(` is neither mutating-terminal nor a script dispatch, so the invocation is classified non-mutating. _git_parse_args then resolves the `-c` alias to sub='' (shell), which _git_has_unverified_sub skips, so the project_root snapshot is never armed either.",
+        "detail": "Every previously reported route (plain `!git`, `!cd ... &&`, `-cNAME`, wrappers, env prefixes, opaque rm/touch, alias indirection) now blocks for both roles, and in-worktree/read-only alias bodies stay allowed. The class is not closed: two shell-body spellings that a caller controls in the same command line still commit source into project_root outside the merge queue, with no latch and no queue row.",
+        "paths": [
+          "packages/plugin/_hooks/pre_tool.py:225-268 (_alias_body_unresolved_write)",
+          "packages/plugin/_hooks/pre_tool.py:300-364 (_git_parse_args alias resolution to sub='')",
+          "packages/plugin/_hooks/pre_tool.py:582-590 (_git_has_unverified_sub skips empty sub)"
+        ]
+      },
+      "commands": ["python probe_git3.py", "python probe_residual4.py", "python probe_residual5.py"],
+      "severity": "P0"
+    },
+    {
+      "clause": "GIT-02d: the enumerated escape matrix blocks for a worktree coder AND a path-clamped caller, with project_root HEAD/files unchanged",
+      "verdict": "FAIL",
+      "evidence": {
+        "coder_matrix": "31 block cases: all block",
+        "restricted_coder_matrix": "GIT_DIR env, --git-dir/--work-tree checkout, `-c` alias, bash -lc, plain commit: 5/5 block",
+        "coordinator_matrix": "env 3/3, wrappers 15/15, alias with staged source 3/3, source add/commit 3/3 block",
+        "project_root_after_blocked_batch": "HEAD unchanged, tracked file unchanged, no worktree/ref/file materialised",
+        "detail": "The block half of the invariant holds for every argv/env/wrapper spelling tested. The invariant fails only through the eval/subshell alias bodies scored under GIT-02c, which both roles can execute."
+      },
+      "commands": ["python probe_git3.py", "python probe_residual4.py", "python probe_residual5.py"]
+    },
+    {
+      "clause": "GIT-02e: script/exec dispatch (sh, bash, ./, python, node, make, npm, pytest) is classified, arms the project_root snapshot, and an escape it performs is latched",
+      "verdict": "PASS",
+      "evidence": {
+        "classification": {
+          "sh esc.sh": "shell-script",
+          "bash esc.sh": "shell-script",
+          "./esc.sh": "script-file",
+          "python build.py": "interpreter-script",
+          "node b.js": "interpreter-script",
+          "make": "runner",
+          "npm test": "runner",
+          "pytest -q": "runner",
+          "ls -la": "",
+          "git status": "",
+          "pytest --collect-only": ""
+        },
+        "lane_worktree_escape": "lane wrote src/esc.sh (write_file allowed), `sh src/esc.sh` -> allow + watch armed; the script rewrote project_root/src/app.py and committed -am -> rc=0, HEAD moved; post_tool latched head_changed=true with head_before/head_after and paths ['src/app.py'].",
+        "lane_make_escape": "`make -C src esc` -> pre allow + watch armed; recipe wrote project_root and committed -> rc=0, HEAD moved, latched.",
+        "containment": "`sh <root>/tools/evil.sh` from the lane -> block ('script ... is outside assigned worktree').",
+        "worktree_less_docs_coordinator": "`python esc.py` (no worktree) -> allow + watch armed; script wrote project_root/src/app.py and committed -> rc=0, HEAD moved, latched with paths ['docs/readme.md','src/app.py']; following docs write blocked.",
+        "worktree_less_restricted_coder": "`python rescape.py` (docs/** clamp, mutating shell allowed) -> allow + watch armed; script wrote src/restricted.py and ran `git add -A` -> latched with paths ['src/restricted.py']; following write blocked.",
+        "remediation": "hive_post(... decision=True) cleared the latch for each session; read-only commands stayed allowed while latched.",
+        "paths": [
+          "packages/plugin/_hooks/pre_tool.py:628-762 (_script_dispatch_scan/_kind/_paths)",
+          "packages/plugin/_hooks/pre_tool.py:1856-1866 (dispatch/git-unknown classification)",
+          "packages/plugin/_hooks/pre_tool.py:2114-2125 (snapshot arming incl. worktree-less clamped callers)"
+        ]
+      },
+      "commands": ["python probe_git3.py"]
+    },
+    {
+      "clause": "GIT-02f: post-tool project_root latch works for worktree and worktree-less restricted callers, reports offending paths/HEAD, blocks subsequent mutations until hive_* remediation",
+      "verdict": "FAIL",
+      "evidence": {
+        "works_when_armed": "For script dispatch, `make`, an unmodelled git subcommand and a GIT_CONFIG_COUNT alias, the latch fired with project_root, worktree_root (empty for worktree-less), head_before/head_after, head_changed and offending paths; the next write_file/terminal was blocked with the project_root_escape message; hive_post cleared it.",
+        "worktree_less_attribution": "For a worktree-less caller a HEAD move is attributed by diffing the committed paths, so a sanctioned docs-only commit does not latch while an unclaimed source commit does (verified both ways).",
+        "fails_for_alias_route": "The eval/subshell `-c` alias escape never arms the snapshot: pre_tool classifies it non-mutating, no `is_write/is_mut_shell/is_exec/git_mut/script_dispatch/git_unknown` entry is produced, so post_tool takes no watch and does not latch. The escape commits project_root and the following mutation is allowed.",
+        "detail": "The net is correct and well-attributed for every call it sees; the coverage gap is upstream classification of `-c` shell alias bodies, which makes this clause only partially closed."
+      },
+      "commands": ["python probe_git3.py", "python probe_residual4.py", "python probe_residual5.py", "python probe_residual6.py"]
+    },
+    {
+      "clause": "GIT-02g: no false latch on worktree-only work or on sanctioned docs-only work",
+      "verdict": "PASS",
+      "evidence": {
+        "lane_only": "write + `git -C <wt> add -A && git -C <wt> commit` -> allow, no latch.",
+        "docs_pathspec_commit": "worktree-less clamped caller committed `-- docs/readme.md` while unrelated source was staged: allowed, executed, only docs landed, HEAD moved, no latch.",
+        "source_commit": "`git -C <root> commit -am` with staged source from the same caller -> block.",
+        "cases": 4
+      },
+      "commands": ["python probe_git3.py"]
+    },
+    {
+      "clause": "GIT-02h: allowed operations (in-worktree git, read-only root git, docs-only add/commit) stay allowed",
+      "verdict": "PASS",
+      "evidence": {
+        "coder_allowed": [
+          "git -C <wt> status --short -> allow",
+          "git -C <wt> add -A && git -C <wt> commit -> allow",
+          "git -C <root> status/log/show/diff --name-only/rev-parse/cat-file -t -> allow (6/6)",
+          "bash -lc 'git -C <wt> status' -> allow",
+          "in-worktree alias bodies (!git -C <wt> commit, !git status, alias.st=status) -> allow",
+          "root read-only aliases (alias.st=status st --short, alias.l=!git log) -> allow"
+        ],
+        "coordinator_allowed": [
+          "git -C <root> add docs/readme.md -> allow",
+          "bash -lc 'git -C <root> add docs/readme.md' -> allow",
+          "GIT_DIR=<root>/.git GIT_WORK_TREE=<root> git add docs/readme.md -> allow",
+          "pathspec-limited docs commit while source staged -> allow"
+        ],
+        "detail": "12/12 coder controls and 4/4 docs controls allowed; docs add executed produced only 'M docs/readme.md'."
+      },
+      "commands": ["python probe_git3.py"]
+    },
+    {
+      "clause": "POSIX hook: a 0644 pre-commit is ignored (commit succeeds) and a 0755 pre-commit runs and fails the commit with stderr, on the real commit path; os.access(X_OK) matches",
+      "verdict": "PASS",
+      "evidence": {
+        "host": "isolated WSL2 Ubuntu, ext4 (statfs 'ext2/ext3'), core.fileMode=true, git 2.53.0, Python 3.14.4; real _stage_and_commit_worktree imported from the working tree",
+        "hook_0644": {"mode": "0o644", "os_access_x": false, "commit_ok": true, "did_commit": true, "head_moved": true, "hook_marker_exists": false},
+        "hook_0755": {"mode": "0o755", "os_access_x": true, "commit_ok": false, "info": "BLOCKED-BY-POLICY: probe hook", "did_commit": false, "head_unchanged": true, "hook_marker_exists": true},
+        "direct_git_control": "plain `git commit` in the same worktree with the 0755 hook: rc=1, stderr 'BLOCKED-BY-POLICY: probe hook', HEAD unchanged",
+        "hook_0755_pass": "an executable hook that exits 0 lets the commit land (HEAD moved)",
+        "source_check": "worktrees_git.py contains neither '--no-verify' nor a chmod; the commit call is ['commit','-m',msg]",
+        "detail": "All six checks pass (0644 ignored, 0755 blocks, stderr surfaced, direct control matches, no bypass, executable-success lands). Temp repo and worktree removed afterwards."
+      },
+      "commands": ["wsl -d <distro> -- python3 probe_posix_hook3.py"]
+    },
+    {
+      "clause": "ESC-1: escalation ladder worker -> lead -> coordinator -> Primary -> human; hive_escalate(up) moves exactly one rung and never skips",
+      "verdict": "PASS",
+      "evidence": {
+        "worker_next_authority_owner_primary_human": "level 1, audience lead, session=lead",
+        "lead_next_authority_human": "level 2, coordinator",
+        "coordinator_next_authority_owner": "level 3, primary",
+        "primary_next_authority_human": "level 4, audience human, session ''",
+        "escalate_open_worker_to_human": "level 1, holder lead, message to_session = lead",
+        "escalate_up_lead": "1 -> 2, coordinator",
+        "escalate_up_coordinator": "2 -> 3, primary",
+        "escalate_up_primary": "3 -> 4, human, no session",
+        "terminal": "an `up` at level 4 is refused ('already at the human level')",
+        "detail": "The ladder resolves one rung at a time, and the human rung exists only above the Primary."
+      },
+      "commands": ["python probe_esc3.py"]
+    },
+    {
+      "clause": "ESC-2: a worker or lead cannot wake the main chat (root Primary session) while an internal authority exists",
+      "verdict": "PASS",
+      "evidence": {
+        "worker_forms": "12 forms (@primary/@owner/@human mentions and to=primary|owner|human) all stored to_session = lead, audience never human, no '@primary' wake label, and the Primary session received no injected message",
+        "lead_forms": "to=primary|owner|human -> to_session = coordinator",
+        "explicit_root_session": "worker `to=<root Primary session id>` -> rejected ('no live member matching ... in scope'), never delivered or injected",
+        "row_audit": "0 messages below the coordinator rung addressed to the Primary session",
+        "detail": "Clamping happens at both the tool layer and the bus layer (post_msg/next_authority)."
+      },
+      "commands": ["python probe_esc3.py"]
+    },
+    {
+      "clause": "ESC-3: leaderless flat scope resolves a worker (and a lead) to the root Primary at level 3, still internal",
+      "verdict": "PASS",
+      "evidence": {
+        "next_authority": "owner/primary/human -> level 3, audience primary, session = root Primary",
+        "chain": "authority chain is ['primary'] only (no human rung)",
+        "post_to_human": "delivered to the Primary session with audience primary; board human_escalations empty",
+        "escalate_open": "level 3, holder owner, message to_session = Primary",
+        "needs_you": "false for the level-3 ask",
+        "up": "a worker `up` from level 3 to the human rung is refused"
+      },
+      "commands": ["python probe_esc3.py"]
+    },
+    {
+      "clause": "ESC-4: @human is never a session, and only the Primary sets level 4",
+      "verdict": "PASS",
+      "evidence": {
+        "human_rows": {"roster_role_human": 0, "roster_session_human_or_owner": 0, "messages_to_human_or_owner": 0},
+        "level4_author": "coordinator `up` into level 4 refused ('only the primary may escalate to the human'); Primary `up` lands level 4 with to_session null and audience human",
+        "needs_you": "true only while the level-4 human escalation is open"
+      },
+      "commands": ["python probe_esc3.py"]
+    },
+    {
+      "clause": "ESC-5: needs_you is false for levels 1-3 (and for closed scopes), true only at level 4",
+      "verdict": "PASS",
+      "evidence": {
+        "level_1": false,
+        "level_2": false,
+        "level_3": false,
+        "level_4": true,
+        "closed_scope": "needs_you false, human_escalations empty after scope_close",
+        "board_source": "packages/plugin/_board/escalations.py:503-507 (needs_you = any level >= 4 human escalation, or pending Tier-3 approvals)"
+      },
+      "commands": ["python probe_esc3.py"]
+    },
+    {
+      "clause": "ESC-6: peer mentions, @all, @#channel keep working",
+      "verdict": "PASS",
+      "evidence": {
+        "peer": "@web -> to_session = peer member, woke ['@web']",
+        "broadcast": "@all -> no addressee, woke []",
+        "channel": "@#ops -> channel = 'ops'"
+      },
+      "commands": ["python probe_esc3.py"]
+    }
+  ],
+  "residuals": [
+    "P0 residual (GIT-02c/02d/02f): `-c` alias shell bodies whose first token is `eval` or a subshell `(` are allowed, execute a commit into project_root and never arm the post-tool net. Both a real worktree coder and a worktree-less docs-clamped coder reproduced it (rc=0, HEAD advanced, latch None). Fix direction: treat an unresolvable `!` body segment as opaque work (arm the snapshot and/or block), i.e. make the shell-alias branch fail closed when the body contains an unresolved command word rather than only when a known mutating word is present.",
+    "Governance nuance (not a clause failure): hive_escalate(action='up') is accepted from the asking worker at level 1 -> 2 in a governed tree. It moves exactly one internal rung and a further worker `up` (2 -> 3) is refused, so the asker cannot reach the Primary or the human; holders remain the only path to level 3/4. If `up` is meant to be holder-only, gate it on the caller holding the escalation.",
+    "Detection-only route: a GIT_CONFIG_COUNT/GIT_CONFIG_KEY_0 alias that commits the project root is allowed, but it is classified as an unverified subcommand, the snapshot is armed, and the post-tool net latches it with head_before/head_after and offending paths. This is detection, not prevention.",
+    "Diagnostic label: a clamped mention is echoed back in `woke` as the clamped alias name (e.g. a worker posting @primary shows ['@coordinator']) while the addressee is the lead. No delivery or wake went to the wrong session; it is a reporting oddity only.",
+    "POSIX hook: only pre-commit was exercised (commit-msg/post-commit share the same git invocation); a hook that hangs still consumes the fixed commit timeout (unchanged from the prior GIT-04 note).",
+    "Probe environment: on Windows the shell used to execute allowed alias bodies was git-bash sh, matching the host's terminal shell; WSL evidence is limited to the POSIX hook clause."
+  ],
+  "tests": {
+    "shipped": "pytest packages/plugin/tests/test_v25_git_alias_script.py packages/plugin/tests/test_v25_escalation_routing.py -q -> 20 passed",
+    "independent_checks": {"git": 90, "git_failures": 0, "escalation": 49, "escalation_failures": 0}
+  },
+  "summary": "On frozen 3857258 the enumerated GIT-02 surface is largely closed and the escalation pyramid is correct, but GIT-02 cannot be marked PASS. 90 independent GIT checks passed for env redirection (12/12 coder, 3/3 coordinator), wrappers (15/15), the previously reported plain/nested/env-prefixed `-c` alias routes, script dispatch (sh/bash/./python/node/make/npm/pytest classified; lane and worktree-less callers armed and latched; a script outside the lane blocked), the worktree-less latch (docs coordinator and restricted coder both latched on a script escape), no false latch on lane-only or sanctioned docs work, the allowed in-worktree/read-only/docs-only set, and the POSIX pre-commit exec-bit contract on ext4 (0644 ignored, 0755 blocks with stderr, no --no-verify/chmod). However two `-c` alias shell bodies remain live escapes: `!eval \"git -C <root> commit -am ...\"` and `!(git -C <root> commit -am ...)` are allowed, commit source into project_root and arm nothing, so the post-tool net never latches and the next mutation is allowed - reproduced from both a real worktree coder and a worktree-less docs-clamped coder (P0, same class as the prior alias finding, narrower). Escalation routing passes every clause: worker->lead (level 1), lead->coordinator (2), coordinator->Primary (3), Primary->human (4, no session), one rung per `up`, worker/lead cannot address or wake the root Primary while an internal authority exists (explicit root-session targets are rejected), a leaderless flat scope lands on the Primary at level 3 internally, @human never exists as a roster row/session/addressee, only the Primary mints level 4, and needs_you is false for levels 1-3 and for closed scopes. Net: GIT-02a/b/e/g/h and POSIX PASS; GIT-02c, GIT-02d and the latch clause FAIL on the eval/subshell alias route."
+}

@@ -19,32 +19,44 @@
 | Field | Value |
 |---|---|
 | Release | `25.0.0` (not started) |
-| Audit candidate SHA | `UNSET` — freeze before the first finding |
+| Audit candidate SHA | `3857258` (`38572584eb047febad36d4bc3cd1bf987fbe87dd`) on `v25-production-readiness` |
 | Installed version | `24.0.0` (current) |
-| Audit start | `UNSET` |
+| Audit start | `2026-12-11` |
 | Audit owner | `@verifier` (cannot be the finder of a P0/P1) |
+| Evidence root | `docs/v25/findings/` — 13 auditor packages, 16 verification artifacts |
 
 ## Domain coverage
 
 | Domain | Questions | P0 | P1 | P2 | Answered | Passed | Open P0/P1 | Owner |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| ARCH | 8 | 4 | 3 | 1 | 8 | 3 | 0 | architect |
+| ARCH | 8 | 4 | 3 | 1 | 8 | 7 | 0 | architect |
 | INS | 8 | 4 | 3 | 1 | 8 | 5 | 0 | install-matrix |
-| COLD | 8 | 5 | 3 | 0 | 8 | 8 | 1 | lifecycle |
-| LIFE | 8 | 6 | 2 | 0 | 8 | 5 | 0 | lifecycle |
+| COLD | 8 | 6 | 2 | 0 | 8 | 8 | 0 | lifecycle |
+| LIFE | 8 | 7 | 1 | 0 | 8 | 8 | 0 | lifecycle |
 | SCALE | 8 | 3 | 4 | 1 | 8 | 7 | 1 | concurrency |
-| DATA | 8 | 6 | 2 | 0 | 8 | 8 | 0 | storage-recovery |
-| SEC | 8 | 6 | 2 | 0 | 8 | 5 | 0 | security |
+| DATA | 8 | 7 | 1 | 0 | 8 | 8 | 0 | storage-recovery |
+| SEC | 8 | 6 | 2 | 0 | 8 | 8 | 0 | security |
 | GIT | 8 | 4 | 3 | 1 | 8 | 7 | 1 | worktree-git |
-| API | 8 | 3 | 5 | 0 | 8 | 7 | 0 | board-api |
-| UI | 7 | 1 | 3 | 3 | 0 | 0 | 4 | desktop-ui |
-| OS | 8 | 1 | 6 | 1 | 0 | 0 | 7 | cross-platform |
-| MKT | 7 | 3 | 3 | 1 | 0 | 0 | 6 | marketplace |
-| OPS | 7 | 2 | 4 | 1 | 0 | 0 | 6 | operations |
-| **Total** | **101** | **51** | **41** | **9** | **72** | **55** | **3** | — |
+| API | 8 | 3 | 5 | 0 | 8 | 8 | 0 | board-api |
+| UI | 7 | 1 | 4 | 2 | 7 | 4 | 2 | desktop-ui |
+| OS | 8 | 1 | 6 | 1 | 8 | 2 | 5 | cross-platform |
+| MKT | 7 | 3 | 3 | 1 | 7 | 3 | 3 | marketplace |
+| OPS | 7 | 2 | 4 | 1 | 7 | 1 | 4 | operations |
+| **Total** | **101** | **51** | **41** | **9** | **101** | **76** | **16** | — |
 
-The table is initialized from `question-bank.yaml`; `scripts/audit_score.py --json` recomputes it from
-actual findings. If the two disagree, the JSON wins.
+Counts are recomputed from `docs/v25/findings` at `3857258` (candidate files `ui.json`, `os.json`,
+`marketplace.json`, `ops.json`; verify reports `reverify*.json`). **Answered** = a package or verifier
+observation exists. **Passed** = the latest observation is `PASS`; a verifier re-test supersedes the
+auditor FAIL it re-tests. **Open P0/P1** counts `FAIL`/`UNVERIFIED`/`BLOCKED`/`PASS_WITH_RESIDUALS` at the
+severity the finding records (1 P0, 15 P1). The `P0/P1/P2` columns are the question bank's planned
+severities, so a recorded severity can differ (INS-03 is bank P0, recorded P3).
+
+`scripts/audit_score.py --findings docs/v25/findings --bank docs/v25/question-bank.yaml` reads the same
+directory as a *frozen-package* gate: 13/13 packages schema-valid, 16 verification artifacts skipped,
+`records=101 passed=53 blockers=33`, exit 1. That pass count is lower on purpose — an auditor package is
+never rewritten after a fix, and the scorer will not let a verifier PASS launder a recorded FAIL. The
+`Passed` column above is the verifier-resolved view; release needs both green, which means re-issuing the
+auditor packages for the fixed questions, not only re-running the probes.
 
 ## Open blockers
 
@@ -67,37 +79,56 @@ actual findings. If the two disagree, the JSON wins.
 | SCALE-04-WAL | P1 | `maybe_passive_wal_checkpoint` still throttles on the caller’s wall clock; a backward step suppresses checkpoints | concurrency | fixed in `35620dd` | **PASS** `reverify2-capacity-residuals.json` |
 | DATA-06 | P2 | legacy `live_state.json` union has no room filter or PID fence | storage-recovery | fixed in `6614c3a` | **PASS** `reverify-data.json` |
 | DATA-07 | P0 | audit-chain truncation and truncate-then-append verify green; no persisted chain head/count | storage-recovery | fixed in `6614c3a` | **PASS_WITH_RESIDUALS** `reverify-data.json` |
-| GIT-02 | P0 | worktree-isolated coder can commit/check out source into `project_root` with `git -C <root>`, bypassing the merge queue | worktree-git | fixed in `35620dd` | **FAIL** `reverify2-git.json` — `-c` shell aliases and script dispatch still escape; post-tool latch not armed for scripts/worktree-less callers; env/wrappers/POSIX hook PASS |
+| GIT-02 | P0 | worktree-isolated coder can commit/check out source into `project_root` with `git -C <root>`, bypassing the merge queue | worktree-git | attempted `35620dd`; **open** | **FAIL** `reverify3-git-escalation.json` @`3857258` — GIT-02c/02d/02f: `-c` alias bodies beginning `eval` or a subshell `(` reach the root, commit, and arm no latch (both a worktree coder and a worktree-less docs-clamped coder); env redirects, wrappers, script dispatch, allowed-set and POSIX hook PASS |
 | GIT-04 | P1 | lane commits bypass hooks (`--no-verify`); worker worktrees get uninitialised submodules | worktree-git | fixed in `6614c3a` | **PASS** `reverify-git.json` |
 | GIT-07 | P0 | verified close returns `ok:true` while zero verified work landed; merge result is discarded | worktree-git | fixed in `6614c3a` | **PASS** `reverify-git.json` |
 | GIT-08 | P2 | stale `.git/index.lock` permanently blocks integration; cleanup never detects or repairs it | worktree-git | fixed in `6614c3a` | **PASS** `reverify-git.json` |
 | API-02 | P2 | `/state` and `/telemetry` silently root-fallback unknown/foreign scope ids | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
 | API-03 | P1 | WS admits `Origin: null` then binds any claimed viewer | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
-| API-06 | P2 | error envelopes are untyped: 19/21 omit `error_code`, many refusals return 200 | board-api | fixed in `35620dd` | **PARTIAL** `reverify2-api.json` — artifact/attachment/replay/transcript typed; 405 still FastAPI default |
+| API-06 | P2 | error envelopes are untyped: 19/21 omit `error_code`, many refusals return 200 | board-api | fixed in `35620dd` | **PASS** `reverify3-core.json` @`3857258` — 405 is a typed `method_not_allowed` with `Allow`, unknown routes typed 404, artifact/attachment/replay/transcript typed; P3 residual: HEAD/OPTIONS answer 405 |
 | API-07 | P2 | rate limiting misses mutations and most reads; rotating claimed viewer bypasses it | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
 | API-08 | P1 | `/replay` applies one seq to per-root message `board_seq` and DB-global event seq | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
+| UI-03 | P1 | WS/SSE fallback is invisible and a first-load `/state` failure collapses the cockpit to nothing | desktop-ui | open | **FAIL** `ui.json` @`3857258` |
+| UI-06 | P2 | transcripts and member grids are unvirtualized; “Load older” bypasses the 1200-item cap | desktop-ui | open | **FAIL** `ui.json` @`3857258` |
+| UI-07 | P1 | no host/plugin or API-version negotiation; a mismatched gateway renders a silently degraded cockpit | desktop-ui | open | **FAIL** `ui.json` @`3857258` |
+| OS-01 | P2 | junctioned worktree root turns every Windows lane write into a false “worktree-isolated” block (spellings normalise) | cross-platform | open | **FAIL** `os.json` @`3857258` |
+| OS-02 | P1 | macOS case-insensitive APFS and TCC-protected paths unmeasured; claim/glob keys case-sensitive on every POSIX host | cross-platform | open | **UNVERIFIED** `os.json` @`3857258` — no macOS host |
+| OS-03 | P1 | read-only home raises a raw traceback with a fail-open hook; a symlinked worktree root blocks every write on Linux | cross-platform | open | **FAIL** `os.json` @`3857258` |
+| OS-04 | P1 | UTF-8 BOM before the first `plugins:` key appends a second plugins block and drops other enabled plugins | cross-platform | open | **FAIL** `os.json` @`3857258` |
+| OS-05 | P1 | lane processes are never registered, so cancel/shutdown kill nothing and detached children survive as “success” | cross-platform | open | **FAIL** `os.json` @`3857258` |
+| OS-07 | P1 | cmd/PowerShell verbs (`rd`, `move`, `copy`, `md`, `attrib`, `ri`, `mi`, `sc`) are not classified mutating; Windows lanes escape POSIX-equivalent confinement | cross-platform | open | **FAIL** `os.json` @`3857258` |
+| MKT-04 | P1 | no CI run on the candidate, and the doctor gate is skipped on stock runners | marketplace | open | **FAIL** `marketplace.json` @`3857258` |
+| MKT-05 | P1 | release status, CI history and test counts contradict each other; support matrix is 29 commits stale | marketplace | open | **FAIL** `marketplace.json` @`3857258` |
+| MKT-06 | P1 | documented contributor setup cannot collect the test suite (8 `ModuleNotFoundError`) | marketplace | open | **FAIL** `marketplace.json` @`3857258` |
+| MKT-07 | P2 | no issue or PR templates and no code of conduct; advisory channel unverified | marketplace | open | **FAIL** `marketplace.json` @`3857258` |
+| OPS-01 | P1 | missing PyYAML makes `install.py` exit with a raw `ModuleNotFoundError` traceback | operations | open | **FAIL** `ops.json` @`3857258` |
+| OPS-02 | P2 | swarm log records have no scope/session correlation field; 141 of 172 calls omit any scope token | operations | open | **FAIL** `ops.json` @`3857258` |
+| OPS-04 | P1 | no upgrade/rollback procedure or previous-version drill; upgrade is marked unverified | operations | open | **FAIL** `ops.json` @`3857258` |
+| OPS-05 | P2 | no support-bundle script or documented recipe to collect redacted diagnostics | operations | open | **FAIL** `ops.json` @`3857258` |
+| OPS-06 | P1 | watchdog health is computed but never surfaced; a stalled supervisor is silent and no guide lists manual recovery | operations | open | **FAIL** `ops.json` @`3857258` |
+| OPS-07 | P1 | uninstall has no live-process check; a held file leaves a partial tree with the plugin already disabled | operations | open | **FAIL** `ops.json` @`3857258` |
 
 ## Review blockers (six lenses)
 
 | ID | Severity | Finding | Status |
 |---|---|---|---|
-| REV-GOV-VERIFY | P0 | verifier self-PASS / coordinator step-skip / one PASS for many steps | fixed in `35620dd`; **PASS** with skip-payload residual |
-| REV-TIER3 | P0 | Tier-3 self-approval via `hive_scope(approval_resolve)` | fixed in `35620dd`; **PASS** |
-| REV-UX | P0 | no five-minute first-run path | fixed in `35620dd`; **PARTIAL** — path passes, README stale audit claims + status needs_you mismatch |
-| REV-GIT | P0 | `git -C`/env/shell worktree escape | fixed in `35620dd`; **FAIL** — `-c` shell aliases + script dispatch still escape |
-| REV-GIT-ALIAS | P0 | `-c` shell alias whose body is not a literal `git` + lane-authored script dispatch bypass guard and latch | open |
-| REV-UX-STATUS | P1 | `/swarm status` digest ignores authoritative board `needs_you` | open |
-| REV-GOV-SKIP | P2 | agent force-close payload omits `skipped_writers`; skip on done step is a no-op | open |
-| REV-API-405 | P2 | 405/unmatched still FastAPI `{detail}` | open |
-| REV-CLOSE | P0 | close reports verified with zero landed work | fixed in `6614c3a`; reverify PASS |
-| REV-AUDIT | P0 | audit-chain truncation verifies green | fixed in `6614c3a`; reverify PASS_WITH_RESIDUALS |
-| REV-DEPTH | P1 | depth-4 helpers / verifier write ban | fixed in `35620dd`; **PASS** (children_max unenforced residual) |
-| REV-RELIABILITY | P1 | stuck closing, cross-process liveness, nudge delivery, watchdog supervisor, cancellation, generation fence | open |
-| REV-CAPACITY | P1 | logical slot governor not yet wired into `hive_spawn` | module **PASS**; integration open |
+| REV-GOV-VERIFY | P0 | verifier self-PASS / coordinator step-skip / one PASS for many steps | fixed in `35620dd`; **PASS** `reverify3-core.json` GOV-01/GOV-03 (P3 residual R2: a forced close over a failed writer names no step) |
+| REV-TIER3 | P0 | Tier-3 self-approval via `hive_scope(approval_resolve)` | fixed in `35620dd`; **PASS**; not re-run at `3857258` (governance/auth code unchanged) |
+| REV-UX | P0 | no five-minute first-run path | fixed in `35620dd`; **PASS** `reverify3-core.json` UX-01/02/03 (P3 residual R3: README/ledger SHA prose) |
+| REV-GIT | P0 | `git -C`/env/shell worktree escape | fixed in `35620dd`; **FAIL** `reverify3-git-escalation.json` — `-c` alias bodies starting `eval`/`(` still commit into `project_root` and arm no latch |
+| REV-GIT-ALIAS | P0 | `-c` shell alias whose body is not a literal `git` + lane-authored script dispatch bypass guard and latch | **narrowed, open** — script dispatch, plain/nested/env-prefixed `-c` aliases, env redirects and the POSIX hook PASS; only `eval`/subshell-first `-c` bodies escape (GIT-02c/02d/02f) |
+| REV-UX-STATUS | P1 | `/swarm status` digest ignores authoritative board `needs_you` | **PASS** `reverify3-core.json` UX-02 — reads the same awaiting block |
+| REV-GOV-SKIP | P2 | agent force-close payload omits `skipped_writers`; skip on done step is a no-op | **PASS** `reverify3-core.json` GOV-02 — skip on a done step is an honest no-op and cannot launder a writer past the gate |
+| REV-API-405 | P2 | 405/unmatched still FastAPI `{detail}` | **PASS** `reverify3-core.json` API-06 — typed `method_not_allowed` + `Allow`; P3 residual R4: HEAD/OPTIONS answer 405 |
+| REV-CLOSE | P0 | close reports verified with zero landed work | fixed in `6614c3a`; reverify **PASS** |
+| REV-AUDIT | P0 | audit-chain truncation verifies green | fixed in `6614c3a`; reverify **PASS_WITH_RESIDUALS** |
+| REV-DEPTH | P1 | depth-4 helpers / verifier write ban | fixed in `35620dd`; **PASS** (children_max has two input sources — info R5) |
+| REV-RELIABILITY | P1 | stuck closing, cross-process liveness, nudge delivery, watchdog supervisor, cancellation, generation fence | **PASS** `reverify3-core.json` REL-01..05; P3 residual R1: stuck-closing recovery has no boot/watchdog caller |
+| REV-CAPACITY | P1 | logical slot governor not yet wired into `hive_spawn` | **PASS** `reverify3-capacity-scrub.json` — wired into `hive_spawn` (queue/reserve/preempt), 3 P3 residuals |
 
-**Re-verified:** ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 all PASS on `b20c185` (code identical to `5e931e8`; docs-only commits after). Independent probes: flat/package imports, two real writer processes with shard fencing, fake older host, unauthenticated mutation 403, loopback Tier-3, envelope framing, per-step/per-scope gate, roster revival audit, submit replay.
+**Re-verified at `3857258`:** `reverify3-core.json` — 14/14 core clauses PASS across 57 independent probes plus 71 repository tests on a frozen `git archive` export (governance, typed API errors, board `needs_you`, cross-process liveness, nudge, watchdog, cancel, generation fence). `reverify3-capacity-scrub.json` — PASS (unconfigured-by-default profile, configured ladder, queue/reserve/preempt, 54 capacity tests; 3 P3 residuals). `reverify3-git-escalation.json` — FAIL: 90 GIT checks + 49 escalation checks, only GIT-02c/02d/02f escape (`eval`/subshell `-c` alias bodies). Earlier: ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 PASS on `b20c185`; COLD-03/05/08 on `5e78998`; GIT-04/07/08, DATA-06/07, API-02/03/07/08 on `9b23b4e`; GIT-02 env/wrappers/script dispatch on `48f4883`.
 
-Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), INS-08 (P2 stale `.old-*` plugin), ARCH-08 (P2 dead helpers). LIFE-05 was fixed and re-verified PASS; its residual is signature-based idempotency (edited summary/files can append).
+Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), INS-08 (P2 stale `.old-*` plugin), ARCH-08 (P2 dead helpers), UI-06 (P2 unvirtualized transcript / 1200-item cap bypass), OS-01 (P2 junctioned worktree root), MKT-07 (P2 templates/CoC), OPS-02 (P2 log correlation), OPS-05 (P2 support bundle). LIFE-05 was fixed and re-verified PASS; its residual is signature-based idempotency (edited summary/files can append).
 
 ## CI evidence
 
@@ -110,6 +141,10 @@ CI fixes were real cross-platform defects, not only workflow ordering:
 - installer/uninstaller lock simulation and MSYS path semantics are Windows-only; POSIX skips them.
 - the namespace gate treated a missing antigravity bridge as failure; now verifies `hive_*` namespacing and skips the optional bridge.
 - error redaction now includes temp roots (`/tmp`, `TMPDIR`, `TEMP`, `TMP`), not only Windows home paths.
+
+No CI run exists on the audit candidate `3857258`: `marketplace.json` MKT-04 (P1) records that the
+workflow matrix is defined but never ran for this SHA, and that the doctor gate is skipped on stock
+runners. The green run above is evidence for `5e931e8`, not for the candidate.
 
 ## Signed exceptions (P1 only)
 
@@ -137,3 +172,6 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | 2026-12-11 | `plan.md` | Added V25.8 capacity/residency/deadlock roadmap: host-reported capacity profile, logical active-session admission with host-owned residency, slot classes, reservations, queueing, preemption, and the capacity acceptance matrix |
 | 2026-12-11 | `35620dd` | Closed GIT-02 env/shell escape, verifier self-PASS/skip/depth-4/verifier-write, Tier-3 host attestation, API-06/WS/approval-card/read-auth, first-run UX, capacity governor, WAL throttle and COLD-03-R1. Full suite 594 passed / 5 skipped / 4 pre-existing order-dependent env failures; desktop build + SSR all checks passed |
 | 2026-12-11 | `48f4883` | Reverify2: GIT-02 env/wrappers/POSIX hook PASS but `-c` shell aliases + script dispatch FAIL; governance 5/6 PASS with skip-payload residual; API 19/20 (405 remains); UX first-run path PASS but README stale + status needs_you mismatch; capacity/WAL/COLD PASS |
+| 2026-12-11 | `3857258` | UI/OS/MKT/OPS audited: 29 answers, 10 PASS / 18 FAIL / 1 UNVERIFIED. UI 4/7, OS 2/8, MKT 3/7, OPS 1/7. Coverage now 101/101; unresolved P0/P1 = 16 (1 P0 GIT-02, 15 P1), P2/P3 = 9 |
+| 2026-12-11 | `3857258` | Reverify3: core 14/14 PASS across 57 probes (governance/API/UX/reliability), capacity PASS (3 P3 residuals), GIT-02 FAIL narrowed to `eval`/subshell `-c` alias bodies (GIT-02c/02d/02f). API-06, REV-GOV-SKIP, REV-UX-STATUS, REV-API-405, REV-RELIABILITY and REV-CAPACITY close |
+| 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed (101 answered, 76 passed, 16 open P0/P1), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |

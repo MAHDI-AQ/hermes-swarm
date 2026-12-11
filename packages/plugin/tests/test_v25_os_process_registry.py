@@ -1,0 +1,407 @@
+"""OS-05: lane process registration is wired into the real lane lifecycle.
+
+Before this fix ``register_lane_process`` had no production caller, so a cancel/close/shutdown
+killed nothing (every report said ``attempted=0``) and ``lane_cancel_status`` reported
+``safe_to_delete=True`` under a live child. These tests drive the production entry points:
+
+* ``begin_lane_run`` / ``end_lane_run`` - the lease the persistent-runner child turn opens and
+  closes around a lane's whole turn (``_runner/child_turn.py``); while it is open every
+  ``subprocess.Popen`` the lane creates is registered against ``(scope, session)``.
+* ``cancel_scope_runners(kill_tree=True)`` - the real cancel path, which must terminate the
+  registered tree and report what died.
+* the ``cmd /c start`` detached child - the launcher exits immediately, so the child is adopted
+  by parent-id after the fact and must still be killed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from _kit import load
+
+init = load("__init__")
+bus = load("bus")
+tools = load("tools")
+loop_driver = load("loop_driver")
+watchdog = load("watchdog")
+
+
+class _Ctx:
+    """Minimal PluginContext stand-in: registers handlers and fakes wakes/spawns."""
+
+    def __init__(self, cwd: Path | None = None) -> None:
+        self._cwd = str(cwd or "")
+        self.tools: list[dict] = []
+        self.hooks: dict[str, object] = {}
+        self.commands: dict[str, dict] = {}
+        self.skills: dict[str, object] = {}
+        self.prompt_sections: dict[str, object] = {}
+        self.injected: list[tuple[str, str]] = []
+        self.config: dict[str, str] = {"claims_enforce": "refuse", "max_members": 10}
+        self._seq = 0
+
+    def session_cwd(self) -> str:
+        return self._cwd
+
+    def get_config(self, key: str, default=None):
+        return self.config.get(key, default)
+
+    def register_tool(self, *, name, toolset="", schema=None, handler=None, **_kw):
+        self.tools.append({"name": name, "toolset": toolset, "schema": schema, "handler": handler})
+
+    def register_hook(self, name, fn):
+        self.hooks[name] = fn
+
+    def register_command(self, name, fn, **kwargs):
+        self.commands[name] = {"fn": fn, **kwargs}
+
+    def register_skill(self, name, path):
+        self.skills[name] = path
+
+    def register_system_prompt_section(self, name, fn, **kwargs):
+        self.prompt_sections[name] = fn
+
+    def register_delegation_provider(self, provider):
+        return None
+
+    def on_unload(self, fn):
+        return None
+
+    def inject_message(self, content, *, session_key="", **_kw):
+        self.injected.append((session_key, content))
+        return True
+
+    def dispatch_tool(self, name, args=None, *, session_id=""):
+        self._seq += 1
+        return json.dumps({"ok": True, "subagent_id": f"sa-os05-{self._seq}"})
+
+
+@pytest.fixture()
+def rel_env(tmp_path, monkeypatch):
+    home = tmp_path / "hermes_home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_SWARM_DB", raising=False)
+    monkeypatch.delenv("HERMES_SWARM_DB_PATH", raising=False)
+    monkeypatch.delenv("HERMES_SWARM_BUS_DB", raising=False)
+    db = bus.db_path()
+    monkeypatch.setattr(tools, "_db_path", lambda: db)
+    monkeypatch.setattr(init, "_db_path", lambda: db)
+    loop_driver.reset_runtime_for_start()
+    watchdog.reset_state_for_tests()
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    ctx = _Ctx(cwd=ws)
+    init.register(ctx)
+    tools.set_ctx(ctx)
+    watchdog.set_plugin_ctx(ctx)
+    conn = bus.connect(db)
+    try:
+        yield {"db": db, "conn": conn, "ctx": ctx, "ws": ws, "home": home, "tmp": tmp_path}
+    finally:
+        watchdog.stop(timeout_s=1.0)
+        watchdog.reset_state_for_tests()
+        loop_driver.shutdown_runtime()
+        loop_driver.reset_runtime_for_start()
+        tools.set_ctx(None)
+        watchdog.set_plugin_ctx(None)
+        init._PLUGIN_CTX = None  # noqa: SLF001
+        bus.close_pooled(db)
+
+
+def _open_scope(conn, scope_id: str, owner: str, *, age_s: float = 300.0) -> None:
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope_id,
+        parent_scope_id=None,
+        scope_id=scope_id,
+        owner_session=owner,
+        tier="B",
+        vision_anchor=scope_id,
+    )
+    conn.execute("UPDATE scopes SET created_ts=? WHERE scope_id=?", (time.time() - age_s, scope_id))
+    conn.commit()
+
+
+def _wait(predicate, timeout: float = 20.0, interval: float = 0.1) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def _dead(pid: int) -> bool:
+    return not loop_driver.pid_alive(pid)
+
+
+def _wait_file(path: Path, timeout: float = 20.0) -> str:
+    assert _wait(lambda: path.exists() and path.read_text().strip() != "", timeout), f"{path} never appeared"
+    return path.read_text().strip()
+
+
+def _cleanup_pids(*pids: int) -> None:
+    for pid in pids:
+        try:
+            if pid and loop_driver.pid_alive(int(pid)):
+                loop_driver.kill_process_tree(int(pid), reason="test_cleanup")
+        except Exception:
+            pass
+
+
+def _write_script(path: Path, body: str) -> str:
+    path.write_text(body, encoding="utf-8")
+    return str(path)
+
+
+def _spawn(script: str, *args: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, script, *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Registration from the real lane-run lease
+# ---------------------------------------------------------------------------
+def test_lane_turn_registers_spawned_processes_and_cancel_kills_the_tree(rel_env):
+    """A lane turn's shell + its grandchild are registered, and cancel kills both."""
+    conn = rel_env["conn"]
+    tmp = rel_env["tmp"]
+    sid = "sw-os05-tree"
+    sess = "w_tree"
+    _open_scope(conn, sid, "prim_os05")
+    bus.roster_upsert(conn, sid, sess, role_name="lane-tree", role_profile="coder", parent_session="prim_os05")
+
+    grandchild_pid_file = tmp / "grandchild.pid"
+    launcher = _write_script(
+        tmp / "launcher.py",
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"open(r'{grandchild_pid_file}', 'w').write(str(child.pid))\n"
+        "time.sleep(120)\n",
+    )
+
+    launcher_proc: subprocess.Popen | None = None
+    grandchild_pid = 0
+    lease = ""
+    try:
+        # This is what _runner/child_turn.py does around every persistent child turn.
+        lease = loop_driver.begin_lane_run(sid, sess, run_token=11, label="persistent-lane")
+        assert lease
+        assert loop_driver.spawn_capture_active() is True
+
+        launcher_proc = _spawn(launcher)
+        grandchild_pid = int(_wait_file(grandchild_pid_file))
+
+        # Registration happened at spawn time, without any tool calling register_lane_process.
+        registered = loop_driver.lane_process_pids(sid)
+        assert registered.get((sid, sess)), registered
+        assert launcher_proc.pid in registered[(sid, sess)], registered
+        assert loop_driver.pid_alive(grandchild_pid) is True
+
+        # A wedged runner still blocks worktree deletion.
+        loop_driver.register_active_child(sid, sess, object(), run_token=11)
+        status = loop_driver.lane_cancel_status(sid)
+        assert status["safe_to_delete"] is False, status
+        assert status["lane_pids"], status
+
+        cancelled = loop_driver.cancel_scope_runners(
+            sid, reason="scope_closed", drain_s=0.2, kill_tree=True, kill_grace_s=0.3
+        )
+        assert cancelled >= 1
+        assert _wait(lambda: launcher_proc.poll() is not None), "the lane's launcher must die"
+        assert _wait(lambda: _dead(grandchild_pid)), "the lane's grandchild must die with it"
+        report = loop_driver.scope_cancel_report(sid)
+        assert report["enforced"] is True, report
+        assert int((report.get("kill") or {}).get("killed") or 0) >= 1, report
+        # Registration is dropped for what was killed, so nothing stale remains.
+        assert loop_driver.lane_cancel_status(sid)["lane_pids"] == {}
+    finally:
+        if launcher_proc is not None and launcher_proc.poll() is None:
+            launcher_proc.kill()
+        _cleanup_pids(grandchild_pid)
+        if lease:
+            loop_driver.end_lane_run(sid, sess, lease=lease)
+        loop_driver.unregister_active_child(sid, sess)
+
+
+def test_safe_to_delete_flips_only_after_the_runner_unregisters(rel_env):
+    """Kill evidence is not enough: a live runner keeps ``safe_to_delete`` false until it leaves."""
+    conn = rel_env["conn"]
+    tmp = rel_env["tmp"]
+    sid = "sw-os05-latch"
+    sess = "w_latch"
+    _open_scope(conn, sid, "prim_latch")
+    bus.roster_upsert(conn, sid, sess, role_name="lane-latch", role_profile="coder", parent_session="prim_latch")
+
+    sleeper = _write_script(tmp / "sleeper.py", "import time; time.sleep(120)\n")
+    proc: subprocess.Popen | None = None
+    lease = ""
+    try:
+        lease = loop_driver.begin_lane_run(sid, sess, run_token=23)
+        loop_driver.register_active_child(sid, sess, object(), run_token=23)
+        proc = _spawn(sleeper)
+        assert _wait(lambda: loop_driver.lane_processes_alive(sid)), "lane spawn was not registered"
+        assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
+
+        loop_driver.cancel_scope_runners(sid, reason="scope_closed", drain_s=0.1, kill_tree=True, kill_grace_s=0.3)
+        assert _wait(lambda: proc.poll() is not None), "cancel must kill the registered process"
+        assert loop_driver.lane_cancel_status(sid)["lane_pids"] == {}
+        # The runner record is still there: deleting its worktree would race a live agent turn.
+        assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
+
+        loop_driver.unregister_active_child(sid, sess)
+        assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is True
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if lease:
+            loop_driver.end_lane_run(sid, sess, lease=lease)
+        loop_driver.unregister_active_child(sid, sess)
+
+
+def test_lane_lease_closes_at_turn_end_and_leaves_no_capture(rel_env):
+    """Ending the lease unregisters the binding; a finished process is pruned, not left behind."""
+    tmp = rel_env["tmp"]
+    sid = "sw-os05-lease"
+    sess = "w_lease"
+    quick = _write_script(tmp / "quick.py", "import time; time.sleep(0.2)\n")
+    proc = None
+    try:
+        lease = loop_driver.begin_lane_run(sid, sess, run_token=5)
+        assert loop_driver.active_lane_runs().get(lease, {}).get("session_id") == sess
+        proc = _spawn(quick)
+        assert _wait(lambda: loop_driver.lane_processes_alive(sid)), "spawn must register inside the lease"
+        proc.wait(timeout=20)
+
+        closed = loop_driver.end_lane_run(sid, sess, lease=lease)
+        assert closed["closed"] is True and closed["pruned"] >= 1, closed
+        assert loop_driver.active_lane_runs() == {}
+        assert loop_driver.spawn_capture_active() is False
+        assert loop_driver.lane_process_pids(sid) == {}
+
+        # Outside a lane lease nothing is registered (no global leak into the host).
+        stray = _spawn(quick)
+        stray.wait(timeout=20)
+        assert loop_driver.lane_process_pids(sid) == {}
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+
+def test_protected_self_pid_is_never_registered_or_killed_inside_a_lease(rel_env):
+    """The lane boundary still refuses our own process even with capture armed."""
+    sid = "sw-os05-self"
+    sess = "w_self"
+    lease = loop_driver.begin_lane_run(sid, sess, run_token=1)
+    try:
+        assert loop_driver.spawn_capture_active() is True
+        assert loop_driver.register_lane_process(sid, sess, os.getpid(), label="self") is False
+        res = loop_driver.kill_process_tree(os.getpid())
+        assert res["ok"] is False and "protected" in str(res.get("error") or "")
+        assert loop_driver.pid_alive(os.getpid()) is True
+        assert loop_driver.lane_process_pids(sid) == {}
+    finally:
+        loop_driver.end_lane_run(sid, sess, lease=lease)
+
+
+def test_two_concurrent_lanes_never_share_process_attribution(rel_env):
+    """With two live lanes each thread's spawn is registered only against its own lane."""
+    tmp = rel_env["tmp"]
+    script = _write_script(tmp / "hold.py", "import time; time.sleep(120)\n")
+    sid = "sw-os05-two"
+    results: dict[str, dict[str, object]] = {}
+    errors: list[BaseException] = []
+    ready = threading.Barrier(2, timeout=20)
+    release = threading.Event()
+
+    def _lane(sess: str) -> None:
+        try:
+            lease = loop_driver.begin_lane_run(sid, sess, run_token=1)
+            try:
+                ready.wait(timeout=20)
+                proc = _spawn(script)
+                try:
+                    release.wait(timeout=20)
+                finally:
+                    results[sess] = {"pid": proc.pid, "registered": dict(loop_driver.lane_process_pids(sid))}
+                    proc.kill()
+                    proc.wait(timeout=20)
+            finally:
+                loop_driver.end_lane_run(sid, sess, lease=lease)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_lane, args=(s,)) for s in ("w_a", "w_b")]
+    for t in threads:
+        t.start()
+    try:
+        assert _wait(lambda: len(results) == 2, timeout=30), results
+    finally:
+        release.set()
+        for t in threads:
+            t.join(timeout=30)
+    assert errors == [], [repr(e) for e in errors]
+    for sess in ("w_a", "w_b"):
+        pids = results[sess]["registered"].get((sid, sess)) or []
+        assert results[sess]["pid"] in pids, results
+        other = "w_b" if sess == "w_a" else "w_a"
+        other_pids = results[sess]["registered"].get((sid, other)) or []
+        assert results[sess]["pid"] not in other_pids, results
+
+
+# ---------------------------------------------------------------------------
+# Detached children (``cmd /c start``)
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(os.name != "nt", reason="cmd /c start is a Windows launcher")
+def test_detached_start_child_is_adopted_and_killed(rel_env):
+    """A ``start``-detached child outlives its launcher and is still killed by cancel."""
+    tmp = rel_env["tmp"]
+    sid = "sw-os05-detach"
+    sess = "w_detach"
+    pid_file = tmp / "detached.pid"
+    inner = _write_script(
+        tmp / "detached.py",
+        f"import os, time\nopen(r'{pid_file}', 'w').write(str(os.getpid()))\ntime.sleep(120)\n",
+    )
+    lease = ""
+    detached_pid = 0
+    try:
+        lease = loop_driver.begin_lane_run(sid, sess, run_token=3)
+        # ``start`` hands the child to a new (or reused) console and the cmd launcher exits at
+        # once, so the child can only be found through its recorded parent id.
+        launcher = subprocess.Popen(
+            ["cmd", "/c", "start", "", "/b", sys.executable, inner],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        launcher.wait(timeout=20)
+        detached_pid = int(_wait_file(pid_file))
+        assert loop_driver.pid_alive(detached_pid) is True, "start did not detach a live child"
+
+        assert _wait(
+            lambda: bool(loop_driver.lane_process_pids(sid)),
+            timeout=20.0,
+        ), "a detached child must stay attributed to the lane after its launcher exits"
+        assert detached_pid in (loop_driver.lane_process_pids(sid).get((sid, sess)) or [])
+        assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
+
+        loop_driver.cancel_scope_runners(sid, reason="scope_closed", drain_s=0.0, kill_tree=True, kill_grace_s=0.2)
+        assert _wait(lambda: _dead(detached_pid)), "the detached child must be killed, not reported as success"
+    finally:
+        _cleanup_pids(detached_pid)
+        if lease:
+            loop_driver.end_lane_run(sid, sess, lease=lease)

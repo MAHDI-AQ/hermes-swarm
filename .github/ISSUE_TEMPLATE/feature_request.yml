@@ -1,0 +1,69 @@
+name: Feature request
+description: Propose a capability, a change in behavior, or a documentation improvement.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is **100% plugin-only**: a proposal that needs an edit to `hermes-agent` core,
+        or a runtime dependency on `antigravity-hermes-bridge`, is out of scope by construction.
+        Check [docs/ARCHITECTURE.md](https://github.com/MAHDI-AQ/hermes-swarm/blob/master/docs/ARCHITECTURE.md)
+        and the v25 plan before proposing something that already exists.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you unable to do today? Describe the situation, not the implementation.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: The smallest change that solves the problem. Name the surface (tool, hook, command, desktop view, installer, skill, docs).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Including doing nothing, a config value, or a docs-only fix.
+    validations:
+      required: false
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence that this is worth the cost
+      description: |
+        What did you try, and what did it cost you? If this is a defect in disguise, file a bug report
+        instead — a feature request should not be the only record of broken behavior.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - Plugin runtime (packages/plugin)
+        - Desktop cockpit (packages/desktop)
+        - Installer or scripts
+        - Skills or docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: This does not require editing `hermes-agent` core or depending on `antigravity-hermes-bridge`.
+          required: true
+        - label: I searched existing issues and the v25 plan for this request.
+          required: true

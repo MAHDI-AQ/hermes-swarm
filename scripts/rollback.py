@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""Roll the installed Hermes Swarm plugin back to a previous release, and drill it.
+
+    python scripts/rollback.py --to v24.0.0                  # restore that release
+    python scripts/rollback.py --to ./dist/hermes-swarm-24   # restore a directory/archive tree
+    python scripts/rollback.py --to v24.0.0 --dry-run        # print the plan, change nothing
+    python scripts/rollback.py --drill --to v24.0.0 --candidate .   # two-version drill
+
+``--to`` accepts a git ref (``git archive`` is extracted to a temp dir) or a
+directory that contains ``scripts/install.py`` and ``packages/plugin``.
+
+What a rollback does (OPS-04)
+-----------------------------
+1. reads the installed version and the target release version;
+2. refuses while a live gateway/desktop pid serves this ``HERMES_HOME`` (exit 4);
+3. copies the live bus database and proves the *target* code boots against it —
+   ``bus.connect`` + ``scope_open`` + ``scope_get`` round-trip on the copy — before
+   any file is replaced (exit 5 when the target cannot read the current schema);
+4. snapshots the current plugin, desktop half, skills, and ``config.yaml`` under
+   ``$HERMES_HOME/.hermes-swarm-backups/<stamp>-<version>/``;
+5. installs the target release with that release's own ``install.py`` and runs
+   ``--verify``;
+6. if verify fails, restores the snapshot and says so (a rollback is itself
+   reversible — that is the roll-forward path);
+7. re-runs the DB round-trip against the installed target build.
+
+Exit codes
+    0  OK
+    1  ERROR (install or verify failed; the snapshot was restored unless stated)
+    2  DEPENDENCY_MISSING (PyYAML missing; nothing was changed)
+    4  LIVE_PROCESS (a live pid owns this home; nothing was changed)
+    5  SCHEMA_INCOMPATIBLE (target code cannot read the current bus database)
+
+The runbook — what to run, what to expect, and how to roll forward again — is in
+``docs/ROLLBACK.md``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import _prereq  # noqa: E402
+import uninstall as _uninstall  # noqa: E402
+
+ID = "hermes-swarm"
+BACKUP_DIRNAME = ".hermes-swarm-backups"
+DB_REL = Path("plugin-data") / "swarm-bus" / "swarm_bus.db"
+MANIFEST_NAME = ".install-manifest.json"
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_DEPENDENCY = _prereq.EXIT_DEPENDENCY
+EXIT_LIVE = 4
+EXIT_SCHEMA = 5
+
+_VERSION_RE = re.compile(r'^version:\s*["\']?([^"\'\s#]+)', re.MULTILINE)
+
+
+class RollbackError(RuntimeError):
+    def __init__(self, code: str, message: str, *, next_step: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.next_step = next_step
+
+
+# ----------------------------------------------------------------------- helpers
+
+
+def _utc() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _stamp() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def _env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    return env
+
+
+def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 600) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_env(),
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _read_version(tree: Path) -> str:
+    """Version from ``plugin.yaml`` (regex, no PyYAML needed).
+
+    Accepts either a plugin directory or a full release tree whose manifest sits
+    at ``packages/plugin/plugin.yaml``.
+    """
+    for candidate in (tree / "plugin.yaml", tree / "packages" / "plugin" / "plugin.yaml"):
+        ver = _read_yaml_version(candidate)
+        if ver:
+            return ver
+    return ""
+
+
+def _read_yaml_version(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    match = _VERSION_RE.search(text)
+    return match.group(1).strip() if match else ""
+
+
+def installed_version(home: Path) -> str:
+    ver = _read_yaml_version(home / "plugins" / ID / "plugin.yaml")
+    if ver:
+        return ver
+    try:
+        data = json.loads((home / "desktop-plugins" / ID / ".hermes-package.json").read_text(encoding="utf-8"))
+        return str(data.get("version") or "")
+    except Exception:
+        return ""
+
+
+def resolve_source(spec: str) -> tuple[Path, Path | None]:
+    """Return ``(tree, temp_dir_to_clean)`` for a directory or a git ref."""
+    candidate = Path(spec).expanduser()
+    if candidate.is_dir() and (candidate / "scripts" / "install.py").is_file():
+        return candidate.resolve(), None
+    if candidate.is_dir() and (candidate / "packages" / "plugin" / "plugin.yaml").is_file():
+        return candidate.resolve(), None
+    # Treat it as a git ref: `git archive` is read-only and works with no worktree.
+    tmp = Path(tempfile.mkdtemp(prefix="swarm-rollback-"))
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "archive", "--format=tar", spec],
+            capture_output=True,
+            check=False,
+            timeout=300,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            raise RollbackError(
+                "SOURCE_UNRESOLVED",
+                f"cannot resolve {spec!r} as a directory or git ref: "
+                f"{(proc.stderr or b'').decode('utf-8', 'replace').strip()[:300]}",
+                next_step="pass --to <dir-with-scripts/install.py> or a tagged git ref",
+            )
+        import io
+
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tar:
+            tar.extractall(tmp)
+    except RollbackError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RollbackError(
+            "SOURCE_UNRESOLVED",
+            f"cannot extract git ref {spec!r}: {type(exc).__name__}: {exc}",
+            next_step="check `git tag --list` and retry",
+        ) from None
+    if not (tmp / "scripts" / "install.py").is_file():
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RollbackError(
+            "SOURCE_INVALID",
+            f"{spec!r} does not contain scripts/install.py",
+            next_step="roll back with a release tree, not an arbitrary archive",
+        )
+    return tmp, tmp
+
+
+def db_path(home: Path) -> Path:
+    """Mirror of ``path_utils.bus_dir()`` so no plugin import is needed."""
+    return home / DB_REL
+
+
+# -------------------------------------------------------------------- DB probe
+
+
+_PROBE_SRC = r"""
+import json, sys
+plugin_dir, db_copy = sys.argv[1], sys.argv[2]
+sys.path.insert(0, plugin_dir)
+out = {"ok": False}
+try:
+    import bus
+    conn = bus.connect(db_copy)
+    bus.scope_open(
+        conn,
+        root_swarm_id="sw_rollback_probe",
+        owner_session="rollback_probe",
+        tier="B",
+        vision_anchor="rollback drill probe",
+        scope_id="sw_rollback_probe",
+    )
+    got = bus.scope_get(conn, "sw_rollback_probe")
+    out["scope_id"] = str((got or {}).get("scope_id") or "")
+    out["state"] = str((got or {}).get("state") or "")
+    out["ok"] = out["scope_id"] == "sw_rollback_probe"
+    close = getattr(bus, "close_all", None)
+    if callable(close):
+        close()
+except Exception as exc:
+    out["error"] = f"{type(exc).__name__}: {exc}"
+print(json.dumps(out))
+"""
+
+
+def probe_db(plugin_dir: Path, db: Path) -> dict:
+    """Round-trip one scope through *plugin_dir*'s bus against a copy of *db*.
+
+    The live database is never opened for writing: the file (plus WAL/SHM) is
+    copied to a scratch directory and the probe runs there.
+    """
+    if not db.is_file():
+        return {"ok": True, "skipped": "no bus database yet (a fresh install has none)"}
+    scratch = Path(tempfile.mkdtemp(prefix="swarm-rollback-db-"))
+    copy = scratch / db.name
+    try:
+        shutil.copy2(db, copy)
+        for suffix in ("-wal", "-shm"):
+            side = db.with_name(db.name + suffix)
+            if side.is_file():
+                shutil.copy2(side, copy.with_name(copy.name + suffix))
+        proc = _run([sys.executable, "-c", _PROBE_SRC, str(plugin_dir), str(copy)], timeout=180)
+        line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+        try:
+            payload = json.loads(line) if line.startswith("{") else {}
+        except Exception:
+            payload = {}
+        if not payload:
+            payload = {
+                "ok": False,
+                "error": ((proc.stderr or proc.stdout or "").strip().splitlines() or ["probe produced no JSON"])[-1],
+            }
+        return payload
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+_SEED_SRC = r"""
+import json, os, sys
+plugin_dir, db, scope = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, plugin_dir)
+out = {"ok": False}
+try:
+    import bus
+    os.makedirs(os.path.dirname(db), exist_ok=True)
+    conn = bus.connect(db)
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope,
+        owner_session="drill_owner",
+        tier="B",
+        vision_anchor="rollback drill anchor",
+        scope_id=scope,
+    )
+    out["ok"] = bus.scope_get(conn, scope) is not None
+    close = getattr(bus, "close_all", None)
+    if callable(close):
+        close()
+except Exception as exc:
+    out["error"] = f"{type(exc).__name__}: {exc}"
+print(json.dumps(out))
+"""
+
+
+def seed_scope(home: Path, plugin_dir: Path, scope_id: str = "sw_drill_anchor") -> dict:
+    """Create one real scope in the drill home so the rollback probe has a database."""
+    db = db_path(home)
+    try:
+        db.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    proc = _run([sys.executable, "-c", _SEED_SRC, str(plugin_dir), str(db), scope_id], timeout=180)
+    line = (proc.stdout or "").strip().splitlines()
+    try:
+        payload = json.loads(line[-1]) if line else {}
+    except Exception:
+        payload = {}
+    if not payload:
+        payload = {"ok": False, "error": ((proc.stderr or "").strip().splitlines() or ["seed produced no JSON"])[-1]}
+    return payload
+
+
+# --------------------------------------------------------------------- snapshot
+
+
+def snapshot(home: Path, *, label: str) -> Path:
+    """Copy the installed halves, skills, and config into a restore point."""
+    dest = home / BACKUP_DIRNAME / f"{_stamp()}-{label or 'unknown'}"
+    dest.mkdir(parents=True, exist_ok=True)
+    pairs = [
+        (home / "plugins" / ID, dest / "plugin"),
+        (home / "desktop-plugins" / ID, dest / "desktop"),
+    ]
+    for name in _uninstall._skill_names(home):
+        pairs.append((home / "skills" / name, dest / "skills" / name))
+    copied: list[str] = []
+    for src, dst in pairs:
+        if not src.is_dir():
+            continue
+        shutil.copytree(src, dst)
+        copied.append(src.relative_to(home).as_posix())
+    cfg = home / "config.yaml"
+    if cfg.is_file():
+        shutil.copy2(cfg, dest / "config.yaml")
+        copied.append("config.yaml")
+    (dest / "receipt.json").write_text(
+        json.dumps(
+            {
+                "plugin": ID,
+                "label": label,
+                "version": installed_version(home),
+                "created_at": _utc(),
+                "restored_paths": copied,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return dest
+
+
+def restore(home: Path, backup: Path) -> list[str]:
+    """Put a snapshot back in place. Best effort; returns the paths restored."""
+    restored: list[str] = []
+    pairs = [("plugin", home / "plugins" / ID), ("desktop", home / "desktop-plugins" / ID)]
+    for name in _uninstall._skill_names(home):
+        pairs.append((f"skills/{name}", home / "skills" / name))
+    for rel, target in pairs:
+        src = backup / rel
+        if not src.is_dir():
+            continue
+        shutil.rmtree(target, ignore_errors=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, target)
+        restored.append(target.relative_to(home).as_posix())
+    cfg = backup / "config.yaml"
+    if cfg.is_file():
+        shutil.copy2(cfg, home / "config.yaml")
+        restored.append("config.yaml")
+    return restored
+
+
+# ---------------------------------------------------------------------- actions
+
+
+def _install(from_tree: Path, home: Path, *, run_verify: bool) -> int:
+    args = [sys.executable, str(from_tree / "scripts" / "install.py"), "--hermes-home", str(home)]
+    if run_verify:
+        args.insert(2, "--verify")
+    proc = _run(args, cwd=from_tree)
+    sys.stdout.write(proc.stdout or "")
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or "")
+    return proc.returncode
+
+
+def _install_and_verify(tree: Path, home: Path) -> int:
+    """Install first, then verify — ``install.py --verify`` alone never copies files."""
+    rc = _install(tree, home, run_verify=False)
+    if rc != 0:
+        return rc
+    return _verify(tree, home)
+
+
+def _verify(tree: Path, home: Path) -> int:
+    proc = _run(
+        [sys.executable, str(tree / "scripts" / "install.py"), "--verify", "--hermes-home", str(home)],
+        cwd=tree,
+    )
+    sys.stdout.write(proc.stdout or "")
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or "")
+    return proc.returncode
+
+
+def _refuse_if_live(home: Path, *, force: bool) -> int:
+    live = _uninstall.live_processes(home)
+    if not live or force:
+        return EXIT_OK
+    print(f"ERROR: rollback refused (exit {EXIT_LIVE} / LIVE_PROCESS).", file=sys.stderr)
+    for item in live:
+        print(f"  - live {item['kind']} pid={item['pid']} (from {item['pidfile']})", file=sys.stderr)
+    print(
+        "  - Stop the gateway and quit Hermes Desktop, then re-run.\n"
+        "  - Nothing was changed; the installed version is untouched.",
+        file=sys.stderr,
+    )
+    return EXIT_LIVE
+
+
+def rollback(*, to_spec: str, home: Path, dry_run: bool, force: bool, allow_schema: bool) -> int:
+    tree, temp = resolve_source(to_spec)
+    try:
+        target_ver = _read_version(tree)
+        current_ver = installed_version(home)
+        if not target_ver:
+            raise RollbackError(
+                "SOURCE_INVALID",
+                f"{tree} declares no version in packages/plugin/plugin.yaml",
+                next_step="use a release tree with a versioned plugin.yaml",
+            )
+        print(f"rollback: {current_ver or '(not installed)'} -> {target_ver}  (source={tree})")
+        if current_ver and current_ver == target_ver:
+            print(f"note: installed and target versions are identical ({target_ver}); "
+                  f"the files are still replaced from the target tree")
+        if current_ver and _version_tuple(target_ver) > _version_tuple(current_ver):
+            print(f"note: {target_ver} is newer than {current_ver}: this run is an upgrade, not a rollback")
+
+        rc = _refuse_if_live(home, force=force)
+        if rc != EXIT_OK:
+            return rc
+
+        db = db_path(home)
+        pre = probe_db(tree / "packages" / "plugin", db)
+        if pre.get("skipped"):
+            print(f"db: {pre['skipped']}")
+        elif pre.get("ok"):
+            print(f"db: target code round-tripped scope {pre.get('scope_id')} on a copy of the current database")
+        elif allow_schema:
+            print(f"db: target code could not read the current database ({pre.get('error')}); "
+                  f"continuing because --allow-schema-downgrade was passed", file=sys.stderr)
+        else:
+            print(f"ERROR: rollback blocked (exit {EXIT_SCHEMA} / SCHEMA_INCOMPATIBLE).", file=sys.stderr)
+            print(f"  - {target_ver} cannot open the current bus database: {pre.get('error')}", file=sys.stderr)
+            print(
+                "  - The live database was not modified and the install was not touched.\n"
+                "  - Restore that database from a pre-upgrade backup, or pass\n"
+                "    --allow-schema-downgrade if you accept a possibly unreadable history.",
+                file=sys.stderr,
+            )
+            return EXIT_SCHEMA
+
+        if dry_run:
+            print(f"files: would snapshot the current install under {home / BACKUP_DIRNAME}")
+            print(f"files: would install {target_ver} from {tree}")
+            print("verify: would run the target release's install.py --verify")
+            print("\nDry run — nothing was changed.")
+            return EXIT_OK
+
+        backup = snapshot(home, label=current_ver or "unversioned")
+        print(f"backup: {backup}")
+
+        install_rc = _install(tree, home, run_verify=False)
+        if install_rc != 0:
+            restored = restore(home, backup)
+            print(
+                f"ERROR: install of {target_ver} exited {install_rc} (exit {EXIT_ERROR} / ERROR).",
+                file=sys.stderr,
+            )
+            print(f"  - restored: {', '.join(restored) or 'nothing'}", file=sys.stderr)
+            return EXIT_ERROR
+
+        verify_rc = _verify(tree, home)
+        if verify_rc != 0:
+            restored = restore(home, backup)
+            print(
+                f"ERROR: {target_ver} installed but --verify exited {verify_rc} "
+                f"(exit {EXIT_ERROR} / ERROR).",
+                file=sys.stderr,
+            )
+            print(
+                f"  - restored the previous install from {backup}: {', '.join(restored) or 'nothing'}\n"
+                f"  - installed version is now {installed_version(home) or '(unknown)'}",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+
+        post = probe_db(home / "plugins" / ID, db)
+        if post.get("skipped"):
+            print(f"db: {post['skipped']}")
+        elif post.get("ok"):
+            print(f"db: downgraded build round-tripped scope {post.get('scope_id')} ({post.get('state')})")
+        else:
+            print(
+                f"WARN: the downgraded build failed the DB round-trip ({post.get('error')}); "
+                f"files verify green, roll forward with scripts/install.py if the bus misbehaves",
+                file=sys.stderr,
+            )
+
+        print(f"rollback: OK (installed {installed_version(home) or target_ver}, backup {backup})")
+        print("next: open a NEW chat (plugin tools load per session); roll forward with scripts/install.py")
+        return EXIT_OK
+    finally:
+        if temp is not None:
+            shutil.rmtree(temp, ignore_errors=True)
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for chunk in re.split(r"[.+-]", value or ""):
+        if chunk.isdigit():
+            parts.append(int(chunk))
+        elif parts:
+            break
+    return tuple(parts) or (0,)
+
+
+def drill(*, previous_spec: str, candidate_spec: str, home: Path, force: bool, keep: bool) -> int:
+    """install previous -> upgrade to candidate -> roll back -> verify + DB round-trip."""
+    previous, prev_tmp = resolve_source(previous_spec)
+    candidate, cand_tmp = resolve_source(candidate_spec)
+    created_home = not home.exists()
+    try:
+        prev_ver = _read_version(previous)
+        cand_ver = _read_version(candidate)
+        if not prev_ver or not cand_ver:
+            raise RollbackError(
+                "SOURCE_INVALID",
+                "both drill trees must declare a version in packages/plugin/plugin.yaml",
+                next_step="pass two release trees with plugin.yaml versions",
+            )
+        print(f"drill: {prev_ver} -> {cand_ver} -> {prev_ver}  (home={home})")
+        home.mkdir(parents=True, exist_ok=True)
+
+        print(f"stage 1/4 install {prev_ver}")
+        rc = _install_and_verify(previous, home)
+        if rc != 0 or installed_version(home) != prev_ver:
+            print(f"ERROR: install of {prev_ver} failed (rc={rc}, installed={installed_version(home)})", file=sys.stderr)
+            return EXIT_ERROR
+
+        seeded = seed_scope(home, home / "plugins" / ID)
+        if not seeded.get("ok"):
+            print(f"ERROR: could not seed a drill scope in the bus: {seeded.get('error')}", file=sys.stderr)
+            return EXIT_ERROR
+        print(f"stage 2/4 upgrade to {cand_ver}")
+        rc = _install_and_verify(candidate, home)
+        if rc != 0 or installed_version(home) != cand_ver:
+            print(f"ERROR: upgrade to {cand_ver} failed (rc={rc}, installed={installed_version(home)})", file=sys.stderr)
+            return EXIT_ERROR
+
+        print(f"stage 3/4 roll back to {prev_ver}")
+        rc = rollback(
+            to_spec=str(previous),
+            home=home,
+            dry_run=False,
+            force=force,
+            allow_schema=False,
+        )
+        if rc != 0:
+            print(f"ERROR: rollback to {prev_ver} exited {rc}", file=sys.stderr)
+            return rc
+        if installed_version(home) != prev_ver:
+            print(
+                f"ERROR: installed version is {installed_version(home)!r} after rollback, expected {prev_ver!r}",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+
+        print(f"stage 4/4 verify {prev_ver} and round-trip one scope on the downgraded build")
+        rc = _verify(previous, home)
+        if rc != 0:
+            print(f"ERROR: verify after rollback exited {rc}", file=sys.stderr)
+            return EXIT_ERROR
+        probe = probe_db(home / "plugins" / ID, db_path(home))
+        if not probe.get("ok") and not probe.get("skipped"):
+            print(f"ERROR: DB round-trip failed after rollback: {probe.get('error')}", file=sys.stderr)
+            return EXIT_ERROR
+        print(f"drill: OK ({prev_ver} -> {cand_ver} -> {prev_ver})")
+        return EXIT_OK
+    finally:
+        for tmp in (prev_tmp, cand_tmp):
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+        if created_home and not keep:
+            shutil.rmtree(home, ignore_errors=True)
+
+
+# ------------------------------------------------------------------------- main
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Roll the installed Hermes Swarm plugin back to a previous release.")
+    parser.add_argument("--to", required=True, help="Previous release: git ref or a tree containing scripts/install.py")
+    parser.add_argument("--candidate", default="", help="With --drill: the newer tree to upgrade to first")
+    parser.add_argument("--drill", action="store_true", help="Run install -> upgrade -> rollback -> verify -> DB probe")
+    parser.add_argument("--hermes-home", default="", help="Override target $HERMES_HOME directory")
+    parser.add_argument("--dry-run", action="store_true", help="Print the plan and the DB probe; change nothing")
+    parser.add_argument("--force", action="store_true", help="Continue even while a live pid owns this home")
+    parser.add_argument(
+        "--allow-schema-downgrade",
+        action="store_true",
+        help="Install the target even when it cannot read the current bus database",
+    )
+    parser.add_argument("--keep", action="store_true", help="With --drill: keep the temporary HERMES_HOME")
+    args = parser.parse_args(argv)
+
+    missing = _prereq.missing_requirements()
+    if missing and not args.dry_run:
+        print(_prereq.format_missing(missing), file=sys.stderr)
+        return EXIT_DEPENDENCY
+
+    home = _uninstall._resolve_home(args.hermes_home)
+    try:
+        if args.drill:
+            return drill(
+                previous_spec=args.to,
+                candidate_spec=args.candidate or str(REPO_ROOT),
+                home=home,
+                force=args.force,
+                keep=args.keep,
+            )
+        return rollback(
+            to_spec=args.to,
+            home=home,
+            dry_run=args.dry_run,
+            force=args.force,
+            allow_schema=args.allow_schema_downgrade,
+        )
+    except RollbackError as exc:
+        print(f"ERROR: {exc.code} — {exc}", file=sys.stderr)
+        if exc.next_step:
+            print(f"  next: {exc.next_step}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

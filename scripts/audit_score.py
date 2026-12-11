@@ -32,6 +32,25 @@ REQUIRED = ("question_id", "verdict", "severity", "title", "evidence")
 EVIDENCE_KINDS = ("file_line", "command", "payload", "test", "trace", "reasoning")
 
 
+VERIFIER_MARKERS = ("status", "verifier", "verifier_path", "lens", "schema", "candidate", "commit_under_test", "results", "clause_results")
+
+
+def _is_verification_artifact(data: dict[str, Any]) -> bool:
+    """A reverify-*.json is evidence about findings, not a finding package.
+
+    Auditor packages are identified by `audit_id` plus a `findings` array and carry
+    no verifier markers. Verification reports (results/clause_results, or a findings
+    array written to a different shape) are evidence the ledger cites, not records
+    this gate scores. Without this guard the documented
+    `--findings docs/v25/findings` invocation refuses to run on its own evidence
+    directory. A file that is neither a package nor a recognised artifact is still
+    an error.
+    """
+    if data.get("audit_id") and "findings" in data and not any(k in data for k in VERIFIER_MARKERS):
+        return False
+    return "findings" in data or any(k in data for k in VERIFIER_MARKERS)
+
+
 def load_findings(paths: list[Path]) -> tuple[list[dict[str, Any]], list[str]]:
     """Load every JSON finding record under the given files/directories."""
     files: list[Path] = []
@@ -50,13 +69,15 @@ def load_findings(paths: list[Path]) -> tuple[list[dict[str, Any]], list[str]]:
         except Exception as exc:
             errors.append(f"{f}: not valid JSON: {exc}")
             continue
-        if isinstance(data, dict) and isinstance(data.get("findings"), list):
+        if isinstance(data, dict) and isinstance(data.get("findings"), list) and not _is_verification_artifact(data):
             meta = {k: data.get(k) for k in ("audit_id", "auditor", "commit", "domain")}
             for item in data["findings"]:
                 if isinstance(item, dict):
                     records.append({**item, "__auditor": meta.get("auditor") or "?", "__domain": item.get("domain") or meta.get("domain") or "?"})
                 else:
                     errors.append(f"{f}: findings entry is not an object")
+        elif isinstance(data, dict) and _is_verification_artifact(data):
+            print(f"skipped verification artifact: {f}", file=sys.stderr)
         elif isinstance(data, list):
             records.extend(x for x in data if isinstance(x, dict))
         else:
@@ -210,7 +231,9 @@ def print_report(report: dict[str, Any]) -> None:
             if len(report["coverage_gaps"]) > 40:
                 print(f"  ... and {len(report['coverage_gaps']) - 40} more")
     if not report.get("records"):
-        result = "FAIL (measured nothing)"
+        result = "REFUSED (measured nothing)" if report.get("reason") else "FAIL (measured nothing)"
+    elif report.get("errors"):
+        result = "FAIL (invalid finding records)"
     elif report.get("blockers") or report.get("coverage_gaps"):
         result = "FAIL"
     elif not report.get("coverage_enforced", True):

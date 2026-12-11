@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/MAHDI-AQ/hermes-swarm/security/policy
+    about: Read the security policy first. Private advisories were not enabled on 2026-12-11; if no private form is offered, never post details publicly.
+  - name: Documentation index
+    url: https://github.com/MAHDI-AQ/hermes-swarm/tree/master/docs
+    about: Architecture, Board API, quickstart, support matrix, and the v25 audit kit.

@@ -1,0 +1,122 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "operations",
+  "commit": "3857258",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "OPS-01",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Missing PyYAML makes install.py exit with a raw ModuleNotFoundError traceback",
+      "evidence": {
+        "kind": "command",
+        "command": "python -S scripts/install.py --dry-run",
+        "output": "Traceback (most recent call last):\n  File \"scripts/install.py\", line 35, in <module>\n    import yaml\nModuleNotFoundError: No module named 'yaml'\nexit=1",
+        "detail": "scripts/install.py imports yaml at module scope with no guard or prerequisite preflight, so a clean host without PyYAML gets a stack trace instead of an instruction. The tool surface is much better: six bad hive_* calls (missing scope, bad action, malformed workers, empty body, unknown @target, disallowed claim) all returned typed JSON with error_code, retryable and next/hint, with no traceback and no home-path leak.",
+        "repro": "python -S scripts/install.py --dry-run  # -S hides site-packages, simulating a host without PyYAML"
+      },
+      "impact": "The first command a stranger runs on a clean machine fails opaquely; the user cannot tell that installing PyYAML is the fix.",
+      "fix": "Wrap the import: try/except ModuleNotFoundError and print 'PyYAML is required: python -m pip install pyyaml', then exit 1. Add a prerequisite preflight that names every missing module before any copy.",
+      "test": "Subprocess test invoking install.py with an interpreter that cannot import yaml: assert rc=1, the message names PyYAML, and combined output contains no 'Traceback'.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-02",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Swarm log records have no scope/session correlation field; 141 of 172 calls omit any scope token",
+      "evidence": {
+        "kind": "command",
+        "command": "python - <<'PY' (scan packages/plugin for logger calls and scope/session tokens; grep addHandler/basicConfig/RotatingFileHandler) PY",
+        "output": "log_calls= 172 (non-test); 31 mention scope_id/session_id in message text, 141 mention neither; 0 structured scope fields; 0 addHandler/basicConfig/FileHandler/RotatingFileHandler in packages/plugin. Host: gateway.log 5 MiB x 3 rotation and RedactingFormatter; recent gateway lines carry a host session tag, but the plugin never calls set_session_context, so watchdog/runner background threads log with an empty tag.",
+        "detail": "The plugin adds no handler, formatter or rotation of its own, so it inherits the host's bounded gateway.log (5 MiB x 3) and RedactingFormatter: growth and secret redaction are host-owned and hold. Correlation does not: it is ad hoc message text. Only 31/172 calls mention a scope/session, none attach a structured field, and the sweeper's error path logs only the DB path (packages/plugin/_watchdog/discovery.py:364) while the persist-skip path happens to embed scope_id (packages/plugin/_watchdog/state.py:592). The single 'correlation_id' token in the tree is a spawn argument, not a log field.",
+        "repro": "Scan logger call sites for 'scope_id|session_id' and for a logging Filter/Adapter that injects them; both counts show no correlation mechanism."
+      },
+      "impact": "Two concurrent swarms' log lines cannot be separated or filtered by room, so stall diagnosis degrades to guessing from timestamps and free-text.",
+      "fix": "Attach a logging.Filter or LoggerAdapter that injects swarm_scope/swarm_session into every record, add those fields to the plugin's formatter, and document the log level that exposes swarm debug lines.",
+      "test": "Capture one record each from bus, watchdog and spawn; assert record.swarm_scope is set. A two-scope run asserts every captured line maps to exactly one scope.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Verify names a one-byte file mutation and a config-key change, then returns green after restore",
+      "evidence": {
+        "kind": "command",
+        "command": "git archive 3857258 | tar -x -C \"$TMPDIR/ops_audit/src\" && python scripts/install.py --hermes-home \"$TMPDIR/ops_audit/home2\" && python scripts/install.py --verify --hermes-home \"$TMPDIR/ops_audit/home2\"  # then append one byte to installed board_state.py and set allow_gateway_injection:false; verify; restore; verify",
+        "output": "install rc=0; verify: OK (version=24.0.0, files=151, skills=['swarm','swarm-cooperation']) rc=0. Mutated: verify: FAILED rc=1 -> 'SHA-256 mismatch vs manifest (plugin): board_state.py', 'SHA-256 mismatch vs repo (plugin): board_state.py', 'unexpected stale file in install (plugin): board_state.py.orig', 'plugins.entries.hermes-swarm.allow_gateway_injection is not true'. After restore: verify: OK rc=0. hermes plugins doctor hermes-swarm --ci -> 'OK: runtime discovery, manifest parsing, import, and registration passed; registrations: 9 tool(s), 18 hook(s)'.",
+        "detail": "verify_install hashes every installed file against both the manifest and the repo source, checks required files, version lockstep (plugin.yaml / .hermes-package.json / both SKILL.md), plugins.enabled plus allow_gateway_injection, hive_* namespace collisions, and imports board_state.API_VERSION. Install/verify ran from a git archive of 3857258 in an isolated HERMES_HOME; the doctor ran against the currently installed tree (24.0.0) and proved runtime discovery, import and 9 tool / 18 hook registrations. The doctor does not probe a gateway route, which is outside the five checks named by this question."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-04",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "No upgrade/rollback procedure or previous-version drill exists; upgrade is marked unverified",
+      "evidence": {
+        "kind": "command",
+        "command": "grep -rniE 'rollback|downgrade|previous (release|version)' README.md docs/*.md CHANGELOG.md; git tag --list; sed -n '105,115p' docs/SUPPORT-MATRIX.md",
+        "output": "No user-facing rollback section. Hits are architecture/planning text and the config.yaml backup rollback only. 'git tag --list' is empty. SUPPORT-MATRIX: 'Upgrade 24 -> 25 with an open scope | Unverified | Not executed.' and 'Windows locked-file upgrade | Unverified'; README:197-198 lists upgrade scenarios as not yet executed.",
+        "detail": "The installer can overwrite in place and keeps config.yaml.bak-hermes-swarm, but there is no documented command to return to a previous plugin version, no named/tagged previous artifact, and no drill showing the old code boots against the current v8 database. The branch is frozen at 24.0.0, so the exact previous version is not identified in any release note.",
+        "repro": "grep for rollback/downgrade in user docs; git tag --list; read the SUPPORT-MATRIX upgrade rows."
+      },
+      "impact": "After a bad upgrade the user has no tested way back; a downgrade may meet an incompatible schema and a half-overwritten tree.",
+      "fix": "Document and script rollback: tag/pin the previous release, reinstall from that tag, verify, and state DB compatibility. Add an install --version/rollback path and a two-version drill.",
+      "test": "CI drill: install N, upgrade to N+1, roll back to N, --verify 0, open the bus and round-trip one scope on the downgraded build.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-05",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "No support-bundle script or documented recipe exists to collect redacted diagnostics",
+      "evidence": {
+        "kind": "file_line",
+        "file_line": "docs/MARKETPLACE-CHECKLIST.md:47",
+        "detail": "The checklist row 'Support-bundle recipe (no secrets)' is UNVERIFIED with 'No support-bundle script or documented recipe exists.' scripts/ contains only audit_score.py, check_tool_namespaces.py, install.py and uninstall.py; a grep for support bundle/diagnostics collection returns no implementation. /state exposes counters and the doctor prints versions, but nothing assembles them for support or redacts the result as a bundle.",
+        "repro": "ls scripts; grep -rn 'support.bundle|bundle' scripts packages/plugin --include=*.py"
+      },
+      "impact": "A stalled user must hand-assemble versions, log tails and state counters; support triage is slow and may collect secrets or personal paths.",
+      "fix": "Add scripts/support_bundle.py: versions, manifest summary, doctor output, /state health counters without message bodies, and the last N redacted log lines, written to a zip. Document one command in README/SUPPORT-MATRIX.",
+      "test": "Run the bundle against a temp home with a planted secret and a stalled scope; assert the archive contains versions/health/state and no secret or full home path.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-06",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Watchdog health is computed but never surfaced; a stalled supervisor is silent and no guide lists manual recovery",
+      "evidence": {
+        "kind": "command",
+        "command": "pytest packages/plugin/tests/test_v25_governance_residuals.py -q -k res04; grep -rn '\\.health()' packages/plugin --include=*.py | grep -v tests | wc -l; grep -rn 'watchdog' packages/plugin/dashboard/*.py packages/plugin/_board/*.py",
+        "output": "3 passed, 8 deselected in 0.47s (stuck-closing recovers on close retry, bus sweep recovers both scopes, in-flight close returns scope_close_in_progress). health() consumers outside tests = 0. The dashboard/board grep shows escalation and dismiss_watchdog plumbing but no watchdog health field in /state.",
+        "detail": "Auto-heal is real: restart-orphan requeue, zombie/member reclaim, expired claims, and recovery of a scope wedged in 'closing' when close is retried (tests above). /state does surface member stalls and orphaned sessions (runtime_liveness.stalled_count/orphaned_count, packages/plugin/_board/projection.py:722-728), but not the supervisor's own health. Two gaps remain. (1) _watchdog/service.py:81 computes health()/degraded/reason, and nothing outside tests reads it, so a wedged daemon is invisible. (2) A DB with only closing scopes is not swept because discovery only targets DBs with open scopes (packages/plugin/_watchdog/discovery.py:331), so recovery needs an explicit close/reopen, and README:197-198 says crash recovery was never executed and no user-facing auto-vs-manual list exists.",
+        "repro": "grep for health() consumers; read README Known limitations; simulate a closing-only scope and note the sweep never selects its DB."
+      },
+      "impact": "A wedged watchdog or a scope stuck in closing looks like a hung swarm; the user is not told to retry close/reopen or restart the gateway.",
+      "fix": "Expose watchdog.health() in /state and the cockpit health card, document auto-heal versus manual recovery, and either sweep closing-only partitions or raise a visible needs_you item for a stuck closing scope.",
+      "test": "API test asserts /state.watchdog.healthy and reason; an integration test asserts a closing-only DB is recovered without a user call or appears in needs_you.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-07",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Uninstall has no live-process check; a held file leaves a partial tree with the plugin already disabled",
+      "evidence": {
+        "kind": "command",
+        "command": "hold plugins/hermes-swarm/_bus/pool.py open in a process; python scripts/install.py --uninstall --hermes-home <tmp>",
+        "output": "rc=3; 'files: partially removed ... (locked: .../_bus/pool.py)'; desktop-plugins and both skills removed; 'config: hermes-swarm disabled (backup config.yaml.bak-hermes-swarm)'; tree_exists=True; file_exists=True; stderr instructs to close Hermes Desktop/gateway and re-run.",
+        "detail": "The uninstall branch (scripts/install.py:1041-1067) removes target directories and patches config without checking for a live gateway/pid and without calling the plugin teardown. A thorough teardown exists but only on ctx.on_unload and atexit (packages/plugin/__init__.py:174-179 -> cancel_steer.shutdown_runtime:921-956, which interrupts runners and kills lane process trees). So a live process is neither stopped nor refused: on Windows the result is a half-removed install whose plugin is already disabled, and where locks do not exist the code can disappear under running runners. README:155 instructs the user to close the app first, making it a manual prerequisite rather than a safe live path.",
+        "repro": "Serve a temp install, hold one installed file open, run uninstall; observe rc=3, partial tree, and config disabled."
+      },
+      "impact": "A user who uninstalls without closing Hermes gets a half-removed, already-disabled install and a still-running scope; recovery requires manual cleanup and a re-run.",
+      "fix": "Probe for a live gateway (pid/port) and refuse with a typed next step, or invoke graceful shutdown before removal. Only disable config after removal succeeds.",
+      "test": "Live-disable drill: start a scope, run uninstall, assert either a clean refusal with next step or a clean teardown, then reopen the DB and assert no runner threads or corrupt rows.",
+      "confidence": "high"
+    }
+  ]
+}

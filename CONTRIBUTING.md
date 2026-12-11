@@ -14,9 +14,12 @@ is loaded by the host; it does not vendor or modify the host.
 
 ## Development setup
 
-Requirements: Python with `PyYAML`, `pytest`, and Node.js for the desktop half. Verified on this
-host: Python `3.11` for the pytest suite, Python `3.14.9` for installer and helper scripts, Node.js
-`26.4.0`, and `uv 0.12.17`. Other versions are unverified (see
+Requirements: Python with the dependency set below, and Node.js for the desktop half. `PyYAML`
+alone is enough to run the plugin, but the test suite also imports `fastapi`, `starlette` (through
+`httpx`), `ruamel.yaml`, and `jsonschema` at collection time — a venv with only `pyyaml pytest`
+stops with eight `ModuleNotFoundError`s before a single test executes. Verified on this host: Python
+`3.11` for the pytest suite, Python `3.14.9` for installer and helper scripts, Node.js `26.4.0`, and
+`uv 0.12.17`. Other versions are unverified (see
 [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md)).
 
 ```bash
@@ -24,7 +27,8 @@ git clone https://github.com/MAHDI-AQ/hermes-swarm.git
 cd hermes-swarm
 
 uv venv --python 3.11
-uv pip install pyyaml pytest
+# Same set CI installs (.github/workflows/ci.yml, "Install Python test dependencies").
+uv pip install pytest pyyaml fastapi httpx ruamel.yaml jsonschema
 ```
 
 Using `--python 3.11` matches the interpreter used for the verified test suite. `uv venv` without
@@ -57,17 +61,27 @@ and installed by `scripts/install.py`.
 | Install and verify | `python scripts/install.py && python scripts/install.py --verify` |
 | Uninstall | `python scripts/uninstall.py` |
 
-At the time of this pass, a full run collected 367 tests: 365 passed, 1 skipped, 1 expected failure
-(`xfailed`), in 4m27s on the verification host, with no warnings. See
-[docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact row. The tree is moving; re-run the
-suite after pulling instead of relying on that count.
+`pytest packages/plugin/tests -q --tb=short` runs the whole suite. The last recorded collected,
+passed, and skipped numbers live in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) — that file is
+the only place this repository quotes a count, and the CI `docs` job fails if this file or `README.md`
+starts quoting one again. The tree is moving; re-run the suite after pulling instead of trusting an
+older number.
 
 The desktop browser harness needs its dev dependencies (`npm install` in `packages/desktop/tests`);
 the SSR surface test uses a local stub and does not need them.
 
-CI is defined in `.github/workflows/ci.yml` for Ubuntu, macOS, and Windows on Python 3.11. It has not
-produced a recorded run in this tree; do not treat a green local Windows run as a cross-platform
-receipt.
+CI is defined in `.github/workflows/ci.yml` and has three jobs: the Windows/macOS/Linux matrix on
+Python 3.11, a `host-doctor` job that installs the real Hermes CLI and runs
+`hermes plugins doctor --ci` plus a deliberately broken manifest that must be rejected, and a `docs`
+job that checks version lockstep, the documented test count, and relative links. Run ids and
+retained artifacts are on the Actions tab; [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) names
+the runs its rows came from. A green local Windows run is not a cross-platform receipt.
+
+Open issues with the templates in `.github/ISSUE_TEMPLATE/` (bug reports require the version, OS,
+exact command, and evidence) and send pull requests through
+[.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Security reports do **not**
+belong in a public issue: use the private advisory channel in [SECURITY.md](SECURITY.md).
+Participation is covered by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 `install.py` writes to `$HERMES_HOME` and edits `config.yaml`. Use `--dry-run` first. On Windows,
 close Hermes Desktop and the gateway before a real install or uninstall; a locked file produces exit

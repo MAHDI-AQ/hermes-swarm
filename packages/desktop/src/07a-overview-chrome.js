@@ -1,6 +1,9 @@
 // ── the band (collapsed composer strip) ────────────────────────────────────
 
 function Band({ t, data, telemetry, expanded, onToggle, offline }) {
+  const transportMode = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
+  const channel = transportMode
+  const skew = stateVersionSkew(data)
   const counts = data.tree_counts || data.counts || {}
   const active = Number(counts.active) || 0
   const total = Number(counts.members) || 0
@@ -38,6 +41,16 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
           'aria-hidden': 'true'
         },
         'dot'
+      ),
+      jsx(
+        'span',
+        {
+          className: cn('hsw-band-transport', `is-${channel}`),
+          'data-transport': channel,
+          title: t(`transport.${channel}Title`),
+          children: t(`transport.${channel}`)
+        },
+        'transport'
       ),
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'title'),
       jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
@@ -208,13 +221,139 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
           )
         : null,
       offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }, 'offline') : null,
+      skew
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-band-skew',
+              'data-version-skew': String(skew.api),
+              title: t('notice.versionBandTitle', `v${skew.api}`, `v${skew.expected}`),
+              children: t('notice.versionPill', `v${skew.api}`, `v${skew.expected}`)
+            },
+            'skew'
+          )
+        : null,
       jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' }, 'caret')
     ]
   })
 }
 
-// ── panel chrome & scope selector ──────────────────────────────────────────
+/**
+ * Always-visible first-load surface. When `/state` has no payload yet the cockpit used to render
+ * 0 bytes: a slow gateway looked identical to a broken one and a 503 gave the user nothing to act
+ * on. This keeps a one-line chip in the composer band with the real error text and a Retry.
+ */
+function SwarmBandStandby({ t, expanded = false, loading = false, error = '', transport = 'poll', onRetry = null, onToggle = null }) {
+  // A session outside any swarm resolves /state in one round-trip; never flash a chip for that.
+  // SSR renders the loading chip straight away (no timers), the live client waits ~900ms.
+  const [delayed, setDelayed] = useState(() => typeof window === 'undefined')
+  useEffect(() => {
+    if (!loading) {
+      setDelayed(true)
+      return undefined
+    }
+    if (delayed) return undefined
+    const timer = setTimeout(() => setDelayed(true), 900)
+    return () => clearTimeout(timer)
+  }, [loading, delayed])
+  const detail = String(error || '').trim()
+  const failed = !loading
+  if (loading && !delayed) return null
+  return jsx('div', {
+    className: 'hsw-root hsw-root--standby',
+    'data-hsw-standby': failed ? 'error' : 'loading',
+    children: jsxs('div', {
+      className: cn('hsw-band-state', failed ? 'is-error' : 'is-loading'),
+      role: 'status',
+      'aria-live': 'polite',
+      children: [
+        jsx(StatusDot, { tone: failed ? 'warn' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }, 'dot'),
+        jsx(
+          'span',
+          {
+            className: cn('hsw-band-state-mode', `is-${transport}`),
+            'data-transport': transport,
+            title: t(`transport.${transport}Title`),
+            children: t(`transport.${transport}`)
+          },
+          'mode'
+        ),
+        jsx(
+          'span',
+          { className: 'hsw-band-state-title', children: failed ? t('band.loadErrorTitle') : t('band.connecting') },
+          'title'
+        ),
+        failed && detail
+          ? jsx('span', { className: 'hsw-band-state-msg hsw-mono', title: detail, children: detail }, 'msg')
+          : null,
+        !failed
+          ? jsx('span', { className: 'hsw-band-state-hint', children: t('band.connectingHint') }, 'hint')
+          : null,
+        jsx('span', { className: 'hsw-spacer' }, 'sp'),
+        failed && onRetry
+          ? jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-band-retry',
+                'data-band-retry': '1',
+                onClick: event => {
+                  if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                  onRetry()
+                },
+                children: t('band.retry')
+              },
+              'retry'
+            )
+          : null,
+        !failed && onToggle
+          ? jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-band-retry is-quiet',
+                'data-band-toggle': '1',
+                onClick: event => {
+                  if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                  onToggle()
+                },
+                children: t(expanded ? 'panel.close' : 'band.open')
+              },
+              'toggle'
+            )
+          : null
+      ]
+    })
+  })
+}
 
+/**
+ * Persistent, non-blocking contract banner: shows when the gateway's Board API version (or plugin
+ * version) disagrees with this bundle. Read-only tabs keep working underneath.
+ */
+function VersionBanner({ t, data }) {
+  const skew = stateVersionSkew(data)
+  const pSkew = pluginVersionSkew(data)
+  const partial = !skew && isUnversionedState(data) && isSkeletalState(data)
+  if (!skew && !pSkew && !partial) return null
+  const lines = []
+  if (skew) lines.push(t('notice.apiLine', `v${skew.api}`, `v${skew.expected}`))
+  if (pSkew) lines.push(t('notice.pluginLine', pSkew.announced, pSkew.bundled))
+  if (partial) lines.push(t('notice.partialLine'))
+  return jsxs('div', {
+    className: cn('hsw-version-banner', skew && 'is-newer', partial && 'is-partial'),
+    role: 'status',
+    'data-version-skew': skew ? String(skew.api) : '0',
+    'data-version-expected': String(STATE_API_VERSION),
+    children: [
+      jsx('span', { className: 'hsw-version-k', children: t('notice.versionTitle') }, 'k'),
+      jsx('span', { className: 'hsw-version-body', children: lines.join(' · ') }, 'body'),
+      jsx('span', { className: 'hsw-version-fix', children: t('notice.versionFix') }, 'fix')
+    ]
+  })
+}
+
+// ── panel chrome & scope selector ──────────────────────────────────────────
 const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null }) {
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
@@ -227,8 +366,10 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   const goalTitle = overview.goal_title || splitGoalFallback(overview.goal).title
   const panelHeading = goalTitle || `${t('panel.title')} ${swarmInfo.short || ''}`.trim()
   const activeMembers = Number(headerCounts.active) || 0
+  const capacity = capacityModel(data)
   const fxMode = useFxMode()
   const isLite = fxMode === 'lite'
+  const transport = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
 
   const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
   const membersCnt = Number(counts.members) || (data.members || []).length || 0
@@ -263,6 +404,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               ? jsx('span', { className: 'hsw-head-scope', children: activeScope.label }, 'scope')
               : null,
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            jsx(CapacityProfileBadge, { t, capacity }, 'cap'),
             jsxs(
               'span',
               {
@@ -283,6 +425,16 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                 ]
               },
               'live'
+            ),
+            jsx(
+              'span',
+              {
+                className: cn('hsw-transport-pill', `is-${transport}`),
+                'data-transport': transport,
+                title: t(`transport.${transport}Title`),
+                children: t(`transport.${transport}`)
+              },
+              'transport'
             ),
             onOpenPalette
               ? jsxs(
@@ -344,6 +496,8 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
         },
         'top'
       ),
+      jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
+      jsx(VersionBanner, { t, data }, 'version'),
       jsx(
         'div',
         {

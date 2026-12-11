@@ -50,6 +50,51 @@ the coordinator does. Start small the first time: one page, one file, one questi
 A normal small goal is a handful of tasks. Bigger goals (a feature, a report from many sources)
 take longer and spawn more teammates.
 
+## 2:00 — Choosing the team size (optional)
+
+Every swarm runs under a **profile**: a preset for how many seats it starts with and how it is
+governed. You do not have to pick one — the default is **P5 (Squad)**: a coordinator, two workers and
+an independent verifier, which is right for most first runs.
+
+| Profile | Preset | Seats | Reach for it when |
+|---|---|---:|---|
+| P3 | Pocket | 3 | one bug, page, brief or question |
+| P5 | Squad | 5 | one small feature, report or docs set (the default) |
+| P7 | Team | 7 | a feature across several files with a real integration point |
+| P9 | Program | 9 | two workstreams that depend on each other |
+| P12 | Studio | 12 | a release-sized slice; quality and security judged separately |
+| P16 | Crew | 16 | the same shape with a deeper worker bench |
+| P24 | Division | 24 | two divisions with cross-division dependencies |
+| P32 | Enterprise | 32 | a program with six leads |
+| P48 / P64 / P128 | Federation / Corporation / Portfolio | 48 / 64 / 128 | batch or portfolio work, queued rather than interactive |
+
+To change it:
+
+```yaml
+plugins:
+  entries:
+    hermes-swarm:
+      config:
+        profile: P7
+```
+
+Config is read when the gateway starts, so restart it; `/swarm status` then shows the active preset
+(`Profile    P7 Team · 7 seats`).
+
+The other dials move with the preset rather than being separate switches: verification is per-task at
+P3/P5, per-step from P7, and adds a second independent judge from P12; native worktrees become required
+for code lanes at P7 and for every lane at P9; campaigns switch from off to optional at P7 and on at
+P9. The Swarm panel shows more at higher profiles, but `/swarm status` reads the same at every one.
+
+Two things worth knowing:
+
+- A profile is a **preset, not a cap**. Ask for any role — "add a security reviewer" — and the swarm
+  notes it is outside the preset and spawns it anyway. Nothing is refused.
+- Wider is not better. P12+ on a one-file change is pure overhead, and P48+ queues surplus seats on a
+  host that cannot hold them.
+
+Full matrix, every dial and the selection rules: [PROFILES.md](PROFILES.md).
+
 ## 2:30 — Watching it, without watching it
 
 ```
@@ -118,5 +163,6 @@ State lives in `$HERMES_HOME/plugin-data/swarm-bus/`. Uninstalling does not dele
 ## Where to go next
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — how the pieces fit together.
+- [PROFILES.md](PROFILES.md) — the full P3…P128 ladder and how to choose one.
 - [SUPPORT-MATRIX.md](SUPPORT-MATRIX.md) — tested platforms, honestly labelled.
 - [BOARD-API.md](BOARD-API.md) — the data the cockpit and gateway expose.

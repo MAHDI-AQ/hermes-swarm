@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -277,6 +279,290 @@ def _awaiting_line(awaiting: Mapping[str, Any]) -> tuple[str, str]:
     return "", ""
 
 
+_PROFILE_KEYS = (
+    "profile",
+    "swarm_profile",
+    "seat_profile",
+    "profile_preset",
+)
+
+# Optional host-provided module that owns the seat ladder (``_bus/profiles.py`` in
+# this plugin). The plugin is plugin-only, so the module may simply not exist in a
+# stripped host: every lookup then degrades to the built-in ladder below, to the
+# board/config value, and to no line at all when neither names a profile.
+_PROFILE_MODULES = (
+    "_bus.profiles",
+    "_policies.seat_profiles",
+    "profile_ladder",
+    "seat_profiles",
+)
+
+# Fallback copy of the documented presets (docs/architecture/08-profile-ladder.md):
+# code -> (name, seats). A host module that exposes a wider ladder wins.
+_SEAT_LADDER: dict[str, tuple[str, int]] = {
+    "P3": ("Pocket", 3),
+    "P5": ("Squad", 5),
+    "P7": ("Team", 7),
+    "P9": ("Program", 9),
+    "P12": ("Studio", 12),
+    "P16": ("Crew", 16),
+    "P24": ("Division", 24),
+    "P32": ("Enterprise", 32),
+    "P48": ("Federation", 48),
+    "P64": ("Corporation", 64),
+    "P128": ("Portfolio", 128),
+}
+
+
+def _profile_mod() -> Any:
+    """The optional seat-ladder module, or None when the host does not ship one."""
+    for name in _PROFILE_MODULES:
+        try:
+            mod = (
+                importlib.import_module(f".{name}", __package__)
+                if __package__
+                else importlib.import_module(name)
+            )
+        except Exception:
+            continue
+        if mod is not None:
+            return mod
+    return None
+
+
+def _ladder_from(mod: Any) -> dict[str, Any]:
+    """The module's preset table ({code: (name, seats)}, {code: {...}} or presets)."""
+    if mod is None:
+        return {}
+    for attr in ("PROFILES", "PROFILE_LADDER", "SEAT_LADDER", "LADDER"):
+        table = getattr(mod, attr, None)
+        if isinstance(table, Mapping) and table:
+            return {str(k).strip().upper(): v for k, v in table.items()}
+    return {}
+
+
+def _ladder_entry(code: str, entry: Any) -> dict[str, Any] | None:
+    """(code, name, seats) from one ladder row: tuple, mapping, preset object or int."""
+    name = ""
+    seats: Any = None
+    if isinstance(entry, Mapping):
+        name = str(entry.get("display_name") or entry.get("name") or entry.get("title") or "").strip()
+        seats = entry.get("seats", entry.get("seat_count", entry.get("seats_total")))
+    elif isinstance(entry, (tuple, list)):
+        if len(entry) >= 2:
+            name, seats = str(entry[0]).strip(), entry[1]
+        elif len(entry) == 1:
+            seats = entry[0]
+    elif hasattr(entry, "seats") or hasattr(entry, "display_name"):
+        name = str(getattr(entry, "display_name", "") or getattr(entry, "name", "") or "").strip()
+        seats = getattr(entry, "seats", None) or getattr(entry, "seat_count", None)
+    elif not isinstance(entry, bool):
+        seats = entry
+    count = _count(seats)
+    if not code and not count:
+        return None
+    return {"code": code, "name": name, "seats": count}
+
+
+def _profile_from_value(raw: Any, ladder: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Normalize a preset code, preset name, seat count or profile object."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if hasattr(raw, "to_dict") and callable(getattr(raw, "to_dict")):
+        try:  # a preset object (ProfilePreset) -> the same shape as a board dict
+            raw = raw.to_dict()
+        except Exception:
+            pass
+    if isinstance(raw, Mapping):
+        code_raw = (
+            raw.get("code") or raw.get("id") or raw.get("profile") or raw.get("key")
+            or raw.get("preset") or raw.get("name") or raw.get("slug")
+        )
+        name_raw = raw.get("display_name") or raw.get("name") or raw.get("title") or raw.get("label")
+        seats_raw = raw.get("seats", raw.get("seat_count", raw.get("seats_total")))
+        matched = _profile_from_value(code_raw, ladder)
+        if matched is None and name_raw is not None and name_raw != code_raw:
+            matched = _profile_from_value(name_raw, ladder)
+        if matched is not None:
+            if seats_raw is not None and _count(seats_raw):
+                matched = dict(matched, seats=_count(seats_raw))
+            if name_raw and not matched.get("name"):
+                matched = dict(matched, name=str(name_raw).strip())
+            return matched
+        count = _count(seats_raw)
+        if count:
+            name = str(name_raw or "").strip()
+            return {"code": "", "name": name or "custom", "seats": count}
+        return None
+
+    token = str(raw).strip()
+    if not token:
+        return None
+    upper = token.upper()
+    # An explicit preset code anywhere in the value ("P7", "p7 team", "P07").
+    for found in re.findall(r"P\d+", upper):
+        code = found if found in ladder else f"P{int(found[1:]):d}"
+        if code in ladder:
+            return _ladder_entry(code, ladder[code])
+    # A preset name ("Team", "studio", "P12 Studio").
+    words = token.lower().replace("_", " ").replace("-", " ").split()
+    for code, entry in ladder.items():
+        parts = _ladder_entry(code, entry) or {}
+        name = str(parts.get("name") or "").strip().lower()
+        if name and name in words:
+            return parts
+    # A bare seat count ("7", "128").
+    count = _count(token) if token.isdigit() else 0
+    if count:
+        for code, entry in ladder.items():
+            parts = _ladder_entry(code, entry) or {}
+            if parts.get("seats") == count:
+                return parts
+        return {"code": "", "name": "custom", "seats": count}
+    return None
+
+
+def _profile_from_sources(data: Mapping[str, Any]) -> Any:
+    """A seat profile recorded on the board for this swarm, if any.
+
+    ``capacity.profile`` is deliberately not read: the board's capacity slice names
+    the engine's decode shape, not the team's seat preset.
+    """
+    for src in (data, _digest_source(data)):
+        if not isinstance(src, Mapping):
+            continue
+        for key in _PROFILE_KEYS:
+            value = src.get(key)
+            if value not in (None, "", {}, []):
+                return value
+    return None
+
+
+def _profile_from_module(config: Mapping[str, Any]) -> Any:
+    """The profile the host module calls active, resolved with the runtime config."""
+    mod = _profile_mod()
+    if mod is None:
+        return None
+    for fn_name in ("current_profile", "active_profile", "get_active_profile"):
+        fn = getattr(mod, fn_name, None)
+        if not callable(fn):
+            continue
+        for call in (lambda: fn(config), lambda: fn()):
+            try:
+                value = call()
+            except TypeError:
+                continue
+            except Exception:
+                break
+            if value not in (None, "", {}, []):
+                return value
+            break
+    for attr in ("ACTIVE_PROFILE", "CURRENT_PROFILE"):
+        value = getattr(mod, attr, None)
+        if value not in (None, "", {}, []):
+            return value
+    return None
+
+
+def _runtime_config() -> Mapping[str, Any]:
+    try:
+        rc = _rs.get_runtime_config()
+    except Exception:
+        return {}
+    return rc if isinstance(rc, Mapping) else {}
+
+
+def _profile_from_config(config: Mapping[str, Any]) -> Any:
+    for key in _PROFILE_KEYS:
+        value = config.get(key)
+        if value not in (None, "", {}, []):
+            return value
+    return None
+
+
+def _active_profile(data: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The active seat profile (code, name, seats) or None when nothing names one."""
+    try:
+        mod = _profile_mod()
+        ladder = _ladder_from(mod) or dict(_SEAT_LADDER)
+        config = _runtime_config()
+        for raw in (
+            _profile_from_sources(data if isinstance(data, Mapping) else {}),
+            _profile_from_config(config),
+            _profile_from_module(config),
+        ):
+            info = _profile_from_value(raw, ladder)
+            if info is not None and (info.get("code") or info.get("seats")):
+                return info
+    except Exception as exc:  # noqa: BLE001 - status must never fail on profile lookup
+        _rs.logger.debug("hermes-swarm status profile unavailable: %s", exc)
+    return None
+
+
+def _profile_line(info: Mapping[str, Any]) -> str:
+    code = str(info.get("code") or "").strip()
+    name = str(info.get("name") or "").strip()
+    bits = [code] if code else []
+    if name and name != code:
+        bits.append(name)
+    label = " ".join(bits) or "custom"
+    seats = _count(info.get("seats"))
+    if seats:
+        label += f" · {seats} seat{'s' if seats != 1 else ''}"
+    return f"Profile    {label}"
+
+
+def _watchdog_module() -> Any:
+    """The ``watchdog`` facade module (resolved by name, never by attribute).
+
+    ``runtime_state`` forwards ``_watchdog`` to the ``_watchdog`` *subpackage* once the plugin
+    package is registered, so ``_rs._watchdog()`` is not callable at status time; importing the
+    facade by name keeps this consumer working in both package and bare import modes.
+    """
+    name = f"{__package__}.watchdog" if __package__ else "watchdog"
+    try:
+        return importlib.import_module(name)
+    except Exception:  # pragma: no cover - status must never fail on a missing facade
+        return None
+
+
+def _watchdog_health() -> dict[str, Any] | None:
+    """Live watchdog health for status consumers (fail-safe; ``None`` when unavailable)."""
+    try:
+        wd = _watchdog_module()
+        fn = getattr(wd, "health", None) if wd is not None else None
+        if not callable(fn):
+            return None
+        out = fn()
+        return dict(out) if isinstance(out, Mapping) else None
+    except Exception as exc:  # noqa: BLE001 - status must never fail on a health read
+        _rs.logger.debug("hermes-swarm status watchdog health unavailable: %s", exc)
+        return None
+
+
+def _watchdog_health_line(health: Mapping[str, Any] | None = None) -> str:
+    """One line of user-facing truth when the self-healing daemon is not healthy.
+
+    A watchdog that was never started (no swarm yet) is silence, not a warning: only a
+    daemon that has run and then stopped, stalled, or is shutting down is surfaced, so a
+    wedged supervisor can no longer look like a hung swarm with no explanation.
+    """
+    h = health if isinstance(health, Mapping) else _watchdog_health()
+    if not h or h.get("healthy"):
+        return ""
+    started = bool(h.get("iterations") or h.get("sweeps") or h.get("thread_alive"))
+    if not started:
+        return ""
+    reason = str(h.get("reason") or "")
+    if reason == "thread_dead":
+        detail = "stopped — no further progress checks or nudges"
+    elif reason == "stopping":
+        detail = "stopping with the gateway"
+    else:
+        detail = f"no sweep for {float(h.get('sweep_age_s') or 0.0):.0f}s (self-healing delayed)"
+    return f"Watchdog   {detail} — restart the gateway if this persists"
+
+
 def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     """Human digest: goal, phase, workers, what needs the user, and one next action."""
     counts, members = _digest_counts(data)
@@ -329,6 +615,14 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     lines = [
         f"Swarm · {goal}",
         f"Phase      {' · '.join(phase_bits)}",
+    ]
+    profile = _active_profile(data)
+    if profile:
+        lines.append(_profile_line(profile))
+    health_line = _watchdog_health_line()
+    if health_line:
+        lines.append(health_line)
+    lines += [
         f"Needs you  {needs}",
         f"Next       {nxt}",
     ]
@@ -379,6 +673,23 @@ def _render_detail(data: dict[str, Any]) -> str:
                 f"{_rs._flat(msg.get('sender_name') or msg.get('sender'), 32)}: "
                 f"{_rs._flat(msg.get('body'), 120)}"
             )
+
+    # OPS-06: the self-healing daemon's own state is part of the board, not a hidden global.
+    health = _watchdog_health()
+    if health:
+        lines.append("Watchdog:")
+        if health.get("healthy"):
+            state_txt = "healthy"
+        else:
+            state_txt = f"degraded ({health.get('reason') or 'unknown'})"
+        bits = [state_txt, f"{int(health.get('sweeps') or 0)} sweep(s)"]
+        if int(health.get("restarts") or 0):
+            bits.append(f"{int(health.get('restarts') or 0)} restart(s)")
+        if int(health.get("closing_recovered") or 0):
+            bits.append(f"{int(health.get('closing_recovered') or 0)} stuck close(s) recovered")
+        if health.get("last_error"):
+            bits.append(f"last error: {_rs._flat(health.get('last_error'), 120)}")
+        lines.append("  - " + " · ".join(bits))
     return "\n".join(lines)
 
 

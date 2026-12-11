@@ -8,12 +8,69 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from . import logs
 from .state import (
     _ACTIVATION_MODES, _CLAIMS_ENFORCE_MODES, _CONFIG_LOCK, _DEFAULT_TOPOLOGIES, _ISOLATION_MODES,
-    _MASCOT_MOTIONS, _MEMBERS_DENSITIES, _MODEL_TIERS, _QA_GATE_MODES, _RUNTIME_CONFIG,
+    _MASCOT_MOTIONS, _MEMBERS_DENSITIES, _MODEL_TIERS, _PROFILE_CHOICES, _QA_GATE_MODES, _RUNTIME_CONFIG,
     _RUNTIME_CONFIG_DEFAULTS, _TIER3_OVERNIGHT_POLICIES, _bus_mod, _hermes_home_dir, _loop_driver,
     _path_utils, _policies, _rt, get_plugin_ctx, logger,
 )
+
+# OPS-01: a missing PyYAML is reported as a typed, actionable warning instead of a
+# silent skip (or a traceback). ``dependency_status()`` exposes the same fact.
+_YAML_DEP_REPORTED = False
+_YAML_STATUS = "unknown"
+
+
+def _missing_yaml_payload() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": (
+            "PyYAML is not installed, so plugins.hermes-swarm.config overrides in "
+            "config.yaml are ignored."
+        ),
+        "error_code": "dependency_missing",
+        "retryable": False,
+        "next": "python -m pip install pyyaml",
+        "hint": "Install PyYAML, then restart the gateway to load config.yaml overrides.",
+    }
+
+
+def _record_yaml_status(status: str) -> None:
+    global _YAML_STATUS
+    _YAML_STATUS = status
+    try:
+        setattr(_rt, "yaml_dependency", status)
+    except Exception:
+        pass
+
+
+def _warn_missing_yaml(exc: BaseException) -> None:
+    global _YAML_DEP_REPORTED
+    if _YAML_DEP_REPORTED:
+        return
+    _YAML_DEP_REPORTED = True
+    payload = _missing_yaml_payload()
+    try:
+        logger.warning(
+            "hermes-swarm config: %s (error_code=%s; next: %s)",
+            payload["error"],
+            payload["error_code"],
+            payload["next"],
+            extra={
+                **logs.correlation_fields(),
+                "swarm_error_code": payload["error_code"],
+            },
+        )
+        logger.debug("hermes-swarm config: yaml import failed with %s", type(exc).__name__)
+    except Exception:
+        pass
+
+
+def dependency_status() -> dict[str, Any]:
+    """Structured optional-dependency state for /state and the support bundle."""
+    return {"pyyaml": _YAML_STATUS}
+
 
 def _get_activation_mode() -> str:
     with _CONFIG_LOCK:
@@ -40,7 +97,13 @@ def _read_yaml_plugin_overrides() -> dict[str, Any]:
         return {}
     try:
         import yaml  # type: ignore
-
+    except Exception as exc:  # ModuleNotFoundError, or a broken install
+        _record_yaml_status("missing")
+        if "hermes-swarm" in raw:
+            _warn_missing_yaml(exc)
+        return {}
+    _record_yaml_status("ok")
+    try:
         data = yaml.safe_load(raw) or {}
     except Exception:
         return {}
@@ -119,6 +182,11 @@ def _maybe_refresh_config(*, force: bool = False) -> None:
 
 
 def _apply_config(ctx: Any) -> None:
+    # Keep the correlation filter on the host's current handlers (logging reloads drop it).
+    try:
+        logs.install_correlation_filter()
+    except Exception:
+        pass
     yaml_cfg = _read_yaml_plugin_overrides()
 
     def _cfg_get(key: str, default: Any = None) -> Any:
@@ -201,6 +269,10 @@ def _apply_config(ctx: Any) -> None:
     eff_iso = raw_iso if raw_iso in _ISOLATION_MODES else "auto"
     raw_t3 = str(_cfg_get("tier3_overnight_policy", "queue") or "queue").strip().lower()
     eff_t3 = raw_t3 if raw_t3 in _TIER3_OVERNIGHT_POLICIES else "queue"
+    raw_profile = str(_cfg_get("profile", "P5") or "P5").strip().upper()
+    if not raw_profile.startswith("P"):
+        raw_profile = f"P{raw_profile}"
+    eff_profile = raw_profile if raw_profile in _PROFILE_CHOICES else "P5"
     eff_oracle = _coerce_bool(_cfg_get("oracle_anti_tamper", True), True)
     eff_playbooks = _coerce_bool(_cfg_get("playbooks_opt_in", False), False)
     eff_flame = _coerce_bool(_cfg_get("enable_flamegraph_spans", True), True)
@@ -217,6 +289,7 @@ def _apply_config(ctx: Any) -> None:
             {
                 "activation_mode": eff_mode,
                 "claims_enforce": eff_claims_enforce,
+                "profile": eff_profile,
                 "retention_days": eff_retention,
                 "max_concurrent_children": eff_children,
                 "tree_cap": eff_tree_cap,

@@ -3,6 +3,13 @@
 function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSessionId = '', mountId = '', rootSwarmId = '', scopeIds = null, onPushPatch = null, onLaneDelta = null, onScopeReopened = null } = {}) {
   const [live, setLive] = useState(false)
   const [transport, setTransport] = useState('poll')
+  // Every channel transition goes through here so the shared $transport store (Band/Head badges)
+  // can never drift from this hook's local state.
+  const markTransport = mode => {
+    const next = normalizeTransport(mode)
+    setTransport(next)
+    if ($transport.get() !== next) $transport.set(next)
+  }
   const onHintRef = useRef(onHint)
   const onPatchRef = useRef(onPushPatch)
   const onLaneRef = useRef(onLaneDelta)
@@ -17,7 +24,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
   useEffect(() => {
     if (!alive || !viewer || !ctx?.rest) {
       setLive(false)
-      setTransport('poll')
+      markTransport('poll')
       return undefined
     }
     let closed = false
@@ -56,6 +63,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
 
     const startHttpPollFallback = () => {
       if (closed || fallbackPollTimer || wsFrameSeen) return
+      markTransport('poll')
       if (onHintRef.current) onHintRef.current(null)
       fallbackPollTimer = setInterval(() => {
         if (!closed && !wsFrameSeen && onHintRef.current) onHintRef.current(null)
@@ -103,13 +111,13 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
             }
           }
           setLive(true)
-          setTransport('sse')
+          markTransport('sse')
           if (onHintRef.current) onHintRef.current(parsed)
         }
         stream.onopen = () => {
           if (!closed && !wsFrameSeen) {
             setLive(true)
-            setTransport('sse')
+            markTransport('sse')
           }
         }
         stream.onmessage = bump
@@ -118,7 +126,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
           closeStreamOnly()
           if (!closed && !wsFrameSeen) {
             setLive(false)
-            setTransport('poll')
+            markTransport('poll')
             startHttpPollFallback()
           }
         }
@@ -126,7 +134,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
         closeStreamOnly()
         if (!wsFrameSeen) {
           setLive(false)
-          setTransport('poll')
+          markTransport('poll')
           startHttpPollFallback()
         }
       }
@@ -201,7 +209,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
           wsOpened = true
           wsFrameSeen = true
           closeFallbackSse()
-          setTransport('ws')
+          markTransport('ws')
 
           if (msg.type === 'ready') {
             roomReady = msg.ok !== false

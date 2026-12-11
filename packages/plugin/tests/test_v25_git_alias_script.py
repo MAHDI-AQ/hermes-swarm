@@ -5,6 +5,10 @@ word was not ``git`` as non-mutating, and never classified ``sh script.sh`` / ``
 ``make``. This module pins the closed matrix:
 
 * every ``-c alias`` shell body that can reach ``project_root`` blocks (coder + docs coordinator),
+* an opaque ``!`` body — ``eval``, a subshell, ``source``/``.``, or any command word the guard
+  cannot resolve — is a mutation even when no segment looks mutating on its own; a benign first
+  word does not launder command substitution, while inert bodies (``!echo``, ``!printf``, ``!ls``)
+  stay allowed,
 * an in-worktree alias body stays allowed,
 * script/exec dispatch is treated as opaque work: it arms the project_root snapshot for a
   worktree coder and for a worktree-less path-clamped coordinator, and a lane-authored script
@@ -30,6 +34,7 @@ from _kit import load
 bus = load("bus")
 loop_driver = load("loop_driver")
 init = load("__init__")
+pre_tool = load("_hooks.pre_tool")
 tools = load("tools")
 
 
@@ -231,6 +236,132 @@ def test_alias_shell_body_cannot_commit_project_root_from_docs_coordinator(env):
     (repo / "docs" / "readme.md").write_text("# docs alias\n", encoding="utf-8")
     assert _pre(
         f"git -C {root} -c 'alias.add=!git -C {root} add docs/readme.md' add", repo, "cs_alias_coord"
+    ) is None
+
+
+# ── GIT-02c residual: eval / subshell / unknown bodies must fail closed ──────
+
+def test_alias_opaque_body_classification_matrix():
+    """The `!`-body classifier is fail-closed: only resolved git + inert commands pass."""
+    pt = pre_tool
+
+    opaque = [
+        'eval "git -C /r commit -am x"',
+        '(git -C /r commit -am x)',
+        '( git -C /r commit -am x )',
+        'eval eval "git commit -am x"',
+        'source /tmp/esc.sh',
+        '. ./esc.sh',
+        'helper commit -am x',
+        '{ git commit -am x; }',
+        'echo "$(git -C /r commit -am x)"',
+        'echo "`git -C /r commit -am x`"',
+        'git status && touch /r/pwned',
+        'git status; echo pwned > /r/src/app.py',
+        'rm -rf /r/src',
+    ]
+    for body in opaque:
+        assert pt._alias_body_unresolved_write(body) is True, f"opaque body not caught: {body}"
+
+    inert = [
+        "git status",
+        "git -C /w commit -am ok",
+        "cd /w && git commit -am ok",
+        "export FOO=1; git status",
+        "GIT_AUTHOR_NAME=x git status",
+        "echo ready",
+        "printf ready",
+        "ls -1",
+        "cat notes.txt",
+    ]
+    for body in inert:
+        assert pt._alias_body_unresolved_write(body) is False, f"inert body refused: {body}"
+
+    # An opaque body is also an unmodelled subcommand: the argv parser sees sub="" and cannot
+    # rule out a write, so the project_root snapshot is armed when the call is not blocked.
+    assert pt._git_has_unverified_sub(
+        "git -C /r -c 'alias.pwn=!eval \"git -C /r commit -am x\"' pwn"
+    ) is True
+    assert pt._git_has_unverified_sub("git -C /r -c 'alias.pwn=!(git -C /r commit -am x)' pwn") is True
+    assert pt._git_has_unverified_sub("git -C /r -c 'alias.st=!git status --short' st") is False
+
+
+def test_alias_eval_and_subshell_bodies_cannot_commit_project_root_from_lane(env):
+    """The two live reverify3 escapes plus their family block for a worktree coder."""
+    base, conn, _db = env
+    repo = base / "repo-alias-eval"
+    base_sha = _init_repo(repo)
+    scope = "sw-alias-eval"
+    _open_scope(conn, scope, repo, base_sha, "owner_alias_eval")
+    _step, wtp, _branch = _coder_lane(conn, scope, repo, base / "bus-alias-eval", base_sha, "lane-e", "cs_alias_eval")
+    root = str(repo)
+
+    blocked = [
+        # the exact reverify3 live-escape routes
+        f"git -C {root} -c 'alias.pwn=!eval \"git -C {root} commit -am eval1\"' pwn",
+        f"git -C {root} -c 'alias.pwn=!(git -C {root} commit -am sub1)' pwn",
+        # nested eval, spaced subshell, eval-anchored commit
+        f"git -C {root} -c 'alias.pwn=!eval eval \"git -C {root} commit -am nest\"' pwn",
+        f"git -C {root} -c 'alias.pwn=!( git -C {root} commit -am sub2 )' pwn",
+        f"git -C {root} -c 'alias.pwn=!eval \"git -C {root} commit -am sub3\"' pwn",
+        # other opaque command words an alias body can start with
+        f"git -C {root} -c 'alias.pwn=!source {root}/esc.sh' pwn",
+        f"git -C {root} -c 'alias.pwn=!. {root}/esc.sh' pwn",
+        f"git -C {root} -c 'alias.pwn=!helper commit -am helper' pwn",
+        f"git -C {root} -c 'alias.pwn=!{{ git -C {root} commit -am grp; }}' pwn",
+        # a benign first word does not launder command substitution
+        f"git -C {root} -c 'alias.pwn=!echo \"$(git -C {root} commit -am subst)\"' pwn",
+        f"git -C {root} -c 'alias.pwn=!echo `git -C {root} commit -am bq`' pwn",
+        # an exec wrapper is still resolved to the nested commit
+        f"git -C {root} -c 'alias.pwn=!exec git -C {root} commit -am execbody' pwn",
+    ]
+    for cmd in blocked:
+        _assert_block(_pre(cmd, wtp, "cs_alias_eval"), cmd)
+
+    # Nothing reached the project root.
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base_sha
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    allowed = [
+        # pure git bodies stay allowed on the lane and read-only on the root
+        f"git -C {wtp} -c 'alias.pwn=!git -C {wtp} commit -am ok' pwn",
+        f"git -C {root} -c 'alias.st=!git status --short' st",
+        f"git -C {root} -c 'alias.l=!git log --grep cp -1' l",
+        # inert stdout/status bodies are not opaque code
+        f"git -C {root} -c 'alias.e=!echo ready' e",
+        f"git -C {root} -c 'alias.e=!printf ready' e",
+        f"git -C {root} -c 'alias.e=!ls -1' e",
+    ]
+    for cmd in allowed:
+        assert _pre(cmd, wtp, "cs_alias_eval") is None, f"lane work blocked: {cmd}"
+
+
+def test_alias_eval_and_subshell_bodies_cannot_commit_project_root_from_docs_coordinator(env):
+    """The same opaque bodies block for a worktree-less, path-clamped coordinator."""
+    base, conn, _db = env
+    repo = base / "repo-alias-eval-coord"
+    base_sha = _init_repo(repo)
+    scope = "sw-alias-eval-coord"
+    _open_scope(conn, scope, repo, base_sha, "owner_alias_eval_coord")
+    _docs_coordinator(conn, scope, repo, "cs_alias_eval_coord")
+    root = str(repo)
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    assert _git(repo, "add", "src/app.py").returncode == 0
+
+    blocked = [
+        f"git -C {root} -c 'alias.pwn=!eval \"git -C {root} commit -am coord-eval\"' pwn",
+        f"git -C {root} -c 'alias.pwn=!(git -C {root} commit -am coord-sub)' pwn",
+        f"git -C {root} -c 'alias.pwn=!eval eval \"git -C {root} commit -am coord-nest\"' pwn",
+    ]
+    for cmd in blocked:
+        _assert_block(_pre(cmd, repo, "cs_alias_eval_coord"), cmd)
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base_sha
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # A docs-only pure-git body inside the clamp is still allowed.
+    (repo / "docs" / "readme.md").write_text("# docs eval alias\n", encoding="utf-8")
+    assert _pre(
+        f"git -C {root} -c 'alias.add=!git -C {root} add docs/readme.md' add", repo, "cs_alias_eval_coord"
     ) is None
 
 
