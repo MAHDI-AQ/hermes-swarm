@@ -790,7 +790,17 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     # v21.0.0 role-specific speed & ergonomics guidance
     wt_pkt = str(packet.get("worktree_path") or "").strip()
     if eff.can_write and wt_pkt:
-        lines.append("- Worktree writer: hive_submit auto-commits & enqueues your worktree branch cleanly (no manual git commit ceremony required).")
+        proj_pkt = str(packet.get("project_root") or packet.get("cwd") or "").strip()
+        map_note = (
+            f" Project-root paths under {proj_pkt} map to {wt_pkt}/<relative>."
+            if proj_pkt and proj_pkt != wt_pkt
+            else ""
+        )
+        lines.append(
+            f"- Worktree writer: your writable root is {wt_pkt}.{map_note} "
+            "Never write to the project root; write the same relative path inside the worktree. "
+            "hive_submit auto-commits & enqueues your worktree branch cleanly (no manual git commit ceremony required)."
+        )
     if profile.name in ("verifier", "critic", "auditor"):
         lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")
     if profile.name in ("auditor", "researcher"):
