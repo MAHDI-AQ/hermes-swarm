@@ -28,20 +28,20 @@
 
 | Domain | Questions | P0 | P1 | P2 | Answered | Passed | Open P0/P1 | Owner |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| ARCH | 8 | 4 | 3 | 1 | 0 | 0 | 8 | architect |
-| INS | 8 | 4 | 3 | 1 | 0 | 0 | 7 | install-matrix |
+| ARCH | 8 | 4 | 3 | 1 | 8 | 3 | 5 | architect |
+| INS | 8 | 4 | 3 | 1 | 8 | 5 | 0 | install-matrix |
 | COLD | 8 | 5 | 3 | 0 | 0 | 0 | 8 | lifecycle |
-| LIFE | 8 | 6 | 2 | 0 | 0 | 0 | 8 | lifecycle |
+| LIFE | 8 | 6 | 2 | 0 | 8 | 5 | 2 | lifecycle |
 | SCALE | 8 | 3 | 4 | 1 | 0 | 0 | 7 | concurrency |
 | DATA | 8 | 6 | 2 | 0 | 0 | 0 | 8 | storage-recovery |
-| SEC | 8 | 6 | 2 | 0 | 0 | 0 | 8 | security |
+| SEC | 8 | 6 | 2 | 0 | 8 | 5 | 3 | security |
 | GIT | 8 | 4 | 3 | 1 | 0 | 0 | 7 | worktree-git |
 | API | 8 | 3 | 5 | 0 | 0 | 0 | 8 | board-api |
 | UI | 7 | 1 | 3 | 3 | 0 | 0 | 4 | desktop-ui |
 | OS | 8 | 1 | 6 | 1 | 0 | 0 | 7 | cross-platform |
 | MKT | 7 | 3 | 3 | 1 | 0 | 0 | 6 | marketplace |
 | OPS | 7 | 2 | 4 | 1 | 0 | 0 | 6 | operations |
-| **Total** | **101** | **51** | **41** | **9** | **0** | **0** | **92** | — |
+| **Total** | **101** | **51** | **41** | **9** | **32** | **18** | **9** | — |
 
 The table is initialized from `question-bank.yaml`; `scripts/audit_score.py --json` recomputes it from
 actual findings. If the two disagree, the JSON wins.
@@ -50,7 +50,17 @@ actual findings. If the two disagree, the JSON wins.
 
 | ID | Severity | Finding | Owner | Fix wave | Re-audit |
 |---|---|---|---|---|---|
-| — | — | none recorded yet; the audit has not run | — | — | — |
+| ARCH-01 | P0 | `commands.py` lacks the `__package__` guard; flat import raises ImportError | architect | v25-fix-arch | pending |
+| ARCH-02 | P0 | single `live_state.json` is whole-file-replaced; two processes erase each other's live turns | architect | v25-fix-sidecar | pending |
+| ARCH-06 | P1 | stale ui_prefs enums; collapse default 8 vs 12; three version parsers | architect | v25-fix-arch | pending |
+| ARCH-07 | P0 | `register()` passes ungoverned kwargs; older host aborts load | architect | v25-fix-arch | pending |
+| LIFE-01 | P1 | roster storage can un-retire with no revive audit | lifecycle | v25-fix-life | pending |
+| LIFE-07 | P0 | child pods skip verification; one PASS verifies every writer step | lifecycle | v25-fix-life | pending |
+| SEC-01 | P0 | caller-asserted viewer authorizes `/say` and `/approvals/resolve` | security | v25-fix-sec | pending |
+| SEC-02 | P0 | loopback-exempt curl self-approves Tier-3 | security | v25-fix-sec | pending |
+| SEC-03 | P0 | board/artifact/review content reaches agents unlabeled | security | v25-fix-sec | pending |
+
+Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), INS-08 (P2 stale `.old-*` plugin), LIFE-05 (P2 duplicate submit message), ARCH-08 (P2 dead helpers).
 
 ## Signed exceptions (P1 only)
 
