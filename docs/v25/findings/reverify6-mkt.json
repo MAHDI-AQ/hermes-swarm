@@ -1,0 +1,202 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "final marketplace + release-doc stale-claim sweep (18 items from reverify5-mkt.json)",
+  "title": "Reverify 6 (marketplace docs) on 5236da3 - confirmation that the 18 stale claims are closed",
+  "candidate": {
+    "commit": "5236da3",
+    "commit_full": "5236da359bbcb7d14d15a0afad432e993ced949e",
+    "branch": "v25-production-readiness",
+    "version": "24.0.0",
+    "date_utc": "2026-12-11",
+    "code_candidate": "6217c3c",
+    "docs_chain": "6217c3c -> 290ae37 (README + SUPPORT-MATRIX header/OS/feature rows + ledger CI block) -> 5236da3 (component rows, MARKETPLACE item 17 + summary, ledger MKT/OPS rows, CONTRIBUTING, ARCHITECTURE, ROLLBACK)",
+    "ci_run": "48803865663 (head 6217c3c613cc608acc95e521e1570e26b5f93a48, all five jobs success, re-read live)"
+  },
+  "verifier": {
+    "role": "independent verifier (not the fix author)",
+    "constraints": "Read-only on the worktree. Only write is this file. No installs, no git writes, no swarm tools, no model calls."
+  },
+  "method": "Each of the 18 stale claims from reverify5-mkt.json was re-resolved to its current line and read in place, not assumed fixed by the diff. Marketplace row counts were recomputed by parsing every numbered row of docs/MARKETPLACE-CHECKLIST.md. Desktop metrics were re-measured from the artifact (wc -l/-m/-c on packages/desktop/plugin.js, module count, surface.test.mjs `ok` lines). CI was re-read from GitHub with `gh run view 48803865663 --json headSha,status,conclusion,jobs`. Stale tokens were grepped across all tracked markdown. The docs-gate scope was read from .github/workflows/ci.yml.",
+  "status": "FAIL",
+  "results": [
+    {
+      "id": "SM-05",
+      "claim": "SUPPORT-MATRIX header names only 6217c3c.",
+      "verdict": "PASS",
+      "severity": "P2",
+      "evidence": "docs/SUPPORT-MATRIX.md:4-5 now reads `at commit `6217c3c``; the `a73f05a`/`6217c3c` pair is gone."
+    },
+    {
+      "id": "SM-95",
+      "claim": "Python plugin suite row says Tested (local Windows + CI) on 6217c3c.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "docs/SUPPORT-MATRIX.md:95 -> `**Tested (local Windows + CI)** | Local `6217c3c`: 807 passed, 4 skipped (811 collected); CI run 48803865663: Windows 803 passed, 8 skipped.`"
+    },
+    {
+      "id": "SM-96",
+      "claim": "macOS/Linux suite row is Tested (CI), not Unverified/pending.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "docs/SUPPORT-MATRIX.md:96 -> `**Tested (CI)** | CI run 48803865663 at 6217c3c: 795 passed, 16 skipped on both.` Agrees with the OS rows at :56 and :58."
+    },
+    {
+      "id": "SM-98",
+      "claim": "Desktop SSR on Node 20 (CI target) passed on all three OSes at 6217c3c.",
+      "verdict": "PASS",
+      "severity": "P2",
+      "evidence": "docs/SUPPORT-MATRIX.md:98 -> `**Tested (CI)** | Passed on all three OSes at 6217c3c.` No `pending` wording remains."
+    },
+    {
+      "id": "SM-103",
+      "claim": "Installer real install (throwaway home) is Tested (CI) at 6217c3c.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "docs/SUPPORT-MATRIX.md:103 -> `**Tested (CI)** | CI installs into a temporary HERMES_HOME on all three OSes at 6217c3c.`"
+    },
+    {
+      "id": "SM-99-BYTES",
+      "claim": "Desktop bundle figures are 1,017,171 characters / 1,025,775 bytes.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "docs/SUPPORT-MATRIX.md:99 -> `23 modules, 23,748 lines, 1,017,171 characters (1,025,775 bytes on disk)`. Re-measured here: `wc -l -m -c packages/desktop/plugin.js` -> 23748 / 1017171 / 1025775; `ls packages/desktop/src/*.js | wc -l` -> 23."
+    },
+    {
+      "id": "SM-91-ONLY-PLACE",
+      "claim": "The matrix is no longer claimed to be the only place quoting counts.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "docs/SUPPORT-MATRIX.md:91 -> `This file is the primary place that quotes them; docs/MARKETPLACE-CHECKLIST.md restates the same evidence, and the CI docs job fails if README.md or CONTRIBUTING.md starts quoting a count again.` Both halves are true: .github/workflows/ci.yml iterates `for doc in (\"README.md\", \"CONTRIBUTING.md\")` over the count regex; MARKETPLACE-CHECKLIST.md:26 does restate 803/8, 795/16, 807/4, 811."
+    },
+    {
+      "id": "MC-29-BYTES",
+      "claim": "MARKETPLACE item 10 quotes the character and byte figures correctly.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "docs/MARKETPLACE-CHECKLIST.md:29 -> `23 modules, 23,748 L, 1,017,171 characters (1,025,775 bytes on disk)`. Matches the artifact measurement."
+    },
+    {
+      "id": "MC-36-ITEM17",
+      "claim": "Item 17 (private advisory) is PASS (disabled, documented), not UNVERIFIED/unchecked.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "docs/MARKETPLACE-CHECKLIST.md:36 -> `**PASS (disabled, documented)** | GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting returns {\"enabled\":false}; SECURITY.md and README.md document the fallback public-issue channel.` Consistent with SECURITY.md's disabled-state note and README.md:215-218."
+    },
+    {
+      "id": "MC-61-SUMMARY",
+      "claim": "Summary table reads 29 PASS / 7 UNVERIFIED / 36 total and matches the rows.",
+      "verdict": "FAIL",
+      "severity": "P3",
+      "evidence": "docs/MARKETPLACE-CHECKLIST.md:61-62 prints `PASS 29` / `UNVERIFIED 7` / `Total 36`. Parsing the 36 numbered rows in the same file gives 27 `**PASS**` + `**PASS (one third-party warning)` (row 8) + `**PASS (complete; blockers tracked)` (row 14) + `**PASS (disabled, documented)` (row 17) = 30 PASS, and UNVERIFIED on rows 3, 29, 30, 33, 34, 36 = 6. The item-17 flip from UNVERIFIED to PASS was not propagated into the totals, so the table is off by one in both directions (29/7 vs the actual 30/6)."
+    },
+    {
+      "id": "MC-67-PROSE",
+      "claim": "Summary prose no longer claims CI execution / macOS-Linux install are missing, and agrees with the table.",
+      "verdict": "PASS_WITH_RESIDUALS",
+      "severity": "P3",
+      "evidence": "docs/MARKETPLACE-CHECKLIST.md:65-69 now opens `The repository is release-candidate ready on the tested evidence` and names CI matrix, host-doctor and templates as passing, so the false `CI execution ... are not` sentence is gone and the rows for CI (15) and macOS/Linux install now have a matching narrative. Residual: the same paragraph lists seven remaining UNVERIFIED items (scenario E2E, clean-machine profile install, live gateway E2E, v25 dossier regeneration, real Desktop app mount, OS-02 APFS/TCC, dependency/supply-chain policy) while only six rows are UNVERIFIED; three of the named items are not checklist rows and two actual UNVERIFIED rows are omitted (33 marketplace listing, 34 V25.3 platform/install matrix)."
+    },
+    {
+      "id": "ARCH-57",
+      "claim": "ARCHITECTURE quotes the same 1,017,171 characters / 1,025,775 bytes.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "docs/ARCHITECTURE.md:57 -> `plugin.js is 23,748 L / 1,017,171 characters (1,025,775 bytes on disk)`. Same figures as the two release docs and as the measured artifact."
+    },
+    {
+      "id": "LEDGER-101-MKT04",
+      "claim": "Ledger MKT-04 is PASS on run 48803865663 at 6217c3c, not PENDING on 48796165255.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "docs/v25/audit-ledger.md:101 -> `**PASS** CI run 48803865663 @6217c3c - all five jobs green; host-doctor runs the installed tree and rejects a broken manifest`. Re-read from GitHub: headSha 6217c3c613cc608acc95e521e1570e26b5f93a48, status completed, conclusion success, five jobs all success (windows-latest, ubuntu-latest, macos-latest, host doctor, docs consistency)."
+    },
+    {
+      "id": "LEDGER-102-MKT05",
+      "claim": "Ledger MKT-05 is PASS_WITH_RESIDUALS at 6217c3c/290ae37.",
+      "verdict": "PASS_WITH_RESIDUALS",
+      "severity": "P2",
+      "evidence": "docs/v25/audit-ledger.md:102 -> `**PASS_WITH_RESIDUALS** reverify5-mkt.json @6217c3c/290ae37 - primary docs aligned on SHA/run/counts; final stale-claim sweep fixed in 290ae37`. The verdict is right; the commit attribution is not. `git show --stat 290ae37` touched only README.md, MARKETPLACE-CHECKLIST.md, SUPPORT-MATRIX.md and the ledger, and its SUPPORT-MATRIX hunk still introduced the `a73f05a`/`6217c3c` pair and left the five pending component rows. The component rows, item 17, the summary table, the ledger MKT/OPS rows, CONTRIBUTING.md and ROLLBACK.md were fixed in 5236da3. The sweep should cite 5236da3."
+    },
+    {
+      "id": "LEDGER-103-MKT06",
+      "claim": "Ledger MKT-06 is PASS, not FIXED/REVERIFY PENDING.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "docs/v25/audit-ledger.md:103 -> `**PASS** reverify5-mkt.json - clean Py3.11 venv with documented set collects 811 tests, zero import errors`."
+    },
+    {
+      "id": "LEDGER-132",
+      "claim": "The 'final independent pass on a73f05a is the remaining gate' sentence is gone and the reverify block is on 6217c3c.",
+      "verdict": "PASS",
+      "severity": "P2",
+      "evidence": "docs/v25/audit-ledger.md:132 -> `**Re-verified at 68b43b7 / 6217c3c:** ... reverify5-mkt.json - MKT-04/06 PASS, MKT-05 primary docs aligned and stale-claim sweep completed in 290ae37. CI run 48803865663 at 6217c3c is green ...`. Grep for `remaining gate` over tracked markdown returns nothing."
+    },
+    {
+      "id": "LEDGER-96-OS02",
+      "claim": "OS-02 no longer says macOS CI is pending on a73f05a.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "docs/v25/audit-ledger.md:96 -> verdict still `UNVERIFIED`, with `CI macOS is green at 6217c3c, but the APFS case-collision/TCC probe itself is still unmeasured`. The row is now honest: unmeasured probe, not a pending CI run."
+    },
+    {
+      "id": "CONTRIBUTING-121",
+      "claim": "CONTRIBUTING no longer says a developer path exists in a test.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "CONTRIBUTING.md:120-121 -> `Fixtures must use synthetic paths such as C:\\Users\\example; no developer path remains in the tree.`"
+    },
+    {
+      "id": "LEDGER-150-152-CI",
+      "claim": "The CI-evidence section has no stale assertion about which SHA the green run belongs to.",
+      "verdict": "FAIL",
+      "severity": "P3",
+      "evidence": "docs/v25/audit-ledger.md:150-152 still ends with `No CI run exists on the audit candidate 3857258 ... The green run above is evidence for 5e931e8, not for the candidate.` The `Current:` paragraph it refers to (line 138) is now 48803865663 at 6217c3c, so 'the green run above is evidence for 5e931e8' is false as written and contradicts its own section. Leftover from the pre-fix file; `48796165255` and `48801770676` are gone but this sentence was not re-pointed."
+    },
+    {
+      "id": "LEDGER-23-HEAD",
+      "claim": "Ledger candidate block names the current head correctly.",
+      "verdict": "PASS_WITH_RESIDUALS",
+      "severity": "P3",
+      "evidence": "docs/v25/audit-ledger.md:23 -> `Fix candidate SHA 6217c3c (current branch head; ...)`. 6217c3c is the correct fix/code candidate, but the branch head is now 5236da3 (docs-only). Wording-only drift; the same block correctly keeps the audit candidate at 3857258."
+    }
+  ],
+  "stale_claims": [
+    {
+      "file": "docs/MARKETPLACE-CHECKLIST.md",
+      "line": "61-62",
+      "claim": "Summary table: PASS 29 / UNVERIFIED 7",
+      "should_be": "PASS 30 / UNVERIFIED 6 - the 36 rows as written are 27 **PASS** + 1 PASS(one third-party warning) + 1 PASS(complete; blockers tracked) + 1 PASS(disabled, documented) vs UNVERIFIED on 3, 29, 30, 33, 34, 36"
+    },
+    {
+      "file": "docs/MARKETPLACE-CHECKLIST.md",
+      "line": "68-69",
+      "claim": "prose lists seven remaining UNVERIFIED items, three of which are not checklist rows and two real rows are missing",
+      "should_be": "six rows: 3 clean-machine profile install, 29 dependency/supply-chain policy, 30 v25 dossier regeneration, 33 marketplace listing, 34 V25.3 platform/install matrix, 36 scenario E2E (live gateway E2E, Desktop app mount and OS-02 live in SUPPORT-MATRIX/the ledger, not here)"
+    },
+    {
+      "file": "docs/v25/audit-ledger.md",
+      "line": "152",
+      "claim": "`The green run above is evidence for 5e931e8, not for the candidate.`",
+      "should_be": "the green run above (48803865663) is evidence for 6217c3c; keep only the true part, that no run exists on audit candidate 3857258"
+    },
+    {
+      "file": "docs/v25/audit-ledger.md",
+      "line": "102",
+      "claim": "`final stale-claim sweep fixed in 290ae37`",
+      "should_be": "fixed in 5236da3; 290ae37 only carried README + the SUPPORT-MATRIX header/OS/feature rows and the ledger CI block"
+    }
+  ],
+  "residual_risks": [
+    "The summary/table mismatch is the kind of off-by-one that survives review because both numbers sum to 36; anyone quoting '29 PASS' from the summary understates the file's own row evidence.",
+    "The ledger's CI-evidence section still contains a pre-fix sentence naming 5e931e8 as the green run; a reader who stops at line 152 gets a different answer than one who reads line 138.",
+    "Docs fixes span two commits (290ae37, 5236da3) on top of 6217c3c. Anyone checking out the code candidate still sees the stale doc set, and the ledger attributes the sweep to 290ae37 rather than the later commit.",
+    "MARKETPLACE item 33 (no published release or listing) remains UNVERIFIED, so the summary's 'release-candidate ready' wording must not be read as marketplace-ready."
+  ],
+  "not_run": [
+    "No CI re-run; run 48803865663 was re-read from the GitHub API only (headSha, conclusion, per-job conclusions).",
+    "No headless Chromium re-run this pass; the 123-check figure is unchanged from the 6217c3c verification and the desktop bundle is untouched by the docs-only commits.",
+    "No live model-backed scenarios, no install into the live HERMES_HOME, no git writes."
+  ],
+  "summary": "17 of the 18 stale claims from reverify5-mkt.json are closed at 5236da3: SUPPORT-MATRIX:5 now names 6217c3c alone, the five component rows (:95, :96, :98, :103) say Tested / Tested (CI) at 6217c3c, the :91 'only place' sentence is corrected and matches the docs-gate scope in .github/workflows/ci.yml, MARKETPLACE item 17 is PASS (disabled, documented), ARCHITECTURE:57 and MARKETPLACE:29 carry 1,017,171 characters / 1,025,775 bytes (re-measured from plugin.js: 23,748 lines, 1,017,171 chars, 1,025,775 bytes), ledger MKT-04/05/06 and OPS-01/04 are current (MKT-04 PASS on 48803865663, whose headSha/conclusion/five job conclusions were re-read live), OS-02 is UNVERIFIED on a probe that was never run rather than on a pending run, CONTRIBUTING:121 says no developer path remains, and ROLLBACK.md:24-27 documents the tag limitation. 48796165255, 48801770676, 1,017,161 and every a73f05a-as-current reference are gone from tracked markdown. Four residuals keep this from a clean PASS: the MARKETPLACE summary still reads 29 PASS/7 UNVERIFIED against its own 30/6 rows (item 17 was flipped but the totals were not), that file's prose enumerates seven 'remaining UNVERIFIED' items that do not match its six UNVERIFIED rows, audit-ledger:152 still calls the green run 5e931e8's while line 138 gives 48803865663@6217c3c, and audit-ledger:102 credits the stale-claim sweep to 290ae37 instead of 5236da3. All are P3, none changes the release verdict, and no personal data appears in any changed document.",
+  "verifier_path": "docs/v25/findings/reverify6-mkt.json"
+}
