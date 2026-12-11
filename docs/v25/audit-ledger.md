@@ -28,20 +28,20 @@
 
 | Domain | Questions | P0 | P1 | P2 | Answered | Passed | Open P0/P1 | Owner |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| ARCH | 8 | 4 | 3 | 1 | 8 | 3 | 5 | architect |
+| ARCH | 8 | 4 | 3 | 1 | 8 | 3 | 0 | architect |
 | INS | 8 | 4 | 3 | 1 | 8 | 5 | 0 | install-matrix |
-| COLD | 8 | 5 | 3 | 0 | 0 | 0 | 8 | lifecycle |
-| LIFE | 8 | 6 | 2 | 0 | 8 | 5 | 2 | lifecycle |
+| COLD | 8 | 5 | 3 | 0 | 8 | 5 | 3 | lifecycle |
+| LIFE | 8 | 6 | 2 | 0 | 8 | 5 | 0 | lifecycle |
 | SCALE | 8 | 3 | 4 | 1 | 0 | 0 | 7 | concurrency |
 | DATA | 8 | 6 | 2 | 0 | 0 | 0 | 8 | storage-recovery |
-| SEC | 8 | 6 | 2 | 0 | 8 | 5 | 3 | security |
+| SEC | 8 | 6 | 2 | 0 | 8 | 5 | 0 | security |
 | GIT | 8 | 4 | 3 | 1 | 0 | 0 | 7 | worktree-git |
 | API | 8 | 3 | 5 | 0 | 0 | 0 | 8 | board-api |
 | UI | 7 | 1 | 3 | 3 | 0 | 0 | 4 | desktop-ui |
 | OS | 8 | 1 | 6 | 1 | 0 | 0 | 7 | cross-platform |
 | MKT | 7 | 3 | 3 | 1 | 0 | 0 | 6 | marketplace |
 | OPS | 7 | 2 | 4 | 1 | 0 | 0 | 6 | operations |
-| **Total** | **101** | **51** | **41** | **9** | **32** | **18** | **9** | — |
+| **Total** | **101** | **51** | **41** | **9** | **40** | **23** | **3** | — |
 
 The table is initialized from `question-bank.yaml`; `scripts/audit_score.py --json` recomputes it from
 actual findings. If the two disagree, the JSON wins.
@@ -50,17 +50,22 @@ actual findings. If the two disagree, the JSON wins.
 
 | ID | Severity | Finding | Owner | Fix wave | Re-audit |
 |---|---|---|---|---|---|
-| ARCH-01 | P0 | `commands.py` lacks the `__package__` guard; flat import raises ImportError | architect | fixed in `5e931e8` | pending |
-| ARCH-02 | P0 | single `live_state.json` is whole-file-replaced; two processes erase each other's live turns | architect | fixed in `5e931e8` | pending |
-| ARCH-06 | P1 | stale ui_prefs enums; collapse default 8 vs 12; three version parsers | architect | fixed in `5e931e8` | pending |
-| ARCH-07 | P0 | `register()` passes ungoverned kwargs; older host aborts load | architect | fixed in `5e931e8` | pending |
-| LIFE-01 | P1 | roster storage can un-retire with no revive audit | lifecycle | fixed in `5e931e8` | pending |
-| LIFE-07 | P0 | child pods skip verification; one PASS verifies every writer step | lifecycle | fixed in `5e931e8` | pending |
-| SEC-01 | P0 | caller-asserted viewer authorizes `/say` and `/approvals/resolve` | security | fixed in `5e931e8` | pending |
-| SEC-02 | P0 | loopback-exempt curl self-approves Tier-3 | security | fixed in `5e931e8` | pending |
-| SEC-03 | P0 | board/artifact/review content reaches agents unlabeled | security | fixed in `5e931e8` | pending |
+| ARCH-01 | P0 | `commands.py` lacks the `__package__` guard; flat import raises ImportError | architect | fixed in `5e931e8` | **PASS** `reverify-architect.json` |
+| ARCH-02 | P0 | single `live_state.json` is whole-file-replaced; two processes erase each other's live turns | architect | fixed in `5e931e8` | **PASS** `reverify-architect.json` |
+| ARCH-06 | P1 | stale ui_prefs enums; collapse default 8 vs 12; three version parsers | architect | fixed in `5e931e8` | **PASS** `reverify-architect.json` |
+| ARCH-07 | P0 | `register()` passes ungoverned kwargs; older host aborts load | architect | fixed in `5e931e8` | **PASS** `reverify-architect.json` |
+| LIFE-01 | P1 | roster storage can un-retire with no revive audit | lifecycle | fixed in `5e931e8` | **PASS** `reverify-lifecycle.json` |
+| LIFE-07 | P0 | child pods skip verification; one PASS verifies every writer step | lifecycle | fixed in `5e931e8` | **PASS** `reverify-lifecycle.json` |
+| SEC-01 | P0 | caller-asserted viewer authorizes `/say` and `/approvals/resolve` | security | fixed in `5e931e8` | **PASS** `reverify-security.json` |
+| SEC-02 | P0 | loopback-exempt curl self-approves Tier-3 | security | fixed in `5e931e8` | **PASS** `reverify-security.json` |
+| SEC-03 | P0 | board/artifact/review content reaches agents unlabeled | security | fixed in `5e931e8` | **PASS** `reverify-security.json` |
+| COLD-03 | P0 | `/swarm off` leaves the armed prompt/hint live and the next turn silently re-arms | lifecycle | fix pending | open |
+| COLD-05 | P0 | Docker/Kubernetes “swarm mode” phrases arm Vision-Only Primary and block writes, including from history | lifecycle | fix pending | open |
+| COLD-08 | P1 | rotated compaction loses the Primary’s scope binding; gates open while `hive_*` says no scope | lifecycle | fix pending | open |
 
-Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), INS-08 (P2 stale `.old-*` plugin), LIFE-05 (P2 duplicate submit message), ARCH-08 (P2 dead helpers).
+**Re-verified:** ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 all PASS on `b20c185` (code identical to `5e931e8`; docs-only commits after). Independent probes: flat/package imports, two real writer processes with shard fencing, fake older host, unauthenticated mutation 403, loopback Tier-3, envelope framing, per-step/per-scope gate, roster revival audit, submit replay.
+
+Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), INS-08 (P2 stale `.old-*` plugin), ARCH-08 (P2 dead helpers). LIFE-05 was fixed and re-verified PASS; its residual is signature-based idempotency (edited summary/files can append).
 
 ## CI evidence
 
@@ -90,3 +95,5 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | 2026-12-11 | branch `v25-production-readiness` | V25.1 plugin-only fallback implemented (stock-host one-hop prompt + frozen-prompt role-hint delivery); V25.2 splits shipped: `_watchdog/` (max 709 L), `_hub/` (max 974 L), `_policies/` (max 631 L); V25.3 real Windows lock + 3-OS CI; V25.4 SEC-01..08 red team; V25.6 marketplace docs; 364 passed / 3 skipped |
 | 2026-12-11 | `3d3f436` | Frozen audit candidate; 4 read-only auditors answered 32/101 questions: 18 PASS, 14 FAIL, 9 P0/P1 blockers |
 | 2026-12-11 | `5e931e8` | All 9 P0/P1 blockers fixed with regressions; 3-OS CI green (run 48718007883); Windows 433 passed / 3 skipped, Linux 426 passed / 10 skipped |
+| 2026-12-11 | `b20c185` | Independent re-verification: ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 all PASS |
+| 2026-12-11 | `b20c185` | COLD domain audited: 5 PASS, 3 FAIL — COLD-03 P0 disarm resurrection, COLD-05 P0 Docker “swarm mode” false positive, COLD-08 P1 compaction alias loss |

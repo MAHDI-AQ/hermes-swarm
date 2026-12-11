@@ -1,0 +1,71 @@
+{
+  "status": "complete",
+  "findings": [
+    {
+      "question_id": "ARCH-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Dual-mode import contract holds: commands.py imports in both flat and package mode, and the bare-file root facade loads",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fresh interpreter per check on b20c185. (1) Flat mode, cwd packages/plugin: `python -c \"import commands\"` -> exit 0, stdout 'ok commands'. (2) Package mode, cwd packages: `python -c \"import plugin.commands as c\"` -> exit 0, stdout 'ok plugin.commands'. (3) Host bare-file loader shape: importlib.util.spec_from_file_location('hermes_swarm_plugin_bare', packages/plugin/__init__.py) + exec_module -> exit 0, 'ok bare register True' (this exercises the `else:` branch of __init__.py:32-45, which imports commands as a top-level module). (4) All 18 top-level production modules imported in a fresh interpreter in each mode: flat_failures={} pkg_failures={} (18/18 exit 0 both ways). commands.py:11-27 now carries the same `if __package__:` header as the other facades.",
+        "paths": [
+          "packages/plugin/commands.py",
+          "packages/plugin/__init__.py"
+        ]
+      },
+      "notes": "The original ARCH-01 reproduction (`cd packages/plugin && python -c \"import commands\"` raising ImportError at commands.py:9) no longer occurs. The probe script was run from outside the repo so no repo file was touched."
+    },
+    {
+      "question_id": "ARCH-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Live telemetry is sharded per writer and unioned by readers; two real processes' live turns are both visible and stale/foreign shards are ignored",
+      "evidence": {
+        "kind": "probe",
+        "detail": "Two independent OS processes (writer pids 45888/42312, spawned by a third reader process) each called event_hub.bind_live_state_dir(bus, root_swarm_id='room-arch02') then event_hub.stream_set_thinking('sess-ARCH02-A'/'sess-ARCH02-B', ...) and stayed alive. Files created: live_state.45888.1796965998.json, live_state.42312.1796965999.json, plus the legacy live_state.json mirror. Reader 1 (event_hub.read_live_state_union): shard_count=2, pids=[45888,42312], writers carry both shard filenames, active_turns={sess-ARCH02-A: thinking, sess-ARCH02-B: thinking}. Reader 2 (the board path _board/telemetry_shared._read_cross_process_sidecar on the same dir): shard_count=2, pids=[45888,42312], same two sessions. Three poison files were then added: live_state.<pid>.foreign.json (filename pid != payload pid), live_state.28484.stale.json (live pid, updated_ts = now-3600), live_state.43608.dead.json (pid already exited, fresh updated_ts). All three exist on disk, yet the union stayed shard_count=2 with only sess-ARCH02-A/B: freshness (age<=15s), PID liveness, and filename/payload PID identity each fence their shard out.",
+        "paths": [
+          "packages/plugin/_hub/live_stream.py",
+          "packages/plugin/_hub/sidecar.py",
+          "packages/plugin/_board/telemetry_shared.py"
+        ]
+      },
+      "notes": "sidecar.py writes only `<bus_dir>/live_state.<pid>.<boot_epoch>.json` (atomic tmp+os.replace) and never another writer's file; live_state.json is a best-effort legacy mirror. live_stream.py merges all rooms one writer published into the dir. No whole-file-replace of the shared channel remains. Writers exited cleanly (exit 0) after the read."
+    },
+    {
+      "question_id": "ARCH-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "ui_prefs sanitizer preserves every configured enum value, all collapse defaults agree on 12, and manifest version parsing has one owner",
+      "evidence": {
+        "kind": "probe",
+        "detail": "In {mascot_motion: reduced, default_members_density: compact, default_topology: minimal, qa_gate_mode: adaptive, collapse_completed_threshold: 12} -> out {reduced, compact, minimal, adaptive, 12, notify_on_complete: true}; nothing mapped back to smooth/auto. For every key in _policies/config.py CONFIG_CHOICES that is a UI pref, every declared choice round-trips with zero drops: mascot_motion 5/5, default_members_density 5/5, default_topology 9/9, qa_gate_mode 3/3. Empty input -> {mascot_motion: smooth, default_members_density: auto, collapse_completed_threshold: 12, default_topology: auto, qa_gate_mode: strict}. Collapse default is 12 in all four owners: plugin.yaml (manifest default 12), _policies/config.py CONFIG_DEFAULTS 12, _sanitize_ui_prefs({}) 12, cockpit sources packages/desktop/src/07c-overview-panels.js:582 and 09c-members-grid.js:528 and both copies in the built packages/desktop/plugin.js (`|| 12) || 12`). Version parsing: the only parser implementation is _policies/config.py parse_manifest_version/read_manifest_version; _bus/pool.py:44-48, _hooks/state.py:31-36 and _board/room_auth.py:250-269 all call it instead of carrying private regexes.",
+        "paths": [
+          "packages/plugin/_board/room_auth.py",
+          "packages/plugin/_policies/config.py",
+          "packages/plugin/_bus/pool.py",
+          "packages/plugin/_hooks/state.py",
+          "packages/plugin/plugin.yaml",
+          "packages/desktop/src/07c-overview-panels.js",
+          "packages/desktop/src/09c-members-grid.js",
+          "packages/desktop/plugin.js"
+        ]
+      },
+      "notes": "Residual (non-blocking) duplication: _hooks/config.py still builds _DEFAULT_TOPOLOGIES/_MASCOT_MOTIONS/_MEMBERS_DENSITIES/_QA_GATE_MODES as policy choices UNION hard-coded literals (packages/plugin/_hooks/state.py:140-145). Because it unions, a new policy choice cannot be dropped, but removed/stale choices would still be accepted by the runtime config path. The sanitizer itself reads policy choices only, and the fallback literal '24.0.0' appears as a default argument in three places, though all parsing is single-owner."
+    },
+    {
+      "question_id": "ARCH-07",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "register() completes on a host with no argument_mode/description and no position/max_chars, registering the full minimal surface",
+      "evidence": {
+        "kind": "probe",
+        "detail": "Fake host signatures: register_tool(name, toolset, schema, handler), register_command(name, handler), register_system_prompt_section(section_id, content), register_skill(name, path), register_hook(event, fn), get_config(key, default=None) (no **kwargs anywhere). register(host) returned None, error null. Counts: tools=9, hooks=18, commands=6, sections=2, skills=2. Commands: swarm, swarm-goal, swarm-pause, swarm-replay, swarm-resume, swarm-status. Hooks: subagent_start, subagent_stop, pre_tool_call, transform_terminal_output, post_tool_call, pre_verify, pre_llm_call, post_llm_call, pre_api_request, post_api_request, api_request_error, post_compaction, on_session_end, agent_loop_stopped, on_interim_message, on_session_reset, pre_approval_request, post_approval_response. Sections: hermes-swarm, hermes-swarm-host-defer (defer unsupported). Host calls recorded: register_tool x9, register_hook x18, register_command x6 with exactly (name) forwarded after filtering, register_system_prompt_section x2 with exactly (section_id), register_skill x2 with (name, path).",
+        "paths": [
+          "packages/plugin/__init__.py"
+        ]
+      },
+      "notes": "__init__.py:101-113 `_supported_kwargs` inspects the bound method and forwards only accepted kwargs (all kwargs when **kwargs is present); :214-225 guards prompt sections with the same helper plus try/except; :241-253 filters description/argument_mode per command. The earlier TypeError reproductions do not occur."
+    }
+  ]
+}
