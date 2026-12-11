@@ -3,6 +3,7 @@
 - **Audience:** Independent frontier architecture consultant (read-only analysis + concrete decomposition/hardening plan; **zero code edits**).
 - **Baseline:** Repo `<workspace>` · Manifest `version: "23.0.0"` · `Board API v3`.
 - **Evidence Convention:** Every metric, bug, and line reference below is `[observed]` directly from the `v23.0.0` source tree and the six verified architecture dossiers (`docs/architecture/01..06.md`). Open design choices are marked `[question]`.
+- **Status note:** This is the historical v23 consultation brief, not a release-status document. Current v25 counts, candidate SHA and blockers live in `docs/SUPPORT-MATRIX.md` and `docs/v25/audit-ledger.md`.
 
 ---
 
