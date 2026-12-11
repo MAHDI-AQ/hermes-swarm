@@ -266,6 +266,11 @@ Admission is **context-aware**:
 - Control, verifier and lead reservations apply in both profiles; workers/helpers can be parked.
 - The board exposes `profile`, `decode_slots`, `context_limit`, `tps_class`, and `queued_by_context`.
 
+**Default policy:** run **Depth (16 × 512k)** for software engineering, architecture, review, verification,
+and any long-context work. Switch to **Breadth (32 × 200k)** only when the queue is dominated by short,
+batch-tolerant tasks and no long-context task is pending. Treat **48/64 active** as parked/queued capacity
+for offline batch work, never as an interactive decode profile. Use hysteresis and a drain before switching.
+
 ### Slot classes
 
 | Class | Roles | Reservation | Preemptible | Can spawn |
