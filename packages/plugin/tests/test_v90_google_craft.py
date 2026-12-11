@@ -639,8 +639,9 @@ def test_v90_sleep_poll_and_softened_primary_guard(v9_env, tmp_path):
     coord_sess = "coord_guard_sess"
     ctx.hooks["subagent_start"](parent_session_id="prim_guard", child_session_id=coord_sess, child_subagent_id="sa-g1", child_role="coordinator", child_goal="Coord")
 
-    # Coordinator: bounded server smoke check allowed, infinite sleep loop blocked
-    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "(python server.py &) && sleep 3 && curl -s http://127.0.0.1:8080/health"}, session_id=coord_sess) is None
+    # Coordinator: bounded server smoke check allowed, infinite sleep loop blocked.
+    # (A subshell group is opaque now; a plain background job keeps the same workflow parsed.)
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "python server.py & sleep 3 && curl -s http://127.0.0.1:8080/health"}, session_id=coord_sess) is None
     blk_loop = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "while true; do sleep 5; done"}, session_id=coord_sess)
     assert isinstance(blk_loop, dict) and blk_loop.get("action") == "block"
 

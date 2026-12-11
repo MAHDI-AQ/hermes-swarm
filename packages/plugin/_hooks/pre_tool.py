@@ -2557,12 +2557,16 @@ def _on_pre_tool_call(
             # A git subcommand the guard does not model may be a user-configured alias whose body
             # is invisible here; it stays allowed, but the project_root snapshot is armed.
             w_git_unknown = bool(w_shell and not w_exec and _git_has_unverified_sub(str(w_cmd or "")))
+            # Opaque shell execution is not "mutating" by its own bytes, but a clamped caller
+            # cannot be allowed to reach it through the cheap allow below; label it here so the
+            # role-policy block runs for lanes and path-clamped callers.
+            w_opaque = _ig._opaque_shell_reason(str(w_cmd or "")) if (w_shell and not w_exec) else ""
             entry_checks.append(
                 {
                     "name": wn, "args": wa, "args_dict": w_args_d, "shell_args": w_shell_args, "cmd": w_cmd,
                     "is_delegate": wn == "delegate_task", "is_write": wn in _rs.WRITE_TOOLS,
                     "is_shell": w_shell, "is_exec": w_exec, "is_mut_shell": w_mut_shell, "git_mut": w_git_mut,
-                    "script_dispatch": w_script, "git_unknown": w_git_unknown,
+                    "script_dispatch": w_script, "git_unknown": w_git_unknown, "opaque_shell": w_opaque,
                     "is_browser": wn == "browser_exec" or wn.startswith("browser_"),
                     "is_primary_qa_shell": w_shell and _ig._is_primary_disallowed_shell(w_cmd, w_shell_args),
                 }
@@ -2579,6 +2583,7 @@ def _on_pre_tool_call(
         any_git_mut = any(e["git_mut"] for e in entry_checks)
         any_script = any(e["script_dispatch"] for e in entry_checks)
         any_git_unknown = any(e["git_unknown"] for e in entry_checks)
+        any_opaque = any(e["opaque_shell"] for e in entry_checks)
         any_tier3 = any(e["is_shell"] and bool(_match_tier3_label(e["cmd"], is_exec_code=e["is_exec"])) for e in entry_checks)
         saw_primary_disallowed = any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
 
@@ -2588,6 +2593,7 @@ def _on_pre_tool_call(
         if not (
             saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser
             or any_primary_qa_shell or any_exec or any_tier3 or any_git_mut or any_script or any_git_unknown
+            or any_opaque
         ):
             return _allow_or_modify()
 
@@ -2751,6 +2757,22 @@ def _on_pre_tool_call(
                 git_clamped = bool(restricted_paths or read_only_flag)
                 for e in entry_checks:
                     wn = e["name"]
+                    if e["is_shell"] and (wt_raw or is_clamped):
+                        # Final opaque-execution policy: a clamped caller is judged by the argv
+                        # the guard can parse. Grouping/subshells, control forms, eval/source/
+                        # exec, stdin interpreters and inline -c/-e code have no argv to check,
+                        # so refuse them outright instead of chasing per-dialect spellings.
+                        opaque = e.get("opaque_shell") or _ig._opaque_shell_reason(str(e["cmd"] or ""))
+                        if opaque:
+                            return _block_pre_tool_call(
+                                session_id, coords, wn,
+                                f"[swarm] Opaque shell execution is refused for a worktree/path-clamped "
+                                f"caller: {opaque}. Shell grouping, control forms, eval/source/exec, "
+                                "stdin interpreters and inline -c/-e code cannot be verified against the "
+                                "clamp. Run a simple, fully parsed command instead (for example "
+                                f"`git -C {wt_raw or '<worktree>'} commit -am msg`, "
+                                f"`git -C {project_root or '<root>'} status`, or literal file commands).",
+                            )
                     if e["is_shell"]:
                         # GIT-02: resolve `-C/--git-dir/--work-tree`, the git environment
                         # (GIT_DIR/GIT_WORK_TREE/GIT_*) and shell wrappers before classification so a

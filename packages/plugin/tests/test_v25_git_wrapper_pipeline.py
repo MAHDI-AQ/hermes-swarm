@@ -201,11 +201,14 @@ def test_lane_wrapper_supplied_git_argv_is_blocked(env):
         # commands with no embedded mutating git stay cheap and allowed
         "find . -maxdepth 1 -name '*.py'",
         "awk '{print $1}' src/app.py",
-        'eval "git status"',
-        "printf 'hello\\n' | sh",
+        f"git -C {wtp} status && git -C {wtp} log -1",
     ]
     for cmd in allowed:
         assert _pre(cmd, wtp, "cs_wrap") is None, f"lane work blocked: {cmd}"
+
+    # Opaque execution is refused outright even when the hidden payload is harmless.
+    for cmd in ('eval "git status"', "printf 'hello\\n' | sh"):
+        _assert_block(_pre(cmd, wtp, "cs_wrap"), cmd)
 
 
 def test_docs_coordinator_wrapper_supplied_git_argv_is_blocked(env):
@@ -397,12 +400,14 @@ def test_lane_shell_variable_indirection_is_blocked(env):
         f"G='git -C {root} status'; $G",
         f"G='git -C {root} log -1'; $G",
         f"G='git'; $G --version",
-        f"printf 'git -C {wtp} status\\n' | sh -",
         f"printf 'status\\n' | xargs -I % sh -c 'git -C {wtp} %'",
         "printf 'hello\\n' | xargs -I % sh -c 'echo %'",
     ]
     for cmd in allowed:
         assert _pre(cmd, wtp, "cs_var") is None, f"lane work blocked: {cmd}"
+
+    # A shell reading a script from stdin is opaque even when the script is read-only.
+    _assert_block(_pre(f"printf 'git -C {wtp} status\\n' | sh -", wtp, "cs_var"), "stdin shell")
 
 
 def test_docs_coordinator_shell_variable_indirection_is_blocked(env):
@@ -422,7 +427,7 @@ def test_docs_coordinator_shell_variable_indirection_is_blocked(env):
     assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 7\n"
 
     assert _pre(f"G='git -C {root} status'; $G", repo, "cs_var_coord") is None
-    assert _pre(f"printf 'git -C {root} status\\n' | sh -", repo, "cs_var_coord") is None
+    _assert_block(_pre(f"printf 'git -C {root} status\\n' | sh -", repo, "cs_var_coord"), "stdin shell")
 
     # Docs-only work inside the clamp keeps working through the same indirection.
     assert _git(repo, "checkout", "--", "src/app.py").returncode == 0
