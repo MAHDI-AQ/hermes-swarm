@@ -12,7 +12,7 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > **Status:** `24.0.0` is the version frozen in the source tree. It is **not published** —
 > there is no tag or GitHub Release for it yet (the newest tag is `v21.0.0`), so install from a
 > checkout. The `v25-production-readiness` branch contains unreleased work; the version remains
-> `24.0.0` until the v25 release gate passes. CI run `48878701662` at `a569ae3` is green on
+> `24.0.0` until the v25 release gate passes. CI run `48878797674` at `a51475f` is green on
 > Windows, macOS and Linux. See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact
 > tested and unverified rows.
 
@@ -201,12 +201,12 @@ pretend otherwise.
 
 - **v25 is unreleased.** The branch contains v25 work behind a version freeze at `24.0.0`.
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
-  `macos-latest` and `ubuntu-latest` all pass the suite at `a569ae3`; Windows 10, macOS Intel,
+  `macos-latest` and `ubuntu-latest` all pass the suite at `a51475f`; Windows 10, macOS Intel,
   Linux arm64 and WSL2 remain unverified. Live model-backed multi-agent scenarios are still pending.
-- **CI coverage is green on all three OSes as of `a569ae3`.** `.github/workflows/ci.yml` runs a
+- **CI coverage is green on all three OSes as of `a51475f`.** `.github/workflows/ci.yml` runs a
   Windows/macOS/Linux matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes
   CLI, runs `hermes plugins doctor --ci`, and proves a broken manifest is rejected, and a `docs`
-  job for lockstep, counts and links. Run `48878701662` is green on all five jobs. Read the run ids
+  job for lockstep, counts and links. Run `48878797674` is green on all five jobs. Read the run ids
   in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
 - **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:

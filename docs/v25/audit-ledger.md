@@ -135,7 +135,7 @@ Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), I
 
 ## CI evidence
 
-**Current:** `a569ae3` pushed to `v25-production-readiness`; GitHub Actions run [48878701662](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878701662) is **green on all five jobs** — windows-latest (`949 passed, 8 skipped`), ubuntu-latest (`941 passed, 16 skipped`), macos-latest (`941 passed, 16 skipped`), host-doctor, and docs consistency. Local Windows: `953 passed, 4 skipped` (`957 collected`).
+**Current:** `a51475f` pushed to `v25-production-readiness`; GitHub Actions run [48878797674](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878797674) is **green on all five jobs** — windows-latest (`949 passed, 8 skipped`), ubuntu-latest (`941 passed, 16 skipped`), macos-latest (`941 passed, 16 skipped`), host-doctor, and docs consistency. Local Windows: `953 passed, 4 skipped` (`957 collected`).
 
 Earlier: `5e931e8` pushed to `v25-production-readiness`; run [48718007883](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48718007883) was green on all three OSes (Python 3.11). Local proof: Windows 433 passed / 3 skipped; Linux 426 passed / 10 skipped; desktop SSR all checks passed.
 
@@ -148,8 +148,8 @@ CI fixes were real cross-platform defects, not only workflow ordering:
 - error redaction now includes temp roots (`/tmp`, `TMPDIR`, `TEMP`, `TMP`), not only Windows home paths.
 
 No CI run exists on the original audit candidate `3857258`: `marketplace.json` MKT-04 (P1) records that
-the workflow matrix was defined but never ran for that SHA. The current green run is `48878701662` at
-`a569ae3` (all five jobs); it is evidence for the fix candidate, not for `3857258`.
+the workflow matrix was defined but never ran for that SHA. The current green run is `48878797674` at
+`a51475f` (all five jobs); it is evidence for the fix candidate, not for `3857258`.
 
 ## Signed exceptions (P1 only)
 
