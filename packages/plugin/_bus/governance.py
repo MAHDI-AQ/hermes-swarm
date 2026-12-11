@@ -1,7 +1,7 @@
 """Swarm bus submodule: governance."""
 from __future__ import annotations
 
-import hashlib, json, os, sqlite3
+import hashlib, json, os, sqlite3, threading
 from pathlib import Path
 from typing import Any
 
@@ -482,6 +482,9 @@ def _compute_audit_hash(
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+_RECEIPT_LOCK = threading.Lock()
+
+
 def write_epoch_receipt(receipt_path: str | os.PathLike[str], payload: dict[str, Any]) -> str:
     """Append a tamper-evident JSONL receipt entry and return its payload SHA-256."""
     p = Path(receipt_path)
@@ -492,8 +495,10 @@ def write_epoch_receipt(receipt_path: str | os.PathLike[str], payload: dict[str,
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     record["payload_sha256"] = digest
     line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
-    with open(p, "a", encoding="utf-8") as fh:
-        fh.write(line)
+    # Audit appends happen from concurrent workers; a line must stay one line.
+    with _RECEIPT_LOCK:
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(line)
     return digest
 
 def audit_append(
