@@ -58,15 +58,16 @@ supports it.
 
 | Status | Count |
 |---|---:|
-| PASS | 29 |
-| UNVERIFIED | 7 |
+| PASS | 30 |
+| UNVERIFIED | 6 |
 | **Total** | **36** |
 
 The repository is **release-candidate ready on the tested evidence**: documentation, license,
 namespace separation, version lockstep, full unit/SSR/Chromium checks, install/uninstall/rollback,
 the 101-question audit, the 3-OS CI matrix, host-doctor, and templates pass. Remaining UNVERIFIED
-items are scenario E2E, clean-machine profile install, live gateway E2E, v25 dossier regeneration,
-the real Desktop app mount, OS-02's APFS/TCC probe, and the dependency/supply-chain policy.
+rows are 3 (clean-profile cold install), 29 (dependency/supply-chain policy), 30 (v25 dossier
+regeneration), 33 (scenario E2E), 34 (live gateway E2E), and 36 (real Desktop app mount); OS-02's
+APFS/TCC probe is tracked in the audit ledger.
 
 ## Evidence commands
 

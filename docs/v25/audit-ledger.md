@@ -20,7 +20,7 @@
 |---|---|
 | Release | `25.0.0` (not started) |
 | Audit candidate SHA | `3857258` (`38572584eb047febad36d4bc3cd1bf987fbe87dd`) on `v25-production-readiness` |
-| Fix candidate SHA | `6217c3c` (current branch head; fixes for the open blockers, CI run `48803865663` green on all five jobs) |
+| Fix candidate SHA | `6217c3c` (code) / `5236da3` (docs head; CI run `48803865663` green on all five jobs) |
 | Installed version | `24.0.0` (current) |
 | Audit start | `2026-12-11` |
 | Audit owner | `@verifier` (cannot be the finder of a P0/P1) |
@@ -99,7 +99,7 @@ auditor packages for the fixed questions, not only re-running the probes.
 | OS-05 | P1 | lane processes are never registered, so cancel/shutdown kill nothing and detached children survive as “success” | cross-platform | fixed in `6217c3c` | **PASS_WITH_RESIDUALS** `reverify4-os-install.json` + CI `48803865663` @`6217c3c` — production lease registers/kills tree, macOS/Linux suite green after ps/zombie/own-group fixes; P3 attribution residual |
 | OS-07 | P1 | cmd/PowerShell verbs (`rd`, `move`, `copy`, `md`, `attrib`, `ri`, `mi`, `sc`) are not classified mutating; Windows lanes escape POSIX-equivalent confinement | cross-platform | fixed in `a73f05a` | **PASS** `reverify4-git-os.json` @`68b43b7` — all enumerated verbs block outside lane, allow inside/read-only/argument |
 | MKT-04 | P1 | no CI run on the candidate, and the doctor gate is skipped on stock runners | marketplace | fixed in `6217c3c` | **PASS** CI run `48803865663` @`6217c3c` — all five jobs green; host-doctor runs the installed tree and rejects a broken manifest |
-| MKT-05 | P1 | release status, CI history and test counts contradict each other; support matrix is 29 commits stale | marketplace | fixed in `6217c3c` | **PASS_WITH_RESIDUALS** `reverify5-mkt.json` @`6217c3c`/`290ae37` — primary docs aligned on SHA/run/counts; final stale-claim sweep fixed in `290ae37` |
+| MKT-05 | P1 | release status, CI history and test counts contradict each other; support matrix is 29 commits stale | marketplace | fixed in `6217c3c` | **PASS_WITH_RESIDUALS** `reverify6-mkt.json` @`5236da3` — stale-claim sweep completed in `5236da3`; primary docs aligned on SHA/run/counts |
 | MKT-06 | P1 | documented contributor setup cannot collect the test suite (8 `ModuleNotFoundError`) | marketplace | fixed in `6217c3c` | **PASS** `reverify5-mkt.json` — clean Py3.11 venv with documented set collects 811 tests, zero import errors |
 | MKT-07 | P2 | no issue or PR templates and no code of conduct; advisory channel unverified | marketplace | fixed in `a73f05a` | **PASS** templates/CoC present; advisory disabled state documented in SECURITY.md |
 | OPS-01 | P1 | missing PyYAML makes `install.py` exit with a raw `ModuleNotFoundError` traceback | operations | fixed in `a73f05a` | **PASS** `reverify5-ops.json` @`6217c3c` — exit 2 typed DEPENDENCY_MISSING, names PyYAML/pip, no traceback, target never created |
@@ -147,9 +147,9 @@ CI fixes were real cross-platform defects, not only workflow ordering:
 - the namespace gate treated a missing antigravity bridge as failure; now verifies `hive_*` namespacing and skips the optional bridge.
 - error redaction now includes temp roots (`/tmp`, `TMPDIR`, `TEMP`, `TMP`), not only Windows home paths.
 
-No CI run exists on the audit candidate `3857258`: `marketplace.json` MKT-04 (P1) records that the
-workflow matrix is defined but never ran for this SHA, and that the doctor gate is skipped on stock
-runners. The green run above is evidence for `5e931e8`, not for the candidate.
+No CI run exists on the original audit candidate `3857258`: `marketplace.json` MKT-04 (P1) records that
+the workflow matrix was defined but never ran for that SHA. The current green run is `48803865663` at
+`6217c3c` (all five jobs); it is evidence for the fix candidate, not for `3857258`.
 
 ## Signed exceptions (P1 only)
 
