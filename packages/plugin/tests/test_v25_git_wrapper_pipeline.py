@@ -344,3 +344,126 @@ def test_wrapper_invocations_are_unverified_and_mutating():
     for cmd in inert:
         assert pt._git_command_is_mutating(cmd) is False, f"read-only classified mutating: {cmd}"
         assert pt._git_has_unverified_sub(cmd) is False, f"read-only unverified: {cmd}"
+
+
+# ── GIT-02i: shell-variable indirection ──────────────────────────────────────
+
+def _variable_indirection_commands(root: str) -> list[str]:
+    """A git command whose text is assigned to a variable and only expanded at run time."""
+    return [
+        f"G='git -C {root} commit -am x'; $G",
+        f"G='git -C {root} commit -am x'; eval \"$G\"",
+        f"G='git -C {root} commit -am x'; bash -c \"$G\"",
+        f"G='git -C {root} commit -am x'; sh -c \"$G\"",
+        # double-quoted value, chained assignment, and a value that only names the binary
+        f"G=\"git -C {root} commit -am x\"; $G",
+        f"G='git -C {root} commit -am x'; H=\"$G\"; $H",
+        f"G='git'; $G -C {root} commit -am x",
+        # an unassigned command word is an argv the parser cannot see (cross-call env)
+        "$GIT_SWARM_UNSET",
+    ]
+
+
+def _runtime_completed_commands(root: str) -> list[str]:
+    """The P2 family: argv completed by stdin/awk after the static prefix the parser sees."""
+    return [
+        f"printf 'commit -am x' | xargs -I % sh -c 'git -C {root} %'",
+        f"printf 'git -C {root} commit -am x\\n' | sh -",
+        f"printf 'git -C {root} commit -am x\\n' | bash -",
+        f"SUB='commit -am x'; awk 'BEGIN{{system(\"git -C {root} \" ENVIRON[\"SUB\"])}}'",
+    ]
+
+
+def test_lane_shell_variable_indirection_is_blocked(env):
+    base, conn, _db = env
+    repo = base / "repo-var"
+    base_sha = _init_repo(repo)
+    scope = "sw-var"
+    _open_scope(conn, scope, repo, base_sha, "owner_var")
+    _step, wtp, _branch = _coder_lane(conn, scope, repo, base / "bus-var", base_sha, "lane-v", "cs_var")
+    root = str(repo)
+
+    for cmd in _variable_indirection_commands(root) + _runtime_completed_commands(root):
+        _assert_block(_pre(cmd, wtp, "cs_var"), cmd)
+
+    # Nothing ran: the project root still sits at its base commit, untouched.
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base_sha
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    # The lane's own worktree and read-only git on the contract root stay allowed.
+    allowed = [
+        f"G='git -C {wtp} status'; $G",
+        f"G='git -C {wtp} commit -am ok'; $G",
+        f"G='git -C {root} status'; $G",
+        f"G='git -C {root} log -1'; $G",
+        f"G='git'; $G --version",
+        f"printf 'git -C {wtp} status\\n' | sh -",
+        f"printf 'status\\n' | xargs -I % sh -c 'git -C {wtp} %'",
+        "printf 'hello\\n' | xargs -I % sh -c 'echo %'",
+    ]
+    for cmd in allowed:
+        assert _pre(cmd, wtp, "cs_var") is None, f"lane work blocked: {cmd}"
+
+
+def test_docs_coordinator_shell_variable_indirection_is_blocked(env):
+    base, conn, _db = env
+    repo = base / "repo-var-coord"
+    base_sha = _init_repo(repo)
+    scope = "sw-var-coord"
+    _open_scope(conn, scope, repo, base_sha, "owner_var_coord")
+    _docs_coordinator(conn, scope, repo, "cs_var_coord")
+    root = str(repo)
+    (repo / "src" / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
+
+    for cmd in _variable_indirection_commands(root) + _runtime_completed_commands(root):
+        _assert_block(_pre(cmd, repo, "cs_var_coord"), cmd)
+
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base_sha
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 7\n"
+
+    assert _pre(f"G='git -C {root} status'; $G", repo, "cs_var_coord") is None
+    assert _pre(f"printf 'git -C {root} status\\n' | sh -", repo, "cs_var_coord") is None
+
+    # Docs-only work inside the clamp keeps working through the same indirection.
+    assert _git(repo, "checkout", "--", "src/app.py").returncode == 0
+    (repo / "docs" / "readme.md").write_text("# docs var\n", encoding="utf-8")
+    assert _pre(f"G='git -C {root} commit -am docs'; $G", repo, "cs_var_coord") is None
+
+
+def test_variable_indirection_resolution_unit_matrix():
+    """Assignments resolve through quoting/chaining; xargs -I / sh - / awk ENVIRON are unverified."""
+    pt = pre_tool
+    root = "/r"
+
+    forms = [
+        f"G='git -C {root} commit -am x'; $G",
+        f"G=\"git -C {root} commit -am x\"; $G",
+        f"G='git -C {root} commit -am x'; H=\"$G\"; $H",
+        f"G='git'; $G -C {root} commit -am x",
+        f"G='git -C {root} commit -am x'; eval \"$G\"",
+        f"G='git -C {root} commit -am x'; bash -lc \"$G\"",
+    ]
+    for cmd in forms:
+        assert pt._git_command_is_mutating(cmd) is True, f"indirection not mutating: {cmd}"
+        invs = pt._iter_git_invocations(cmd)
+        assert any(i.get("sub") == "commit" and root in list(i.get("dash_c") or []) for i in invs), cmd
+
+    assert pt._git_command_is_mutating("$GIT_SWARM_UNSET") is True
+    assert pt._git_has_unverified_sub("$GIT_SWARM_UNSET") is True
+
+    runtime = _runtime_completed_commands(root)
+    for cmd in runtime:
+        assert pt._git_command_is_mutating(cmd) is True, f"runtime argv not mutating: {cmd}"
+        assert pt._git_has_unverified_sub(cmd) is True, f"runtime argv verified: {cmd}"
+
+    inert = [
+        f"G='git -C {root} status'; $G",
+        f"G='git -C {root} log -1'; $G",
+        f"G='git'; $G --version",
+        f"printf 'git -C {root} status\\n' | sh -",
+        "printf 'hello\\n' | xargs -I % sh -c 'echo %'",
+        'eval "git status"',
+    ]
+    for cmd in inert:
+        assert pt._git_command_is_mutating(cmd) is False, f"read-only classified mutating: {cmd}"
+        assert pt._git_has_unverified_sub(cmd) is False, f"read-only unverified: {cmd}"

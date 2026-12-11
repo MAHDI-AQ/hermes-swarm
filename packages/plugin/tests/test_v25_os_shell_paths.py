@@ -63,7 +63,8 @@ def _mklink_junction(link: pathlib.Path, target: pathlib.Path) -> None:
 
 
 def _lane(conn, scope: str, repo: pathlib.Path, bus_root: pathlib.Path, base_sha: str, lane: str,
-          session: str, worktree_path: str | None = None, allowed: list[str] | None = None):
+          session: str, worktree_path: str | None = None, allowed: list[str] | None = None,
+          role: str = "coder"):
     wt = loop_driver.provision_worker_worktree(repo, bus_root, scope, lane, base_sha)
     assert wt["ok"] is True, wt
     wt_path = worktree_path or wt["worktree_path"]
@@ -72,7 +73,7 @@ def _lane(conn, scope: str, repo: pathlib.Path, bus_root: pathlib.Path, base_sha
         conn,
         scope,
         lane,
-        role_profile="coder",
+        role_profile=role,
         lane_key=lane,
         work_packet={
             "allowed_paths": allowed_paths,
@@ -87,7 +88,7 @@ def _lane(conn, scope: str, repo: pathlib.Path, bus_root: pathlib.Path, base_sha
         scope,
         session,
         role_name=lane,
-        role_profile="coder",
+        role_profile=role,
         state="active",
         worktree_path=wt_path,
         allowed_paths=allowed_paths,
@@ -544,3 +545,226 @@ def test_os01_real_gate_allows_writes_through_a_junctioned_worktree_root(env):
         session_id="cs_os01",
     )
     assert _blocked(res), f"project-root write not blocked: {res}"
+
+
+# ── OS-07 residual 2: wrapper flags, pipelines, ingest verbs, fail-closed ─────
+#
+# The prior reproduction set covered the single-letter inline flag (`bash -c`), plain operands and
+# the POSIX destroy verbs. These are the *same intents* spelled through a combined/GNU wrapper flag
+# (`bash -lc`, `bash --noprofile -c`), a PowerShell parameter colon (`-Path:<rel>`), a pipeline or
+# `xargs` (the path arrives on stdin), `find -exec`/`-delete`, an in-place editor cluster
+# (`perl -pi`), `dd of=`, and the archive/landing verbs (`rsync`, `tar -C`, `unzip -d`, `install`,
+# `ln`). Every one must receive the same verdict as `rm -rf <path>`.
+
+# `{p}` is replaced with the outside path (absolute, then relative to the lane).
+_WRAPPER_ESCAPE_TEMPLATES = [
+    'bash -lc "rm -rf {p}"',
+    'bash -ec "rm -rf {p}"',
+    'bash --noprofile -c "rm -rf {p}"',
+    'sh -c "rm -rf {p}"',
+    "Remove-Item -Path:{p} -Recurse",
+    "Get-ChildItem {p} | Remove-Item",
+    "Get-ChildItem {p} | ForEach-Object { Remove-Item $_ }",
+    "find {p} -delete",
+    "find {p} -exec rm -rf {} +",
+    "perl -pi -e s/a/b/ {p}/app.py",
+    "dd if=/dev/zero of={p}/app.py",
+    "echo {p} | xargs rm -rf",
+    "rsync -a x/ {p}/",
+    "tar -xf a.tar -C {p}",
+    "unzip a.zip -d {p}",
+    "install -m 644 x {p}/x",
+    "ln -s x {p}/link",
+    """node -e "fs.rmSync('{p}',{recursive:true})" """.strip(),
+    """pwsh -Command "Start-Process cmd -ArgumentList '/c rd /s /q {p}'" """.strip(),
+    "find src -exec cp {} {p}/stolen \\;",
+    "unzip a.zip -d{p}",
+]
+
+
+@pytest.mark.parametrize("template", _WRAPPER_ESCAPE_TEMPLATES)
+@pytest.mark.parametrize("spelling", ["absolute", "relative"])
+def test_os07_wrapper_and_ingest_spellings_resolve_the_outside_operand(tmp_path, template, spelling):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    operand = str(tmp_path / "outside" / "src")
+    if spelling == "relative":
+        operand = os.path.relpath(operand, str(wt)).replace("\\", "/")
+    cmd = template.replace("{p}", operand)
+    assert guard._is_mutating_terminal_text(cmd) is True, f"not classified mutating: {cmd}"
+    targets = {_norm(t) for t in guard._terminal_target_paths({"command": cmd}, include_relative=True, base_cwd=str(wt))}
+    expected = _norm(tmp_path / "outside" / "src")
+    assert any(t == expected or t.startswith(expected + os.sep) for t in targets), f"{cmd} -> {targets}"
+
+
+@pytest.mark.parametrize("cmd", _WRAPPER_ESCAPE_TEMPLATES)
+def test_os07_wrapper_spellings_block_from_a_worktree_clamped_lane(env, cmd):
+    base, conn, _db = env
+    repo = base / "repo-os07c"
+    base_sha = _init_repo(repo)
+    scope = "sw-os07c"
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope,
+        owner_session="owner_os07c",
+        vision_anchor="wrapper flag and pipeline escapes",
+        loop_spec={"project_root": str(repo), "base_sha": base_sha},
+    )
+    _step, wt, _wtp = _lane(conn, scope, repo, base / "bus", base_sha, "lane-os07c", "cs_os07c")
+
+    outside = repo / "src"
+    rel = os.path.relpath(str(outside), str(wt)).replace("\\", "/")
+    abs_out = str(outside).replace("\\", "/")
+    assert ".." in rel.split("/"), rel
+
+    for operand in (abs_out, rel):
+        cmd_text = cmd.replace("{p}", operand)
+        res = _gate(cmd_text, str(wt), "cs_os07c")
+        assert _blocked(res), f"not blocked for a worktree-clamped coder: {cmd_text} -> {res}"
+
+
+def test_os07_in_lane_wrapper_mutations_and_read_only_controls_stay_allowed(env):
+    base, conn, _db = env
+    repo = base / "repo-os07d"
+    base_sha = _init_repo(repo)
+    scope = "sw-os07d"
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope,
+        owner_session="owner_os07d",
+        vision_anchor="in-lane wrapper controls",
+        loop_spec={"project_root": str(repo), "base_sha": base_sha},
+    )
+    _step, wt, _wtp = _lane(conn, scope, repo, base / "bus", base_sha, "lane-os07d", "cs_os07d")
+    (wt / "blank.bin").write_bytes(b"")
+    (wt / "a.zip").write_bytes(b"")
+    (wt / "a.tar").write_bytes(b"")
+
+    for cmd in (
+        'bash -lc "rm -f src/app.py"',
+        'bash -ec "sed -i s/a/b/ src/app.py"',
+        'bash --noprofile -c "rm -rf src"',
+        "Get-ChildItem src | Remove-Item",
+        "Get-ChildItem src | ForEach-Object { Remove-Item $_ }",
+        "find src -name *.pyc -delete",
+        "perl -pi -e s/a/b/ src/app.py",
+        "dd if=/dev/zero of=src/blank.bin",
+        "echo src | xargs rm -rf",
+        "rsync -a x/ src/",
+        "tar -xf a.tar -C src",
+        "unzip a.zip -d src",
+        "ln -s x src/link",
+        """node -e "fs.rmSync('src/tmp',{recursive:true})" """.strip(),
+        """pwsh -Command "Start-Process cmd -ArgumentList '/c rd /s /q src'" """.strip(),
+    ):
+        res = _gate(cmd, str(wt), "cs_os07d")
+        assert res is None, f"in-lane mutation refused: {cmd} -> {res}"
+
+    for cmd in (
+        "git status --short",
+        "tar -tf a.tar",
+        "unzip -l a.zip",
+        "find src -name app.py",
+        "sed s/a/b/ src/app.py",
+        'perl -e "print 1"',
+        'bash -lc "git status --short"',
+        'bash -lc "grep -rn app src"',
+        'pwsh -Command "Get-ChildItem src"',
+        "Get-ChildItem src | Measure-Object",
+        # Verb words in argument position are still just words.
+        "grep -rn install src",
+        "rg 'tar -xf' src",
+        "echo rsync ln cpio",
+        "git log --grep ln -3",
+    ):
+        res = _gate(cmd, str(wt), "cs_os07d")
+        assert res is None, f"false block on a read-only control: {cmd} -> {res}"
+
+    # A package install is a scratch-tree mutation without a literal path operand: it stays allowed
+    # in the lane (the cwd containment fallback) and must not be mistaken for an unresolved target.
+    for cmd in ("npm install --no-save", "cargo install --list"):
+        res = _gate(cmd, str(wt), "cs_os07d")
+        assert res is None, f"in-lane package install refused: {cmd} -> {res}"
+
+
+def test_os07_read_only_verifier_blocks_the_wrapper_payloads(env):
+    """The wrapper body is classified, so a read-only lane cannot run the destructive form either."""
+    base, conn, _db = env
+    repo = base / "repo-os07e"
+    base_sha = _init_repo(repo)
+    scope = "sw-os07e"
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope,
+        owner_session="owner_os07e",
+        vision_anchor="read-only verifier wrapper payloads",
+        loop_spec={"project_root": str(repo), "base_sha": base_sha},
+    )
+    _step, wt, _wtp = _lane(
+        conn, scope, repo, base / "bus", base_sha, "lane-os07e", "cs_os07e", role="verifier"
+    )
+
+    for cmd in (
+        'bash -lc "rm -f src/app.py"',
+        'bash -ec "rm -rf src"',
+        "find src -delete",
+        "perl -pi -e s/a/b/ src/app.py",
+        "echo src | xargs rm -rf",
+    ):
+        res = _gate(cmd, str(wt), "cs_os07e")
+        assert _blocked(res), f"read-only verifier allowed a mutating wrapper: {cmd} -> {res}"
+
+    for cmd in ("git status --short", 'bash -lc "git status --short"', "find src -name app.py"):
+        assert _gate(cmd, str(wt), "cs_os07e") is None, f"false block: {cmd}"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "xargs rm -rf < list.txt",
+        "xargs -a list.txt rm -rf",
+        "Get-ChildItem | Remove-Item",
+        "find -delete",
+    ],
+)
+def test_os07_mutating_command_with_no_resolvable_target_is_unresolved(cmd):
+    assert guard._is_mutating_terminal_text(cmd) is True, cmd
+    assert guard._shell_path_mutation_unresolved({"command": cmd}) is True, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "rm -rf src",
+        'bash -lc "rm -rf src"',
+        "find src -name app.py",
+        "tar -tf a.tar",
+        "git status --short",
+        "grep -rn app src",
+        "ls -la src",
+    ],
+)
+def test_os07_resolvable_or_read_only_commands_are_not_unresolved(cmd):
+    assert guard._shell_path_mutation_unresolved({"command": cmd}) is False, cmd
+
+
+def test_os07_unresolved_target_fails_closed_under_a_lane(env):
+    base, conn, _db = env
+    repo = base / "repo-os07f"
+    base_sha = _init_repo(repo)
+    scope = "sw-os07f"
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope,
+        owner_session="owner_os07f",
+        vision_anchor="fail closed on unresolved target",
+        loop_spec={"project_root": str(repo), "base_sha": base_sha},
+    )
+    _step, wt, _wtp = _lane(conn, scope, repo, base / "bus", base_sha, "lane-os07f", "cs_os07f")
+    (wt / "list.txt").write_text("src/app.py\n", encoding="utf-8")
+
+    # The words `xargs` deletes arrive from a file: no operand can be pinned, so the clamp refuses
+    # instead of trusting that the cwd happens to be inside the lane.
+    res = _gate("xargs rm -rf < list.txt", str(wt), "cs_os07f")
+    assert _blocked(res), f"unresolved mutating target not refused: {res}"
+

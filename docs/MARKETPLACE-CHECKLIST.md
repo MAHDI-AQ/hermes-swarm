@@ -66,8 +66,8 @@ The repository is **release-candidate ready on the tested evidence**: documentat
 namespace separation, version lockstep, full unit/SSR/Chromium checks, install/uninstall/rollback,
 the 101-question audit, the 3-OS CI matrix, host-doctor, and templates pass. Remaining UNVERIFIED
 rows are 3 (clean-profile cold install), 29 (dependency/supply-chain policy), 30 (v25 dossier
-regeneration), 33 (scenario E2E), 34 (live gateway E2E), and 36 (real Desktop app mount); OS-02's
-APFS/TCC probe is tracked in the audit ledger.
+regeneration), 33 (marketplace listing), 34 (V25.3 platform/install matrix), and 36 (V25.5 scenario
+E2E); OS-02's APFS/TCC probe is tracked in the audit ledger.
 
 ## Evidence commands
 
