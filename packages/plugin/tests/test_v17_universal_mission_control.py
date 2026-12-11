@@ -284,7 +284,7 @@ def test_v17_lockstep_config_schema_ui_prefs_and_progressive_skills(v17_env):
         if prod_file.suffix == ".md" or prod_file.name in ("plugin.yaml", "plugin.js", "schemas.py"):
             assert not leak_re.search(txt), f"Leak token in {prod_file}"
         if prod_file.name != "plugin.yaml":
-            assert not re.search(r"\bmahdi\b", txt, re.IGNORECASE), f"Personal reference in {prod_file}"
+            assert not re.search(r"(?:[A-Za-z]:\\Users\\|/home/|/Users/)[A-Za-z0-9._-]+", txt), f"Personal path in {prod_file}"
 
 
 def test_v17_fresh_run_subagent_id_leaf_semaphore_and_pod_scale(v17_env, monkeypatch):

@@ -2,7 +2,7 @@
 
 > **Scope:** `packages/plugin/_bus/capacity.py` (plan V25.8). This is a logical
 > admission policy. The inference engine owns sessions, KV caches, decode slots,
-> VRAM/RAM/NVMe residency and context paging; the plugin never allocates memory,
+> memory residency and context paging; the plugin never allocates memory,
 > evicts KV cache, truncates context or switches the engine.
 
 ---
@@ -11,7 +11,7 @@
 
 | Concern | Owner |
 |---|---|
-| Session execution, KV cache, decode scheduling, restore from RAM/NVMe | inference engine / host |
+| Session execution, KV cache, decode scheduling, restore from host memory | inference engine / host |
 | Parallel decode count, per-agent context ceiling, TPS class | engine profile, reported to the plugin |
 | Logical active-session admission, reservations, queue, leases | plugin (`capacity.py`) |
 | Requesting a profile switch (drain + hysteresis) | plugin requests, host executes |
@@ -24,30 +24,36 @@ turns them into host calls; nothing in this module touches memory or models.
 
 ## 2. Capacity profile
 
-`CapacityConfig` is normally read from the host:
+`CapacityConfig` is **read from the host** at runtime. The plugin ships no capacity
+numbers for a particular deployment: a host that reports nothing leaves the profile
+**unconfigured** — `active_sessions = 0` (no admission ceiling), `decode_slots = 0`
+(no decode width asserted) and `context_limit = 0` (no context routing).
 
-| Field | Default | Meaning |
+| Field | Source | Meaning |
 |---|---|---|
-| `profile` | `depth` | engine profile currently served |
-| `active_sessions` | 32 | logical admission ceiling |
-| `decode_slots` | 16 | sessions decoding in parallel (latency property) |
-| `context_limit` | 512_000 | per-agent context of the current profile |
-| `tps_class` | `normal` | `normal` (depth) / `batch` (breadth) |
-| `max_parked` | 0 | parked-session bound; `0` = unbounded |
-| `restore_latency_s` | 2.0 | host restore cost, informational |
-| `profile_switch_min_interval_s` | 30.0 | hysteresis window |
-| `degraded_latency_factor` | 2.0 | latency multiplier above `decode_slots` |
+| `profile` | host | engine profile label currently served (e.g. `depth`, `breadth`) |
+| `active_sessions` | host | logical admission ceiling the host can keep resident |
+| `decode_slots` | host | sessions decoding in parallel (a latency property) |
+| `context_limit` | host | per-agent context supported by the current profile |
+| `tps_class` | host | latency/throughput class label reported by the host |
+| `max_parked` | host or config | parked-session bound; `0` = unbounded |
+| `restore_latency_s` | host | host restore cost, informational |
+| `profile_switch_min_interval_s` | config | hysteresis window |
+| `degraded_latency_factor` | config | latency multiplier above `decode_slots` |
 
-Two engine profiles are known:
+Profiles are **shapes**, not fixed sizes. A host may advertise any number of them;
+the plugin only needs the reported fields:
 
-| Profile | Decode slots | Context | TPS class |
-|---|---|---|---|
-| `depth` | 16 | 512k | `normal` |
-| `breadth` | 32 | 200k | `batch` (20–30 TPS) |
+| Profile shape | Decode slots | Context | TPS class | Best for |
+|---|---|---|---|---|
+| `depth` | `<decode_slots>` | `<context_limit>` | `<tps_class>` | long-context, interactive, verification |
+| `breadth` | `<decode_slots>` | `<context_limit>` | `<tps_class>` | many short parallel tasks |
 
-48/64 active sessions are legal on the same engine; they are simply **degraded**
-because active sessions exceed decode slots. The plugin marks
-`latency_class = "degraded"` and `latency_factor = 2.0`; it does not prevent them.
+Active sessions above the host's `decode_slots` are legal on the same engine; they
+are simply **degraded** because active sessions exceed decode slots. The plugin marks
+`latency_class = "degraded"` and applies `degraded_latency_factor`; it does not
+prevent them. Parked/restored sessions are host state, so their real bound and
+restore cost come from `max_parked` and `restore_latency_s`.
 
 ---
 
@@ -60,14 +66,16 @@ because active sessions exceed decode slots. The plugin marks
 | `parked` | session the host may restore later | no |
 | `retired` | session ended | no |
 
-Parked sessions are unbounded by default (`max_parked = 0`); hundreds are expected.
-A parked session does not consume `active_sessions`.
+Parked sessions are unbounded by default (`max_parked = 0`); the plugin does not cap
+their count. A parked session does not consume `active_sessions`.
 
 ---
 
 ## 4. Slot classes and reservations
 
-Reservations are derived from `active_sessions` (overridable exactly):
+Reservations are derived from the host-reported `active_sessions` (exact overrides are
+available) and always fit inside it; an unconfigured ceiling (`active_sessions = 0`)
+reserves nothing and every class may run.
 
 | Class | Reserve | Preemptible |
 |---|---|---|
@@ -76,8 +84,6 @@ Reservations are derived from `active_sessions` (overridable exactly):
 | `lead` | `max(1, ceil(12.5%))` | only by control, at a safe point |
 | `worker` | elastic | at a safe point |
 | `helper` | elastic, lowest | immediately |
-
-For 32 active: `control 5 / verify 4 / lead 4 / elastic 19`.
 
 Workers and helpers may borrow a free reserved slot when the reserving class has
 no active lease or queued request. When that class has demand again it parks the
@@ -98,8 +104,8 @@ A lease starts at a safe point. The runtime clears it while a turn executes:
   never let a worker overtake a lead, a lead a verifier, or a verifier control.
 * `pump()` promotes queued requests after a release, retire, lease expiry, park,
   profile switch, or deadlock resolution.
-* No role, task, member or parked-session count is capped. Two hundred role
-  definitions against 32 active slots queue 168 requests rather than rejecting.
+* No role, task, member or parked-session count is capped. More role definitions
+  than `active_sessions` queue the surplus rather than rejecting it.
 
 `_enqueue_or_reject` returns `capacity_full` only when the caller passes
 `queue=False` or `max_queue` is configured and reached. Helpers with no slot
@@ -114,16 +120,16 @@ Context is **never truncated**.
 
 | Budget | Routes to |
 |---|---|
-| ≤ 200k | current profile; Depth/Breadth both fit |
-| 200k–512k | Depth only |
-| > 512k | no profile → typed `fallback` ("split the task") |
+| ≤ current `context_limit` | current profile |
+| within another advertised profile's `context_limit` | that profile (requested, host executes) |
+| above every advertised `context_limit` | no profile → typed `fallback` ("split the task") |
 
-When the current profile cannot hold the budget (e.g. 250k on Breadth), the
-request is **queued** with `reason="profile_context_wait"` and
-`detail.required_profile="depth"`. The plugin never switches the engine itself.
+When the current profile cannot hold the budget, the request is **queued** with
+`reason="profile_context_wait"` and `detail.required_profile` naming a wider
+profile the host reports. The plugin never switches the engine itself.
 `recommended_profile()` is advisory: interactive control/verify and long context
-prefer Depth; small batch work may use Breadth. A preference never queues an
-otherwise-admissible control/verify request.
+prefer the wide profile; small batch work may use the narrow one. A preference
+never queues an otherwise-admissible control/verify request.
 
 ---
 
@@ -198,7 +204,7 @@ Every `CapacityResult` carries `agent_id`, `request_id`, `slot_class`, `state`,
 `snapshot()` returns the plan's capacity object plus routing fields:
 
 ```text
-profile, decode_slots, context_limit, tps_class, restore_latency_s,
+profile, configured, decode_slots, context_limit, tps_class, restore_latency_s,
 active, active_sessions, parked, queued, retired, total, max_parked,
 latency_class, degraded_latency_factor,
 used_by_class, queued_by_class, queued_by_context,
@@ -206,7 +212,8 @@ preemptions, unparks, leases_expired, deadlocks, leases,
 reservations, draining, pending_profile, wait_p95, wait_samples
 ```
 
-`queued_by_context` buckets are `"<=200k"`, `">200k"`, `"unspecified"`.
+`queued_by_context` buckets are `"<=limit"`, `">limit"` and `"unspecified"`, where
+`limit` is the host's `context_limit` (labels only, no engine numbers).
 
 ---
 
@@ -221,12 +228,13 @@ reservations, draining, pending_profile, wait_p95, wait_samples
   `essential=True`.
 * Parked sessions are unbounded by default; `max_parked` produces
   `capacity_full` / `parked_full`.
-* 200 role definitions against 32 active slots → 32 granted, 168 queued, zero
-  rejects.
-* 100 active slots filled with workers still admit control, lead and verify
+* More role definitions than `active_sessions` → the surplus queues, zero rejects.
+* All active slots filled with workers still admit control, lead and verify
   immediately by parking borrowers; a single class cannot monopolize capacity.
 
-Tests: `packages/plugin/tests/test_v25_capacity.py` (16×512k, 32×200k,
-48/64 active, context routing, profile-switch drain/hysteresis, reservations,
-queue aging, leases, park/unpark, 100s parked, deadlock, 200 roles, concurrency).
-The module is not yet wired into `hive_spawn`; that is a later integration wave.
+Tests: `packages/plugin/tests/test_v25_capacity.py` (profile matrices for the
+`depth`/`breadth` shapes the host reports, active > decode degradation, context
+routing, profile-switch drain/hysteresis, reservations, queue aging, leases,
+park/unpark, oversubscription, deadlock, 200 roles, concurrency).
+The governor is wired into `hive_spawn` as the integration wave lands; until a host reports a
+profile it stays unconfigured and imposes no admission ceiling.

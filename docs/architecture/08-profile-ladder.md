@@ -29,7 +29,7 @@ Lower profiles remove **layers and optional machinery**, never these invariants.
 | **P16** | Crew | 16 | coordinator + 3 leads | 2 verifiers + per-step | required | on | channels + digest | release team |
 | **P24** | Division | 24 | 2 division coordinators + 4 leads | 4 verifiers + cross-review | required | on | division channels | two divisions |
 | **P32** | Enterprise | 32 | 3 division coordinators + 6 leads | 4 verifiers + cross-review | required | on | division + program | enterprise program |
-| **P48** | Federation | 48 | 4 divisions + program office | 8 verifiers + dual high-risk | required | on | federated channels | multi-division (oversubscribed on 32-slot engine) |
+| **P48** | Federation | 48 | 4 divisions + program office | 8 verifiers + dual high-risk | required | on | federated channels | multi-division (host-capacity dependent) |
 | **P64** | Corporation | 64 | 6 divisions + program office | 12 verifiers + cross-division | required | on | federated + digest | large program (parked/queued) |
 | **P128** | Portfolio | 128 | 8 divisions + program office | 23 verifiers + dual high-risk | required | on | federated + portfolio digest | portfolio / hundreds of agents |
 
@@ -144,7 +144,7 @@ Chief of Staff
 ```
 
 - One release team; per-step verification; two independent verifiers.
-- Fits the 16-slot Depth engine exactly: 1 Primary + 1 coordinator + 1 chief + 3 leads + 8 workers + 2 verifiers.
+- Fits exactly when the host reports 16 or more active sessions; above its `decode_slots` the seats run degraded.
 - Campaigns on; worktrees required; full cockpit.
 
 ### P24 — Division
@@ -159,7 +159,7 @@ Program/Chief
 ```
 
 - Two divisions, each with two leads; the program office handles cross-division dependencies.
-- 24 logical seats; fits a 32-active engine, but only 16 decode in Depth — 17–24 runs degraded.
+- 24 logical seats; capacity is host-reported. Seats above the host's `decode_slots` run degraded.
 - Four verifiers allow parallel QA/security lanes.
 
 ### P32 — Enterprise
@@ -174,7 +174,8 @@ Primary
 ```
 
 - Three divisions, six leads, sixteen workers; program office owns cross-division risk.
-- 32 logical seats = the current engine's active ceiling; 16 decode in Depth, so 17–32 is degraded.
+- 32 logical seats; capacity is host-reported. A host with fewer active sessions queues/parks the excess, and
+  seats above `decode_slots` run degraded.
 - Four verifiers; cross-review; worktrees required; full cockpit + capacity.
 
 ### P48 — Federation
@@ -189,8 +190,9 @@ Primary
 ```
 
 - Four divisions; 48 logical seats.
-- **Exceeds the current 32-active engine.** The capacity governor queues/park the excess and marks the
-  room `oversubscribed`; control/verify/lead reservations still hold. Expect queueing and long wall-clock.
+- **Exceeds many host profiles.** The capacity governor queues/parks the excess above the host-reported
+  `active_sessions` and marks the room `oversubscribed`; control/verify/lead reservations still hold.
+  Expect queueing and long wall-clock.
 - Use only when the host advertises at least 48 active sessions, or for batch work where waiting is acceptable.
 
 ### P64 — Corporation
@@ -220,12 +222,12 @@ Primary
 ```
 
 - Eight divisions; 128 logical seats; portfolio-level digest.
-- Requires a host with 128+ active capacity or multiple federated swarms. On the current 32-active engine,
-  only 32 are active and 96 are queued/parked; this is a batch/portfolio profile, not interactive.
+- Requires a host advertising 128+ active sessions or multiple federated swarms. On a smaller host the surplus
+  is queued/parked; this is a batch/portfolio profile, not interactive.
 - 23 verifiers; dual high-risk; cross-division review; program office owns dependencies.
 
-**Rule for P48+:** the profile is a requested composition, not a promise of 48/64/128 active decoders.
-The engine capacity profile is authoritative. If the host cannot support it, the plugin queues/park
+**Rule for P48+:** the profile is a requested composition, not a promise of 48/64/128 simultaneously decoding.
+The host-reported capacity profile is authoritative. If the host cannot support it, the plugin queues/parks
 sessions, marks the room oversubscribed, and never deadlocks control/verification.
 
 ## Governance dials
@@ -255,20 +257,21 @@ sessions, marks the room oversubscribed, and never deadlocks control/verificatio
 | Campaigns | on | on | on | on | on | on |
 | Worktrees | required | required | required | required | required | required |
 | UI | cockpit | divisions | enterprise | federated | corporation | portfolio |
-| Fits current 32-active engine | yes (16) | yes (24) | at ceiling | no | no | no |
-| Behavior above engine | — | degraded | degraded | queue/park | queue/park | queue/park |
+| `active_sessions` needed for full seats | 16 | 24 | 32 | 48 | 64 | 128 |
+| Behavior above host capacity | — | degraded | degraded | queue/park | queue/park | queue/park |
 
 ## Capacity relationship
 
 Profile seats are **logical active agents**, not model decode slots. The engine still owns KV cache,
-decode slots and residency.
+decode slots and residency, and reports the capacity numbers.
 
-- P3/P5 can run on Depth (16 × 512k) or Breadth (32 × 200k) without contention.
-- P7/P9 fit comfortably in 16 Depth slots.
-- P12 fits in 16 Depth slots with control/verifier reservations; 32 Breadth is possible for batch work.
-- P16 fits 16 Depth exactly; P24/P32 fit 32 active but 17–32 decode in Depth is degraded.
-- P48/P64/P128 exceed the current 32-active engine: the governor queues/parks the excess, marks the room
-  `oversubscribed`, and keeps control/verifier/lead reservations. They require a larger host or federated
+- P3/P5 run in any host profile that advertises at least 5 active sessions.
+- P7/P9 fit comfortably within `decode_slots` on a host that reports 9 or more decode slots.
+- P12 fits within `decode_slots` with control/verifier reservations; a batch profile may run it wider.
+- P16 fits a host advertising 16 `active_sessions` exactly; P24/P32 need `active_sessions` at least equal to
+  their seat count, so seats above `decode_slots` are degraded.
+- P48/P64/P128 usually exceed host `active_sessions`: the governor queues/parks the excess, marks the room
+  `oversubscribed`, and keeps control/verifier/lead reservations. They need a larger host or federated
   swarms for interactive use.
 - Control, verifier and lead seats are reserved; workers/helpers queue or park.
 - No profile adds a role-count cap; it only selects a default composition.
@@ -283,8 +286,8 @@ plugins:
         profile: 7              # 3 | 5 | 7 | 9 | 12 | 16 | 24 | 32 | 48 | 64 | 128
         profile_customize: true # allow role names/personas to vary
         capacity:
-          active_sessions: 16
-          profile: depth        # depth | breadth
+          active_sessions: <host-reported>
+          profile: <host profile name>   # e.g. a wide-context or batch shape
 ```
 
 A profile preset supplies:
@@ -306,12 +309,12 @@ It does **not** override core invariants.
 - **P12:** release-sized, multiple domains, security/quality separation.
 - **P16:** release team with two verifiers and a chief of staff.
 - **P24:** two divisions with cross-division program office.
-- **P32:** enterprise program at the current 32-active ceiling.
-- **P48/P64/P128:** batch/portfolio or a larger host; queue/park above engine capacity.
+- **P32:** enterprise program on a host advertising 32 or more active sessions.
+- **P48/P64/P128:** batch/portfolio or a larger host; queue/park above host capacity.
 
 Default: **P5**. Escalate to P7/P9/P12/P16/P24/P32 when the work has multiple owners or a real integration gate.
-Use P48+ only for batch/portfolio or a host that advertises the capacity; they are not interactive on the
-current 32-active engine. Do not use P12+ for a one-file change; it is overhead.
+Use P48+ only for batch/portfolio or a host that advertises the capacity; they are not interactive on a
+smaller host. Do not use P12+ for a one-file change; it is overhead.
 
 ## Implementation phases
 
@@ -332,7 +335,7 @@ current 32-active engine. Do not use P12+ for a one-file change; it is overhead.
 - P7: lead layer; per-step PASS; worktree isolation; close gate.
 - P9: two leads; cross-lead mail through coordinator; no cross-team claim collision.
 - P12: secretary digest; two verifiers; dual high-risk; capacity board; no false verified close.
-- P16: 16 seats fit Depth; two verifiers; chief of staff digest; no false close.
-- P24/P32: division coordinators; program office; 17–32 degraded; control/verifier reserved.
-- P48/P64/P128: queue/park above engine capacity; oversubscribed marker; no deadlock; no false verified close.
+- P16: 16 seats; fits a host reporting 16+ active sessions; two verifiers; chief of staff digest; no false close.
+- P24/P32: division coordinators; program office; seats above `decode_slots` degraded; control/verifier reserved.
+- P48/P64/P128: queue/park above host capacity; oversubscribed marker; no deadlock; no false verified close.
 - All profiles: no role-count cap, no arbitrary governance layer, no worker/lead human wake.

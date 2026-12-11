@@ -33,7 +33,7 @@ Prior-wave results I re-checked rather than re-used: SEC-01/02/03 were re-verifi
 
 **Assets:** approval authority (the right to unblock `git push`/deploy/delete), the audit chain and `audit.log`, room messages/transcripts/artifacts, attachment blobs, credentials in command args, and the integrity of the "verified" signal the human relies on.
 
-**Key assumption (must be re-tested in `hermes-lab`):** the gateway binds loopback and authenticates by a host-owned cookie/session, attaching `request.state.session_id`. The plugin cannot enforce that; §6 lists it as a residual dependency.
+**Key assumption (must be re-tested in an isolated Hermes profile):** the gateway binds loopback and authenticates by a host-owned cookie/session, attaching `request.state.session_id`. The plugin cannot enforce that; §6 lists it as a residual dependency.
 
 **Boundary that does not exist:** there is no OS-level separation between the agent and the plugin's credentials. Any claim that a credential is "something the model cannot mint" is only true if the model cannot read the process environment or `$HERMES_HOME` — and it can, via `terminal`. Tier-3 is therefore a **policy gate against accidental/injected action**, never a security boundary against a determined agent. The review holds findings to that standard, but the product must not over-claim.
 
@@ -180,7 +180,7 @@ The union path correctly passes `root_swarm_id` (`_board/telemetry_shared.py:672
 
 ## 5. Adversarial probes
 
-Each is written so it can be pasted into `hermes-lab` after installing the frozen SHA. `P*` are the ones I consider release gates.
+Each is written so it can be pasted into an isolated Hermes profile after installing the frozen SHA. `P*` are the ones I consider release gates.
 
 | Probe | Expected at `8eec919` | Backing |
 |---|---|---|

@@ -165,7 +165,7 @@ def test_non_swarm_session_receives_zero_prompt_and_pre_llm_injection(optin_env)
     assert ctx.hooks["pre_llm_call"](
         session_id=innocent_sid,
         platform="desktop",
-        user_message="Compare NVMe vs SATA power draw",
+        user_message="Compare SSD vs HDD power draw",
     ) is None
     assert ctx.hooks["pre_llm_call"](
         session_id=phantom_sid,

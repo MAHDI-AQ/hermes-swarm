@@ -1,20 +1,42 @@
 """V25.8 capacity/residency governor tests.
 
 Covers the corrected logical model: engine-owned sessions/KV, active sessions vs
-decode slots, depth/breadth context routing, reservations, queueing with aging,
-park/unpark as logical transitions, profile-switch drain/hysteresis, deadlock
-detection, and the 16/32/48/64-active profiles with 200 role definitions.
+decode slots, context routing over host-supplied profiles, reservations, queueing
+with aging, park/unpark as logical transitions, profile-switch drain/hysteresis,
+deadlock detection, and the unconfigured (unlimited) default.
+
+Every number here is a deliberate *test* value: the plugin must never carry the
+owner's engine numbers, so the profiles below are small generic fixtures.
 """
 
 from __future__ import annotations
 
+import re
 import threading
+from pathlib import Path
 
 import pytest
 
 from _kit import load
 
 capacity = load("_bus.capacity")
+
+#: Generic test ceiling and context limits (nothing here mirrors a real engine).
+ACTIVE = 8
+SMALL_CONTEXT = 64_000
+LARGE_CONTEXT = 128_000
+TOO_LARGE_CONTEXT = 150_000
+
+#: Host-supplied profile catalog used by the tests: one wide/low-context profile
+#: and one narrow/high-context profile. The plugin has no built-in profiles.
+TEST_PROFILES = {
+    "small": capacity.DecodeProfile(
+        name="small", decode_slots=4, context_limit=SMALL_CONTEXT, tps_class="batch"
+    ),
+    "large": capacity.DecodeProfile(
+        name="large", decode_slots=2, context_limit=LARGE_CONTEXT, tps_class="normal"
+    ),
+}
 
 
 class Clock:
@@ -30,6 +52,9 @@ class Clock:
 
 def make(**kwargs):
     clock = kwargs.pop("clock", None) or Clock()
+    kwargs.setdefault("profiles", TEST_PROFILES)
+    kwargs.setdefault("profile", "small")
+    kwargs.setdefault("active_sessions", ACTIVE)
     cfg = capacity.CapacityConfig(**kwargs)
     return capacity.CapacityGovernor(cfg, clock=clock), clock
 
@@ -46,98 +71,123 @@ def fill(g, count, role="engineer", prefix="w", context_budget=0):
 
 
 # --------------------------------------------------------------------------- #
-# Profiles, routing and reserves
+# Unconfigured default, profiles and reserves
 # --------------------------------------------------------------------------- #
 
 
-def test_default_profile_is_depth_32_active_16_decode():
-    g, _ = make()
-    assert g.profile == "depth"
-    assert g.active_sessions == 32
-    assert g.decode_slots == 16
-    assert g.context_limit == 512_000
-    assert g.tps_class == "normal"
-    assert g.max_parked == 0
-    assert g.reservations == {"control": 5, "verify": 4, "lead": 4, "elastic": 19}
+def test_default_config_is_unconfigured_and_admits_everything():
+    cfg = capacity.CapacityConfig()
+    assert cfg.active_sessions == 0
+    assert cfg.decode_slots == 0
+    assert cfg.context_limit == 0
+    assert cfg.profile == ""
+    assert cfg.tps_class == ""
+    assert cfg.profiles == {}
+    assert cfg.configured is False
+    assert cfg.reserves() == {"control": 0, "verify": 0, "lead": 0, "elastic": 0}
+
+    g = capacity.CapacityGovernor(cfg)
+    assert g.configured is False
+    results = [spawn(g, f"u{i}") for i in range(200)]
+    assert all(r.status == capacity.STATUS_GRANTED for r in results)
+    assert g.active_count == 200
+    assert g.queued_count == 0
 
     snap = g.snapshot()
-    assert snap["profile"] == "depth"
-    assert snap["latency_class"] == "nominal"
-    assert snap["queued_by_context"] == {"<=200k": 0, ">200k": 0, "unspecified": 0}
-    assert set(capacity.PROFILES) == {"depth", "breadth"}
+    assert snap["configured"] is False
+    assert snap["profile"] == ""
+    assert snap["active_sessions"] == 0
+    assert snap["latency_class"] == capacity.LATENCY_NOMINAL
+    assert snap["queued_by_context"] == {"<=limit": 0, ">limit": 0, "unspecified": 0}
+    assert g.route_profile(10**9) == g.profile
 
 
-def test_context_routing_depth_vs_breadth():
-    depth, _ = make()
-    assert depth.route_profile(400_000) == "depth"
-    assert depth.route_profile(600_000) is None
-    assert depth.recommended_profile("verifier", 100_000) == "depth"
-    assert depth.recommended_profile("engineer", 50_000, "batch") == "breadth"
+def test_configured_profile_supplies_engine_values():
+    g, _ = make()
+    assert g.configured is True
+    assert g.profile == "small"
+    assert g.active_sessions == ACTIVE
+    assert g.decode_slots == 4
+    assert g.context_limit == SMALL_CONTEXT
+    assert g.tps_class == "batch"
+    assert g.max_parked == 0
+    assert g.reservations == {"control": 2, "verify": 1, "lead": 1, "elastic": 4}
+    assert set(g.profiles) == {"small", "large"}
 
-    breadth, _ = make(
-        profile="breadth",
-        active_sessions=32,
-        decode_slots=32,
-        context_limit=200_000,
-        tps_class="batch",
-    )
-    assert breadth.route_profile(150_000) == "breadth"
-    assert breadth.route_profile(250_000) == "depth"
-    assert breadth.recommended_profile("lead", 10_000) == "depth"
-    assert breadth.recommended_profile("helper", 10_000, "batch") == "breadth"
+    snap = g.snapshot()
+    assert snap["configured"] is True
+    assert snap["profile"] == "small"
+    assert snap["latency_class"] == capacity.LATENCY_NOMINAL
+    assert snap["queued_by_context"] == {"<=limit": 0, ">limit": 0, "unspecified": 0}
 
 
-def test_16_active_512k_profile():
-    g, _ = make(active_sessions=16, decode_slots=16, context_limit=512_000)
-    results = fill(g, 16, context_budget=400_000)
+def test_context_routing_uses_configured_profiles_only():
+    small, _ = make()
+    assert small.route_profile(50_000) == "small"
+    assert small.route_profile(100_000) == "large"
+    assert small.route_profile(TOO_LARGE_CONTEXT) is None
+    # Control/verification prefers the profile with the most context headroom.
+    assert small.recommended_profile("verifier", 30_000) == "large"
+    # Batch work prefers the widest decode profile.
+    assert small.recommended_profile("engineer", 30_000, "batch") == "small"
+
+    large, _ = make(profile="large")
+    assert large.context_limit == LARGE_CONTEXT
+    assert large.route_profile(100_000) == "large"
+    assert large.route_profile(TOO_LARGE_CONTEXT) is None
+    assert large.recommended_profile("lead", 10_000) == "large"
+    assert large.recommended_profile("helper", 10_000, "batch") == "small"
+
+
+def test_context_bucket_labels_are_generic():
+    assert capacity.context_bucket(0, SMALL_CONTEXT) == "unspecified"
+    assert capacity.context_bucket(1_000, SMALL_CONTEXT) == "<=limit"
+    assert capacity.context_bucket(SMALL_CONTEXT, SMALL_CONTEXT) == "<=limit"
+    assert capacity.context_bucket(SMALL_CONTEXT + 1, SMALL_CONTEXT) == ">limit"
+    assert capacity.context_bucket(10**9, 0) == "<=limit"
+    assert capacity.context_buckets(0) == {"<=limit": 0, ">limit": 0, "unspecified": 0}
+
+
+def test_configured_ceiling_queues_at_the_limit():
+    g, _ = make(decode_slots=ACTIVE)
+    results = fill(g, ACTIVE, context_budget=50_000)
     assert all(r.status == capacity.STATUS_GRANTED for r in results)
-    assert g.active_count == 16
+    assert g.active_count == ACTIVE
     assert g.snapshot()["latency_class"] == capacity.LATENCY_NOMINAL
 
-    queued = spawn(g, "w16")
+    queued = spawn(g, "extra")
     assert queued.status == capacity.STATUS_QUEUED
     assert queued.position == 1
-    assert g.active_count == 16
+    assert g.active_count == ACTIVE
 
-    too_large = spawn(g, "huge", context_budget=600_000)
+    too_large = spawn(g, "huge", context_budget=TOO_LARGE_CONTEXT)
     assert too_large.status == capacity.STATUS_FALLBACK
     assert too_large.reason == "context_exceeds_profiles"
-    assert too_large.context_budget == 600_000
+    assert too_large.context_budget == TOO_LARGE_CONTEXT
     assert "split" in too_large.fallback.lower()
 
 
-def test_32_active_200k_breadth_and_large_context_queues():
-    g, _ = make(
-        profile="breadth",
-        active_sessions=32,
-        decode_slots=32,
-        context_limit=200_000,
-        tps_class="batch",
-    )
-    results = fill(g, 32, context_budget=150_000)
-    assert all(r.status == capacity.STATUS_GRANTED for r in results)
-    assert g.active_count == 32
-    assert g.snapshot()["latency_class"] == capacity.LATENCY_NOMINAL
-
-    queued = spawn(g, "w32", context_budget=150_000)
+def test_context_above_the_current_profile_waits_for_a_switch():
+    g, _ = make()
+    fill(g, ACTIVE, context_budget=1_000)
+    queued = spawn(g, "w-queued", context_budget=1_000)
     assert queued.status == capacity.STATUS_QUEUED
 
-    large = spawn(g, "deep", context_budget=250_000)
-    assert large.status == capacity.STATUS_QUEUED
-    assert large.reason == "profile_context_wait"
-    assert large.detail["required_profile"] == "depth"
-    assert large.context_budget == 250_000
+    deep = spawn(g, "deep", context_budget=100_000)
+    assert deep.status == capacity.STATUS_QUEUED
+    assert deep.reason == "profile_context_wait"
+    assert deep.detail["required_profile"] == "large"
+    assert deep.context_budget == 100_000
     assert g.state_of("deep") == capacity.QUEUED
-    assert g.active_count == 32
+    assert g.active_count == ACTIVE
 
-    buckets = g.snapshot()["queued_by_context"]
-    assert buckets == {"<=200k": 1, ">200k": 1, "unspecified": 0}
+    assert g.snapshot()["queued_by_context"] == {"<=limit": 1, ">limit": 1, "unspecified": 0}
 
 
-@pytest.mark.parametrize("active", [48, 64])
-def test_48_and_64_active_degrade_but_keep_reserved_classes(active):
-    g, _ = make(active_sessions=active, decode_slots=16, context_limit=512_000)
-    results = fill(g, active, context_budget=50_000)
+@pytest.mark.parametrize("active", [ACTIVE, 12])
+def test_degraded_latency_keeps_reserved_classes_and_suppresses_helpers(active):
+    g, _ = make(active_sessions=active, decode_slots=4)
+    results = fill(g, active, context_budget=1_000)
     assert all(r.status == capacity.STATUS_GRANTED for r in results)
     assert g.active_count == active
 
@@ -161,7 +211,7 @@ def test_48_and_64_active_degrade_but_keep_reserved_classes(active):
 
 def test_control_verify_lead_are_never_starved_by_workers():
     g, _ = make()
-    results = fill(g, 32)
+    results = fill(g, ACTIVE)
     assert all(r.status == capacity.STATUS_GRANTED for r in results)
 
     control = spawn(g, "coord", role="coordinator")
@@ -171,7 +221,7 @@ def test_control_verify_lead_are_never_starved_by_workers():
     for result in (control, lead, verifier):
         assert result.status == capacity.STATUS_GRANTED
         assert result.position == 0
-    assert g.active_count == 32
+    assert g.active_count == ACTIVE
     assert g.parked_count == 3
     assert g.snapshot()["preemptions"] == 3
 
@@ -182,16 +232,10 @@ def test_control_verify_lead_are_never_starved_by_workers():
 
 
 def test_helpers_fill_slots_then_lead_parks_helper():
-    g, _ = make(
-        profile="breadth",
-        active_sessions=32,
-        decode_slots=32,
-        context_limit=200_000,
-        tps_class="batch",
-    )
-    helpers = fill(g, 32, role="helper", prefix="h")
+    g, _ = make(decode_slots=ACTIVE)
+    helpers = fill(g, ACTIVE, role="helper", prefix="h")
     assert all(r.status == capacity.STATUS_GRANTED for r in helpers)
-    assert g.active_count == 32
+    assert g.active_count == ACTIVE
 
     lead = spawn(g, "lead", role="lead")
     assert lead.status == capacity.STATUS_GRANTED
@@ -200,8 +244,8 @@ def test_helpers_fill_slots_then_lead_parks_helper():
 
 
 def test_helper_fallback_when_no_slot_and_not_degraded():
-    g, _ = make(active_sessions=16, decode_slots=32, context_limit=512_000)
-    fill(g, 16)
+    g, _ = make(active_sessions=4, decode_slots=8)
+    fill(g, 4)
     result = spawn(g, "h", role="helper")
     assert result.status == capacity.STATUS_FALLBACK
     assert result.reason == "no_helper_slot"
@@ -217,14 +261,14 @@ def test_helper_fallback_when_no_slot_and_not_degraded():
 
 def test_queued_spawn_holds_no_slot_and_reports_position():
     g, _ = make()
-    fill(g, 32)
+    fill(g, ACTIVE)
     holders_before = {row["agent_id"] for row in g.holdings()}
 
     results = [spawn(g, f"q{i}") for i in range(3)]
     assert [r.status for r in results] == [capacity.STATUS_QUEUED] * 3
     assert [r.position for r in results] == [1, 2, 3]
     assert all(r.lease_id == "" and r.slot_index == -1 for r in results)
-    assert g.active_count == 32
+    assert g.active_count == ACTIVE
     assert g.queued_count == 3
     for i in range(3):
         assert g.state_of(f"q{i}") == capacity.QUEUED
@@ -234,7 +278,7 @@ def test_queued_spawn_holds_no_slot_and_reports_position():
 
 def test_queue_aging_prefers_the_older_worker():
     g, clock = make()
-    fill(g, 32)
+    fill(g, ACTIVE)
     older = spawn(g, "older")
     clock.advance(10)
     newer = spawn(g, "newer", **{"priority": 500})
@@ -249,8 +293,8 @@ def test_queue_aging_prefers_the_older_worker():
 
 def test_aging_cannot_cross_class_priority():
     g, clock = make()
-    fill(g, 32)
-    for i in range(32):
+    fill(g, ACTIVE)
+    for i in range(ACTIVE):
         g.mark_safe_point(f"w{i}", False)
 
     lead = spawn(g, "lead", role="lead")
@@ -273,15 +317,15 @@ def test_aging_cannot_cross_class_priority():
 
 def test_worker_borrows_reserved_slot_and_is_reclaimed():
     g, _ = make()
-    fill(g, 19, prefix="elastic")
+    fill(g, 4, prefix="elastic")
     borrowed = spawn(g, "borrower")
     assert borrowed.status == capacity.STATUS_GRANTED
     row = next(r for r in g.holdings() if r["agent_id"] == "borrower")
     assert row["borrowed"] is True
     assert row["reserved_for"] == "lead"
 
-    fill(g, 12, prefix="rest")
-    assert g.active_count == 32
+    fill(g, 3, prefix="rest")
+    assert g.active_count == ACTIVE
 
     lead = spawn(g, "lead", role="lead")
     assert lead.status == capacity.STATUS_GRANTED
@@ -291,8 +335,9 @@ def test_worker_borrows_reserved_slot_and_is_reclaimed():
 
 def test_control_reclaims_a_borrowed_control_slot():
     g, _ = make()
-    fill(g, 32)
+    fill(g, ACTIVE)
     occupied = {row["agent_id"] for row in g.holdings() if row["reserved_for"] == "control"}
+    assert occupied
 
     control = spawn(g, "coord", role="coordinator")
     assert control.status == capacity.STATUS_GRANTED
@@ -303,9 +348,9 @@ def test_control_reclaims_a_borrowed_control_slot():
 
 
 def test_safe_point_gates_worker_preemption():
-    g, _ = make(active_sessions=16, decode_slots=16, context_limit=512_000)
-    fill(g, 16)
-    for i in range(16):
+    g, _ = make(active_sessions=4, decode_slots=4)
+    fill(g, 4)
+    for i in range(4):
         g.mark_safe_point(f"w{i}", False)
 
     lead = spawn(g, "lead", role="lead")
@@ -324,8 +369,8 @@ def test_safe_point_gates_worker_preemption():
 
 
 def test_lease_expiry_and_heartbeat():
-    g, clock = make(active_sessions=8, decode_slots=8, lease_ttl_s=10)
-    fill(g, 8)
+    g, clock = make(active_sessions=4, decode_slots=4, lease_ttl_s=10)
+    fill(g, 4)
     queued = spawn(g, "next")
     assert queued.status == capacity.STATUS_QUEUED
 
@@ -334,11 +379,11 @@ def test_lease_expiry_and_heartbeat():
     clock.advance(6)
     expired = g.expire_leases()
 
-    assert sorted(expired) == sorted(f"w{i}" for i in range(1, 8))
+    assert sorted(expired) == ["w1", "w2", "w3"]
     assert g.state_of("w0") == capacity.ACTIVE
     assert g.state_of("next") == capacity.ACTIVE
     assert g.active_count == 2
-    assert g.snapshot()["leases_expired"] == 7
+    assert g.snapshot()["leases_expired"] == 3
 
 
 def test_park_unpark_are_logical_transitions():
@@ -359,16 +404,17 @@ def test_park_unpark_are_logical_transitions():
 
 def test_hundreds_can_be_parked_unbounded():
     g, _ = make()
-    for wave in range(4):
-        results = fill(g, 32, prefix=f"wave{wave}_")
+    waves = 4
+    for wave in range(waves):
+        results = fill(g, ACTIVE, prefix=f"wave{wave}_")
         assert all(r.status == capacity.STATUS_GRANTED for r in results)
-        for i in range(32):
+        for i in range(ACTIVE):
             assert g.park(f"wave{wave}_{i}").status == capacity.STATUS_PARKED
 
     snap = g.snapshot()
-    assert snap["parked"] == 128
+    assert snap["parked"] == waves * ACTIVE
     assert snap["active"] == 0
-    assert snap["total"] == 128
+    assert snap["total"] == waves * ACTIVE
     assert snap["max_parked"] == 0
 
 
@@ -389,20 +435,14 @@ def test_max_parked_bound_returns_capacity_full():
 
 
 def test_profile_switch_drains_then_promotes_context_waits():
-    g, _ = make(
-        profile="breadth",
-        active_sessions=32,
-        decode_slots=32,
-        context_limit=200_000,
-        tps_class="batch",
-    )
+    g, _ = make()
     fill(g, 3, prefix="small")
-    large = spawn(g, "deep", context_budget=250_000)
+    large = spawn(g, "deep", context_budget=100_000)
     assert large.status == capacity.STATUS_QUEUED
     extra = spawn(g, "extra")
     assert extra.status == capacity.STATUS_GRANTED
 
-    drain = g.request_profile_switch("depth")
+    drain = g.request_profile_switch("large")
     assert drain.status == capacity.STATUS_DRAINING
     assert drain.detail["remaining"] == 4
     during = spawn(g, "late")
@@ -419,9 +459,9 @@ def test_profile_switch_drains_then_promotes_context_waits():
 
     switched = g.commit_profile_switch()
     assert switched.status == capacity.STATUS_SWITCHED
-    assert g.profile == "depth"
-    assert g.context_limit == 512_000
-    assert g.decode_slots == 16
+    assert g.profile == "large"
+    assert g.context_limit == LARGE_CONTEXT
+    assert g.decode_slots == 2
     assert g.state_of("deep") == capacity.ACTIVE
     assert g.state_of("late") == capacity.ACTIVE
     assert g.active_count == 2
@@ -433,7 +473,7 @@ def test_profile_switch_requires_drain_and_honours_hysteresis():
     spawn(g, "w1")
     g.mark_safe_point("w1", False)
 
-    drain = g.request_profile_switch("breadth")
+    drain = g.request_profile_switch("large")
     assert drain.status == capacity.STATUS_DRAINING
     assert drain.detail["unsafe"] == ["w1"]
     assert drain.detail["safe_to_park"] == 1
@@ -444,33 +484,32 @@ def test_profile_switch_requires_drain_and_honours_hysteresis():
     g.park("w1")
     assert g.commit_profile_switch().status == capacity.STATUS_SWITCHED
 
-    early = g.request_profile_switch("depth")
+    early = g.request_profile_switch("small")
     assert early.status == capacity.STATUS_NOOP
     assert early.reason == "hysteresis"
     assert early.detail["retry_after_s"] == pytest.approx(30.0)
 
     clock.advance(30)
-    assert g.request_profile_switch("depth").status == capacity.STATUS_DRAINING
+    assert g.request_profile_switch("small").status == capacity.STATUS_DRAINING
     assert g.commit_profile_switch().status == capacity.STATUS_SWITCHED
-    assert g.profile == "depth"
+    assert g.profile == "small"
+
+
+def test_unknown_profile_switch_is_rejected():
+    g, _ = make()
+    with pytest.raises(capacity.CapacityError):
+        g.request_profile_switch("not-a-configured-profile")
 
 
 def test_context_is_never_truncated_to_fit_a_profile():
-    breadth, _ = make(
-        profile="breadth",
-        active_sessions=32,
-        decode_slots=32,
-        context_limit=200_000,
-        tps_class="batch",
-    )
-    result = spawn(breadth, "deep", context_budget=250_000)
-    assert result.context_budget == 250_000
+    small, _ = make()
+    result = spawn(small, "deep", context_budget=100_000)
+    assert result.context_budget == 100_000
     assert result.status == capacity.STATUS_QUEUED
-    assert breadth.pending_requests()[0]["context_budget"] == 250_000
+    assert small.pending_requests()[0]["context_budget"] == 100_000
 
-    depth, _ = make()
-    too_large = spawn(depth, "huge", context_budget=600_000)
-    assert too_large.context_budget == 600_000
+    too_large = spawn(small, "huge", context_budget=TOO_LARGE_CONTEXT)
+    assert too_large.context_budget == TOO_LARGE_CONTEXT
     assert too_large.status == capacity.STATUS_FALLBACK
     assert too_large.reason == "context_exceeds_profiles"
 
@@ -482,14 +521,14 @@ def test_context_is_never_truncated_to_fit_a_profile():
 
 def test_capacity_full_when_not_queueing_or_queue_bounded():
     g, _ = make()
-    fill(g, 32)
+    fill(g, ACTIVE)
     blocked = spawn(g, "x", queue=False)
     assert blocked.status == capacity.STATUS_CAPACITY_FULL
     assert blocked.reason == "active_sessions_full"
     assert blocked.fallback
 
     bounded, _ = make(max_queue=1)
-    fill(bounded, 32)
+    fill(bounded, ACTIVE)
     assert spawn(bounded, "q0").status == capacity.STATUS_QUEUED
     full = spawn(bounded, "q1")
     assert full.status == capacity.STATUS_CAPACITY_FULL
@@ -499,8 +538,7 @@ def test_capacity_full_when_not_queueing_or_queue_bounded():
 def test_verification_never_returns_false_verified():
     g, _ = make(
         active_sessions=4,
-        decode_slots=16,
-        context_limit=512_000,
+        decode_slots=4,
         control_reserve=0,
         verify_reserve=4,
         lead_reserve=0,
@@ -514,9 +552,16 @@ def test_verification_never_returns_false_verified():
 
     draining, _ = make()
     spawn(draining, "w0")
-    draining.request_profile_switch("breadth")
+    draining.request_profile_switch("large")
     assert draining.verification_available() is False
     assert draining.request_verification("v").status == capacity.STATUS_VERIFICATION_WAIT
+
+
+def test_unconfigured_verification_is_always_available():
+    gov = capacity.CapacityGovernor(capacity.CapacityConfig())
+    assert gov.verification_available() is True
+    result = gov.request_verification("v0")
+    assert result.status == capacity.STATUS_GRANTED
 
 
 # --------------------------------------------------------------------------- #
@@ -545,9 +590,9 @@ def test_wait_for_cycle_is_resolved_by_parking_helpers():
 
 
 def test_cycle_with_nothing_parkable_returns_typed_deadlock():
-    g, _ = make(active_sessions=8, decode_slots=8)
-    fill(g, 8)
-    for i in range(8):
+    g, _ = make(active_sessions=4, decode_slots=4)
+    fill(g, 4)
+    for i in range(4):
         g.mark_safe_point(f"w{i}", False)
     g.add_wait("w0", "w1")
     g.add_wait("w1", "w0")
@@ -561,8 +606,8 @@ def test_cycle_with_nothing_parkable_returns_typed_deadlock():
 
 def test_starved_control_wait_is_typed_capacity_deadlock():
     g, clock = make(
-        active_sessions=8,
-        decode_slots=8,
+        active_sessions=4,
+        decode_slots=4,
         control_reserve=2,
         verify_reserve=1,
         lead_reserve=1,
@@ -570,10 +615,9 @@ def test_starved_control_wait_is_typed_capacity_deadlock():
     )
     fill(g, 2, role="coordinator", prefix="c")
     fill(g, 1, role="verifier", prefix="v")
-    fill(g, 5, role="lead", prefix="l")
-    assert g.active_count == 8
-    for i in range(5):
-        g.mark_safe_point(f"l{i}", False)
+    fill(g, 1, role="lead", prefix="l")
+    assert g.active_count == 4
+    g.mark_safe_point("l0", False)
     g.add_wait("c0", "l0")
     g.add_wait("l0", "c0")
 
@@ -596,23 +640,23 @@ def test_starved_control_wait_is_typed_capacity_deadlock():
 # --------------------------------------------------------------------------- #
 
 
-def test_200_role_definitions_queue_against_32_active_slots():
+def test_200_role_definitions_queue_against_the_configured_ceiling():
     g, _ = make()
     roles = [f"role_{i:03d}" for i in range(200)]
     assert g.define_roles(roles) >= 200
     assert g.role_count >= 200
 
     results = [
-        g.spawn(capacity.SpawnRequest(agent_id=f"a{i}", role=roles[i], context_budget=50_000))
+        g.spawn(capacity.SpawnRequest(agent_id=f"a{i}", role=roles[i], context_budget=1_000))
         for i in range(200)
     ]
     granted = [r for r in results if r.status == capacity.STATUS_GRANTED]
     queued = [r for r in results if r.status == capacity.STATUS_QUEUED]
-    assert len(granted) == 32
-    assert len(queued) == 168
+    assert len(granted) == ACTIVE
+    assert len(queued) == 200 - ACTIVE
     assert not [r for r in results if r.status in (capacity.STATUS_CAPACITY_FULL, capacity.STATUS_FALLBACK)]
-    assert sorted(r.position for r in queued) == list(range(1, 169))
-    assert g.snapshot()["queued"] == 168
+    assert sorted(r.position for r in queued) == list(range(1, 200 - ACTIVE + 1))
+    assert g.snapshot()["queued"] == 200 - ACTIVE
 
 
 def test_role_definitions_are_not_capped():
@@ -623,7 +667,7 @@ def test_role_definitions_are_not_capped():
 
 
 def test_100_active_slots_do_not_let_workers_monopolize():
-    g, _ = make(active_sessions=100, decode_slots=16, context_limit=512_000)
+    g, _ = make(active_sessions=100, decode_slots=4)
     assert all(r.status == capacity.STATUS_GRANTED for r in fill(g, 100))
     assert g.active_count == 100
     assert g.snapshot()["latency_class"] == capacity.LATENCY_DEGRADED
@@ -641,6 +685,7 @@ def test_snapshot_contract():
     snap = g.snapshot()
     for key in (
         "profile",
+        "configured",
         "active",
         "active_sessions",
         "decode_slots",
@@ -663,28 +708,53 @@ def test_snapshot_contract():
     assert isinstance(snap["wait_p95"], float)
     assert snap["active"] == 1
     assert snap["total"] == 1
-    assert snap["reservations"] == {"control": 5, "verify": 4, "lead": 4, "elastic": 19}
+    assert snap["reservations"] == {"control": 2, "verify": 1, "lead": 1, "elastic": 4}
 
 
 def test_concurrent_spawns_never_exceed_active_sessions():
     g, _ = make()
     results: list[capacity.CapacityResult] = []
     guard = threading.Lock()
+    per_thread = 25
+    threads_count = 8
 
     def worker(index: int) -> None:
-        local = [spawn(g, f"t{index}_{i}") for i in range(25)]
+        local = [spawn(g, f"t{index}_{i}") for i in range(per_thread)]
         with guard:
             results.extend(local)
 
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(threads_count)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
 
-    assert len(results) == 200
-    assert sum(1 for r in results if r.status == capacity.STATUS_GRANTED) == 32
-    assert sum(1 for r in results if r.status == capacity.STATUS_QUEUED) == 168
-    assert g.active_count == 32
-    assert g.queued_count == 168
-    assert len({p["agent_id"] for p in g.pending_requests()}) == 168
+    total = threads_count * per_thread
+    assert len(results) == total
+    assert sum(1 for r in results if r.status == capacity.STATUS_GRANTED) == ACTIVE
+    assert sum(1 for r in results if r.status == capacity.STATUS_QUEUED) == total - ACTIVE
+    assert g.active_count == ACTIVE
+    assert g.queued_count == total - ACTIVE
+    assert len({p["agent_id"] for p in g.pending_requests()}) == total - ACTIVE
+
+
+# --------------------------------------------------------------------------- #
+# No owner-specific engine numbers or personal strings in the module
+# --------------------------------------------------------------------------- #
+
+
+def test_capacity_source_has_no_personal_engine_values():
+    """The governor carries no owner hardware labels, engine counts or home paths."""
+    source = Path(capacity.__file__).read_text(encoding="utf-8")
+    forbidden = ("DEFAULT_ACTIVE_SESSIONS",)
+    remaining = [needle for needle in forbidden if needle in source]
+    assert remaining == [], f"owner-specific capacity strings remain: {remaining}"
+    assert re.search(r"(?:[A-Za-z]:\\Users\\|/home/)[^\\/]+", source) is None
+
+    # The fallback profile is unconfigured: no ceiling, no slots, no context limit.
+    default = capacity.CapacityConfig()
+    assert default.profile == ""
+    assert default.active_sessions == 0
+    assert default.decode_slots == 0
+    assert default.context_limit == 0
+    assert default.configured is False

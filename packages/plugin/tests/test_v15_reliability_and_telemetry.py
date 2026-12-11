@@ -869,7 +869,7 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
         assert not leak_re.search(txt), f"Unexpected leak token in {label}"
         assert not forbin_re.search(txt), f"Unexpected forbidden token in {label}"
         if label != "plugin.yaml":
-            assert not re.search(r"\bmahdi\b", txt, re.IGNORECASE), f"Unexpected personal reference in {label}"
+            assert not re.search(r"(?:[A-Za-z]:\\Users\\|/home/|/Users/)[A-Za-z0-9._-]+", txt), f"Unexpected personal path in {label}"
 
 
 def test_v15_wave5b_p0_tool_call_gates_scope_isolation_and_store_probe(v15_env, monkeypatch):

@@ -101,8 +101,8 @@
       "verdict": "PASS",
       "probes": [
         {
-          "cmd": "grep -n -i 'mahdi|C:\\\\Users|/home/|/Users/|%USERPROFILE%' README.md docs/QUICKSTART.md scripts/install.py",
-          "observed": "only README.md:81 git clone https://github.com/MAHDI-AQ/hermes-swarm.git — a public repo URL, not a local path"
+          "cmd": "grep -n -i 'example|C:\\\\Users|/home/|/Users/|%USERPROFILE%' README.md docs/QUICKSTART.md scripts/install.py",
+          "observed": "only README.md:81 git clone https://github.com/example-AQ/hermes-swarm.git — a public repo URL, not a local path"
         }
       ],
       "source": [

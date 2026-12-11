@@ -21,7 +21,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -173,10 +173,19 @@ export class QueryClient {
 `)
 globalThis.__HSW = { sdk, react, jsxRuntime }
 
+// Import specifier for a file in the host's node_modules. A repo-relative path
+// keeps the generated `.plugin-under-test.mjs` free of absolute user paths;
+// only a cross-drive target (relative() returns an absolute path) falls back.
+const toImportSpecifier = (abs) => {
+  const rel = relative(HERE, abs).split(sep).join('/')
+  if (!rel || isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) return pathToFileURL(abs).href
+  return rel.startsWith('.') ? rel : `./${rel}`
+}
+
 let source = readFileSync(SRC, 'utf8')
   .replace("from '@hermes/plugin-sdk'", "from './.sdk-stub.mjs'")
-  .replace("from 'react'", `from '${pathToFileURL(join(APP, 'react/index.js')).href}'`)
-  .replace("from 'react/jsx-runtime'", `from '${pathToFileURL(join(APP, 'react/jsx-runtime.js')).href}'`)
+  .replace("from 'react'", `from '${toImportSpecifier(join(APP, 'react/index.js'))}'`)
+  .replace("from 'react/jsx-runtime'", `from '${toImportSpecifier(join(APP, 'react/jsx-runtime.js'))}'`)
 writeFileSync(join(HERE, '.plugin-under-test.mjs'), source)
 
 const mod = await import(pathToFileURL(join(HERE, '.plugin-under-test.mjs')).href + '?t=' + Date.now())
