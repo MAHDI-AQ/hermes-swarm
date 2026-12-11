@@ -386,7 +386,69 @@ fallback to in-chat; audit row per attempt; no duplicate approval.
 
 ---
 
-## 12. Cadence after v25
+## 12. V25.10 — consultation package (post-completion)
+
+After every audit, fix, profile preset, live E2E and marketplace gate is closed, produce a new
+consultation package: **1 to 3 reports only, comprehensive, self-contained, and generic** (no personal
+paths, host limits, model routes or project notes).
+
+Target: an external architecture consultant can understand every subsystem and trace a task end-to-end
+without reading the code first.
+
+### Reports (maximum 3)
+
+1. **Architecture and runtime**
+   - planes, module map, facades, dependency direction
+   - lifecycle hooks, tool handlers, runner/child turns, loop driver
+   - SQLite bus, schema, migrations, claims, messages, artifacts, events
+   - board projection, Board API v3, SSE/WS, Desktop cockpit
+   - capacity governor, profiles, queueing, park/unpark, deadlock handling
+   - security boundaries, untrusted content, path confinement
+   - call flows, sequence diagrams, state machines, data model
+
+2. **Governance and operations**
+   - roles, capabilities, claims as write ACLs, reporting lines
+   - escalation ladder worker → lead → coordinator → Primary → human
+   - independent verification, per-step verdicts, close gate, force-close semantics
+   - watchdog, leases, orphan/stall recovery, cancellation, submit generation fence
+   - install/upgrade/uninstall, OS matrix, marketplace posture, privacy/security
+   - failure matrix: fail-closed vs recover, operator actions
+
+3. **Evidence and residual risks**
+   - invariants and where each is enforced
+   - audit ledger, test matrix, profile E2E results, CI evidence
+   - known residuals, accepted tradeoffs, deferred features
+   - open questions for the consultant, with exact file references
+   - glossary and reading order
+
+Each report must use `file:line` references, diagrams (Mermaid/ASCII), concrete examples and a clear
+“what this does / why / failure modes / how to verify” structure. No report may exceed the three-report
+limit; an index page is allowed but is not a fourth report.
+
+### Process
+
+- Freeze the release-candidate SHA first.
+- Dispatch three read-only report agents with disjoint files:
+  `docs/consultation/01-architecture-and-runtime.md`,
+  `docs/consultation/02-governance-and-operations.md`,
+  `docs/consultation/03-evidence-and-residual-risks.md`.
+- Each reads code, audit ledger, reviews, profile ladder and tests; no code edits.
+- One independent consistency pass checks links, contradictions, missing subsystems and personal-data
+  leakage.
+- The package references the frozen SHA and is regenerated only when that SHA changes.
+
+### Acceptance
+
+- A reader can explain the bus, hooks, tools, board, desktop, capacity, profiles, governance, verification,
+  close, watchdog, install and marketplace from the reports alone.
+- Every subsystem has logic, architecture, failure modes and evidence.
+- No personal data, host-specific limits, model routes or project notes.
+- 1–3 reports only; no sprawling dossier set.
+- The package is written after the final release candidate, not before.
+
+---
+
+## 13. Cadence after v25
 
 - **Every PR:** domain probes for changed files + full unit suite; no full audit.
 - **Every release candidate:** full 101-question audit + scenario E2E + platform matrix.
