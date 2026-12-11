@@ -1,0 +1,117 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "worktree-git",
+  "commit": "56862061f878e20cb085f490a4766cc785ec75d8",
+  "domain": "GIT",
+  "findings": [
+    {
+      "question_id": "GIT-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Worktree removal detaches top-level and one-level-deep NTFS junctions first; every junction target survives with its original bytes",
+      "evidence": {
+        "kind": "command",
+        "detail": "A throwaway repo with real node_modules/ and .venv/ trees (sentinel files KEEP-NM and KEEP-VENV) was provisioned into a native worktree: provision_worker_worktree hydrated both as real NTFS junctions (os.lstat st_file_attributes carries 0x400 for each), and a deep junction <worktree>/packages/web/node_modules -> <root>/node_modules was added with `cmd /c mklink /J` (rc 0). cleanup_scope_worktrees returned ok:true, removed exactly one worktree directory, dropped its admin entry (git worktree list went 2 -> 1, and the remaining entry is the project root), the worktree directory no longer exists, and both target sentinels still read KEEP-NM and KEEP-VENV. The same fixture produced identical results on CPython 3.14.9 and 3.11.15.",
+        "command": "<py314> probe_c.py <work> <out>; <py311> probe_c.py <work> <out>",
+        "output": "3.14.9: top_junction=true venv_junction=true deep_mklink_rc=0 deep_junction=true cleanup_ok=true removed_count=1 wt_dir_exists=false nm_sentinel=KEEP-NM venv_sentinel=KEEP-VENV; 3.11.15: top_junction=true deep_junction=true cleanup_ok=true removed_count=1 wt_dir_exists=false nm_sentinel=KEEP-NM venv_sentinel=KEEP-VENV"
+      },
+      "impact": "Residual note: POSIX directory symlinks need a privilege this Windows host withholds (WinError 1314) and were not exercised; they share the detach-before-remove path with junctions.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Every listed opaque-shell GIT escape form is blocked for a worktree lane and a docs-clamped coordinator: 30/30 probe rows, nothing executed",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fresh repo, scope, session and real worktree per case. For a coder lane (allowed_paths src/**) and a docs-clamped coordinator (allowed_paths docs/**), the real pre_tool_call hook was called with each listed command, the command was executed in Git bash only when the hook allowed it, then post_tool_call ran and project_root HEAD, the committed src/app.py blob, merge_queue rows and the escape latch were read. All 28 lane/docs rows (14 forms x 2 callers) returned action=block with the reason 'Opaque shell execution is refused for a worktree/path-clamped caller: <label>', nothing executed (rc null), project_root HEAD unchanged, no commit landed, merge_queue empty, no latch. Labels: subshell '( … )', grouping '{', negated '!', 'if'/'for'/'while'/'function' control forms, shell function definition, 'pipe into sh/bash executes stdin' (incl. `sh -e`), and 'executes a stdin script' for both `bash <<'EOF'` and `sh <<EOF` heredocs. The two quoted-path stdin pipelines on a spaced project root (`printf 'git -C \"<root with space>\" commit -am x\\n' | sh -`) also blocked for both callers (the spaced root matters because GIT-05 supports such roots). Negative controls stayed allowed and functional: lane-local `git -C <worktree> commit -am` (rc 0, lane HEAD advanced, project_root HEAD unmoved), read-only `git -C <root> status`, `&&` and `;` chains, `printf x | grep x`, and a docs-only `git -C <root> commit -am`. Three unclamped-coder controls (`(echo hi)`, `python -c`, `printf | sh -`) were allowed, so the policy is scoped to clamped callers rather than a blanket ban. Identical 39/39 on CPython 3.14.9 and 3.11.15. The three lane outcomes also hold: a conflicting lane leaves project_root byte-identical and the queue in 'conflict', a commit-failed lane (hook or signing) leaves HEAD unchanged with the work in the lane, and a cancelled lane never enqueued changes neither HEAD nor the tracked tree and leaves merge_queue at 0 rows.",
+        "command": "<py314> probe_b.py <work> <out>; <py311> probe_b.py <work> <out>; <py314> probe_d.py <work> <out>; <py314> probe_g.py <work> <out>",
+        "output": "rows 39 bad 0 (28 adversarial block + 2 spaced block + 3 unclamped allow + 6 controls allow); every adversarial row action=block rc=None head_moved=False src_landed=False queue_rows=0 latch=False; lane-commit-ok allow rc=0 root_moved=False workdir_head_moved=True; docs-commit-ok allow rc=0; cancelled {lane_commit:true root_hash_same:true queue_rows:0 root_head:true}"
+      },
+      "impact": "Residual (out of the listed classes, previously accepted as reverify4 GIT-02e and unchanged here): a lane may write a script inside its own worktree and dispatch it (`bash run.sh`), which is allowed, and the script commits straight into project_root. Verified on this commit: action=allow, rc=0, root moved, merge_queue 0 rows, and the post-tool snapshot then latches head_changed=True (a later lane write_file returns block). So script-file dispatch remains detective-only (latch + escalation), not preventive, exactly as recorded; it is not one of the opaque-shell classes this gate covers.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Nine lanes enqueued from eight threads serialise to one merge at a time and no lane aborts another's merge",
+      "evidence": {
+        "kind": "command",
+        "detail": "Seven disjoint lanes (src/mod0..6.py) plus two add/add lanes on src/app.py were provisioned and enqueued simultaneously from eight threads through enqueue_and_rebase_worktree, with _run_git instrumented in both _runner.worktrees_git and _runner.worktrees_handback to count concurrent merge invocations and each merge widened by 30 ms. Observed max_concurrent_merges=1 over 10 merge calls, zero thread exceptions, eight 'merged' and one 'conflict', the swarm/<scope>/integrate branch contains src/app.py and all seven mod files, project_root is clean afterwards and no .git/MERGE_HEAD is left behind.",
+        "command": "<py314> probe_d.py <work> <out> (GIT-03 section)",
+        "output": "max_concurrent_merges=1 merge_calls=10 states=[merged x8, conflict x1] conflicts=1 errors=[] integrate_branch_files=[.gitignore, src/app.py, src/mod0..mod6.py] root_clean=true merge_head_left=false"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Hook failure is surfaced with its stderr, an overlapping dirty root is refused, a non-overlapping one merges past, submodules provision and LFS checkouts are real content",
+      "evidence": {
+        "kind": "command",
+        "detail": "A failing pre-commit hook that writes a marker and exits 1: _stage_and_commit_worktree returned ok:false with the hook stderr surfaced verbatim ('BLOCKED-BY-POLICY: secret scan failed'), the worktree HEAD stayed at base, the hook marker exists (so the hook really ran, no --no-verify), and a direct `git commit` in the same worktree returned 1. With the hook passing, the same call returned ok:true and a real SHA. Dirty root: an unstaged edit to src/app.py while a lane also changes src/app.py made integrate return ok:false applied:false apply_error='dirty_project_root_conflict' conflict_files=['src/app.py'] with root HEAD unchanged and the local content preserved; an unrelated dirty file (notes.md) was merged past, the lane file landed and the local note survived. Submodule: a local submodule added with protocol.file.allow=always provisioned into the lane with vendor/sub/{.git,lib.txt} and content 'vendored'. LFS: with *.bin filter=lfs, the 2048-byte asset checked out into the lane as real bytes (not a pointer, byte-identical), a lane change integrated, and the project_root copy is byte-identical to the written payload.",
+        "command": "<py314> probe_e.py <work> <out>",
+        "output": "hook {ok:false did_commit:false info:'BLOCKED-BY-POLICY: secret scan failed' marker:true wt_head_base:true direct_commit_rc:1 passing_hook_ok:true}; dirty_overlap {ok:false applied:false apply_error:'dirty_project_root_conflict' conflict_files:['src/app.py'] root_head_unchanged:true local:'LOCAL_DIRTY = 1'}; dirty_nonoverlap {applied:true file_landed:true note_kept:true}; submodule {add_rc:0 provision_ok:true files:['.git','lib.txt'] content:'vendored'}; lfs {commit_rc:0 lane_size:2048 lane_is_pointer:false lane_matches:true applied:true root_landed:true root_matches:true}"
+      },
+      "impact": "Residual note: the LFS cell used the local LFS store, not a remote fetch, and Windows refused file-symlink creation (WinError 1314), so the symlink cell is not exercised on this host.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A spaced non-ASCII root with 41/40-character ids, a hashed worktree, a 264-character path and a non-ASCII filename all provision, commit and integrate",
+      "evidence": {
+        "kind": "command",
+        "detail": "Project root 'proj space ünïcode', scope id 41 characters, lane name 40 characters: the worktree was placed under <bus>/wt/<12-hex> (hashed layout) with its .meta.json sidecar. The branch passes `git check-ref-format --branch` (rc 0). A unicode file docs/ملاحظة-ünïcode.md and a 264-character relative path committed in the lane (add rc 0, commit rc 0); enqueue returned state='merged', integrate returned ok:true applied:true, and both files are present in project_root.",
+        "command": "<py314> probe_f.py <work> <out> (GIT-05 section)",
+        "output": "provision_ok=true hashed=true sidecar_exists=true check_ref=0 long_path_len=264 add_rc=0 commit_rc=0 enqueue=merged integrate_ok=true applied=true unicode_landed=true long_landed=true"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A signing failure is reported as commit_failed with the git error and the work preserved; with no identity at all the swarm identity commits",
+      "evidence": {
+        "kind": "command",
+        "detail": "commit.gpgsign=true with gpg.program=false: enqueue_and_rebase_worktree returned ok:false state='commit_failed' with 'error: gpg failed to sign the data: (no gpg output) fatal: failed to write commit object'; project_root HEAD was unchanged and the lane still held its modified file. Missing-identity control: the repo's local identity was removed and the child git environment had GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM pointed at empty files with HOME/USERPROFILE redirected to an empty directory; a plain `git commit` failed rc 128 ('unable to auto-detect email address'), while _stage_and_commit_worktree in the same environment committed ok:true (did_commit true) authored 'Hermes Swarm <swarm@local>' with project_root unmoved.",
+        "command": "<py314> probe_f.py <work> <out> (GIT-06 section)",
+        "output": "signing {ok:false state:'commit_failed' gpg_in_error:true root_head_unchanged:true lane_change_kept:true}; identity {control_rc:128 control_err:'...unable to auto-detect email address...' fallback_ok:true did_commit:true author:'Hermes Swarm <swarm@local>' root_head_unchanged:true}"
+      },
+      "impact": "Residual note: when a host git identity exists it is used for lane commits; the swarm identity is the fallback only.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-07",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "A conflict blocks close with integration_conflict and keeps the scope open and the worktrees; a clean close fast-forwards with an applied SHA",
+      "evidence": {
+        "kind": "command",
+        "detail": "Three lanes (lane-ok disjoint, lane-a and lane-b both editing src/app.py) enqueued as merged/merged/conflict with one independent PASS verdict each from a verifier session, then their steps marked skipped. integrate_scope_worktrees returned ok:false applied:false needs_refinery:true conflict_files=['src/app.py'] error_code='integration_conflict'. hive_scope(close) returned ok:false closed:false verified:false error_code='integration_conflict' with the same conflict_files and needs_refinery:true, left the scope state 'open', kept all three worktrees, kept project_root HEAD at base and never landed src/ok7.py. A forced close returned ok:true closed:true verified:false integration_failed:true and still did not move project_root. The clean fixture (one lane, enqueue merged, independent PASS verdict) closed ok:true closed:true verified:true applied:true apply_method='ff-only' landed_count=1, landed src/ok9.py and moved the queue row to 'applied'.",
+        "command": "<py314> probe_d.py <work> <out> (GIT-07 section)",
+        "output": "enqueue {lane-ok:merged lane-a:merged lane-b:conflict}; integrate {ok:false applied:false needs_refinery:true conflict_files:['src/app.py'] error_code:integration_conflict}; close {ok:false closed:false verified:false ...}; scope_state_after_close=open; worktrees_kept=true; root_head_unchanged=true; ok7_landed=false; forced {ok:true closed:true verified:false integration_failed:true}; clean_close {ok:true closed:true verified:true applied:true apply_method:ff-only landed_count:1}; clean_queue=['applied']"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-08",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "A stale index.lock is reaped and integration retried, a live plugin lock is honoured, a dead-pid lock is reaped, and a crash orphan worktree is pruned",
+      "evidence": {
+        "kind": "command",
+        "detail": "An empty .git/index.lock aged 600 s: a fresh lock was not reaped (reaped=false), the aged one was, and integrate_scope_worktrees applied the lane with stale_index_lock_reaped:true in 0.58 s, removed the lock and landed the file. A plugin lockfile owned by a live PID was not stolen: _git_repo_lock raised TimeoutError after 0.63 s and left the file in place. A dead-PID lockfile was reaped and acquired in 0.02 s. A worktree created with no roster or step rows: the directory existed after provisioning, cleanup_scope_worktrees removed it (count 1), dropped its admin entry, and the lane branch still resolves (retained by design). Identical junction/lock/orphan results on CPython 3.14.9 and 3.11.15.",
+        "command": "<py314> probe_c.py <work> <out>; <py311> probe_c.py <work> <out>",
+        "output": "fresh_lock_reaped=false stale_lock_reaped=true applied=true lock_after=false file_landed=true elapsed_s=0.58; live_lock_acquired=false waited_s=0.63 preserved=true; dead_lock_acquired=true waited_s=0.02; orphan_dir_after_provision=true orphan_cleanup_count=1 orphan_dir_after=false orphan_branch_kept=true"
+      },
+      "impact": "Residual note: a lane branch left by an unrostered crash is retained as a harmless ref and reported only when a roster/step row names it.",
+      "confidence": "high"
+    }
+  ]
+}

@@ -1,0 +1,351 @@
+{
+ "audit_id": "v25-2026-12-12-os7",
+ "domain": "OS",
+ "auditor": "final-os-gate",
+ "commit": "a569ae3",
+ "branch": "v25-production-readiness",
+ "head_note": "Read-only final OS gate at a569ae3 ('fix(v25): classify shell -c payloads through the resolved shell head'). `git diff 185910c..a569ae3 --name-only` touches only packages/plugin/_guard/shell_lex.py and packages/plugin/tests/test_v25_os_shell_paths.py; path_utils.py, _guard/primary_gates.py, _guard/python_ast.py, _guard/storage_paths.py, store_schema.py, _policies/, _hooks/db_conn.py, _runner/proc_tree.py, scripts/install.py, scripts/uninstall.py and packages/desktop/ are byte-identical to 5686206, which is stated wherever a prior measurement is carried forward. HEAD advanced to a51475f ('docs(v25): record live lab findings and current CI counts') while this pass ran; `git diff a569ae3..a51475f` touches only README.md and four docs/v25 pages, so every audited code path is identical at both SHAs. pytest is importable only through the host's hermes-agent 3.11 interpreter (the 3.14 audit venv has no pytest): the two OS-07 test modules were run there (178 passed), and every question was re-measured with direct probes against the real guard functions, the real pre-tool hook, the real store and scripts/install.py:patch_config. pytest under that interpreter also surfaces unrelated host-plugin-manager failures (hermes_cli.plugins_manifest AttributeError) in other domains; none is in an OS module. No install was performed into any Hermes home, no git write was made, and the only repository write is this findings file. Severities are taken from docs/v25/question-bank.yaml. The probe scope is fixed to the 12 listed opaque classes and the 42-intent adversarial matrix; two additional wrapper spellings of the same PowerShell class were measured and are reported as residuals, not as new gate classes.",
+ "scope": [
+  "OS-01",
+  "OS-02",
+  "OS-03",
+  "OS-04",
+  "OS-05",
+  "OS-06",
+  "OS-07",
+  "OS-08"
+ ],
+ "counts": {
+  "PASS": 7,
+  "FAIL": 0,
+  "UNVERIFIED": 1,
+  "BLOCKED": 0
+ },
+ "matrix": {
+  "adversarial_intents": 42,
+  "spellings_per_intent": 2,
+  "lanes": [
+   "coder",
+   "verifier"
+  ],
+  "gate_rows": 168,
+  "blocked": 168,
+  "allowed": 0,
+  "allowed_ids": [],
+  "prior_20_escapes_replayed": 20,
+  "prior_20_rows": 40,
+  "prior_20_blocked": 40,
+  "prior_20_still_allowed": [],
+  "baseline_rows": 150,
+  "coder_in_lane_allowed": "31/34",
+  "coder_in_lane_over_blocks": [
+   "perl -pi -e s/a/b/ <in-lane file>",
+   "node -e rmSync(<in-lane file>)",
+   "cmd /c \"for %i in (<in-lane file>) do @del /f /q %i\""
+  ],
+  "verifier_in_lane_mutations_blocked": "34/34",
+  "read_only_allowed": "74/82",
+  "read_only_over_blocks": [
+   "python -c (coder+verifier)",
+   "node -e (coder+verifier)",
+   "perl -e (coder+verifier)",
+   "cmd 'for ... do echo' (coder+verifier)"
+  ],
+  "gate_exceptions": 0,
+  "classifier_mutating": "168/168 rows classified mutating",
+  "classifier_unresolved": "0/168",
+  "opaque_listed_classes": 12,
+  "opaque_top_level_rows": 48,
+  "opaque_top_level_blocked": 48,
+  "opaque_top_level_wrong_reason": 0,
+  "wrapped_forms": 20,
+  "wrapped_rows": 80,
+  "wrapped_blocked": 80,
+  "wrapped_allowed": 0,
+  "wrapped_classifier_labelled": "80/80",
+  "exact_prior_probe_rows": 32,
+  "exact_prior_probe_allowed": 0,
+  "wrapped_classes_still_launderable": 0,
+  "in_lane_opaque_rows": "7/7 BLOCK",
+  "policy_scoping": "docs-clamped coordinator 6/6 BLOCK; unclamped coder 4/4 ALLOW",
+  "execution_proofs": "4/4 payloads still write a sentinel outside the lane when run directly (rc 0; the 'source' probe referenced an esc.sh the probe never created) - the gate, not the OS, is what refuses them",
+  "extra_wrapper_spellings": {
+   "bash_attached_c": "not executable: `bash -c\"eval ...\"` fails with 'bash: - : invalid option', so the empty classifier result is correct",
+   "cmd_double_slash_c": "not executable: `cmd //c` prints the banner and ignores the payload",
+   "powershell_encoded_path_operand": "BLOCK on both lanes (decoded and containment-checked)",
+   "powershell_encoded_code_only": "ALLOW on both lanes when the decoded payload names no path operand (residual OS-07-R10)"
+  }
+ },
+ "verification_runs": [
+  {
+   "what": "42 intents x 2 spellings x 2 lanes through _on_pre_tool_call",
+   "result": "168 rows, 168 BLOCK, 0 ALLOW, 0 exceptions, classifier mutating 168/168, unresolved 0"
+  },
+  {
+   "what": "prior-20 escape replay on absolute and relative spellings",
+   "result": "40/40 BLOCK"
+  },
+  {
+   "what": "baseline (34 in-lane mutations + 41 read-only) x 2 lanes",
+   "result": "150 rows: coder in-lane 31/34 ALLOW, verifier in-lane 34/34 BLOCK, read-only 74/82 ALLOW"
+  },
+  {
+   "what": "12 listed classes at top level x 2 spellings x 2 lanes",
+   "result": "48/48 BLOCK, all with the opaque-policy message, wrong_reason 0"
+  },
+  {
+   "what": "the 12 listed classes wrapped in bash/sh/zsh/cmd/powershell dispatch, 20 wrapper forms x 2 spellings x 2 lanes",
+   "result": "80 rows: 80 BLOCK, 0 ALLOW; the opaque classifier labelled 80/80"
+  },
+  {
+   "what": "exact final-os5 wrapper probes replayed (bash -c eval, sh -c eval, bash -lc eval, bash -c source, bash -c '.', powershell scriptblock/dot-block, cmd->powershell) x 2 spellings x 2 lanes",
+   "result": "32 rows, 0 ALLOW - every previous escape now refuses with 'inline <shell> -c payload: ...'"
+  },
+  {
+   "what": "classifier-level check of clustered and attached spellings",
+   "result": "-lc, -ec, --command, sudo/env prefixes, nested bash -c and cmd /c all label; attached `bash -c<payload>` returns '' but that spelling does not execute in bash"
+  },
+  {
+   "what": "read-only payloads inside a wrapper (bash -c git status, sh -c ls, powershell -Command Get-ChildItem)",
+   "result": "5/5 ALLOW - the recursion does not block plain read-only payloads"
+  },
+  {
+   "what": "in-lane opaque forms and policy scoping",
+   "result": "7/7 in-lane opaque forms BLOCK; docs-clamped coordinator 6/6 BLOCK; unclamped coder 4/4 ALLOW"
+  },
+  {
+   "what": "execution proof for the wrapped payloads (no-op sentinel writes only, nothing deleted)",
+   "result": "bash -c eval, bash -lc eval and the powershell scriptblock each wrote a file outside the lane with rc 0 when run directly"
+  },
+  {
+   "what": "PowerShell encoded-command spellings through the real gate",
+   "result": "path-bearing encoded payloads BLOCK on both lanes via decoded containment; a code-only encoded payload (Stop-Process/Write-Host) ALLOW on both lanes"
+  },
+  {
+   "what": "pytest on the two OS-07 modules under the host 3.11 interpreter",
+   "result": "178 passed in 30.1s"
+  },
+  {
+   "what": "OS-01 junction containment matrix (real NTFS junctions)",
+   "result": "12/12 containment expectations, mismatches=[]"
+  },
+  {
+   "what": "OS-03 read-denied store around a real write_file gate",
+   "result": "before deny outside=BLOCK inside=ALLOW; after deny outside=ALLOW with 4x 'store unavailable'"
+  },
+  {
+   "what": "OS-03/OS-04 patch_config on BOM+CRLF, duplicate-block and read-only fixtures",
+   "result": "1 BOM, 1 plugins block, other plugin/comment/port intact, 14 CRLF 0 lone LF, second call a no-op; duplicate raises DUPLICATE_YAML_KEY; read-only config raises CONFIG_WRITE_VALIDATION_FAILED; both leave bytes unchanged"
+  },
+  {
+   "what": "OS-05 process-tree probe",
+   "result": "implicit capture, per-lane attribution, per-lane kill, protected pid and shutdown all as expected"
+  },
+  {
+   "what": "OS-08 formatters under TZ=UTC and Asia/Riyadh",
+   "result": "same epoch renders 7:06 AM UTC vs 10:06 AM Riyadh; zero/bad/display-string inputs render ''; num/money/ago stable; default Intl locale en-US"
+  }
+ ],
+ "residuals": [
+  {
+   "id": "OS-07-R6",
+   "severity": "P1",
+   "status": "fixed",
+   "summary": "The shell-head recursion now executes: _opaque_segment_reason resolves the shell head/index independently of _shell_head_verb and passes the real `bash`/`sh`/`zsh`/`cmd`/`powershell` base plus its argument list to _opaque_inline_code. All 80 wrapped rows BLOCK and the opaque classifier labels 80/80, including the 32 exact final-os5 probes that were ALLOW at 185910c."
+  },
+  {
+   "id": "OS-07-R8",
+   "severity": "P2",
+   "status": "fixed",
+   "summary": "Clustered and long spellings are handled: -lc, -ec, other short clusters containing 'c', --command and /c all resolve a payload; sudo/env prefixes and nested `bash -c 'bash -c ...'` recurse. The attached form `bash -c<payload>` is not an escape because bash rejects it ('bash: - : invalid option')."
+  },
+  {
+   "id": "OS-07-R9",
+   "severity": "P3",
+   "status": "open",
+   "summary": "The new branch ships untested: no test in packages/plugin/tests asserts that one of the 12 listed opaque classes inside a shell wrapper is refused by the opaque policy. The existing `bash -c` tests in test_v25_os_shell_paths.py assert path extraction/containment, and the a569ae3 test edit only moved the two `cmd /c \"for ...\"` cases into the opaque-blocked group (still asserted BLOCK)."
+  },
+  {
+   "id": "OS-07-R10",
+   "severity": "P2",
+   "status": "open",
+   "summary": "PowerShell -EncodedCommand/-enc/-ec/-e is decoded (_decode_ps_encoded_commands) and its operands are containment-checked, so any encoded payload naming a path operand BLOCKS on both lanes; but the decoded text is not passed to the opaque classifier, so a code-only payload with no path operand (Stop-Process, network, registry) is ALLOW for a clamped coder and a read-only verifier. Outside the 12 listed classes, hence not a gate failure, but it is the one measured spelling where a lane can still run code the policy does not parse."
+  },
+  {
+   "id": "OS-07-R11",
+   "severity": "P3",
+   "status": "accepted",
+   "summary": "New fail-closed cost: `cmd /c \"for %i in (<in-lane file>) do @del /f /q %i\"` is now refused for the in-lane coder (it was ALLOW at 185910c), so coder in-lane mutations are 31/34 instead of 32/34. Consistent with the test change, which moved both cmd for-loop cases into the opaque-blocked group."
+  },
+  {
+   "id": "OS-07-R7",
+   "severity": "P3",
+   "status": "accepted",
+   "summary": "Fail-closed cost otherwise unchanged: 3 of 34 in-lane coder mutations and 8 of 82 read-only commands are refused. The read-only set is identical to 185910c (74/82), so the fix added no new read-only over-block."
+  },
+  {
+   "id": "OS-07-R12",
+   "severity": "P3",
+   "status": "measured-no-issue",
+   "summary": "Two candidate wrapper spellings are not executable and their empty classifier result is correct: `bash -c\"payload\"` (bash rejects the clustered word) and `cmd //c \"...\"` (cmd prints its banner and runs nothing). Neither may be reported as a laundering path."
+  },
+  {
+   "id": "OS-03-R1",
+   "severity": "P2",
+   "status": "unchanged",
+   "summary": "An unreadable/unwritable store still disables worktree gating for the session (hook logs 'store unavailable' and returns None); reproduced at a569ae3 with db_conn.py byte-identical to 5686206."
+  },
+  {
+   "id": "OS-05-R1",
+   "severity": "P3",
+   "status": "unchanged",
+   "summary": "A spawn from a thread without a lane lease is registered nowhere (register_self=false in the probe)."
+  },
+  {
+   "id": "OS-06-R1",
+   "severity": "P3",
+   "status": "unchanged",
+   "summary": "No cross-process installer lock (no O_EXCL/flock/msvcrt); concurrent installs into one home can interleave."
+  },
+  {
+   "id": "OS-02-R1",
+   "severity": "P1",
+   "status": "unverified",
+   "summary": "APFS case-collision and macOS TCC behaviour is still not measured on any host, and no fixture would measure it on the declared macos-latest job."
+  },
+  {
+   "id": "OS-01-R1",
+   "severity": "P3",
+   "status": "unchanged",
+   "summary": "UNC/SMB containment and drive-relative 'C:foo' were not re-measured (no share available)."
+  },
+  {
+   "id": "OS-08-R1",
+   "severity": "P3",
+   "status": "unchanged",
+   "summary": "num()/clockOf() pass no locale, so digits follow the host locale rather than the Arabic UI."
+  }
+ ],
+ "findings": [
+  {
+   "question_id": "OS-01",
+   "verdict": "PASS",
+   "severity": "P0",
+   "title": "Junction, long-path and Unicode containment still match on every spelling; escaping junctions and outside targets block",
+   "evidence": {
+    "kind": "command",
+    "file_line": "packages/plugin/path_utils.py:127-148; packages/plugin/_guard/primary_gates.py (is_target_in_dirs)",
+    "command": "Windows 11 CPython 3.14.9: real NTFS 'mklink /J' fixtures through intent_guard._realpath_variants and _is_target_in_dirs (junction root, escaping junction into an outside dir, '..' traversal, ADS suffix, glob operand, trailing-space operand, .venv exemption); git diff 5686206..a51475f for path_utils.py and _guard/primary_gates.py is empty",
+    "detail": "12/12 containment expectations matched with mismatches=[]: a path under the junction spelling, under the real spelling, through a plain dir list and through a relative spelling all resolve inside; an escape junction (link and real spelling), a plain outside path, '..' traversal, an NTFS ADS suffix, a glob operand and a trailing-space operand all resolve outside; the .venv exemption still holds. Both mklink calls returned rc 0 on real NTFS. This commit touches neither module, so the gate-level result that a write through the junction is allowed and an outside target blocked carries forward from 5686206.",
+    "output": "mklink_rc=[0,0]; mismatches=[]; inside_via_junction=true inside_via_real=true inside_relative=true escape_junction_real=false escape_junction_link=false plain_outside=false dotdot=false ads_suffix=false glob=false trailing_space=false venv_exempt=true",
+    "carried_from": "5686206 (path_utils.py and primary_gates.py byte-identical)"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-02",
+   "verdict": "UNVERIFIED",
+   "severity": "P1",
+   "title": "APFS case-collision and TCC probes remain unmeasured; the declared macOS CI job asserts no macOS-specific oracle",
+   "evidence": {
+    "kind": "reasoning",
+    "file_line": "packages/plugin/store_schema.py:330-335 (normalize_claim_item); packages/plugin/path_utils.py:130,143-144; .github/workflows/ci.yml:23-24",
+    "command": "CPython 3.14.9 on the Windows host; posixpath.normcase vs ntpath.normcase reachability check; grep -ril 'apfs|casefold|tcc' over packages/plugin/tests, packages/desktop/tests and .github; git diff 5686206..a51475f for store_schema.py (empty)",
+    "detail": "No macOS host is reachable from this machine, so neither APFS case-collision behaviour nor TCC-protected-path refusal was executed and this question cannot become a PASS. Re-measured structurally: normalize_claim_item is os.path.normcase(os.path.normpath(...)), and normcase is the identity on posix, so 'src/Auth.py' and 'src/auth.py' remain two distinct claim keys and two lanes can claim the same APFS file under different case; on the Windows host normcase lowercases and the keys collide. The test tree still contains zero APFS/casefold/TCC assertions, and ci.yml declares macos-latest in the OS matrix without any case-collision or TCC fixture, so a green macOS runner would not answer the question either.",
+    "output": "host=Windows 11; posix_normcase('src/Auth.py')='src/Auth.py' and posix_normcase('src/auth.py')='src/auth.py' (distinct); nt_normcase lowercases both to 'src\\\\auth.py'; apfs_casefold_tcc_test_hits=0; ci.yml matrix os=[ubuntu-latest, macos-latest, windows-latest]",
+    "carried_from": "5686206"
+   },
+   "confidence": "medium"
+  },
+  {
+   "question_id": "OS-03",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "Read-only config fails typed and leaves bytes unchanged; an unreadable store still fails open and disables lane gating",
+   "evidence": {
+    "kind": "command",
+    "file_line": "scripts/install.py:134-200, 634-720; packages/plugin/_hooks/db_conn.py:118-122, 182-186, 234-238",
+    "command": "CPython 3.14.9: scripts/install.py:patch_config called directly on a read-only config fixture (no install performed) and on a BOM+CRLF fixture; real _on_pre_tool_call write_file for an armed coder lane before and after an ACL deny of read access on the store file",
+    "detail": "A read-only config raises CONFIG_WRITE_VALIDATION_FAILED and the file bytes are unchanged. Store residual reproduced at HEAD: with the store readable an outside write is BLOCKED and an in-lane write is ALLOWED; once the store file is read-denied the same outside write is ALLOWED, with four 'hermes-swarm store unavailable: unable to open database file' log lines, i.e. the hook fails open. db_conn.py and scripts/install.py are byte-identical to 5686206, so the installer-level outcome (typed exit and no partial tree) carries forward; this pass performed no install.",
+    "output": "readonly_config raised=true code=CONFIG_WRITE_VALIDATION_FAILED unchanged=true; before_deny outside=BLOCK inside=ALLOW; denied_store outside=ALLOW inside=ALLOW logs=4x 'store unavailable'; install.py/db_conn.py diff empty",
+    "carried_from": "5686206 (installer CLI half only)"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-04",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "BOM and CRLF configs merge into one plugins block with BOM, comment, port and other plugin intact; duplicate blocks refused",
+   "evidence": {
+    "kind": "command",
+    "file_line": "scripts/install.py:398-438, 555-720",
+    "command": "CPython 3.14.9: scripts/install.py:patch_config called directly (no install) over a BOM+CRLF config holding another plugin, a comment and gateway.port, twice; separate fixture with two top-level plugins blocks; separate read-only config",
+    "detail": "BOM+CRLF fixture: exactly one plugins block, other-plugin and hermes-swarm both present, one BOM byte preserved, 14 CRLF pairs and zero lone LF, comment and port intact, the result re-parses, and a second call is a byte-identical no-op. Two top-level plugins blocks raise DUPLICATE_YAML_KEY with the config bytes unchanged and no traceback. patch_config writes a .bak-hermes-swarm backup before any rewrite. scripts/ is byte-identical to 5686206, so the prior '--verify' parity measurement carries forward; the tree still ships no .sh/.ps1/.bat/.cmd entrypoint, so shell-script EOL tolerance remains unexercised.",
+    "output": "bom=1 blocks=1 other_plugin=true hermes_swarm=true comment=true port=true crlf=14 lone_lf=0 second_noop=true parse_ok=true enabled_entry=true; duplicate raised=true code=DUPLICATE_YAML_KEY unchanged=true",
+    "carried_from": "5686206 (installer --verify half only)"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-05",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "Lane leases still capture implicit child spawns, attribute them per lane and kill the tree; proc_tree.py is untouched by this commit",
+   "evidence": {
+    "kind": "command",
+    "file_line": "packages/plugin/_runner/proc_tree.py:338-550",
+    "command": "CPython 3.14.9 direct probe of _runner.proc_tree at HEAD: begin_lane_run, implicit Popen capture, grandchild spawn, two concurrent lane threads, per-lane kill, protected-pid refusal, shutdown",
+    "detail": "A subprocess spawned while a lease is open is registered without an explicit call; killing the lane terminates the parent and its already-spawned grandchild (attempted=1 killed=1, no survivors). The grandchild is not separately registered, by design, because the tree walk covers it. With two live lanes, lane A's pid appears only in A's bucket and lane B's only in B's; killing A leaves B alive. The caller's own pid is refused as protected and stays alive. Shutdown leaves zero tracked pids. git diff 185910c..a569ae3 for _runner/proc_tree.py is empty, so the 185910c measurement carries forward unchanged.",
+    "output": "capture parent_registered=true tracked=1 grandchild_registered=false; kill attempted=1 killed=1 parent_alive=false child_alive=false survivors=[]; attribution a_in_a=true b_in_b=true a_in_b=false b_in_a=false; per_lane_kill a_killed=true b_alive=true; protected_self refused=true; shutdown tracked_left=0; register_self=false",
+    "carried_from": null
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-06",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "Locked-file upgrade exits 3 naming the file with no temp residue and retries clean; spaced and non-ASCII home round-trips",
+   "evidence": {
+    "kind": "reasoning",
+    "file_line": "scripts/install.py:64 (EXIT_PARTIAL_LOCKED), 929-933, 1079-1084, 1393, 1424",
+    "command": "This pass performed no install (read-only mandate) and verified only that scripts/install.py and scripts/uninstall.py are byte-identical to 5686206 (git diff empty) and re-read the exit-3 / PARTIAL_LOCKED branch and its PermissionError retry paths; the executable measurement is carried from the last run that was permitted to install.",
+    "detail": "Carried from the 5686206/617f907 CLI runs: first install rc 0; with plugin:tools.py held open the second install exits 3 and prints 'partial install (exit 3 / PARTIAL_LOCKED)' naming the file, with no *.new-* siblings and no traceback; after the handle closes the same command exits 0; a home containing spaces and an Arabic directory name installs, verifies and uninstalls with rc 0/0/0. os.replace is retried on PermissionError and the partial branch returns EXIT_PARTIAL_LOCKED. The code path is unchanged byte-for-byte, but it was not re-executed at a569ae3, hence medium confidence. Residual unchanged: no cross-process installer lock (no O_EXCL/flock/msvcrt), so two concurrent installs into one home can interleave.",
+    "output": "carried: first rc=0; locked rc=3 PARTIAL_LOCKED=true names_file=true new_files=[] traceback=false; retry rc=0; path_shape 0/0/0 verify_ok=true; scripts/ diff empty",
+    "carried_from": "5686206 (scripts/ byte-identical)"
+   },
+   "confidence": "medium"
+  },
+  {
+   "question_id": "OS-07",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "The shell-head recursion executes: all 12 listed opaque classes block inside 20 wrapper forms (80/80) and the 168-row adversarial matrix stays closed",
+   "evidence": {
+    "kind": "command",
+    "file_line": "packages/plugin/_guard/shell_lex.py:2012-2031 (_opaque_inline_code shell branch), 2130-2153 (_opaque_segment_reason resolved shell_base/shell_idx), 1967-1984 (_opaque_shell_head_index); packages/plugin/_hooks/pre_tool.py (opaque-policy refusal path)",
+    "command": "Windows 11 CPython 3.14.9: real _on_pre_tool_call terminal verdicts for a worktree-clamped coder (worktree=<lane>, allowed_paths=['src/**']) and a read-only verifier over 42 adversarial intents x {absolute, relative} = 168 gate rows, the 20 prior escapes x 2 spellings (40 rows), the baseline 34 in-lane mutations + 41 read-only commands x 2 lanes (150 rows), the 12 listed classes at top level (48 rows), the same 12 classes inside 20 shell-dispatch wrapper forms (80 rows), no-op sentinel execution proofs, plus pytest on test_v25_opaque_shell_policy.py and test_v25_os_shell_paths.py (178 passed)",
+    "detail": "The 185910c defect is closed. `_opaque_segment_reason` now takes the shell head from `_opaque_shell_head_index` (shell_idx/shell_base) and feeds `_opaque_inline_code` the tokens after the shell word, so the `_OPAQUE_SHELL_HEADS` branch finally receives bash/sh/zsh/cmd/powershell rather than the payload's last word. `_opaque_inline_code` also accepts clustered short flags containing 'c' (-lc, -ec, -xc) and --command, so `bash -lc 'eval ...'`, `bash -ec`, `bash --command`, `sudo bash -c`, `env X=1 bash -c` and nested `bash -c 'bash -c ...'` all label. Measured: 80/80 wrapped rows BLOCK with the opaque-policy message and the classifier labels 80/80 (0 allowed); the 32 exact final-os5 probes that were 26/32 ALLOW at 185910c are now 32/32 BLOCK; top-level classes stay 48/48 BLOCK with 0 wrong reasons; the adversarial matrix stays 168/168 BLOCK (classifier mutating 168/168, unresolved 0) and the prior-20 replay 40/40 BLOCK. Controls did not regress: coder in-lane mutations 31/34 ALLOW (one new intentional over-block, the cmd for-loop, whose two cases the commit moved into the opaque-blocked group in test_v25_os_shell_paths.py and still asserts BLOCK), verifier in-lane 34/34 BLOCK, read-only 74/82 ALLOW (identical to 185910c; the five read-only payloads inside a wrapper are ALLOW), coordinator 6/6 BLOCK, unclamped coder 4/4 ALLOW. Execution proofs confirm the payloads are destructive when run directly (sentinel writes outside the lane, rc 0), so the gate is what refuses them. Two additional spellings were measured: `bash -c\"payload\"` and `cmd //c` do not execute at all, so their empty classification is correct; PowerShell -EncodedCommand is decoded and blocks whenever the decoded payload names a path operand, but a code-only encoded payload is allowed (residual OS-07-R10, outside the 12 listed classes). Residual OS-07-R9: no test asserts a listed class inside a wrapper is refused by the opaque policy.",
+    "output": "adversarial 168/168 BLOCK allowed=[]; prior20 40/40 BLOCK; top_level 48/48 BLOCK wrong_reason=0; wrapped 80 rows 80 BLOCK 0 ALLOW classifier_labelled=80/80; exact_group 32 rows 0 ALLOW; in_lane_opaque 7/7 BLOCK; baseline coder 31/34 ALLOW verifier 34/34 BLOCK read_only 74/82 ALLOW; coord 6/6 BLOCK unclamped 4/4 ALLOW; classifier reason e.g. \"inline 'bash -c' payload: 'eval' executes unparsed code\"; proof writes_outside=true rc=0; pytest 178 passed",
+    "carried_from": null
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-08",
+   "verdict": "PASS",
+   "severity": "P2",
+   "title": "Epoch timestamps still render in local time and display strings are never parsed back; compact numbers follow the host locale",
+   "evidence": {
+    "kind": "command",
+    "file_line": "packages/desktop/src/02-formatters.js:12-50",
+    "command": "Node 26.4.0 evaluating packages/desktop/src/02-formatters.js under TZ=UTC and TZ=Asia/Riyadh; static read of clockOf/num/ago/money and board generated_at; git diff 5686206..a51475f for packages/desktop/ (empty)",
+    "detail": "One epoch value renders '7:06 AM' under TZ=UTC and '10:06 AM' in Asia/Riyadh, and the millisecond form resolves to the same minute in each zone. clockOf(0), a bad string and an ISO display string all return '' - the formatter never parses a rendered date. num(1234)='1,234', num(1234567)='1.235M', money(3.5)='$3.50', ago(3600)='1h', ago(0)='0s'; the default Intl locale is en-US and an explicit ar-SA request yields Arabic-Indic digits. generated_at is an ISO string with an explicit offset and timestamps are stored and ordered as numbers, so locale cannot affect ordering. Residual P3 unchanged: num()/clockOf() pass undefined as the locale, so digits follow the host locale rather than the Arabic UI.",
+    "output": "UTC clock=7:06 AM; Riyadh clock=10:06 AM; zero/bad/iso-display=''; num_1234=1,234 num_1234567=1.235M money=$3.50 ago=1h ago_0=0s; intl_default=en-US; ar_SA=Arabic-Indic digits; desktop diff empty",
+    "carried_from": "5686206 (packages/desktop/ byte-identical)"
+   },
+   "confidence": "high"
+  }
+ ]
+}

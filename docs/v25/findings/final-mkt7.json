@@ -1,0 +1,99 @@
+{
+  "audit_id": "v25-2026-12-12",
+  "auditor": "marketplace",
+  "commit": "8205c33",
+  "domain": "MKT",
+  "findings": [
+    {
+      "question_id": "MKT-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "README cold-start is exact and the documented dry run exits 0 at HEAD without writing",
+      "evidence": {
+        "kind": "command",
+        "detail": "Verified at 8205c33 (docs head; the code tree is identical to a51475f, git diff a51475f..8205c33 touches only README.md and docs/*). README.md:64-115 states prerequisites (Hermes Agent >=0.21.4, CPython with PyYAML, optional Desktop/Node, recommended Git) and a complete clone -> venv -> pip install pyyaml -> --dry-run -> install -> --verify sequence for Windows (py -3, .venv/Scripts/python) and macOS/Linux (python3), with docs/QUICKSTART.md linked at README.md:61. No author-specific path appears: a tracked-file grep for the owner's personal handle outside the public MAHDI-AQ organisation returns nothing, and the only home strings are example/fixture values. Re-running the documented dry run at HEAD against a throwaway --hermes-home printed the four would-copy targets (plugin, desktop, both skills), the config enable line, 'Dry run - nothing was written' and the /swarm next steps; rc=0 and the target home was absent afterwards. The docs consistency job at f3ce174 (same README) also passed. Residual: checklist row 3 (clean-profile cold install) stays UNVERIFIED because no fresh OS profile or VM was used.",
+        "command": "python scripts/install.py --hermes-home <scratch>/mkt7-home --dry-run; echo rc=$?; ls -d <scratch>/mkt7-home",
+        "output": "four would-copy targets + config enable; 'Dry run - nothing was written' with /swarm/QUICKSTART next steps; rc=0; target home absent afterwards"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "MIT licence and the local-only privacy, telemetry and retention disclosures match the shipped code",
+      "evidence": {
+        "kind": "command",
+        "detail": "LICENSE is MIT ('Copyright (c) 2026 Hermes Swarm Contributors') and packages/plugin/plugin.yaml:5 declares license: MIT. PRIVACY.md:42-53 opens with 'By default: nothing from this plugin', rules out analytics/metrics/traces/error reports, attributes model-provider traffic to Hermes Agent rather than the plugin, and notes the dashboard API/WS is gateway-local. PRIVACY.md:55-62 states retention_days default 14 and 0 = keep forever, matching plugin.yaml:145-149. No runtime module imports requests, httpx or aiohttp (grep over packages/plugin excluding tests: zero hits). The only outbound-shaped call is the loopback CDP cleanup at packages/plugin/_hooks/db_queries.py:886-916, which GETs http://127.0.0.1:<port>/json/version and /json/list with a 0.5 s timeout to close tabs a scope opened; all other 127.0.0.1 hits are WS host attestation or guard classifiers. Residual: PRIVACY.md does not name that loopback CDP tab cleanup (zero hits for 127.0.0.1/localhost/CDP/loopback), so the section is accurate in effect but incomplete in detail.",
+        "command": "grep -rnE '^(import|from) (requests|httpx|aiohttp)' packages/plugin --include='*.py' | grep -v /tests/; grep -rn 'urlopen|127\\.0\\.0\\.1' packages/plugin --include='*.py' | grep -v /tests/; grep -n -i 'network|leaves the machine|retention' PRIVACY.md; sed -n '143,152p' packages/plugin/plugin.yaml",
+        "output": "no requests/httpx/aiohttp runtime imports; only 127.0.0.1 CDP cleanup (db_queries.py:886-916); retention_days default 14 in plugin.yaml matches PRIVACY.md:55-62"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Tracked tree at HEAD has no secrets, personal data or owner paths; every match is a synthetic fixture",
+      "evidence": {
+        "kind": "command",
+        "detail": "Tracked-file scan at 8205c33, including the three docs/consultation files added at that commit (2,244 lines): a grep for the owner's personal handle outside the public MAHDI-AQ organisation returns nothing. Home-path matches are only synthetic values: C:/Users/example, C:/Users/user, C:/Users/<name>, C:/Users/<user>, the v25probe test fixture, and /home/x or the lab-only /home/hermes placeholder. No .env, .pem, .key, .p12, .pfx, .jks, .keystore, .log, .db, .pyc or .sqlite file is tracked. Token-shaped matches are truncated redaction fixtures (sk-sec...1234, sk-liv...5678, sk-QWE...7890, sk-liv...STUV, ghp_AB...2345, AKIAIO...MPLE, xoxb-1...ghij) used by guard, API and red-team tests. Emails are only example/local values (test@example.com, v23@test.local, t@t.local, 127.0.0.1@evil.example). RFC1918 peers 10.1.2.3/10.9.9.9/10.5.5.5 appear only as synthetic replay fixtures in one test file; there are no DESKTOP-/LAPTOP- hostnames and no public IPv4 addresses in docs. Zero image, video or archive assets are tracked. Residual: checklist row 24's own sentence quotes the C:/Users/<name> pattern it describes, a cosmetic self-reference, not a leak.",
+        "command": "git grep -nIi 'mahdi' -- . | grep -v MAHDI-AQ; git grep -nIoE 'C:[\\\\/]Users[\\\\/][A-Za-z0-9_.<>-]+' -- . | sort -u; git ls-files | grep -iE '\\.(env|pem|key|p12|pfx|jks|keystore|log|db|pyc|sqlite)$'; git grep -nIE 'sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'",
+        "output": "no owner handle outside MAHDI-AQ; home paths are example/user/<name>/<user>/v25probe only; sensitive-file list empty; token matches are truncated fixtures; 0 images; only example/local emails; no hostnames or public IPs"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "CI run 48882721600 is green on all five jobs and covers the unchanged code tree at HEAD",
+      "evidence": {
+        "kind": "command",
+        "detail": "Live GitHub REST read at audit time: run 48882721600 has head_sha 25d931e, status completed, conclusion success, and all five jobs success - windows-latest (17 steps), ubuntu-latest (17), macos-latest (17), host doctor (14) and docs consistency (8). Per-job steps cover 'Install into a throwaway HERMES_HOME and verify', the plugin test suite, desktop SSR and bundle build on each OS, plus a host-doctor job that runs hermes plugins doctor on the installed tree and rejects a broken manifest. The code tree is unchanged from the green a51475f run: `git diff --stat a51475f..8205c33` touches only README.md and docs/*, no packages/ or scripts/ file. Run 48884622498 at f3ce174 shows the docs consistency job success and its four OS jobs cancelled when the newer push superseded it; run 48884764497 at 8205c33 was still in progress at audit time. Residual: no completed five-job run exists yet at HEAD 8205c33 (docs-only commit); the cited green run is the last completed one on an identical code tree.",
+        "command": "GET /repos/MAHDI-AQ/hermes-swarm/actions/runs?per_page=6; GET .../runs/48882721600/jobs; GET .../runs/48884622498/jobs; git diff --stat a51475f..HEAD",
+        "output": "48882721600 @25d931e: 5/5 jobs success; 48884622498 @f3ce174: docs job success, 4 OS jobs cancelled; 48884764497 @8205c33: in_progress; a51475f..8205c33 diff = README.md + docs/* only"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Support matrix, checklist and ledger now agree on WSL2, both live scenarios and the locked-file upgrade",
+      "evidence": {
+        "kind": "command",
+        "detail": "Verified at 8205c33 (matrix alignment landed at f3ce174). (1) Tier consistency: docs/SUPPORT-MATRIX.md:42 lists macOS/Linux/WSL2 under Supported and states the WSL2 lab ran install, --verify, doctor and one model-backed swarm; :43 Best effort no longer mentions WSL2; :60 says WSL2 'Tested (live lab)' with install, --verify 153 files, doctor 9 tools/18 hooks, the 18,229-byte Snake game and Chromium QA 18/19, plus 'One scenario only'. All three now agree. (2) Scenario consistency: :117 '/swarm <goal> opens a scope' is 'Verified (live lab)' and :118 'Software task with parallel workers, QA, and merge' is 'Verified (one live scenario)'; both match docs/MARKETPLACE-CHECKLIST.md:55 (row 36, PASS one live software scenario) and the live-lab report. (3) Locked-file consistency: :123 is 'Verified' because packages/plugin/tests/test_v25_install_matrix.py:497-536 opens a real handle on board_state.py, asserts exit 3 (PARTIAL_LOCKED), byte-identical siblings, an updated receipt and a failing --verify; the test is skipped only on non-Windows and the Windows CI job at a51475f passed, matching checklist:53 (row 34). (4) Ledger: audit-ledger.md:23 stores 'a51475f (code) / 25d931e (docs head); CI run 48882721600 at 25d931e green on all five jobs', and the API confirms that run is 5/5 green. (5) Version/changelog/release: 24.0.0 is lockstep across plugin.yaml:2, both SKILL.md:4, .hermes-package.json:4 and the built plugin.js; CHANGELOG.md starts with a 24.0.0 entry and has no v25 entry; the matrix's '24.0.0 is not published' claim holds (API releases count 0, newest tag v21.0.0). (6) Reproducing the docs-consistency job's lockstep/count/link logic locally at HEAD returned 0 problems, and a link scan over all 52 tracked markdown files returned 0 broken targets. Residuals, all P3 documentation lag rather than false status claims: the ledger's 'docs head' label is two docs-only commits behind HEAD (25d931e vs 8205c33); the matrix never names the lab's Hermes Agent 1.0.1 (only live-lab-report.md:4 does, while the Host table lists 1.0.0); docs/v25/plan.md:41 still carries its plan-time 'only simulated' rationale for the locked upgrade; and ledger:102 keeps the final-mkt6 FAIL text plus '(fixing now)' until this gate's PASS is applied.",
+        "command": "sed -n '42p;43p;60p;117p;118p;123p' docs/SUPPORT-MATRIX.md; sed -n '53p;55p' docs/MARKETPLACE-CHECKLIST.md; sed -n '23p;102p' docs/v25/audit-ledger.md; sed -n '497,536p' packages/plugin/tests/test_v25_install_matrix.py; GET /repos/MAHDI-AQ/hermes-swarm/releases and /tags; git grep -nIiE 'WSL2.*(best effort|unverified)|No live multi-agent run|only simulated' -- docs README.md",
+        "output": "tier :42/:43/:60 agree WSL2 supported + one live-lab scenario; scenarios :117/:118 Verified, matching checklist rows 34/36; :123 Verified with real-handle test; releases 0, newest tag v21.0.0; lockstep/link checks 0 problems"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "The documented contributor setup collects the suite on the exact CI dependency set and counts match the matrix",
+      "evidence": {
+        "kind": "command",
+        "detail": "CONTRIBUTING.md:20-38 documents the uv venv with --python 3.11 and exactly the dependency set CI installs (pytest pyyaml fastapi httpx ruamel.yaml jsonschema), plus test/build/install commands, architecture links and the no-core-edit invariant; it also warns that a pyyaml-only venv stops with eight ModuleNotFoundError before any test runs. The docs-consistency job at f3ce174 installs that same set and runs `pytest packages/plugin/tests --collect-only -q` green on the tree whose code is identical to HEAD. The full suite was 953 passed / 4 skipped with 957 collected at 25d931e, and docs/SUPPORT-MATRIX.md:11-12 records the same 957 plus the CI splits (Windows 949+8, macOS/Linux 941+16). Re-running the job's lockstep/count/link assertions locally at HEAD returned 0 problems, and a link scan over all 52 tracked markdown files found 0 broken targets. Residual: no fresh-clone collection was measured in this pass; collection is proven by the CI job rather than a new local venv, and PyYAML 6.0.4 vs the recorded 6.0.3 remains cosmetic patch drift.",
+        "command": "sed -n '18,42p' CONTRIBUTING.md; CI docs job: python -m pytest packages/plugin/tests --collect-only -q; local reproduction of the lockstep/count/link script + markdown link scan",
+        "output": "documented set == CI set; docs job collect-only success at f3ce174; 957 collected / 953 passed / 4 skipped recorded in matrix; 0 lockstep problems; 52 md files, 0 broken links"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-07",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Issue/PR templates, code of conduct and the disabled-advisory disclosure are present, parse and are accurate",
+      "evidence": {
+        "kind": "command",
+        "detail": "Tracked and parsing: .github/ISSUE_TEMPLATE/bug_report.yml and feature_request.yml (keys name/description/title/labels/body), config.yml (blank_issues_enabled, contact_links), .github/PULL_REQUEST_TEMPLATE.md, CODE_OF_CONDUCT.md and SECURITY.md; yaml.safe_load succeeds on all three forms. SECURITY.md documents supported versions, no bounty, no guaranteed response and the public-issue fallback, matching README.md:214-216. A live GitHub GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting returns {\"enabled\": false}, so checklist row 17's 'PASS (disabled, documented)' is accurate. Residual: private advisory reporting stays disabled and there is no monitored project email address.",
+        "command": "yaml.safe_load over .github/ISSUE_TEMPLATE/*.yml; ls .github/PULL_REQUEST_TEMPLATE.md CODE_OF_CONDUCT.md SECURITY.md; GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting",
+        "output": "all three YAML forms parse; PR template, CoC and SECURITY present; advisory endpoint returns {\"enabled\": false}"
+      },
+      "confidence": "high"
+    }
+  ]
+}

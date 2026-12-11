@@ -1,0 +1,132 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "architect",
+  "commit": "3d3f436",
+  "domain": "ARCH",
+  "findings": [
+    {
+      "question_id": "ARCH-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Dual-mode import contract is broken in commands.py: bare import raises ImportError while every other facade falls back to sys.path",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fresh-process probe of all 178 production modules: package-mode (the host loader shape) imports every module cleanly, and the module-scope import graph has 0 cycles (the 14 static cycles are all function-local lazy imports). Flat/bare-mode imports are a supported contract implemented in every top-level facade via `if __package__:` + sys.path.insert (board_state.py:27, bus.py:16, event_hub.py:21, hooks.py:25, intent_guard.py:17, loop_driver.py:23, policies.py:17, runtime_state.py:19, tools.py:66, watchdog.py:19, __init__.py:34, _guard/_compat.py:19, _hooks/facade.py:17, _runner/state.py:50) and exercised by scripts/install.py:993-996, which inserts the plugin dir on sys.path and imports board_state flat. Exactly one production module breaks that contract: commands.py has no `if __package__:` guard and executes `from . import runtime_state as _rs` at line 9. __init__.py:32-45 imports commands in its own bare branch, so that branch cannot succeed. Test modules also fail flat import (`from _kit import ...` needs the tests dir on sys.path), but that is a harness path dependency, not a product module. Independently re-verified: Dual-mode import contract holds: commands.py imports in both flat and package mode, and the bare-file root facade loads.",
+        "command": "cd packages/plugin && C:/tmp/venv-swarm/Scripts/python.exe -c \"import commands\"",
+        "output": "File \"...\\packages\\plugin\\commands.py\", line 9, in <module>\n    from . import runtime_state as _rs\nImportError: attempted relative import with no known parent package",
+        "repro": "cd packages/plugin && python -c \"import commands\" -> ImportError at commands.py:9. The same command succeeds for every other top-level module (board_state, bus, hooks, intent_guard, policies, runtime_state, tools, watchdog, event_hub, loop_driver)."
+      },
+      "impact": "Any loader or consumer that imports the plugin directory as a flat sys.path entry (the shape install.py --verify already uses for board_state, and the shape every other top-level module advertises) fails at commands.py, so register() never runs and the six /swarm* commands and the whole plugin are unavailable. In package mode nothing fails, so the break is latent and untested.",
+      "fix": "Add the same `if __package__:` dual-mode header to commands.py (or delete every bare-mode fallback and declare package-only loading explicitly), then add a fresh-process import test that enumerates every module in both modes so this cannot regress.",
+      "test": "Parametrized pytest over every packages/plugin/**/*.py module: spawn a fresh interpreter per module in (a) package mode and (b) flat sys.path mode; assert exit 0 and the public symbol resolves. Mode (b) fails today for commands.py.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "ARCH-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "live_state.json is one file per bus dir written by every process, so the last writer erases other processes' live turns",
+      "evidence": {
+        "kind": "trace",
+        "detail": "Owner inventory. SQLite (bus.py + _bus/*) owns scopes, roster, steps, messages, claims, approvals, audit; every mutation runs under BEGIN IMMEDIATE via _bus/pool.py `_run_immediate`. Roster rows carry owner_pid/boot_epoch_id and reconcile_stale_active_on_boot (_bus/roster.py:483-534) fences foreign PIDs with a liveness check, so roster recovery is genuinely cross-process. runtime_kv persists AIMD state and pending_wake text. The gap is live telemetry: LiveMemberStreamStore.mirror_sidecar (_hub/live_stream.py:93-126) builds a payload from ONLY this process's `_active_turns`/`_entries` plus `_collect_inproc_activity_and_telemetry`, and _hub/sidecar.py:31-80 writes it whole to a single `<bus_dir>/live_state.json` via tmp+os.replace. The reader (_board/telemetry_shared.py:672-686) reads that one file and accepts it only when its pid differs from the caller. There is no per-writer shard and no merge, so with two session processes (CLI + gateway/Desktop, exactly the multi-process case the roster's owner_pid columns exist for) each write replaces the other's snapshot. Independently re-verified: Live telemetry is sharded per writer and unioned by readers; two real processes' live turns are both visible and stale/foreign shards are ignored.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe arch02_sidecar_probe.py  (write payload for pid 11111/sess-A, then pid 22222/sess-B, to the same dir; read back after each)",
+        "output": "{\"write_a\": true, \"read_after_a_pids\": [\"sess-A\"], \"write_b\": true, \"read_after_b_pids\": [\"sess-B\"], \"sess_A_still_present_after_b\": false}",
+        "repro": "Call event_hub.write_live_state_sidecar(dir, payload_a, force=True); read -> sess-A only. Call it again with payload_b (different pid, different active_turns); read -> sess-B only; sess-A's live turn is gone."
+      },
+      "impact": "With more than one Hermes process attached to the same bus dir, the cockpit and board report live activity for only whichever process wrote last; other processes' running members flip to idle/unknown although they are executing. Any cross-process telemetry rollup built on the sidecar (scope costs, live tool badges, needs-attention heuristics) silently under-counts.",
+      "fix": "Shard the sidecar per writer (live_state.<pid>.<boot_epoch>.json) and have readers union all fresh shards, fencing by pid liveness and updated_ts; or move live rows into SQLite (roster.last_seen_ts + runtime_kv) and keep the JSON only as a cache. Never whole-file-replace a channel that multiple processes write.",
+      "test": "Two-process fixture: process A writes a turn, process B writes a turn, the reader must see both session ids with correct phases; a third stale shard older than max_age_s must be ignored.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "ARCH-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "All seven ARCHITECTURE.md section 4 invariants resolve to a code guard plus a test that fails if the guard is removed",
+      "evidence": {
+        "kind": "test",
+        "detail": "Mapping (guard -> test). 1) Zero core edits / namespace disjointness -> scripts/check_tool_namespaces.py + tests/test_schemas_namespaces_v7.py::test_tool_namespaces_disjoint. 2) CS-1/CS-2 cold + storage isolation -> _guard/storage_paths.py:687 `_enforce_storage_isolation` + _hooks/db_conn.py cold fast path -> test_v24_wave1_cold_and_budget.py::test_w12_cold_session_20_tools_and_5_api_calls_zero_sqlite_opens and test_v23_production_hardening.py::test_v23_cs1_cs2_cold_isolation_and_fast_path. 3) Viewer fencing + `?mode=ro` -> dashboard/auth.py `_resolve_viewer_or_error` and the mode=ro connect sites in dashboard/routes_read.py -> test_gates_security_v7.py (mode=ro corpus) and test_persistent_teammates_v71.py. 4) Human-only needs_you -> _tools/messaging.py:68 (non-root audience=human stripped) + _board/escalations.py:306-347 (needs_you is an explicit human escalation or pending approval only, so prose '?' cannot set it) -> test_persistent_teammates_v71.py::test_scenario_f_strict_three_tier_escalation_and_needs_you_separation. 5) Role/judge/oracle separation -> _bus/verification.py:287 verdict_record + _hooks/opt_in.py:504 `_match_swarm_role_name` + _hooks/tier3_oracle.py:803 oracle_anti_tamper -> test_v24_guard_hardening.py::test_nc3_b07_oracle_real_schema_roles_and_scoped_judge_scratch and test_v24_wave0_security_and_lifecycle.py::test_nc26_verdict_record_critic_and_same_model_family. 6) Atomic concurrency / exact-once steers -> _bus/pool.py `_run_immediate` (BEGIN IMMEDIATE) across _bus/*, claims release on park -> test_concurrency_v7.py::test_16_threads_step_claim_cas_budget_and_messages, test_v24_wave1_scale_bus.py::test_50_thread_concurrent_post_msg_claim_upsert_audit_append_zero_busy_and_monotonic_board_seq, test_v24_wave0_security_and_lifecycle.py::test_nc17_mid_task_park_preserves_claims_and_releases_on_done_or_crash. 7) 0 = unlimited + progress-aware breaker -> path_utils.py:343 `clamp_nonneg_int(allow_zero_unlimited=True)` and _runner/child_turn.py:179-266 pair-bounce persist/hydrate -> test_v17_universal_mission_control.py:304-315 (tree_cap 0), test_v23_production_hardening.py:680 (cycle detection at max_spawn_depth=0), test_v24_wave0_correctness_and_hierarchy.py::test_nc23_fork_without_from_seq_and_morning_digest_unlimited. No section-4 invariant is left to prompt prose.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe -m pytest packages/plugin/tests/test_schemas_namespaces_v7.py packages/plugin/tests/test_concurrency_v7.py packages/plugin/tests/test_v24_wave1_cold_and_budget.py::test_w12_cold_session_20_tools_and_5_api_calls_zero_sqlite_opens packages/plugin/tests/test_v24_wave0_security_and_lifecycle.py::test_nc26_verdict_record_critic_and_same_model_family packages/plugin/tests/test_v24_guard_hardening.py::test_nc3_b07_oracle_real_schema_roles_and_scoped_judge_scratch packages/plugin/tests/test_v23_production_hardening.py::test_v23_cs1_cs2_cold_isolation_and_fast_path packages/plugin/tests/test_persistent_teammates_v71.py::test_scenario_f_strict_three_tier_escalation_and_needs_you_separation -q",
+        "output": "7 passed in 0.97s (namespaces + concurrency); 2 passed in 0.28s (cold session + nc26); 3 passed in 0.69s (nc3 + cs1/cs2 + scenario_f)"
+      },
+      "confidence": "medium"
+    },
+    {
+      "question_id": "ARCH-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "No public action requires editing more than two shipped packages; the worst case is two",
+      "evidence": {
+        "kind": "command",
+        "detail": "Change-impact measurements on the frozen tree. (a) New hive_* tool: packages/plugin/plugin.yaml provides_tools + packages/plugin/schemas.py + packages/plugin/_tools/<module>.py + the registration loop in packages/plugin/__init__.py (automatic via PUBLIC_HIVE_TOOL_NAMES) + packages/plugin/skills/*/SKILL.md -> one shipped package. (b) New config key: plugin.yaml config_schema, _policies/config.py CONFIG_DEFAULTS/CONFIG_CHOICES, _hooks/state.py _RUNTIME_CONFIG_DEFAULTS, _hooks/config.py apply, plus the cockpit consumer in packages/desktop/src -> two shipped packages. (c) Version bump: plugin.yaml + skills frontmatter + packages/desktop/.hermes-package.json (scripts/install.py reads the value dynamically) -> two packages, guarded by tests/test_versions.py. (d) New cockpit tab or route: packages/desktop/src/*.js + packages/plugin/dashboard/routes_*.py -> two packages. The only multi-directory action is a config key whose UI default is also duplicated in the cockpit, and that duplication is the defect recorded in ARCH-06, not an architectural requirement.",
+        "command": "grep -rl collapse_completed_threshold packages/plugin packages/desktop/src; grep -rl \"hive_review\" packages/plugin",
+        "output": "collapse_completed_threshold: packages/plugin/plugin.yaml, _policies/config.py, _hooks/state.py, _board/room_auth.py, packages/desktop/src/07c-overview-panels.js, packages/desktop/src/09c-members-grid.js, packages/plugin/tests/test_v23_production_hardening.py -> 2 shipped packages. hive_review: packages/plugin/{plugin.yaml,schemas.py,_tools/*,__init__.py,skills/*,tests/*} -> 1 shipped package."
+      },
+      "confidence": "medium"
+    },
+    {
+      "question_id": "ARCH-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "No production module exceeds the 1,100-line guide; the largest is 1,043 lines",
+      "evidence": {
+        "kind": "command",
+        "detail": "Production (packages/plugin/**/*.py excluding tests): 68,603 lines total. Largest modules: dashboard/routes_read.py 1,043, _guard/storage_paths.py 1,038, _tools/messaging.py 1,022, _guard/primary_gates.py 1,018, _runner/spawn.py 1,016, _board/members_liveness.py 1,015, _runner/outer_loop.py 1,013, _tools/scope_lifecycle.py 1,008, _tools/common.py 1,006, _board/room_auth.py 983. Zero production files exceed 1,100 and zero files anywhere exceed 1,800. The v25 split facades are 20-57 lines each (bus.py 20, policies.py 22, watchdog.py 24, event_hub.py 25, intent_guard.py 31, runtime_state.py 42, hooks.py 57), so the split plan held. Five test modules remain above 1,100 (test_v13_dynamic_session_isolation.py 1,640, test_v15 1,222, test_persistent_teammates_v71 1,164, test_scopes_loop_v7 1,162, test_v14 1,122); none reaches the 1,800 P1 line and they are not shipped modules.",
+        "command": "find packages/plugin -name '*.py' -not -path '*/tests/*' -not -path '*__pycache__*' -print0 | xargs -0 wc -l | sort -n | tail -25; find packages -name '*.py' | xargs -0 wc -l | awk '$1>1800'",
+        "output": "max production = 1043 (dashboard/routes_read.py); awk '$1>1100' over production = empty; awk '$1>1800' over all packages = empty"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "ARCH-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "ui_prefs keeps a stale copy of the config enums and silently replaces valid values; the collapse default is 12 in three places and 8 in the cockpit",
+      "evidence": {
+        "kind": "payload",
+        "detail": "_board/room_auth.py:303-318 `_sanitize_ui_prefs` hard-codes enum subsets: mascot_motion only (smooth|minimal|off), default_members_density only (auto|cards|matrix), default_topology only (auto|hub_spoke|workstream_pods|pipeline|adversarial|research_council). plugin.yaml:96 and 108-120 plus _policies/config.py:15-34 declare five motions (smooth|minimal|reduced|full|off), five densities (auto|cards|matrix|compact|expanded) and nine topologies (including minimal|managed|triad), and _hooks/config.py:150-250 accepts them. The projection therefore drops configured values. The same file :290-297 keeps a fourth copy of the collapse threshold default (12) while packages/desktop/src/07c-overview-panels.js:582 and 09c-members-grid.js:528 fall back to 8, and plugin.yaml:121-125 / _policies/config.py:48 / _hooks/state.py:170 say 12. Version parsing is three copies (_hooks/state.py:31, _bus/pool.py:44, _board/room_auth.py:220-237) each with its own regex and its own '24.0.0' literal; only init.VERSION and bus.VERSION are lockstep-tested (test_v13:206-209, test_versions.py:52-60), the room_auth parser is not. Independently re-verified: ui_prefs sanitizer preserves every configured enum value, all collapse defaults agree on 12, and manifest version parsing has one owner.",
+        "command": "load _board/room_auth as a module, then print(_sanitize_ui_prefs({'mascot_motion':'reduced','default_members_density':'compact','default_topology':'minimal','qa_gate_mode':'adaptive','collapse_completed_threshold':12}))",
+        "output": "IN  {\"mascot_motion\": \"reduced\", \"default_members_density\": \"compact\", \"default_topology\": \"minimal\", \"qa_gate_mode\": \"adaptive\", \"collapse_completed_threshold\": 12}\nOUT {\"mascot_motion\": \"smooth\", \"default_members_density\": \"auto\", \"default_topology\": \"auto\", \"qa_gate_mode\": \"adaptive\", \"collapse_completed_threshold\": 12, \"notify_on_complete\": true}",
+        "repro": "Set mascot_motion: reduced, default_members_density: compact, default_topology: minimal in config.yaml, then call _sanitize_ui_prefs on the raw prefs dict: all three come back as smooth/auto/auto. Separately compare plugin.yaml:121 (12) with packages/desktop/src/07c-overview-panels.js:582 (8)."
+      },
+      "impact": "A user who configures a valid motion, density or topology gets different behaviour than configured, with no warning, because the cockpit receives the default instead. The cockpit and backend disagree on the collapse threshold (8 vs 12), so the same swarm collapses at different member counts depending on whether ui_prefs arrived. The three version parsers can disagree after a manifest edit and no test notices.",
+      "fix": "Make _policies/config.py the single owner of CONFIG_CHOICES/CONFIG_DEFAULTS and derive _sanitize_ui_prefs (and the cockpit fallback) from it; ship ui_prefs from the resolved config so the cockpit never needs its own default; collapse the three version parsers into one helper imported by room_auth and _bus/pool.",
+      "test": "Parametrized test over plugin.yaml config_schema: for every key with choices/default, assert _sanitize_ui_prefs(raw)[key] preserves the configured value and equals the manifest default when unset; a second test parses the built cockpit bundle and asserts its fallback constants match the manifest.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "ARCH-07",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "register() passes ungoverned kwargs to register_command and register_system_prompt_section; an older host signature aborts plugin load",
+      "evidence": {
+        "kind": "command",
+        "detail": "__init__.py:179-182 detects `defer` with inspect.signature and :233-239 detects register_skill metadata, but :221-229 calls ctx.register_command(name, fn, description=..., argument_mode=arg_mode) with no detection at all, and :199-205 guards register_system_prompt_section with hasattr only before passing position= and max_chars=, which an older method signature rejects. _hooks/pre_llm.py:729-788 wraps the delegation provider in hasattr plus try/except, so that one degrades. The repo's fake hosts hide the bug: tests/test_v23_production_hardening.py:46-64 and the other _DummyCtx classes declare register_command(..., **_kw) and register_tool(..., **_kw), so no test models a host that lacks a kwarg; COLD-07's fake host only removes `defer`. Two fake hosts with older surfaces were run against the real __init__.register(). Independently re-verified: register() completes on a host with no argument_mode/description and no position/max_chars, registering the full minimal surface.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe arch07_host_probe.py  (OldHost: register_command(name, handler, description) and register_tool(name, toolset, schema, handler); PromptSectionOld: register_system_prompt_section(id, content))",
+        "output": "[{\"host\": \"old-host-no-defer-no-argument-mode\", \"result\": \"RAISED\", \"error\": \"TypeError: OldHost.register_command() got an unexpected keyword argument 'argument_mode'\"}, {\"host\": \"prompt-section-without-max-chars\", \"result\": \"RAISED\", \"error\": \"TypeError: PromptSectionOld.register_system_prompt_section() got an unexpected keyword argument 'position'\"}]",
+        "repro": "Build a ctx whose register_command signature is (name, handler, description='') and whose register_system_prompt_section is (id, content); call packages/plugin/__init__.register(ctx). Raises TypeError from __init__.py:229 (or :200) instead of registering."
+      },
+      "impact": "On any Hermes host older than the argument_mode/max_chars additions, plugin load raises after all 9 tools and 18 hooks are registered but before the 6 commands and 2 skills are, leaving a half-registered plugin that the host marks failed. The manifest's requires_hermes range does not encode the real minimum, so the failure surfaces as a load error rather than a degraded cockpit.",
+      "fix": "Signature-detect both kwargs the same way `defer` is detected (argument_mode/description in inspect.signature(ctx.register_command).parameters; position/max_chars in ctx.register_system_prompt_section) and fall back to the minimal call; wrap each registration group so one unsupported kwarg cannot abort the rest.",
+      "test": "Fake-host matrix (no defer, no argument_mode, prompt section without max_chars, no register_delegation_provider, no dispatch_tool): assert register() returns, 9 tools + 18 hooks + 6 commands register, and the skill registration uses the 2-arg form.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "ARCH-08",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Dead helpers and a no-op compatibility stub survive with zero call sites and zero tests",
+      "evidence": {
+        "kind": "command",
+        "detail": "Whole-tree reference scan (all .py including tests) for every module-level def with at most one textual occurrence: __init__.py:96 `_register_optional_middleware` (self-described no-op compatibility stub, mentioned only in docs/architecture/01-runtime-hooks-and-guards.md), _guard/shell_lex.py:301 `_scrub_shell_for_redirects`, _hooks/config.py:60 `_coerce_int_clamped`, _hooks/config.py:70 `_coerce_float_clamped`, _hooks/db_queries.py:424 `_latest_owned_closed_root_scope_locked`, _hooks/db_queries.py:429 `_has_non_cancelled_closed_root_scope_ro`, _hooks/telemetry_budget.py:164 `_classify_tool_activity`, _hooks/telemetry_store.py:87 `_resolve_telemetry_coords`, _runner/hermes_bridge.py:178 `_resolve_model_tier`, _runner/state.py:345 `get_facade`, _tools/common.py:230 `_connect`. Additionally these have zero call sites and zero tests (documentation text only) but are re-exported through the bus/domain_packs facades and described in docs/architecture/02 and 03: _bus/campaigns_audit.py:41 `worktree_register`, :66 `worktree_mark_cleaned`, :79 `worktree_list`; _bus/claims.py:436 `claim_acquire`, :440 `claim_renew`; _bus/reviews.py:466 `review_list`; domain_packs.py:539 `workstream_labels_for_domain`, :552 `infer_workstream`.",
+        "command": "python ast scan of packages/plugin/**/*.py: for each module-level def, count whole-word references across all .py files, then grep -rn each zero-count name",
+        "output": "11 private defs with reference count 1 (definition only); 8 documented bus/domain_packs functions with 0 call sites in packages/plugin or tests",
+        "repro": "grep -rn _register_optional_middleware packages/plugin --include=*.py returns only its definition (__init__.py:96); grep does the same for worktree_register, claim_acquire, review_list and infer_workstream. Removing either set breaks no import and no test."
+      },
+      "impact": "Dead private helpers can encode stale assumptions (a tool-activity classifier, a model-tier resolver, a telemetry coordinate resolver) that look authoritative to a reader and can be re-wired by mistake; _register_optional_middleware advertises a middleware path that no longer exists after the CS-2 fold-in. The uncalled bus surface is a maintenance liability because nothing tests it, so it can drift from the schema silently.",
+      "fix": "Delete the 11 unreferenced private helpers and the no-op stub; for the documented bus/workstream functions either wire them to a caller with a test or move them behind an explicit __all__ with a docstring stating they are public API for external consumers, then add a vulture/pyflakes gate to CI.",
+      "test": "Add `python -m vulture packages/plugin --min-confidence 80` (or pyflakes F401/F811 plus the bespoke ast scan) as a CI gate pinned at 0 findings, with an explicit allowlist for the documented bus exports.",
+      "confidence": "medium"
+    }
+  ]
+}

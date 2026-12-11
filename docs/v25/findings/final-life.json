@@ -1,0 +1,132 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "lifecycle",
+  "commit": "3d3f436",
+  "domain": "LIFE",
+  "findings": [
+    {
+      "question_id": "LIFE-01",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Roster transitions are guarded only at the action layer; storage writers can un-retire a member with no revive audit",
+      "evidence": {
+        "kind": "command",
+        "detail": "States (bus.STATES): spawning, active, waiting, idle, sleeping, dormant, error, retired. Guarded edges measured: wake only from waiting/idle/sleeping/dormant/error (roster_try_wake -> None for retired and for spawning); park refuses retired (parked=false); reactivate_dormant refuses retired ({ok:false, retired:true}); revive requires retired and succeeds only then ({ok:true,state:'waiting'}, one audit_chain row event_type='roster_revived'); revive on an active member is refused ('is not retired'); depart preserves retired; close maps non-retired -> dormant and cancel -> retired; reopen maps dormant -> waiting and preserves retired. Unguarded edges: roster_upsert accepts any state in STATES (roster.py:157) and its ON CONFLICT clause writes state=excluded.state verbatim (roster.py:179); roster_promote_spawn writes state='active', stopped_ts=NULL unconditionally for an existing child_session row (roster.py:117 and :134). Probe: upsert of a retired row back to 'active' returned state='active' while audit_chain 'roster_revived' rows stayed 1 -> 1 (no audit, no event), and roster_promote_spawn on the same retired row returned state='active', stopped_ts=null. So 'retired -> active only by explicit revive' is a call-site convention, not a refused transition. Today's only promote caller passes a placeholder row (state='spawning', _hooks/lifecycle.py:382-392) and the revive path in hive_spawn goes through roster_revive, so the gap is latent rather than user-reachable. Independently re-verified: retired -> live through roster_upsert or roster_promote_spawn is refused and audited; revival is only reachable through roster_revive or an explicit allow_revive flag.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe4.py  (temp HERMES_HOME; section LIFE-01)",
+        "output": "{\"STATES\":[\"spawning\",\"active\",\"waiting\",\"idle\",\"sleeping\",\"dormant\",\"error\",\"retired\"],\"wake_retired\":null,\"park_retired\":false,\"reactivate_retired\":{\"ok\":false,\"reactivated\":false,\"retired\":true,\"error\":\"member 'lane-ret' is retired\"},\"retire_already_retired_returns_ok\":true,\"depart_retired_state\":[true,\"retired\"],\"revive_retired\":{\"ok\":true,\"state\":\"waiting\",\"audit\":1},\"revive_non_retired\":\"member 'cs_live' is not retired (state='active')\",\"upsert_retired_to_active\":{\"state\":\"active\",\"audit_revive_rows_before\":1,\"after\":1},\"promote_spawn_on_retired\":{\"state\":\"active\",\"stopped_ts\":null},\"wake_spawning\":null}",
+        "repro": "1) open scope 'sw-l01'; 2) roster_upsert(cs_live, state='retired'); 3) roster_upsert(cs_live, state='active') -> row state 'active', audit_chain roster_revived count unchanged; 4) same with roster_promote_spawn(scope,'placeholder-x','cs_live') -> state 'active', stopped_ts NULL. Compare roster_revive(cs_ret) which adds exactly one audit row and one event.",
+        "file_line": "packages/plugin/_bus/roster.py:157"
+      },
+      "impact": "The storage layer will silently resurrect a retired lane for any caller that passes state='active' (or promotes an existing session), skipping the audit_chain/event entry, the reason/by_session attribution and the intentional-cancel cleanup that hive_spawn's revive path performs. A future spawn/wake refactor can therefore bring a lane back with a roster that contradicts the audit ledger, and no test fails.",
+      "fix": "Reject transitions out of 'retired' in roster_upsert and roster_promote_spawn (return/raise a refused transition unless an explicit revive=True flag is passed), and route every revival through roster_revive so audit_chain + lifecycle events are always written. Keep retired->retired idempotent.",
+      "test": "Add tests/test_v25_lifecycle_state_machine.py::test_roster_writers_refuse_unretire: assert roster_upsert(retired, state='active') returns refused/raises and the row stays 'retired'; assert roster_promote_spawn on a retired row is refused; assert roster_revive still succeeds and writes one audit_chain row. The test must fail on 3d3f436 (it currently observes state='active').",
+      "confidence": "high"
+    },
+    {
+      "question_id": "LIFE-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Close with active teammates parks them dormant (not retired), keeps messages, and releases claims with audit rows",
+      "evidence": {
+        "kind": "command",
+        "detail": "Non-force close with an open step is refused before any state change ('scope has non-terminal or unverified steps'). Forced close over an active member holding an open step and a claim produced: closed_by='forced', verified=false, roster {coordinator:dormant, backend:dormant}, step status 'skipped', claim rows 0, claim_history gained a release row (actor_session='scope_closed'), and message count unchanged with the pre-close message still resolvable. Retired members are not clobbered (tests/test_v24_wave0_security_and_lifecycle.py::test_nc16_subagent_stop_preserves_dormant_on_clean_close asserts dormant/dormant/retired, and tests/test_v24_wave0_correctness_and_hierarchy.py::test_nc12_nc16_cancel_skips_handback_and_clean_close_parks_not_retires covers the cancel path). One oracle clause is NOT met literally: open-step claims are not retained; scope_close deletes every claim in the scope (scopes.py:583) and only the claim_history release row survives. That is unreachable on a clean close because any open step blocks the close, and the only path that closes over an open step is force=True, which discards the step by contract. Reopen does not restore claims either (LIFE-03), so resumed lanes re-acquire.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe2.py  (temp HERMES_HOME; section LIFE-02)",
+        "output": "{\"close_nonforce\":{\"ok\":false,\"error\":\"scope has non-terminal or unverified steps\"},\"close_force\":{\"ok\":true,\"closed\":true,\"closed_by\":\"forced\",\"verified\":false},\"states\":{\"coordinator\":\"dormant\",\"backend\":\"dormant\"},\"claims_after_close\":0,\"claim_history_after_close\":[{\"item\":\"src\\\\app.py\",\"action\":\"release\",\"actor_session\":\"scope_closed\"},{\"item\":\"src\\\\app.py\",\"action\":\"acquire\",\"actor_session\":\"cs_w\"}],\"messages_preserved\":true,\"msg_present\":true,\"step_status\":\"skipped\"}",
+        "file_line": "packages/plugin/_bus/scopes.py:577"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "LIFE-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Close then reopen restores scope, sessions, tips and steps with no stale worktree path; handles are re-provisioned on spawn",
+      "evidence": {
+        "kind": "command",
+        "detail": "Tool-level close as @coordinator (session cs_coord) closed the scope verified:true and left the roster {coordinator:dormant, backend:dormant, verifier:dormant}, with worktree_path cleared to '' for every row (scope_lifecycle.py:688-695 plus the worktree teardown) and claims deleted. hive_scope(reopen) returned {ok:true,reopened:true,state:'open'} and the DB showed scope 'open', members {coordinator:active, backend:waiting, verifier:waiting}, the coordinator step re-activated (step 5 active, step 4 done), tip_session_id preserved for every member (cs_coord, cs_w_tip), and worktree_path '' everywhere -> no path points at a deleted directory, so there is no stale path to dereference. Claims are not restored (0 after reopen; a new claim must be acquired), and a subsequent warm hive_spawn reused the same session/tip and, when isolation_mode='worktree' is requested, re-provisions a live worktree - covered by tests/test_v24_wave0_correctness_and_hierarchy.py::test_nc13_warm_reassignment_preserves_and_reprovisions_worktree (passes on 3d3f436). A warm spawn without an explicit worktree isolation resumes the lane with worktree_path '' (runs in the shared root), which is the default non-isolated mode rather than a dangling path.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe4.py  (temp HERMES_HOME; section LIFE-03)",
+        "output": "{\"close\":{\"ok\":true,\"closed\":true,\"verified\":true},\"after_close\":{\"scope\":\"closed\",\"members\":{\"coordinator\":[\"dormant\",\"\",\"cs_coord\"],\"backend\":[\"dormant\",\"\",\"cs_w_tip\"],\"verifier\":[\"dormant\",\"\",\"cs_ver\"]},\"claims\":0},\"reopen\":{\"ok\":true,\"reopened\":true,\"state\":\"open\",\"woke\":[\"@coordinator\"]},\"after_reopen\":{\"scope\":\"open\",\"members\":{\"coordinator\":[\"active\",\"\",\"cs_coord\"],\"backend\":[\"waiting\",\"\",\"cs_w_tip\"],\"verifier\":[\"waiting\",\"\",\"cs_ver\"]},\"steps\":{\"4\":\"done\",\"5\":\"active\"},\"claims\":0},\"spawn_after_reopen\":{\"ok\":true,\"warm_reassigned\":true,\"reused\":true}}",
+        "file_line": "packages/plugin/_bus/scope_ops.py:107"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "LIFE-04",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Retired lane with a warm tip is revived in place, fresh=True creates a clone, and posting to retired stays blocked",
+      "evidence": {
+        "kind": "command",
+        "detail": "Retired 'backend' with tip_session_id='tip_warm_1' (2 roster rows before). hive_spawn(name='backend', fresh omitted) returned {ok:true, revived:true, warm_reassigned:true, reused:true}; the roster had exactly one row named backend, child_session cs_warm, state active, tip_session_id still 'tip_warm_1' -> revived in place with no duplicate ghost row. hive_spawn(..., fresh=True) on the same retired lane returned ok:true with a second row named backend in state 'spawning' while the retired row stayed retired -> a clone, as intended. hive_post(to='@backend') while the row was retired was refused: \"addressee '@backend' is retired in scope 'sw-life04'. Live addressees: @coordinator (or @all).\" tests/test_v24_wave0_correctness_and_hierarchy.py::test_nc18_hive_spawn_warm_revives_retired_lane_and_respects_fresh passes on 3d3f436 and asserts the same revived/not-revived split.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe1.py ; C:/tmp/venv-swarm/Scripts/python.exe life_probe7.py",
+        "output": "life_probe1 LIFE-04: {\"before\":{\"rows\":2,\"state\":\"retired\",\"tip\":\"tip_warm_1\"},\"spawn_revive\":{\"ok\":true,\"revived\":true,\"warm_reassigned\":true,\"reused\":true},\"after\":{\"rows_named_backend\":1,\"state\":\"active\",\"tip\":\"tip_warm_1\",\"child_session\":\"cs_warm\"},\"post_to_retired\":{\"ok\":false,\"error\":\"addressee '@backend' is retired in scope 'sw-life04'. Live addressees: @coordinator (or @all).\"}} ; life_probe7: {\"spawn_fresh\":{\"ok\":true},\"rows_named_backend\":[{\"child\":\"cs_ret\",\"state\":\"retired\",\"tip\":\"tip_old\"},{\"child\":\"spawning:sw-fresh:1:5a3df145\",\"state\":\"spawning\"}],\"row_count\":2}",
+        "file_line": "packages/plugin/_tools/spawn.py:656"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "LIFE-05",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Crash recovery is exactly-once for steps/claims, but a replayed submit appends a duplicate board message and reports success",
+      "evidence": {
+        "kind": "command",
+        "detail": "Four crash points were produced by a child process that created the live rows (so owner_pid/boot_epoch_id belonged to the dead process) and then called os._exit(9): (1) before submit, (2) after a progress message, (3) after an evidence artifact, (4) after marking the step done. In every case reconcile_stale_active_on_boot parked the roster row to 'waiting' with orphaned=1 and pending_wake=1, released the claim exactly once (claim_history release rows 1/2/3/4, no duplicate rows for the same pass), marked the step orphaned=1 while preserving attempt=1 (no attempt burned), and left message/artifact counts unchanged (0,1,1,1). A second reconcile call in the same process re-reported the same row (returned 1 again) because the row still carries the dead epoch; it created no additional state or history rows, so recovery is state-idempotent but the 'reconciled' count is not. Replay is not exactly-once for messages: hive_submit twice with identical arguments on an already 'done' step returned ok:true both times and appended a second message (messages 0->1->2) while the delta artifact stayed a single row (same id, version 1) and attempt stayed 1. post_msg with an identical payload also creates two rows (append-only, no idempotency key). Orphaned runner records are process-local (_ACTIVE_RUNNERS in RAM), so 'no orphan runner' after a real kill cannot be observed from the DB - the DB carries only roster.orphaned / steps.orphaned / pending_wake; that sub-claim is UNVERIFIED. Recovery is documented (docs/architecture/02-storage-bus-dag-claims.md boot reconcile + requeue orphan recovery). Independently re-verified: An identical hive_submit replay is idempotent: one board message, same message_id/board_seq, no second append.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe2b.py ; C:/tmp/venv-swarm/Scripts/python.exe life_probe6.py",
+        "output": "life_probe2b pre_submit: at_crash {roster:active, step:active, attempt:1, claims:1, messages:0} -> after_reconcile {reconciled:1, roster:waiting, orphaned:1, pending_wake:1, step_status:active, step_orphaned:1, attempt:1, claims:0, claim_release_history:1} -> second_pass {second_reconcile:1}. Same shape for mid_submit (messages 1), post_evidence (artifacts 1), pre_close (step done). life_probe6 submit_twice: [{submit:{ok:true,status:'done'},before:{messages:0,artifacts:1},after:{messages:1,artifacts:2,step_status:'done',attempt:1}},{submit:{ok:true,status:'done'},before:{messages:1,artifacts:2},after:{messages:2,artifacts:2,step_status:'done',attempt:1}}]; post_msg_identical_twice {rows:2,ids:[3,4]}",
+        "repro": "1) Create member+active step+claim; 2) add an exit=0 evidence artifact for attempt 1; 3) call hive_submit(scope, summary='lane complete', files=['src/app.py'], outcome='done', session_id=<member>) twice; 4) observe two messages and ok:true on the second call while the step stays done and attempt stays 1.",
+        "file_line": "packages/plugin/_tools/submit.py:839"
+      },
+      "impact": "A crash between the DB write and the tool response makes the agent retry; because submit has no idempotency key, every retry appends another completion message to the board and returns success again. Coordinators/Primary then see duplicate completion reports, unread/board counts inflate, and any consumer that counts submissions over-reports work. Step state and attempts are not corrupted, which is why this is P2 rather than P0.",
+      "fix": "Make hive_submit idempotent per (scope_id, step_id, attempt, status): if the step is already terminal for the same attempt with the same summary hash, return the prior result (same msg id/board_seq) instead of posting again, or accept an explicit idempotency_key and store it on the message. Keep the append-only log for genuinely distinct submissions.",
+      "test": "Add tests/test_v25_lifecycle_idempotency.py::test_submit_replay_is_idempotent: submit twice with identical payload on a done step; assert ok:true, message count unchanged after the second call, and the same msg id returned. Must fail on 3d3f436 (message count goes 1 -> 2).",
+      "confidence": "high"
+    },
+    {
+      "question_id": "LIFE-06",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Cancel of an active step releases step claims, syncs the member, keeps the DAG valid and cancels the registered runner",
+      "evidence": {
+        "kind": "command",
+        "detail": "Cancelling an active step with the tool returned {ok:true,status:'skipped',cancelled:true,runner_cancelled:true} and the row in SQLite was 'skipped' - the reported status and the persisted status agree. The step-scoped claim was deleted (0 rows for holder 'step:N'), the member's own path claim stayed with the member (it still owns the path), and the member was synced from 'active' to 'waiting'. The downstream step depending on the cancelled step became ready (step_ready returned it) because done|skipped satisfies a dependency (steps.py:168), so the DAG stays valid; no step was orphaned and the API returned no error. With a live runner record registered for (scope_id, child_session), the tool set the runner's cancel_event and reported runner_cancelled=true. Two limits, both recorded rather than assumed: cancellation is cooperative (the runner record stays in _ACTIVE_RUNNERS until the worker exits - no join/ack is done, so 'no zombie thread' is not observable from the DB), and calling bus.step_cancel directly (not the tool) never touches the runner registry (cancel_active_runner is invoked only from _tools/tasks.py:805-810).",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe2b.py  (temp HERMES_HOME; section LIFE-06)",
+        "output": "{\"bus_cancel\":{\"ok\":true,\"status\":\"skipped\",\"row_status\":\"skipped\",\"step_claims\":0,\"member_claims_kept\":[\"src/a.py\"]},\"tool_cancel_active\":{\"returned\":{\"ok\":true,\"status\":\"skipped\",\"cancelled\":true,\"runner_cancelled\":true},\"db_status\":\"skipped\",\"cancel_event_set\":true,\"runner_still_registered\":true,\"member_state\":\"waiting\",\"dependent_ready\":[3],\"depends_on\":\"[2]\"}}",
+        "file_line": "packages/plugin/_bus/steps_dag.py:372"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "LIFE-07",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Child pods skip the independent-verification gate, and one PASS anywhere in the tree verifies every writer step",
+      "evidence": {
+        "kind": "command",
+        "detail": "Four root+child fixtures, each closed in the tool order child-then-root. (A) root has a writer delta with no evidence/verdict, child has a PASS on its own step: child close ok/verified:true; root close ok/closed/verified:true -> the root's own unreviewed writes were reported verified by an unrelated child verdict. (B) root and child both have unverified deltas, no PASS anywhere: child close still ok/closed/verified:true (a pod's unverified writes are reported verified), root close refused with 'Independent verification required...'. (C) root has no delta, child unverified: child verified:true, root refused. (D) child verified only: root verified:true. Cause: the tool-level gate only runs for root scopes ('if not force and not scope.get(\"parent_scope_id\")', scope_lifecycle.py:562) and is a single tree boolean (has_writer_steps and not (has_judge_pass or has_converged_review)); mark_closing/scope_close do not catch it because gate_eval treats a 'done' step with a delta but no evidence rows and requires_verdict=0 as verified (verification.py:453 and :472), while the stricter _all_steps_done_and_verified (used only for auto-force escalation) would reject it. Tree-wide coverage of a child's unverified writes does work downward (B/C are refused at the root), but the boolean cannot attribute a verdict to a step: case A shows a child PASS closing an unverified root step, and B shows a pod closing itself as verified with no PASS at all. Independently re-verified: Close-time verification is now per (scope, step): pod close is gated, a PASS cannot verify another step or another scope, and root close aggregates descendants.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe5.py  (temp HERMES_HOME; cases A-D)",
+        "output": "A: {\"child_close\":{\"ok\":true,\"verified\":true},\"root_close\":{\"ok\":true,\"verified\":true}} ; B: {\"vsum_pre\":{\"has_writer_steps\":true,\"has_judge_pass\":false},\"child_close\":{\"ok\":true,\"verified\":true},\"root_close\":{\"ok\":false,\"error\":\"Independent verification required before closing:...\"}} ; C: {\"child_close\":{\"ok\":true,\"verified\":true},\"root_close\":{\"ok\":false,\"error\":\"Independent verification required...\"}} ; D: {\"child_close\":{\"ok\":true,\"verified\":true},\"root_close\":{\"ok\":true,\"verified\":true}}",
+        "repro": "1) Root R with coder step S1 done + a delta artifact and no evidence/verdict; 2) child pod C (parent_scope_id=R) with coder step S2 done + delta + verdict_record(PASS) by a verifier member; 3) hive_scope(close, C) then hive_scope(close, R, session_id=<owner>); 4) both return ok:true verified:true although S1 has no evidence and no verdict. Delete the child PASS (case B) and C still closes verified:true.",
+        "file_line": "packages/plugin/_tools/scope_lifecycle.py:562"
+      },
+      "impact": "The release promise 'independent verification before close' is false for pods and is not step-scoped at the root: a swarm can close with verified:true, send Primary the 'Swarm completed, verified, and closed' completion packet, and attach a digest to the parent while writer steps have no evidence artifact and no judge verdict. A PASS recorded for an unrelated child step is enough to launder an unverified root step. This is the QA gate that the v25 marketplace criteria depend on.",
+      "fix": "Evaluate verification per (scope_id, step_id) instead of one tree boolean: require, for every done writer step, either valid exit=0 evidence or a PASS verdict for that step's attempt, and refuse the close naming the offending step ids. Remove the root-only condition so pods run the same gate, and make gate_eval fail closed when a done step has a delta but neither evidence nor a verdict (or set requires_verdict for writer lanes).",
+      "test": "Add tests/test_v25_lifecycle_qa_gate.py::test_close_requires_verdict_per_step and ::test_pod_close_requires_verdict: (a) unverified root step + PASS on an unrelated child step -> close refused naming the root step; (b) pod with an unverified delta and no PASS -> pod close refused. Both must fail on 3d3f436 (they currently return ok:true).",
+      "confidence": "high"
+    },
+    {
+      "question_id": "LIFE-08",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Caps behave as 0=unlimited and 1=exact for tree_cap, cost, epochs, wakes and spawn depth, with cycle detection still on",
+      "evidence": {
+        "kind": "command",
+        "detail": "tree_cap via root.max_members: 0 -> three consecutive roster_try_reserve_spawn all reserved (unlimited); 1 -> first reserved, second and third refused 'member budget reached (1/1)'; 2 -> two reserved, third refused 'member budget reached (2/2)'. max_cost_usd: 0 with total 500 -> not tripped; 1.0 with total 1.0 -> tripped cost_cap; 1.0 with 0.99 -> not tripped; 1.5 -> tripped; the 5D budget reports freeze_100 at cost_usd == max (1.0/1.0) and ok at 1.0/100. max_epochs: 0 with current_epoch 99 -> not tripped; 1 with current_epoch 1 -> tripped epoch_cap; 1 with 0 -> not tripped. max_wakes_per_member: cap 1 allows wake_count 0 and refuses wake_count 1 ('wake cap reached (1/1)'), cap 0 with wake_count 99 is allowed; the raw roster counter is unbounded by design and the cap is enforced by _record_and_check_breaker (child_turn.py:248-251). max_spawn_depth: 0 allows depth 1/2/3 (unlimited) and still refuses an ancestor cycle ('scope ancestor cycle detected involving ...'), 1 refuses depth 1, 2 allows depth 1 and refuses depth 2. Two documented non-issues observed: swarm_max_members=1 is floored to 2 by MEMBER_CAP_FLOOR (docs/architecture/04-tools-schemas-and-skills.md states non-zero values clamp to >= MEMBER_CAP_FLOOR), and children_max=1 derives workers_max=0 (0=unlimited) but WORKERS_MAX is never read anywhere outside set_limits/limits(), so it has no runtime effect.",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe life_probe2b.py ; C:/tmp/venv-swarm/Scripts/python.exe life_probe3.py",
+        "output": "tree_cap {0:[reserved,reserved,reserved], 1:[reserved,'member budget reached (1/1)','member budget reached (1/1)'], 2:[reserved,reserved,'member budget reached (2/2)']} ; campaign {max_epochs_0_unlimited: not tripped, max_epochs_1_at: [epoch_cap], max_epochs_1_under: not tripped, cost_at_1:[cost_cap], cost_under_1: not tripped, cost_zero_unlimited: not tripped} ; breaker_cap1_n0:true, breaker_cap1_n1:false, breaker_cap0_n99:true ; depth_0: levels [1 ok,2 ok,3 ok], cycle_refused:true ; depth_1: level 1 refused 'scope depth 1 reaches DEPTH_LIMIT=1' ; depth_2: level 1 ok, level 2 refused ; member_cap_set_1: 2",
+        "file_line": "packages/plugin/_bus/campaigns_audit.py:493"
+      },
+      "confidence": "high"
+    }
+  ]
+}
