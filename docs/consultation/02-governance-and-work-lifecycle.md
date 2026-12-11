@@ -671,7 +671,7 @@ grew into several tasks (`:49`).
 | DATA-07 (audit chain) | `PASS` with residuals | Anchor deletion is still an attacker option; residual R1 is a warm verifier reporting green after a total wipe (`reverify-data.json`) |
 | OS-02 (macOS case folding) | `UNVERIFIED` | Claim match keys lowercase only on `nt` (`claims.py:458`); a case-insensitive APFS volume can carry two keys for one file, and the probe is unmeasured (`audit-ledger.md:96`) |
 | OPS-04 (rollback) | `PASS_WITH_RESIDUALS` | A same-generation drill works; pre-v24 tags lack `--verify` and pre-seeded config (`audit-ledger.md:107`) |
-| MKT-05 (release evidence) | open | The ledger still credits FAIL artifacts and the docs contradict the live-lab report (`audit-ledger.md:102`) — evidence integrity, not runtime |
+| MKT-05 (release evidence) | PASS | Final `final-mkt7.json` at `f3ce174` closes the evidence-integrity finding: support matrix, checklist and ledger agree, and no FAIL artifact is cited as PASS. |
 
 The ledger's summary is 101 answered, 76 passed, 16 open P0/P1 (`audit-ledger.md:31-45`) — a
 verifier-resolved view the scorer does not reproduce (`:56-60`). Both must be green before release, by

@@ -443,8 +443,8 @@ install path is a checkout (`:5-7`).
 
 | Tier | Combinations |
 |---|---|
-| Supported | Windows 11 x64, Hermes Agent `1.0.0`, PyYAML, a Python that can run the host |
-| Best effort | Windows 10; macOS both architectures; Linux x86_64 glibc; Python 3.12–3.13; Hermes `>=0.21.4 <1.0.0`; WSL2 |
+| Supported | Windows 11 x64, Hermes Agent `1.0.0`, PyYAML, a Python that can run the host; macOS/Linux x86_64; WSL2 with its own `$HERMES_HOME` |
+| Best effort | Windows 10; macOS Intel; Linux arm64; Python 3.12–3.13; Hermes `>=0.21.4 <1.0.0` |
 | Unsupported | Hermes `<0.21.4` (manifest floor, `plugin.yaml:7`); a Python without PyYAML; releases below `24.0.0` |
 
 Per-OS: Windows 11 **Tested** (`953/4` local, `949/8` CI); macOS **Tested (CI)** `941/16`; Linux x86_64
@@ -454,12 +454,14 @@ everything else **Unverified**, with an explicit warning not to infer support fr
 declared minimum (`:63-72`). Counts are a snapshot of one recorded run and live only here (`:93-95`) —
 the docs job fails if `README`/`CONTRIBUTING` quote them again.
 
-**The contradiction that is still open.** `MKT-05` (P1) found that release status, CI history and test
-counts contradicted each other and that the support matrix was 29 commits stale. At `a51475f`
-the verdict is **FAIL** (`docs/v25/audit-ledger.md:102`): checklist arithmetic and labels were fixed,
-but the ledger still credited FAIL artifacts and the documents contradicted the live-lab report; the
-`a51475f` → `2b13687` → `f7f8d4a` chain is the repair in progress. Its structural cause is visible in
-the checklist header, which pins "current branch head; see `git log -1`" instead of a SHA
+**The contradiction that was open, and how it closed.** `MKT-05` (P1) found that release status, CI
+history and test counts contradicted each other and that the support matrix was 29 commits stale. At
+`a51475f` the verdict was **FAIL** (`final-mkt4.json`/`final-mkt6.json`): checklist arithmetic and
+labels were fixed, but the ledger still credited FAIL artifacts and the documents contradicted the
+live-lab report. The repair chain `a51475f` → `2b13687` → `f7f8d4a` → `f3ce174` ended with
+`final-mkt7.json` **PASS**: support matrix, checklist and ledger agree on WSL2, the live scenarios and
+the locked-file upgrade, and no FAIL artifact is cited as PASS. Its structural cause remains visible
+in the checklist header, which pins "current branch head; see `git log -1`" instead of a SHA
 (`docs/MARKETPLACE-CHECKLIST.md:3-4`) — precisely the drift vector the matrix avoids by naming
 `a51475f`. This is the most useful finding in the set: every individual gate can be green while the
 *narrative* about them is wrong.
@@ -503,7 +505,7 @@ a desktop tool, not a multi-tenant service, and the documents do not pretend oth
 |---|---|---|
 | `OS-02` — macOS APFS case-collision and TCC-protected paths unmeasured | P1 | `UNVERIFIED`: macOS CI is green but the APFS/TCC probe was never run; claim and glob keys are case-sensitive on every POSIX host (`docs/v25/audit-ledger.md:96`) |
 | Wrapper-class containment is enumerated, not proved complete | P1-class risk | `GIT-02` PASS at `68b43b7` for exact `!eval`/subshell alias bodies; `OS-07` PASS for the enumerated cmd/PowerShell verbs (`:83,100`). An unenumerated wrapper spelling is untested, not proven safe; script dispatch is allowed but arms the latch (`:120`) |
-| `MKT-05` — documents still contradict each other | P1 | **FAIL** at `a51475f`; repair across `2b13687`/`f7f8d4a` (`:102`) |
+| `MKT-05` — documents contradict each other | P1 | **PASS** `final-mkt7.json` at `f3ce174`; the earlier FAIL is retained in `audit-history/` |
 | Four live-lab P1 usability defects | P1 | Open by declaration: worktree path confusion, submit-without-verification, escape-latch recovery, orphan browser (`docs/v25/live-lab-report.md:40-50`) |
 | Five live-lab P2s | P2 | False-FAIL tap assertion, verifier write location, browser tooling fragility, task inflation, escalation resolution error |
 | `DATA-07` audit-chain truncation | P0 → PASS_WITH_RESIDUALS | Anchor and receipt added; residual is the verification window (`:82`) |
@@ -529,7 +531,15 @@ can leave a host in a state the operator did not ask for.
 
 ```bash
 python scripts/audit_score.py --selftest
-python scripts/audit_score.py --findings docs/v25/findings --bank docs/v25/question-bank.yaml
+python scripts/audit_score.py --findings \
+  docs/v25/findings/final-sec.json docs/v25/findings/final-scale.json \
+  docs/v25/findings/final-git5.json docs/v25/findings/final-api2.json \
+  docs/v25/findings/final-ui.json docs/v25/findings/final-os7.json \
+  docs/v25/findings/final-mkt7.json docs/v25/findings/final-ops.json \
+  docs/v25/findings/final-arch.json docs/v25/findings/install-matrix.json \
+  docs/v25/findings/final-cold.json docs/v25/findings/final-life.json \
+  docs/v25/findings/final-data.json \
+  --bank docs/v25/question-bank.yaml
 
 pytest packages/plugin/tests -q --tb=short
 node packages/desktop/build.mjs
@@ -539,8 +549,8 @@ python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
 python scripts/install.py --dry-run
 ```
 
-Sources: `docs/v25/README.md:14-31`, `docs/MARKETPLACE-CHECKLIST.md:75-98`,
-`docs/SUPPORT-MATRIX.md:127-143`.
+Sources: `docs/v25/release-gate.md`, `docs/v25/README.md:14-31`,
+`docs/MARKETPLACE-CHECKLIST.md:75-98`, `docs/SUPPORT-MATRIX.md:127-143`.
 
 | Exit | Meaning | Action |
 |---|---|---|
@@ -548,10 +558,14 @@ Sources: `docs/v25/README.md:14-31`, `docs/MARKETPLACE-CHECKLIST.md:75-98`,
 | `1` | Unresolved P0/P1, invalid record, or coverage gap | Read the blocker list; for a fixed question, re-issue the package rather than argue with the scorer |
 | `2` | Measured nothing | Fix the invocation — an empty run is not a pass |
 
-The current `1` is expected and correct: frozen packages retain their `FAIL`s and the scorer refuses to
-launder them. The ledger's per-domain view is the other half of the same gate
-(`docs/v25/audit-ledger.md:57-60`); release needs both, plus zero open P0/P1 and complete coverage
-(`docs/v25/plan.md:214`; `docs/MARKETPLACE-CHECKLIST.md:105`).
+The current `1` is expected and correct: the explicit final set returns
+`records=101 questions=101 passed=96 unresolved=5 blockers=1`; the only blocker is **OS-02**
+(`UNVERIFIED`, APFS/TCC), and the four FAILs are P2/P3 (`ARCH-08`, `INS-03`, `INS-06`, `INS-08`).
+The earlier directory-wide invocation returned `records=113 ... blockers=35` because it scored
+historical artifacts; `docs/v25/release-gate.md` is the authoritative command. The ledger's per-domain
+view is the other half of the same gate (`docs/v25/audit-ledger.md:57-60`); release needs both, plus
+zero open P0/P1 and complete coverage (`docs/v25/plan.md:214`;
+`docs/MARKETPLACE-CHECKLIST.md:105`).
 
 Order (`docs/v25/plan.md:211-220`): freeze the SHA and clean the tree → full audit with zero P0/P1 →
 suite, build, surface, browser, live gateway, namespace, install matrix → clean-profile install and live
@@ -581,7 +595,7 @@ SHA.
 | Desktop build, SSR, headless Chromium | **Proven** | 23 modules; 121 SSR checks; 123 browser checks |
 | One live model-backed software scenario | **Proven (n=1)** | WSL2 lab; QA 18/19 |
 | 101/101 answered, 76 PASS / 16 open at `3857258` | **Proven as recorded** | ledger + 13 packages + 16 artifacts |
-| Blockers fixed and independently re-verified; gate refuses today | **Proven** | `reverify*` at named SHAs; exit `1` measured here |
+| Blockers fixed and independently re-verified; gate refuses only on OS-02 | **Proven** | `reverify*`/`final-*` at named SHAs; explicit gate `records=101 ... blockers=1` |
 | Live gateway E2E | **Unverified** | `docs/SUPPORT-MATRIX.md:101` |
 | Real Desktop app mount | **Unverified** | `:85` |
 | Knowledge-work scenario, crash/restart, 50 members | **Unverified** | `:119-121` |
