@@ -27,6 +27,24 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 | `packages/plugin/skills/` | Bundled `swarm` and `swarm-cooperation` skills installed to `$HERMES_HOME/skills/` |
 | `scripts/install.py` + `scripts/uninstall.py` | Idempotent installer/uninstaller & `--verify` parity check |
 
+## Hermes Lab VM (isolated plugin testing)
+
+Use the dedicated WSL2 distro `hermes-lab` for live Hermes/plugin experiments. Never restart or mutate the
+primary Hermes install to test plugin code.
+
+- **Launch:** `wsl -d hermes-lab -u hermes -- bash -lc 'export PATH="$HOME/.local/bin:$PATH"; hermes ...'`
+- **Repo:** `~/hermes-swarm-native` (clone of this repo, branch `v25-production-readiness`). Install with
+  `python3 scripts/install.py`, verify with `hermes plugins doctor hermes-swarm --ci`.
+- **Model policy:** only `opencode-go` / `deepseek-v4.1-flash`. Set `agent.reasoning_effort: medium` and
+  `delegation.reasoning_effort: medium`; delegation provider/model must be the same. Never use another model.
+- **Quota discipline:** prefer unit/integration tests with no LLM. One minimal live completion per test batch;
+  `delegation.max_concurrent_children: 4`, `max_spawn_depth: 1`. Kill the swarm and terminate the distro after
+  the experiment. The goal is to prove functionality, not to ship a finished product in the VM.
+- **Secrets:** `.env` is `0600`; copy only the needed key into the VM; never print or commit credentials.
+- **Closeout:** record the evidence, kill the swarm, `wsl --terminate hermes-lab`, and export a snapshot when a
+  configuration is worth keeping. A green unit suite is not a live-swarm proof; a live-swarm proof is not a
+  reason to leave the VM running.
+
 ## Invariants
 
 - **100% Plugin-Only**: Zero edits to `hermes-agent` core. A plugin loads once per session: code changes require a new chat, config changes require a gateway restart.
