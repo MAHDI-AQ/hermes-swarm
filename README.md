@@ -218,9 +218,11 @@ pretend otherwise.
   `3857258`; 16 P0/P1 blockers were open at that SHA. Fixes for GIT-02, the unmatched-route 405,
   OS, UI, OPS and MKT findings are on this branch and are being independently reverified. The
   authoritative status is [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md), not this summary.
-- **Live multi-agent scenarios are pending.** Deterministic P3/P5/P7 profile E2E covers seats,
-  claims, escalation, verification, close, and capacity queueing without model calls. A live
-  model-backed P3/P5/P7 run on an isolated profile has not been executed.
+- **Live multi-agent scenarios are partially verified.** Deterministic P3/P5/P7 profile E2E covers
+  seats, claims, escalation, verification, close, and capacity queueing without model calls. The
+  isolated WSL2 lab additionally ran one model-backed `/swarm` software scenario (a self-contained
+  Snake game, QA 18/19); see [docs/v25/live-lab-report.md](docs/v25/live-lab-report.md). Knowledge
+  tasks, crash/restart, 50-member scale and 24→25 upgrade remain unexecuted.
 - **Desktop cockpit mounting is unverified in this tree.** The SSR contract, headless Chromium
   browser verification, and capacity/profile checks pass; a real Hermes Desktop mount was not
   exercised during the documentation pass.
