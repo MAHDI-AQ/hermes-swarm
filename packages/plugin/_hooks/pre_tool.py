@@ -97,7 +97,7 @@ _GIT_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "pkexec": frozenset({"--user"}),
     "xargs": frozenset(
         {
-            "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace", "-L",
+            "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "-L",
             "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars",
             "--process-slot-var",
         }
@@ -140,6 +140,20 @@ _GIT_FIND_BINS = frozenset({"find", "gfind"})
 _GIT_OPAQUE_EXEC_BINS = frozenset({"eval", "source", ".", "awk", "gawk", "mawk", "nawk"})
 _GIT_TEXT_RE = re.compile(r"\bgit(?:\.exe)?\b", re.IGNORECASE)
 _GIT_EMBEDDED_CMD_RE = re.compile(r"git(?:\.exe)?\b[^\n\r|;&\"'`]*", re.IGNORECASE)
+# Shell-variable indirection (`G='git -C <root> commit -am x'; $G`, `eval "$G"`,
+# `bash -c "$G"`). A command word or wrapper body that is only a variable reference is not
+# a token the argv parser can follow, so the assignment is resolved first and, when a value
+# cannot be fully resolved, the invocation is kept unverifiable (fail closed).
+_GIT_CMD_VAR_RE = re.compile(
+    r"^(?:\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)|env:([A-Za-z_][A-Za-z0-9_]*))"
+    r"|%([A-Za-z_][A-Za-z0-9_]*)%)$",
+    re.IGNORECASE,
+)
+_GIT_UNRESOLVED_VAR_RE = re.compile(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)")
+_GIT_ENVIRON_REF_RE = re.compile(
+    r"""ENVIRON\s*\[\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\]""", re.IGNORECASE
+)
+_GIT_WIN_VAR_REF_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 _GIT_EMBEDDED_WRITE_RE = re.compile(
     r"\bgit(?:\.exe)?\b[^\n|;&]{0,160}?\b(?:add|commit|checkout|switch|restore|reset|clean|rm|mv"
     r"|merge|rebase|cherry-pick|revert|apply|am|stash|pull|push|worktree|submodule|branch|tag"
@@ -515,6 +529,13 @@ def _git_wrapper_advance(
             if tok in flags and i + 1 < len(tokens):
                 i += 2
                 continue
+            if bin_name == "xargs" and (
+                (tok.startswith("-I") and len(tok) > 2)
+                or tok in ("-i", "--replace")
+                or tok.startswith("--replace=")
+            ):
+                i += 1
+                continue
             i += 1
             continue
         if bin_name == "timeout" and re.match(r"^[0-9]", tok):
@@ -566,10 +587,12 @@ def _git_shell_script(tokens: list[str], idx: int, bin_name: str) -> str | None:
 
 
 def _git_shell_reads_stdin(tokens: list[str], idx: int) -> bool:
-    """True when a shell takes its script from stdin (``sh``, ``sh -s``), not ``-c`` / a file."""
+    """True when a shell takes its script from stdin (``sh``, ``sh -s``, ``sh -``), not ``-c`` / a file."""
     i = idx + 1
     while i < len(tokens):
         tok = str(tokens[i])
+        if tok == "-":
+            return True  # `sh -` / `bash -`: read the program from stdin
         if tok.startswith("-") and tok != "-":
             low = tok.lstrip("-").lower()
             if low in ("c", "command") or re.fullmatch(r"[a-z]*c[a-z]*", low or ""):
@@ -595,6 +618,132 @@ def _git_join_tokens(tokens: list[str]) -> str:
         else:
             parts.append("'" + s.replace("'", "'\\''") + "'")
     return " ".join(parts)
+
+
+def _git_maybe_hidden(cmd: str) -> bool:
+    """Cheap gate: the command may name git literally or hide it behind a shell variable."""
+    text = str(cmd or "")
+    if not text.strip():
+        return False
+    low = text.lower()
+    return "git" in low or "$" in text or "environ" in low
+
+
+def _git_lookup_var(var_map: Mapping[str, str], name: str) -> str | None:
+    raw = str(name or "")
+    for key in (raw, raw.upper(), raw.lower()):
+        if key in var_map:
+            return str(var_map[key])
+    return None
+
+
+def _git_expand_embedded_text(text: str, var_map: Mapping[str, str]) -> str:
+    """Resolve shell/awk/Win variable references in executed text so a hidden git call appears."""
+    s = str(text or "")
+    if not s:
+        return s
+
+    def _env_sub(m: re.Match[str]) -> str:
+        got = _git_lookup_var(var_map, m.group(2))
+        return got if got is not None else m.group(0)
+
+    for _ in range(3):
+        prev = s
+        s = _GIT_ENVIRON_REF_RE.sub(_env_sub, s)
+        s = _GIT_WIN_VAR_REF_RE.sub(
+            lambda m: _git_lookup_var(var_map, m.group(1)) or m.group(0), s
+        )
+        s = _git_expand_token(s, var_map)
+        if s == prev:
+            break
+    return s
+
+
+def _git_shell_var_map(text: str) -> dict[str, str]:
+    """Collect ``NAME=value`` assignments with the shell tokenizer so quoting/escaping is honoured."""
+    out: dict[str, str] = {}
+    for _raw, toks in (_git_segments(text) or []):
+        head = _git_basename(toks[0]) if toks else ""
+        i = 1 if head in _GIT_EXPORT_BINS or head == "set" else 0
+        while i < len(toks):
+            tok = str(toks[i])
+            nv = _git_env_assignment(tok)
+            pv = _git_ps_env_assignment(tok)
+            if nv is None and pv is None:
+                break
+            name, val = nv if nv is not None else pv
+            out[name] = _git_expand_embedded_text(val, out) if ("$" in val or "%" in val) else val
+            i += 1
+    return out
+
+
+def _git_awk_assigned_vars(tokens: list[str], idx: int) -> dict[str, str]:
+    """Values ``awk -v NAME=value`` puts into the program environment."""
+    out: dict[str, str] = {}
+    i = idx + 1
+    while i < len(tokens):
+        tok = str(tokens[i])
+        low = tok.lower()
+        if tok == "--":
+            break
+        if low.startswith("--assign="):
+            nv = _git_env_assignment(tok.split("=", 1)[1])
+            if nv:
+                out[nv[0]] = nv[1]
+            i += 1
+            continue
+        if low in ("-v", "--assign"):
+            if i + 1 < len(tokens):
+                nv = _git_env_assignment(str(tokens[i + 1]))
+                if nv:
+                    out[nv[0]] = nv[1]
+            i += 2
+            continue
+        if low.startswith("-v") and len(tok) > 2:
+            nv = _git_env_assignment(tok[2:])
+            if nv:
+                out[nv[0]] = nv[1]
+            i += 1
+            continue
+        if low in ("-f", "--file", "-e", "--source") or low.startswith(("--file=", "--source=")):
+            i += 1 if "=" in low else 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        break
+    return out
+
+
+def _git_opaque_marker(env: Mapping[str, str], anchor: str, via: str) -> dict[str, Any]:
+    """An invocation whose executed argv cannot be resolved statically (fail closed)."""
+    return {
+        "sub": "", "raw_sub": "", "args": [], "dash_c": [], "work_tree": "", "git_dir": "",
+        "shell_alias": "", "env": dict(env), "anchor": str(anchor or ""), "argv_supplied": via,
+    }
+
+
+def _git_xargs_replacement(tokens: list[str], idx: int) -> str | None:
+    """Replacement string of ``xargs -I STR`` / ``-i[STR]`` / ``--replace[=STR]``, else None."""
+    i = idx + 1
+    while i < len(tokens):
+        tok = str(tokens[i])
+        if tok == "--":
+            return None
+        low = tok.lower()
+        if tok.startswith("-I"):
+            return tok[2:] if len(tok) > 2 else (str(tokens[i + 1]) if i + 1 < len(tokens) else "")
+        if low in ("-i", "--replace"):
+            return "{}"
+        if low.startswith("--replace="):
+            return tok.split("=", 1)[1]
+        if low.startswith("-i") and len(tok) > 2:
+            return tok[2:]
+        if tok.startswith("-") and tok != "-":
+            i += 2 if (tok in _GIT_WRAPPER_VALUE_FLAGS.get("xargs", frozenset()) and i + 1 < len(tokens)) else 1
+            continue
+        return None
+    return None
 
 
 def _git_embedded_commands(text: str) -> list[str]:
@@ -712,7 +861,12 @@ def _iter_git_invocations(
     segs = _git_segments(text)
     if segs is None:
         return [{"unparseable": True}]
-    var_map = _ig._extract_shell_vars(text)
+    var_map = dict(_ig._extract_shell_vars(text))
+    var_map.update(_git_shell_var_map(text))
+    # Every classifier here works on the source text. A variable assignment whose value is a
+    # git invocation (`G='git -C <root> commit -am x'; $G`) leaves the actual command time in
+    # that value, so the text is expanded before the hidden-command checks below.
+    expanded_text = _git_expand_embedded_text(text, var_map)
     # The tool shell inherits the host environment: an ambient GIT_DIR/GIT_WORK_TREE redirects
     # git exactly like an inline assignment does, so it is part of the baseline.
     if _base_env is None:
@@ -725,7 +879,7 @@ def _iter_git_invocations(
     # A shell reading its script from stdin executes text produced elsewhere in this command
     # (`awk '...system("git ...")...' | sh`, `printf 'git commit ...' | bash`): the git call is
     # then nowhere in the argv the guard parses.
-    stdin_shell_write = bool(_GIT_EMBEDDED_WRITE_RE.search(text))
+    stdin_shell_write = bool(_GIT_EMBEDDED_WRITE_RE.search(expanded_text))
     for raw, toks in segs:
         first = _git_basename(toks[0])
         if first in ("cd", "pushd", "popd", "chdir"):
@@ -757,17 +911,50 @@ def _iter_git_invocations(
                     env[pnv[0].upper()] = sticky_env[pnv[0].upper()]
                 i += 1
                 continue
+            # Shell-variable indirection at the command word: `G='git ...'; $G`, `"$G"`,
+            # `${G}`. Resolve the assignment and parse the value as the command line it becomes;
+            # an unassigned command word is an argv the parser cannot see, so it stays opaque.
+            m_cmd_var = _GIT_CMD_VAR_RE.match(str(tok))
+            if m_cmd_var is not None:
+                vname = next((str(g) for g in m_cmd_var.groups() if g), "")
+                resolved = _git_lookup_var(var_map, vname)
+                if resolved is not None and resolved.strip() and resolved.strip() != str(tok):
+                    repl_toks = list(_ig._tokenize_shell_segment(resolved) or [resolved])
+                    toks = [*toks[:i], *repl_toks, *toks[i + 1:]]
+                    continue
+                out.append(_git_opaque_marker(env, seg_anchor, "variable command word"))
+                break
+            if "$" in str(tok):
+                expanded_tok = _git_expand_token(str(tok), var_map)
+                if expanded_tok != str(tok) and expanded_tok.strip():
+                    repl_toks = list(_ig._tokenize_shell_segment(expanded_tok) or [expanded_tok])
+                    toks = [*toks[:i], *repl_toks, *toks[i + 1:]]
+                    continue
+                if (
+                    str(tok).startswith(("$", "%"))
+                    and "/" not in str(tok) and "\\" not in str(tok)
+                ):
+                    out.append(_git_opaque_marker(env, seg_anchor, "variable command word"))
+                    break
             base = _git_basename(tok)
             if base in _GIT_SHELL_BINS:
                 script = _git_shell_script(toks, i, base)
                 if script:
-                    out.extend(_iter_git_invocations(script, seg_anchor, _depth=_depth + 1))
+                    # `bash -lc "$G"` / `sh -c "$G"`: the script token can itself be a variable
+                    # assigned to a git invocation, so resolve it before classifying.
+                    script_exp = _git_expand_embedded_text(script, var_map)
+                    out.extend(
+                        _iter_git_invocations(script_exp, seg_anchor, _depth=_depth + 1, _base_env=env)
+                    )
                 elif stdin_shell_write and _git_shell_reads_stdin(toks, i):
                     # The shell runs whatever the pipeline produced; a mutating git command in
                     # that text makes the whole segment unverifiable (fail closed).
                     out.extend(
-                        _git_opaque_invocations(text, seg_anchor, env, _depth, f"{base} -c <stdin>")
+                        _git_opaque_invocations(expanded_text, seg_anchor, env, _depth, f"{base} -c <stdin>")
                     )
+                elif _GIT_UNRESOLVED_VAR_RE.search(_git_expand_embedded_text(raw, var_map)):
+                    # `bash "$G"`: the script file (or its argv) is only known at run time.
+                    out.append(_git_opaque_marker(env, seg_anchor, f"{base} variable"))
                 break
             if base in _GIT_FIND_BINS:
                 for chunk, placeholder in _git_find_exec_commands(toks, i):
@@ -787,10 +974,22 @@ def _iter_git_invocations(
                         out.append(found)
                 break
             if base in _GIT_OPAQUE_EXEC_BINS:
-                # `eval "git ..."`, `awk 'BEGIN{system("git ...")}'`, `source esc.sh`: the text
-                # is executed, so an embedded mutating git command is unverifiable.
-                if _GIT_EMBEDDED_WRITE_RE.search(raw):
-                    out.extend(_git_opaque_invocations(raw, seg_anchor, env, _depth, f"{base} text"))
+                # `eval "$G"`, `awk 'BEGIN{system("git ... " ENVIRON["SUB"])}'`, `source esc.sh`:
+                # the text is executed, so its variables (shell/awk/Win) are resolved first; a
+                # body that still hides a git command behind an unresolved value stays opaque.
+                scan_map = dict(var_map)
+                if base in ("awk", "gawk", "mawk", "nawk"):
+                    scan_map.update(_git_awk_assigned_vars(toks, i))
+                scan_text = _git_expand_embedded_text(raw, scan_map)
+                if _GIT_EMBEDDED_WRITE_RE.search(scan_text):
+                    out.extend(_git_opaque_invocations(scan_text, seg_anchor, env, _depth, f"{base} text"))
+                elif _GIT_TEXT_RE.search(scan_text):
+                    for embedded in _git_embedded_commands(scan_text):
+                        out.extend(
+                            _iter_git_invocations(embedded, seg_anchor, _depth=_depth + 1, _base_env=env)
+                        )
+                elif _GIT_UNRESOLVED_VAR_RE.search(scan_text):
+                    out.append(_git_opaque_marker(env, seg_anchor, f"{base} variable text"))
                 break
             if base in _GIT_WRAPPER_BINS:
                 nxt, chdir = _git_wrapper_advance(toks, i, base, var_map)
@@ -801,6 +1000,18 @@ def _iter_git_invocations(
                     )
                     if moved is not None:
                         seg_anchor = str(moved)
+                if base in _GIT_STDIN_ARGV_BINS:
+                    repl = _git_xargs_replacement(toks, i)
+                    tail = [str(t) for t in toks[nxt:]] if nxt < len(toks) else []
+                    if repl and any(repl in t for t in tail):
+                        # `xargs -I % sh -c 'git -C <root> %'`: the input line replaces every
+                        # `%`, so the executed git argv is not the template the parser saw.
+                        for found in _iter_git_invocations(
+                            _git_join_tokens(tail), seg_anchor, _depth=_depth + 1, _base_env=env
+                        ):
+                            found.setdefault("argv_supplied", f"{base} -I")
+                            out.append(found)
+                        break
                 if base in _GIT_STDIN_ARGV_BINS and nxt < len(toks) and (
                     _git_basename(toks[nxt]) == "git"
                     or _GIT_BIN_RE.match(str(toks[nxt]).replace("\\", "/"))
@@ -876,7 +1087,7 @@ def _git_sub_is_mutating(sub: str, args: list[str]) -> bool:
 
 def _git_command_is_mutating(cmd: str) -> bool:
     """True when *cmd* contains any mutating git invocation (env vars and wrappers included)."""
-    if not cmd or "git" not in cmd:
+    if not _git_maybe_hidden(cmd):
         return False
     for inv in _iter_git_invocations(cmd):
         if inv.get("unparseable"):
@@ -903,7 +1114,7 @@ def _git_has_unverified_sub(cmd: str) -> bool:
     unknown command word. Such a body is unverified: it stays allowed for a caller the
     isolation guard does not block outright, but the project_root snapshot must be armed.
     """
-    if not cmd or "git" not in cmd:
+    if not _git_maybe_hidden(cmd):
         return False
     for inv in _iter_git_invocations(cmd):
         if inv.get("argv_supplied"):
@@ -1254,7 +1465,7 @@ def _git_isolation_violation(
     ``claim_targets`` are absolute paths the command will touch so the claims gate can run on
     them (git commands otherwise produce no write targets at all).
     """
-    if not cmd or "git" not in cmd:
+    if not _git_maybe_hidden(cmd):
         return "", []
     anchor_base = str(base_cwd or target_cwd or "")
     invocations = _iter_git_invocations(cmd, anchor_base)
@@ -1291,6 +1502,27 @@ def _git_isolation_violation(
             eff_v = str(repo_v.get("worktree") or "")
             eff_v_in_proj = _path_in_any(eff_v, proj_vars)
             eff_v_in_wt = _path_in_any(eff_v, wt_vars) if wt_vars else False
+            if str(argv_via).startswith("variable") and (wt_vars or restricted):
+                # `$G` as the command word (or as an `eval` / `sh -c` body) is not a token the
+                # parser can follow: the variable can hold a `git -C <root> …` at run time, so
+                # there is no argv — and no repository — that can be checked statically.
+                return (
+                    f"[swarm] `{sub or argv_via}` is a variable command word, so the command that "
+                    f"would run cannot be checked against your writable paths {list(allowed_patterns)} "
+                    f"in the project root {project_root!r}. Write the git command literally, with "
+                    "literal paths, so it can be verified.",
+                    claim_targets,
+                )
+            if str(argv_via).endswith((" text", " variable")) and (wt_vars or restricted):
+                # `eval`/`awk` executes text the parser cannot see end-to-end, and no `-C` /
+                # GIT_DIR could be recovered from it: the target repository is unknown too.
+                return (
+                    f"[swarm] `{argv_via}` runs a git command built at run time, so neither the "
+                    f"command nor its repository can be checked against your writable paths "
+                    f"{list(allowed_patterns)} in the project root {project_root!r}. Write the "
+                    "git command literally, with literal paths, so it can be verified.",
+                    claim_targets,
+                )
             if (repo_v.get("unknown") or (eff_v_in_proj and not eff_v_in_wt)) and (wt_vars or restricted):
                 detail = (
                     f"`{argv_via}` completes the git command line at run time (stdin, a generated "
@@ -2518,6 +2750,19 @@ def _on_pre_tool_call(
                                 )
                             )
                         if not wt_targets:
+                            # Fail closed: a recognised path mutation whose operand set is empty
+                            # (`find … -delete` under an unparsed expression, a generated
+                            # `tar -C`, an xargs prefix with no literal producer) cannot be
+                            # proven inside the lane. "The cwd is in the lane" is not evidence
+                            # about what the command writes; only a resolved target is.
+                            if _ig._shell_path_mutation_unresolved(e["shell_args"] if e["is_shell"] else e["args_dict"]):
+                                return _block_pre_tool_call(
+                                    session_id, coords, wn,
+                                    f"[swarm] Worker is worktree-isolated ({wt_raw!r}); `{wn}` runs a "
+                                    "path-mutating command whose target path could not be resolved, so the "
+                                    "write cannot be checked. Name each path literally (no generated argv, "
+                                    "pipeline-supplied list or opaque wrapper) and run it inside the lane.",
+                                )
                             cwd_to_check = eff_cwd or base_cwd
                             cwd_in_wt = bool(
                                 e["is_shell"] and not e["is_exec"] and cwd_to_check

@@ -74,12 +74,25 @@ _WIN_SC_MUTATION_RE = re.compile(
     + r"(?![\w.-]))\S",
     re.IGNORECASE,
 )
-# Inline interpreter dispatch (`bash -c '…'`, `cmd /c "…"`, `powershell -Command "…"`): the payload
-# is blanked out of the skeleton, so it is recursively classified on its own.
+# Inline interpreter dispatch (`bash -c '…'`, `bash -lc '…'`, `bash --noprofile -c '…'`,
+# `cmd /c "…"`, `powershell -NoProfile -Command "…"`): the payload is blanked out of the skeleton,
+# so it is recursively classified on its own. Single-dash flags are matched as a *cluster* so
+# `-lc`/`-ec`/`-xec` (any cluster that ends in c/e, i.e. carries a script) are unwrapped too, and
+# long/GNU options (`--noprofile`, `--rcfile X`, `-o pipefail`) are skipped before the script flag.
+_PS_PRE_OPTS = (
+    r"(?:-(?:inputformat|outputformat|windowstyle|workingdirectory|executionpolicy|configurationname"
+    r"|settingsfile|version)\s+\S+\s+"
+    r"|[-/]{1,2}[A-Za-z][\w-]*(?:=\S*)?\s+)*"
+)
+_SH_PRE_OPTS = (
+    r"(?:-(?:o|O|\+o)\s+\S+\s+|--(?:rcfile|init-file)\s+\S+\s+|--?[A-Za-z][\w-]*(?:=\S*)?\s+)*"
+)
+_SH_SCRIPT_FLAG = r"(?:-[A-Za-z]*c[A-Za-z]*(?:\.\S*)?|--command)"
 _INLINE_SHELL_DISPATCH_RE = re.compile(
     r"(?:^|[;&|()])\s*"
-    r"(?:cmd(?:\.exe)?\s+/[ck]|(?:powershell|pwsh)(?:\.exe)?\s+(?:[-/][A-Za-z][\w-]*\s+)*-(?:c|command|e|ec|encodedcommand)\b"
-    r"|(?:bash|sh|zsh|dash|fish)\s+(?:[-/][A-Za-z][\w-]*\s+)*-[ce]\b)",
+    r"(?:cmd(?:\.exe)?\s+/[ck]"
+    r"|(?:powershell|pwsh)(?:\.exe)?\s+" + _PS_PRE_OPTS + r"-(?:c|command)\b"
+    r"|(?:bash|sh|zsh|dash|fish|ksh|mksh|ash)\s+" + _SH_PRE_OPTS + _SH_SCRIPT_FLAG + r"\b)",
     re.IGNORECASE,
 )
 # Verbs whose non-flag operands name the paths they act on (used to extract absolute and relative
@@ -92,6 +105,10 @@ _PATH_OPERAND_VERBS = frozenset(
         "xcopy", "robocopy", "tee", "ri", "mi", "ci", "ni", "sc",
         "remove-item", "set-content", "add-content", "clear-content", "out-file", "move-item",
         "copy-item", "new-item", "rename-item",
+        # Landing verbs whose destination is a plain operand. A lane that can only delete with
+        # `rm` must not be able to drop a payload, link or copy outside its tree with `tar -C`,
+        # `unzip -d`, `rsync`, `install` or `ln`; each resolves like the POSIX destroy spelling.
+        "rsync", "install", "ln", "tar", "bsdtar", "gtar", "unzip", "cpio",
     }
 )
 # In-place text editors: the script/program token is not a path, so only the trailing operands count.
@@ -104,10 +121,10 @@ _WIN_ONLY_PATH_VERBS = frozenset(
     }
 )
 _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:^|[\s;|&(])sed\s+-i(?:\b|\s|$)", re.IGNORECASE),
-    re.compile(r"(?:^|[\s;|&(])(?:rm|del|erase|rmdir|mkdir|mv|cp|tee|touch|chmod|chown|truncate|dd)\b(?:\s|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[\s;|&(])sed\s+-i(?:\.\S*)?(?:\b|\s|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[\s;|&(])(?:rm|del|erase|rmdir|mkdir|mv|cp|tee|touch|chmod|chown|truncate)\b(?:\s|$)", re.IGNORECASE),
     re.compile(r"(?:^|[\s;|&(])git\s+(?:apply|checkout|reset|clean|restore|merge|rebase|cherry-pick|commit|rm|mv)\b", re.IGNORECASE),
-    re.compile(r"(?:^|[\s;|&(])(?:perl|ruby|awk)\s+-i\b", re.IGNORECASE),
+    re.compile(r"(?:^|[\s;|&(])(?:perl|ruby|awk|gawk|mawk|nawk)\s+(?:-\S+\s+)*-[A-Za-z]*i[A-Za-z]*(?:\.\S*)?(?:\b|\s|$)", re.IGNORECASE),
     re.compile(
         r"\b(?:Set-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Add-Content|Clear-Content)\b",
         re.IGNORECASE,
@@ -174,6 +191,8 @@ _FIND_MUTATING_FLAGS = frozenset(
     {"-fprint", "-fprint0", "-fprintf", "-fls", "-ok", "-okdir", "-exec", "-execdir", "-delete"}
 )
 _SED_WRITE_SCRIPT_RE = re.compile(r"(?:^|[;\n])\s*(?:\d+|\$|/[^/\n]*/)?\s*[wW]\s+\S")
+_JS_STRING_LITERAL_RE = re.compile(r"""(['"`])((?:[^'"`\\\r\n]|\\.){1,512})\1""")
+_JS_URL_PREFIXES = ("http://", "https://", "data:", "file://", "node:", "npm:")
 _MULTI_BSLASH_RE = re.compile(r"\\+")
 _WIN_PATH_UNQUOTED_RE = re.compile(
     r"(?:[A-Za-z]:\\|\.\\|\.\.\\|\\\\|[^=\s]+=(?:[A-Za-z]:\\|\.\\|\.\.\\|\\\\))"
@@ -184,6 +203,73 @@ _NODE_VAL_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "--condi
 _UNSAFE_PRINTF_ESC_RE = re.compile(r"(?:%|\\(?:x[0-9a-fA-F]|u[0-9a-fA-F]|U[0-9a-fA-F]|[0-7]))")
 _HERESTRING_RE = re.compile(r"<<<\s*('[^']*'|\"(?:\\.|[^\"\\])*\"|\S+)")
 _INPUT_FILE_REDIR_RE = re.compile(r"(?<![<0-9])<\s*(?![<&])(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|\S+)")
+# PowerShell parameter-value binding: `-Path:../repo/src`, `-Destination:C:/x`. The value is an
+# operand; reading the whole token as a flag is what let `Remove-Item -Path:<rel>` escape.
+_PS_PARAM_COLON_RE = re.compile(r"^-{1,2}([A-Za-z][\w-]*):(.+)$")
+# Pipeline payload sources: a mutating verb that receives paths on stdin (`xargs`, the PowerShell
+# cmdlets whose -Path accepts pipeline input, `ForEach-Object { … $_ … }`) is only a location once
+# the producer's literal operands are read: `Get-ChildItem <dir> | Remove-Item`.
+_PIPELINE_PLACEHOLDER_RE = re.compile(
+    r"^\$(?:_|psitem|\{_\}|_\.[A-Za-z]+|psitem\.[A-Za-z]+)$", re.IGNORECASE
+)
+_READ_PRODUCER_VERBS = frozenset(
+    {
+        "echo", "printf", "ls", "dir", "cat", "type", "find", "gfind", "where", "which",
+        "get-childitem", "gci", "get-item", "gi", "get-content", "gc",
+    }
+)
+_PS_PIPELINE_PATH_CMDLETS = frozenset(
+    {"remove-item", "move-item", "copy-item", "rename-item", "clear-content"}
+)
+_FOREACH_PIPELINE_VERBS = frozenset({"foreach-object", "foreach", "%"})
+_XARGS_BINS = frozenset({"xargs", "parallel", "sem"})
+_XARGS_VALUE_FLAGS = frozenset(
+    {
+        "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace", "-L",
+        "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars",
+        "--process-slot-var", "-j", "--jobs", "--load", "-S", "--sshlogin", "--joblog",
+        "--tmpdir", "--results", "--workdir", "--env", "--tag-string", "--timeout",
+    }
+)
+_PS_START_PROCESS_VERBS = frozenset({"start-process", "saps"})
+# `tar`/`unzip` are only mutating when they actually write: listing/verifying an archive (`tar -tf`,
+# `unzip -l`) must stay read-only and target-free.
+_TAR_WRITE_FLAGS = frozenset(
+    {
+        "-x", "--extract", "--get", "-c", "--create", "-u", "--update", "-r", "--append", "-A",
+        "--catenate", "--concatenate", "--delete", "-C", "--directory", "--to-command",
+    }
+)
+_UNZIP_READONLY_FLAGS = frozenset({"-l", "-t", "-v", "-z", "-p", "-Z"})
+_WRAPPER_SKIP_BINS = frozenset(
+    {
+        "sudo", "doas", "pkexec", "command", "builtin", "nohup", "exec", "env", "time", "nice",
+        "timeout", "stdbuf", "ionice", "setsid", "chrt",
+    }
+)
+# Options of a launcher wrapper that consume the *next* word, so the wrapped command word is not
+# mistaken for a flag value (`sudo -u root rm …`, `env -C dir`, `timeout -s KILL 5 …`).
+_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset(
+        {
+            "-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from", "-h", "--host",
+            "-r", "--role", "-t", "--type", "-U", "--other-user", "-T", "--command-timeout", "-D",
+            "--chdir", "-R", "--chroot",
+        }
+    ),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "ionice": frozenset({"-c", "-n"}),
+    "chrt": frozenset({"-p"}),
+    "pkexec": frozenset({"--user"}),
+}
+# Inline interpreter heads: the word after their own flags is the script body, not the verb.
+_SHELL_HEAD_NAMES = frozenset(
+    {"bash", "sh", "zsh", "dash", "fish", "ksh", "mksh", "ash", "cmd", "powershell", "pwsh"}
+)
 
 
 def _tokenize_shell_segment(seg: str, *, windows_paths: bool | None = None) -> list[str] | None:
@@ -454,8 +540,8 @@ def _shell_candidate_texts(cmd: str) -> list[str]:
     return [c for c in cands if c]
 
 
-def _has_mutating_measurement_flag(cmd: str) -> bool:
-    """Detect mutating flags/scripts inside normally read-only tools (sed 1w, awk system, find -fprint, sort -o, git --output)."""
+def _has_mutating_measurement_flag(cmd: str, *, _depth: int = 0) -> bool:
+    """Detect mutating flags/scripts inside normally read-only tools (sed 1w, awk system, find -fprint, sort -o, git --output, tar/unzip writes, in-place editors, xargs/ForEach/Start-Process payloads)."""
     text = str(cmd or "").strip()
     if not text:
         return False
@@ -464,16 +550,9 @@ def _has_mutating_measurement_flag(cmd: str) -> bool:
         toks = _tokenize_shell_segment(seg_clean)
         if not toks:
             continue
-        idx = 0
-        while idx < len(toks) and (
-            re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[idx])
-            or toks[idx].lower() in ("env", "command", "builtin")
-        ):
-            idx += 1
-        if idx >= len(toks):
+        idx, verb = _shell_head_verb(toks)
+        if not verb:
             continue
-        verb_raw = toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
-        verb = re.sub(r"\.(?:exe|cmd|bat)$", "", verb_raw)
         args_tail = toks[idx + 1 :]
         args_low = [a.lower() for a in args_tail]
         if verb == "sed":
@@ -531,6 +610,47 @@ def _has_mutating_measurement_flag(cmd: str) -> bool:
                 return True
         elif verb == "git":
             if any(al in ("-o", "--output", "--ext-diff", "--exec") or al.startswith(("--output=", "--exec=")) for al in args_low):
+                return True
+        elif verb in ("perl", "ruby"):
+            # `perl -pi -e 's/a/b/' f` rewrites f in place; the cluster carries the `i` switch and
+            # the module/lib flags (-m/-M/-I) are not in-place at all.
+            for al in args_low:
+                if not al.startswith("-") or al.startswith("--") or re.match(r"^-[mMI]\b", al):
+                    continue
+                if "i" in al[1:].split(".", 1)[0]:
+                    return True
+        elif verb in ("rsync", "install", "ln", "cpio"):
+            # Landing verbs: the destination is a plain operand, so the copy/link always writes.
+            return True
+        elif verb in ("tar", "bsdtar", "gtar"):
+            if any(
+                al in _TAR_WRITE_FLAGS
+                or al.startswith(("--directory=", "--to-command="))
+                or bool(re.match(r"^-[A-Za-z]*[xcurAC]", al))
+                for al in args_low
+            ):
+                return True
+        elif verb == "unzip":
+            if not any(al in _UNZIP_READONLY_FLAGS for al in args_low) or any(
+                al.startswith("-d") for al in args_low
+            ):
+                return True
+        elif verb == "dd":
+            if any(al.startswith("of=") for al in args_low):
+                return True
+        elif verb in _XARGS_BINS:
+            # `… | xargs rm -rf`: the words the argv prefix acts on arrive on stdin, but the verb
+            # in the prefix is still the command that runs.
+            inner = _shell_xargs_command(args_tail)
+            if inner and _depth < 3 and _is_mutating_terminal_text(" ".join(inner), _depth=_depth + 1):
+                return True
+        elif verb in _FOREACH_PIPELINE_VERBS:
+            inner = [t for t in args_tail if t not in ("{", "}", "(", ")")]
+            if inner and _depth < 3 and _is_mutating_terminal_text(" ".join(inner), _depth=_depth + 1):
+                return True
+        elif verb in _PS_START_PROCESS_VERBS:
+            payload = _shell_start_process_payload(args_tail)
+            if payload and _depth < 3 and _is_mutating_terminal_text(payload, _depth=_depth + 1):
                 return True
     return False
 
@@ -788,6 +908,27 @@ def _extract_literal_pipe_producer(prev_seg: str) -> str | None:
     return None
 
 
+def _js_inline_targets(code: str) -> list[str]:
+    """Quoted path literals in inline JavaScript (`node -e "fs.rmSync('<dir>')"`).
+
+    The inline interpreter is classified from its mutation indicators, but the path it acts on is
+    a string literal the shell lexer never sees; without extracting it a clamped lane cannot tell
+    which directory the script rewrites. Only path-shaped literals (absolute, home-rooted, or
+    containing a separator) are returned, so `console.log('ok')` stays target-free.
+    """
+    text = _normalize_js_code_for_scan(str(code or ""))
+    out: list[str] = []
+    for m in _JS_STRING_LITERAL_RE.finditer(text):
+        val = str(m.group(2) or "").strip()
+        if not val or any(val.lower().startswith(p) for p in _JS_URL_PREFIXES):
+            continue
+        if re.match(r"^[A-Za-z]:[\\/]", val) or val.startswith(("/", "\\\\", "~")):
+            out.append(val)
+        elif ("/" in val or "\\" in val) and not re.search(r"[<>|&;$`\"']", val):
+            out.append(val)
+    return out
+
+
 def _is_code_body_proven_readonly(kind: str, body: str) -> bool:
     src = str(body or "").strip()
     if not src:
@@ -864,7 +1005,7 @@ def _is_mutating_terminal_text(cmd: str, *, _depth: int = 0) -> bool:
         # `bash -c '…'` / `cmd /c "…"` / `powershell -Command "…"` hide the payload in quotes.
         if any(_is_mutating_terminal_text(chunk, _depth=_depth + 1) for chunk in inline_chunks if str(chunk or "").strip()):
             return True
-    if _has_mutating_measurement_flag(cmd):
+    if _has_mutating_measurement_flag(cmd, _depth=_depth):
         return True
     if _is_piped_or_heredoc_interp_mutating(cmd, analyzed):
         return True
@@ -896,6 +1037,8 @@ def _shell_has_compound_mutation(args: Any) -> bool:
         if any(pat.search(skel) for pat in _MUTATING_SHELL_PATTERNS):
             return True
         if _PYTHON_INLINE_RE.search(skel) or _NODE_INLINE_RE.search(skel):
+            return True
+        if _has_mutating_measurement_flag(cand):
             return True
     return False
 
@@ -976,7 +1119,16 @@ def _shell_operand_kinds(tokens: list[str], *, win_flags: bool) -> tuple[list[st
     abs_out: list[str] = []
     rel_out: list[str] = []
     for tok in tokens:
-        if not tok or tok[:1] in ("-", "+", "%", "@"):
+        if not tok:
+            continue
+        # PowerShell binds a parameter to its value with a colon: `Remove-Item -Path:../repo/src`.
+        # That token is an operand, never a flag, so the path after the colon is classified.
+        m_colon = _PS_PARAM_COLON_RE.match(tok)
+        if m_colon is not None:
+            tok = m_colon.group(2).strip()
+            if not tok:
+                continue
+        if tok[:1] in ("-", "+", "%", "@"):
             continue
         # `/f`, `/q`, `/s`, `/mir`, `/grant` are cmd/robocopy/icacls flags, not `/abs` paths.
         if re.fullmatch(r"/[A-Za-z][\w-]*" if win_flags else r"/[A-Za-z]", tok) or tok in ("/", "\\"):
@@ -1030,7 +1182,346 @@ def _shell_script_inplace_operands(verb: str, args: list[str]) -> tuple[list[str
     return _shell_operand_kinds(positionals, win_flags=False)
 
 
-def _shell_mutating_operands(seg: str) -> tuple[list[str], list[str]]:
+def _shell_base_name(tok: str) -> str:
+    """Lower-case command word of a token (path and ``.exe`` stripped)."""
+    s = str(tok or "").strip()
+    s = s.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return re.sub(r"\.(?:exe|com|bat|cmd)$", "", s)
+
+
+def _shell_skip_wrapper(toks: list[str], idx: int, base: str) -> int:
+    """Skip a launcher wrapper's own options; return the index of the wrapped command word."""
+    flags = _WRAPPER_VALUE_FLAGS.get(base, frozenset())
+    i = idx + 1
+    while i < len(toks):
+        t = toks[i]
+        if t == "--":
+            return i + 1
+        if t[:1] in ("-", "/") and t not in ("-", "/"):
+            if t in flags and i + 1 < len(toks):
+                i += 2
+                continue
+            i += 1
+            continue
+        if base == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", t):
+            i += 1
+            continue
+        if base == "env" and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            i += 1
+            continue
+        break
+    return i
+
+
+def _shell_head_verb(toks: list[str]) -> tuple[int, str]:
+    """Resolve the effective command word of a token list, unwrapping launchers and shells.
+
+    ``sudo -u root``, ``env -C dir``, ``timeout 30``, ``xargs``-style prefixes and the inline
+    interpreter heads (``bash -lc``, ``cmd /c``, ``pwsh -Command``) are skipped so the verb that
+    actually runs is classified, never the wrapper.
+    """
+    idx = 0
+    n = len(toks)
+    while idx < n and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[idx]):
+        idx += 1
+    while idx < n:
+        base = _shell_base_name(toks[idx])
+        if base in _WRAPPER_SKIP_BINS:
+            nxt = _shell_skip_wrapper(toks, idx, base)
+            idx = nxt if nxt > idx else idx + 1
+            continue
+        break
+    if idx >= n:
+        return n, ""
+    head = _shell_base_name(toks[idx])
+    if head in _SHELL_HEAD_NAMES:
+        idx += 1
+        while idx < n and (toks[idx][:1] in ("-", "/") or toks[idx] == "-"):
+            # `bash -lc` carries its script in the cluster; the next word would be an argument.
+            idx += 1
+        if idx >= n:
+            return n, ""
+    return idx, _shell_base_name(toks[idx])
+
+
+def _shell_producer_operands(prev_seg: str) -> tuple[list[str], list[str]]:
+    """Literal paths the producer side of a pipeline emits (``Get-ChildItem <dir> | …``)."""
+    toks = _tokenize_shell_segment(str(prev_seg or ""))
+    if not toks:
+        return [], []
+    idx, verb = _shell_head_verb(toks)
+    if not verb or verb not in _READ_PRODUCER_VERBS:
+        return [], []
+    tail = toks[idx + 1 :]
+    if verb in ("find", "gfind"):
+        lead: list[str] = []
+        for t in tail:
+            if t[:1] in ("-", "!", "("):
+                break
+            lead.append(t)
+        tail = lead
+    return _shell_operand_kinds(tail, win_flags=False)
+
+
+def _shell_find_operands(args: list[str]) -> tuple[list[str], list[str]]:
+    """``find`` matches become targets under -delete/-exec/-fprint/-ok, plus any path the -exec
+    command itself writes (``find src -exec cp {} <outside>``)."""
+    lead: list[str] = []
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t[:1] in ("-", "!", "("):
+            break
+        lead.append(t)
+        i += 1
+    rest = [a.lower() for a in args[i:]]
+    mutating = any(
+        r in _FIND_MUTATING_FLAGS or any(r.startswith(fl + "=") for fl in _FIND_MUTATING_FLAGS)
+        for r in rest
+    )
+    if not mutating:
+        return [], []
+    abs_o, rel_o = _shell_operand_kinds(lead, win_flags=False)
+    # `-exec`/`-execdir`/`-ok` run a command per match: its literal operands are written too.
+    j = i
+    while j < len(args):
+        if args[j].lower() not in ("-exec", "-execdir", "-ok", "-okdir"):
+            j += 1
+            continue
+        inner: list[str] = []
+        k = j + 1
+        while k < len(args) and args[k] not in (";", "\\;", "+", "\\+"):
+            inner.append(args[k])
+            k += 1
+        if inner:
+            iabs, irel = _shell_operand_tokens(inner, depth=1)
+            abs_o.extend(t for t in iabs if "{}" not in t)
+            rel_o.extend(t for t in irel if "{}" not in t)
+        j = k + 1
+    return abs_o, rel_o
+
+
+def _shell_tar_operands(args: list[str]) -> tuple[list[str], list[str]]:
+    """``tar`` extraction/creation targets (``-C dir``, bundled ``-xfC``), listing stays inert."""
+    low = [a.lower() for a in args]
+    writes = any(
+        fl in _TAR_WRITE_FLAGS
+        or fl.startswith(("--directory=", "--to-command="))
+        or bool(re.match(r"^-[A-Za-z]*[xcurAC]", fl))
+        for fl in low
+    )
+    if not writes:
+        return [], []
+    extra: list[str] = []
+    for a in args:
+        la = a.lower()
+        if la.startswith("--directory="):
+            extra.append(a.split("=", 1)[1])
+        elif a.startswith("-C") and len(a) > 2:
+            extra.append(a[2:])
+    abs_o, rel_o = _shell_operand_kinds([*args, *extra], win_flags=False)
+    return abs_o, rel_o
+
+
+def _shell_attached_flag_values(args: list[str], shorts: tuple[str, ...], longs: tuple[str, ...]) -> list[str]:
+    """Values bound to a flag without a space (`unzip -d<dir>`, `ln -t<dir>`, `--directory=<dir>`)."""
+    out: list[str] = []
+    for a in args:
+        low = a.lower()
+        for lf in longs:
+            if low.startswith(lf + "="):
+                out.append(a.split("=", 1)[1])
+        if a.startswith("--"):
+            continue
+        for sf in shorts:
+            if a.startswith(sf) and len(a) > len(sf):
+                out.append(a[len(sf) :])
+                break
+    return out
+
+
+def _shell_unzip_operands(args: list[str]) -> tuple[list[str], list[str]]:
+    """``unzip`` targets: extraction writes, ``-l``/``-t``/``-v`` only read the archive."""
+    low = [a.lower() for a in args]
+    if any(fl in _UNZIP_READONLY_FLAGS for fl in low) and not any(fl.startswith("-d") for fl in low):
+        return [], []
+    extra = _shell_attached_flag_values(args, ("-d",), ())
+    return _shell_operand_kinds([*args, *extra], win_flags=False)
+
+
+def _shell_dd_operands(args: list[str]) -> tuple[list[str], list[str]]:
+    """``dd`` writes only the value of ``of=``; ``if=``/``bs=`` are not operands."""
+    abs_o: list[str] = []
+    rel_o: list[str] = []
+    for a in args:
+        m = re.match(r"^of=(.+)$", a, re.IGNORECASE)
+        if not m:
+            continue
+        ai, ri = _shell_operand_kinds([m.group(1)], win_flags=False)
+        abs_o.extend(ai)
+        rel_o.extend(ri)
+    return abs_o, rel_o
+
+
+def _shell_xargs_command(args: list[str]) -> list[str]:
+    """The argv prefix after an ``xargs``/``parallel`` option block (the command that runs)."""
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t == "--":
+            return args[i + 1 :]
+        if t[:1] in ("-", "/"):
+            if t.lower() in _XARGS_VALUE_FLAGS and i + 1 < len(args):
+                i += 2
+                continue
+            i += 1
+            continue
+        break
+    return args[i:]
+
+
+def _shell_xargs_operands(
+    verb: str, args: list[str], prev_seg: str, depth: int
+) -> tuple[list[str], list[str]]:
+    """``xargs``/``parallel`` argv prefix plus the words its stdin producer hands it."""
+    inner = _shell_xargs_command(args)
+    abs_o: list[str] = []
+    rel_o: list[str] = []
+    if depth < 3 and inner:
+        abs_o, rel_o = _shell_operand_tokens(inner, prev_seg="", depth=depth + 1)
+    if any("{}" in t for t in inner):
+        abs_o = [t for t in abs_o if "{}" not in t]
+        rel_o = [t for t in rel_o if "{}" not in t]
+    if not (abs_o or rel_o):
+        pabs, prel = _shell_producer_operands(prev_seg)
+        abs_o = [*abs_o, *pabs]
+        rel_o = [*rel_o, *prel]
+    return abs_o, rel_o
+
+
+def _shell_foreach_operands(
+    args: list[str], prev_seg: str, depth: int
+) -> tuple[list[str], list[str]]:
+    """``… | ForEach-Object { Remove-Item $_ }``: the body runs once per piped item."""
+    inner = [t for t in args if t not in ("{", "}", "(", ")")]
+    if not inner:
+        return _shell_producer_operands(prev_seg)
+    has_placeholder = any(_PIPELINE_PLACEHOLDER_RE.match(t) for t in inner)
+    abs_o: list[str] = []
+    rel_o: list[str] = []
+    if depth < 3:
+        abs_o, rel_o = _shell_operand_tokens(inner, prev_seg="", depth=depth + 1)
+    if has_placeholder or not (abs_o or rel_o):
+        pabs, prel = _shell_producer_operands(prev_seg)
+        abs_o = [t for t in abs_o if not _PIPELINE_PLACEHOLDER_RE.match(t)] + pabs
+        rel_o = [t for t in rel_o if not _PIPELINE_PLACEHOLDER_RE.match(t)] + prel
+    return abs_o, rel_o
+
+
+def _shell_start_process_payload(args: list[str]) -> str:
+    """Rebuild the command ``Start-Process <file> -ArgumentList '<args>'`` executes."""
+    file_tok = ""
+    arg_toks: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        low = a.lower()
+        if low.startswith(("-argumentlist:", "-args:")):
+            arg_toks.extend(x for x in a.split(":", 1)[1].split(",") if x)
+            i += 1
+            continue
+        if low in ("-argumentlist", "-args"):
+            i += 1
+            while i < len(args) and not args[i].startswith("-"):
+                arg_toks.extend(x for x in args[i].split(",") if x)
+                i += 1
+            continue
+        if low in ("-filepath", "-pspath") and i + 1 < len(args):
+            file_tok = args[i + 1]
+            i += 2
+            continue
+        if a[:1] in ("-", "/"):
+            i += 1
+            continue
+        if not file_tok:
+            file_tok = a
+        i += 1
+    return " ".join(t for t in [file_tok, *arg_toks] if t).strip()
+
+
+def _shell_start_process_operands(
+    args: list[str], depth: int
+) -> tuple[list[str], list[str]]:
+    """``Start-Process <file> -ArgumentList '<args>'``: the exec is file + argument list."""
+    if depth >= 3:
+        return [], []
+    payload = _shell_start_process_payload(args)
+    if not payload:
+        return [], []
+    return _shell_mutating_operands(payload, _depth=depth + 1)
+
+
+def _strip_redirect_tokens(tokens: list[str]) -> list[str]:
+    """Drop redirection operators and their targets; those paths are tracked separately."""
+    out: list[str] = []
+    skip = False
+    for t in tokens:
+        if skip:
+            skip = False
+            continue
+        if re.fullmatch(r"(?:\d*>>?|\d*<|&>>?|<>)", t):
+            skip = True
+            continue
+        if re.fullmatch(r"(?:\d*>>?|\d*<|&>>?)\S+", t) or re.fullmatch(r"\d*>>?&\d+", t):
+            continue
+        out.append(t)
+    return out
+
+
+def _shell_operand_tokens(
+    toks: list[str], *, prev_seg: str = "", depth: int = 0
+) -> tuple[list[str], list[str]]:
+    """Path operands of the effective mutating verb in a token list."""
+    idx, verb = _shell_head_verb(toks)
+    if not verb:
+        return [], []
+    args_tail = _strip_redirect_tokens(toks[idx + 1 :])
+    if verb in _SCRIPT_INPLACE_VERBS:
+        return _shell_script_inplace_operands(verb, args_tail)
+    if verb in ("find", "gfind"):
+        return _shell_find_operands(args_tail)
+    if verb in ("tar", "bsdtar", "gtar"):
+        return _shell_tar_operands(args_tail)
+    if verb == "unzip":
+        return _shell_unzip_operands(args_tail)
+    if verb == "dd":
+        return _shell_dd_operands(args_tail)
+    if verb in _XARGS_BINS:
+        return _shell_xargs_operands(verb, args_tail, prev_seg, depth)
+    if verb in _FOREACH_PIPELINE_VERBS:
+        return _shell_foreach_operands(args_tail, prev_seg, depth)
+    if verb in _PS_START_PROCESS_VERBS:
+        return _shell_start_process_operands(args_tail, depth)
+    if verb not in _PATH_OPERAND_VERBS:
+        return [], []
+    abs_o, rel_o = _shell_operand_kinds(args_tail, win_flags=verb in _WIN_ONLY_PATH_VERBS)
+    if verb in ("install", "ln"):
+        extra = _shell_attached_flag_values(args_tail, ("-t",), ("--target-directory",))
+        if extra:
+            eabs, erel = _shell_operand_kinds(extra, win_flags=False)
+            abs_o = [*abs_o, *eabs]
+            rel_o = [*rel_o, *erel]
+    if verb in _PS_PIPELINE_PATH_CMDLETS and not (abs_o or rel_o) and prev_seg:
+        # `Get-ChildItem <dir> | Remove-Item`: the cmdlet's -Path comes from the pipeline.
+        pabs, prel = _shell_producer_operands(prev_seg)
+        abs_o = [*abs_o, *pabs]
+        rel_o = [*rel_o, *prel]
+    return abs_o, rel_o
+
+
+def _shell_mutating_operands(
+    seg: str, *, prev_seg: str = "", _depth: int = 0
+) -> tuple[list[str], list[str]]:
     """Path operands of a mutating shell verb in *seg*, split into absolute and relative.
 
     Both spellings matter: an absolute operand names a location outside the caller's lane on its
@@ -1038,35 +1529,68 @@ def _shell_mutating_operands(seg: str) -> tuple[list[str], list[str]]:
     cwd (`rm -rf ../repo/src`). Known launcher wrappers (``sudo``, ``cmd /c``, ``powershell -Command``)
     are skipped so the verb is resolved, never a flag or an argument; long-form PowerShell cmdlets and
     in-place editors resolve their file operands the same way as the POSIX spelling of the intent.
+
+    Wrappers that hand the path in later are resolved too: an ``xargs`` argv prefix gets the words
+    its stdin producer emits, a PowerShell pipeline cmdlet gets ``Get-ChildItem``'s operand, a
+    ``ForEach-Object`` body substitutes ``$_`` with them, and ``Start-Process`` re-parses its file
+    plus ``-ArgumentList``.
     """
     toks = _tokenize_shell_segment(str(seg or ""))
     if not toks:
         return [], []
-    idx = 0
-    while idx < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[idx]):
-        idx += 1
-    while idx < len(toks) and toks[idx].lower() in ("sudo", "doas", "command", "builtin", "nohup", "exec", "env", "time", "nice"):
-        idx += 1
-    if idx < len(toks):
-        head = re.sub(r"\.(?:exe|com|bat|cmd)$", "", toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower())
-        if head in ("cmd", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "fish"):
-            idx += 1
-            while idx < len(toks) and toks[idx][:1] in ("-", "/"):
-                idx += 1
-    if idx >= len(toks):
-        return [], []
-    verb = re.sub(r"\.(?:exe|com|bat|cmd)$", "", toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower())
-    args_tail = toks[idx + 1 :]
-    if verb in _SCRIPT_INPLACE_VERBS:
-        return _shell_script_inplace_operands(verb, args_tail)
-    if verb not in _PATH_OPERAND_VERBS:
-        return [], []
-    return _shell_operand_kinds(args_tail, win_flags=verb in _WIN_ONLY_PATH_VERBS)
+    return _shell_operand_tokens(toks, prev_seg=prev_seg, depth=_depth)
 
 
 def _shell_mutating_abs_operands(seg: str) -> list[str]:
     """Absolute path operands of a mutating shell verb in *seg* (relative operands excluded)."""
     return _shell_mutating_operands(seg)[0]
+
+
+# Verbs that legitimately name no path (they read stdin and only write stdout when operand-free).
+_MUTATION_OPTIONAL_OPERAND_VERBS = frozenset({"tee"})
+
+
+def _shell_path_mutation_unresolved(args: Any) -> bool:
+    """True when a path-mutating command was recognised but no write/delete operand resolved.
+
+    A worktree clamp can only prove containment from a target set. A mutating verb that yields no
+    operand at all (`find … -delete` whose expression the extractor could not follow, `tar` with a
+    generated `-C`, an `xargs` argv prefix with no literal producer, `Start-Process` whose argument
+    list rebuilds nothing) therefore cannot be checked: the caller must fail closed instead of
+    falling back to "the command's cwd is inside the lane". Read-only verbs and commands that are
+    not mutating at all never report unresolved.
+    """
+    text = str(_terminal_command(args) or "")
+    if not text:
+        return False
+    for cand in _shell_candidate_texts(text):
+        if not _is_mutating_terminal_text(cand):
+            continue
+        prev_seg = ""
+        for seg in _split_shell_segments_outside_quotes(cand) or ():
+            toks = _tokenize_shell_segment(seg)
+            prev = prev_seg
+            prev_seg = seg
+            if not toks:
+                continue
+            idx, verb = _shell_head_verb(toks)
+            if not verb or verb in _MUTATION_OPTIONAL_OPERAND_VERBS:
+                continue
+            args_tail = toks[idx + 1 :]
+            abs_o, rel_o = _shell_operand_tokens(toks, prev_seg=prev, depth=0)
+            if abs_o or rel_o:
+                continue
+            if verb in _SCRIPT_INPLACE_VERBS or verb in ("find", "gfind", "tar", "bsdtar", "gtar", "unzip", "dd"):
+                # Conditional verbs only mutate under their write flags; when this segment is not
+                # itself mutating it is a read (`tar -tf`, `sed s/a/b/ f`) with no target.
+                if _has_mutating_measurement_flag(seg):
+                    return True
+                continue
+            if verb in _XARGS_BINS and not _shell_xargs_command(args_tail):
+                continue  # bare `xargs` is `xargs echo`
+            if verb in _PATH_OPERAND_VERBS or verb in _XARGS_BINS or verb in _FOREACH_PIPELINE_VERBS or verb in _PS_START_PROCESS_VERBS:
+                return True
+    return False
 
 
 def _shell_glob_static_prefix(raw: str) -> str:
@@ -1122,10 +1646,22 @@ def _terminal_target_paths(
         eff_cwd = _extract_shell_cd(cand, base_cwd=base_cwd, scratch_dir=scratch_dir) or str(base_cwd or "")
         raw_targets = list(analyzed["targets"])
         raw_relative: list[str] = []
+        prev_seg = ""
         for seg in _split_shell_segments_outside_quotes(cand) or ():
-            abs_ops, rel_ops = _shell_mutating_operands(seg)
+            abs_ops, rel_ops = _shell_mutating_operands(seg, prev_seg=prev_seg)
             raw_targets.extend(abs_ops)
             raw_relative.extend(rel_ops)
+            prev_seg = seg
+        if _NODE_INLINE_RE.search(analyzed["skeleton"]):
+            # `node -e "fs.rmSync('<path>')"`: the path is a JS string literal, so it resolves
+            # against the same cwd as a shell operand would.
+            for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                for lit in _js_inline_targets(chunk):
+                    exp_lit = _expand_shell_target(lit, var_map, scratch_dir=scratch_dir)
+                    if re.match(r"^[A-Za-z]:[\\/]", exp_lit) or exp_lit.startswith(("/", "\\\\", "~")):
+                        raw_targets.append(exp_lit)
+                    else:
+                        raw_relative.append(exp_lit)
         resolved = [_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in raw_targets]
         if include_relative:
             for rel_tok in raw_relative:
