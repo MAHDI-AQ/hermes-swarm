@@ -2,14 +2,14 @@
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
 verification pass for this document was **2026-12-11** on branch `v25-production-readiness` at commit
-`6217c3c`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
+`a569ae3`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
 Releases for this repository is empty and the newest tag is `v21.0.0`, so there is nothing to
 download for it yet — install from a checkout.
 
-Evidence is CI run **48803865663** at `6217c3c` (green on Windows, macOS, Linux, host-doctor and docs)
-plus a local Windows run. At `6217c3c` CI recorded `803 passed, 8 skipped` on Windows and
-`795 passed, 16 skipped` on macOS/Linux; the local Windows suite was `807 passed, 4 skipped`
-(`811 collected`). The local/CI difference is expected platform skips.
+Evidence is CI run **48878701662** at `a569ae3` (green on Windows, macOS, Linux, host-doctor and docs)
+plus a local Windows run. At `a569ae3` CI recorded `949 passed, 8 skipped` on Windows and
+`941 passed, 16 skipped` on macOS/Linux; the local Windows suite was `953 passed, 4 skipped`
+(`957 collected`). The local/CI difference is expected platform skips.
 
 ## Status definitions
 
@@ -51,20 +51,20 @@ interpreters from the absence of a declaration.
 
 | OS | Status | Evidence / notes |
 |---|---|---|
-| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `6217c3c`: `807 passed, 4 skipped` (`811 collected`); CI Windows `803 passed, 8 skipped`; desktop build, SSR, Chromium, install + `--verify` all passed. |
+| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `a569ae3`: `953 passed, 4 skipped` (`957 collected`); CI Windows `949 passed, 8 skipped`; desktop build, SSR, Chromium, install + `--verify` all passed. |
 | Windows 10 | **Unverified** | Same installer code path is intended to work; no run in this tree. |
-| macOS (Apple silicon) | **Tested (CI)** | CI `macos-latest` at `6217c3c`: `795 passed, 16 skipped`; desktop build/SSR and install passed. |
+| macOS (Apple silicon) | **Tested (CI)** | CI `macos-latest` at `a569ae3`: `941 passed, 16 skipped`; desktop build/SSR and install passed. |
 | macOS (Intel) | **Best effort / Unverified** | No run. |
-| Linux x86_64 (glibc) | **Tested (CI)** | CI `ubuntu-latest` at `6217c3c`: `795 passed, 16 skipped`; desktop build/SSR and install passed. |
+| Linux x86_64 (glibc) | **Tested (CI)** | CI `ubuntu-latest` at `a569ae3`: `941 passed, 16 skipped`; desktop build/SSR and install passed. |
 | Linux arm64 | **Unverified** | No run. |
 | WSL2 | **Unverified** | No run. The Windows installer path is not a substitute for a native Linux run. |
-| Containers / CI containers | **Verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners all completed the suite at `6217c3c`. |
+| Containers / CI containers | **Verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners all completed the suite at `a569ae3`. |
 
 ## Python versions
 
 | Python | Status | Notes |
 |---|---|---|
-| `3.11` | **Tested (test suite)** | CI at `6217c3c`: Windows `803 passed, 8 skipped`; macOS and Linux `795 passed, 16 skipped`. Local Windows `807 passed, 4 skipped`. |
+| `3.11` | **Tested (test suite)** | CI at `a569ae3`: Windows `949 passed, 8 skipped`; macOS and Linux `941 passed, 16 skipped`. Local Windows `953 passed, 4 skipped`. |
 | `3.14.9` | **Tested (scripts)** | `install.py --dry-run`, `check_tool_namespaces.py`, and `audit_score.py --selftest` ran under this interpreter. |
 | `3.13.x` | **Unverified** | No run. `uv run` resolved to `3.13.15` when invoked, but the suite was not executed there. |
 | `3.12.x` | **Unverified** | No run. |
@@ -92,15 +92,15 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 
 | Component | Status | Evidence |
 |---|---|---|
-| Python plugin test suite | **Tested (local Windows + CI)** | Local `6217c3c`: `807 passed, 4 skipped` (`811 collected`); CI run 48803865663: Windows `803 passed, 8 skipped`. |
-| Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 48803865663 at `6217c3c`: `795 passed, 16 skipped` on both. |
+| Python plugin test suite | **Tested (local Windows + CI)** | Local `a569ae3`: `953 passed, 4 skipped` (`957 collected`); CI run 48878701662: Windows `949 passed, 8 skipped`. |
+| Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 48878701662 at `a569ae3`: `941 passed, 16 skipped` on both. |
 | Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks) locally (Node 26.4.0) and in CI (Node 20). |
-| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `6217c3c`. |
+| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `a569ae3`. |
 | Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 lines, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK`. |
 | Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including the capacity/profile strip and windowed member grid. A real Hermes Desktop app mount remains unverified. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
-| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes at `6217c3c`. |
+| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes at `a569ae3`. |
 | Installer `--verify` | **Tested (CI, throwaway home)** | Exits `0` immediately after that install. On a long-lived host it can still fail with SHA-256 drift when the installed copy predates the checkout; that is expected drift, not a clean-install result. |
 | Uninstaller | **Tested** | Refuses while a gateway/desktop pid owns the home (`4 / LIVE_PROCESS`) or a file is held (`3 / IN_USE`) and changes nothing in either case; on success it detaches the halves into a quarantine, deletes them, and only then disables config. Proven by `test_v25_ops_recovery.py` and `test_v25_install_matrix.py`. |
 | Rollback + two-version drill | **Tested** | `scripts/rollback.py --drill --to <24.0.0> --candidate <24.1.0 copy>` runs install → upgrade → rollback → verify → bus round-trip and exits `0` (`test_rollback_drill_two_versions`). A live pid gives `4`, an unreadable database gives `5` with the install untouched. |
@@ -121,8 +121,8 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | 50 members in one root / 200 total | **Unverified** | Not executed. |
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Unverified** | Plan says only simulated; no real held handle test in this pass. |
-| macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `6217c3c`. |
-| CI matrix (Windows/macOS/Linux) | **Verified** | Run **48803865663** at `6217c3c`: all five jobs green (Windows, macOS, Linux, host-doctor, docs). |
+| macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `a569ae3`. |
+| CI matrix (Windows/macOS/Linux) | **Verified** | Run **48878701662** at `a569ae3`: all five jobs green (Windows, macOS, Linux, host-doctor, docs). |
 
 ## How to reproduce the tested rows
 
