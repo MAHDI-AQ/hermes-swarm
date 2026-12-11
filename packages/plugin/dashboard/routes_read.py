@@ -204,7 +204,7 @@ def telemetry(
         if state_path.exists():
             state_conn = _auth._open_state()
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"telemetry unavailable: {exc}"}
+        return {"ok": False, "error": f"telemetry unavailable: {_auth._redact_error_text(exc)}"}
 
     try:
         board = _auth._board_state()
@@ -250,7 +250,7 @@ def state(
     try:
         conn = _auth._open_ro(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
     try:
         payload, _ = board.payload_for(
             conn,
@@ -265,7 +265,7 @@ def state(
         )
         return payload
     except Exception as exc:
-        return {"ok": False, "error": f"state read failed: {exc}"}
+        return {"ok": False, "error": f"state read failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(conn)
 
@@ -293,7 +293,7 @@ def brief(
     try:
         conn = _auth._open_ro(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
     state_conn = None
     try:
         st, refused_flag = board.payload_for(
@@ -353,7 +353,7 @@ def brief(
             "morning_digest": morning_digest,
         }
     except Exception as exc:
-        return {"ok": False, "error": f"brief read failed: {exc}"}
+        return {"ok": False, "error": f"brief read failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(state_conn, conn)
 
@@ -395,7 +395,7 @@ def audit_verify_endpoint(
             "anomalies": [],
         }
     except Exception as exc:
-        return {"ok": False, "error": f"audit verify failed: {exc}"}
+        return {"ok": False, "error": f"audit verify failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(conn)
 
@@ -477,7 +477,7 @@ def replay_endpoint(
             "git_tree_sha": "",
         }
     except Exception as exc:
-        return {"ok": False, "error": f"replay failed: {exc}"}
+        return {"ok": False, "error": f"replay failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(conn)
 
@@ -725,7 +725,7 @@ def flamegraph_endpoint(
             "spans": spans,
         }
     except Exception as exc:
-        return {"ok": False, "error": f"flamegraph failed: {exc}"}
+        return {"ok": False, "error": f"flamegraph failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(conn)
 
@@ -1012,7 +1012,7 @@ def transcript(
         bus = _auth._open_ro(bus_path)
         state_conn = _auth._open_state()
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"transcript unavailable: {exc}"}
+        return {"ok": False, "error": f"transcript unavailable: {_auth._redact_error_text(exc)}"}
 
     try:
         board = _auth._board_state()
@@ -1038,6 +1038,6 @@ def transcript(
             response.status_code = 403
         return out
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"transcript unavailable: {exc}"}
+        return {"ok": False, "error": f"transcript unavailable: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(bus, state_conn)

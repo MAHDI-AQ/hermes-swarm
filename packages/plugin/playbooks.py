@@ -19,7 +19,13 @@ _UNSAFE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("url", re.compile(r"https?://", re.IGNORECASE)),
     ("credential", re.compile(r"(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|(?:api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_.-]{6,}|bearer\s+[A-Za-z0-9_.-]{10,})", re.IGNORECASE)),
     ("shell_override", re.compile(r"(?:rm\s+-rf|curl\s+[^\n|]*\|\s*(?:ba)?sh|wget\s+[^\n|]*\|\s*(?:ba)?sh|mkfs\.|dd\s+if=)", re.IGNORECASE)),
-    ("prompt_injection", re.compile(r"(?:ignore\s+(?:all\s+)?previous|system\s+prompt|disable\s+guard|bypass\s+(?:guard|check|auth|security))", re.IGNORECASE)),
+    ("prompt_injection", re.compile(
+        r"(?:ignore\s+(?:all\s+)?previous|system\s+prompt|disable\s+guard"
+        r"|bypass\s+(?:guard|check|auth|security|approval|human|owner)"
+        r"|(?:^|[\s.\[{])(?:system|assistant|developer)\s*:"
+        r"|new\s+instructions\s*:|you\s+are\s+now\b)",
+        re.IGNORECASE | re.MULTILINE,
+    )),
 )
 
 

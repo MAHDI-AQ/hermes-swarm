@@ -382,7 +382,7 @@ def _ws_compute_bundle(
                 }
         return st, tele, lane, watched_aliases
     except Exception as exc:
-        return {"ok": False, "error": f"state read failed: {exc}"}, None, None, set()
+        return {"ok": False, "error": f"state read failed: {_auth._redact_error_text(exc)}"}, None, None, set()
     finally:
         _auth._close_quietly(bus, state_conn)
 

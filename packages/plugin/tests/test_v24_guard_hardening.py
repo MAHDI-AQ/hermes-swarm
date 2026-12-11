@@ -179,9 +179,9 @@ def test_nc7_mid_session_arming_hint_and_attachments_paste(guard_env):
     assert isinstance(out, dict) and init._SWARM_ARMED_HINT in str(out.get("context") or "")
 
     # Composer paste recognition covers both composer-pastes/ and attachments/
-    assert hooks._is_composer_paste_ref("C:/Users/mahdi/AppData/Local/hermes/composer-pastes/pasted_content_123.txt") is True
-    assert hooks._is_composer_paste_ref("C:/Users/mahdi/AppData/Local/hermes/attachments/pasted_content_123.txt") is True
-    assert hooks._is_composer_paste_ref("C:/Users/mahdi/Projects/repo/notes.txt") is False
+    assert hooks._is_composer_paste_ref("C:/Users/user/AppData/Local/hermes/composer-pastes/pasted_content_123.txt") is True
+    assert hooks._is_composer_paste_ref("C:/Users/user/AppData/Local/hermes/attachments/pasted_content_123.txt") is True
+    assert hooks._is_composer_paste_ref("C:/Users/user/Projects/repo/notes.txt") is False
 
 
 def test_b03_nc4_nc24_tier3_single_use_parser_and_no_coord_self_approve(guard_env):

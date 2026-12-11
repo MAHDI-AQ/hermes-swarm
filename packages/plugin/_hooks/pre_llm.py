@@ -399,7 +399,7 @@ def _on_pre_llm_call(
                     msg_id = int(row["id"])
                     if _mark_steer_seen_ram(canon_sid, msg_id):
                         sender = _rs._flat(row["sender_name"] or _rs._short_id(str(row["sender_session"] or "")), 80)
-                        order = _rs._flat(row["body"], 1600)
+                        order = _rs._flat(str(row["body"] or "").replace(_rs.DATA_PREFIX, "[mail]"), 1600)
                         steer_line = f'{_rs.DATA_PREFIX} Update from {sender}: "{order}"'
 
             dyn_reminder = ""

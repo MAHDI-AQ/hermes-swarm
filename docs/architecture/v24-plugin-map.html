@@ -110,7 +110,7 @@
     <span class="pill"><b>v24 code</b> 5fdd854 · <b>v25 branch</b> f6cfe75</span>
     <span class="pill"><b>branch</b> v25-production-readiness</span>
     <span class="pill good"><b>origin/v25</b> pushed</span>
-    <span class="pill good"><b>pytest</b> 346 passed · 2 skipped · 0 failed</span>
+    <span class="pill good"><b>pytest</b> 364 passed · 3 skipped · 0 failed</span>
     <span class="pill warn"><b>v25 gate</b> audit not yet run</span>
   </div>
 </header>
@@ -129,7 +129,7 @@
 <section class="view on" id="v-map">
   <div class="grid g4" style="margin-bottom:14px">
     <div class="kpi"><div class="v">127</div><div class="l">Python modules (v25)</div><div class="d">19 top-level + 108 subpackage</div></div>
-    <div class="kpi"><div class="v">68,425</div><div class="l">runtime Python LOC (v25)</div><div class="d">+670 for the three splits</div></div>
+    <div class="kpi"><div class="v">68,603</div><div class="l">runtime Python LOC (v25)</div><div class="d">+848 for splits + security</div></div>
     <div class="kpi"><div class="v">23,067</div><div class="l">Desktop LOC · 22 modules</div><div class="d">plugin.js 984,860 B</div></div>
     <div class="kpi"><div class="v">974</div><div class="l">largest module LOC (v25)</div><div class="d">every module ≤1,100</div></div>
   </div>
@@ -466,7 +466,7 @@
         <tr><td>Largest Python module</td><td>9,103 L</td><td class="good">974 L (−89%)</td></tr>
         <tr><td>Modules over 1,800 L</td><td>4</td><td class="good">0</td></tr>
         <tr><td>Facade size</td><td>monoliths</td><td class="good">20–155 L</td></tr>
-        <tr><td>Collected tests</td><td>240</td><td class="good">348</td></tr>
+        <tr><td>Collected tests</td><td>240</td><td class="good">367</td></tr>
         <tr><td>Desktop modules</td><td>14</td><td>22 (all ≤1,800)</td></tr>
         <tr><td>RTL coverage</td><td>none</td><td class="good">5 tabs × 3 widths</td></tr>
         <tr><td>Installer parity</td><td>line-based</td><td class="good">SHA-256 per file</td></tr>
@@ -478,7 +478,7 @@
     <div class="card">
       <h3 class="warn">What is not better / still debt</h3>
       <ul class="tight">
-        <li><b>Raw LOC rose +10,937 vs v23 (+19%).</b> The consultation projected −8,500. Facade and re-export scaffolding cost more than the deleted boilerplate. The v25 splits added +670; reported, not hidden.</li>
+        <li><b>Raw LOC rose +11,115 vs v23 (+19%).</b> The consultation projected −8,500. Facade and re-export scaffolding cost more than the deleted boilerplate. The v25 splits and security hardening added +848; reported, not hidden.</li>
         <li><b>V25.2 splits complete:</b> <code>watchdog</code> 24 L + <code>_watchdog/</code> (7 modules, max 709), <code>event_hub</code> 25 L + <code>_hub/</code> (5, max 974), <code>policies</code> 22 L + <code>_policies/</code> (6, max 631). Every runtime module is ≤1,100 L.</li>
         <li><b>Docs dossiers 01–06 are v23 behavioral baselines.</b> They carry addenda and resolve through the new facade map; their line numbers were not rewritten line-by-line.</li>
         <li><b>Core SDK patch is still installed.</b> 84 insertions in two <code>hermes-agent</code> files. V25.1 no longer depends on it (stock-host fallback + frozen-prompt delivery are tested), but the patch itself must be removed at the v25 gate.</li>
@@ -491,8 +491,8 @@
 
   <div class="grid g3">
     <div class="kpi"><div class="v">−89%</div><div class="l">largest module</div><div class="d">9,103 → 974 L</div></div>
-    <div class="kpi"><div class="v">+10,937</div><div class="l">net Python LOC vs v23</div><div class="d">+670 from the v25 splits</div></div>
-    <div class="kpi"><div class="v">+108</div><div class="l">tests collected</div><div class="d">240 → 348</div></div>
+    <div class="kpi"><div class="v">+11,115</div><div class="l">net Python LOC vs v23</div><div class="d">+848 from splits + security</div></div>
+    <div class="kpi"><div class="v">+127</div><div class="l">tests collected</div><div class="d">240 → 367</div></div>
   </div>
 </section>
 
@@ -504,7 +504,7 @@
   </div>
   <table>
     <tr><th>Row</th><th>State</th><th>Evidence</th></tr>
-    <tr><td>v25 branch gate (WIP)</td><td class="warn">IN PROGRESS</td><td>branch <code>v25-production-readiness</code>, commit <code>f6cfe75</code>; <code>pytest</code> 346 passed, 2 skipped (348 collected); doctor 9 tools / 18 hooks; 0 namespace collisions; full v25 audit not yet run</td></tr>
+    <tr><td>v25 branch gate (WIP)</td><td class="warn">IN PROGRESS</td><td>branch <code>v25-production-readiness</code>, commit <code>f6cfe75</code>; <code>pytest</code> 364 passed, 3 skipped (367 collected); doctor 9 tools / 18 hooks; 0 namespace collisions; full v25 audit not yet run</td></tr>
     <tr><td>Source complete (v24)</td><td class="good">YES</td><td>branch <code>v24-production-hardening</code>, commit <code>5fdd854</code>, clean tree, 167 files, +85,704/−66,040</td></tr>
     <tr><td>Gate complete</td><td class="good">YES</td><td><code>pytest packages/plugin/tests -q</code> → 315 passed, 2 skipped, 0 failed (317 collected), 86.76 s</td></tr>
     <tr><td>Built</td><td class="good">YES</td><td><code>node build.mjs</code> → v24.0.0, 22 modules, 23,067 L, 984,860 B, <code>node --check OK</code></td></tr>

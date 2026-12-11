@@ -1,0 +1,105 @@
+# Marketplace Readiness Checklist
+
+Candidate: `hermes-swarm` `24.0.0` on branch `v25-production-readiness` (current branch head; see
+`git log -1` for the exact SHA). This checklist was updated after the V25.3/V25.4/V25.6 workstreams;
+version bumps and releases remain out of scope until the v25 gate.
+
+Legend:
+
+- **PASS** — a file exists or a command was run in this tree and produced the stated result.
+- **UNVERIFIED** — not run, not present, or currently failing. Treat it as a release blocker until
+  it is replaced with evidence.
+
+No item is marked PASS because the code "looks right"; each PASS names the artifact or command that
+supports it.
+
+## Checklist
+
+| # | Item | Status | Evidence |
+|---:|---|---|---|
+| 1 | License is present and consistent | **PASS** | `LICENSE` is MIT (`Copyright (c) 2026 Mahdi Almiskin`); `packages/plugin/plugin.yaml:5` declares `license: MIT`. |
+| 2 | README cold-start path exists | **PASS** | `README.md` documents prerequisites, Windows/macOS/Linux commands, install, verify, uninstall, limitations, privacy, and support links. `python scripts/install.py --dry-run` exited `0` on this host. |
+| 3 | Clean-profile cold install | **UNVERIFIED** | No fresh user profile or clean VM was used. The current installed copy predates this branch. |
+| 4 | Installer dry-run | **PASS** | `python scripts/install.py --dry-run` printed the plugin, desktop, and both skill targets; config was already enabled; exit `0`. |
+| 5 | Installer `--verify` after install | **PASS** | `test_v25_install_matrix.py` installs into a temp `--hermes-home`, then `--verify` exits `0` with matching SHA-256 manifest; the live user home remains older than this branch (expected drift). |
+| 6 | Uninstaller | **PASS** | `test_v25_install_matrix.py` uninstalls from a temp home (including read-only files) and re-runs idempotently; it does not delete `$HERMES_HOME/plugin-data/swarm-bus/`. |
+| 7 | Python test suite | **PASS** | `pytest packages/plugin/tests -q --tb=short` → `364 passed, 3 skipped` in 133.62s (exit `0`, 367 collected) on Windows 11; the pytest interpreter was Python 3.11. |
+| 8 | Test suite is warning-free | **PASS** | The final full run produced no warnings. |
+| 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (exit `0`). |
+| 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v24.0.0`, 22 modules, 23,067 L, `node --check OK` (exit `0`). |
+| 11 | Desktop headless Chromium suite | **UNVERIFIED** | `browser_verify.mjs` requires `npm install` in `packages/desktop/tests` and Playwright browsers; not run. |
+| 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
+| 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`). |
+| 14 | Full 101-question audit | **UNVERIFIED** | `docs/v25/audit-ledger.md` records `0/101` answered, no frozen candidate SHA, and `92` open P0/P1 items by initialization. |
+| 15 | CI matrix (Windows/macOS/Linux) | **UNVERIFIED** | `.github/workflows/ci.yml` exists with `ubuntu-latest`, `macos-latest`, and `windows-latest` on Python 3.11, plus build, SSR, pytest, install/verify, and registration steps. No CI run, checks URL, or retained artifact is recorded in this tree. |
+| 16 | Security policy | **PASS** | `SECURITY.md` states supported versions, private reporting, scope, exclusions, and handling. |
+| 17 | Private advisory channel reachable | **UNVERIFIED** | `SECURITY.md` links `https://github.com/MAHDI-AQ/hermes-swarm/security/advisories/new`; permissions and enabled state were not checked. No email is published. |
+| 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
+| 19 | Support matrix | **PASS** | Document exists: `docs/SUPPORT-MATRIX.md` separates Tested, Best effort, Unverified, and Unsupported, with explicit `UNVERIFIED` OS/Python/Hermes/feature rows. |
+| 20 | Contribution guide | **PASS** | `CONTRIBUTING.md` documents the `uv` setup, test/build/install commands, architecture links, and PR rules including the no-core-edit invariant. |
+| 21 | Version lockstep in the repository | **PASS** | `plugin.yaml`, `packages/desktop/.hermes-package.json`, both `SKILL.md` files, and `plugin.js` all report `24.0.0`. |
+| 22 | Changelog | **PASS** | `CHANGELOG.md` has a `24.0.0` entry. No v25 entry is expected before the gate. |
+| 23 | Secret scan (credentials) | **PASS** | `git grep` for AWS/GitHub/OpenAI/Slack/Google/private-key shapes found no live credential. The matches are obvious fake fixtures: `sk-sec...1234` in `test_v20_mission_control_ade.py:119`, and `AKIAIO...MPLE`, `ghp_AB...2345`, `xoxb-1...ghij` in the concurrent `test_v25_security_redteam.py`. |
+| 24 | PII / personal-path scan | **PASS** | The hardcoded `C:/Users/mahdi/...` fixtures in `test_v24_guard_hardening.py` were replaced with `C:/Users/user/...`; the tree path scan now reports no personal home path. |
+| 25 | Docs links resolve | **PASS** | A relative-link scan over `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `docs/SUPPORT-MATRIX.md`, and this checklist reported no missing targets. |
+| 26 | Screenshots are honest | **PASS** | No PNG/JPG/WebP/MP4 assets are tracked (`git ls-files` count = 0); `README.md` explicitly says no screenshots are included. |
+| 27 | Issue/PR templates and code of conduct | **UNVERIFIED** | No `.github/ISSUE_TEMPLATE/`, pull-request template, or `CODE_OF_CONDUCT.md` is present. |
+| 28 | Support-bundle recipe (no secrets) | **UNVERIFIED** | No support-bundle script or documented recipe exists. |
+| 29 | Dependency and supply-chain policy | **UNVERIFIED** | No vendored Python packages; desktop `plugin.js` is zero-dependency. But `PyYAML` is required by the installer and custom packs, and FastAPI/Starlette/Uvicorn are host-provided. The plan's "zero runtime dependencies" claim does not hold as written. |
+| 30 | Architecture dossiers regenerated for v25 | **UNVERIFIED** | `docs/architecture/01`–`06` are v23 behavioral dossiers with v24 addenda; `file:line` pointers were not regenerated against this branch. |
+| 31 | No core files or bridge coupling | **PASS** | `git ls-files` has `0` files under `hermes-agent/` and `0` tracked `antigravity*` files; no static `import`/`from` of `antigravity*` exists under `packages/`. Host internals are accessed through the host API, not modified. |
+| 32 | Version frozen at `24.0.0` | **PASS** | All version-bearing files report `24.0.0`; no bump was made during this pass. |
+| 33 | Marketplace listing | **UNVERIFIED** | No listing, store metadata, or published release exists. Do not publish until the rows above are resolved. |
+| 34 | V25.3 platform/install matrix | **UNVERIFIED** | Windows real-handle lock/upgrade/uninstall now passes in `test_v25_install_matrix.py` (18 passed, 1 skipped); macOS/Linux and a non-admin clean-profile run still have no runner receipt. |
+| 35 | V25.4 security red team | **PASS** | `test_v25_security_redteam.py` covers SEC-01..08 with negative controls; fixed Tier-3 PowerShell/execute_code bypasses, metadata SSRF, and dashboard error redaction. Residual: `Origin: null` is accepted for Desktop compatibility (defense-in-depth, documented). |
+| 36 | V25.5 scenario E2E | **UNVERIFIED** | No live software task, knowledge task, crash/restart, 50-member scale, or 24→25 upgrade run. |
+
+## Summary
+
+| Status | Count |
+|---|---:|
+| PASS | 24 |
+| UNVERIFIED | 12 |
+| **Total** | **36** |
+
+The repository is **not marketplace-ready** on this evidence. Documentation, license, namespace
+separation, version lockstep, unit/SSR checks, the Windows real-lock installer proof, and the
+security red-team suite pass. Clean-machine install on macOS/Linux, a green live-home `--verify`, CI
+execution, the 101-question audit, scenario E2E, v25 dossiers, and the PII/path cleanup are not.
+
+## Evidence commands
+
+```bash
+# Repository and versions
+git rev-parse --short HEAD
+grep -n '^version' packages/plugin/plugin.yaml packages/plugin/skills/*/SKILL.md
+grep -n '"version"' packages/desktop/.hermes-package.json
+
+# Tests and gates
+pytest packages/plugin/tests -q --tb=short
+node packages/desktop/tests/surface.test.mjs
+python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
+python scripts/audit_score.py --selftest
+
+# Install behavior (dry-run only in this pass)
+python scripts/install.py --dry-run
+python scripts/install.py --verify   # run only after installing the same tree
+
+# Hygiene
+git ls-files | wc -l
+git grep -nI -E "C:\\\\Users\\\\|/home/[a-z]|/Users/[A-Za-z]"
+git grep -nI -E "(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)"
+ls -R .github 2>/dev/null || echo "no .github"
+```
+
+## Exit criteria for a PASS version of this checklist
+
+1. A clean-profile install on Windows, macOS, and Linux, each followed by a green `--verify`.
+2. CI runs the Python suite, desktop build, SSR, browser, namespace, and install checks on all three
+   operating systems, with artifacts retained.
+3. The full 101-question audit is frozen to a candidate SHA and has zero open P0/P1 and complete
+   coverage.
+4. V25.3, V25.4, and V25.5 receipts exist for the listed scenarios.
+5. The PII path in `test_v24_guard_hardening.py` is removed or made relative, and the tree is clean
+   under the path/secret scans.
+6. The architecture dossiers are regenerated or explicitly re-scoped to this branch.

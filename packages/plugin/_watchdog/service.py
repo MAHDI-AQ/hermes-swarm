@@ -5,6 +5,7 @@ import threading
 import time
 from typing import Any
 
+from . import discovery as _discovery
 from . import state as _state
 from . import sweep as _sweep
 
@@ -35,7 +36,7 @@ def _watchdog_loop(local_stop: threading.Event) -> None:
             _state._WAKE_PENDING = False
         if local_stop.is_set() or _state._STOP_EVENT.is_set():
             break
-        _sweep._sweep_once_from_disk(local_stop)
+        _discovery._sweep_once_from_disk(local_stop)
 
 
 def _is_loop_shutting_down() -> bool:
