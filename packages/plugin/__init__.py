@@ -239,12 +239,12 @@ def register(ctx: Any) -> None:
         ctx.register_hook(hook_name, fn)
 
     for cmd_name, cmd_fn, desc, arg_mode in (
-        ("swarm", _commands._make_swarm_launch_handler(ctx), "Start a swarm for a goal in this session (/swarm <goal>); '/swarm off' disarms; '/swarm suspend|resume' toggles Primary gating.", "text"),
-        ("swarm-status", _commands._make_swarm_handler(ctx), "Swarm utility command. No arg or status = this session's active swarm; stop = close active swarm; <swarm-id> = inspect another swarm.", "text"),
-        ("swarm-goal", _commands._make_swarm_goal_handler(ctx), "Start a Loops-Within-Loops multi-epoch swarm campaign for a goal.", "text"),
-        ("swarm-pause", _commands._make_swarm_campaign_ctl_handler(ctx, "campaign_pause", "paused"), "Pause the active swarm campaign cleanly after the current step.", "none"),
-        ("swarm-resume", _commands._make_swarm_campaign_ctl_handler(ctx, "campaign_resume", "resumed"), "Resume a paused swarm campaign.", "none"),
-        ("swarm-replay", _commands._make_swarm_replay_handler(ctx), "Time-travel replay of swarm state at a given sequence number (<seq> or <scope_id>:<seq>).", "text"),
+        ("swarm", _commands._make_swarm_launch_handler(ctx), "Start a swarm for a goal in this chat: /swarm <goal>. Also /swarm status | pause | resume | stop.", "text"),
+        ("swarm-status", _commands._make_swarm_handler(ctx), "Long spelling of /swarm status; also accepts a swarm id (advanced).", "text"),
+        ("swarm-goal", _commands._make_swarm_goal_handler(ctx), "Open a long-running multi-stage campaign for a goal (advanced).", "text"),
+        ("swarm-pause", _commands._make_swarm_campaign_ctl_handler(ctx, "campaign_pause", "paused"), "Pause the active campaign after the current step (advanced; /swarm pause pauses the whole swarm).", "none"),
+        ("swarm-resume", _commands._make_swarm_campaign_ctl_handler(ctx, "campaign_resume", "resumed"), "Resume a paused campaign (advanced; /swarm resume resumes the swarm).", "none"),
+        ("swarm-replay", _commands._make_swarm_replay_handler(ctx), "Replay swarm state at a sequence number (advanced).", "text"),
     ):
         cmd_kw = _supported_kwargs(ctx.register_command, {"description": desc, "argument_mode": arg_mode})
         try:

@@ -12,6 +12,28 @@ _NON_WRITER_VERIF_ROLES = frozenset({
     "breaker", "critic", "security",
 })
 
+_SKIPPED_STATUSES = frozenset({"skipped", "cancelled", "canceled"})
+
+
+def _is_writer_profile(prof: Any) -> bool:
+    """True when a role profile produces deliverables (not coordination or QA)."""
+    return bool(
+        prof is not None
+        and prof.allow_write_by_default
+        and not prof.can_judge
+        and not _b._policies.is_coordinator_role(prof.name)
+        and prof.name not in _NON_WRITER_VERIF_ROLES
+    )
+
+
+def _step_has_delta(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int = 0) -> bool:
+    """True when a step produced a write delta artifact (i.e. it actually changed files)."""
+    row = conn.execute(
+        "SELECT 1 FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='delta' LIMIT 1",
+        (scope_id, int(step_id or 0), max(1, int(attempt or 1))),
+    ).fetchone()
+    return row is not None
+
 
 def _collect_verification_tree_scopes(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
     root = _b.scope_get(conn, scope_id)
@@ -59,6 +81,7 @@ def scope_verification_summary(conn: sqlite3.Connection, scope_id: str, *, inclu
         "has_judge_pass": False,
         "has_converged_review": False,
         "writer_steps": [],
+        "skipped_writer_steps": [],
         "judge_pass_steps": [],
         "converged_review_ids": [],
         "same_model_family_warnings": [],
@@ -109,88 +132,47 @@ def scope_verification_summary(conn: sqlite3.Connection, scope_id: str, *, inclu
             owner_aliases.update(_aliases(own))
 
     steps = [dict(r) for r in conn.execute(f"SELECT * FROM steps WHERE scope_id IN ({ph}) ORDER BY step_id ASC", tuple(target_scope_ids)).fetchall()]
-    verdict_rows = conn.execute(
-        f"SELECT scope_id, step_id, producer_session, meta_json, body FROM artifacts"
-        f" WHERE scope_id IN ({ph}) AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
-        tuple(target_scope_ids),
-    ).fetchall()
-    latest_verdict_by_step: dict[tuple[str, int], tuple[str, str, dict[str, Any]]] = {}
-    for vr in verdict_rows:
-        v_sid = str(vr["scope_id"] or "")
-        t_sid = int(vr["step_id"] or 0)
-        key = (v_sid, t_sid)
-        if key in latest_verdict_by_step:
-            continue
-        meta = _b._parse_meta(vr["meta_json"])
-        vword = str(meta.get("verdict") or "").strip().upper()
-        if not vword:
-            bup = str(vr["body"] or "").strip().upper()
-            if bup.startswith("PASS"):
-                vword = "PASS"
-            elif bup.startswith("FAIL"):
-                vword = "FAIL"
-        latest_verdict_by_step[key] = (vword, str(vr["producer_session"] or "").strip(), meta)
 
     writer_steps: list[str] = []
+    skipped_writer_steps: list[str] = []
     judge_pass_steps: list[str] = []
     same_family_warnings: list[dict[str, Any]] = []
     for st in steps:
         status = str(st.get("status") or "pending").strip().lower()
-        if status in ("skipped", "cancelled", "canceled"):
-            continue
         pkt = _b._parse_meta(st.get("work_packet_json"))
-        if pkt.get("cancelled"):
-            continue
         st_scope = str(st.get("scope_id") or scope_id)
         sid_i = int(st["step_id"])
         st_name = str(st.get("name") or st.get("lane_key") or f"step-{sid_i}")
         role_raw = str(st.get("role_profile") or "coder").strip().lower()
         prof = _b._policies.resolve_role_profile(role_raw)
+        attempt_i = max(1, int(st.get("attempt") or 1))
         if prof.can_judge:
-            if status != "done":
+            # A judge's verdict about its own QA step verifies no writer work. The close gates
+            # only credit a PASS recorded *on a writer step* by an independent judge, or a
+            # converged review with a different judge (below).
+            continue
+        if not _is_writer_profile(prof):
+            continue
+        is_skipped = bool(status in _SKIPPED_STATUSES or pkt.get("cancelled"))
+        if is_skipped:
+            # A skipped writer that actually produced a delta is unverified work: it stays in
+            # the close gate until an independent judge records a PASS for that step.
+            if not _step_has_delta(conn, st_scope, sid_i, attempt_i):
                 continue
-            cs = str(st.get("child_session") or "").strip()
-            cs_aliases = _aliases(cs) if cs else set()
-            self_lv = latest_verdict_by_step.get((st_scope, sid_i))
-            has_self_pass = bool(self_lv and self_lv[0] == "PASS" and self_lv[1] and not (_aliases(self_lv[1]) & owner_aliases))
-            has_target_pass = bool(
-                cs_aliases and any(
-                    v == "PASS" and prod and bool(_aliases(prod) & cs_aliases) and not (_aliases(prod) & owner_aliases)
-                    for v, prod, _m in latest_verdict_by_step.values()
-                )
-            )
-            has_unresolved_fail = bool(
-                (self_lv and self_lv[0] == "FAIL")
-                or (cs_aliases and any(v == "FAIL" and prod and bool(_aliases(prod) & cs_aliases) for v, prod, _m in latest_verdict_by_step.values()))
-            )
-            if (has_self_pass or has_target_pass) and not has_unresolved_fail:
-                judge_pass_steps.append(st_name)
-        elif not (
-            prof.name in _NON_WRITER_VERIF_ROLES
-            or _b._policies.is_coordinator_role(prof.name)
-            or not prof.allow_write_by_default
-        ):
-            writer_steps.append(st_name)
-            lv = latest_verdict_by_step.get((st_scope, sid_i))
-            cs_author = str(st.get("child_session") or "").strip()
-            author_aliases = _aliases(cs_author) if cs_author else set()
-            if lv and lv[0] == "PASS" and lv[1]:
-                prod_aliases = _aliases(lv[1])
-                if not (prod_aliases & owner_aliases) and not (prod_aliases & author_aliases):
-                    jm = _find_member(st_scope, lv[1])
-                    j_prof = _b._policies.resolve_role_profile(str(jm.get("role_profile") or "")) if jm else None
-                    if j_prof is None or j_prof.can_judge:
-                        judge_pass_steps.append(f"{st_name}:verdict")
-                        lv_meta = lv[2]
-                        if lv_meta.get("same_model_family"):
-                            fam = str(lv_meta.get("judge_model_family") or lv_meta.get("author_model_family") or "")
-                            same_family_warnings.append({
-                                "scope_id": st_scope,
-                                "step_id": sid_i,
-                                "step_name": st_name,
-                                "judge_session": lv[1],
-                                "model_family": fam,
-                            })
+            skipped_writer_steps.append(st_name)
+        writer_steps.append(st_name)
+        lv = _step_independent_verdict(conn, st_scope, st)
+        if lv is not None and lv[0] == "PASS":
+            judge_pass_steps.append(f"{st_name}:verdict")
+            if lv[2].get("same_model_family"):
+                fam = str(lv[2].get("judge_model_family") or lv[2].get("author_model_family") or "")
+                same_family_warnings.append({
+                    "scope_id": st_scope,
+                    "step_id": sid_i,
+                    "step_name": st_name,
+                    "judge_session": lv[1],
+                    "model_family": fam,
+                })
 
     rev_rows = conn.execute(
         f"SELECT id, scope_id, state, round, author_session, votes_json FROM reviews WHERE scope_id IN ({ph}) ORDER BY id ASC",
@@ -236,6 +218,7 @@ def scope_verification_summary(conn: sqlite3.Connection, scope_id: str, *, inclu
         "has_judge_pass": bool(judge_pass_steps),
         "has_converged_review": bool(converged_ids),
         "writer_steps": writer_steps,
+        "skipped_writer_steps": skipped_writer_steps,
         "judge_pass_steps": judge_pass_steps,
         "converged_review_ids": converged_ids,
         "same_model_family_warnings": same_family_warnings,
@@ -297,20 +280,31 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
         judge_roles = sorted(_judge_role_names())
         step_role = str(step.get("role_profile") or "").lower()
         step_can_judge = bool(step_role in judge_roles or (step_role and _b._policies.resolve_role_profile(step_role).can_judge))
-        is_standalone_verifier = bool(standalone and step_can_judge)
-        if canon == (scope.get("owner_session") or "") or (not is_standalone_verifier and canon == (step.get("child_session") or "")):
+        root_id = str(scope.get("root_swarm_id") or scope_id).strip()
+        alias_scopes = list(dict.fromkeys(x for x in (scope_id, root_id) if x))
+        canon_aliases = _scope_alias_set(conn, alias_scopes, canon)
+        owner = str(scope.get("owner_session") or "").strip()
+        author = str(step.get("child_session") or "").strip()
+        owner_aliases = _scope_alias_set(conn, alias_scopes, owner) if owner else set()
+        author_aliases = _scope_alias_set(conn, alias_scopes, author) if author else set()
+        is_self_verdict = bool(canon_aliases and author_aliases and (canon_aliases & author_aliases))
+        if (canon_aliases & owner_aliases) or (is_self_verdict and not (standalone and step_can_judge)):
             raise ValueError("judge cannot be step author or scope owner_session")
+        # A can_judge role may close its own QA step, but that PASS verifies no writer work:
+        # it is recorded as a non-verifying self verdict that no close gate can credit.
+        self_verdict = bool(is_self_verdict and step_can_judge)
         j_role = str(jm.get("role_profile") or "").lower() if jm else ""
         if j_role and j_role not in judge_roles and not _b._policies.resolve_role_profile(j_role).can_judge:
             raise ValueError(f"{j_role} cannot judge verdicts")
         jph = ",".join("?" * len(judge_roles))
+        is_self_target = bool(canon_aliases and author_aliases and (canon_aliases & author_aliases))
         bad_delta = conn.execute(
             "SELECT 1 FROM artifacts a LEFT JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
             " WHERE a.scope_id=? AND a.producer_session IN (?, ?) AND a.type='delta'"
             " AND a.name NOT LIKE 'report:%'"
-            f" AND ((?=0 AND a.step_id=?) OR COALESCE(lower(s.role_profile), 'coder') NOT IN ({jph}))"
+            " AND ((?=0 AND a.step_id=?) OR COALESCE(lower(s.role_profile), 'coder') NOT IN (" + jph + "))"
             " LIMIT 1",
-            (scope_id, canon, judge_session, 1 if is_standalone_verifier else 0, int(step_id), *judge_roles),
+            (scope_id, canon, judge_session, 1 if is_self_target else 0, int(step_id), *judge_roles),
         ).fetchone()
         if bad_delta is not None:
             raise ValueError("judge produced a write delta artifact in this scope")
@@ -326,6 +320,8 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             "same_model_family": same_fam,
             "author_model_family": author_fam,
             "judge_model_family": judge_fam,
+            "self_verdict": self_verdict,
+            "verifies": not self_verdict,
         }
         art = _b.artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=(body or word)[:_b.MAX_ARTIFACT_BODY],
                            meta=art_meta, step_id=int(step_id), attempt=att)
@@ -339,25 +335,38 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
         return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "attempt": att,
                 "verdict": word, "judge_session": canon, "artifact_id": int(art["id"]),
                 "message_id": int(msg_ref), "board_seq": msg_ref.board_seq,
-                "same_model_family": same_fam, "author_model_family": author_fam, "judge_model_family": judge_fam}
+                "same_model_family": same_fam, "author_model_family": author_fam, "judge_model_family": judge_fam,
+                "self_verdict": self_verdict, "verifies": not self_verdict}
     return _b._run_immediate(conn, _op)
 
 def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], attempt: int) -> bool:
-    scope = _b.scope_get(conn, scope_id)
-    owner, author = (scope.get("owner_session") or "") if scope else "", step.get("child_session") or ""
-    step_role = str(step.get("role_profile") or "").lower()
-    step_can_judge = bool(
-        step_role in ("verifier", "auditor", "breaker")
-        or (step_role in _b._policies.ROLE_PROFILES and _b._policies.resolve_role_profile(step_role).can_judge)
-    )
+    scope = _b.scope_get(conn, scope_id) or {}
+    root_id = str(scope.get("root_swarm_id") or scope_id).strip()
+    alias_scopes = list(dict.fromkeys(x for x in (scope_id, root_id) if x))
+    owner = str(scope.get("owner_session") or "").strip()
+    author = str(step.get("child_session") or "").strip()
+    owner_aliases = _scope_alias_set(conn, alias_scopes, owner) if owner else set()
+    author_aliases = _scope_alias_set(conn, alias_scopes, author) if author else set()
     for r in conn.execute(
         "SELECT producer_session, meta_json, body FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
         (scope_id, int(step["step_id"]), attempt),
     ).fetchall():
-        prod = str(r["producer_session"] or "")
-        if not prod or prod == owner or (not step_can_judge and prod == author):
+        prod = str(r["producer_session"] or "").strip()
+        if not prod:
             continue
-        v = str(_b._parse_meta(r["meta_json"]).get("verdict") or "").upper()
+        prod_aliases = _scope_alias_set(conn, alias_scopes, prod)
+        # A PASS must come from an independent actor. The sole exception is a can_judge step
+        # closing its own QA step: that verdict completes the QA lane but verifies no writer
+        # work, and the scope gates ignore it (see ``_step_independent_verdict``).
+        if prod_aliases & owner_aliases:
+            continue
+        step_can_judge = bool(_b._policies.resolve_role_profile(str(step.get("role_profile") or "")).can_judge)
+        if prod_aliases & author_aliases and not step_can_judge:
+            continue
+        meta = _b._parse_meta(r["meta_json"])
+        if meta.get("self_verdict") and not step_can_judge:
+            continue
+        v = str(meta.get("verdict") or "").upper()
         if not v and (r["body"] or "").strip().upper().startswith("PASS"):
             v = "PASS"
         return v == "PASS"
@@ -502,13 +511,20 @@ def _scope_alias_set(conn: sqlite3.Connection, scope_ids: list[str], session_id:
     return acc
 
 
-def _step_latest_judge_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> tuple[str, str] | None:
-    """Latest verdict for one (scope, step) attributable to a non-self judge; returns (word, judge_session)."""
+def _step_independent_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+    """Latest verdict for one (scope, step) attributable to an independent judge.
+
+    Independent means: a different session/member from the step author and the scope owner,
+    holding a ``can_judge`` role. A verdict the author recorded about its own step (a
+    "self verdict") never counts, even when the author is itself a can_judge role.
+    """
     scope = _b.scope_get(conn, scope_id) or {}
+    root_id = str(scope.get("root_swarm_id") or scope_id).strip()
+    alias_scopes = list(dict.fromkeys(x for x in (scope_id, root_id) if x))
     owner = str(scope.get("owner_session") or "").strip()
-    owner_aliases = _scope_alias_set(conn, [scope_id], owner) if owner else set()
+    owner_aliases = _scope_alias_set(conn, alias_scopes, owner) if owner else set()
     author = str(step.get("child_session") or "").strip()
-    author_aliases = _scope_alias_set(conn, [scope_id], author) if author else set()
+    author_aliases = _scope_alias_set(conn, alias_scopes, author) if author else set()
     rows = conn.execute(
         "SELECT producer_session, meta_json, body FROM artifacts"
         " WHERE scope_id=? AND step_id=? AND type='verdict'"
@@ -519,14 +535,17 @@ def _step_latest_judge_verdict(conn: sqlite3.Connection, scope_id: str, step: di
         prod = str(r["producer_session"] or "").strip()
         if not prod:
             continue
-        prod_aliases = _scope_alias_set(conn, [scope_id], prod)
+        prod_aliases = _scope_alias_set(conn, alias_scopes, prod)
         if prod_aliases & owner_aliases or prod_aliases & author_aliases:
             continue
-        jm = _b.member_row(conn, scope_id, prod)
+        meta = _b._parse_meta(r["meta_json"])
+        if meta.get("self_verdict"):
+            continue
+        jm = _b.member_row(conn, scope_id, prod) or _b.roster_find_in_tree(conn, root_id, prod)
         j_role = str((jm or {}).get("role_profile") or "").strip().lower()
         if j_role and not _b._policies.resolve_role_profile(j_role).can_judge:
             continue
-        word = str(_b._parse_meta(r["meta_json"]).get("verdict") or "").strip().upper()
+        word = str(meta.get("verdict") or "").strip().upper()
         if not word:
             body_up = str(r["body"] or "").strip().upper()
             if body_up.startswith("PASS"):
@@ -534,8 +553,53 @@ def _step_latest_judge_verdict(conn: sqlite3.Connection, scope_id: str, step: di
             elif body_up.startswith("FAIL"):
                 word = "FAIL"
         if word:
-            return (word, prod)
+            return (word, prod, meta)
     return None
+
+
+def _step_latest_judge_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> tuple[str, str] | None:
+    """Latest verdict for one (scope, step) attributable to a non-self judge; returns (word, judge_session)."""
+    found = _step_independent_verdict(conn, scope_id, step)
+    return (found[0], found[1]) if found is not None else None
+
+
+def step_skip_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> dict[str, Any]:
+    """Close gate for a skipped writer step: a skip that carries a delta is unverified work.
+
+    The step blocks the scope close until an independent judge records a PASS for it. A skip
+    with no delta (the work never happened) is not a verification hole and stays non-blocking.
+    """
+    step_id = int(step.get("step_id") or 0)
+    attempt = max(1, int(step.get("attempt") or 1))
+    name = str(step.get("name") or step.get("lane_key") or f"step-{step_id}")
+    base: dict[str, Any] = {"scope_id": scope_id, "step_id": step_id, "name": name, "attempt": attempt}
+    status = str(step.get("status") or "").strip().lower()
+    pkt = _b._parse_meta(step.get("work_packet_json"))
+    if status not in _SKIPPED_STATUSES and not pkt.get("cancelled"):
+        return {**base, "ok": True, "applicable": False, "reasons": []}
+    prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or "coder").strip().lower())
+    if not _is_writer_profile(prof):
+        return {**base, "ok": True, "applicable": False, "reasons": []}
+    if not _step_has_delta(conn, scope_id, step_id, attempt):
+        return {**base, "ok": True, "applicable": False, "reasons": []}
+    verdict = _step_independent_verdict(conn, scope_id, step)
+    verdict_ok = bool(verdict is not None and verdict[0] == "PASS")
+    reasons: list[str] = []
+    if not verdict_ok:
+        reasons.append(
+            f"step '{name}' was {status or 'skipped'} after producing a delta; "
+            f"an independent PASS verdict for attempt {attempt} is required before close"
+        )
+    return {
+        **base,
+        "ok": verdict_ok,
+        "applicable": True,
+        "skipped_writer": True,
+        "evidence_ok": False,
+        "verdict_ok": verdict_ok,
+        "judge_session": verdict[1] if verdict is not None else "",
+        "reasons": reasons,
+    }
 
 
 def step_qa_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], *, scope_review_ok: bool = False) -> dict[str, Any]:
@@ -546,14 +610,12 @@ def step_qa_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], 
     base = {"scope_id": scope_id, "step_id": step_id, "name": name, "attempt": attempt}
     status = str(step.get("status") or "").strip().lower()
     if status != "done":
+        skip = step_skip_gate(conn, scope_id, step)
+        if skip.get("applicable"):
+            return skip
         return {**base, "ok": True, "applicable": False, "reasons": []}
     prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or "coder").strip().lower())
-    is_writer = bool(
-        prof.allow_write_by_default
-        and not prof.can_judge
-        and not _b._policies.is_coordinator_role(prof.name)
-        and prof.name not in _NON_WRITER_VERIF_ROLES
-    )
+    is_writer = _is_writer_profile(prof)
     if not is_writer:
         return {**base, "ok": True, "applicable": False, "reasons": []}
     delta = conn.execute(
@@ -626,6 +688,7 @@ def scope_qa_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendant
                     "attempt": res["attempt"],
                     "evidence_ok": res.get("evidence_ok", False),
                     "verdict_ok": res.get("verdict_ok", False),
+                    "skipped_writer": bool(res.get("skipped_writer")),
                     "reasons": list(res.get("reasons") or []),
                 })
     out["ok"] = not out["blocking_steps"]

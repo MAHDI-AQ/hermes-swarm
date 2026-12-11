@@ -225,9 +225,17 @@ def test_b03_nc4_nc24_tier3_single_use_parser_and_no_coord_self_approve(guard_en
         coord_res = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": sc_id, "approval_id": aid, "status": "approved"}, session_id=coord))
         assert coord_res["ok"] is False and coord_res.get("error_code") == "unauthorized"
 
-        # Human root owner CAN approve
+        # A bare root-owner session is the agent's own session: no approval without host attestation.
+        bare_owner = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": sc_id, "approval_id": aid, "status": "approved"}, session_id=owner))
+        assert bare_owner["ok"] is False and bare_owner.get("error_code") == "unauthorized"
+        assert bus.pending_action_list(conn, sc_id, status="pending"), "self-approval consumed the pending row"
+
+        # Human/host-attested approval succeeds exactly once.
+        bus.host_approval_attest(conn, aid, decision="approved", actor_session="host-human", role="owner")
         owner_res = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": sc_id, "approval_id": aid, "status": "approved"}, session_id=owner))
         assert owner_res["ok"] is True
+        replay = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": sc_id, "approval_id": aid, "status": "approved"}, session_id=owner))
+        assert replay["ok"] is False and replay.get("error_code") == "already_resolved"
 
         # B-03: Approval is consumed ONCE (no permanent replay!)
         entry = [{"name": "terminal", "args_dict": args_d, "cmd": "git push origin main", "is_shell": True, "is_exec": False}]

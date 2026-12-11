@@ -297,6 +297,33 @@ def _read_confined_blob_response(
     )
 
 
+def _payload_failure(payload: dict[str, Any], response: Any = None) -> dict[str, Any]:
+    """Render a legacy ``{ok: false, error}`` payload as a typed error envelope (API-06).
+
+    Never returns HTTP 200 for a failure: an unknown artifact/attachment is a 404, an
+    unreadable blob is a 503, an oversized one is a 413, and anything else the formatter
+    rejected is bad input (400).
+    """
+    err = str(payload.get("error") or "attachment unavailable")
+    if payload.get("error_code"):
+        return _auth._error_payload(
+            str(payload["error_code"]),
+            err,
+            response=response,
+            status=payload.get("http_status"),
+        )
+    low = err.lower()
+    if "exceed" in low or "limit" in low:
+        code = "too_large"
+    elif "unreadable" in low or "unavailable" in low:
+        code = "unavailable"
+    elif "not found" in low:
+        code = "not_found"
+    else:
+        code = "invalid_request"
+    return _auth._error_payload(code, err, response=response)
+
+
 def _artifact_by_id_for_conn(
     bus: sqlite3.Connection,
     bus_mod: Any,
@@ -306,9 +333,10 @@ def _artifact_by_id_for_conn(
     db_file: Path | None = None,
     owner_session: str = "",
     is_legacy: bool | None = None,
+    response: Any = None,
 ) -> dict[str, Any]:
     if art_id <= 0:
-        return {"ok": False, "error": "artifact id is required"}
+        return _auth._error_payload("invalid_request", "artifact id is required", response=response)
     art_cols = _auth._table_columns(bus, "artifacts")
     mime_c = "a.mime_type" if "mime_type" in art_cols else "'' AS mime_type"
     byte_c = "a.byte_size" if "byte_size" in art_cols else "0 AS byte_size"
@@ -324,7 +352,9 @@ def _artifact_by_id_for_conn(
         (art_id, root_id),
     ).fetchone()
     if row is None:
-        return {"ok": False, "error": f"artifact #{art_id} not found in this room"}
+        return _auth._error_payload(
+            "not_found", f"artifact #{art_id} not found in this room", response=response
+        )
 
     meta = _auth._parse_json_field(row["meta_json"], {})
     if not isinstance(meta, dict):
@@ -377,7 +407,7 @@ def _artifact_by_id_for_conn(
             claimed_mime=claimed_mime,
         )
     if not payload.get("ok"):
-        return payload
+        return _payload_failure(payload, response)
     art_scope_id = str(row["scope_id"])
     annotations: list[dict[str, Any]] = []
     ann_fn = getattr(bus_mod, "artifact_annotations_list", None) if bus_mod is not None else None
@@ -508,20 +538,24 @@ def artifact(
     ref = (swarm or "").strip()
     bus_path, resolved_owner, is_legacy = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "no_room"}
+        return _auth._error_payload("no_room", "no_room")
     art_id = int(artifact_id or id or 0)
     if art_id <= 0:
-        return {"ok": False, "error": "id or artifact_id is required"}
+        return _auth._error_payload("invalid_request", "id or artifact_id is required", response=response)
 
     try:
         bus = _auth._open_ro(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload(
+            "unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response
+        )
     try:
         board = _auth._board_state()
         root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return {"ok": False, "error": "no swarm room for this viewer"}
+            return _auth._refused_payload(
+                "forbidden", "no swarm room for this viewer", response=response
+            )
         try:
             bus_mod = _auth._bus_module()
         except Exception:
@@ -534,6 +568,7 @@ def artifact(
             db_file=bus_path,
             owner_session=resolved_owner,
             is_legacy=is_legacy,
+            response=response,
         )
     finally:
         _auth._close_quietly(bus)
@@ -559,17 +594,21 @@ def attachment(
     ref = (swarm or "").strip()
     bus_path, resolved_owner, is_legacy = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "no_room"}
+        return _auth._error_payload("no_room", "no_room")
 
     try:
         bus = _auth._open_ro(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload(
+            "unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response
+        )
     try:
         board = _auth._board_state()
         root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return {"ok": False, "error": "no swarm room for this viewer"}
+            return _auth._refused_payload(
+                "forbidden", "no swarm room for this viewer", response=response
+            )
         try:
             bus_mod = _auth._bus_module()
         except Exception:
@@ -585,11 +624,14 @@ def attachment(
                 db_file=bus_path,
                 owner_session=resolved_owner,
                 is_legacy=is_legacy,
+                response=response,
             )
 
         sha = (sha256 or "").strip().lower()
         if not sha or not _auth._SHA256_RE.match(sha):
-            return {"ok": False, "error": "valid sha256 or artifact_id is required"}
+            return _auth._error_payload(
+                "invalid_request", "valid sha256 or artifact_id is required", response=response
+            )
 
         req_scope = (scope_id or "").strip()
         if req_scope.lower() == "all":
@@ -598,13 +640,19 @@ def attachment(
             str(r[0]) for r in bus.execute("SELECT scope_id FROM scopes WHERE root_swarm_id=?", (root_id,)).fetchall()
         ]
         if req_scope and req_scope not in scope_ids:
-            return {"ok": False, "error": f"scope {req_scope!r} does not belong to this room"}
+            return _auth._error_payload(
+                "scope_not_found",
+                f"scope {req_scope!r} does not belong to this room",
+                response=response,
+            )
 
         found, att_name, att_kind, claimed_mime = _sha256_belongs_to_room(
             bus, root_id=root_id, sha256=sha, req_scope_id=req_scope
         )
         if not found:
-            return {"ok": False, "error": f"attachment {sha[:12]} not found in this room"}
+            return _auth._error_payload(
+                "not_found", f"attachment {sha[:12]} not found in this room", response=response
+            )
 
         _, eff_owner, _ = _auth._effective_root_owner(bus, board, root_id)
         blob_path = _resolve_confined_blob(
@@ -617,7 +665,9 @@ def attachment(
             is_legacy=is_legacy,
         )
         if blob_path is None:
-            return {"ok": False, "error": f"attachment blob {sha[:12]} unavailable"}
+            return _auth._error_payload(
+                "not_found", f"attachment blob {sha[:12]} unavailable", response=response
+            )
         out = _read_confined_blob_response(
             blob_path,
             name=att_name or blob_path.name,
@@ -625,7 +675,7 @@ def attachment(
             claimed_mime=claimed_mime,
         )
         if not out.get("ok"):
-            return out
+            return _payload_failure(out, response)
         return {
             **out,
             "sha256": sha,

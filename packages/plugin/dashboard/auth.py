@@ -62,6 +62,18 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _BLOB_URI_RE = re.compile(r"^swarm-blob://([^/]+)/([0-9a-fA-F]{64})(?:[/?#].*)?$")
 _OWNER_SESSION_ALIASES = frozenset({"primary", "owner", "user", "human"})
 _GENERIC_VIEWER_ALIASES = _OWNER_SESSION_ALIASES | frozenset({"all"})
+#: Identity errors that describe *malformed input* (400). Every other identity error is
+#: a refusal (403): a mismatch, a foreign/stored lineage conflict, or a bad token.
+_VIEWER_INPUT_ERRORS = frozenset(
+    {
+        "viewer is required",
+        "invalid viewer identifier",
+        "invalid authenticated session identifier",
+        "viewer must be a concrete session id",
+        "invalid stored_session identifier",
+        "stored_session must be a concrete session id",
+    }
+)
 
 # SEC-07: credential shapes and home-directory prefixes must never reach an HTTP error envelope.
 _SECRET_TEXT_RES: tuple[re.Pattern[str], ...] = (
@@ -490,18 +502,17 @@ def _host_admitted(request: Any) -> bool:
 
 
 def _authenticated_session(request: Any) -> str:
-    """Extract authenticated chat session id from Hermes request context/headers if present."""
+    """The *host-attested* session id, or ``""``.
+
+    SEC: ``x-hermes-session-id`` / ``x-session-id`` / ``x-hermes-authenticated-session``
+    are caller-controlled strings — a local process (or a proxy) can set any of them.
+    They are therefore never promoted to an authenticated identity. Only the session
+    the gateway stamped on ``request.state`` counts; a bare claimed ``?viewer=`` stays
+    the (still unverified) read identity for the local cockpit.
+    """
     if request is None:
         return ""
-    sid = _session_from_host_state(request)
-    if sid:
-        return sid
-    headers = getattr(request, "headers", None)
-    for hdr in ("x-hermes-authenticated-session", "x-hermes-session-id", "x-session-id"):
-        val = _header_value(headers, hdr)
-        if val:
-            return val
-    return ""
+    return _session_from_host_state(request)
 
 
 def _query_param(request: Any, name: str) -> str:
@@ -523,9 +534,14 @@ def _check_viewer_token(
     stored_session: str = "",
     stored_lineage_verified: bool = False,
 ) -> tuple[str, bool, bool]:
-    """Validate optional ``X-Swarm-Viewer-Token`` / HMAC token; return ``(err, auth_active, stored_signed_together)``."""
+    """Validate optional ``X-Swarm-Viewer-Token`` / HMAC token; return ``(err, auth_active, stored_signed_together)``.
+
+    SEC: the token is a credential, so it is read from a request **header** only.
+    ``?viewer_token=`` would put it in gateway access logs, ``Referer`` headers and
+    browser history; the query string is deliberately ignored.
+    """
     headers = getattr(request, "headers", None) if request is not None else None
-    provided = _header_value(headers, "x-swarm-viewer-token") or _query_param(request, "viewer_token")
+    provided = _header_value(headers, "x-swarm-viewer-token")
     state = getattr(request, "state", None) if request is not None else None
     expected_state = getattr(state, "swarm_viewer_token", None) if state is not None else None
     expected_env = os.environ.get("HERMES_SWARM_VIEWER_TOKEN", "").strip()
@@ -817,6 +833,7 @@ _ERROR_STATUS: dict[str, int] = {
     "scope_not_found": 404,
     "not_found": 404,
     "member_not_found": 404,
+    "too_large": 413,
     "rate_limited": 429,
     "unavailable": 503,
     "internal": 500,
@@ -1108,21 +1125,23 @@ def _resolve_viewer_or_error(
     """Authenticate viewer & aliases; return ``(eff_viewer, aliases, typed error or None)``."""
     eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
-        if mismatch:
-            # A spoofed/foreign identity is a refusal, never a 400: the caller is not
-            # who they claim to be, regardless of the message wording.
-            code = "viewer_mismatch" if "mismatch" in err else "invalid_viewer"
-            return "", (), _refused_payload(code, err, response=response, status=403, board=board)
-        code = "viewer_required" if err == "viewer is required" else "invalid_viewer"
-        payload = _error_payload(code, err, response=response)
-        if board is not None:
-            payload["v"] = getattr(board, "API_VERSION", 3)
-            payload["swarms"] = []
-            try:
-                payload["generated_at"] = board.now_iso()
-            except Exception:
-                pass
-        return "", (), payload
+        if err in _VIEWER_INPUT_ERRORS:
+            # A malformed/generic/missing viewer is bad *input*: the transport status
+            # must match the table's ``invalid_viewer -> 400`` (``viewer_required -> 400``).
+            code = "viewer_required" if err == "viewer is required" else "invalid_viewer"
+            payload = _error_payload(code, err, response=response)
+            if board is not None:
+                payload["v"] = getattr(board, "API_VERSION", 3)
+                payload["swarms"] = []
+                try:
+                    payload["generated_at"] = board.now_iso()
+                except Exception:
+                    pass
+            return "", (), payload
+        # Everything else is an identity *refusal* (a spoofed or foreign identity, a bad
+        # token, unverified lineage): 403 with a code that maps to 403 in the table.
+        code = "viewer_mismatch" if ("mismatch" in err or "token" in err) else "forbidden"
+        return "", (), _refused_payload(code, err, response=response, status=403, board=board)
     return eff_viewer, aliases, None
 
 

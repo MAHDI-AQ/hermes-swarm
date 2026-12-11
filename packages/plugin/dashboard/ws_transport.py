@@ -140,6 +140,10 @@ def _hub_resubscribe(
 _OPAQUE_WS_SCHEMES = frozenset({"file", "app", "tauri", "capacitor", "vscode-webview"})
 
 
+class _WsFatal(Exception):
+    """Raised after a fatal protocol-error frame was sent; ends the socket cleanly."""
+
+
 def _ws_origin_allowed(websocket: Any, *, host_authenticated: bool = False) -> bool:
     """Reject cross-site and opaque-origin handshakes unless the host vouched for the caller.
 
@@ -313,6 +317,34 @@ def _ws_compute_bundle(
                 state_conn = _auth._open_state()
             except sqlite3.Error:
                 state_conn = None
+
+        # API-02 residual: a requested scope must belong to the resolved room. Without this
+        # guard ``payload_for`` silently painted the *root* board for an unknown/foreign
+        # ?scope_id — the same wrong-scope rendering the HTTP routes answer with 404.
+        scope_req = str(req_scope_id or "").strip()
+        if scope_req and scope_req.lower() != "all":
+            room_cand = board.resolve_room(
+                bus, swarm_ref=root_ref, viewer=eff_viewer, viewer_aliases=aliases
+            )
+            if room_cand:
+                resolved_scope, scope_ok = _auth._scope_in_room(bus, str(room_cand), scope_req)
+                if not scope_ok:
+                    return (
+                        {
+                            "ok": False,
+                            "v": board.API_VERSION,
+                            "generated_at": board.now_iso(),
+                            "error": _auth._redact_error_text(
+                                f"scope {resolved_scope!r} does not belong to this swarm"
+                            ),
+                            "error_code": "scope_not_found",
+                            "http_status": 404,
+                            "swarms": [],
+                        },
+                        None,
+                        None,
+                        set(),
+                    )
 
         st, _ = board.payload_for(
             bus,
@@ -521,6 +553,20 @@ async def ws_events(
         if lane_aliases:
             watched_aliases = lane_aliases
         if not st.get("ok"):
+            # A scope that is not in the room is a client error, not a transport hiccup:
+            # answer the typed 404 frame the HTTP routes use and end the stream instead of
+            # quietly rendering the root board.
+            if str(st.get("error_code") or "") == "scope_not_found":
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "error": str(st.get("error") or "scope does not belong to this swarm"),
+                        "error_code": "scope_not_found",
+                        "http_status": 404,
+                    }
+                )
+                await websocket.close(code=1008)
+                raise _WsFatal()
             await websocket.send_json({"type": "ready", "ok": False, "ts": time.time()})
             last_ping = time.monotonic()
             last_sent_ok = False
@@ -777,6 +823,8 @@ async def ws_events(
             if (now - last_ping) >= float(_auth.WS_HEARTBEAT_S):
                 await websocket.send_json({"type": "heartbeat", "ts": time.time()})
                 last_ping = now
+    except _WsFatal:
+        return
     except (WebSocketDisconnect, asyncio.CancelledError):
         return
     except Exception as exc:

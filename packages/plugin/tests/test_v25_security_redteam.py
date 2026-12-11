@@ -429,6 +429,14 @@ def test_sec02_tier3_self_approval_replay_and_encoding_bypasses(sec):
             conn, scope_a, actor_session=worker_a, tool_name="terminal",
             args_json=json.dumps(args_d), args_sha256=a_hash, tier=3, reason="Tier-3 git push",
         )
+        bare_owner = json.loads(
+            tools.hive_scope(
+                {"action": "approval_resolve", "scope_id": scope_a, "approval_id": int(enq_ok["id"]), "status": "approved"},
+                session_id=owner_a,
+            )
+        )
+        assert bare_owner.get("ok") is False and bare_owner.get("error_code") == "unauthorized"
+        bus.host_approval_attest(conn, int(enq_ok["id"]), decision="approved", actor_session="host-human", role="owner")
         owner_res = json.loads(
             tools.hive_scope(
                 {"action": "approval_resolve", "scope_id": scope_a, "approval_id": int(enq_ok["id"]), "status": "approved"},

@@ -440,6 +440,13 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
                       const handled = resolvedMap[id]
                       const busy = resolvingId === id
                       const shaShort = String(item.args_sha256 || '').slice(0, 10)
+                      const preview = item.args_preview && typeof item.args_preview === 'object' ? item.args_preview : null
+                      const cmdText = preview ? String(preview.command || '') : ''
+                      const summaryText = cleanUiText(
+                        (preview && (preview.summary || preview.command)) || item.reason || ''
+                      )
+                      const branch = preview ? cleanUiText(preview.branch || '') : ''
+                      const files = preview && Array.isArray(preview.files) ? preview.files.slice(0, 6) : []
                       return jsxs(
                         'div',
                         {
@@ -456,11 +463,81 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
                                     ? jsx('span', { className: 'hsw-chip hsw-mono', children: `E${item.epoch_num}` }, 'ep')
                                     : null,
                                   shaShort ? jsx('span', { className: 'hsw-mono hsw-dim', children: shaShort }, 'sh') : null,
-                                  item.reason ? jsx('span', { className: 'hsw-muted hsw-ellipsis', children: cleanUiText(item.reason) }, 'rs') : null
+                                  summaryText
+                                    ? jsx(
+                                        'span',
+                                        {
+                                          className: 'hsw-muted hsw-ellipsis',
+                                          'data-approval-summary': '1',
+                                          title: summaryText,
+                                          children: summaryText
+                                        },
+                                        'rs'
+                                      )
+                                    : null
                                 ]
                               },
                               'inf'
                             ),
+                            cmdText || branch || files.length
+                              ? jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-approval-detail',
+                                    'data-approval-detail': '1',
+                                    style: { flexBasis: '100%', display: 'grid', gap: '4px' },
+                                    children: [
+                                      cmdText
+                                        ? jsx(
+                                            'pre',
+                                            {
+                                              className: 'hsw-tool-pre',
+                                              'data-approval-command': '1',
+                                              children: cmdText
+                                            },
+                                            'cmd'
+                                          )
+                                        : null,
+                                      branch || files.length
+                                        ? jsxs(
+                                            'div',
+                                            {
+                                              className: 'hsw-approval-info',
+                                              style: { gap: '4px' },
+                                              children: [
+                                                branch
+                                                  ? jsx(
+                                                      'span',
+                                                      {
+                                                        className: 'hsw-chip hsw-mono',
+                                                        'data-approval-branch': '1',
+                                                        children: branch
+                                                      },
+                                                      'br'
+                                                    )
+                                                  : null,
+                                                ...files.map((f, fi) =>
+                                                  jsx(
+                                                    'span',
+                                                    {
+                                                      className: 'hsw-chip hsw-mono',
+                                                      'data-approval-file': '1',
+                                                      title: String(f),
+                                                      children: String(f)
+                                                    },
+                                                    `f${fi}`
+                                                  )
+                                                )
+                                              ]
+                                            },
+                                            'meta'
+                                          )
+                                        : null
+                                    ]
+                                  },
+                                  'det'
+                                )
+                              : null,
                             jsxs(
                               'div',
                               {

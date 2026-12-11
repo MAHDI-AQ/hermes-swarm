@@ -31,6 +31,34 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 
 It is not a hosted service, a replacement for Hermes Agent, or a general workflow engine.
 
+## Try it in 60 seconds
+
+Install the plugin (from the repository root — Python with `PyYAML` is the only prerequisite):
+
+```bash
+python scripts/install.py
+```
+
+Open a **new** chat and type a goal after `/swarm`:
+
+```text
+/swarm add a settings page with tests
+```
+
+A knowledge-work goal works the same way:
+
+```text
+/swarm turn my meeting notes into a one-page brief
+```
+
+That is the whole contract. The agent stays your interface; a team of agents plans and builds
+behind it. `/swarm status` says where it is, `/swarm pause` gives you your own tools back,
+`/swarm resume` carries on, and `/swarm stop` ends it. You can close the chat while it works — the
+Swarm panel flags anything that needs you.
+
+New here? [docs/QUICKSTART.md](docs/QUICKSTART.md) is the five-minute walkthrough, including what
+success looks like and what to do when something goes wrong.
+
 ## Prerequisites
 
 | Requirement | Notes |
@@ -95,8 +123,8 @@ Then:
 1. **Open a new chat.** Plugin tools and hooks load at session start; an already-running session
    does not see the new plugin.
 2. **Reload Hermes Desktop** if you want the cockpit. Desktop plugins are mounted at app start.
-3. Start a swarm with `/swarm <goal>` or `/swarm-goal <goal>`, or let dynamic activation match an
-   explicit multi-agent request.
+3. Type `/swarm <goal>` — for example `/swarm add a settings page with tests`. `/swarm status`,
+   `/swarm pause`, `/swarm resume`, and `/swarm stop` cover the rest; `/swarm help` lists them.
 
 If `--verify` reports SHA-256 drift immediately after an install, the installed tree and the
 checked-out tree differ. Re-run the install, then verify again. Editing the repository after an
@@ -180,6 +208,7 @@ this plugin's control. Full details, retention, and deletion steps are in [PRIVA
 
 ## Support and security
 
+- [docs/QUICKSTART.md](docs/QUICKSTART.md) — the five-minute path from install to a first result.
 - [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) — tested, best-effort, and unverified
   OS/Python/Hermes combinations.
 - [docs/MARKETPLACE-CHECKLIST.md](docs/MARKETPLACE-CHECKLIST.md) — evidence-backed readiness status

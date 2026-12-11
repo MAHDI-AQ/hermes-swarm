@@ -1103,8 +1103,19 @@ def main(argv: list[str] | None = None) -> int:
             if rc != EXIT_OK:
                 return rc
 
-    print("\nNext: open a NEW chat — plugin tools and hooks load at session start.")
-    print("      Reload the Hermes Desktop app to mount the in-session Swarm cockpit above the composer.")
+    if args.dry_run:
+        print("\nDry run — nothing was written. On a real run, next:")
+    else:
+        print("\nInstalled. Two things left:")
+    print("  1. Open a NEW chat — plugin tools and hooks load at session start.")
+    print("  2. Type /swarm <goal> — for example:")
+    print("       /swarm add a settings page with tests")
+    print("       /swarm turn my meeting notes into a one-page brief")
+    print("     Then /swarm status shows progress, /swarm pause gives you your tools back,")
+    print("     /swarm resume carries on, and /swarm stop ends it.")
+    print("  You can close the chat while it works; the Swarm panel flags anything that needs you.")
+    print("  Reload the Hermes Desktop app to mount the Swarm cockpit above the composer.")
+    print("  Five-minute walkthrough: docs/QUICKSTART.md")
     return EXIT_OK
 
 

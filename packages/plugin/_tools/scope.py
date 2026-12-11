@@ -611,39 +611,98 @@ def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
         root_scope = (_t._bus.scope_get(conn, root_id) or scope_row) if root_id != scope_id else scope_row
         root_owner = str(root_scope.get("owner_session") or scope_row.get("owner_session") or "").strip()
+        scope_owner = str(scope_row.get("owner_session") or "").strip()
         canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
-        canon_root_caller = _t._canonical_session(conn, root_id, session_id) if (session_id and root_id != scope_id) else canon_caller
-        if session_id:
-            cm = _t._bus.member_row(conn, scope_id, canon_caller) or (
-                _t._bus.member_row(conn, root_id, canon_root_caller) if root_id != scope_id else None
+
+        # Locate the pending row first: approvals are room-bound, so an approver of root A must
+        # never resolve root B's queued action by guessing an id.
+        pa_row = conn.execute("SELECT * FROM pending_external_actions WHERE id=?", (int(approval_id),)).fetchone()
+        if pa_row is None:
+            return _t._fail(f"pending_action #{approval_id} not found", error_code="not_found", scope_id=scope_id)
+        row_scope = str(pa_row["scope_id"] or "").strip()
+        row_scope_row = _t._bus.scope_get(conn, row_scope) or {}
+        row_root = str(row_scope_row.get("root_swarm_id") or row_scope)
+        if row_root != root_id:
+            return _t._fail(
+                "approval room mismatch: that pending action belongs to a different root swarm",
+                error_code="scope_mismatch",
+                scope_id=scope_id,
             )
-            is_root_owner = bool(
-                root_owner
-                and (
-                    canon_caller == root_owner
-                    or canon_root_caller == root_owner
-                    or session_id == root_owner
-                )
+
+        # Tier-3 authority: a human/host-attested approver, never an agent session. The root
+        # owner_session is the primary agent's own session, so session-id equality proves
+        # nothing: without a host receipt an agent must not approve anything, not even a
+        # teammate's queued action.
+        is_agent_actor = bool(
+            session_id
+            and canon_caller
+            and (
+                canon_caller == root_owner
+                or canon_caller == scope_owner
+                or _t._bus.roster_find_in_tree(conn, root_id, canon_caller) is not None
             )
-            if cm is not None and not is_root_owner:
+        )
+        get_receipt = getattr(_t._bus, "host_approval_receipt", None)
+        receipt = get_receipt(conn, row_scope, approval_id) if callable(get_receipt) else None
+        if not isinstance(receipt, dict):
+            if is_agent_actor or not session_id:
                 return _t._fail(
-                    "only the human scope owner may resolve Tier-3 pending approvals (coordinators cannot self-approve)",
+                    "Tier-3 approvals require a human/host-attested approver; agent sessions "
+                    "(including the root owner_session, which is this agent's own session) cannot approve. "
+                    "Approve from the human approval prompt or the authenticated dashboard.",
                     error_code="unauthorized",
+                    scope_id=scope_id,
                 )
-            if not is_root_owner:
-                return _t._fail(
-                    "only the human scope owner may resolve Tier-3 pending approvals (coordinators cannot self-approve)",
-                    error_code="unauthorized",
-                )
+            return _t._fail(
+                "Tier-3 approvals require a host-attested approval receipt; the agent tool path "
+                "cannot mint approval authority for its own queued action.",
+                error_code="host_attestation_required",
+                scope_id=scope_id,
+                approval_id=approval_id,
+            )
+
         dec_raw = _t._text(args.get("status") or args.get("decision") or args.get("outcome"), "status", limit=32).strip().lower()
         dec_map = {"approve": "approved", "approved": "approved", "reject": "rejected", "rejected": "rejected", "deny": "rejected", "denied": "rejected"}
         target_st = dec_map.get(dec_raw, "approved" if not dec_raw else "")
         if not target_st:
             return _t._fail("status must be 'approved' or 'rejected' for action='approval_resolve'")
-        reason = _t._text(args.get("summary") or args.get("reason"), "summary", limit=2000).strip()
-        r_res = pa_res_fn(conn, approval_id, status=target_st, actor_session=canon_caller or session_id or "owner", reason=reason)
+        receipt_st = str(receipt.get("status") or "").strip().lower()
+        if receipt_st and receipt_st != target_st:
+            return _t._fail(
+                f"approval receipt records {receipt_st!r} but this call requests {target_st!r}",
+                error_code="approval_receipt_mismatch",
+                scope_id=scope_id,
+            )
+
+        actor = str(receipt.get("actor_session") or "").strip()
+        requester = str(pa_row["actor_session"] or "").strip()
+        if not actor:
+            return _t._fail("approval receipt has no approver identity", error_code="host_attestation_required", scope_id=scope_id)
+        if requester and actor == requester:
+            return _t._fail(
+                "self-approval refused: the host receipt names the same session that filed the action",
+                error_code="self_approval",
+                scope_id=scope_id,
+            )
+
+        reason = _t._text(args.get("summary") or args.get("reason"), "summary", limit=2000).strip() or str(receipt.get("reason") or "")
+        r_res = pa_res_fn(
+            conn,
+            approval_id,
+            status=target_st,
+            actor_session=actor,
+            reason=reason,
+            scope_id=row_scope,
+            actor_role=str(receipt.get("role") or "human"),
+            host_attested=True,
+        )
         if isinstance(r_res, dict) and not r_res.get("ok", True):
-            return _t._fail(str(r_res.get("error") or "approval_resolve failed"), scope_id=scope_id)
+            return _t._fail(
+                str(r_res.get("error") or "approval_resolve failed"),
+                error_code=str(r_res.get("error_code") or "approval_resolve_failed"),
+                status=r_res.get("status"),
+                scope_id=scope_id,
+            )
         _t._driver.signal_board_event()
         r_d = {k: v for k, v in r_res.items() if k not in ("action", "scope_id", "approval_id")} if isinstance(r_res, dict) else {"result": r_res}
         return _t._ok(action="approval_resolve", scope_id=scope_id, approval_id=approval_id, **r_d)

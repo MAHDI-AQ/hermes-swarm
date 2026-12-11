@@ -540,9 +540,9 @@ def test_v10_relaxed_limits_scale_depths_and_wal_convoy_removal(v10_env, monkeyp
         bus.scope_open(conn, root_swarm_id=sid, parent_scope_id=f"{sid}:d7", owner_session="coord_s", scope_id=f"{sid}:d8")
     conn.execute("UPDATE scopes SET parent_scope_id=? WHERE scope_id=?", (f"{sid}:d1", f"{sid}:d2"))
     conn.commit()
-    bus.set_limits(spawn_depth=6)
+    bus.set_limits(spawn_depth=5)
     try:
-        with pytest.raises(ValueError, match="DEPTH_LIMIT"):
+        with pytest.raises(ValueError, match="max_spawn_depth"):
             bus.scope_open(conn, root_swarm_id=sid, parent_scope_id=f"{sid}:d5", owner_session="coord_s", scope_id=f"{sid}:d6_cap")
     finally:
         bus.set_limits(spawn_depth=0)

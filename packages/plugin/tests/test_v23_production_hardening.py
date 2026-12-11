@@ -428,13 +428,18 @@ def test_v23_b2_b3_b4_b5_d2_claims_judges_publish_and_venv_junction(v23_env):
     pri = "sess_v23_b_pri"
     coord_sid = _spawn_coord_and_scope(ctx, pri, "sw-v23-b", "B-series")
 
-    # B3: judge profiles with paths do NOT gain record_globs writes unless read_only=False
+    # B3: judge profiles are read-only regardless of paths or read_only=False (verifier write ban);
+    # non-judge doc roles keep their historical scoped-write unlock.
     for jrole in ("briefer", "verifier", "critic"):
         prof = policies.resolve_role_profile(jrole)
         eff_ro = policies.resolve_effective_write_policy(prof, allowed_paths=["src/**"], read_only=None)
         assert eff_ro.can_write is False and ".swarm/**" not in eff_ro.write_paths
         eff_rw = policies.resolve_effective_write_policy(prof, allowed_paths=["src/**"], read_only=False)
-        assert eff_rw.can_write is True and "src/**" in eff_rw.write_paths
+        if prof.can_judge:
+            assert eff_rw.can_write is False and eff_rw.read_only is True and eff_rw.write_paths == ()
+            assert "src/**" in eff_rw.review_paths
+        else:
+            assert eff_rw.can_write is True and "src/**" in eff_rw.write_paths
 
     # D2: coordinator pre-claim transfers atomically on hive_spawn without self-deadlock & logs claim_history
     cl_pre = json.loads(tools.hive_claim({"action": "claim", "item": "src/pkg/**"}, session_id=coord_sid))

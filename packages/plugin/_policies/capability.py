@@ -253,6 +253,18 @@ def resolve_effective_write_policy(
     rec_paths = _config._coerce_str_tuple(record_paths)
     eff_judge = bool(prof.can_judge) if can_judge is None else bool(can_judge)
     eff_ro_default = bool(eff_judge or not prof.allow_write_by_default)
+    if eff_judge:
+        # B3 judge separation: a can_judge role is read-only regardless of read_only=False,
+        # can_write=True, or any allowed_paths the caller supplies. A verifier that can edit
+        # the code it judges is not a verifier.
+        return EffectiveWritePolicy(
+            can_write=False,
+            can_mutating_shell=False,
+            write_paths=(),
+            review_paths=paths,
+            read_only=True,
+            profile_name=prof.name,
+        )
     if read_only is True or can_write is False:
         return EffectiveWritePolicy(
             can_write=False,

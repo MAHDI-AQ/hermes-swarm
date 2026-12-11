@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 from . import room_auth
@@ -29,6 +31,140 @@ from .members_liveness import (
     _compute_swarm_badges,
     _resolve_active_member_activity,
 )
+
+# ── Tier-3 approval disclosure (F5) ─────────────────────────────────────────
+#: Credential shapes that must never reach the approval card or an API body.
+_ARG_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{12,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{8,}"),
+    re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{8,}"),
+    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)\b(\s*[:=]\s*)\S+"),
+)
+_ARG_HOME_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'\"<>|]+|/home/[^/\s:'\"<>|]+|/Users/[^/\s:'\"<>|]+)",
+    re.IGNORECASE,
+)
+#: JSON-shaped ``"password": "..."`` pairs (``args_json`` is a JSON document, so the
+#: unquoted ``key=value`` pattern below would miss them).
+_ARG_JSON_KV_RE = re.compile(
+    r'(?i)("(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)"\s*:\s*)"(?:[^"\\]|\\.)*"'
+)
+_ARG_COMMAND_KEYS = ("command", "cmd", "code", "script", "shell", "input", "query")
+_ARG_BRANCH_KEYS = ("branch", "branch_name", "target_branch", "ref", "base")
+_ARG_FILE_KEYS = ("files", "paths", "path", "file", "targets", "changed_files")
+_GIT_PUSH_RE = re.compile(r"\bgit\s+push\b[^\n;&|]*")
+
+
+def _scrub_args_text(text: Any, limit: int = 600) -> str:
+    """Strip credentials and home-directory prefixes from a Tier-3 argument preview."""
+    out = str(text or "")
+    if not out:
+        return ""
+    out = _ARG_HOME_RE.sub("<home>", out)
+    out = _ARG_JSON_KV_RE.sub(lambda m: f'{m.group(1)}"<redacted>"', out)
+    for pat in _ARG_SECRET_RES:
+        if (pat.groups or 0) >= 2:
+            out = pat.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", out)
+        elif pat.groups:
+            out = pat.sub(lambda m: f"{m.group(1)} <redacted>", out)
+        else:
+            out = pat.sub("<redacted>", out)
+    if len(out) > limit:
+        out = out[: max(1, limit - 1)].rstrip() + "…"
+    return out
+
+
+def _args_list(value: Any, limit: int = 10) -> list[str]:
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple, set)) else [value]
+    out: list[str] = []
+    for item in items:
+        txt = _scrub_args_text(item, 160)
+        if txt:
+            out.append(txt)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _approval_preview(tool_name: str, args: Any) -> dict[str, Any]:
+    """A human-readable, secret-scrubbed view of the action a Tier-3 approval authorizes.
+
+    The card must show the *command*, its branch/file targets and one readable summary —
+    approving a 10-character hash trains rubber-stamping (security review F5). The full
+    ``args_sha256`` stays the binding value; this is disclosure only.
+    """
+    data = args if isinstance(args, dict) else {}
+    command_parts: list[str] = []
+    for key in _ARG_COMMAND_KEYS:
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            command_parts.append(val.strip())
+    if not command_parts and isinstance(args, str):
+        command_parts.append(args.strip())
+    command = _scrub_args_text("\n".join(dict.fromkeys(command_parts)), 600)
+
+    branch = ""
+    for key in _ARG_BRANCH_KEYS:
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            branch = _scrub_args_text(val.strip(), 120)
+            break
+    if not branch and command:
+        m = _GIT_PUSH_RE.search(command)
+        if m:
+            toks = [t for t in m.group(0).split() if t and not t.startswith("-")]
+            if len(toks) >= 3:
+                branch = _scrub_args_text(toks[-1], 120)
+
+    files: list[str] = []
+    for key in _ARG_FILE_KEYS:
+        if key in data:
+            files = _args_list(data.get(key))
+            if files:
+                break
+
+    label = str(tool_name or "action").strip() or "action"
+    if command:
+        first_line = command.splitlines()[0].strip()
+        summary = f"{label}: {first_line}"
+    else:
+        keys = [str(k) for k in list(data.keys())[:6]]
+        summary = f"{label}: {', '.join(keys)}" if keys else label
+    if branch and branch not in summary:
+        summary += f" → {branch}"
+    if files:
+        summary += f" ({len(files)} file{'s' if len(files) != 1 else ''})"
+    return {
+        "tool": label,
+        "command": command,
+        "branch": branch,
+        "files": files,
+        "summary": _scrub_args_text(summary, 220),
+        "truncated": bool(command.endswith("…")),
+    }
+
+
+def _approval_disclosure(tool_name: str, args_json_raw: Any) -> dict[str, Any]:
+    """Build the ``args_json`` + ``args_preview`` fields for one pending approval row."""
+    raw = "" if args_json_raw is None else str(args_json_raw)
+    parsed: Any = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = raw
+    try:
+        preview = _approval_preview(tool_name, parsed)
+    except Exception:
+        preview = {"tool": str(tool_name or "action"), "command": "", "branch": "", "files": [], "summary": "", "truncated": False}
+    return {
+        "args_json": _scrub_args_text(raw, 4000),
+        "args_preview": preview,
+    }
+
 
 def _apply_escalations_cadence_and_mascot(
     conn: Any,
@@ -315,24 +451,32 @@ def _apply_escalations_cadence_and_mascot(
             if appr_cands:
                 appr_marks = ",".join("?" * len(appr_cands))
                 try:
+                    pea_cols = {str(c[1]) for c in conn.execute("PRAGMA table_info(pending_external_actions)").fetchall()}
+                except Exception:
+                    pea_cols = set()
+                args_sel = "args_json" if "args_json" in pea_cols else "'' AS args_json"
+                try:
                     for pr in conn.execute(
-                        f"SELECT id, scope_id, epoch_num, actor_session, tool_name, args_sha256, tier, reason, status, created_ts "
+                        f"SELECT id, scope_id, epoch_num, actor_session, tool_name, args_sha256, tier, reason, status, created_ts, {args_sel} "
                         f"FROM pending_external_actions WHERE scope_id IN ({appr_marks}) AND status='pending' "
                         f"ORDER BY created_ts DESC, id DESC LIMIT 25",
                         tuple(appr_cands),
                     ).fetchall():
+                        tool_name = str(pr[4] or "")
+                        disclosure = _approval_disclosure(tool_name, pr[10])
                         pending_approvals_all.append(
                             {
                                 "id": int(pr[0]),
                                 "scope_id": str(pr[1] or ""),
                                 "epoch_num": int(pr[2] or 0),
                                 "actor_session": str(pr[3] or ""),
-                                "tool_name": str(pr[4] or ""),
+                                "tool_name": tool_name,
                                 "args_sha256": str(pr[5] or ""),
                                 "tier": int(pr[6] or 3),
                                 "reason": _clean_preview(str(pr[7] or ""), 180),
                                 "status": str(pr[8] or "pending"),
                                 "created_ts": pr[9],
+                                **disclosure,
                             }
                         )
                 except Exception:

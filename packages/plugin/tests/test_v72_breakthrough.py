@@ -318,17 +318,14 @@ def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
     vc_cs = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='ver-clamped'", (sid,)).fetchone()[0]
     bus.roster_retire(conn, sid, vc_cs, fail_waiting=False)
 
+    # Verifier write ban: read_only=False never unlocks scoped writing for a judge role.
     sp_vw = json.loads(
         tools.hive_spawn(
             {"scope_id": sid, "name": "ver-rw", "role_profile": "verifier", "goal": "Write report", "allowed_paths": ["docs/AUDIT.md"], "read_only": False},
             session_id="coord_cap",
         )
     )
-    assert sp_vw["ok"] is True
-    vw_wp = json.loads(conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_vw["step_id"],)).fetchone()["work_packet_json"])
-    allowed_vw = vw_wp.get("allowed_paths") or []
-    assert allowed_vw and allowed_vw[0] == "docs/AUDIT.md"
-    assert len(allowed_vw) == 2 and "cache/scratch/sw_cap/ver-rw" in allowed_vw[1]
+    assert sp_vw["ok"] is False and sp_vw.get("error_code") == "verifier_write_forbidden", sp_vw
 
     # 3. Coordinator blocked from delegate_task and sleep 60
     b_del = ctx.hooks["pre_tool_call"](tool_name="delegate_task", args={"goal": "rogue"}, session_id="coord_cap")

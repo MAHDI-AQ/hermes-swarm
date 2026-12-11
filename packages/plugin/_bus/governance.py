@@ -125,6 +125,104 @@ def pending_action_list(conn: sqlite3.Connection, scope_id: str = "", *, status:
     params.append(max(1, min(int(limit or 100), 300)))
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+_HOST_APPROVAL_KEY = "host_approval:{approval_id}"
+
+_APPROVAL_STATUS_ALIASES = {
+    "approve": "approved", "approved": "approved", "allow": "approved", "allowed": "approved",
+    "reject": "rejected", "rejected": "rejected", "deny": "rejected", "denied": "rejected",
+}
+
+
+def _normalize_approval_status(status: str) -> str:
+    raw = str(status or "approved").strip().lower()
+    return _APPROVAL_STATUS_ALIASES.get(raw, raw)
+
+
+def _scope_root_of(conn: sqlite3.Connection, scope_id: str) -> str:
+    sc = str(scope_id or "").strip()
+    if not sc:
+        return ""
+    row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id=?", (sc,)).fetchone()
+    return str((row["root_swarm_id"] if row is not None else "") or sc).strip()
+
+
+def _approval_actor_aliases(conn: sqlite3.Connection, scope_id: str, session_id: str) -> set[str]:
+    """Every id a roster member answers to in this scope (child/tip/subagent)."""
+    sess = str(session_id or "").strip()
+    if not sess:
+        return set()
+    acc = {sess}
+    try:
+        rows = conn.execute(
+            "SELECT child_session, tip_session_id, subagent_id FROM roster WHERE scope_id=?"
+            " AND (child_session=? OR tip_session_id=? OR COALESCE(subagent_id, '')=?)",
+            (str(scope_id or ""), sess, sess, sess),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    for r in rows:
+        for col in ("child_session", "tip_session_id", "subagent_id"):
+            val = str(r[col] or "").strip()
+            if val:
+                acc.add(val)
+    return acc
+
+
+def host_approval_attest(
+    conn: sqlite3.Connection,
+    approval_id: int,
+    *,
+    decision: str = "approved",
+    actor_session: str = "host",
+    role: str = "human",
+    scope_id: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Record a host-channel approval receipt for a Tier-3 pending action.
+
+    Only a host surface (the human approval prompt, an authenticated dashboard, or a CLI run by
+    the operator) is expected to call this. It is deliberately **not** exposed as a ``hive_*``
+    tool, so an agent cannot mint the receipt that ``hive_scope(action='approval_resolve')``
+    requires as proof that a human attested the decision.
+    """
+    norm = _normalize_approval_status(decision)
+    if norm not in ("approved", "rejected"):
+        return {"ok": False, "error": "decision must be 'approved' or 'rejected'", "error_code": "invalid_param"}
+    row = conn.execute("SELECT * FROM pending_external_actions WHERE id=?", (int(approval_id),)).fetchone()
+    if row is None:
+        return {"ok": False, "error": f"pending_action #{approval_id} not found", "error_code": "not_found"}
+    sc = str(scope_id or row["scope_id"] or "").strip()
+    payload = {
+        "approval_id": int(approval_id),
+        "scope_id": sc,
+        "status": norm,
+        "actor_session": str(actor_session or "host").strip()[:128],
+        "role": str(role or "human").strip()[:64] or "human",
+        "reason": str(reason or "")[:1000],
+        "ts": _b._now(),
+    }
+    _b.runtime_kv_set(conn, sc, _HOST_APPROVAL_KEY.format(approval_id=int(approval_id)), payload)
+    return {"ok": True, **payload}
+
+
+def host_approval_receipt(conn: sqlite3.Connection, scope_id: str, approval_id: int) -> dict[str, Any] | None:
+    """Return the host-channel attestation receipt for a pending action, if one was recorded."""
+    key = _HOST_APPROVAL_KEY.format(approval_id=int(approval_id or 0))
+    candidates = [str(scope_id or "").strip()]
+    sc = candidates[0]
+    if sc:
+        root = _scope_root_of(conn, sc)
+        if root and root not in candidates:
+            candidates.append(root)
+    for cand in candidates:
+        if not cand:
+            continue
+        val = _b.runtime_kv_get(conn, cand, key)
+        if isinstance(val, dict):
+            return val
+    return None
+
+
 def pending_action_resolve(
     conn: sqlite3.Connection,
     action_id: int,
@@ -132,22 +230,77 @@ def pending_action_resolve(
     status: str = "approved",
     actor_session: str = "",
     reason: str = "",
+    scope_id: str = "",
+    actor_role: str = "",
+    host_attested: bool = False,
 ) -> dict[str, Any]:
-    norm = str(status or "approved").strip().lower()
-    if norm in ("approve", "approved"):
-        norm = "approved"
-    elif norm in ("reject", "rejected", "deny", "denied"):
-        norm = "rejected"
+    """Resolve one Tier-3 pending action; terminal, room-bound, and never self-approved.
+
+    Guards (all enforced in the same transaction as the write):
+
+    - only a ``pending`` row transitions; ``approved``/``rejected``/``consumed`` are terminal,
+      so a rejected or consumed approval can never be re-approved or resurrected;
+    - when ``scope_id`` is given the row must live under the same root swarm (room match);
+    - the actor must be independent of the requester unless the decision came from the
+      host-attested channel (``host_attested=True``);
+    - the audit row records the actor's real role, not a hard-coded ``owner``.
+    """
+    norm = _normalize_approval_status(status)
 
     def _op() -> dict[str, Any]:
         row = conn.execute("SELECT * FROM pending_external_actions WHERE id=?", (int(action_id),)).fetchone()
         if row is None:
-            return {"ok": False, "error": f"pending_action #{action_id} not found"}
+            return {"ok": False, "error": f"pending_action #{action_id} not found", "error_code": "not_found"}
+        cur = str(row["status"] or "pending").strip().lower()
+        if cur != "pending":
+            return {
+                "ok": False,
+                "error": (
+                    f"pending action #{int(action_id)} is already {cur}; approval decisions are terminal "
+                    "and single-use (a resolved approval cannot be re-approved or resurrected)"
+                ),
+                "error_code": "already_resolved",
+                "status": cur,
+                "terminal": True,
+            }
+        requested = str(scope_id or "").strip()
+        row_scope = str(row["scope_id"] or "").strip()
+        if requested:
+            if _scope_root_of(conn, requested) != _scope_root_of(conn, row_scope):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"pending action #{int(action_id)} belongs to a different room; "
+                        "an approver can only resolve approvals in its own root swarm"
+                    ),
+                    "error_code": "scope_mismatch",
+                }
+        requester = str(row["actor_session"] or "").strip()
+        actor = str(actor_session or "").strip()
+        if actor and requester and not host_attested:
+            actor_ids = _approval_actor_aliases(conn, row_scope or requested, actor)
+            requester_ids = _approval_actor_aliases(conn, row_scope or requested, requester) | {requester}
+            if actor_ids & requester_ids:
+                return {
+                    "ok": False,
+                    "error": (
+                        "self-approval refused: the pending action was filed by this session; "
+                        "an independent human/host-attested approver must resolve it"
+                    ),
+                    "error_code": "self_approval",
+                }
         now = _b._now()
-        conn.execute(
-            "UPDATE pending_external_actions SET status=?, resolved_ts=? WHERE id=?",
+        cur_upd = conn.execute(
+            "UPDATE pending_external_actions SET status=?, resolved_ts=? WHERE id=? AND status='pending'",
             (norm, now, int(action_id)),
         )
+        if int(cur_upd.rowcount or 0) != 1:
+            return {
+                "ok": False,
+                "error": f"pending action #{int(action_id)} was resolved by another actor",
+                "error_code": "already_resolved",
+                "terminal": True,
+            }
         updated = conn.execute("SELECT * FROM pending_external_actions WHERE id=?", (int(action_id),)).fetchone()
         assert updated is not None
         out = dict(updated)
@@ -160,9 +313,9 @@ def pending_action_resolve(
             conn,
             scope_id=str(res.get("scope_id") or ""),
             epoch_num=int(res.get("epoch_num") or 0),
-            actor_session=actor_session or "owner",
-            role="owner",
-            event_type="approval.resolve",
+            actor_session=actor_session or ("host" if host_attested else "approver"),
+            role=(str(actor_role or "").strip()[:64] or ("host" if host_attested else "approver")),
+            event_type="approval.host_resolve" if host_attested else "approval.resolve",
             tool_name=str(res.get("tool_name") or ""),
             args_sha256=str(res.get("args_sha256") or ""),
             decision=norm,
@@ -274,7 +427,7 @@ def pending_action_record_decision(
         if existing is not None:
             aid = int(existing["id"])
             conn.execute(
-                "UPDATE pending_external_actions SET status=?, resolved_ts=?, reason=CASE WHEN ?!='' THEN ? ELSE reason END WHERE id=?",
+                "UPDATE pending_external_actions SET status=?, resolved_ts=?, reason=CASE WHEN ?!='' THEN ? ELSE reason END WHERE id=? AND status='pending'",
                 (norm, now, str(reason or "")[:1000], str(reason or "")[:1000], aid),
             )
         else:
@@ -297,8 +450,8 @@ def pending_action_record_decision(
                 conn,
                 scope_id=sc_id,
                 epoch_num=int(res.get("epoch_num") or 0),
-                actor_session=actor_session or "owner",
-                role="owner",
+                actor_session=actor_session or "host",
+                role="human",
                 event_type="approval.interactive_decision",
                 tool_name=tname,
                 args_sha256=sha,

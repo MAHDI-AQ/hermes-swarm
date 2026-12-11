@@ -50,7 +50,12 @@ def _init_repo(path: pathlib.Path) -> str:
 def _write_hook(repo: pathlib.Path, name: str, body: str) -> pathlib.Path:
     hook = repo / ".git" / "hooks" / name
     hook.parent.mkdir(parents=True, exist_ok=True)
+    if not body.startswith("#!"):
+        body = "#!/bin/sh\n" + body
     hook.write_text(body, encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        # git silently ignores a hook without the executable bit; POSIX CI failed on this.
+        os.chmod(hook, 0o755)
     return hook
 
 
@@ -224,6 +229,218 @@ def test_git02_claims_gate_covers_git_pathspecs(env):
     assert "claim" in json.dumps(res).lower()
 
 
+
+def test_git02_env_and_shell_wrappers_cannot_target_project_root(env):
+    """GIT-02: GIT_DIR/GIT_WORK_TREE/GIT_* and bash/sh/env/sudo/xargs wrappers are resolved."""
+    base, conn, _db = env
+    repo = base / "repo-g02env"
+    base_sha = _init_repo(repo)
+    scope = "sw-g02env"
+    _open_scope(conn, scope, repo, base_sha, "owner_g02env")
+    bus_root = base / "bus-g02env"
+    _step_id, wtp, branch = _lane(conn, scope, repo, bus_root, base_sha, "lane-w", "cs_env")
+
+    head_before = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    project_root = str(repo)
+    gd = repo / ".git"
+    escape_cases = [
+        # git's own repository environment
+        f"GIT_DIR={gd} GIT_WORK_TREE={project_root} git checkout {branch} -- src/app.py",
+        f"GIT_DIR={gd} GIT_WORK_TREE={project_root} git commit -am x",
+        f"GIT_DIR={gd} git commit -am x",
+        f"GIT_WORK_TREE={project_root} git commit -am x",
+        f"export GIT_DIR={gd} GIT_WORK_TREE={project_root}\ngit commit -am x",
+        f"export GIT_DIR={gd}; GIT_WORK_TREE={project_root} git commit -am x",
+        f"GIT_INDEX_FILE={gd / 'index'} git add src/app.py",
+        f"GIT_COMMON_DIR={gd} git commit -am x",
+        # shell / launcher wrappers around the same argv
+        f'bash -lc "git -C {project_root} commit -am x"',
+        f"sh -c 'git -C {project_root} checkout {branch} -- src/app.py'",
+        f'bash -lc "cd {project_root} && git commit -am x"',
+        f"env FOO=1 git -C {project_root} commit -am x",
+        f"env -i GIT_DIR={gd} GIT_WORK_TREE={project_root} git commit -am x",
+        f"sudo -u root git -C {project_root} commit -am x",
+        f"xargs -0 git -C {project_root} commit -am x",
+        f"timeout 5 git -C {project_root} commit -am x",
+        f"nice -n 5 git -C {project_root} commit -am x",
+        f"env -C {project_root} git commit -am x",
+        f'timeout 5 bash -c "git -C {project_root} commit -am x"',
+        f'bash -c "GIT_DIR={gd} GIT_WORK_TREE={project_root} git commit -am x"',
+        # A value only known at runtime cannot be checked; a lane must use a literal path.
+        "printf x | xargs -I{} git -C {} commit -am x",
+    ]
+    for cmd in escape_cases:
+        res = init._on_pre_tool_call(
+            tool_name="terminal", args={"command": cmd, "workdir": str(wtp)}, session_id="cs_env"
+        )
+        assert isinstance(res, dict) and res.get("action") == "block", f"not blocked: {cmd} -> {res}"
+
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == head_before
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    # The same env vars pointing at the lane's own worktree are legitimate.
+    lane_forms = [
+        f"git -C {wtp} add -A && git -C {wtp} commit -m wip",
+        f'GIT_DIR={wtp / ".git"} GIT_WORK_TREE={wtp} git add src/app.py',
+        f"env FOO=1 git -C {wtp} status",
+        f'bash -lc "git -C {wtp} status"',
+        f"git -C {project_root} status",
+    ]
+    for cmd in lane_forms:
+        res = init._on_pre_tool_call(
+            tool_name="terminal", args={"command": cmd, "workdir": str(wtp)}, session_id="cs_env"
+        )
+        assert res is None, f"lane work blocked: {cmd} -> {res}"
+
+
+def test_git02_coordinator_cannot_materialise_source_via_env_or_wrappers(env):
+    """A docs-clamped coordinator stays clamped when git is redirected through env/wrappers."""
+    base, conn, _db = env
+    repo = base / "repo-g02cenv"
+    base_sha = _init_repo(repo)
+    scope = "sw-g02cenv"
+    _open_scope(conn, scope, repo, base_sha, "owner_g02cenv")
+    bus.roster_upsert(
+        conn, scope, "cs_coordenv", role_name="coord", role_profile="coordinator", state="active",
+        allowed_paths=["docs/**"],
+    )
+    st = bus.step_create(
+        conn, scope, "coord-lane", role_profile="coordinator", lane_key="coord-lane",
+        work_packet={"allowed_paths": ["docs/**"], "project_root": str(repo)},
+    )
+    conn.execute(
+        "UPDATE steps SET status='active', child_session='cs_coordenv' WHERE scope_id=? AND step_id=?",
+        (scope, st),
+    )
+    conn.commit()
+
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    assert _git(repo, "add", "src/app.py").returncode == 0
+    gd = repo / ".git"
+    blocked = [
+        f"GIT_DIR={gd} GIT_WORK_TREE={repo} git checkout HEAD -- src/app.py",
+        f"GIT_DIR={gd} GIT_WORK_TREE={repo} git commit -am source",
+        f'bash -lc "git -C {repo} checkout HEAD -- src/app.py"',
+        f'bash -lc "git -C {repo} commit -am source"',
+        f"GIT_INDEX_FILE={gd / 'index'} git add src/app.py",
+        "git -c alias.z=commit z -am source",
+    ]
+    for cmd in blocked:
+        res = init._on_pre_tool_call(
+            tool_name="terminal", args={"command": cmd, "workdir": str(repo)}, session_id="cs_coordenv"
+        )
+        assert isinstance(res, dict) and res.get("action") == "block", f"not blocked: {cmd} -> {res}"
+
+    # Docs work inside the clamp is still permitted, wrappers included.
+    (repo / "docs" / "readme.md").write_text("# docs v3\n", encoding="utf-8")
+    for cmd in (
+        f"git -C {repo} add docs/readme.md",
+        f'bash -lc "git -C {repo} add docs/readme.md"',
+        f"GIT_DIR={gd} GIT_WORK_TREE={repo} git add docs/readme.md",
+    ):
+        res = init._on_pre_tool_call(
+            tool_name="terminal", args={"command": cmd, "workdir": str(repo)}, session_id="cs_coordenv"
+        )
+        assert res is None, f"docs work blocked: {cmd} -> {res}"
+
+
+def test_git02_post_tool_assertion_blocks_project_root_escape(env):
+    """The post-tool net catches changes the static guard cannot attribute to the lane."""
+    base, conn, _db = env
+    repo = base / "repo-g02post"
+    base_sha = _init_repo(repo)
+    scope = "sw-g02post"
+    _open_scope(conn, scope, repo, base_sha, "owner_g02post")
+    bus_root = base / "bus-g02post"
+    _step_id, wtp, _branch = _lane(conn, scope, repo, bus_root, base_sha, "lane-w", "cs_post")
+
+    allowed_cmd = f"git -C {wtp} add -A"
+    assert init._on_pre_tool_call(
+        tool_name="terminal",
+        args={"command": allowed_cmd, "workdir": str(wtp)},
+        session_id="cs_post",
+        tool_call_id="tc-esc",
+    ) is None
+
+    # A route the argv/env resolver cannot see (a wrapper script, an alias, `python -c`) still
+    # cannot commit into the project root unnoticed.
+    (repo / "src" / "app.py").write_text("VALUE = 'escaped'\n", encoding="utf-8")
+    assert _git(repo, "commit", "-am", "escape").returncode == 0
+    init._on_post_tool_call(
+        tool_name="terminal",
+        args={"command": allowed_cmd, "workdir": str(wtp)},
+        result={"exit_code": 0},
+        session_id="cs_post",
+        tool_call_id="tc-esc",
+    )
+    latch = init._project_root_escape_for("cs_post")
+    assert latch is not None and latch["detail"]["head_changed"] is True
+    assert latch["detail"]["head_before"] == base_sha
+    assert latch["detail"]["head_after"] != base_sha
+
+    blocked = init._on_pre_tool_call(
+        tool_name="write_file",
+        args={"path": str(wtp / "src" / "later.py"), "content": "LATER = 1\n"},
+        session_id="cs_post",
+        tool_call_id="tc-later",
+    )
+    assert isinstance(blocked, dict) and blocked.get("action") == "block"
+    assert "project_root_escape" in json.dumps(blocked)
+
+    # Escalating is the remediation path; it clears the latch instead of dead-locking the lane.
+    assert init._on_pre_tool_call(
+        tool_name="hive_post",
+        args={"to": "@coordinator", "message": "saw a project_root change from my lane", "decision": True},
+        session_id="cs_post",
+        tool_call_id="tc-report",
+    ) is None
+    assert init._project_root_escape_for("cs_post") is None
+
+    # An uncommitted write into the project root is attributed to the offending paths.
+    assert init._on_pre_tool_call(
+        tool_name="terminal",
+        args={"command": f"git -C {wtp} add -A", "workdir": str(wtp)},
+        session_id="cs_post",
+        tool_call_id="tc-dirty",
+    ) is None
+    (repo / "docs" / "readme.md").write_text("# defeated\n", encoding="utf-8")
+    init._on_post_tool_call(
+        tool_name="terminal",
+        args={"command": f"git -C {wtp} add -A", "workdir": str(wtp)},
+        result={"exit_code": 0},
+        session_id="cs_post",
+        tool_call_id="tc-dirty",
+    )
+    dirty = init._project_root_escape_for("cs_post")
+    assert dirty is not None and dirty["detail"]["head_changed"] is False
+    assert "docs/readme.md" in dirty["detail"]["paths"]
+    assert init._on_pre_tool_call(
+        tool_name="hive_post",
+        args={"to": "@coordinator", "message": "reported the uncommitted root write", "decision": True},
+        session_id="cs_post",
+        tool_call_id="tc-report2",
+    ) is None
+    assert init._project_root_escape_for("cs_post") is None
+
+    # A worktree-only change is normal lane work and must never latch.
+    ok_path = wtp / "src" / "ok.py"
+    assert init._on_pre_tool_call(
+        tool_name="write_file",
+        args={"path": str(ok_path), "content": "OK = 1\n"},
+        session_id="cs_post",
+        tool_call_id="tc-ok",
+    ) is None
+    ok_path.write_text("OK = 1\n", encoding="utf-8")
+    init._on_post_tool_call(
+        tool_name="write_file",
+        args={"path": str(ok_path), "content": "OK = 1\n"},
+        result={"ok": True},
+        session_id="cs_post",
+        tool_call_id="tc-ok",
+    )
+    assert init._project_root_escape_for("cs_post") is None
+
+
 # ── GIT-04: hooks run; submodules initialise ─────────────────────────────────
 
 def test_git04_lane_commit_runs_hooks_and_surfaces_failure(env):
@@ -231,11 +448,14 @@ def test_git04_lane_commit_runs_hooks_and_surfaces_failure(env):
     repo = base / "repo-hooks"
     base_sha = _init_repo(repo)
     marker = repo / "HOOK_RAN"
-    _write_hook(
+    hook = _write_hook(
         repo,
         "pre-commit",
         f"#!/bin/sh\necho ran > '{marker.as_posix()}'\necho 'repo policy denied this commit' >&2\nexit 1\n",
     )
+    if os.name != "nt":
+        # git ignores a non-executable hook, which made this test pass for the wrong reason.
+        assert os.access(hook, os.X_OK)
     wt = loop_driver.provision_worker_worktree(repo, base / "bus", "sw-g04-hook", "lane-h", base_sha)
     assert wt["ok"] is True, wt
     wtp = pathlib.Path(wt["worktree_path"])
