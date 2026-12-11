@@ -82,16 +82,30 @@ def pid_alive(pid: int) -> bool:
 
 
 def _posix_state(pid: int) -> str:
-    """Single-letter process state (``Z`` for a zombie) from ``/proc``; "" when unknown."""
+    """Single-letter process state (``Z`` for a zombie) from ``/proc`` or ``ps``; "" when unknown."""
     try:
         with open(f"/proc/{int(pid)}/stat", "rb") as fh:
             raw = fh.read()
     except OSError:
-        return ""
+        raw = b""
+    if raw:
+        try:
+            return raw[raw.rindex(b")") + 2 :].split()[0].decode("ascii", "ignore")
+        except (ValueError, IndexError):
+            return ""
+    # macOS has no /proc; `ps -o stat=` is the portable state probe.
     try:
-        return raw[raw.rindex(b")") + 2 :].split()[0].decode("ascii", "ignore")
-    except (ValueError, IndexError):
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
         return ""
+    state = (proc.stdout or "").strip()
+    return state[:1] if state else ""
 
 
 def is_zombie(pid: int) -> bool:
