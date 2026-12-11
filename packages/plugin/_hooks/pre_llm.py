@@ -28,6 +28,14 @@ _SYSTEM_NOTE_SWARM_RE = re.compile(r"^\[System\s+note:\s*swarm\s+([^\]]+)\]", re
 _ESC_NOTICE_RE = re.compile(r"^\[Escalation\s+step=(\d+)\s+#(\d+)\]", re.IGNORECASE)
 _SENDER_NOTICE_RE = re.compile(r"^\[[A-Za-z0-9_.:@-]{1,40}\s+#(\d+)\]")
 _SCOPE_READY_RE = re.compile(r"^\[Scope\s+Ready\]", re.IGNORECASE)
+# The `/swarm` and `/swarm-goal` commands are consumed by the command layer; `/swarm-status`,
+# `/swarm off`, `/swarm stop`, `/swarm suspend|resume` never match this shape.
+_SLASH_SWARM_CMD_RE = re.compile(r"^/swarm(?:-goal)?(?:\s|$)", re.IGNORECASE)
+
+
+def _is_slash_swarm_command_message(user_message: Any) -> bool:
+    text = _extract_message_text(user_message, 2048).lstrip()
+    return bool(text and _SLASH_SWARM_CMD_RE.match(text))
 
 
 def _mark_steer_seen_ram(session_id: str, msg_id: int) -> bool:
@@ -239,6 +247,7 @@ def _on_pre_llm_call(
                 return None
 
         explicit_opt_in = False
+        slash_rearm_after_off = False
         if not is_subagent and "user_message" in kwargs and not has_notice:
             hist = kwargs.get("conversation_history")
             if isinstance(hist, (list, tuple)) and not (_rs._is_opted_in_ram(session_id) or _rs._is_opted_out_ram(session_id)):
@@ -249,14 +258,14 @@ def _on_pre_llm_call(
                             continue
                         h_hard_out, _ = _classify_opt_out_message(h_txt)
                         if h_hard_out:
-                            _rs.mark_swarm_opt_out(session_id)
+                            _rs.mark_swarm_opt_out(session_id, persist=False)
                         elif _is_explicit_swarm_opt_in_message(h_txt):
                             _rs.mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(h_txt), user_armed=True)
                             explicit_opt_in = True
 
             hard_opt_out, status_only = _classify_opt_out_message(user_msg)
             if hard_opt_out:
-                _rs.mark_swarm_opt_out(session_id)
+                _rs.mark_swarm_opt_out(session_id, persist=False)
                 _rs._mark_turn_status_only(session_id, status_only)
                 explicit_opt_in = False
                 role_hint = ""
@@ -267,9 +276,18 @@ def _on_pre_llm_call(
                 _rs._mark_turn_status_only(session_id, False)
                 if _is_explicit_swarm_opt_in_message(user_msg):
                     was_armed = _rs._is_user_armed(session_id)
+                    # A `/swarm ...` re-arm after `/swarm off` is answered by the command layer.
+                    # pre_llm still runs the transition (clear opt-out, opt in) but must not echo
+                    # an armed context back into the same turn: that would duplicate the command's
+                    # response and resurrect the hint `/swarm off` just cleared (v13 semantics).
+                    slash_rearm_after_off = _is_slash_swarm_command_message(user_msg) and _rs._is_opted_out(session_id)
                     _rs.mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(user_msg), user_armed=True)
                     explicit_opt_in = True
-                    if not was_armed:
+                    if slash_rearm_after_off:
+                        # Queue the one-shot hint for the NEXT turn (the command layer's channel)
+                        # so the re-armed mid-session Primary still learns the one-hop hive_* rule.
+                        _rs._role_hint_put(session_id, _rs._SWARM_ARMED_HINT)
+                    elif not was_armed:
                         with _rs._OPT_IN_LOCK:
                             sticky_frozen_off = _rs._STICKY_PROMPT_MODE.get(session_id) is False
                         if sticky_frozen_off:
@@ -281,6 +299,16 @@ def _on_pre_llm_call(
                             # on this turn; keep pre_llm_call KV-cache silent and queue the one-shot hint.
                             _rs._role_hint_put(session_id, _rs._SWARM_ARMED_HINT)
                     _maybe_title_composer_paste_session(session_id, user_msg)
+
+        if slash_rearm_after_off:
+            # `/swarm ...` is handled by the command layer; returning an armed context here would
+            # duplicate its response. Any unrelated one-shot context (post-compaction digest or a
+            # corrective role hint) is preserved for the next turn instead of being dropped.
+            if rearmed:
+                _rearm_put(session_id, rearmed)
+            if role_hint and _rs._SWARM_ARMED_HINT not in role_hint:
+                _rs._role_hint_put(session_id, role_hint)
+            return None
 
         # Stock hosts freeze plugin prompt sections for the whole session, so a cold-started
         # session armed later can only learn the one-hop hive_* rule through this turn's hint.
@@ -370,12 +398,16 @@ def _on_pre_llm_call(
             scope = _rs._scope_get(conn, scope_id) if scope_id else None
             if scope_id and scope:
                 root_id = str(scope.get("root_swarm_id") or scope_id)
-                if str(scope.get("state") or "") == "open" and not scope.get("closed_ts") and _rs._is_explicit_swarm_scope(conn, scope):
+                scope_open = str(scope.get("state") or "") == "open" and not scope.get("closed_ts")
+                if scope_open and _rs._is_explicit_swarm_scope(conn, scope):
+                    # A suspended scope (incl. `primary_unlocked` in loop_spec) or a durable
+                    # `/swarm off` must never be re-armed by merely running another turn.
+                    scope_disarmed = _rs.is_scope_suspended(scope) or _rs._is_opted_out(session_id)
                     _rs._session_coords_set(session_id, root_id, scope_id)
                     _rs._record_session_key_binding(session_id, str(kwargs.get("session_key") or ""))
                     _rs._mark_recent_swarm_session(session_id)
-                    if not is_subagent:
-                        _rs.mark_swarm_opt_in(session_id, user_armed=True)
+                    if not is_subagent and not scope_disarmed:
+                        _rs.mark_swarm_opt_in(session_id, user_armed=True, durable_clear=False)
                     _rs._set_live_activity(session_id, kind="thinking", label="Thinking…", tool="", root_swarm_id=root_id, scope_id=scope_id)
                     try:
                         ld_rt = _rs._loop_driver()
@@ -670,6 +702,8 @@ def _session_is_armed(session_id: str) -> bool:
     sid = str(session_id or "").strip()
     if not sid:
         return False
+    if _rs._is_opted_out(sid):
+        return False
     if _rs._is_opted_in_ram(sid):
         return True
     db_file = _rs._resolve_hook_db_path(sid)
@@ -683,7 +717,9 @@ def _session_is_armed(session_id: str) -> bool:
         if not scope_id:
             return False
         scope = _rs._scope_get(conn, scope_id)
-        return bool(scope and _rs._is_explicit_swarm_scope(conn, scope))
+        if not scope or _rs.is_scope_suspended(scope):
+            return False
+        return bool(_rs._is_explicit_swarm_scope(conn, scope))
     except Exception:
         return False
     finally:

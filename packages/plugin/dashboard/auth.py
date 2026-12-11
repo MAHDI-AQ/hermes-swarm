@@ -329,14 +329,26 @@ def _signal_board_event(ld: Any = None) -> None:
             pass
 
 
+#: POSIX system temp roots that must always be redacted. These are deliberately
+#: hardcoded rather than derived from ``tempfile.gettempdir()``: that call caches
+#: its answer in ``tempfile.tempdir``, which any earlier caller can re-point, so a
+#: pytest ``/tmp/pytest-of-…`` path would otherwise survive redaction whenever a
+#: test (or plugin) left the cache pointing somewhere else. Redacting these on
+#: non-POSIX hosts too is fail-safe: Windows paths never legitimately need to echo
+#: a ``/tmp`` prefix, and Hermes shells out to git-bash where they can appear.
+_SYSTEM_TEMP_ROOTS: tuple[str, ...] = ("/tmp", "/var/tmp")
+
+
 def _sensitive_text_roots() -> tuple[str, ...]:
-    """Return every home-root prefix that must be collapsed before error text leaves the API."""
-    roots: set[str] = set()
+    """Return every home/temp root prefix that must be collapsed before error text leaves the API."""
+    roots: set[str] = set(_SYSTEM_TEMP_ROOTS)
     for env_key in ("HERMES_HOME", "USERPROFILE", "HOME", "TMPDIR", "TEMP", "TMP"):
         val = os.environ.get(env_key, "").strip()
         if val and len(val) >= 4:
             roots.add(val)
     try:
+        # Honour the *current* effective temp dir as well, so a deliberately
+        # relocated temp root (TMPDIR set by the host) is redacted too.
         tmp_root = str(tempfile.gettempdir())
         if len(tmp_root) >= 4:
             roots.add(tmp_root)

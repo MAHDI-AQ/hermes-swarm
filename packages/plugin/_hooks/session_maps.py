@@ -12,13 +12,13 @@ from . import db_conn as _db_conn
 from .state import (
     _ACTIVE_TURN_EPOCH, _ACTIVE_TURN_START_TS, _COLD_FAST_LOCK, _DYN_REMINDER_SENT, _KNOWN_COLD_SESSIONS,
     _LIVE_LLM_SESSIONS, _NON_SWARM_LOCK, _NON_SWARM_SEEN, _NON_SWARM_TTL_SECONDS, _NUDGED_TURNS,
-    _NUDGED_TURNS_LOCK, _NUDGED_TURNS_TTL_SECONDS, _OPT_IN_LOCK, _OPT_OUT_SESSIONS, _REARM, _REARM_LOCK,
+    _NUDGED_TURNS_LOCK, _NUDGED_TURNS_TTL_SECONDS, _OPT_IN_LOCK, _OPT_OUT_HYDRATED, _OPT_OUT_SESSIONS, _REARM, _REARM_LOCK,
     _RECENT_SWARM_CAP, _RECENT_SWARM_LOCK, _RECENT_SWARM_SESSIONS, _RECENT_SWARM_TTL_SECONDS,
     _ROLE_HINT_LOCK, _ROLE_HINT_QUEUE, _SEEN_STEERS, _SEEN_STEER_LOCK, _SESSION_COORDS,
     _SESSION_COORDS_LOCK, _SLASH_OPT_IN_SESSIONS, _STICKY_PROMPT_MODE, _SUSPENDED_SCOPES,
-    _SWARM_DISCOVERY_SESSIONS, _SWARM_OPT_IN_SESSIONS, _TELEMETRY_CAP, _TOOL_CALL_COUNTED,
+    _SWARM_ARMED_HINT, _SWARM_DISCOVERY_SESSIONS, _SWARM_OPT_IN_SESSIONS, _TELEMETRY_CAP, _TOOL_CALL_COUNTED,
     _TOOL_CALL_ERR_COUNTED, _TOOL_CALL_INNER, _TOOL_CALL_LOCK, _TURN_MUTATING_CWD, _TURN_MUTATING_TERMINAL,
-    _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_get, REARM_CAP, REARM_MAX_CHARS,
+    _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_get, _bus_mod, REARM_CAP, REARM_MAX_CHARS,
     _SESSION_ROLE_PROFILES, _TERMINAL_CAP, _TERMINAL_TTL_SECONDS, _TIP_ALIAS_LOCK, _TIP_ALIAS_MAP,
 )
 
@@ -152,7 +152,15 @@ def _bound_opt_in_set(cache: OrderedDict[str, float], sid: str, now: float) -> N
         cache.popitem(last=False)
 
 
-def mark_swarm_opt_in(session_id: str, *, slash_or_skill: bool = False, user_armed: bool = True) -> None:
+def mark_swarm_opt_in(
+    session_id: str, *, slash_or_skill: bool = False, user_armed: bool = True, durable_clear: bool = True
+) -> None:
+    """Arm swarm mode for the session; ``durable_clear=False`` stays write-free.
+
+    The per-turn re-affirmation of an already-open scope passes ``durable_clear=False``:
+    it must not touch SQLite from the pre-LLM hook. Explicit opt-ins (slash command,
+    natural language, scope open) keep the default and erase any durable `/swarm off` row.
+    """
     sid = str(session_id or "").strip()
     if not sid:
         return
@@ -163,8 +171,12 @@ def mark_swarm_opt_in(session_id: str, *, slash_or_skill: bool = False, user_arm
         if slash_or_skill:
             _bound_opt_in_set(_SLASH_OPT_IN_SESSIONS, sid, now)
         _OPT_OUT_SESSIONS.pop(sid, None)
+        _OPT_OUT_HYDRATED.pop(sid, None)
         _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
     _clear_non_swarm_seen(sid)
+    if durable_clear:
+        # An explicit re-arm supersedes a durable /swarm off (idempotent, best-effort).
+        _clear_persisted_swarm_opt_out(sid)
 
 
 def mark_swarm_discovery(session_id: str) -> None:
@@ -203,13 +215,20 @@ def _is_user_armed(session_id: str) -> bool:
     sid = str(session_id or "").strip()
     if not sid:
         return False
+    if _is_opted_out(sid):
+        return False
     with _OPT_IN_LOCK:
-        if sid in _OPT_OUT_SESSIONS or sid in _TURN_STATUS_ONLY_SESSIONS:
+        if sid in _TURN_STATUS_ONLY_SESSIONS:
             return False
         return sid in _SWARM_OPT_IN_SESSIONS or sid in _SLASH_OPT_IN_SESSIONS
 
 
-def mark_swarm_opt_out(session_id: str) -> None:
+def mark_swarm_opt_out(session_id: str, *, persist: bool = True) -> None:
+    """Authoritative disarm: clear RAM arming, sticky prompt, queued hints, and durable state.
+
+    ``persist=False`` keeps the pre-LLM hot path write-free (it may re-detect an
+    opt-out from conversation history); the durable row is written by `/swarm off`.
+    """
     sid = str(session_id or "").strip()
     if not sid:
         return
@@ -220,7 +239,127 @@ def mark_swarm_opt_out(session_id: str) -> None:
         _SLASH_OPT_IN_SESSIONS.pop(sid, None)
         _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
         _DYN_REMINDER_SENT.pop(sid, None)
+        # Freeze the composed prompt section to empty; a stale armed prompt must not survive.
+        _STICKY_PROMPT_MODE[sid] = False
+        _STICKY_PROMPT_MODE.move_to_end(sid)
+        while len(_STICKY_PROMPT_MODE) > _TELEMETRY_CAP:
+            _STICKY_PROMPT_MODE.popitem(last=False)
+        _OPT_OUT_HYDRATED[sid] = 1.0
+        _OPT_OUT_HYDRATED.move_to_end(sid)
+        while len(_OPT_OUT_HYDRATED) > _TELEMETRY_CAP:
+            _OPT_OUT_HYDRATED.popitem(last=False)
+    # Drop the queued one-shot armed hint (and any compaction digest) for this session.
+    with _ROLE_HINT_LOCK:
+        queued = str(_ROLE_HINT_QUEUE.get(sid) or "")
+        if queued and _SWARM_ARMED_HINT in queued:
+            _ROLE_HINT_QUEUE.pop(sid, None)
+    _clear_rearm(sid)
     _clear_non_swarm_seen(sid)
+    if persist:
+        _persist_swarm_opt_out(sid)
+
+
+def _opt_out_kv_key(session_id: str) -> str:
+    return f"swarm_opt_out:{session_id}"
+
+
+def _persist_swarm_opt_out(session_id: str) -> bool:
+    """Write the durable opt-out row; never creates a DB that did not already exist."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    try:
+        db_file = _db_conn._resolve_hook_db_path(sid) or ""
+        if not db_file or _db_conn._db_missing_for_default_open(db_file):
+            return False
+        setter = getattr(_bus_mod(), "runtime_kv_set", None)
+        if not callable(setter):
+            return False
+        conn, must_close = _db_conn._open_hook_conn(sid)
+        if conn is None:
+            return False
+        try:
+            setter(conn, "global", _opt_out_kv_key(sid), {"opted_out": True, "session_id": sid, "ts": time.time()})
+            return True
+        finally:
+            _db_conn._close_conn(conn, force_close=must_close)
+    except Exception:
+        return False
+
+
+def _clear_persisted_swarm_opt_out(session_id: str) -> None:
+    """Delete the durable opt-out row after an explicit re-arm; best-effort."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    try:
+        db_file = _db_conn._resolve_hook_db_path(sid) or ""
+        if not db_file or _db_conn._db_missing_for_default_open(db_file):
+            return
+        deleter = getattr(_bus_mod(), "runtime_kv_delete", None)
+        if not callable(deleter):
+            return
+        conn, must_close = _db_conn._open_hook_conn(sid)
+        if conn is None:
+            return
+        try:
+            deleter(conn, "global", _opt_out_kv_key(sid))
+        finally:
+            _db_conn._close_conn(conn, force_close=must_close)
+    except Exception:
+        return
+
+
+def _load_persisted_swarm_opt_out(session_id: str) -> bool:
+    """Read the durable opt-out row without creating or writing anything."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    try:
+        db_file = _db_conn._resolve_hook_db_path(sid) or ""
+        if not db_file or _db_conn._db_missing_for_default_open(db_file):
+            return False
+        getter = getattr(_bus_mod(), "runtime_kv_get", None)
+        if not callable(getter):
+            return False
+        conn, must_close = _db_conn._open_hook_conn(sid, read_only=True)
+        if conn is None:
+            return False
+        try:
+            val = getter(conn, "global", _opt_out_kv_key(sid), default=None)
+            return bool(isinstance(val, Mapping) and val.get("opted_out"))
+        finally:
+            _db_conn._close_conn(conn, force_close=must_close)
+    except Exception:
+        return False
+
+
+def _hydrate_opt_out(session_id: str) -> bool:
+    """Lazily hydrate a durable opt-out once per session per process (read-only)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        if sid in _OPT_OUT_SESSIONS:
+            return True
+        if sid in _OPT_OUT_HYDRATED:
+            return False
+    found = _load_persisted_swarm_opt_out(sid)
+    with _OPT_IN_LOCK:
+        _OPT_OUT_HYDRATED[sid] = 1.0 if found else 0.0
+        _OPT_OUT_HYDRATED.move_to_end(sid)
+        while len(_OPT_OUT_HYDRATED) > _TELEMETRY_CAP:
+            _OPT_OUT_HYDRATED.popitem(last=False)
+        if found:
+            _bound_opt_in_set(_OPT_OUT_SESSIONS, sid, time.monotonic())
+            _SWARM_OPT_IN_SESSIONS.pop(sid, None)
+            _SLASH_OPT_IN_SESSIONS.pop(sid, None)
+    return bool(found)
+
+
+def _is_opted_out(session_id: str) -> bool:
+    """True if this session opted out in RAM or via a durable /swarm off row."""
+    return _is_opted_out_ram(session_id) or _hydrate_opt_out(session_id)
 
 
 def _mark_turn_status_only(session_id: str, active: bool) -> None:
@@ -244,6 +383,7 @@ def _clear_opt_in(*session_ids: str) -> None:
             _SLASH_OPT_IN_SESSIONS.pop(sid, None)
             _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
             _OPT_OUT_SESSIONS.pop(sid, None)
+            _OPT_OUT_HYDRATED.pop(sid, None)
             _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
             _STICKY_PROMPT_MODE.pop(sid, None)
             _DYN_REMINDER_SENT.pop(sid, None)

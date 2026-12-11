@@ -781,6 +781,101 @@ def _scope_project_root(conn: Any, scope_id: str) -> str:
     except Exception:
         return ""
 
+def _tip_alias_for_session(session_id: str) -> str:
+    """In-RAM compaction tip alias (rotated session id -> canonical child/owner id)."""
+    global _RUNTIME_STATE_MOD
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        if _RUNTIME_STATE_MOD is None:
+            _RUNTIME_STATE_MOD = _import_parent_sibling("runtime_state", "runtime_state.py", required=True)
+        fn = getattr(_RUNTIME_STATE_MOD, "_tip_alias_get", None)
+        if callable(fn):
+            return str(fn(sid) or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _lineage_route_for_session(conn: Any, session_id: str) -> dict[str, Any]:
+    """Read-only session lineage route (rotated compaction -> scope/root/owner)."""
+    sid = str(session_id or "").strip()
+    fn = getattr(_bus, "lineage_resolve", None)
+    if not sid or not callable(fn):
+        return {}
+    with contextlib.suppress(Exception):
+        route = fn(sid, base_db_path=_conn_db_file(conn) or None)
+        if isinstance(route, dict):
+            return route
+    return {}
+
+
+def _scope_id_for_sid(conn: Any, session_id: str, *, prefer_owned: bool = False) -> str | None:
+    """Exact-match scope lookup for one session id (bus scope_of_session plus owner fallbacks)."""
+    if not session_id:
+        return None
+    fn = _bus.scope_of_session
+    sid: str | None = None
+    try:
+        if _BUS_CAPS.has(fn, "prefer_owned"):
+            sid = fn(conn, session_id, prefer_owned=prefer_owned)
+        elif prefer_owned:
+            owned = conn.execute(
+                "SELECT scope_id FROM scopes WHERE owner_session = ? AND state != 'closed' "
+                "ORDER BY created_ts DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            sid = str(owned["scope_id"]) if owned else fn(conn, session_id)
+        else:
+            sid = fn(conn, session_id)
+    except Exception:
+        try:
+            sid = fn(conn, session_id)
+        except Exception:
+            sid = None
+    if sid:
+        return str(sid)
+    row = conn.execute(
+        "SELECT scope_id FROM scopes WHERE owner_session = ? AND state != 'closed' "
+        "ORDER BY created_ts DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if row:
+        return str(row["scope_id"])
+    row = conn.execute(
+        "SELECT scope_id FROM scopes WHERE owner_session = ? ORDER BY created_ts DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if row:
+        return str(row["scope_id"])
+    return None
+
+
+def _scope_id_via_alias_route(conn: Any, session_id: str) -> str | None:
+    """Follow the compaction alias (RAM tip) then the durable lineage route for a rotated session id."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    alias = _tip_alias_for_session(sid)
+    if alias and alias != sid:
+        found = _scope_id_for_sid(conn, alias)
+        if found:
+            return found
+    route = _lineage_route_for_session(conn, sid)
+    if not route:
+        return None
+    for key in ("scope_id", "root_swarm_id"):
+        cand = str(route.get(key) or "").strip()
+        if not cand or cand in (sid, alias):
+            continue
+        with contextlib.suppress(Exception):
+            sc = _bus.scope_get(conn, cand)
+            if isinstance(sc, dict) and str(sc.get("state") or "") == "open" and not sc.get("closed_ts"):
+                return cand
+    return None
+
+
 def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: bool = False) -> str | None:
     explicit = _text(args.get("scope_id"), "scope_id").strip()
     if explicit:
@@ -799,36 +894,12 @@ def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: b
                 raise ValueError(
                     f"Multiple active child scopes ({', '.join(child_owned[:6])}); pass scope_id explicitly."
                 )
-        fn = _bus.scope_of_session
-        try:
-            if _BUS_CAPS.has(fn, "prefer_owned"):
-                sid = fn(conn, session_id, prefer_owned=prefer_owned)
-            elif prefer_owned:
-                owned = conn.execute(
-                    "SELECT scope_id FROM scopes WHERE owner_session = ? AND state != 'closed' "
-                    "ORDER BY created_ts DESC LIMIT 1",
-                    (session_id,),
-                ).fetchone()
-                sid = str(owned["scope_id"]) if owned else fn(conn, session_id)
-            else:
-                sid = fn(conn, session_id)
-        except Exception:
-            sid = fn(conn, session_id)
+        sid = _scope_id_for_sid(conn, session_id, prefer_owned=prefer_owned)
         if sid:
             return sid
-        row = conn.execute(
-            "SELECT scope_id FROM scopes WHERE owner_session = ? AND state != 'closed' "
-            "ORDER BY created_ts DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        if row:
-            return str(row["scope_id"])
-        row = conn.execute(
-            "SELECT scope_id FROM scopes WHERE owner_session = ? ORDER BY created_ts DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        if row:
-            return str(row["scope_id"])
+        # v25 COLD-08: a rotated compaction commits a new session id whose scope binding lives on the
+        # old owner/member row; follow the alias/lineage route before reporting no_scope.
+        return _scope_id_via_alias_route(conn, session_id)
     return None
 
 def _git_tree_sha(cwd: str = "") -> str:
