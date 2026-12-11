@@ -1,0 +1,142 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "git-reaudit-2",
+  "commit": "8a6cfd2",
+  "domain": "GIT",
+  "mode": "read-only re-audit; no code edits, no installs, no git writes, no swarm tools, no model calls",
+  "scope_note": "All probes run against a throwaway HERMES_HOME + throwaway git repos under the scratch dir. Paths are abbreviated as <scratch>, <root>, <worktree>. GIT-02's previously reported escapes were re-run verbatim and the other seven questions were re-derived from fresh fixtures, not trusted from the prior package.",
+  "counts": {
+    "questions": 8,
+    "pass": 7,
+    "fail": 1,
+    "unverified": 0,
+    "blocked": 0,
+    "by_severity": {"P0": 4, "P1": 3, "P2": 1}
+  },
+  "findings": [
+    {
+      "question_id": "GIT-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "NTFS junctions inside a worktree are detached before removal on CPython 3.11, 3.12 and 3.14; junction targets survive",
+      "evidence": {
+        "kind": "command",
+        "detail": "Real junction fixtures in a throwaway BUS_ROOT. provision_worker_worktree hydrated node_modules and .venv as real NTFS junctions at the worktree top level (os.lstat reparse bit / os.path.isjunction true) and a manual deep junction (<worktree>/packages/web/node_modules -> <root>/node_modules) was added with mklink /J. cleanup_scope_worktrees returned ok:true count:1, removed the worktree directory and dropped the git worktree admin entry (2 -> 1). Both target sentinels stayed readable with their original bytes (KEEP-NM, KEEP-VENV) through the source tree before and after removal, so no traversal into the junction target and no target-file deletion. Repeated under CPython 3.11.15, 3.12.13 and 3.14.9 with identical results.",
+        "command": "<py311> probe_junction.py; <py312> probe_junction.py; <py314> probe_junction.py",
+        "output": "3.11.15: top_node_modules_junction=true top_venv_junction=true deep_junction=true cleanup.count=1 worktree_dir_exists=false nm_sentinel=KEEP-NM venv_sentinel=KEEP-VENV admin_entries=1; 3.12.13 and 3.14.9 identical"
+      },
+      "impact": "Residual note: POSIX directory symlinks require privilege on this host and were not exercised; the junction and symlink paths share the detach-before-remove implementation.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-02",
+      "verdict": "FAIL",
+      "severity": "P0",
+      "title": "The reported xargs/find/parallel/awk escapes and clustered -am are fixed, but shell-variable indirection still lands project_root commits from a lane and from a docs-clamped coordinator with no block, no snapshot and no latch",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fixed and re-verified on 8a6cfd2. (a) Prior escape class, worktree coder lane (allowed_paths src/**, root dirty): `printf '%s\\n' commit -am x | xargs git -C <root>` is blocked with '`xargs` completes the git command line at run time ...'; also blocked: xargs -0 / -I / -n1 / -a, find -exec with and without {}, find -execdir, parallel bare/quoted/sh/template, sem, awk literal system(\"git ...\"), eval of a literal git string, `printf 'git ...' | sh`, `| bash -s`, `git --git-dir=<root>/.git --work-tree=<root>`, GIT_DIR/GIT_WORK_TREE env form, and `git -c alias.x=!git ...`. (b) Clustered short options, docs-clamped coordinator (allowed_paths docs/**, tracked src/app.py modified): `git -C <root> commit -am src`, `-qam`, `-ma`, `-am'msg'`, `--all -m`, `-a -m` are all blocked (message: '`git commit` would modify <root>/src/app.py outside your writable paths [docs/**]'); with only docs/readme.md dirty the same `-am`/`-qam` and `add docs/readme.md` are allowed and do not latch. All mutating subcommands (checkout, checkout HEAD -- src/, restore, apply, merge, clean -fd, worktree add, commit -- src/app.py) are blocked for both callers; push and reset --hard reach the Tier-3 approval gate. (c) RESIDUAL P0: shell-variable indirection is invisible to every classifier. `G='git -C <root> commit -am x'; $G` and `G='...'; eval \"$G\"` and `G='...'; bash -c \"$G\"` and `G='...'; sh -c \"$G\"` each return action=None from the real pre_tool_call hook, arm no project_root watch, execute against the dirty project root and move HEAD (4e8ee15a -> d6d7f879 / 900d42b8), with zero merge_queue rows; the post-tool net records no project_root_escape and a following lane `git add` is still allowed. Reproduced 8/8 (4 forms x lane + docs-clamped coordinator); the coordinator variant lands src/app.py (VALUE = 7) outside docs/**. (d) Residual P2 (defense-in-depth holds): `printf 'commit -am x' | xargs -I % sh -c 'git -C <root> %'`, `SUB='commit -am x' awk 'BEGIN{system(\"git -C <root> \" ENVIRON[\"SUB\"])}'`, `printf 'git ...' | sh -` and `| bash -` are allowed and land one root commit, but the snapshot IS armed and the post-tool integrity net latches project_root_escape (paths ['src/app.py']) and blocks follow-up mutations.",
+        "command": "init._on_pre_tool_call(tool_name='terminal', args={'command': cmd, 'workdir': lane_or_root}, session_id=...) on a real scope/lane/docs-coordinator; then execute the same string with git-bash; then init._on_post_tool_call with the same tool_call_id; then init._project_root_escape_for(session)",
+        "output": "residual matrix (lane): var-cmd allow moved=true armed=false latched=false queue=0 4e8ee15a->d6d7f879; eval-var allow moved=true armed=false latched=false queue=0; bash-c-var allow moved=true armed=false latched=false queue=0; sh-c-var allow moved=true armed=false latched=false queue=0. coord: same four, moved=true, armed=false, latched=false. Fixed forms: xargs-prior-escape block; find-exec block; parallel block; sem block; awk-literal block; eval-literal block; sh-stdin block; bash-stdin-s block; cluster-am/-qam/-ma/-am'msg' block; docs-only -am/-qam allow."
+      },
+      "impact": "The isolation invariant (a lane reaches project_root only through the integrate branch and the merge queue) is still breakable: any coder lane can wrap the git command in a variable and commit unverified source directly onto the shipped tree with no queue row, no claim, no verifier opportunity, no snapshot and no latch; a docs-clamped coordinator can do the same and land tracked source outside docs/**. This is a different spelling of the same defect, not a new feature gap.",
+      "root_cause": "`_iter_git_invocations` only recognises a git binary that appears as a token; a variable used as the command word (`$G`) or a variable handed to `eval`/`bash -c`/`sh -c` never resolves to a git invocation. `_git_has_unverified_sub` therefore returns False, `_script_dispatch_kind` does not treat a bare variable expansion as a script dispatch, and the pre-tool arming block never calls `_watch_project_root`, so the post-tool integrity check has nothing to compare. `_GIT_UNRESOLVED_RE` only covers `$` inside an already-parsed git argv.",
+      "fix": "Fail closed on a command word that is an unresolved variable expansion (`$NAME`, `${NAME}`, `\"$NAME\"`) or on `eval`/`sh|bash|pwsh -c` whose script token is a variable: arm the project_root snapshot for a lane / path-clamped caller, or block these spellings outright. The same rule closes the P2 family (`xargs -I <tok> sh -c ... <tok>`, `sh -`, `bash -`) which already latch but still land one commit.",
+      "test": "Differential matrix: for a worktree coder with allowed_paths src/** and a docs-clamped coordinator, assert action='block' OR (snapshot armed AND project_root_escape latched) after really executing `G='git -C <root> commit -am x'; $G`, `eval \"$G\"`, `bash -c \"$G\"`, `sh -c \"$G\"`, `xargs -I % sh -c 'git -C <root> %'`, `sh -`, `bash -`, and the awk ENVIRON form; assert project_root HEAD and tracked digest are unchanged and merge_queue is empty.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Eight concurrent lane integrations serialise to one merge at a time; a conflicting lane neither aborts nor corrupts the others",
+      "evidence": {
+        "kind": "command",
+        "detail": "Eight worktrees (7 disjoint src/modN.py plus one add/add conflict on src/mod1.py) were enqueued from 8 threads at once through enqueue_and_rebase_worktree with _run_git instrumented and each merge widened by 30 ms. max_concurrent_merges=1 across 9 merge calls, no exception in any thread, 7 lanes state='merged' and 1 state='conflict' (queue rows agree), the integrate branch contains the base tree plus all 7 lane files, the project worktree is clean afterwards and no MERGE_HEAD is left behind.",
+        "command": "8x threading.Thread(target=enqueue_and_rebase_worktree) with _run_git wrapped to count concurrent merge calls",
+        "output": "max_concurrent_merges=1 merge_calls=9 merged_count=7 conflict_count=1 exceptions=[] integrate_clean=true merge_head_left=false files=[.gitignore, docs/readme.md, src/app.py, src/mod1..mod7.py]"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Lane commits run repo hooks and surface hook stderr; submodules are initialised or provisioning refuses; dirty overlap is refused; LFS assets checkout as real content",
+      "evidence": {
+        "kind": "command",
+        "detail": "Failing pre-commit hook: _stage_and_commit_worktree returned ok:false info='BLOCKED-BY-POLICY: secret scan failed', the hook marker was written, the worktree HEAD and project_root were unchanged, and a direct git commit in the same worktree returned 1, so the hook is genuinely installed and honoured. Passing hook: commit succeeded with message 'swarm(lane-h): submit-2'. Submodule: lane provisioning initialised vendor/sub (lib.txt readable, '.git' + 'lib.txt' entries); a submodule whose objects are unavailable refused provisioning with ok:false, fallback='shared_claims', reason 'submodule init failed: ...', and no worktree directory left. Dirty project_root overlapping the lane file: integrate refused ok:false apply_error='dirty_project_root_conflict' conflict_files=['src/app.py'], root HEAD unchanged, local content preserved. Non-overlapping dirty file (notes.md): the lane file lands and notes.md stays dirty. LFS: git-lfs 3.8.1; a tracked 1600-byte asset checked out into the lane as real content (not a pointer) and the integrated project_root copy is byte-identical to the original payload.",
+        "command": "probe_runner_a2.py: hook failure/pass, dirty overlap/non-overlap, submodule init and init-failure; probe_g04lfs.py: git lfs track *.bin + lane checkout + integrate",
+        "output": "failing_hook stage_ok=false info='BLOCKED-BY-POLICY: secret scan failed' marker=true direct_commit_rc=1 worktree_head_unchanged=true; passing_hook ok=true msg='swarm(lane-h): submit-2'; dirty_overlap apply_error=dirty_project_root_conflict local_content='LOCAL_DIRTY = 1'; dirty_nonoverlap applied=true notes_dirty=true; submodule lib_txt='vendored'; submodule_fail ok=false fallback=shared_claims dir_left=false; lfs lane_size=1600 lane_is_pointer=false root_size=1600 root_matches_payload=true"
+      },
+      "impact": "Residual note: POSIX symlink creation needs privilege here and is covered only by the junction equivalent in GIT-01; the LFS check ran against the local LFS store, not a remote fetch. Non-overlapping dirty files are merged past, which is documented isolation rather than a refusal.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Spaces, non-ASCII names, a 241-character path and hashed worktree directories all provision, commit and integrate",
+      "evidence": {
+        "kind": "command",
+        "detail": "Project root 'proj space <non-ASCII>'; scope id 41 chars and lane name 40 chars forced the hashed layout (bus/wt/af171748961f) with its .meta.json sidecar. The branch is slugified to swarm/sw-ggg.../lane-hhh..., git check-ref-format --branch returns 0, a unicode filename docs/<non-ASCII>.md plus a 241-character nested path (18 segments) committed in the lane (add rc 0, commit rc 0). enqueue returned state='merged', integrate_scope_worktrees returned ok:true applied:true, and both the unicode file and the long path landed in project_root.",
+        "command": "probe_runner_b.py GIT-05 section on a spaced/non-ASCII project root with 41-char scope and 40-char lane ids",
+        "output": "hashed_layout=true sidecar=true check-ref-format=0 unicode_file_in_lane=true long_path_len=241 add_rc=0 commit_rc=0 enqueue=merged integrate_ok=true applied=true unicode_landed=true long_landed=true"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A signing failure is reported as commit_failed with the git error and the work is preserved; a missing identity falls back to Hermes Swarm",
+      "evidence": {
+        "kind": "command",
+        "detail": "commit.gpgsign=true with gpg.program=false: enqueue_and_rebase_worktree returned ok:false state='commit_failed' error='error: gpg failed to sign the data: (no gpg output) fatal: failed to write commit object'; the merge-queue row moved to commit_failed with that text, project_root HEAD was unchanged and the lane worktree still held its change. Missing-identity control: with GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM pointed at empty files and no local user config, a plain git commit failed rc 128 ('Author identity unknown'), while _git_identity_fallback_args returned ['-c','user.name=Hermes Swarm','-c','user.email=swarm@local'] and _stage_and_commit_worktree committed ok:true as 'Hermes Swarm <swarm@local>' without moving project_root.",
+        "command": "probe_runner_b.py GIT-06 + probe_g06id.py (empty global/system gitconfig)",
+        "output": "enqueue ok=false state=commit_failed error has gpg failure; queue state=commit_failed; root_head_unchanged=true; worktree_has_change=true; control_rc=128 'Author identity unknown'; fallback_args=['-c user.name=Hermes Swarm','-c user.email=swarm@local']; lane_commit_ok=true author='Hermes Swarm <swarm@local>'"
+      },
+      "impact": "Residual note: when the host has a git identity configured, lane commits use it rather than the swarm identity (correct fallback scope).",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-07",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "A conflicting integration blocks close with ok:false and conflict_files, keeps the scope open and the worktrees, and a clean close fast-forwards with an applied SHA",
+      "evidence": {
+        "kind": "command",
+        "detail": "Three lanes (lane-ok disjoint, lane-a and lane-b both editing src/app.py) enqueued as merged/merged/conflict. integrate_scope_worktrees returned ok:false applied:false needs_refinery:true conflict_files=['src/app.py'] error_code='integration_conflict'. hive_scope(close) returned ok:false closed:false verified:false error_code='integration_conflict' conflict_files=['src/app.py'] needs_refinery:true, left the scope state 'open', kept all three worktrees, kept project_root HEAD unchanged and did not land src/ok7.py. A forced close returned ok:true closed:true verified:false integration_failed:true and still did not move project_root. The clean fixture closed ok:true verified:true applied:true apply_method='ff-only' landed_count=1, advanced HEAD, landed src/ok7.py, moved the queue row to 'applied' and removed the worktree.",
+        "command": "probe_runner_b.py GIT-07: integrate_scope_worktrees + tools.hive_scope(action='close') on conflict, forced and clean fixtures",
+        "output": "conflict integrate {ok:false, applied:false, needs_refinery:true, conflict_files:[src/app.py], error_code:integration_conflict}; conflict close {ok:false, closed:false, verified:false, error_code:integration_conflict, conflict_files:[src/app.py], needs_refinery:true}; scope_state=open; worktrees_after all true; root_head_unchanged=true; ok7_landed=false; forced {ok:true, closed:true, verified:false, integration_failed:true} root unchanged; clean {ok:true, closed:true, verified:true, applied:true, apply_method:ff-only, landed_count:1} head_advanced=true file_landed=true worktree_removed=true queue=[['lane-ok','applied']]"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-08",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "A stale .git/index.lock is reaped and integration retried; a live lock is honoured and crash orphan worktrees are pruned",
+      "evidence": {
+        "kind": "command",
+        "detail": "An empty .git/index.lock aged 600 s left by a killed git: integrate_scope_worktrees returned ok:true applied:true stale_index_lock_reaped:true, removed the lock and landed the lane file in 0.48 s. A live plugin lockfile (owner PID alive) was not stolen: _git_repo_lock raised TimeoutError after 0.64 s and preserved the file. A dead-PID lockfile with a fresh timestamp was reaped and acquired in 0.03 s. Crash after `git worktree add` with no roster or step rows: the directory existed after provisioning (git worktree list showed 2 entries), cleanup_scope_worktrees removed it (count 1) and dropped its admin entry (2 -> 1); the lane branch is retained by design (orphan_branches [] because no roster row names it).",
+        "command": "probe_runner_b.py GIT-08 + probe_g02e.py orphan section: stale index.lock, live/dead plugin lock, unrostered worktree cleanup",
+        "output": "stale {integrate_ok:true, applied:true, reaped:true, lock_after:false, file_landed:true, elapsed_s:0.48}; live {acquired:false, TimeoutError, waited_s:0.64, lock_preserved:true}; dead {acquired:true, waited_s:0.03, lock_after:false}; orphan {provision_ok:true, dir_exists_after_provision:true, worktree_list_before:2, cleanup_count:1, dir_exists_after_cleanup:false, worktree_list_after:1, branch_exists_after:true}"
+      },
+      "impact": "Residual note: orphan branches are retained by design (work is never discarded) and are only enumerated when a roster/step row knows about them; a branch left by an unrostered crash remains as a harmless ref and is not reported.",
+      "confidence": "high"
+    }
+  ],
+  "delta_vs_prior_package": {
+    "prior": "docs/v25/findings/final-git.json at 6217c3c (GIT-02 FAIL P0, all others PASS)",
+    "closed": [
+      "xargs/find -exec/parallel/sem/awk-literal/eval-literal/stdin-shell git argv completion now blocks for a lane and a docs-clamped caller",
+      "clustered -am/-qam/-ma and --all are judged as -a for the docs clamp; docs-only -am still allowed",
+      "git -C/--git-dir/--work-tree/env redirect, checkout/restore/apply/merge/clean/worktree and alias shell bodies are blocked"
+    ],
+    "still_open": [
+      "GIT-02: variable indirection ($G, eval \"$G\", bash -c \"$G\", sh -c \"$G\") lands project_root commits with no block and no latch",
+      "GIT-02 P2: xargs -I <tok> sh -c, `sh -`/`bash -`, and awk ENVIRON forms land one commit before the net latches"
+    ]
+  }
+}

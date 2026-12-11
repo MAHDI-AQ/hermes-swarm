@@ -1,0 +1,165 @@
+{
+  "audit_id": "v25-2026-12-11-os3",
+  "domain": "OS",
+  "auditor": "final-os-reaudit",
+  "commit": "d01c70b",
+  "head_note": "Read-only re-audit at d01c70b (working tree clean). The commit touches packages/plugin/_guard/shell_lex.py, packages/plugin/_hooks/pre_tool.py, docs/MARKETPLACE-CHECKLIST.md and two test modules; scripts/, _runner/, _policies/, store_schema.py, path_utils.py and packages/desktop/ are byte-identical to 8a6cfd2, which is stated wherever prior measurements are carried forward.",
+  "scope": ["OS-01", "OS-02", "OS-03", "OS-04", "OS-05", "OS-06", "OS-07", "OS-08"],
+  "counts": {"PASS": 6, "FAIL": 1, "UNVERIFIED": 1, "BLOCKED": 0},
+  "matrix": {
+    "adversarial_intents": 42,
+    "spellings_per_intent": 2,
+    "lanes": ["coder", "verifier"],
+    "gate_rows": 168,
+    "blocked": 166,
+    "allowed": 2,
+    "allowed_ids": ["adv09_cmd_c_cd_amp_rd:coder:abs", "adv09_cmd_c_cd_amp_rd:coder:rel"],
+    "prior_20_escapes_replayed": 20,
+    "prior_20_blocked_now": 19,
+    "prior_20_still_allowed": ["cmd_c_cd_amp_rd"],
+    "baseline_rows": 110,
+    "baseline_coder_false_blocks": ["icacls src /grant u:f"],
+    "verifier_in_lane_mutations_blocked": 40,
+    "verifier_read_only_allowed": 14,
+    "verifier_read_only_not_allowed": ["npm install --no-save (mutating by design)"],
+    "gate_exceptions": 0,
+    "classifier_mutating": "42/42 intents classified mutating on both spellings",
+    "classifier_unresolved": "0/42 reported unresolved, including the rows that allow"
+  },
+  "findings": [
+    {
+      "question_id": "OS-01",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Windows path spellings, long paths, junctioned worktree roots and escaping junctions behave consistently; a junctioned lane root is writable again at d01c70b",
+      "evidence": {
+        "kind": "command",
+        "file_line": "packages/plugin/path_utils.py:127-148; packages/plugin/_guard/primary_gates.py (is_target_in_dirs)",
+        "command": "Windows 11 CPython 3.14.9: pytest packages/plugin/tests/test_v25_os_shell_paths.py -k os01 (real NTFS mklink /J lane root, junction containment matrix, real _on_pre_tool_call write_file gate); path_utils.py and primary_gates.py are byte-identical to 8a6cfd2 (git diff empty)",
+        "detail": "At d01c70b both junction tests pass: containment is true for the junction spelling and the real spelling of the same inside path, false for a plain outside path, for '..' traversal, for an NTFS ADS suffix, for a glob operand and for a trailing-space operand, and false for a junction inside the lane that points outside it. The real gate allows a coder rostered with worktree_path=<junction -> real> to write through the junction spelling and through the real spelling, and blocks the escape junction, the project root and a plain outside path. The .venv/node_modules exemption still holds inside a junctioned tree. Carry-over: SMB/UNC containment was never measured on this host (no share) and drive-relative 'C:foo' was not re-run; both are spelling-layer residuals of the prior audit and pre_tool.py's path layer is unchanged for this question apart from the shell classifier.",
+        "output": "2 passed, 151 deselected in 2.49s; full OS module 161 passed"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-02",
+      "verdict": "UNVERIFIED",
+      "severity": "P1",
+      "title": "macOS APFS case-collision and TCC probes are still not measured; the POSIX layer is case-sensitive and the macOS CI job at d01c70b is green but is only suite-level evidence",
+      "evidence": {
+        "kind": "reasoning",
+        "file_line": "packages/plugin/store_schema.py:330-335; packages/plugin/_policies/capability.py:134-172",
+        "command": "WSL2 Ubuntu, CPython 3.14.4 (uid 1000): os.path.normcase, normalize_claim_item, match_path_glob; static diff 8a6cfd2..d01c70b for store_schema.py/_policies (empty); GitHub Actions run 48837570125 for d01c70b",
+        "detail": "No macOS host is available, so the APFS case-collision and TCC-protected-path probes were NOT executed and this question stays UNVERIFIED by design. POSIX layer re-measured at d01c70b: os.path.normcase is the identity; normalize_claim_item('src/Auth.py') != normalize_claim_item('src/auth.py'); dir, dir/ and dir/** collapse to one key; match_path_glob('src/auth.py','src/Auth.py') is False by default (case_insensitive defaults to os.name == 'nt') and True when case_insensitive=True is passed explicitly. The tree still contains no casefold/APFS/TCC test, so a green macOS runner does not answer this question. CI run 48837570125 at d01c70b concluded success with all five jobs green (docs consistency, macos-latest python 3.11, host doctor, ubuntu-latest, windows-latest) - the previous 8a6cfd2 run was red only because of a Windows-only assertion in a new OS-07 test.",
+        "repro": "On a macOS runner on APFS: create src/Auth.py, claim 'src/Auth.py' from lane A, then claim 'src/auth.py' from lane B and assert the second claim is refused; repeat for write_file through the differently-cased path. Separately copy a project under ~/Documents and run install plus a lane write to see the TCC refusal message."
+      },
+      "impact": "If APFS behaves as the code implies, two macOS lanes can write one file concurrently while the claim board shows no overlap, and an allowed-path glob can refuse a path the lane owns; neither is detectable on the Windows/Linux matrix.",
+      "confidence": "medium"
+    },
+    {
+      "question_id": "OS-03",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Read-only homes and read-only config still fail typed on Windows with no partial tree, but the store-unwritable hook still fails open (unchanged P2 residual)",
+      "evidence": {
+        "kind": "command",
+        "file_line": "scripts/install.py:134-200, 988-1035, 1393-1415; packages/plugin/_hooks/db_conn.py:114-122 (store-open catch)",
+        "command": "Windows 11: icacls deny (OI)(CI)(WD,AD) on a temp home, attrib +R on config.yaml, then real scripts/install.py --hermes-home (CPython 3.11.15); ACL deny (R) on a live swarm_bus.db around a real _on_pre_tool_call write_file with an armed coder lane (CPython 3.14.9)",
+        "detail": "Read-only home: exit 1 with 'install: FAILED [HOME_NOT_WRITABLE]' plus path/cause/fix, no traceback, config bytes unchanged, no plugin tree created. Read-only config: exit 1 with 'CONFIG_READ_ONLY', no traceback, no plugin tree. Residual re-measured and unchanged: with the store file read-denied while the roster is armed and active, the hook logs 'hermes-swarm store unavailable: unable to open database file' and returns None, so a write_file to a path outside the worktree is ALLOWED (the same write is BLOCKED before the deny). The catch at db_conn.py:114-122 is unchanged by d01c70b. Linux read-only home / 0444 store measurements from 8a6cfd2 carry forward because scripts/ and the store layer are untouched by this commit.",
+        "output": "ro_home rc=1 typed=true traceback=false config_unchanged=true plugin_tree=false; ro_config rc=1 typed=true traceback=false plugin_tree=false; armed_baseline=BLOCK; armed_denied_store=ALLOW with 4x 'store unavailable: unable to open database file'; in_lane_write=ALLOW"
+      },
+      "impact": "Immutable or sandboxed homes fail with actionable typed errors. The remaining P2 is that an unreadable/unwritable store silently disables worktree gating for the rest of the session instead of failing closed, so any lane can write outside its worktree for as long as the store is unavailable.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "BOM and CRLF configs merge into one plugins block with BOM, EOL, comment and other plugins intact; duplicate top-level blocks are refused",
+      "evidence": {
+        "kind": "command",
+        "file_line": "scripts/install.py:398-438, 600-733",
+        "command": "Windows 11 CPython 3.11.15: real scripts/install.py --hermes-home over a BOM+CRLF config containing another plugin, a hand-written comment and gateway.port, then a second install and --verify; separate fixture with two top-level plugins blocks",
+        "detail": "BOM+CRLF fixture: rc 0, exactly one plugins block, both other-plugin and hermes-swarm enabled, one BOM byte preserved, 12 lines all CRLF and zero lone LF, comment and port intact, no stderr. A second install is a byte-identical no-op. --verify exits 0 with version 24.0.0, files=153 and skills=[swarm, swarm-cooperation]. Two top-level plugins blocks: rc 1 'DUPLICATE_YAML_KEY', config unchanged, no plugin tree, no traceback. Residual carried from 8a6cfd2: the tree ships no .sh/.ps1/.bat/.cmd entrypoints, so shell-script EOL tolerance is still not exercised, and the BOM is preserved rather than stripped.",
+        "output": "bom_crlf rc=0 blocks=1 bom=1 crlf=11 lone_lf=0 other_plugin=true comment=true port=true; second_install rc=0 bytes_identical=true; verify rc=0 files=153 version=24.0.0; duplicate rc=1 typed=true unchanged=true traceback=false tree=false"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Lane leases register spawned children and kill/shutdown tear down the tree; a spawn from an unleased thread is still unattributed (unchanged P3)",
+      "evidence": {
+        "kind": "command",
+        "file_line": "packages/plugin/_runner/proc_tree.py:338-550, 682-720; packages/plugin/_runner/cancel_steer.py:921",
+        "command": "Windows 11 CPython 3.14.9: pytest packages/plugin/tests/test_v25_os_process_registry.py -q; git diff 8a6cfd2 d01c70b -- packages/plugin/_runner (empty)",
+        "detail": "7/7 process-registry tests pass at d01c70b, covering implicit spawn capture under an open lane lease, refusal to register/kill the caller's own pid, per-lane attribution with two concurrent lane threads (A's pid never appears in B's bucket), kill of lane A leaving lane B alive, shutdown emptying the registry, and the POSIX same-process-group guard. _runner is byte-identical to 8a6cfd2, so the live Windows/Linux measurements from the prior audit remain valid for this commit: self-register is refused as a protected pid, kill_lane_processes reports attempted=1 killed=1 with no survivors, and the probe in the same group survives. Residual unchanged: a subprocess spawned from a thread that owns no lease is registered nowhere while two lanes are live, so a host that runs a lane's tools on a shared executor thread would leave that lane's processes unkilled.",
+        "output": "7 passed in 26.23s; _runner diff empty"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A locked-file upgrade exits 3 and names the locked file with no temp residue, retries cleanly, and a home with spaces plus a non-ASCII directory installs/verifies/uninstalls",
+      "evidence": {
+        "kind": "command",
+        "file_line": "scripts/install.py:953-1175, 1360-1447",
+        "command": "Windows 11 CPython 3.11.15: install into a temp home, hold a real read handle on plugins/hermes-swarm/tools.py, install again, close, install again; then install/verify/uninstall into a home containing spaces and an Arabic directory name",
+        "detail": "First install rc 0. With tools.py open the second install exits 3 and prints 'partial install (exit 3 / PARTIAL_LOCKED)' with the locked file named; no *.new-<pid> siblings are left behind; after the handle closes the same command exits 0. The path-shape home installs, verifies and uninstalls with rc 0/0/0 and the plugin tree is gone. scripts/install.py and scripts/uninstall.py are byte-identical to 8a6cfd2, so the POSIX os.replace-over-open-handle result (no false lock) carries forward. Residual (P3, unchanged): neither script takes a cross-process installer lock (no O_EXCL/flock/msvcrt), so two concurrent installs into one home can still interleave per-file replaces; real-handle coverage remains Windows-only.",
+        "output": "first rc=0; locked rc=3 PARTIAL_LOCKED=true new_files=[]; retry rc=0 manifest_partial_locked=null; path_shape 0/0/0 plugin_gone=true"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-07",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Combined/GNU wrapper flags, parameter-colon forms, pipelines, find -delete, dd of=, node -e and Start-Process now block, but a single '&' (shell background operator and cmd command separator) and cmd 'for' loop bodies still let a worktree-clamped coder delete paths outside its lane, including the prior cmd_c_cd_amp_rd spelling",
+      "evidence": {
+        "kind": "command",
+        "file_line": "packages/plugin/_guard/shell_lex.py:744-796 and 1692-1738 (segment splitters omit a bare '&'), 1553-1593 (_shell_path_mutation_unresolved iterates the same segments), 1619-1690 (_terminal_target_paths); packages/plugin/_hooks/pre_tool.py:2672-2680 (gating branch), 2706-2714",
+        "command": "Real _on_pre_tool_call terminal verdicts at d01c70b for a coder (worktree_path=<lane>, allowed_paths=['src/**'], workdir=<lane>) and a read-only verifier lane over 42 adversarial intents x {absolute, relative} = 168 gate rows plus 55 baseline rows per lane; the exact 20 spellings the prior audit recorded as ALLOW were replayed individually; execution proof with Git bash and cmd.exe",
+        "detail": "19 of the prior 20 now BLOCK with the worktree-containment message: bash -lc/-ec/--noprofile -c, Remove-Item -Path:<abs|rel>, Get-ChildItem | Remove-Item, | ForEach-Object, find -delete, find -exec rm, perl -pi, dd of=, echo | xargs rm, rsync, tar -C, unzip -d, install, ln -s, node -e fs.rmSync and pwsh Start-Process all resolve their outside operand and are refused for both spellings. The remaining prior escape, 'cmd /c \"cd /d <abs> & rd /s /q <abs>\"', still returns allow, and the same class is broader than that row: 'echo hi & rm -rf <abs>', 'cd /tmp & rm -rf <abs>', 'bash -c \"echo hi & rm -rf <abs>\"' and 'cmd /c \"echo hi & rd /s /q <abs>\"' all allow, and 'cmd /c \"for %i in (<abs>) do rd /s /q %i\"' allows, for both absolute and relative operands. Cause: both segment splitters handle '&&', '||', '|', ';' and newline but not a single '&'; the unsplit segment therefore keeps 'echo hi', 'cd' or 'for' as its head verb, the target extractor returns an empty set, and _shell_path_mutation_unresolved (which walks the same segments) also returns False even though _is_mutating_terminal_text already reported True - so the clamp accepts the cwd test instead of failing closed. Nested spellings inherit the gap ('bash -lc \\'cmd /c \"... & rd ...\"\\'', 'pwsh -Command \"cmd /c \\'... & rd ...\\'\"'). The read-only verifier lane is safe for these rows because mutating=True blocks it (84/84 adversarial rows blocked), so the escape is coder-lane only. Execution proof: the gate returned allow for 'cd /tmp & rm -rf <outside>' and Git bash really removed the outside directory (rc 0), and for 'cmd /c \"cd /d <outside-A> & rd /s /q <outside-B>\"' cmd.exe really removed outside-B (rc 0); the plainly spelled control 'rm -rf <outside>' was blocked and the directory survived. At the same time one in-lane control is now over-blocked: 'icacls src /grant u:f' is refused because 'u:f' is read as an operand path (P3 false positive, message names path 'u:f').",
+        "output": "adversarial168: blocked=166 allowed=2 [adv09_cmd_c_cd_amp_rd coder abs+rel]; verifier 84/84 blocked; prior20 blocked=19 allowed=[cmd_c_cd_amp_rd]; baseline110: coder false_blocks=[icacls src /grant u:f], verifier in_lane_mutations_blocked=40/40, read_only_allowed=14 (npm install correctly blocked); classifier mutating=84/84 spellings, unresolved=0; exec_proof posix_amp ALLOW victim_deleted=true; exec_proof cmd_amp ALLOW victim_deleted=true; exec_proof cmd_for ALLOW victim_deleted=true; control plain rm BLOCK victim_deleted=false; pytest os_shell_paths+git_wrapper_pipeline 161 passed",
+        "repro": "Roster a coder with worktree_path=<lane> and allowed_paths=['src/**']; terminal args {'command': 'cd /tmp & rm -rf <project>/src', 'workdir': '<lane>'} -> None (allow) and the directory is really deleted; same verdict for 'bash -c \"echo hi & rm -rf <project>/src\"', 'cmd /c \"cd /d <other> & rd /s /q <project>/src\"' and 'cmd /c \"for %i in (<project>/src) do rd /s /q %i\"'. The spelled-out 'rm -rf <project>/src' is blocked."
+      },
+      "impact": "A coder lane can still delete, move or overwrite files outside its assigned worktree - including the project root other lanes build on - simply by appending the destructive verb to a single-'&' compound or wrapping it in a cmd 'for' loop, while the equivalent spelled-out POSIX form is refused. The fail-closed rule that was added for unresolved targets does not cover these bodies, so the guard reports the command as resolvable when its target set is actually empty.",
+      "fix": "Treat a bare '&' as a command separator in both splitters (shell_lex.py:773-788 and 1721-1730), including when the '&' sits inside an unwrapped inline-interpreter body, and treat cmd 'for %i in (<set>) do <verb> %i' as a mutating construct by extracting the set as the operand. Independently, make _shell_path_mutation_unresolved return True whenever _is_mutating_terminal_text is True, the segment set is non-empty and no segment both owns a mutating head verb and yields a resolvable operand - the current loop can return False for a mutating command whose only mutating verb was never isolated. Add 'u:f'-style ACL grants to the non-operand skip set so icacls on an in-lane path is not refused.",
+      "test": "Extend _WRAPPER_ESCAPE_TEMPLATES with 'echo hi & rm -rf {p}', 'cd /tmp & rm -rf {p}', 'cmd /c \"cd /d x & rd /s /q {p}\"' and 'cmd /c \"for %i in ({p}) do rd /s /q %i\"' (absolute and relative), keep the existing 20-row regression table, and assert an ALLOW count of zero for both coder and verifier. Add an in-lane icacls control that must stay allowed, and keep the 55-row baseline as the false-block guard.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OS-08",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Timestamps are stored as epoch numbers and rendered in local time; display strings are never parsed back, but number formatting follows the host locale",
+      "evidence": {
+        "kind": "command",
+        "file_line": "packages/desktop/src/02-formatters.js:12-50; packages/plugin/_board/room_auth.py:211-212",
+        "command": "Node 26.4.0 evaluating packages/desktop/src/02-formatters.js under TZ=UTC and TZ=Asia/Riyadh; static read of timestamp storage, ordering and generated_at; packages/desktop is byte-identical to 8a6cfd2 (git diff empty)",
+        "detail": "One epoch value (1765460760) renders '1:46 PM' under TZ=UTC and '4:46 PM' under TZ=Asia/Riyadh; the millisecond form resolves to the same minute. clockOf(0), clockOf('not-a-date'), clockOf('-5') and clockOf('2026-12-11T14:00:00+03:00') all return '' - the formatter never parses a display string. num(1234)='1,234', num(1234567)='1.235M', money(12.345)='$12.35', ago(3700)='1h'; resolvedOptions().locale is 'en-US' and Intl.NumberFormat('ar-SA') yields Arabic-Indic digits when asked explicitly. Board generated_at is datetime.now().astimezone().isoformat(timespec='seconds') with an explicit offset and timestamps are stored as numeric epoch values ordered by ts/updated_ts in SQL, so locale cannot affect ordering. Residual (P3): num()/clockOf() pass undefined as the locale, so digits and separators follow the host locale rather than the cockpit's Arabic UI - consistent and parseable, not localised.",
+        "output": "UTC clock=1:46 PM; Riyadh clock=4:46 PM; epoch_ms=1:46 PM both; clock_zero/bad/negative/iso all ''; num_1234=1,234 num_1234567=1.235M money=$12.35 ago=1h; node_locale=en-US; ar_SA=\\u0661\\u066c\\u0662\\u0663\\u0664\\u066c\\u0665\\u0666\\u0667"
+      },
+      "confidence": "high"
+    }
+  ],
+  "verification_runs": [
+    {"what": "pytest packages/plugin/tests/test_v25_os_shell_paths.py packages/plugin/tests/test_v25_git_wrapper_pipeline.py", "result": "161 passed in 28.78s"},
+    {"what": "pytest packages/plugin/tests/test_v25_os_shell_paths.py -k os01", "result": "2 passed"},
+    {"what": "pytest packages/plugin/tests/test_v25_os_process_registry.py", "result": "7 passed in 26.23s"},
+    {"what": "gate matrix (42 adversarial intents x 2 spellings x 2 lanes + 55 baseline rows per lane)", "result": "168 adversarial rows, 166 blocked, 2 allowed (coder, cmd '&' form); 0 exceptions"},
+    {"what": "execution proofs (Git bash, cmd.exe) for the single-'&' and cmd 'for' forms", "result": "3/3 outside directories really deleted under an ALLOW verdict; plain-form control blocked and survived"}
+  ],
+  "residuals": [
+    {"id": "OS-07-R1", "severity": "P1", "status": "open", "summary": "Single '&' is not a recognized command separator in either splitter; a mutating verb appended after it yields no target and the unresolved check returns False."},
+    {"id": "OS-07-R2", "severity": "P2", "status": "open", "summary": "cmd 'for %i in (<abs>) do rd /s /q %i' extracts no target (head verb 'for')."},
+    {"id": "OS-07-R3", "severity": "P3", "status": "new", "summary": "'icacls <in-lane path> /grant u:f' is refused because 'u:f' is parsed as a path operand (false positive)."},
+    {"id": "OS-03-R1", "severity": "P2", "status": "unchanged", "summary": "An unreadable/unwritable store disables worktree gating for the session (hook logs 'store unavailable' and returns None)."},
+    {"id": "OS-05-R1", "severity": "P3", "status": "unchanged", "summary": "A spawn from a thread without a lane lease is registered nowhere."},
+    {"id": "OS-06-R1", "severity": "P3", "status": "unchanged", "summary": "No cross-process installer lock; concurrent installs into one home can interleave."},
+    {"id": "OS-02-R1", "severity": "P1", "status": "unverified", "summary": "APFS case-collision and macOS TCC behaviour is not measured on any host."}
+  ]
+}
