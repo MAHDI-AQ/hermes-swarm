@@ -50,17 +50,29 @@ actual findings. If the two disagree, the JSON wins.
 
 | ID | Severity | Finding | Owner | Fix wave | Re-audit |
 |---|---|---|---|---|---|
-| ARCH-01 | P0 | `commands.py` lacks the `__package__` guard; flat import raises ImportError | architect | v25-fix-arch | pending |
-| ARCH-02 | P0 | single `live_state.json` is whole-file-replaced; two processes erase each other's live turns | architect | v25-fix-sidecar | pending |
-| ARCH-06 | P1 | stale ui_prefs enums; collapse default 8 vs 12; three version parsers | architect | v25-fix-arch | pending |
-| ARCH-07 | P0 | `register()` passes ungoverned kwargs; older host aborts load | architect | v25-fix-arch | pending |
-| LIFE-01 | P1 | roster storage can un-retire with no revive audit | lifecycle | v25-fix-life | pending |
-| LIFE-07 | P0 | child pods skip verification; one PASS verifies every writer step | lifecycle | v25-fix-life | pending |
-| SEC-01 | P0 | caller-asserted viewer authorizes `/say` and `/approvals/resolve` | security | v25-fix-sec | pending |
-| SEC-02 | P0 | loopback-exempt curl self-approves Tier-3 | security | v25-fix-sec | pending |
-| SEC-03 | P0 | board/artifact/review content reaches agents unlabeled | security | v25-fix-sec | pending |
+| ARCH-01 | P0 | `commands.py` lacks the `__package__` guard; flat import raises ImportError | architect | fixed in `5e931e8` | pending |
+| ARCH-02 | P0 | single `live_state.json` is whole-file-replaced; two processes erase each other's live turns | architect | fixed in `5e931e8` | pending |
+| ARCH-06 | P1 | stale ui_prefs enums; collapse default 8 vs 12; three version parsers | architect | fixed in `5e931e8` | pending |
+| ARCH-07 | P0 | `register()` passes ungoverned kwargs; older host aborts load | architect | fixed in `5e931e8` | pending |
+| LIFE-01 | P1 | roster storage can un-retire with no revive audit | lifecycle | fixed in `5e931e8` | pending |
+| LIFE-07 | P0 | child pods skip verification; one PASS verifies every writer step | lifecycle | fixed in `5e931e8` | pending |
+| SEC-01 | P0 | caller-asserted viewer authorizes `/say` and `/approvals/resolve` | security | fixed in `5e931e8` | pending |
+| SEC-02 | P0 | loopback-exempt curl self-approves Tier-3 | security | fixed in `5e931e8` | pending |
+| SEC-03 | P0 | board/artifact/review content reaches agents unlabeled | security | fixed in `5e931e8` | pending |
 
 Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), INS-08 (P2 stale `.old-*` plugin), LIFE-05 (P2 duplicate submit message), ARCH-08 (P2 dead helpers).
+
+## CI evidence
+
+`5e931e8` pushed to `v25-production-readiness`; GitHub Actions run [48718007883](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48718007883) is **green on windows-latest, ubuntu-latest and macos-latest** (Python 3.11). Local proof: Windows 433 passed / 3 skipped; Linux 426 passed / 10 skipped; desktop SSR all checks passed.
+
+CI fixes were real cross-platform defects, not only workflow ordering:
+- pre-LLM hooks opened write connections and ran schema migration; now read-only.
+- `bus.connect()` evicted and closed a pooled connection another caller still held; eviction no longer closes it.
+- blob cleanup closed every pooled connection for a partition; now excludes the active connection and the caller's thread.
+- installer/uninstaller lock simulation and MSYS path semantics are Windows-only; POSIX skips them.
+- the namespace gate treated a missing antigravity bridge as failure; now verifies `hive_*` namespacing and skips the optional bridge.
+- error redaction now includes temp roots (`/tmp`, `TMPDIR`, `TEMP`, `TMP`), not only Windows home paths.
 
 ## Signed exceptions (P1 only)
 
@@ -76,3 +88,5 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 |---|---|---|
 | 2026-12-11 | `7319e11` | Bank, schema, scorer, runbook and plan created; no audit run yet |
 | 2026-12-11 | branch `v25-production-readiness` | V25.1 plugin-only fallback implemented (stock-host one-hop prompt + frozen-prompt role-hint delivery); V25.2 splits shipped: `_watchdog/` (max 709 L), `_hub/` (max 974 L), `_policies/` (max 631 L); V25.3 real Windows lock + 3-OS CI; V25.4 SEC-01..08 red team; V25.6 marketplace docs; 364 passed / 3 skipped |
+| 2026-12-11 | `3d3f436` | Frozen audit candidate; 4 read-only auditors answered 32/101 questions: 18 PASS, 14 FAIL, 9 P0/P1 blockers |
+| 2026-12-11 | `5e931e8` | All 9 P0/P1 blockers fixed with regressions; 3-OS CI green (run 48718007883); Windows 433 passed / 3 skipped, Linux 426 passed / 10 skipped |
