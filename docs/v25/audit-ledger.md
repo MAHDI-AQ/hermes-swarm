@@ -59,21 +59,21 @@ actual findings. If the two disagree, the JSON wins.
 | SEC-01 | P0 | caller-asserted viewer authorizes `/say` and `/approvals/resolve` | security | fixed in `5e931e8` | **PASS** `reverify-security.json` |
 | SEC-02 | P0 | loopback-exempt curl self-approves Tier-3 | security | fixed in `5e931e8` | **PASS** `reverify-security.json` |
 | SEC-03 | P0 | board/artifact/review content reaches agents unlabeled | security | fixed in `5e931e8` | **PASS** `reverify-security.json` |
-| COLD-03 | P0 | `/swarm off` leaves the armed prompt/hint live and the next turn silently re-arms | lifecycle | fixed in `5e78998` | pending |
-| COLD-05 | P0 | Docker/Kubernetes “swarm mode” phrases arm Vision-Only Primary and block writes, including from history | lifecycle | fixed in `5e78998` | pending |
-| COLD-08 | P1 | rotated compaction loses the Primary’s scope binding; gates open while `hive_*` says no scope | lifecycle | fixed in `5e78998` | pending |
-| SCALE-04 | P1 | wall-clock time drives lease/stall decisions; a clock step mass-expires live claims or suppresses zombie recovery | concurrency | fix pending | open |
-| DATA-06 | P2 | legacy `live_state.json` union has no room filter or PID fence | storage-recovery | fix pending | open |
-| DATA-07 | P0 | audit-chain truncation and truncate-then-append verify green; no persisted chain head/count | storage-recovery | fix pending | open |
-| GIT-02 | P0 | worktree-isolated coder can commit/check out source into `project_root` with `git -C <root>`, bypassing the merge queue | worktree-git | fix pending | open |
-| GIT-04 | P1 | lane commits bypass hooks (`--no-verify`); worker worktrees get uninitialised submodules | worktree-git | fix pending | open |
-| GIT-07 | P0 | verified close returns `ok:true` while zero verified work landed; merge result is discarded | worktree-git | fix pending | open |
-| GIT-08 | P2 | stale `.git/index.lock` permanently blocks integration; cleanup never detects or repairs it | worktree-git | fix pending | open |
-| API-02 | P2 | `/state` and `/telemetry` silently root-fallback unknown/foreign scope ids | board-api | fix pending | open |
-| API-03 | P1 | WS admits `Origin: null` then binds any claimed viewer | board-api | fix pending | open |
-| API-06 | P2 | error envelopes are untyped: 19/21 omit `error_code`, many refusals return 200 | board-api | fix pending | open |
-| API-07 | P2 | rate limiting misses mutations and most reads; rotating claimed viewer bypasses it | board-api | fix pending | open |
-| API-08 | P1 | `/replay` applies one seq to per-root message `board_seq` and DB-global event seq | board-api | fix pending | open |
+| COLD-03 | P0 | `/swarm off` leaves the armed prompt/hint live and the next turn silently re-arms | lifecycle | fixed in `5e78998` | reverify pending |
+| COLD-05 | P0 | Docker/Kubernetes “swarm mode” phrases arm Vision-Only Primary and block writes, including from history | lifecycle | fixed in `5e78998` | reverify pending |
+| COLD-08 | P1 | rotated compaction loses the Primary’s scope binding; gates open while `hive_*` says no scope | lifecycle | fixed in `5e78998` | reverify pending |
+| SCALE-04 | P1 | wall-clock time drives lease/stall decisions; a clock step mass-expires live claims or suppresses zombie recovery | concurrency | fixed in `6614c3a` | reverify pending |
+| DATA-06 | P2 | legacy `live_state.json` union has no room filter or PID fence | storage-recovery | fixed in `6614c3a` | reverify pending |
+| DATA-07 | P0 | audit-chain truncation and truncate-then-append verify green; no persisted chain head/count | storage-recovery | fixed in `6614c3a` | reverify pending |
+| GIT-02 | P0 | worktree-isolated coder can commit/check out source into `project_root` with `git -C <root>`, bypassing the merge queue | worktree-git | fixed in `6614c3a` | reverify pending |
+| GIT-04 | P1 | lane commits bypass hooks (`--no-verify`); worker worktrees get uninitialised submodules | worktree-git | fixed in `6614c3a` | reverify pending |
+| GIT-07 | P0 | verified close returns `ok:true` while zero verified work landed; merge result is discarded | worktree-git | fixed in `6614c3a` | reverify pending |
+| GIT-08 | P2 | stale `.git/index.lock` permanently blocks integration; cleanup never detects or repairs it | worktree-git | fixed in `6614c3a` | reverify pending |
+| API-02 | P2 | `/state` and `/telemetry` silently root-fallback unknown/foreign scope ids | board-api | fixed in `6614c3a` | reverify pending |
+| API-03 | P1 | WS admits `Origin: null` then binds any claimed viewer | board-api | fixed in `6614c3a` | reverify pending |
+| API-06 | P2 | error envelopes are untyped: 19/21 omit `error_code`, many refusals return 200 | board-api | fixed in `6614c3a` | reverify pending |
+| API-07 | P2 | rate limiting misses mutations and most reads; rotating claimed viewer bypasses it | board-api | fixed in `6614c3a` | reverify pending |
+| API-08 | P1 | `/replay` applies one seq to per-root message `board_seq` and DB-global event seq | board-api | fixed in `6614c3a` | reverify pending |
 
 **Re-verified:** ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 all PASS on `b20c185` (code identical to `5e931e8`; docs-only commits after). Independent probes: flat/package imports, two real writer processes with shard fencing, fake older host, unauthenticated mutation 403, loopback Tier-3, envelope framing, per-step/per-scope gate, roster revival audit, submit replay.
 
@@ -111,3 +111,5 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | 2026-12-11 | `b20c185` | COLD domain audited: 5 PASS, 3 FAIL — COLD-03 P0 disarm resurrection, COLD-05 P0 Docker “swarm mode” false positive, COLD-08 P1 compaction alias loss |
 | 2026-12-11 | `5e78998` | COLD-03/05/08 fixed; Windows 464 passed/3 skipped; Linux VM 429 passed/8 skipped; SEC-07 temp-root redaction hardened |
 | 2026-12-11 | `5e78998` | SCALE/DATA/GIT/API audited: 72/101 answered. SCALE 7/8 PASS (SCALE-04 P1 clock), DATA 6/8 (DATA-07 P0 audit chain, DATA-06 P2 room fence), GIT 4/8 (GIT-02/GIT-07 P0 worktree escape and discarded merge, GIT-04 P1 hooks/submodules, GIT-08 P2 index.lock), API 3/8 (API-03/08 P1 WS origin and replay seq, API-02/06/07 P2) |
+| 2026-12-11 | `09c9c27` | Six independent reviews recorded: UX, orchestration/governance, scale, reliability, security, git/architecture. 7 P0 / 32 P1 / 35 P2 findings; 6 unique P0s |
+| 2026-12-11 | `6614c3a` | GIT/DATA/SCALE/API fixes landed: native worktrees + argv git guard + close integration gate; audit-chain anchor/receipt; monotonic lease projection + fair write admission; WS host attestation + room-scoped replay + typed API errors. Full suite 500 passed / 5 skipped / 4 pre-existing order-dependent env failures (base 457/5/5) |
