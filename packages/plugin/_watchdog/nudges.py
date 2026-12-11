@@ -1,0 +1,323 @@
+"""Watchdog nudges: bounded nudge ladder, human-mute ceiling, and escalation routing/text."""
+from __future__ import annotations
+
+import contextlib
+import inspect
+import sqlite3
+from typing import Any
+
+from . import state as _state
+
+
+def _emit_hub_event(
+    scope_id: str,
+    root_swarm_id: str,
+    session_id: str,
+    action: dict[str, Any],
+    *,
+    root_owner_session: str = "",
+) -> None:
+    try:
+        eh = _state._event_hub()
+        hub = getattr(eh, "EVENT_HUB", None) if eh is not None else None
+        if hub is not None and callable(getattr(hub, "publish", None)):
+            pub_kw: dict[str, Any] = {
+                "root_swarm_id": str(root_swarm_id or scope_id),
+                "scope_id": str(scope_id),
+                "session_id": str(session_id or ""),
+                "payload": dict(action),
+            }
+            if root_owner_session:
+                with contextlib.suppress(Exception):
+                    if "root_owner_session" in inspect.signature(hub.publish).parameters:
+                        pub_kw["root_owner_session"] = str(root_owner_session)
+            hub.publish("watchdog.action", **pub_kw)
+    except Exception as exc:
+        _state._log.debug("watchdog event publish skipped: %s", exc)
+
+
+def _active_coordinator(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    exclude: set[str] | tuple[str, ...] = (),
+    rt: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    excl = {str(x) for x in exclude if x}
+    for r in conn.execute(
+        "SELECT * FROM roster WHERE scope_id=? AND state NOT IN ('retired', 'spawning', 'error')"
+        " AND lower(role_profile) IN ('coordinator', 'lead') ORDER BY started_ts ASC",
+        (scope_id,),
+    ).fetchall():
+        d = dict(r)
+        cs = str(d.get("child_session") or "")
+        if cs and cs not in excl:
+            return d
+    return None
+
+
+def _parent_coordinator_or_owner(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    *,
+    exclude: set[str] | tuple[str, ...] = (),
+) -> tuple[str, str, str]:
+    """Walk ancestor scopes returning (session_id, target_scope_id, level_label) for the first non-retired coordinator or owner."""
+    b = _state._bus()
+    excl = {str(x) for x in exclude if x}
+    seen = {str(scope["scope_id"])}
+    pid = scope.get("parent_scope_id")
+    while pid and str(pid) not in seen:
+        seen.add(str(pid))
+        psc = b.scope_get(conn, str(pid))
+        if psc is None:
+            break
+        if int(psc.get("depth") or 0) <= 0:
+            p_own = str(psc.get("owner_session") or "")
+            if p_own and p_own not in excl:
+                return p_own, str(psc["scope_id"]), "primary"
+            break
+        p_coord = _active_coordinator(conn, str(psc["scope_id"]), exclude=excl)
+        if p_coord is not None:
+            return str(p_coord["child_session"]), str(psc["scope_id"]), "parent_coordinator"
+        p_own = str(psc.get("owner_session") or "")
+        if p_own and p_own not in excl:
+            pm = b.member_row(conn, str(psc["scope_id"]), p_own)
+            if pm is None or pm.get("state") != "retired":
+                return p_own, str(psc["scope_id"]), "parent_coordinator"
+        pid = psc.get("parent_scope_id")
+    return "", "", ""
+
+
+def _resolve_unsticker_target(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    root_scope: dict[str, Any],
+    *,
+    exclude: set[str] | tuple[str, ...] = (),
+) -> tuple[str, str, str]:
+    """Pick the ONE highest-leverage non-retired unsticker: active coordinator -> parent coord -> primary owner."""
+    sid = str(scope["scope_id"])
+    excl = {str(x) for x in exclude if x}
+    coord = _active_coordinator(conn, sid, exclude=excl)
+    if coord is not None:
+        return str(coord["child_session"]), sid, "coordinator"
+    p_sid, p_scope, p_tier = _parent_coordinator_or_owner(conn, scope, exclude=excl)
+    if p_sid:
+        return p_sid, p_scope, p_tier
+    if int(scope.get("depth") or 0) > 0:
+        s_own = str(scope.get("owner_session") or "")
+        if s_own and s_own not in excl:
+            sm = _state._bus().member_row(conn, sid, s_own)
+            if sm is None or sm.get("state") != "retired":
+                return s_own, sid, "coordinator"
+    root_owner = str(root_scope.get("owner_session") or scope.get("owner_session") or "")
+    if root_owner and root_owner not in excl:
+        return root_owner, str(root_scope.get("scope_id") or sid), "primary"
+    return "", "", ""
+
+
+def _next_escalated_target(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    root_scope: dict[str, Any],
+    cur_session: str,
+    cur_tier: str,
+    *,
+    visited: set[str],
+) -> tuple[str, str, str]:
+    sid = str(scope["scope_id"])
+    root_id = str(root_scope.get("scope_id") or sid)
+    root_owner = str(root_scope.get("owner_session") or scope.get("owner_session") or "")
+    excl = visited | {cur_session}
+    if cur_tier in ("worker", ""):
+        coord = _active_coordinator(conn, sid, exclude=excl)
+        if coord is not None:
+            return str(coord["child_session"]), sid, "coordinator"
+    if cur_tier in ("worker", "coordinator", ""):
+        p_sid, p_scope, p_tier = _parent_coordinator_or_owner(conn, scope, exclude=excl)
+        if p_sid:
+            return p_sid, p_scope, p_tier
+    if root_owner and root_owner not in excl:
+        return root_owner, root_id, "primary"
+    return "", "", "human"
+
+
+def _send_nudge_action(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    root_scope: dict[str, Any],
+    *,
+    target_session: str,
+    target_scope_id: str,
+    tier: str,
+    rule: str,
+    message: str,
+    ctx: Any = None,
+    step_id: int = 0,
+    ticket: int = 0,
+    use_replay: bool = False,
+) -> dict[str, Any]:
+    ld = _state._loop_driver()
+    b = _state._bus()
+    root_id = str(root_scope.get("scope_id") or scope.get("root_swarm_id") or scope["scope_id"])
+    scope_id = str(scope["scope_id"])
+    root_owner = str(root_scope.get("owner_session") or scope.get("owner_session") or "")
+    if ld is None:
+        return {"ok": False, "error": "loop_driver unavailable"}
+    if use_replay and callable(getattr(ld, "replay_pending_wakes", None)):
+        res = ld.replay_pending_wakes(conn, root_id, ctx=ctx)
+        return {"ok": True, "method": "replay_pending_wakes", "results": res}
+    t_member = b.member_row(conn, target_scope_id or scope_id, target_session) or b.roster_find_in_tree(conn, root_id, target_session)
+    is_owner_or_primary = (tier == "primary" or target_session == root_owner or t_member is None)
+    if is_owner_or_primary:
+        fn = getattr(ld, "notify_owner_or_wake", None)
+        if not callable(fn):
+            return {"ok": False, "error": "notify_owner_or_wake unavailable"}
+        aud = "primary" if (target_session == root_owner or tier == "primary") else "coordinator"
+        kw: dict[str, Any] = {
+            "ctx": ctx,
+            "audience": aud,
+            "ticket": 0,
+            "step_id": int(step_id or 0),
+        }
+        try:
+            if "bypass_dedup" in inspect.signature(fn).parameters:
+                kw["bypass_dedup"] = True
+        except Exception:
+            pass
+        return fn(conn, root_id, target_scope_id or scope_id, target_session, message, **kw)
+    fn = getattr(ld, "wake_teammate", None)
+    if not callable(fn):
+        return {"ok": False, "error": "wake_teammate unavailable"}
+    return fn(
+        root_id,
+        str(t_member["scope_id"]),
+        str(t_member["child_session"]),
+        message,
+        ctx=ctx,
+        conn=conn,
+        reason=f"watchdog_{rule}",
+        step_id=int(step_id or 0),
+        ticket=int(ticket or 0),
+        allow_stand_in=True,
+    )
+
+
+def _dispatch_with_ladder(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    root_scope: dict[str, Any],
+    progress_epoch: tuple[Any, ...],
+    *,
+    initial_target: str,
+    initial_scope_id: str,
+    initial_tier: str,
+    rule: str,
+    message: str,
+    escalated_message_fn: Any = None,
+    now_ts: float,
+    ctx: Any = None,
+    step_id: int = 0,
+    ticket: int = 0,
+    use_replay: bool = False,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Execute bounded single-unsticker nudge (max 2 w/ 30s->60s backoff) and escalate one tier on exhaustion."""
+    scope_id = str(scope["scope_id"])
+    root_id = str(root_scope.get("scope_id") or scope.get("root_swarm_id") or scope_id)
+    root_owner = str(root_scope.get("owner_session") or scope.get("owner_session") or "")
+    cur_target = initial_target
+    cur_scope = initial_scope_id or scope_id
+    cur_tier = initial_tier or "worker"
+    visited: set[str] = set()
+    was_escalated = False
+
+    while True:
+        if not cur_target or cur_tier == "human":
+            # Root primary exhausted nudge budget -> emit ONE human escalation, persist muted state (preserving open escalation card), NEVER wake Primary LLM!
+            b = _state._bus()
+            if not b.scope_has_open_human_escalation(conn, scope_id):
+                q = "[Watchdog Pause] The team stopped making progress after automated nudges across all levels. User guidance is needed to continue."
+                esc = b.escalation_open(conn, scope_id, asked_by=root_owner, question=q, audience="human")
+                esc_mid = int(esc.get("message_id") or 0)
+                wd_get = getattr(b, "scope_watchdog_state_get", None)
+                wd_set = getattr(b, "scope_watchdog_state_set", None)
+                if callable(wd_get) and callable(wd_set):
+                    with contextlib.suppress(Exception):
+                        st_wd = dict(wd_get(conn, scope_id) or {})
+                        st_wd["muted"] = True
+                        st_wd["paused_msg_id"] = esc_mid
+                        wd_set(conn, scope_id, st_wd)
+                act = {
+                    "rule": f"{rule}_human_pause",
+                    "scope_id": scope_id,
+                    "target_session": "human",
+                    "tier": "human",
+                    "message_id": esc_mid,
+                }
+                _emit_hub_event(scope_id, root_id, root_owner, act, root_owner_session=root_owner)
+                return act, False
+            return None, True
+
+        visited.add(cur_target)
+        entry = _state._budget_load(conn, scope_id, progress_epoch, cur_target)
+        count = int(entry.get("count") or 0) if entry else 0
+        last_ts = float(entry.get("last_nudge_ts") or 0.0) if entry else 0.0
+        already_esc = bool(entry.get("escalated")) if entry else False
+
+        if not already_esc:
+            if count == 0:
+                msg = escalated_message_fn(cur_target, cur_tier) if (was_escalated and callable(escalated_message_fn)) else message
+                res = _send_nudge_action(
+                    conn, scope, root_scope,
+                    target_session=cur_target, target_scope_id=cur_scope, tier=cur_tier,
+                    rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
+                    use_replay=use_replay and not was_escalated,
+                )
+                _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": 1, "last_nudge_ts": now_ts, "escalated": False})
+                act = {
+                    "rule": rule if not was_escalated else f"{rule}_escalated",
+                    "scope_id": scope_id,
+                    "target_session": cur_target,
+                    "tier": cur_tier,
+                    "nudge": 1,
+                    "step_id": int(step_id or 0),
+                    "result": res,
+                }
+                _emit_hub_event(scope_id, root_id, cur_target, act, root_owner_session=root_owner)
+                return act, False
+
+            if count < _state.MAX_NUDGES_PER_TARGET:
+                backoff_1_2 = _state._stall_threshold("nudge_backoff_1_to_2_s", "NUDGE_BACKOFF_1_TO_2_S", ctx)
+                if (now_ts - last_ts) < backoff_1_2:
+                    return None, True
+                msg = escalated_message_fn(cur_target, cur_tier) if (was_escalated and callable(escalated_message_fn)) else message
+                res = _send_nudge_action(
+                    conn, scope, root_scope,
+                    target_session=cur_target, target_scope_id=cur_scope, tier=cur_tier,
+                    rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
+                    use_replay=use_replay and not was_escalated,
+                )
+                _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count + 1, "last_nudge_ts": now_ts, "escalated": False})
+                act = {
+                    "rule": rule if not was_escalated else f"{rule}_escalated",
+                    "scope_id": scope_id,
+                    "target_session": cur_target,
+                    "tier": cur_tier,
+                    "nudge": count + 1,
+                    "step_id": int(step_id or 0),
+                    "result": res,
+                }
+                _emit_hub_event(scope_id, root_id, cur_target, act, root_owner_session=root_owner)
+                return act, False
+
+            backoff_2_esc = _state._stall_threshold("nudge_backoff_2_to_esc_s", "NUDGE_BACKOFF_2_TO_ESC_S", ctx)
+            if (now_ts - last_ts) < backoff_2_esc:
+                return None, True
+
+            # Budget exhausted without epoch progress -> mark exhausted and advance ONE tier up.
+            _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count, "last_nudge_ts": last_ts, "escalated": True})
+
+        nxt_target, nxt_scope, nxt_tier = _next_escalated_target(conn, scope, root_scope, cur_target, cur_tier, visited=visited)
+        cur_target, cur_scope, cur_tier = nxt_target, nxt_scope, nxt_tier
+        was_escalated = True

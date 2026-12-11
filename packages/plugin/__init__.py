@@ -179,6 +179,7 @@ def register(ctx: Any) -> None:
         supports_defer = "defer" in inspect.signature(ctx.register_tool).parameters
     except (TypeError, ValueError):
         supports_defer = False
+    _hooks._set_host_tool_defer_support(supports_defer)
     seen_tools: set[str] = set()
     for toolset_name, schema_group in toolset_groups:
         for schema in schema_group:
@@ -197,6 +198,11 @@ def register(ctx: Any) -> None:
 
     if hasattr(ctx, "register_system_prompt_section"):
         ctx.register_system_prompt_section("hermes-swarm", _hooks._system_prompt_section, position="after_memory", max_chars=1200)
+        if not supports_defer:
+            # Stock hosts defer plugin tools by default; tell Primary to reach hive_* in one direct hop.
+            ctx.register_system_prompt_section(
+                "hermes-swarm-host-defer", _hooks._deferred_hive_tool_section, position="after_memory", max_chars=400
+            )
     _hooks._register_delegation_provider(ctx)
 
     for hook_name, fn in (

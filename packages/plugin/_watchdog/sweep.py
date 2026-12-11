@@ -1,0 +1,709 @@
+"""Watchdog sweep: S1-S5 stall heuristics and ``run_once`` orchestration."""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sqlite3
+import time
+from typing import Any
+
+from . import discovery as _discovery
+from . import nudges as _nudges
+from . import retention as _retention
+from . import state as _state
+
+
+def _is_superseded_step(step: dict[str, Any], all_steps: list[dict[str, Any]]) -> bool:
+    """Return True when a failed, blocked, or frozen waiting step was replaced by a newer step on the same lane/session."""
+    pkt = _state._parse_json_obj(step.get("work_packet_json"))
+    if pkt.get("superseded_by"):
+        return True
+    st = str(step.get("status") or "").lower()
+    esc = _state._parse_json_obj(step.get("escalation_json"))
+    is_frozen_wait = st == "waiting" and (
+        bool(esc.get("frozen"))
+        or (str(esc.get("state") or "") == "open" and "frozen after" in str(esc.get("question") or "").lower())
+    )
+    if st not in ("failed", "blocked") and not is_frozen_wait:
+        return False
+    cur_id = int(step.get("step_id") or 0)
+    lane = str(step.get("lane_key") or pkt.get("lane_key") or step.get("name") or "").strip().lower()
+    cs = str(step.get("child_session") or "").strip()
+    for other in all_steps:
+        o_id = int(other.get("step_id") or 0)
+        if o_id <= cur_id:
+            continue
+        o_st = str(other.get("status") or "").lower()
+        o_esc = _state._parse_json_obj(other.get("escalation_json"))
+        o_frozen_wait = o_st == "waiting" and bool(o_esc.get("frozen"))
+        if o_st not in ("pending", "active", "waiting", "done") or o_frozen_wait:
+            continue
+        o_pkt = _state._parse_json_obj(other.get("work_packet_json"))
+        o_lane = str(other.get("lane_key") or o_pkt.get("lane_key") or other.get("name") or "").strip().lower()
+        o_cs = str(other.get("child_session") or "").strip()
+        if (lane and o_lane and lane == o_lane) or (cs and o_cs and cs == o_cs):
+            return True
+    return False
+
+
+def _scope_progress_epoch(conn: sqlite3.Connection, scope_id: str, steps: list[dict[str, Any]]) -> tuple[int, tuple[tuple[int, str, int], ...]]:
+    """Compute execution-only progress epoch (never reset by raw chat messages or wake state flips)."""
+    row_art = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS n FROM artifacts "
+        "WHERE scope_id=? AND type IN ('delta', 'verdict', 'evidence', 'context_pack', 'scope_digest', 'report')",
+        (scope_id,),
+    ).fetchone()
+    max_art = int(row_art["n"]) if row_art else 0
+    step_sig = tuple((int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1)) for s in steps)
+    return (max_art, step_sig)
+
+
+def _last_scope_activity_ts(conn: sqlite3.Connection, scope: dict[str, Any]) -> float:
+    sid = str(scope["scope_id"])
+    vals = [float(scope.get("created_ts") or 0.0)]
+    for sql in (
+        "SELECT COALESCE(MAX(ts), 0.0) FROM messages WHERE scope_id=?",
+        "SELECT COALESCE(MAX(MAX(COALESCE(last_seen_ts, 0.0), COALESCE(last_turn_end_ts, 0.0), COALESCE(stopped_ts, 0.0), COALESCE(started_ts, 0.0))), 0.0) FROM roster WHERE scope_id=?",
+        "SELECT COALESCE(MAX(MAX(COALESCE(started_ts, 0.0), COALESCE(ended_ts, 0.0))), 0.0) FROM steps WHERE scope_id=?",
+        "SELECT COALESCE(MAX(created_ts), 0.0) FROM artifacts WHERE scope_id=?",
+    ):
+        try:
+            r = conn.execute(sql, (sid,)).fetchone()
+            if r and r[0] is not None:
+                vals.append(float(r[0]))
+        except sqlite3.Error:
+            pass
+    return max(vals) if vals else 0.0
+
+
+def _has_busy_child_scope(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    rt: dict[str, Any],
+    act_map: dict[str, dict[str, Any]],
+    now_ts: float,
+) -> bool:
+    b = _state._bus()
+    for ch in conn.execute(
+        "SELECT * FROM scopes WHERE parent_scope_id=? AND state='open' AND closed_ts IS NULL",
+        (scope_id,),
+    ).fetchall():
+        ch_d = dict(ch)
+        ch_id = str(ch_d["scope_id"])
+        if _last_scope_activity_ts(conn, ch_d) >= now_ts - _state.ALL_PARKED_STALE_S:
+            return True
+        for rm in b.roster_list(conn, ch_id):
+            if str(rm.get("state") or "").lower() != "retired" and (
+                _discovery._session_is_live(ch_id, rm, str(rm.get("child_session") or ""), rt, act_map, now_ts)
+                or _discovery._has_queued_or_cooldown(ch_id, rm, str(rm.get("child_session") or ""), rt)
+            ):
+                return True
+    return False
+
+
+def _step_summary_text(scope: dict[str, Any], steps: list[dict[str, Any]]) -> str:
+    done_n = sum(1 for s in steps if s.get("status") == "done")
+    parts = [f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in steps[:12]]
+    if len(steps) > 12:
+        parts.append(f"+{len(steps) - 12} more")
+    return f"{done_n}/{len(steps)} tasks complete ({', '.join(parts)})"
+
+
+def _run_scope(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    root_scope: dict[str, Any],
+    *,
+    ctx: Any,
+    now_ts: float,
+    rt: dict[str, Any],
+    act_map: dict[str, dict[str, Any]],
+    replayed_roots: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    b = _state._bus()
+    ld = _state._loop_driver()
+    scope_id = str(scope["scope_id"])
+    root_id = str(root_scope.get("scope_id") or scope.get("root_swarm_id") or scope_id)
+    root_owner = str(root_scope.get("owner_session") or scope.get("owner_session") or "")
+    cur_pid = os.getpid()
+
+    # Hard hands-off & opt-in guards.
+    if scope.get("state") != "open" or scope.get("closed_ts"):
+        return []
+    if int(scope.get("watchdog_muted") or 0) == 1 or int(root_scope.get("watchdog_muted") or 0) == 1:
+        return []
+    wd_get = getattr(b, "scope_watchdog_state_get", None)
+    if callable(wd_get):
+        with contextlib.suppress(Exception):
+            if (wd_get(conn, scope_id) or {}).get("muted"):
+                return []
+            if root_id != scope_id and (wd_get(conn, root_id) or {}).get("muted"):
+                return []
+    scope_grace_s = _state._stall_threshold("scope_grace_s", "SCOPE_GRACE_S", ctx)
+    member_start_grace_s = _state._stall_threshold("member_start_grace_s", "MEMBER_START_GRACE_S", ctx)
+    zombie_stale_s = _state._stall_threshold("zombie_active_stale_s", "ZOMBIE_ACTIVE_STALE_S", ctx)
+    all_parked_stale_s = _state._stall_threshold("all_parked_stale_s", "ALL_PARKED_STALE_S", ctx)
+    parked_active_step_stale_s = _state._stall_threshold("parked_active_step_stale_s", "PARKED_ACTIVE_STEP_STALE_S", ctx)
+    unread_mention_stale_s = _state._stall_threshold("unread_mention_stale_s", "UNREAD_MENTION_STALE_S", ctx)
+    pending_wake_stale_s = _state._stall_threshold("pending_wake_stale_s", "PENDING_WAKE_STALE_S", ctx)
+    stale_esc_s = _state._stall_threshold("stale_esc_s", "STALE_ESC_S", ctx)
+    idle_abandonment_s = _state._stall_threshold("idle_abandonment_s", "IDLE_ABANDONMENT_S", ctx)
+
+    if not b.is_explicit_swarm_scope_row(scope_id, scope.get("loop_spec_json"), root_id):
+        return []
+    if float(scope.get("created_ts") or 0.0) > now_ts - scope_grace_s:
+        return []
+    if b.scope_has_open_human_escalation(conn, scope_id):
+        return []
+    if root_id != scope_id and (root_scope.get("state") != "open" or root_scope.get("closed_ts") or b.scope_has_open_human_escalation(conn, root_id)):
+        return []
+
+    steps = b.step_list(conn, scope_id)
+    roster_rows = b.roster_list(conn, scope_id)
+    has_pw_any = any(int(m.get("pending_wake") or 0) == 1 and str(m.get("state") or "") != "retired" for m in roster_rows)
+    has_live_any = any(
+        str(m.get("state") or "").lower() != "retired"
+        and _discovery._session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx)
+        for m in roster_rows
+    )
+    if not has_live_any and not has_pw_any and _last_scope_activity_ts(conn, scope) < now_ts - idle_abandonment_s:
+        return []
+    epoch = _scope_progress_epoch(conn, scope_id, steps)
+    actions: list[dict[str, Any]] = []
+    deferred_to_specific = False
+
+    by_sid: dict[str, dict[str, Any]] = {}
+    for m in roster_rows:
+        cs = str(m.get("child_session") or "")
+        tip = str(m.get("tip_session_id") or "")
+        if cs:
+            by_sid[cs] = m
+        if tip:
+            by_sid[tip] = m
+
+    # S1: Zombie active/spawning member recovery (distinguishing restart_orphan from runtime_crash).
+    cur_boot_epoch = str(getattr(b, "BOOT_EPOCH_ID", "") or (getattr(ld, "BOOT_EPOCH_ID", "") if ld is not None else "") or "").strip()
+    zombies: list[tuple[dict[str, Any], str, bool]] = []
+    for m in roster_rows:
+        m_state = str(m.get("state") or "").lower()
+        if m_state not in ("active", "spawning"):
+            continue
+        if float(m.get("started_ts") or 0.0) > now_ts - member_start_grace_s:
+            continue
+        cs = str(m.get("child_session") or "")
+        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx):
+            continue
+        opid = int(m.get("owner_pid") or 0)
+        pid_dead = bool(opid > 0 and opid != cur_pid and not b._pid_is_alive(opid))
+        m_boot = str(m.get("boot_epoch_id") or "").strip()
+        boot_mismatch = bool(m_boot and cur_boot_epoch and m_boot != cur_boot_epoch)
+        pre_boot_started = bool(0.0 < float(m.get("started_ts") or 0.0) < _state._BOOT_TS and (opid != cur_pid or opid == 0))
+        is_restart_orphan = pid_dead or boot_mismatch or (pre_boot_started and int(m.get("pending_wake") or 0) == 1)
+        seen = float(m["last_seen_ts"] if m.get("last_seen_ts") is not None else (m.get("started_ts") or 0.0))
+        if pid_dead or boot_mismatch or seen < now_ts - zombie_stale_s:
+            z_reason = "restart_orphan" if is_restart_orphan else "stale_active"
+            zombies.append((m, z_reason, is_restart_orphan))
+
+    if zombies:
+        zombie_sids = {str(m["child_session"]) for m, _, _ in zombies}
+        for m, z_reason, is_restart_orphan in zombies:
+            cs = str(m["child_session"])
+            tip = str(m.get("tip_session_id") or "")
+            role_label = str(m.get("role_name") or cs[-8:])
+            b.claim_release_all_for_session(conn, scope_id, cs)
+
+            def _recover_roster_tx(_cs: str = cs) -> bool:
+                cur = conn.execute(
+                    "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=?"
+                    " WHERE scope_id=? AND child_session=? AND state IN ('active', 'spawning')",
+                    (now_ts, now_ts, scope_id, _cs),
+                )
+                return bool(cur.rowcount)
+
+            b._run_immediate(conn, _recover_roster_tx)
+
+            recovered_steps: list[dict[str, Any]] = []
+            all_froze_already_notified = True
+            any_froze = False
+            retry_fn = getattr(ld, "step_retry_or_freeze", None) if ld is not None else None
+            if not callable(retry_fn):
+                retry_fn = b.step_retry_or_freeze
+            ids_set = {x for x in (cs, tip) if x}
+            for st in b.step_list(conn, scope_id):
+                if st.get("status") == "active" and str(st.get("child_session") or "") in ids_set:
+                    sid_i = int(st["step_id"])
+                    cur_att = max(1, int(st.get("attempt") or 1))
+                    max_att = max(1, int(st.get("max_attempts") or 2))
+                    if is_restart_orphan and cur_att >= max_att:
+                        # Gateway restart orphan at max_attempts: re-queue cleanly without burning/freezing!
+                        def _requeue_orphan_tx(_sid: int = sid_i) -> bool:
+                            cur = conn.execute(
+                                "UPDATE steps SET status='pending', child_session=NULL, subagent_id=NULL, started_ts=NULL "
+                                "WHERE scope_id=? AND step_id=? AND status='active'",
+                                (scope_id, _sid),
+                            )
+                            return bool(cur.rowcount)
+
+                        if b._run_immediate(conn, _requeue_orphan_tx):
+                            recovered_steps.append({
+                                "step_id": sid_i,
+                                "restart_orphan": True,
+                                "retry": {"action": "requeued_restart_orphan", "step_id": sid_i, "attempt": cur_att},
+                            })
+                            all_froze_already_notified = False
+                    elif b.step_mark_failed_if_active(conn, scope_id, sid_i, reason="teammate exited unexpectedly"):
+                        r_res = retry_fn(conn, scope_id, sid_i, f"@{role_label} exited before submitting")
+                        recovered_steps.append({"step_id": sid_i, "restart_orphan": is_restart_orphan, "retry": r_res})
+                        r_act = str((r_res or {}).get("action") or "").lower() if isinstance(r_res, dict) else ""
+                        if r_act == "frozen":
+                            any_froze = True
+                            f_att = int((r_res or {}).get("attempt") or cur_att)
+                            if not _state._is_freeze_notified(conn, scope_id, sid_i, f_att):
+                                all_froze_already_notified = False
+                                _state._mark_freeze_notified(conn, scope_id, sid_i, f_att, now_ts)
+                        else:
+                            all_froze_already_notified = False
+
+            # Refresh steps/epoch after zombie recovery and wake ONE single unsticker.
+            steps = b.step_list(conn, scope_id)
+            roster_rows = b.roster_list(conn, scope_id)
+            epoch = _scope_progress_epoch(conn, scope_id, steps)
+            if any_froze and all_froze_already_notified:
+                continue
+            u_target, u_scope, u_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope, exclude=zombie_sids)
+            if u_target:
+                msg = (
+                    f"@{role_label} stopped unexpectedly; active file locks were released "
+                    f"and {len(recovered_steps)} active task(s) reset for retry or reassignment."
+                    if recovered_steps
+                    else f"@{role_label} stopped unexpectedly; active file locks were released."
+                )
+                act, blocked = _nudges._dispatch_with_ladder(
+                    conn, scope, root_scope, epoch,
+                    initial_target=u_target, initial_scope_id=u_scope, initial_tier=u_tier,
+                    rule="zombie_active_member", message=msg, now_ts=now_ts, ctx=ctx,
+                    step_id=recovered_steps[0]["step_id"] if recovered_steps else 0,
+                )
+                if act is not None:
+                    act["zombie_session"] = cs
+                    act["zombie_reason"] = z_reason
+                    act["restart_orphan"] = is_restart_orphan
+                    act["recovered_steps"] = recovered_steps
+                    actions.append(act)
+                elif blocked:
+                    deferred_to_specific = True
+            else:
+                z_act = {
+                    "rule": "zombie_active_member",
+                    "scope_id": scope_id,
+                    "zombie_session": cs,
+                    "zombie_reason": z_reason,
+                    "restart_orphan": is_restart_orphan,
+                    "recovered_steps": recovered_steps,
+                    "target_session": "",
+                }
+                _nudges._emit_hub_event(scope_id, root_id, cs, z_act, root_owner_session=root_owner)
+                actions.append(z_act)
+        # Re-read steps/roster after S1 so subsequent rules see updated state cleanly.
+        steps = b.step_list(conn, scope_id)
+        roster_rows = b.roster_list(conn, scope_id)
+        epoch = _scope_progress_epoch(conn, scope_id, steps)
+        by_sid = {}
+        for m in roster_rows:
+            cs_k, tip_k = str(m.get("child_session") or ""), str(m.get("tip_session_id") or "")
+            if cs_k:
+                by_sid[cs_k] = m
+            if tip_k:
+                by_sid[tip_k] = m
+
+    # S3: Parked worker holding an active step (no open escalation on that step).
+    busy_child_scopes = _has_busy_child_scope(conn, scope_id, rt, act_map, now_ts)
+    has_open_worker_work = busy_child_scopes or any(
+        str(s.get("role_profile") or "").lower() not in ("coordinator", "lead")
+        and str(s.get("status") or "").lower() in ("pending", "active", "waiting")
+        for s in steps
+    ) or any(
+        str(rm.get("state") or "").lower() != "retired"
+        and str(rm.get("role_profile") or "").lower() not in ("coordinator", "lead")
+        and (
+            _discovery._session_is_live(scope_id, rm, str(rm.get("child_session") or ""), rt, act_map, now_ts)
+            or _discovery._has_queued_or_cooldown(scope_id, rm, str(rm.get("child_session") or ""), rt)
+        )
+        for rm in roster_rows
+    )
+    for st in steps:
+        if st.get("status") != "active":
+            continue
+        esc = _state._parse_json_obj(st.get("escalation_json"))
+        if esc.get("state") == "open":
+            continue
+        owner_sid = str(st.get("child_session") or "")
+        m = by_sid.get(owner_sid)
+        if m is None or str(m.get("state") or "").lower() not in ("waiting", "idle", "sleeping", "error"):
+            continue
+        is_mgr_role = str(m.get("role_profile") or st.get("role_profile") or "").lower() in ("coordinator", "lead")
+        if is_mgr_role and has_open_worker_work:
+            # Coordinator is intentionally parked waiting on active worker steps / child scopes.
+            continue
+        cs = str(m["child_session"])
+        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
+            continue
+        turn_end = float(m.get("last_turn_end_ts") or m.get("stopped_ts") or m.get("last_seen_ts") or 0.0)
+        if turn_end <= 0.0 or turn_end >= now_ts - parked_active_step_stale_s:
+            continue
+        st_id = int(st["step_id"])
+        role_label = str(m.get("role_name") or st.get("name") or cs[-8:])
+        task_label = str(st.get("name") or role_label)
+        tier0 = "coordinator" if is_mgr_role else "worker"
+        msg = (
+            f"@{role_label}: your task ({task_label}) is still active after your previous turn ended. "
+            "Finish remaining work and call hive_submit, or ask for help via hive_post(decision=True)."
+        )
+        act, blocked = _nudges._dispatch_with_ladder(
+            conn, scope, root_scope, epoch,
+            initial_target=cs, initial_scope_id=scope_id, initial_tier=tier0,
+            rule="parked_active_step",
+            message=msg,
+            escalated_message_fn=lambda _t, _tr, rl=role_label, tl=task_label: (
+                f"@{rl} has not resumed active work ({tl}) after repeated nudges; check in or reassign."
+            ),
+            now_ts=now_ts, ctx=ctx, step_id=st_id,
+        )
+        if act is not None:
+            actions.append(act)
+        elif blocked:
+            deferred_to_specific = True
+
+    # S4: Dangling pending_wake=1 or stale unread direct to_session message on parked member.
+    woken_by_s4: set[str] = {str(a.get("target_session") or "") for a in actions}
+    for m in roster_rows:
+        m_state = str(m.get("state") or "").lower()
+        if m_state not in ("waiting", "idle", "sleeping", "error"):
+            continue
+        cs = str(m.get("child_session") or "")
+        tip = str(m.get("tip_session_id") or "")
+        if not cs or cs in woken_by_s4:
+            continue
+        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
+            continue
+        has_pw = int(m.get("pending_wake") or 0) == 1
+        seen_ts = float(m.get("last_seen_ts") or m.get("stopped_ts") or m.get("started_ts") or 0.0)
+        m_pid = int(m.get("owner_pid") or 0)
+        turn_end_ts = float(m.get("last_turn_end_ts") or 0.0)
+        boot_replay = (m_pid > 0 and m_pid != cur_pid) or (0.0 < turn_end_ts < _state._BOOT_TS)
+        pw_ready = has_pw and (boot_replay or seen_ts < now_ts - pending_wake_stale_s)
+        direct_unread: list[dict[str, Any]] = []
+        if not pw_ready:
+            ids_set = {x for x in (cs, tip) if x}
+            unread = b.unread_mentions_for(conn, scope_id, cs, include_broadcast=False)
+            direct_unread = [
+                um for um in unread
+                if str(um.get("to_session") or "") in ids_set
+                and float(um.get("ts") or 0.0) < now_ts - unread_mention_stale_s
+                and not (str(um.get("kind") or "") == "need_decision" and um.get("resolved_ts") is not None)
+                and not (str(um.get("kind") or "") == "steer" and um.get("steer_delivered_ts") is not None)
+            ]
+        if not pw_ready and not direct_unread:
+            continue
+        if pw_ready and replayed_roots is not None and root_id in replayed_roots:
+            continue
+        role_label = str(m.get("role_name") or cs[-8:])
+        tier0 = "coordinator" if str(m.get("role_profile") or "").lower() in ("coordinator", "lead") else "worker"
+        if pw_ready:
+            msg = f"@{role_label}: resuming your interrupted turn."
+            tick = 0
+        else:
+            newest = direct_unread[-1]
+            tick = int(newest.get("id") or 0)
+            sender_lbl = str(newest.get("sender_name") or "a teammate")
+            msg = f"@{role_label}: you have an unread message from {sender_lbl}: {str(newest.get('body') or '')[:1000]}"
+        act, blocked = _nudges._dispatch_with_ladder(
+            conn, scope, root_scope, epoch,
+            initial_target=cs, initial_scope_id=scope_id, initial_tier=tier0,
+            rule="pending_wake_or_unread_mention",
+            message=msg,
+            escalated_message_fn=lambda _t, _tr, rl=role_label: (
+                f"@{rl} has not responded to pending updates after repeated nudges; please check in."
+            ),
+            now_ts=now_ts, ctx=ctx, ticket=tick, use_replay=pw_ready,
+        )
+        if act is not None:
+            actions.append(act)
+            woken_by_s4.add(cs)
+            if pw_ready and replayed_roots is not None:
+                replayed_roots.add(root_id)
+        elif blocked:
+            deferred_to_specific = True
+
+    # S5: Stale non-human escalation (>60s open on steps.escalation_json or messages.need_decision).
+    handled_esc_mids: set[int] = set()
+    for st in steps:
+        if _is_superseded_step(st, steps):
+            continue
+        esc = _state._parse_json_obj(st.get("escalation_json"))
+        if esc.get("state") != "open" or str(esc.get("audience") or "").lower() == "human":
+            continue
+        esc_mid = int(esc.get("msg_id") or 0)
+        if esc_mid > 0:
+            handled_esc_mids.add(esc_mid)
+        st_id = int(st["step_id"])
+        st_att = max(1, int(st.get("attempt") or 1))
+        is_frozen_esc = bool(esc.get("frozen")) or ("frozen after" in str(esc.get("question") or "").lower())
+        if is_frozen_esc and _state._is_freeze_notified(conn, scope_id, st_id, st_att):
+            continue
+        esc_ts = float(esc.get("updated_ts") or esc.get("created_ts") or 0.0)
+        if esc_ts <= 0.0 or esc_ts >= now_ts - stale_esc_s:
+            continue
+        asked_by = str(esc.get("asked_by") or st.get("child_session") or "")
+        holder = str(esc.get("holder") or "")
+        holder_m = (by_sid.get(holder) or b.member_row(conn, scope_id, holder)) if holder else None
+        is_known_owner = holder in {x for x in (scope.get("owner_session"), root_owner) if x}
+        need_reassign = (
+            not holder
+            or holder == b.OWNER
+            or holder == asked_by
+            or (holder_m is not None and str(holder_m.get("state") or "").lower() in ("retired", "spawning", "error"))
+            or (holder_m is None and not is_known_owner)
+        )
+        t_scope = scope_id
+        t_tier = "coordinator"
+        if need_reassign:
+            excl_s = {x for x in (asked_by, holder) if x}
+            new_h, t_scope, t_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope, exclude=excl_s)
+            if new_h:
+                holder = new_h
+                esc["holder"] = holder
+                esc["updated_ts"] = now_ts
+
+                def _upd_esc_tx(_sid: int = st_id, _esc: dict[str, Any] = dict(esc)) -> None:
+                    conn.execute(
+                        "UPDATE steps SET escalation_json=? WHERE scope_id=? AND step_id=?",
+                        (json.dumps(_esc, ensure_ascii=False), scope_id, _sid),
+                    )
+
+                b._run_immediate(conn, _upd_esc_tx)
+                holder_m = by_sid.get(holder) or b.member_row(conn, scope_id, holder)
+        if not holder:
+            continue
+        if holder_m is not None:
+            if _discovery._session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, holder_m, holder, rt):
+                continue
+            t_tier = "primary" if holder == root_owner else "coordinator"
+        else:
+            if _discovery._is_fresh_activity(act_map.get(holder), now_ts, ctx=ctx) or _discovery._has_live_stream_activity(holder, now_ts, ctx=ctx) or holder in (rt.get("active_sessions") or ()):
+                continue
+            t_tier = "primary" if holder == root_owner else "coordinator"
+        q_txt = str(esc.get("question") or "")[:1000]
+        asker_lbl = str(st.get("name") or "a teammate")
+        resolve_hint = f"resolves={esc_mid}" if esc_mid > 0 else "your response"
+        msg = f"A question from {asker_lbl} is waiting on a decision: {q_txt}. Reply via hive_post ({resolve_hint})."
+        act, blocked = _nudges._dispatch_with_ladder(
+            conn, scope, root_scope, epoch,
+            initial_target=holder, initial_scope_id=t_scope, initial_tier=t_tier,
+            rule="stale_non_human_escalation",
+            message=msg,
+            now_ts=now_ts, ctx=ctx, step_id=st_id, ticket=esc_mid,
+        )
+        if act is not None:
+            if is_frozen_esc:
+                _state._mark_freeze_notified(conn, scope_id, st_id, st_att, now_ts)
+            actions.append(act)
+        elif blocked:
+            deferred_to_specific = True
+
+    stale_msgs = conn.execute(
+        "SELECT * FROM messages WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL"
+        " AND lower(COALESCE(audience, ''))!='human' AND ts < ? ORDER BY id ASC",
+        (scope_id, now_ts - stale_esc_s),
+    ).fetchall()
+    steps_by_id = {int(s["step_id"]): s for s in steps}
+    for r in stale_msgs:
+        mid = int(r["id"])
+        if mid in handled_esc_mids:
+            continue
+        body_s = str(r["body"] or "")
+        if "frozen after" in body_s.lower():
+            import re as _re
+            m_f = _re.search(r"step\s*#?\s*(\d+)", body_s, _re.IGNORECASE)
+            if m_f:
+                f_sid = int(m_f.group(1))
+                f_att = max(1, int((steps_by_id.get(f_sid) or {}).get("attempt") or 1))
+                if _state._is_freeze_notified(conn, scope_id, f_sid, f_att):
+                    continue
+        sender = str(r["sender_session"] or "")
+        raw_to = str(r["to_session"] or "")
+        raw_aud = str(r["audience"] or "").lower()
+        holder = raw_to
+        holder_m = by_sid.get(holder) if holder else None
+        is_known_owner = holder in {x for x in (scope.get("owner_session"), root_owner) if x}
+        need_pick = (
+            not holder
+            or holder == b.OWNER
+            or holder == sender
+            or (holder_m is not None and str(holder_m.get("state") or "").lower() in ("retired", "spawning", "error"))
+            or (holder_m is None and not is_known_owner)
+        )
+        t_scope = scope_id
+        t_tier = "primary" if (holder == root_owner or raw_aud == "primary") else "coordinator"
+        if need_pick:
+            excl_s = {x for x in (sender, raw_to) if x}
+            if raw_aud == "primary" and root_owner:
+                holder, t_scope, t_tier = root_owner, root_id, "primary"
+            else:
+                holder, t_scope, t_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope, exclude=excl_s)
+            holder_m = by_sid.get(holder) if holder else None
+        if not holder:
+            continue
+        if holder_m is not None:
+            if _discovery._session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, holder_m, holder, rt):
+                continue
+        elif _discovery._is_fresh_activity(act_map.get(holder), now_ts, ctx=ctx) or _discovery._has_live_stream_activity(holder, now_ts, ctx=ctx) or holder in (rt.get("active_sessions") or ()):
+            continue
+        sender_lbl = str(r["sender_name"] or "a teammate")
+        msg = f"Unresolved decision from {sender_lbl}: {body_s[:1000]} (reply via hive_post with resolves={mid})."
+        act, blocked = _nudges._dispatch_with_ladder(
+            conn, scope, root_scope, epoch,
+            initial_target=holder, initial_scope_id=t_scope, initial_tier=t_tier,
+            rule="stale_non_human_escalation",
+            message=msg,
+            now_ts=now_ts, ctx=ctx, ticket=mid,
+        )
+        if act is not None:
+            if "frozen after" in body_s.lower():
+                import re as _re
+                m_f = _re.search(r"step\s*#?\s*(\d+)", body_s, _re.IGNORECASE)
+                if m_f:
+                    f_sid = int(m_f.group(1))
+                    f_att = max(1, int((steps_by_id.get(f_sid) or {}).get("attempt") or 1))
+                    _state._mark_freeze_notified(conn, scope_id, f_sid, f_att, now_ts)
+            actions.append(act)
+        elif blocked:
+            deferred_to_specific = True
+
+    # S2: All-parked open scope recovery (only if no S1/S3/S4/S5 rule already fired or owns backoff).
+    if not actions and not deferred_to_specific and not busy_child_scopes:
+        any_worker_busy = any(
+            str(m.get("state") or "").lower() != "retired"
+            and (
+                _discovery._session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx)
+                or _discovery._has_queued_or_cooldown(scope_id, m, str(m.get("child_session") or ""), rt)
+            )
+            for m in roster_rows
+        )
+        owner_busy = bool(
+            root_owner
+            and (
+                _discovery._is_fresh_activity(act_map.get(root_owner), now_ts, ctx=ctx)
+                or _discovery._has_live_stream_activity(root_owner, now_ts, ctx=ctx)
+                or root_owner in {str(x) for x in (rt.get("active_sessions") or ()) if x}
+                or root_owner in {str(x) for x in (rt.get("subagent_registry_active") or ()) if x}
+            )
+        )
+        last_act = _last_scope_activity_ts(conn, scope)
+        if not any_worker_busy and not owner_busy and last_act < now_ts - all_parked_stale_s:
+            active_view = [s for s in steps if not _is_superseded_step(s, steps)]
+            non_skipped = [s for s in active_view if s.get("status") != "skipped"]
+            all_done = bool(active_view) and all(s.get("status") == "done" for s in non_skipped)
+            stranded = [s for s in active_view if s.get("status") in ("pending", "active", "waiting", "failed", "blocked")]
+            u_target, u_scope, u_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope)
+            if u_target:
+                if all_done:
+                    summary = _step_summary_text(scope, active_view)
+                    msg = f"The team finished all tasks ({summary}). Review the work, update the user, and close the swarm when ready."
+                    act, _ = _nudges._dispatch_with_ladder(
+                        conn, scope, root_scope, epoch,
+                        initial_target=u_target, initial_scope_id=u_scope, initial_tier=u_tier,
+                        rule="all_parked_scope_ready",
+                        message=msg,
+                        now_ts=now_ts, ctx=ctx,
+                    )
+                    if act is not None:
+                        actions.append(act)
+                elif stranded or not steps:
+                    if stranded:
+                        st_brief = ", ".join(f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in stranded[:12])
+                        msg = f"No teammates are currently active, and these tasks still need attention: {st_brief}."
+                    else:
+                        msg = "The team is idle with no active teammates or pending tasks. Assign follow-up work or close the swarm."
+                    act, _ = _nudges._dispatch_with_ladder(
+                        conn, scope, root_scope, epoch,
+                        initial_target=u_target, initial_scope_id=u_scope, initial_tier=u_tier,
+                        rule="all_parked_stranded_steps",
+                        message=msg,
+                        now_ts=now_ts, ctx=ctx,
+                    )
+                    if act is not None:
+                        actions.append(act)
+
+    return actions
+
+
+def run_once(
+    conn: sqlite3.Connection,
+    *,
+    ctx: Any = None,
+    now: float | None = None,
+    runtime_snapshot: dict[str, Any] | None = None,
+    live_activity: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Run one deterministic self-healing watchdog sweep across all open scopes."""
+    if _state._STOP_EVENT.is_set():
+        return []
+    b = _state._bus()
+    if b is None:
+        return []
+    now_ts = float(now) if now is not None else time.time()
+    eff_ctx = ctx if ctx is not None else _state._get_ctx()
+    rt, shutting_down = _discovery._runtime_snapshot(runtime_snapshot)
+    if shutting_down:
+        return []
+    act_map = _discovery._live_activity_map(live_activity)
+
+    sweep_fn = getattr(b, "sweep_expired_claims", None)
+    if callable(sweep_fn):
+        try:
+            sweep_fn(conn)
+        except Exception as exc:
+            _state._log.debug("watchdog sweep_expired_claims skipped: %s", exc)
+
+    try:
+        _retention.maybe_passive_wal_checkpoint(conn, now=now_ts)
+    except Exception as exc:
+        _state._log.debug("watchdog passive WAL maintenance skipped: %s", exc)
+
+    _retention._maybe_retention_pass(conn)
+
+    open_scopes = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM scopes WHERE state='open' AND closed_ts IS NULL ORDER BY depth ASC, created_ts ASC"
+        ).fetchall()
+    ]
+    all_actions: list[dict[str, Any]] = []
+    replayed_roots: set[str] = set()
+    for scope in open_scopes:
+        if _state._STOP_EVENT.is_set():
+            break
+        root_id = str(scope.get("root_swarm_id") or scope["scope_id"])
+        root_scope = b.scope_get(conn, root_id) or scope
+        acts = _run_scope(
+            conn,
+            scope,
+            root_scope,
+            ctx=eff_ctx,
+            now_ts=now_ts,
+            rt=rt,
+            act_map=act_map,
+            replayed_roots=replayed_roots,
+        )
+        all_actions.extend(acts)
+
+    with _state._STATE_LOCK:
+        _state._STATS["sweeps"] += 1
+        _state._STATS["actions"] += len(all_actions)
+        _state._STATS["last_sweep_ts"] = now_ts
+        _state._STATS["last_error"] = ""
+        if all_actions:
+            _state._STATS["last_actions"] = list(all_actions[-25:])
+    return all_actions

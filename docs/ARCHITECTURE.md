@@ -1,6 +1,8 @@
 # Architecture — `hermes-swarm` v24.0.0
 
 > **Canonical Baseline:** `hermes-swarm-native` · branch `v23-production-hardening` · manifest `version: "24.0.0"` (`Board API v3`, `SCHEMA_VERSION = 8`) · verified `2026-12-11`.
+>
+> **v25 work-in-progress (`v25-production-readiness`):** V25.1 plugin-only Primary fallback and V25.2 separation-of-concerns splits are implemented on the branch; `watchdog.py`/`event_hub.py`/`policies.py` are now 24/25/22-line facades over `_watchdog/`, `_hub/`, `_policies/`. Release version remains 24.0.0 until the v25 gate passes.
 
 `hermes-swarm` is a **100% plugin-only** multi-agent orchestration, verification, and mission-control system built directly atop the Hermes Agent plugin SDK and Hermes Desktop host extension APIs. It requires **zero edits to `hermes-agent` core** and maintains **zero runtime or import coupling to `antigravity-hermes-bridge`**.
 
@@ -12,7 +14,7 @@
 - **3-Tier Execution & Delegation Model:**
   - **Tier 1 — `Vision-Only Primary`:** Once a swarm scope is open (and not `/swarm suspend`ed), the host `primary` session is hook-enforced read-only (`intent_guard.py` + `hooks.py`), keeping the user-facing agent focused on goals, pushback, and human approvals.
   - **Tier 2 — `@coordinator` + `@lead` Domain Pods:** `Tier A` (direct `Primary + 2–3` persistent teammates), `Tier B` (`Primary -> @coordinator + 3–5` specialists), and `Tier C` (fractal `Primary -> @coordinator -> @lead` child scopes -> leaf teams).
-  - **Tier 3 — `25` Canonical `ROLE_PROFILES` + `primary` (`26` Roles, `104` Aliases):** Capability-confined specialists spanning orchestrators (`coordinator`, `lead`), writable builders (`coder`, `debugger`, `perf`, `refinery`, `chore`, `devops`, `designer`), architecture/planning (`architect`, `strategist`, `planner`), docs/knowledge (`documenter`, `editor`, `librarian`, `synthesizer`, `secretary`), read-only researchers (`briefer`, `researcher`, `analyst`), and independent QA judges (`verifier`, `breaker`, `critic`, `security`, `auditor` — with `blinded_review=True` on `security`/`breaker`/`critic`).
+  - **Tier 3 — `25` Canonical `ROLE_PROFILES` + `primary` (`26` Roles, `111` Aliases):** Capability-confined specialists spanning orchestrators (`coordinator`, `lead`), writable builders (`coder`, `debugger`, `perf`, `refinery`, `chore`, `devops`, `designer`), architecture/planning (`architect`, `strategist`, `planner`), docs/knowledge (`documenter`, `editor`, `librarian`, `synthesizer`, `secretary`), read-only researchers (`briefer`, `researcher`, `analyst`), and independent QA judges (`verifier`, `breaker`, `critic`, `security`, `auditor` — with `blinded_review=True` on `security`/`breaker`/`critic`).
 - **O(1) Cold-Session Dormancy:** Non-swarm conversations short-circuit in `_KNOWN_COLD_SESSIONS` (keyed by `(mono_ts, (db_mtime_ns, wal_mtime_ns), db_key)`), start zero background watchdog threads when no open explicit scope exists, incur zero middleware wrapper overhead (`CS-2`), and never touch `$HERMES_HOME` user files (`CS-1`).
 - **`0 = unlimited` Scaling:** Numeric ceilings (`max_concurrent_children`, `tree_cap`, `swarm_max_members`, `max_spawn_depth`, `max_wakes_per_member`, `max_pair_bounces`, `max_cost_usd_default`, `default_epoch_cap`, `retention_days`, `collapse_completed_threshold`) pass through `path_utils.clamp_nonneg_int(..., allow_zero_unlimited=True)` / `clamp_nonneg_float(...)`, treating `0` as uncapped while preserving unconditional DAG cycle detection even at `max_spawn_depth = 0`.
 
@@ -39,6 +41,19 @@
 
 **Largest modules:** `event_hub.py` `1,816`, `watchdog.py` `1,792`, `policies.py` `1,446`; every other Python module is `<=1,100` L. `plugin.yaml` (202 L) declares `version: "24.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `27` `config_schema` keys.
 
+#### 2.1.1 v25 work-in-progress (implemented, not released)
+
+| Area | v24 | v25 branch | Max module |
+|---|---:|---:|---:|
+| `watchdog.py` | 1,792 L monolith | 24 L facade + `_watchdog/` 1,932 L over 7 modules | 709 (`sweep.py`) |
+| `event_hub.py` | 1,816 L monolith | 25 L facade + `_hub/` 1,989 L over 5 modules | 974 (`live_stream.py`) |
+| `policies.py` | 1,446 L monolith | 22 L facade + `_policies/` 1,646 L over 6 modules | 631 (`capability.py`) |
+| Runtime Python | 67,755 L / 109 modules | 68,425 L / 127 modules | 974 (`_hub/live_stream.py`) |
+| Tests | 317 collected | 348 collected | 346 passed, 2 skipped |
+| Role aliases | documented 104 | **111** (measured; docs corrected) | — |
+
+Every Python runtime module is now `<=1,100` L. The net +670 runtime LOC is facade/scaffolding cost for the three splits; behavior and wire contracts are unchanged.
+
 **Desktop cockpit (`22` modules, `23,067` L):** `01-state` 1,383; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 403; overview `07a/07b/07c` 849/1,677/1,302; `08-board` 675; members `09a/09b/09c` 1,299/917/1,104; graph `10a/10b` 1,764/1,545; `11-panel` 1,600; `12-styles` 1,111; `13-i18n` 920; `14-index` 170. `plugin.js` is `23,067` L / `984,860` bytes with the `24.0.0` version injected from `.hermes-package.json`.
 
 **Skills, packaging & tests:** `161` L across `8` skill files; `1,214` L across `3` scripts (`install.py` 1,112, `check_tool_namespaces.py` 80, `uninstall.py` 22); `45` pytest files (`24,538` L, `317` collected tests), `surface.test.mjs` 2,172, `browser_verify.mjs` 4,533, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
@@ -60,7 +75,7 @@
 | `intent_guard.py` | 3,632 | Tokenized shell/PowerShell-encoded/Python AST inspection, `CS-1` storage isolation, scratch/worktree confinement, skill/memory protection |
 | `runtime_state.py` | 3,321 | Shared RAM locks/caches, `VERSION`, `_apply_config` hot-reload, opt-in/cold state, `LIVE_TELEMETRY`, `LIVE_ACTIVITY`, settled timers |
 | `watchdog.py` | 1,663 | Single daemon anti-stall sweeper (`S1–S5`, `10s` poll), long-tool heartbeats (`300s`), bounded nudge ladder, human-mute ceiling |
-| `policies.py` | 1,431 | `CONFIG_CHOICES` (`8`), `CONFIG_DEFAULTS` (`27`), `ROLE_PROFILES` (`25`), `ROLE_ALIASES` (`104`), capability/toolset/publish policies |
+| `policies.py` | 1,431 | `CONFIG_CHOICES` (`8`), `CONFIG_DEFAULTS` (`27`), `ROLE_PROFILES` (`25`), `ROLE_ALIASES` (`111`), capability/toolset/publish policies |
 | `event_hub.py` | 1,368 | Process-wide `EVENT_HUB` pub/sub, `LIVE_MEMBER_STREAM` (`128`-cap LRU), lock-free coalescing Desktop event bridge |
 | `store_schema.py` | 776 | `SCHEMA_VERSION = 8` (`19` base tables + `facts_fts`), `LINEAGE_SCHEMA_VERSION = 1`, idempotent column/table migrations |
 | `__init__.py` | 769 | Thin facade (`register(ctx)`), skill frontmatter parser, `300+` compatibility re-exports |

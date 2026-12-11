@@ -67,3 +67,18 @@ projection was not met and is recorded honestly in `docs/ARCHITECTURE.md §2.1`.
 - `browser_verify.mjs`: EN + AR RTL passes, `0` overflow / console / page errors.
 - `live_gateway_e2e.py`: real `uvicorn` + WS/SSE + Playwright plugin mount pass.
 - `scripts/check_tool_namespaces.py`: `9` `hive_*` vs `7` `swarm_*`, `0` collisions.
+
+## v25 addendum (branch `v25-production-readiness`, not released)
+
+The three oversized modules from v24 are now facades too:
+
+| v24 module | v25 facade | v25 subpackage |
+|---|---|---|
+| `watchdog.py` (1,792 L) | 24 L | `_watchdog/{state,discovery,sweep,nudges,retention,service}.py` — max 709 L |
+| `event_hub.py` (1,816 L) | 25 L | `_hub/{core,live_stream,sidecar,telemetry}.py` — max 974 L |
+| `policies.py` (1,446 L) | 22 L | `_policies/{profiles,aliases,config,capability}.py` — max 631 L |
+
+Measured on the v25 branch: runtime Python `68,425` L across `127` modules, largest module `974` L, every
+runtime module `<=1,100` L; `348` tests collected, `346 passed / 2 skipped`. The splits are
+facade-preserving and behavior-neutral; the `+670` L is scaffolding. `ROLE_ALIASES` is measured at `111`
+(previous docs said `104`).
