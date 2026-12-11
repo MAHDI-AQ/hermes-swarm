@@ -227,6 +227,8 @@ class RuntimeState:
     slash_opt_in_sessions: OrderedDict[str, float] = field(default_factory=OrderedDict)
     swarm_discovery_sessions: OrderedDict[str, float] = field(default_factory=OrderedDict)
     opt_out_sessions: OrderedDict[str, float] = field(default_factory=OrderedDict)
+    # Session -> 1.0 when a durable opt-out row was found, 0.0 when hydration found none.
+    opt_out_hydrated: OrderedDict[str, float] = field(default_factory=OrderedDict)
     turn_status_only_sessions: OrderedDict[str, float] = field(default_factory=OrderedDict)
     sticky_prompt_mode: OrderedDict[str, bool] = field(default_factory=OrderedDict)
     dyn_reminder_sent: OrderedDict[str, str] = field(default_factory=OrderedDict)
@@ -297,6 +299,7 @@ LIVE_ACTIVITY_LOCK, LIVE_ACTIVITY = _rt.live_activity_lock, _rt.live_activity
 _OPT_IN_LOCK, _LIVE_LLM_SESSIONS = _rt.opt_in_lock, _rt.live_llm_sessions
 _SWARM_OPT_IN_SESSIONS, _SLASH_OPT_IN_SESSIONS = _rt.swarm_opt_in_sessions, _rt.slash_opt_in_sessions
 _SWARM_DISCOVERY_SESSIONS, _OPT_OUT_SESSIONS = _rt.swarm_discovery_sessions, _rt.opt_out_sessions
+_OPT_OUT_HYDRATED = _rt.opt_out_hydrated
 _TURN_STATUS_ONLY_SESSIONS, _STICKY_PROMPT_MODE = _rt.turn_status_only_sessions, _rt.sticky_prompt_mode
 _DYN_REMINDER_SENT, _SUSPENDED_SCOPES, _BUDGET_FROZEN_SCOPES = _rt.dyn_reminder_sent, _rt.suspended_scopes, _rt.budget_frozen_scopes
 _ROLE_HINT_LOCK, _ROLE_HINT_QUEUE = _rt.role_hint_lock, _rt.role_hint_queue

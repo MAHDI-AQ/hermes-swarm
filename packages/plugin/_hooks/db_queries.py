@@ -59,13 +59,70 @@ def _is_explicit_swarm_scope(conn: Any, scope: Mapping[str, Any] | None) -> bool
     return False
 
 
-def _resolve_scope_for_session(conn: Any, session_id: str, *, prefer_owned: bool = False) -> str | None:
+def _conn_db_file(conn: Any) -> str:
+    """Best-effort path of the SQLite file backing *conn* ('' for in-memory connections)."""
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            try:
+                path = str(row[2] or "").strip()
+            except (IndexError, KeyError):
+                continue
+            if path and path != ":memory:":
+                return path
+    except Exception:
+        pass
+    return ""
+
+
+def _lineage_route_for_session(conn: Any, session_id: str) -> dict[str, Any]:
+    """Read-only lineage route (session -> scope/root/owner) used for rotated-compaction aliasing."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return {}
+    fn = getattr(_bus_mod(), "lineage_resolve", None)
+    if not callable(fn):
+        return {}
+    try:
+        route = fn(sid, base_db_path=_conn_db_file(conn) or None)
+    except TypeError:
+        try:
+            route = fn(sid)
+        except Exception:
+            return {}
+    except Exception:
+        return {}
+    return dict(route) if isinstance(route, Mapping) else {}
+
+
+def _open_scope_binding(conn: Any, scope_id: str) -> str | None:
+    """Return scope_id iff it is bound in *conn* and still open and not closed."""
+    cand = str(scope_id or "").strip()
+    if not cand:
+        return None
+    sc = _scope_get(conn, cand)
+    if not sc:
+        return None
+    if str(sc.get("state") or "") != "open" or sc.get("closed_ts"):
+        return None
+    return str(sc.get("scope_id") or cand)
+
+
+def _scope_id_direct(
+    conn: Any,
+    session_id: str,
+    *,
+    prefer_owned: bool = False,
+    open_only: bool = True,
+) -> str | None:
+    """Exact-match scope lookup (owner row, bus scope_of_session, roster child/tip) for one session id."""
     if not session_id:
         return None
+    own_filter = "AND state='open' AND closed_ts IS NULL" if open_only else ""
+    scope_filter = "AND s.state='open' AND s.closed_ts IS NULL" if open_only else ""
     if prefer_owned:
         try:
             row = conn.execute(
-                "SELECT scope_id FROM scopes WHERE owner_session=? AND state='open' "
+                f"SELECT scope_id FROM scopes WHERE owner_session=? {own_filter} "
                 "ORDER BY depth DESC, created_ts DESC LIMIT 1",
                 (session_id,),
             ).fetchone()
@@ -73,33 +130,34 @@ def _resolve_scope_for_session(conn: Any, session_id: str, *, prefer_owned: bool
                 return str(row["scope_id"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0])
         except Exception:
             pass
-    fn = getattr(_bus_mod(), "scope_of_session", None)
-    if callable(fn):
-        try:
-            scope = fn(conn, session_id)
-            if scope:
-                return str(scope)
-        except Exception:
-            pass
+    if open_only:
+        fn = getattr(_bus_mod(), "scope_of_session", None)
+        if callable(fn):
+            try:
+                scope = fn(conn, session_id)
+                if scope:
+                    return str(scope)
+            except Exception:
+                pass
     try:
         try:
             row = conn.execute(
                 "SELECT r.scope_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
                 "WHERE (r.child_session=? OR (r.tip_session_id!='' AND r.tip_session_id=?)) "
-                "AND s.state='open' AND s.closed_ts IS NULL "
+                f"{scope_filter} "
                 "ORDER BY (r.state!='retired') DESC, r.started_ts DESC LIMIT 1",
                 (session_id, session_id),
             ).fetchone()
         except Exception:
             row = conn.execute(
                 "SELECT r.scope_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-                "WHERE r.child_session=? AND s.state='open' AND s.closed_ts IS NULL ORDER BY r.started_ts DESC LIMIT 1",
+                f"WHERE r.child_session=? {scope_filter} ORDER BY r.started_ts DESC LIMIT 1",
                 (session_id,),
             ).fetchone()
         if row:
             return str(row[0])
         row = conn.execute(
-            "SELECT scope_id FROM scopes WHERE owner_session=? AND state='open' AND closed_ts IS NULL "
+            f"SELECT scope_id FROM scopes WHERE owner_session=? {own_filter} "
             "ORDER BY depth DESC, created_ts DESC LIMIT 1",
             (session_id,),
         ).fetchone()
@@ -108,6 +166,72 @@ def _resolve_scope_for_session(conn: Any, session_id: str, *, prefer_owned: bool
     except Exception:
         pass
     return None
+
+
+def _scope_id_via_route(
+    conn: Any,
+    session_id: str,
+    *,
+    prefer_owned: bool = False,
+    open_only: bool = True,
+) -> str | None:
+    """Follow the compaction alias route: in-RAM tip alias first, then durable session lineage.
+
+    A rotated compaction commits a *new* session id while the scope row keeps the old owner
+    (or roster child_session) id. Without this hop the new id resolves to no scope at all, which
+    silently opened the Primary gates and made ``hive_*`` report ``no_scope`` after compaction.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    canon = str(_tip_alias_get(sid) or "").strip()
+    if canon and canon != sid:
+        found = _scope_id_direct(conn, canon, prefer_owned=prefer_owned, open_only=open_only)
+        if found:
+            return found
+    route = _lineage_route_for_session(conn, sid)
+    if not route:
+        return None
+    for key in ("scope_id", "root_swarm_id"):
+        cand = str(route.get(key) or "").strip()
+        if not cand or cand == sid or cand == canon:
+            continue
+        if open_only:
+            live = _open_scope_binding(conn, cand)
+            if live:
+                return live
+            continue
+        if _scope_get(conn, cand):
+            return cand
+    return None
+
+
+def _resolve_scope_for_session(conn: Any, session_id: str, *, prefer_owned: bool = False) -> str | None:
+    """Resolve a session's open scope, following the rotated-compaction alias/lineage route."""
+    sid = str(session_id or "").strip()
+    if not sid or conn is None:
+        return None
+    try:
+        found = _scope_id_direct(conn, sid, prefer_owned=prefer_owned)
+        if found:
+            return found
+        return _scope_id_via_route(conn, sid, prefer_owned=prefer_owned, open_only=True)
+    except Exception:
+        return None
+
+
+def _resolve_scope_for_session_any_state(conn: Any, session_id: str) -> str | None:
+    """Resolve the last scope bound to a session in ANY state (post-close/unbound disambiguation)."""
+    sid = str(session_id or "").strip()
+    if not sid or conn is None:
+        return None
+    try:
+        found = _scope_id_direct(conn, sid, open_only=False)
+        if found:
+            return found
+        return _scope_id_via_route(conn, sid, open_only=False)
+    except Exception:
+        return None
 
 
 def _scope_get(conn: Any, scope_id: str) -> dict[str, Any] | None:

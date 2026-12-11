@@ -46,6 +46,58 @@ def _is_swarm_or_opted_in(session_id: str) -> bool:
     return _rs._resolve_swarm_coords(sid) is not None
 
 
+_PRIMARY_SCOPE_UNRESOLVED_BLOCK_MSG = (
+    "[swarm] Vision-Only Primary: this session is armed but its swarm scope could not be resolved "
+    "(a rotated compaction or restart can detach the scope binding). Mutating tools stay fail-closed so "
+    "the swarm cannot be bypassed. Re-attach with `hive_scope(action='status')`, or leave the swarm with "
+    "`hive_scope(action='close')` / `/swarm off` to restore your normal tools."
+)
+
+
+def _open_gate_conn(session_id: str) -> tuple[Any, bool]:
+    """Open the hook DB for session_id, falling back to its compaction alias when the tip is unrouted."""
+    conn, must_close = _rs._open_hook_conn(session_id)
+    if conn is None:
+        alias = str(_rs._tip_alias_get(session_id) or "").strip()
+        if alias and alias != session_id:
+            conn, must_close = _rs._open_hook_conn(alias)
+    return conn, must_close
+
+
+def _session_armed_for_gate(session_id: str) -> bool:
+    """True when the user armed this session (explicit mark or a sticky armed prompt)."""
+    sid = str(session_id or "").strip()
+    if not sid or _rs._is_opted_out_ram(sid) or _rs._is_turn_status_only(sid):
+        return False
+    if _rs._is_user_armed(sid):
+        return True
+    with _rs._OPT_IN_LOCK:
+        return bool(_rs._STICKY_PROMPT_MODE.get(sid))
+
+
+def _armed_scope_unbound(session_id: str) -> bool:
+    """Fail-closed predicate: an armed session with no scope binding at all.
+
+    A closed/cancelled/suspended scope still resolves through the any-state route, so the normal
+    post-close Primary unlock is preserved; only a genuinely unbound armed session blocks.
+    """
+    if not _session_armed_for_gate(session_id):
+        return False
+    conn, must_close = _open_gate_conn(session_id)
+    if conn is None:
+        return True
+    try:
+        if _rs._resolve_scope_for_session(conn, session_id):
+            return False
+        if _rs._resolve_scope_for_session_any_state(conn, session_id):
+            return False
+        return True
+    except Exception:
+        return True
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
 def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: bool = False) -> str:
     if not isinstance(arg_map, Mapping) or not arg_map:
         return ""
@@ -605,6 +657,10 @@ def _on_pre_tool_call(
             ):
                 return _allow_or_modify()
             if any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls):
+                # Fail closed: an armed session that cannot be bound to any scope must not mutate.
+                # Discovery-locked sessions keep their existing guidance message (same policy, older copy).
+                if not _rs._is_discovery_locked(session_id) and _armed_scope_unbound(session_id):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_SCOPE_UNRESOLVED_BLOCK_MSG)
                 return _block_pre_tool_call(session_id, coords, eff_tool, _rs._SWARM_DISCOVERY_BLOCK_MSG)
             return _allow_or_modify()
 
@@ -643,14 +699,23 @@ def _on_pre_tool_call(
         if not (saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser or any_primary_qa_shell or any_exec or any_tier3):
             return _allow_or_modify()
 
-        conn, must_close = _rs._open_hook_conn(session_id)
+        conn, must_close = _open_gate_conn(session_id)
         if conn is None:
+            if _session_armed_for_gate(session_id):
+                return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_SCOPE_UNRESOLVED_BLOCK_MSG)
             return _allow_or_modify()
         prev_tls_conn = getattr(_ACTIVE_HOOK_TLS, "conn", None)
         _ACTIVE_HOOK_TLS.conn = conn
         try:
             scope_id = _rs._resolve_scope_for_session(conn, session_id, prefer_owned=any_delegate)
             if not scope_id:
+                # Fail closed only when the armed session has no binding at all; a closed/cancelled
+                # scope still resolves through the any-state route and keeps its normal unlock.
+                if (
+                    _session_armed_for_gate(session_id)
+                    and not _rs._resolve_scope_for_session_any_state(conn, session_id)
+                ):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_SCOPE_UNRESOLVED_BLOCK_MSG)
                 return _allow_or_modify()
             scope = _rs._scope_get(conn, scope_id)
             root_id = str((scope or {}).get("root_swarm_id") or scope_id)
@@ -659,7 +724,22 @@ def _on_pre_tool_call(
                 return _allow_or_modify()
 
             member = _rs._roster_row(conn, scope_id, session_id)
-            canon_sid = str((member or {}).get("child_session") or session_id)
+            canon_sid = str((member or {}).get("child_session") or "")
+            if not canon_sid:
+                alias = str(_rs._tip_alias_get(session_id) or "").strip()
+                if alias and alias != session_id:
+                    canon_sid = alias
+            if not canon_sid:
+                # Durable compaction route: adopt the owner id only when lineage says this session is
+                # that same root owner (never grant owner status to a member or supervising session).
+                route_owner = str(
+                    (_rs._lineage_route_for_session(conn, session_id) or {}).get("root_owner_session") or ""
+                ).strip()
+                scope_owner = str((scope or {}).get("owner_session") or "").strip()
+                if route_owner and route_owner == scope_owner:
+                    canon_sid = route_owner
+            if not canon_sid:
+                canon_sid = session_id
             _rs._session_coords_set(canon_sid, root_id, scope_id)
             step = _rs._step_for_session(conn, scope_id, canon_sid)
             role_profile = str((member or {}).get("role_profile") or (step or {}).get("role_profile") or "").strip().lower()

@@ -23,6 +23,7 @@ import asyncio
 import base64
 import json
 import os
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -821,6 +822,33 @@ def test_sec07_error_envelopes_redact_secrets_and_home_paths(sec, monkeypatch, t
         assert secret not in line
 
     # Negative control: benign error text is preserved verbatim.
+    assert auth._redact_error_text("no such table: scopes") == "no such table: scopes"
+
+
+def test_sec07_redaction_survives_relocated_tempfile_tempdir(sec, monkeypatch, tmp_path):
+    """Regression: redaction must not depend on ``tempfile``'s cached temp root.
+
+    ``tempfile.gettempdir()`` caches its answer in ``tempfile.tempdir``; any earlier
+    test or plugin that leaves that cache pointing at its own directory makes
+    ``/tmp`` disappear from the sensitive-root list, so a real ``/tmp/pytest-…``
+    path leaked through an error envelope in a full-suite run while passing alone.
+    """
+    auth = sec["auth"]
+    relocated = tmp_path / "relocated-temp-root"
+    relocated.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(relocated), raising=False)
+
+    roots = auth._sensitive_text_roots()
+    assert "/tmp" in roots and "/var/tmp" in roots, roots
+    assert str(relocated) in roots, roots  # a host-relocated temp root is still honoured
+
+    leaked = "/tmp/pytest-of-runner/pytest-42/test_sec07_0/plugin-data/swarm-bus/swarm_bus.db"
+    out = auth._redact_error_text(f"disk I/O error: {leaked}")
+    assert "/tmp/pytest-of-runner" not in out, out
+    assert "<home>" in out
+    assert out.startswith("disk I/O error: "), out  # the actionable prefix survives
+
+    # Negative control: benign text with no path/credential shape is untouched.
     assert auth._redact_error_text("no such table: scopes") == "no such table: scopes"
 
 

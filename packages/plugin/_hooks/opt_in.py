@@ -71,7 +71,29 @@ _OPT_IN_LAUNCH_RE = re.compile(
     r"|\b(?:run|build|implement|fix|refactor|ship|do|solve|handle|execute|audit|review|write|make|work\s+on)\b[^.\n?!]{0,60}"
     r"\b(?:with|via|using|as)\s+(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm\b"
     r"|\bswarm\s+(?:this|it|them|the\s+(?:task|project|repo|app|codebase)|our\s+agents|a\s+team)\b"
-    r"|\b(?:hermes[- ]?)?swarm\s+(?:edition|mode)\b"
+    # COLD-05: a bare `swarm mode` is Docker/Kubernetes product vocabulary, never a request.
+    # Only the Hermes-qualified form ("hermes swarm mode" / "hermes-swarm mode") may arm.
+    r"|\bhermes[- ]?swarm\s+(?:edition|mode)\b"
+    # `swarm edition` stays a Hermes-only product label (v22 A3); no Docker/K8s product says it.
+    r"|\bswarm\s+edition\b"
+    r")",
+    re.IGNORECASE,
+)
+# COLD-05: Docker Swarm / Kubernetes "swarm mode" talk must never arm Vision-Only Primary.
+# A product-scoped `swarm` mention is blanked out before _OPT_IN_LAUNCH_RE runs, so a message
+# that both names Docker and asks for a real swarm ("Use a swarm to update docker-compose.yml")
+# still arms, while "How do I enable Docker Swarm mode?" cannot.
+_PRODUCT_SWARM_TERM_RE = re.compile(
+    r"\b(?:docker(?:\s*[- ]?\s*compose)?|k8s|kubernetes)\b",
+    re.IGNORECASE,
+)
+# A `swarm` word that is not already part of the Hermes product name (hermes-swarm).
+_BARE_SWARM_RE = re.compile(r"(?<!hermes-)(?<!hermes )\bswarm\b", re.IGNORECASE)
+_PRODUCT_SWARM_PHRASE_RE = re.compile(
+    r"(?:"
+    r"\b(?:docker(?:\s*[- ]?\s*compose)?|k8s|kubernetes)\b\s*(?:'s\s+)?(?<!hermes-)(?<!hermes )\bswarm\b"
+    r"|(?<!hermes-)(?<!hermes )\bswarm\b\s+(?:mode|clusters?|services?|nodes?|managers?|workers?|stacks?|overlay|tasks?)\b"
+    r"[^\n]{0,40}?\b(?:docker(?:\s*[- ]?\s*compose)?|k8s|kubernetes)\b"
     r")",
     re.IGNORECASE,
 )
@@ -163,6 +185,20 @@ def _is_slash_or_skill_segment(segment: str) -> bool:
     return bool(_SKILL_SWARM_INVOKED_RE.search(s))
 
 
+def _strip_product_swarm_phrases(text: str) -> str:
+    """Blank Docker/Kubernetes `swarm` mentions so product talk can never look like a launch."""
+    if not _PRODUCT_SWARM_PHRASE_RE.search(text):
+        return text
+    return _PRODUCT_SWARM_PHRASE_RE.sub(" ", text)
+
+
+def _is_product_swarm_mode_talk(text: str) -> bool:
+    """True when every bare `swarm` mention belongs to a Docker/Kubernetes product phrase (COLD-05)."""
+    if not _BARE_SWARM_RE.search(text) or not _PRODUCT_SWARM_TERM_RE.search(text):
+        return False
+    return not _BARE_SWARM_RE.search(_strip_product_swarm_phrases(text))
+
+
 def _is_opt_in_text_segment(segment: str) -> bool:
     s = str(segment or "").strip()
     if not s or _SWARM_STATUS_CMD_RE.match(s):
@@ -173,7 +209,11 @@ def _is_opt_in_text_segment(segment: str) -> bool:
         return False
     # Strip markdown code blocks/inline code so quoting `use a swarm` in prose never arms swarm.
     prose = _MARKDOWN_FENCE_OR_CODE_RE.sub(" ", s)
-    return bool(_OPT_IN_LAUNCH_RE.search(prose))
+    # COLD-05: "docker swarm", "docker-compose … swarm mode", "k8s/kubernetes swarm" are
+    # third-party product talk, not a request to launch the Hermes swarm.
+    if _is_product_swarm_mode_talk(prose):
+        return False
+    return bool(_OPT_IN_LAUNCH_RE.search(_strip_product_swarm_phrases(prose)))
 
 
 def _is_slash_or_skill_opt_in_message(text: Any) -> bool:
