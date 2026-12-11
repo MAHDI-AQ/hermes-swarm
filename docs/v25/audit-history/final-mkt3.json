@@ -1,0 +1,104 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "marketplace",
+  "commit": "a9b4024",
+  "domain": "MKT",
+  "findings": [
+    {
+      "question_id": "MKT-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "README cold-start path is exact and the documented dry run returns the documented success screen",
+      "evidence": {
+        "kind": "command",
+        "detail": "README.md:77-106 gives a complete clone -> venv -> pip install pyyaml -> dry-run -> install -> verify sequence for Windows and macOS/Linux with no author-specific path, and docs/QUICKSTART.md states the same five-minute contract. Re-running the documented dry run at a9b4024 with a fresh CPython 3.11.15 venv and a throwaway --hermes-home exited 0, printed the four would-copy targets plus the config enable line, wrote nothing (the target home did not exist afterwards), and ended with the documented 'Dry run - nothing was written' screen naming /swarm, /swarm status, /swarm pause, /swarm resume, /swarm stop, the Desktop reload instruction and the QUICKSTART walkthrough. CI run 48824999376 at a9b4024 executes the 'Install into a throwaway HERMES_HOME and verify' step successfully on windows-latest, ubuntu-latest and macos-latest. Residuals: checklist row 3 (clean-profile cold install) remains UNVERIFIED because no fresh OS profile or clean VM was used, and the under-five-minutes bound is inferred from the fast installer plus docs rather than stopwatch-tested end to end.",
+        "command": "python scripts/install.py --hermes-home <throwaway> --dry-run",
+        "output": "four would-copy targets; config would enable hermes-swarm; 'Dry run - nothing was written'; documented success screen with /swarm examples and Desktop reload; rc=0; target home absent afterwards"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "MIT licence and local-only privacy, telemetry and retention disclosures match the code",
+      "evidence": {
+        "kind": "command",
+        "detail": "LICENSE is MIT ('Copyright (c) 2026 Hermes Swarm Contributors') and packages/plugin/plugin.yaml:5 declares 'license: MIT'. PRIVACY.md states no analytics, crash reporting, telemetry or phone-home, lists every local store, the read-only state.db use and the deletion path, and its Retention section matches packages/plugin/plugin.yaml:145-149 (retention_days default 14, min 0, 0 = keep forever). A scan of runtime Python for requests/httpx/urllib/socket imports and URL literals found no off-machine endpoint: urllib.request is imported only by packages/plugin/_hooks/db_queries.py, whose sole call is the 0.5 s loopback CDP GET at packages/plugin/_hooks/db_queries.py:916 (http://127.0.0.1:<port>) used to close browser tabs a scope opened; other URL matches classify user-supplied commands for approval gating rather than making requests. Residual: PRIVACY.md does not name that loopback tab cleanup, though the 'nothing leaves the machine' claim remains accurate.",
+        "command": "grep -rnE '^(import|from) (requests|httpx|urllib|socket)' packages/plugin --include='*.py' | grep -v /tests/; grep -rnE 'https?://' packages/plugin --include='*.py' | grep -v /tests/; grep -n 'retention_days' -A3 packages/plugin/plugin.yaml",
+        "output": "no non-loopback outbound URL; db_queries.py:916 http://127.0.0.1:<port>; retention_days default 14 at plugin.yaml:145-149"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "No secrets, PII, personal home paths or internal hosts are tracked; every match is a synthetic fixture",
+      "evidence": {
+        "kind": "command",
+        "detail": "A full tracked-file scan at a9b4024 for Windows home paths returns only synthetic fixtures: C:/Users/example, C:/Users/user, C:/Users/<user> and C:\\Users\\example, plus the literal placeholders C:\\Users\\<name> and C:/Users/<user> in docs and audit evidence. No occurrence of the project owner's local account name exists outside the repository owner handle in URLs. No .env, .pem, .key, .p12, .pfx, .jks or keystore file is tracked. Token-shaped matches are truncated redaction fixtures (sk-sec...1234, sk-QWE...7890, ghp_AB...2345, AKIAIO...MPLE, ghp_ZY...DCBA) used by guard and API tests. No RFC1918 address and no non-example email address is tracked; the only addresses are example.com/test.local fixtures. The installed tree is a copy of packages/ with no extra files, and scripts/install.py excludes __pycache__ and *.pyc, so local build artifacts do not ship. Residual: checklist row 24's sentence 'the only remaining C:\\Users\\<name> strings are guard-test inputs' is imprecise because docs also carry the placeholder; cosmetic only.",
+        "command": "git grep -nIoE 'C:[\\\\/]Users[\\\\/][^\" ,)]+' -- .; git ls-files | grep -iE '\\.(env|pem|key|p12|pfx|jks|keystore)$'; git grep -nIE 'BEGIN (RSA|OPENSSH|EC|DSA|PGP) PRIVATE KEY|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}'; git grep -niI '<local-account-name>'; git grep -nIE '\\b(10\\.[0-9]{1,3}|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.)'",
+        "output": "home paths: C:/Users/example, C:/Users/user, C:/Users/<user>, C:\\Users\\example, C:\\Users\\<name> only; sensitive-file list empty; token matches truncated fixtures; account-name scan empty; RFC1918 scan empty"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "CI run 48824999376 at a9b4024 is green on all five jobs, including the three-OS matrix and host doctor",
+      "evidence": {
+        "kind": "command",
+        "detail": "GitHub Actions run 48824999376 (https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48824999376) has headSha a9b4024a93a7c332ba994478e2f93a2faaecf2ac and conclusion success: windows-latest success (843 passed, 8 skipped, 1 warning in 258.22s), ubuntu-latest success (835 passed, 16 skipped in 110.30s), macos-latest success (835 passed, 16 skipped in 180.03s), host doctor success, docs consistency success. The workflow matrix is ubuntu-latest/macos-latest/windows-latest on Python 3.11 and each test job runs the desktop bundle build, SSR surface checks, 'Install into a throwaway HERMES_HOME and verify', the full plugin suite and a registration smoke; the host-doctor job installs the real CLI, requires it, runs 'hermes plugins doctor' on the installed tree and proves a broken manifest is rejected by a negative fixture. Four artifacts are retained: ci-receipt-windows-latest-py3.11, ci-receipt-macos-latest-py3.11, ci-receipt-ubuntu-latest-py3.11 and host-doctor-receipt. The OS-07 test that failed at 8a6cfd2 is fixed at a9b4024 by comparing slash-normalized lower-cased targets, so the expectation is platform-neutral on POSIX. No platform is skipped.",
+        "command": "gh run view 48824999376 --json conclusion,headSha,jobs; gh api repos/MAHDI-AQ/hermes-swarm/actions/runs/48824999376/artifacts",
+        "output": "conclusion=success; headSha=a9b4024; 5/5 jobs success; 4 artifacts; windows 843 passed/8 skipped, ubuntu 835/16, macos 835/16"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-05",
+      "verdict": "FAIL",
+      "severity": "P3",
+      "title": "Checklist rows are now correct, but the ledger still credits FAIL artifacts and the docs name a stale CI run",
+      "evidence": {
+        "kind": "file_line",
+        "file_line": "docs/v25/audit-ledger.md:102",
+        "detail": "The checklist arithmetic and labels are now correct: 36 sequential rows, 30 PASS / 6 UNVERIFIED, and the summary prose at docs/MARKETPLACE-CHECKLIST.md:67-70 names rows 3 (clean-profile cold install), 29 (dependency/supply-chain policy), 30 (v25 dossier regeneration), 33 (marketplace listing), 34 (V25.3 platform/install matrix) and 36 (V25.5 scenario E2E), each matching its table row. Version lockstep holds (24.0.0 at packages/plugin/plugin.yaml:2, both bundled SKILL.md:4 files, packages/desktop/.hermes-package.json:4 and the plugin.js fallback at packages/desktop/plugin.js:102; CHANGELOG.md has the 24.0.0 entry). Two documentation-honesty defects remain. (1) docs/v25/audit-ledger.md:102 records MKT-05 as '**PASS_WITH_RESIDUALS** reverify6-mkt.json @5236da3 - stale-claim sweep completed in 5236da3', but docs/v25/findings/reverify6-mkt.json has status FAIL and its own summary says only 17 of 18 stale claims were closed; docs/v25/audit-ledger.md:132 likewise credits 'reverify5-mkt.json - ... stale-claim sweep completed in 290ae37' while docs/v25/findings/reverify5-mkt.json has status FAIL. (2) The CI block is two commits behind HEAD: docs/v25/audit-ledger.md:138 says '**Current:** 6217c3c ... run 48803865663 is green' and docs/v25/audit-ledger.md:23 names 6217c3c as the fix candidate, while HEAD is a9b4024 and its green run is 48824999376. The same stale run and counts propagate to README.md:15 and :209, docs/SUPPORT-MATRIX.md:4-12, :54-67, :95-96 and :125 (803/795/807 with 811 collected), and to checklist rows 7 and 15 at docs/MARKETPLACE-CHECKLIST.md:26 and :34; current figures are 843/835/835 and 847 local with 851 collected. The docs consistency job only checks version lockstep, the presence of a collected count and links, so it does not catch this.",
+        "command": "python -c \"import json;[print(f,json.load(open(f))['status']) for f in ['docs/v25/findings/reverify5-mkt.json','docs/v25/findings/reverify6-mkt.json']]\"; sed -n '23p;102p;132p;138p' docs/v25/audit-ledger.md; grep -rn '48803865663\\|811 collected' docs README.md",
+        "output": "reverify5-mkt.json FAIL; reverify6-mkt.json FAIL; ledger:102 PASS_WITH_RESIDUALS reverify6 'sweep completed in 5236da3'; ledger:132 'sweep completed in 290ae37'; ledger:138 'Current: 6217c3c ... 48803865663'; README:15 and SUPPORT-MATRIX:4-12 cite 6217c3c/48803865663 and 803/795/807/811",
+        "repro": "Compare any ledger row that labels an artifact PASS* with that artifact's top-level status field; compare every 'Current'/'Fix candidate SHA' claim with git rev-parse HEAD and gh run list --commit a9b4024."
+      },
+      "impact": "A reader of the authoritative ledger is told MKT-05 closed on evidence whose own status is FAIL, and the release docs present a two-commits-old CI run and stale counts as the current state even though a newer green run exists. No runtime, install or CI behaviour is affected, and the underlying release claim is now stronger than the docs say.",
+      "fix": "Repoint the ledger's CI block, fix-candidate row, README, SUPPORT-MATRIX and checklist rows 7/15 to a9b4024 and run 48824999376 with the actual counts (Windows 843 passed/8 skipped, macOS and Linux 835/16, local 847/4 with 851 collected). Cite only artifacts whose status is PASS, or state the reverify5/reverify6 FAIL -> 7c4cd44 sequence honestly instead of calling them PASS_WITH_RESIDUALS.",
+      "test": "Extend the docs consistency job: (a) every artifact cited in audit-ledger.md as PASS* must have top-level status PASS* in that JSON file; (b) the SHA labelled 'Current' or 'Fix candidate' must equal git rev-parse HEAD when the branch is the candidate branch; (c) counts quoted in README/SUPPORT-MATRIX must match the latest run receipt artifact.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A fresh documented-dependency venv collects 851 tests and the documented suite command is green",
+      "evidence": {
+        "kind": "command",
+        "detail": "A fresh CPython 3.11.15 venv holding exactly the CONTRIBUTING.md / .github/workflows/ci.yml 'Install Python test dependencies' set (pytest, pyyaml, fastapi, httpx, ruamel.yaml, jsonschema) collected 851 tests with zero ModuleNotFoundError and zero collection errors in 0.95s, and the documented 'pytest packages/plugin/tests -q --tb=short' run finished 847 passed, 4 skipped, 1 third-party StarletteDeprecationWarning in 242.68s on Windows. The CI jobs are genuine fresh clones and run the same command green on all three operating systems (run 48824999376: windows 843/8, ubuntu 835/16, macos 835/16). CONTRIBUTING.md documents the uv venv, test/build/install commands, the architecture and decomposition-map links, and the no-core-edit invariant; docs/ARCHITECTURE.md and docs/architecture/00-v24-decomposition-map.md exist; all relative links in the 46 tracked markdown files resolve (0 broken). Residual: the counts quoted in CONTRIBUTING-adjacent docs are stale, tracked separately under MKT-05 as a P3 docs defect.",
+        "command": "uv venv --python 3.11 <scratch>/mkt3venv; uv pip install --python <scratch>/mkt3venv/Scripts/python.exe pytest pyyaml fastapi httpx ruamel.yaml jsonschema; python -m pytest packages/plugin/tests -q --collect-only; python -m pytest packages/plugin/tests -q --tb=short",
+        "output": "851 tests collected in 0.95s, 0 errors; 847 passed, 4 skipped, 1 warning in 242.68s"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-07",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Issue/PR templates, code of conduct and security policy are present, parse and set realistic boundaries",
+      "evidence": {
+        "kind": "command",
+        "detail": "Tracked: .github/ISSUE_TEMPLATE/bug_report.yml, feature_request.yml, config.yml, .github/PULL_REQUEST_TEMPLATE.md, CODE_OF_CONDUCT.md and SECURITY.md. All three YAML forms load under yaml.safe_load and expose name/description/labels/body; config exposes blank_issues_enabled/contact_links. The PR template mirrors the test/version/no-core-edit rules and explicitly asks that 'No credentials, tokens, private keys, or personal absolute paths were added'. SECURITY.md sets supported versions (source tree 24.0.0 unpublished, v25 branch development-only, <24.0.0 unsupported), states no bounty and no guaranteed response, and documents the public minimal-issue fallback when private reporting is unavailable. GitHub GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting returns {\"enabled\":false}, matching SECURITY.md:18-24, README.md and checklist item 17. CODE_OF_CONDUCT.md supplies GitHub's abuse-reporting form and an explicit no-guaranteed-response statement. Residual: private advisory reporting is disabled (documented, with a public fallback) and there is no monitored project email address.",
+        "command": "ls .github/ISSUE_TEMPLATE .github/PULL_REQUEST_TEMPLATE.md CODE_OF_CONDUCT.md SECURITY.md; python -c \"import yaml,glob;[yaml.safe_load(open(f,encoding='utf-8')) for f in glob.glob('.github/ISSUE_TEMPLATE/*.yml')]\"; gh api repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting",
+        "output": "all six files present; three YAML forms parse; {\"enabled\":false}"
+      },
+      "confidence": "high"
+    }
+  ]
+}

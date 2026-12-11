@@ -1,0 +1,151 @@
+{
+ "audit_id": "v25-2026-12-12",
+ "auditor": "marketplace",
+ "role": "independent re-auditor (not a fix author)",
+ "commit": "f7f8d4a",
+ "commit_full": "f7f8d4a (docs head; code candidate a51475f)",
+ "branch": "v25-production-readiness",
+ "domain": "MKT",
+ "constraints": "Read-only on the worktree; only write is this file. No code edits, no installs, no git writes, no swarm tools, no model calls.",
+ "method": "Each MKT question was re-derived at f7f8d4a: docs were read at the cited line, GitHub Actions state was read live from the REST API (run and job level) for runs 48878797674, 48880169702 and 48881646026, checklist rows were parsed programmatically, test collection was re-run with a pre-existing CPython 3.11.15 venv holding the documented dependency set (bytecode/cache disabled), and a throwaway-home dry run was executed.",
+ "directed_checks": [
+  {
+   "id": "DC-1",
+   "claim": "ledger no longer credits the FAIL reverify5/6 marketplace artifacts as PASS",
+   "result": "CONFIRMED",
+   "evidence": "docs/v25/audit-ledger.md no longer cites reverify5-mkt.json or reverify6-mkt.json (grep across all tracked markdown: 0 hits). Row 102 records MKT-05 as FAIL/open and row 103 credits MKT-06 to final-mkt4.json."
+  },
+  {
+   "id": "DC-2",
+   "claim": "MKT-05 is open in the ledger with the final-mkt4 FAIL",
+   "result": "CONFIRMED",
+   "evidence": "audit-ledger.md:102 -> `open` / `**FAIL** final-mkt4.json @a51475f`."
+  },
+  {
+   "id": "DC-3",
+   "claim": "MKT-06 cites the final-mkt4 PASS",
+   "result": "CONFIRMED",
+   "evidence": "audit-ledger.md:103 -> `**PASS** final-mkt4.json @a51475f - fresh documented venv collects 957 tests, suite 953 passed / 4 skipped`."
+  },
+  {
+   "id": "DC-4",
+   "claim": "the live-lab report is linked from README, SUPPORT-MATRIX and the checklist",
+   "result": "CONFIRMED",
+   "evidence": "README.md:206, docs/SUPPORT-MATRIX.md:60, docs/MARKETPLACE-CHECKLIST.md:55 and :72 all link docs/v25/live-lab-report.md; a relative-link walk over every tracked .md resolves with 0 broken targets."
+  },
+  {
+   "id": "DC-5",
+   "claim": "the WSL2 row is Tested (live lab)",
+   "result": "CONFIRMED",
+   "evidence": "docs/SUPPORT-MATRIX.md:60 -> `| WSL2 | **Tested (live lab)** | ... install, --verify (153 files), doctor (9 tools/18 hooks) ...`; README.md:205-208 says WSL2 is covered by the live lab."
+  },
+  {
+   "id": "DC-6",
+   "claim": "the checklist summary is 32 PASS / 4 UNVERIFIED and matches its rows",
+   "result": "CONFIRMED",
+   "evidence": "Parsing all 36 numbered rows gives 32 PASS and exactly 4 UNVERIFIED (rows 3, 29, 30, 33), matching `| PASS | 32 |` / `| UNVERIFIED | 4 |` at MARKETPLACE-CHECKLIST.md:59-62."
+  },
+  {
+   "id": "DC-7",
+   "claim": "ARCHITECTURE now states 957 collected / 953 passed, not 811/807",
+   "result": "CONFIRMED",
+   "evidence": "docs/ARCHITECTURE.md:52 and :59 state `957 collected / 953 passed, 4 skipped`; 0 hits for 811 anywhere in tracked markdown. Re-running `pytest packages/plugin/tests -q --collect-only` with the documented dependency set collects exactly 957 tests."
+  }
+ ],
+ "findings": [
+  {
+   "question_id": "MKT-01",
+   "verdict": "PASS",
+   "severity": "P0",
+   "title": "README cold-start path is exact and executable, and the documented dry run succeeds without writing",
+   "evidence": {
+    "kind": "command",
+    "detail": "README.md:77-106 gives a complete clone -> venv -> pip install pyyaml -> --dry-run -> install -> --verify sequence for Windows and macOS/Linux with no author-specific path; docs/QUICKSTART.md restates the five-minute contract and is linked from README.md:61 and :242. Running the documented `python scripts/install.py --hermes-home <throwaway> --dry-run` at f7f8d4a exited 0, printed the four would-copy targets (plugin, desktop, both skills) plus the config enable line, ended with 'Dry run - nothing was written' and the follow-up steps (/swarm, /swarm status, pause/resume/stop, Desktop reload, QUICKSTART walkthrough), and created no target directory. CI run 48878797674 executes 'Install into a throwaway HERMES_HOME and verify' on all three runners (.github/workflows/ci.yml:67-73). Residuals: checklist row 3 (clean-profile cold install) remains UNVERIFIED because no fresh OS profile or clean VM was used; the exact dry-run banner is not quoted in README (the installer emits it, docs describe the same plan and next steps); the under-five-minute bound is inferred from the fast installer plus docs rather than stopwatch-tested end to end.",
+    "command": "python3 scripts/install.py --hermes-home <throwaway> --dry-run; echo rc=$?",
+    "output": "four would-copy targets; config would enable hermes-swarm; 'Dry run - nothing was written' plus /swarm next steps and QUICKSTART pointer; rc=0; target home absent afterwards"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "MKT-02",
+   "verdict": "PASS",
+   "severity": "P0",
+   "title": "MIT licence and local-only privacy, telemetry and retention disclosures match the code",
+   "evidence": {
+    "kind": "command",
+    "detail": "LICENSE is MIT ('Copyright (c) 2026 Hermes Swarm Contributors') and packages/plugin/plugin.yaml:5 declares license: MIT. PRIVACY.md:5-53 states local-first operation, no analytics/telemetry/crash reporter, every local store, the read-only state.db use, a 'What leaves the machine' section, and the deletion path; its retention text matches plugin.yaml:145-149 (retention_days default 14, 0 = keep forever, min 0). No runtime module imports requests or httpx (grep over packages/plugin excluding tests: zero hits). urllib.request appears only in packages/plugin/_hooks/db_queries.py:875-916, where _cdp_loopback_get calls http://127.0.0.1:<port>/json/version and /json/list with a 0.5 s timeout to close browser tabs a scope opened; every other http match is a classifier, approval gate or loopback regex, not an outbound request. docs/v25/live-lab-report.md's delivered game had no external references or network calls, consistent with the disclosure. Residual: PRIVACY.md does not explicitly name the loopback tab cleanup.",
+    "command": "grep -rnE '^(import|from) (requests|httpx)' packages/plugin --include='*.py' | grep -v /tests/; grep -rn 'urlopen|127.0.0.1' packages/plugin --include='*.py' | grep -v /tests/; sed -n '140,152p' packages/plugin/plugin.yaml",
+    "output": "no requests/httpx runtime use; urllib only via _cdp_loopback_get to 127.0.0.1; retention_days default 14 at plugin.yaml:145-149"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "MKT-03",
+   "verdict": "PASS",
+   "severity": "P0",
+   "title": "No secrets, PII, personal home paths or internal hosts are tracked; every match is a synthetic fixture",
+   "evidence": {
+    "kind": "command",
+    "detail": "A tracked-file scan over 350 files at f7f8d4a found no project-owner home path: a case-insensitive scan for the owner account name outside the public MAHDI-AQ organisation handle returns nothing, and the home-path matches are only synthetic values (C:/Users/example, C:/Users/user, C:/Users/<user>, C:\\Users\\<name>, and the test fixture C:\\Users\\v25probe). No .env, .pem, .key, .p12, .pfx, .jks, .log, .db or .pyc file is tracked. Token-shaped matches are truncated redaction fixtures (sk-sec...1234, sk-liv...5678, sk-QWE...7890, ghp_AB...2345, ghp_ZY...DCBA, AKIAIO...MPLE) used by guard, API and red-team tests. No non-example email address is tracked (only t@t.local, v23@test.local, 127.0.0.1@evil.example). No images/video assets are tracked. Correction to the prior artifact: final-mkt4 claimed 'no RFC1918 address ... is tracked', but packages/plugin/tests/test_v25_api_hardening.py:607-633 uses synthetic peers 10.1.2.3, 10.9.9.9 and 10.5.5.5 in replay-hardening tests; these are fixtures with no host, credential or PII value, so the verdict stands. Residual: checklist row 24 asserts that 'the only remaining C:\\Users\\<name> strings are guard-test inputs' while that sentence itself contains such a string - a self-referential cosmetic error, not a PII leak.",
+    "command": "git grep -nIi '<owner-handle>' -- . | grep -v MAHDI-AQ; git grep -nIoE 'C:[\\\\/]Users[\\\\/][^,)]+' -- . | sort -u; git ls-files | grep -iE '\\.(env|pem|key|p12|pfx|jks|keystore|log|db|pyc)$'; git grep -nIE 'sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'",
+    "output": "no owner home path; sensitive-file list empty; token matches truncated fixtures; images 0; synthetic 10.x peers only in one test file"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "MKT-04",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "CI run 48878797674 at a51475f is green on all five jobs with install, verify, doctor and tests on three OSes",
+   "evidence": {
+    "kind": "command",
+    "detail": "Live GitHub REST read: run 48878797674 has head_sha a51475f58be87fc59a22064a4e00c65b7c8d2843, status completed, conclusion success, and all five jobs completed success - windows-latest python 3.11, ubuntu-latest python 3.11, macos-latest python 3.11, host doctor ubuntu-latest, docs consistency ubuntu-latest. Four artifacts are retained: ci-receipt-windows-latest-py3.11, ci-receipt-macos-latest-py3.11, ci-receipt-ubuntu-latest-py3.11 and host-doctor-receipt. The quoted counts are self-consistent with a 957-test collection (Windows 949 passed + 8 skipped; macOS/Linux 941 passed + 16 skipped) and with the local Windows 953 passed + 4 skipped. The host-doctor job installs the real Hermes CLI, runs `hermes plugins doctor` on the installed tree and rejects a broken manifest with a negative fixture (.github/workflows/ci.yml:260-294). Residuals: the docs-head run 48881646026 at f7f8d4a was still in_progress at audit time (docs consistency already success; the Windows/macOS/Linux/host-doctor jobs were running), audit-ledger.md:101 at f7f8d4a still cited the superseded run 48803865663 @6217c3c (an uncommitted working-tree edit already repoints it to final-mkt4/48878797674), and the f7f8d4a docs-head run had not finished.",
+    "command": "GET /repos/MAHDI-AQ/hermes-swarm/actions/runs/48878797674 (+ /jobs, /artifacts)",
+    "output": "head a51475f5...; conclusion success; five jobs success; four receipts; 949/8 + 941/16 = 957 collected"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "MKT-05",
+   "verdict": "FAIL",
+   "severity": "P1",
+   "title": "Candidate SHA, CI run, counts and live-lab claims mostly agree, but README still denies the live-lab run and the ledger's docs-head/CI pairing is stale",
+   "evidence": {
+    "kind": "command",
+    "detail": "Audited against committed f7f8d4a. Fixed since final-mkt4 and verified here: (a) the checklist parses as exactly 36 sequential rows, 32 PASS / 4 UNVERIFIED (rows 3, 29, 30, 33), matching its summary table and prose; (b) MKT-05 is recorded open with the final-mkt4 FAIL (audit-ledger.md:102) and MKT-06 as PASS citing final-mkt4 (audit-ledger.md:103, 957 collected / 953 passed, confirmed by a fresh 957-test collection); (c) the live-lab report is linked from README.md:206, docs/SUPPORT-MATRIX.md:60 and docs/MARKETPLACE-CHECKLIST.md:55/:72, the WSL2 row is Tested (live lab) at SUPPORT-MATRIX.md:60, and rows 34/36 are PASS (CI + live lab) / PASS (one live software scenario); (d) ARCHITECTURE.md:52 and :59 quote 957 collected / 953 passed, and no tracked markdown mentions 811 or 807 test counts; (e) run 48878797674 at a51475f is green on all five jobs with 949/8 and 941/16, and the stale cancelled run 48878701662 / a569ae3 no longer appears in tracked docs. FAIL at this commit because contradictions remain: (1) README.md:221-223, inside the Known-limitations section that credits the live lab at :205-208, still opens 'Live multi-agent scenarios are pending' and ends 'A live model-backed P3/P5/P7 run on an isolated profile has not been executed', while docs/v25/live-lab-report.md records a model-backed coder/documenter/verifier run in an isolated hermes-lab WSL2 home (install, --verify 153 files, doctor 9 tools/18 hooks, Snake game, Chromium QA 18/19); the report never uses the P3/P5/P7 label, so the narrow sentence is unsupported either way, but the section header is false as written. (2) audit-ledger.md:23 states 'Fix candidate SHA a51475f (code) / 2b13687 (docs head; CI run 48878797674 green on all five jobs)': HEAD is f7f8d4a (one docs commit later) and run 48878797674 belongs to a51475f, not 2b13687 (the run for 2b13687 is 48880169702, green on all five jobs; f7f8d4a's run 48881646026 was still in progress at audit time with only the docs job finished). (3) audit-ledger.md:132 calls MKT-05 'fixed after the artifact' while :102 records it FAIL/open. (4) audit-ledger.md:101 credits the superseded run 48803865663 @6217c3c for MKT-04. CONCURRENT WORKING-TREE STATE: while this audit ran, an uncommitted edit rewrote README.md:221-225 to 'Live multi-agent scenarios are partially verified' naming the live lab, changed audit-ledger.md:23 to 'a51475f (code) / f7f8d4a (docs head); CI run 48878797674 at a51475f green on all five jobs', and repointed the MKT-04 row to final-mkt4/48878797674; those four residuals are therefore already addressed in the working tree but not in f7f8d4a, and ledger rows 102/132 still carry the stale 'fixing now' / 'fixed after the artifact' narrative. All defects are documentation accuracy, not code, credential, install or security problems.",
+    "command": "grep -n 'MKT-0|live-lab-report|2b13687|48878797674' docs/*.md docs/v25/audit-ledger.md; parse docs/MARKETPLACE-CHECKLIST.md rows; GET actions runs 48878797674/48880169702/48881646026",
+    "output": "checklist 32/4 exact; MKT-05 open + FAIL; MKT-06 final-mkt4 PASS 957/953; ARCHITECTURE 957/953; WSL2 Tested (live lab); live-lab links present; at f7f8d4a README:221-223 still says pending, ledger:23 docs head 2b13687 vs HEAD f7f8d4a with run/SHA mispaired, ledger:132 'fixed after the artifact' vs :102 FAIL, MKT-04 row cites 48803865663; uncommitted working tree already rewrites README:221-225, ledger:23 and the MKT-04 row"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "MKT-06",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "The documented contributor dependency set collects the suite cleanly and the suite is green on CI and locally",
+   "evidence": {
+    "kind": "command",
+    "detail": "A pre-existing CPython 3.11.15 venv holding exactly the CONTRIBUTING.md:26-33 dependency set (pytest 9.2.0, PyYAML 6.0.3, fastapi 0.133.1, httpx 0.28.1, ruamel.yaml 0.18.16, jsonschema 4.26.0) collected 957 tests with 0 collection errors in 0.65 s at f7f8d4a (PYTHONDONTWRITEBYTECODE=1, -p no:cacheprovider, no installs performed). That set is the same list CI installs (.github/workflows/ci.yml:48 and :365). The count matches the documented 957 and the CI arithmetic (Windows 949+8, macOS/Linux 941+16), and the documented suite run was recorded at 953 passed / 4 skipped; CI run 48878797674 is green on all three OSes. CONTRIBUTING.md documents the uv venv, test/build/install commands, architecture links and the no-core-edit invariant. Residual: the full 953-pass rerun was not repeated in this read-only pass (no installs permitted); it rests on the final-mkt4 measurement plus the green CI runs.",
+    "command": "PYTHONDONTWRITEBYTECODE=1 <venv>/python -m pytest packages/plugin/tests -q --collect-only -p no:cacheprovider",
+    "output": "957 tests collected in 0.65s; 0 errors; dependency versions identical to the documented/CI set"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "MKT-07",
+   "verdict": "PASS",
+   "severity": "P2",
+   "title": "Issue/PR templates, code of conduct and a truthful advisory-channel disclosure are present and parse",
+   "evidence": {
+    "kind": "command",
+    "detail": "Tracked and parsing: .github/ISSUE_TEMPLATE/bug_report.yml, feature_request.yml, config.yml (name/description/labels/body and blank_issues_enabled/contact_links), .github/PULL_REQUEST_TEMPLATE.md and CODE_OF_CONDUCT.md; yaml.safe_load succeeds on all three forms and the relative-link walk over every tracked .md reports 0 broken targets. SECURITY.md documents supported versions, no bounty, no guaranteed response and the public-issue fallback; GitHub GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting returns {\"enabled\":false} live, matching SECURITY.md and checklist item 17 (PASS (disabled, documented)). Residual: private advisory reporting stays disabled and there is no monitored project email address.",
+    "command": "yaml.safe_load over .github/ISSUE_TEMPLATE/*.yml; GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting",
+    "output": "all templates parse; PR template and CoC present; advisory endpoint returns {\"enabled\":false}"
+   },
+   "confidence": "high"
+  }
+ ],
+ "summary": "On committed f7f8d4a the directed honesty fixes are real: the ledger no longer credits the FAIL reverify5/6 marketplace packages, MKT-05 is open with the final-mkt4 FAIL, MKT-06 credits final-mkt4 PASS at 957/953, the live-lab report is linked from README/SUPPORT/checklist, WSL2 is Tested (live lab), the checklist parses as 32 PASS / 4 UNVERIFIED, and ARCHITECTURE quotes 957 collected / 953 passed (independently re-collected: 957). MKT-01/02/03/04/06/07 PASS. MKT-05 remains FAIL at this commit on documentation accuracy: README:221-223 still called live multi-agent scenarios pending, the ledger paired docs head 2b13687 with a run belonging to a51475f while HEAD is f7f8d4a, and the ledger narrative called MKT-05 fixed while its row recorded it open. While the audit ran, an uncommitted working-tree edit already fixed the README bullet, the ledger fix-candidate line and the MKT-04 run citation, so the remaining gap is committing those edits (and discarding the accidental repo-wide CRLF rewrite, which would add ~136k whitespace-only lines). No code, credential, install or PII defect was found; no FAIL artifact is presented as PASS.",
+ "counts": "6 PASS / 1 FAIL / 0 UNVERIFIED / 0 BLOCKED (7 questions)",
+ "workspace_state": "The worktree was already dirty at audit start and kept changing during it: a repo-wide CRLF rewrite made 223 tracked files show as modified (git diff --ignore-all-space shows them content-identical to f7f8d4a), and uncommitted content edits landed in README.md (Known-limitations live-lab bullet) and docs/v25/audit-ledger.md (GIT-02, OS-07, MKT-04 rows and the fix-candidate line) while this audit ran. All verdicts above are against committed f7f8d4a; the only file this audit wrote is docs/v25/findings/final-mkt5.json. Committing the current tree as-is would produce a ~136k-line whitespace diff, so the CRLF sweep should be reverted or normalised separately before any commit."
+}

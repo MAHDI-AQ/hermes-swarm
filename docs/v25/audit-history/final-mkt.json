@@ -1,0 +1,108 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "marketplace",
+  "commit": "7c4cd44",
+  "domain": "MKT",
+  "findings": [
+    {
+      "question_id": "MKT-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "README cold-start path is exact, self-contained and returns the documented next-step screen",
+      "evidence": {
+        "kind": "command",
+        "detail": "Code candidate 6217c3c, docs head 7c4cd44. README.md:77-133 gives a complete clone -> venv -> pip install pyyaml -> install -> verify path per OS with no author-specific path; docs/QUICKSTART.md:1-30 states the same five-minute contract and success state. Running the documented installer command with a fresh Py3.11 venv and a throwaway home returned rc 0 and printed the 'Dry run - nothing was written. On a real run, next:' screen with the /swarm examples and the Desktop reload instruction. CI run 48803865663 at 6217c3c ran 'Install into a throwaway HERMES_HOME and verify' successfully in the windows, ubuntu and macos jobs, and 4 install/doctor receipts are retained. Residual: no clean OS profile / non-admin Windows account was used (docs/MARKETPLACE-CHECKLIST.md:22 item 3 remains UNVERIFIED) and the under-five-minutes bound is inferred from the 1-2 s installer plus docs, not stopwatch-tested end to end.",
+        "command": "C:/tmp/mktfresh/Scripts/python.exe scripts/install.py --hermes-home C:/tmp/mkt-home --dry-run",
+        "output": "files: would copy plugin/desktop/both skills; config: would enable hermes-swarm; 'Dry run - nothing was written'; rc=0"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "MIT licence and local-only privacy, telemetry and retention disclosures match the code",
+      "evidence": {
+        "kind": "command",
+        "detail": "LICENSE is MIT ('Copyright (c) 2026 Hermes Swarm Contributors') and packages/plugin/plugin.yaml:5 declares 'license: MIT'. README.md:230-235 and PRIVACY.md state no analytics, crash reporting, phone-home or plugin-originated network traffic; PRIVACY.md lists every local store, the read-only state.db use and the deletion path. packages/plugin/plugin.yaml:145 sets retention_days default 14, matching PRIVACY.md's stated default and '0 = forever'. A scan of runtime Python found no off-machine endpoint: the only outbound code is the 0.5 s loopback CDP call at packages/plugin/_hooks/db_queries.py:916 (http://127.0.0.1:<port>) used to close browser tabs a scope opened. Residual: PRIVACY.md does not name that loopback tab cleanup, though the 'nothing leaves the machine' claim remains accurate.",
+        "command": "grep -rnE '(requests\\.|httpx\\.|urlopen|socket\\.socket|https?://)' packages/plugin --include='*.py' | grep -v /tests/; grep -n 'retention_days' packages/plugin/plugin.yaml",
+        "output": "no non-loopback URL; db_queries.py:916 http://127.0.0.1:<port>; retention_days default 14 (plugin.yaml:145)"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-03",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "A tracked audit-evidence file embeds a real user-home path, contradicting the PII-free claim",
+      "evidence": {
+        "kind": "command",
+        "detail": "The secret scan is clean: no .env/.pem/.key/.p12 file is tracked, no live credential shape exists (the six matches are truncated test fixtures such as sk-sec...1234 and ghp_AB...2345), and no PNG/JPG/WebP/MP4 asset is tracked. The PII scan is not clean once the audit kit itself is included: docs/v25/findings/reverify5-mkt.json:18 and :84 embed the auditor's real Windows home path (username plus a probe directory). That directory is tracked at 5236da3/7c4cd44 and is not shipped by install.py, but docs/MARKETPLACE-CHECKLIST.md:43 claims 'Docs, packaging and installed files contain no personal home path', which is false as written. Residual severity: the bank rates MKT-03 P0 for secrets/PII worst case; measured exposure is one local username/path with no credential or end-user data, so this is recorded P2 rather than a release blocker.",
+        "command": "git grep -lI 'C:/Users/' -- docs/v25/findings; git grep -nIoE 'C:[\\\\/]Users[\\\\/][^\\\" ,)]+' -- docs/v25/findings",
+        "output": "1 file; docs/v25/findings/reverify5-mkt.json:18 and :84 -> C:/Users/<redacted>/rv5-verify",
+        "repro": "git grep -nIoE 'C:[\\\\/]Users[\\\\/][^\\\" ,)]+' -- docs/v25/findings => reverify5-mkt.json:18,84 C:/Users/<name>/rv5-verify"
+      },
+      "impact": "A public checkout discloses the maintainer's local username and probe directory, and the marketplace checklist's PII-free statement is untrue. No credential, token, email, hostname or end-user data is exposed, and the installed plugin does not carry docs/v25.",
+      "fix": "Replace the absolute probe path with a placeholder (<home>/rv5-verify) in tracked verification evidence, or exclude docs/v25/findings from the published tree, and include that directory in the recurring PII scan.",
+      "test": "git grep -nIoE 'C:[\\\\/]Users[\\\\/][^\\\" ,)]+' -- docs packages scripts README.md CONTRIBUTING.md must return only synthetic fixtures (C:/Users/example, C:/Users/user).",
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "CI run 48803865663 is green on the 3-OS matrix, install/verify, tests and the host doctor gate",
+      "evidence": {
+        "kind": "command",
+        "detail": "gh run view 48803865663 -> headSha 6217c3c613cc608acc95e521e1570e26b5f93a48, status completed, conclusion success. All five jobs succeeded: windows-latest (803 passed, 8 skipped in 264.33s), ubuntu-latest (795 passed, 16 skipped in 100.48s), macos-latest (795 passed, 16 skipped in 175.19s), host doctor ubuntu-latest, and docs consistency ubuntu-latest. The test job's steps include desktop build, SSR checks, 'Install into a throwaway HERMES_HOME and verify', the full suite and a registration smoke; the host-doctor job installs the real CLI (no silent fallback), runs 'hermes plugins doctor (installed tree)' and proves a broken manifest is rejected. Four artifacts are retained: ci-receipt-windows, ci-receipt-ubuntu, ci-receipt-macos and host-doctor-receipt. Residual: the host-doctor job runs on ubuntu only, so doctor itself is not executed on Windows/macOS even though install, verify and the suite are.",
+        "command": "gh run view 48803865663 --json headSha,status,conclusion,jobs; gh api repos/MAHDI-AQ/hermes-swarm/actions/runs/48803865663/artifacts",
+        "output": "conclusion=success; 5/5 jobs success; counts 803/8 (win), 795/16 (linux), 795/16 (macos); artifacts=4 (3 ci receipts + host-doctor receipt)"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-05",
+      "verdict": "FAIL",
+      "severity": "P3",
+      "title": "Release docs still mislabel remaining rows and overclaim a completed stale-claim sweep",
+      "evidence": {
+        "kind": "file_line",
+        "file_line": "docs/MARKETPLACE-CHECKLIST.md:65-69",
+        "detail": "At HEAD 7c4cd44 the summary table is arithmetically correct (30 PASS / 6 UNVERIFIED / 36 rows, matching the 36 row statuses), and SHA/run/count claims agree across README.md:15,206-209, docs/SUPPORT-MATRIX.md:9-12, docs/MARKETPLACE-CHECKLIST.md:26,34 and docs/v25/audit-ledger.md:23,138. Version lockstep holds: plugin.yaml:2, both SKILL.md files and packages/desktop/.hermes-package.json all say 24.0.0, plugin.js carries the 24.0.0 fallback, and CHANGELOG.md has the 24.0.0 entry. But the summary prose names the wrong remaining rows: row 33 is 'Marketplace listing' (prose calls it scenario E2E), row 34 is 'V25.3 platform/install matrix' (prose calls it live gateway E2E) and row 36 is 'V25.5 scenario E2E' (prose calls it real Desktop app mount). docs/v25/audit-ledger.md:102 cites reverify6-mkt.json as PASS_WITH_RESIDUALS with 'stale-claim sweep completed in 5236da3', while that artifact's own status is FAIL at 5236da3 (it records MC-61-SUMMARY FAIL and the two ledger CI FAILs); :132 still credits reverify5-mkt.json with a sweep completed in 290ae37. Primary product/CI/support claims are right, so impact is documentation polish (P3) rather than a functional defect.",
+        "command": "sed -n '50,69p' docs/MARKETPLACE-CHECKLIST.md; python -c \"import json;print(json.load(open('docs/v25/findings/reverify6-mkt.json'))['status'])\"; sed -n '102p;132p' docs/v25/audit-ledger.md",
+        "output": "rows: 33 Marketplace listing, 34 V25.3 platform/install matrix, 36 V25.5 scenario E2E; summary: 30 PASS / 6 UNVERIFIED; reverify6-mkt status=FAIL (5236da3); ledger:102 PASS_WITH_RESIDUALS reverify6-mkt 'sweep completed in 5236da3'; ledger:132 'sweep completed in 290ae37'",
+        "repro": "Read docs/MARKETPLACE-CHECKLIST.md:52-55 and :65-69 together: the numbered prose names do not match rows 33/34/36. Read docs/v25/findings/reverify6-mkt.json status ('FAIL') against docs/v25/audit-ledger.md:102, which cites it as PASS_WITH_RESIDUALS and says the sweep completed at the same SHA."
+      },
+      "impact": "A reader of the authoritative ledger is told MKT-05 closed on evidence whose own status is FAIL, and the checklist's remaining-work sentence points at the wrong items. No runtime, install or CI behaviour is affected.",
+      "fix": "Relabel rows 33/34/36 in the checklist summary prose, cite the 7c4cd44 correction (not 5236da3/290ae37) in ledger rows 102 and 132, and state the reverify6 FAIL -> 7c4cd44 fix sequence honestly.",
+      "test": "Docs consistency check that parses the numbered checklist rows and asserts every row id named in the summary prose has the same title, and that a ledger row citing a verification artifact does not claim PASS when the artifact's status is FAIL.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Documented contributor setup collects the full suite in a fresh venv with the stated dependency set",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fresh uv venv at CPython 3.11.15 with exactly the CONTRIBUTING.md:31 / CI set (pytest, pyyaml, fastapi, httpx, ruamel.yaml, jsonschema) collected 811 tests with zero ModuleNotFoundError and zero collection errors. CONTRIBUTING.md documents the uv setup, test/build/install commands, architecture and decomposition-map links, and the no-core-edit invariant; docs/ARCHITECTURE.md and docs/architecture/00-v24-decomposition-map.md exist and all relative links in the 46 tracked markdown files resolve (0 broken). Residual: reverify5-mkt.json notes one guard test (test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay) is path-sensitive when the checkout sits under %TEMP%; this is test reproducibility, not a missing dependency.",
+        "command": "uv venv --python 3.11 <tmp>; uv pip install --python <tmp>/Scripts/python.exe pytest pyyaml fastapi httpx ruamel.yaml jsonschema; <tmp>/Scripts/python.exe -m pytest packages/plugin/tests -q --collect-only",
+        "output": "811 tests collected in 0.86s; 0 errors; Python 3.11.15"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "MKT-07",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Issue/PR templates, code of conduct and security policy are present, parse and set realistic boundaries",
+      "evidence": {
+        "kind": "command",
+        "detail": "Tracked: .github/ISSUE_TEMPLATE/bug_report.yml, feature_request.yml, config.yml, .github/PULL_REQUEST_TEMPLATE.md and CODE_OF_CONDUCT.md. The three YAML forms load under safe_load and require version, environment, command and evidence; the PR template mirrors the test/version/no-core-edit rules and asks for personal paths to be excluded. SECURITY.md documents supported versions (source tree 24.0.0, unpublished), in/out-of-scope, best-effort/no-bounty handling, and the fallback when private reporting is unavailable. GitHub GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting returns {\"enabled\":false}, matching SECURITY.md:18-24, README.md:211-213 and checklist item 17. CODE_OF_CONDUCT.md supplies a real GitHub abuse-report path and an explicit no-guaranteed-response statement. Residual: private advisory reporting is disabled (documented, with a public minimal-issue fallback), and there is no monitored project email address.",
+        "command": "ls .github/ISSUE_TEMPLATE .github/PULL_REQUEST_TEMPLATE.md CODE_OF_CONDUCT.md SECURITY.md; python -c \"import yaml;yaml.safe_load(open('.github/ISSUE_TEMPLATE/bug_report.yml'))\"; gh api repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting",
+        "output": "bug_report.yml, feature_request.yml, config.yml, PULL_REQUEST_TEMPLATE.md, CODE_OF_CONDUCT.md, SECURITY.md all present; YAML parses; {\"enabled\":false}"
+      },
+      "confidence": "high"
+    }
+  ]
+}

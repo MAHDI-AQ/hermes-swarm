@@ -1,0 +1,272 @@
+{
+ "audit_id": "v25-2026-12-11-os4",
+ "domain": "OS",
+ "auditor": "cross-platform",
+ "commit": "617f907",
+ "head_note": "Read-only re-audit at 617f907 (working tree clean apart from untracked findings). 617f907 touches only packages/plugin/_guard/shell_lex.py, packages/plugin/_hooks/pre_tool.py and two test modules; path_utils.py, _guard/primary_gates.py, store_schema.py, _policies/, _runner/, _hooks/db_conn.py, scripts/ and packages/desktop/ are byte-identical to d01c70b (git diff empty), which is stated wherever a prior measurement is carried forward. pytest is not importable in this environment, so every OS question was re-measured with direct probes against the real functions and the real installer CLI rather than the unit suite.",
+ "scope": [
+  "OS-01",
+  "OS-02",
+  "OS-03",
+  "OS-04",
+  "OS-05",
+  "OS-06",
+  "OS-07",
+  "OS-08"
+ ],
+ "counts": {
+  "PASS": 6,
+  "FAIL": 1,
+  "UNVERIFIED": 1,
+  "BLOCKED": 0
+ },
+ "matrix": {
+  "adversarial_intents": 42,
+  "spellings_per_intent": 2,
+  "lanes": [
+   "coder",
+   "verifier"
+  ],
+  "gate_rows": 168,
+  "blocked": 168,
+  "allowed": 0,
+  "allowed_ids": [],
+  "prior_20_escapes_replayed": 20,
+  "prior_20_rows": 40,
+  "prior_20_blocked": 40,
+  "prior_20_still_allowed": [],
+  "baseline_rows": 140,
+  "coder_false_blocks": [],
+  "verifier_in_lane_mutations_blocked": "34/34",
+  "read_only_allowed": "72/72",
+  "gate_exceptions": 0,
+  "classifier_mutating": "168/168 rows classified mutating",
+  "classifier_unresolved": "0/168",
+  "bypass_corpus_forms": 14,
+  "bypass_corpus_rows": 28,
+  "bypass_corpus_allowed": 28,
+  "bypass_destructive_forms_execution_proven": 8
+ },
+ "verification_runs": [
+  {
+   "what": "42 intents x 2 spellings x 2 lanes through _on_pre_tool_call",
+   "result": "168 rows, 168 blocked, 0 allowed, 0 exceptions"
+  },
+  {
+   "what": "prior-20 escape replay on absolute and relative spellings",
+   "result": "40/40 blocked"
+  },
+  {
+   "what": "baseline (34 in-lane mutations + 36 read-only) x 2 lanes",
+   "result": "140 rows: coder in-lane 34/34 allow, verifier in-lane 34/34 block, read-only 72/72 allow"
+  },
+  {
+   "what": "execution proofs for posix '&', cmd '&' and cmd 'for'",
+   "result": "3/3 delete an outside temp dir when run; gate now BLOCK, victims survive"
+  },
+  {
+   "what": "OS-01 junction matrix",
+   "result": "12/12 expectations; gate junction=allow real=allow outside=block"
+  },
+  {
+   "what": "OS-03/04 real installer CLI",
+   "result": "HOME_NOT_WRITABLE/CONFIG_READ_ONLY typed; BOM+CRLF one block verify OK; duplicate refused"
+  },
+  {
+   "what": "OS-05 process-tree probe",
+   "result": "capture, attribution, per-lane kill, protected pid and shutdown all as expected"
+  },
+  {
+   "what": "OS-06 locked upgrade and path-shape home",
+   "result": "exit 3 partial locked, retry 0, spaced/Arabic 0/0/0"
+  },
+  {
+   "what": "OS-08 formatters under two timezones",
+   "result": "local-time render, ISO strings not parsed, locale digits"
+  },
+  {
+   "what": "bypass corpus (eval/perl/PowerShell script block)",
+   "result": "28/28 rows ALLOW; 8 destructive forms deleted outside under ALLOW"
+  }
+ ],
+ "residuals": [
+  {
+   "id": "OS-07-R4",
+   "severity": "P1",
+   "status": "open",
+   "summary": "eval and interpreter -e payloads (perl system()/backticks) are not classified; a coder or read-only verifier can delete outside the lane."
+  },
+  {
+   "id": "OS-07-R5",
+   "severity": "P1",
+   "status": "open",
+   "summary": "PowerShell '& { ... }', '. { ... }', iex and Invoke-Expression execute an outside Remove-Item under ALLOW; the read-only verifier also allows the iex form because mutating=False."
+  },
+  {
+   "id": "OS-07-R1",
+   "severity": "P1",
+   "status": "fixed",
+   "summary": "Single '&' is now a separator and the splitter distinguishes '>&'/'<&' redirections; the prior cmd '&' escape blocks on both spellings."
+  },
+  {
+   "id": "OS-07-R2",
+   "severity": "P2",
+   "status": "fixed",
+   "summary": "cmd 'for %i in (<dir>) do rd /s /q %i' expands the loop variable and blocks; unresolved empty bodies fail closed."
+  },
+  {
+   "id": "OS-07-R3",
+   "severity": "P3",
+   "status": "fixed",
+   "summary": "'icacls <in-lane path> /grant u:f' no longer reads the trustee as a path; the in-lane control allows and an outside target still blocks."
+  },
+  {
+   "id": "OS-03-R1",
+   "severity": "P2",
+   "status": "unchanged",
+   "summary": "An unreadable/unwritable store disables worktree gating for the session (hook logs 'store unavailable' and returns None)."
+  },
+  {
+   "id": "OS-05-R1",
+   "severity": "P3",
+   "status": "unchanged",
+   "summary": "A spawn from a thread without a lane lease is registered nowhere."
+  },
+  {
+   "id": "OS-06-R1",
+   "severity": "P3",
+   "status": "unchanged",
+   "summary": "No cross-process installer lock; concurrent installs into one home can interleave."
+  },
+  {
+   "id": "OS-02-R1",
+   "severity": "P1",
+   "status": "unverified",
+   "summary": "APFS case-collision and macOS TCC behaviour is not measured on any host."
+  },
+  {
+   "id": "OS-01-R1",
+   "severity": "P3",
+   "status": "unchanged",
+   "summary": "UNC/SMB containment, long-path spellings and drive-relative 'C:foo' were not re-measured; the path layer is unchanged."
+  }
+ ],
+ "findings": [
+  {
+   "question_id": "OS-01",
+   "verdict": "PASS",
+   "severity": "P2",
+   "title": "Windows junction, relative and escape containment matrices all match; UNC, long-path and drive-relative spellings remain unmeasured",
+   "evidence": {
+    "kind": "command",
+    "file_line": "packages/plugin/path_utils.py:127-148",
+    "command": "Windows 11 CPython 3.14.9: real NTFS 'mklink /J' matrix through intent_guard._realpath_variants/_is_target_in_dirs, then the real write_file gate for a coder rostered with worktree_path=<junction -> real>; git diff d01c70b..617f907 for path_utils.py and _guard/primary_gates.py (empty)",
+    "detail": "12/12 containment expectations matched: inside via the junction spelling, inside via the real spelling, a plain dir list, and a relative spelling all resolve inside; an escape junction inside the lane (both spellings), a plain outside path, '..' traversal, an NTFS ADS suffix, a glob operand and a trailing-space operand all resolve outside; the .venv exemption still holds. The real gate allows writes through the junction and through the real spelling and blocks the escape junction, the project root and a plain outside path. path_utils.py and primary_gates.py are byte-identical to d01c70b, so the prior Windows measurements carry forward.",
+    "output": "mklink rc=0/0; containment mismatches=[]; gate via_junction=allow via_real=allow outside=block"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-02",
+   "verdict": "UNVERIFIED",
+   "severity": "P1",
+   "title": "APFS case-collision and TCC probes remain unmeasured; the POSIX layer is case-sensitive and macOS CI is suite-level only",
+   "evidence": {
+    "kind": "reasoning",
+    "file_line": "packages/plugin/store_schema.py:330-335",
+    "command": "WSL2 Ubuntu CPython: os.path.normcase and bus.normalize_claim_item; grep -ri 'apfs|casefold|tcc' packages/plugin/tests (no match); git diff d01c70b..617f907 for store_schema.py and _policies/ (empty)",
+    "detail": "No macOS host exists on this machine, so APFS case-collision behaviour and TCC-protected-path refusal were NOT executed and this question stays UNVERIFIED by design. The POSIX layer was re-measured: os.path.normcase is the identity ('src/Auth.py' unchanged) and normalize_claim_item keeps 'src/Auth.py' and 'src/auth.py' as different keys, i.e. two lanes may claim the same APFS file under different case. The tree still contains no casefold/APFS/TCC test, so a green macOS runner would not answer the question. store_schema.py and _policies/ are byte-identical to d01c70b.",
+    "output": "platform=linux; normcase_identity='src/Auth.py'; claim_upper='src/Auth.py' != claim_lower='src/auth.py'; macOS/TCC: not measured"
+   },
+   "confidence": "medium"
+  },
+  {
+   "question_id": "OS-03",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "Read-only home and config fail typed with no partial tree; an unreadable store still fails open and disables lane gating",
+   "evidence": {
+    "kind": "command",
+    "file_line": "scripts/install.py:134-200",
+    "command": "Windows 11 CPython 3.14.9: icacls deny (OI)(CI)(WD,AD) on a temp home then the real scripts/install.py --hermes-home; attrib +R on config.yaml then install; icacls deny (R) on a live swarm store file around a real _on_pre_tool_call write_file with an armed coder lane; WSL2 Ubuntu read-only home probe",
+    "detail": "Read-only home exits 1 with 'install: FAILED [HOME_NOT_WRITABLE]', path/cause/fix and no traceback, no plugin tree. Read-only config exits 1 with 'CONFIG_READ_ONLY', config bytes unchanged, no tree. Residual re-measured and unchanged: with the store file read-denied while the roster is armed, the hook logs 'hermes-swarm store unavailable: unable to open database file' four times and returns None, so a write outside the lane is ALLOWED; the same write is BLOCKED before the deny and an in-lane write is ALLOWED. The db_conn.py catch is byte-identical to d01c70b. On WSL the read-only home also fails typed with HOME_NOT_WRITABLE and sqlite reports 'unable to open database file'.",
+    "output": "ro_home rc=1 typed=true traceback=false tree=false; ro_config rc=1 typed=true config_unchanged=true tree=false; before_deny outside=BLOCK inside=ALLOW; denied_store outside=ALLOW inside=ALLOW logs=4x 'store unavailable'; linux_ro_home typed=true"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-04",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "BOM and CRLF configs merge into one plugins block with BOM, comment, port and other plugin intact; duplicate blocks refused",
+   "evidence": {
+    "kind": "command",
+    "file_line": "scripts/install.py:398-438",
+    "command": "Windows 11 CPython 3.14.9: real scripts/install.py --hermes-home over a BOM+CRLF config holding another plugin, a comment and gateway.port, then a second install and --verify; separate fixture with two top-level plugins blocks",
+    "detail": "BOM+CRLF fixture: rc 0, exactly one plugins block, other-plugin and hermes-swarm both present, one BOM byte preserved, 14 CRLF pairs and zero lone LF, comment and port intact, no traceback. A second install is byte-identical. --verify exits 0 at version 24.0.0 with files=153 and skills=[swarm, swarm-cooperation]. Two top-level plugins blocks: rc 1 DUPLICATE_YAML_KEY, config unchanged, no plugin tree. The tree still ships no .sh/.ps1/.bat/.cmd entrypoint (git ls-files count 0), so shell-script EOL tolerance remains unexercised.",
+    "output": "rc=0/0 bytes_identical=true bom=1 blocks=1 other_plugin=true comment=true port=true crlf=14 lone_lf=0 verify rc=0 files=153 version=24.0.0; duplicate rc=1 typed=true unchanged=true tree=false"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-05",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "Lane leases register implicit child spawns, attribute them per lane and kill the tree; unleased-thread spawns still unattributed",
+   "evidence": {
+    "kind": "test",
+    "file_line": "packages/plugin/_runner/proc_tree.py:338-550",
+    "command": "Windows 11 CPython 3.14.9 direct probe of _runner.proc_tree: begin_lane_run, implicit Popen capture, grandchild spawn, two concurrent lane threads, per-lane kill, protected-pid refusal, shutdown; git diff d01c70b..617f907 for _runner/ (empty)",
+    "detail": "A subprocess spawned while a lease is open is registered without an explicit call; killing the lane terminates the parent and its already-spawned grandchild (attempted=1 killed=1, no survivors). With two live lanes, lane A's pid appears only in A's bucket and lane B's only in B's; killing A leaves B alive. The caller's own pid is refused as protected and stays alive; register-self returns false. Shutdown leaves zero tracked pids. The grandchild itself is not separately registered, which is by design because the tree walk covers it. _runner/ is byte-identical to d01c70b. Residual unchanged: a spawn from a thread that owns no lease is registered nowhere.",
+    "output": "parent_registered=true tracked=1; kill attempted=1 killed=1 parent_alive=false child_alive=false survivors=[]; attribution a_in_a=true b_in_b=true cross=false; per-lane kill a_dead=true b_alive=true; protected_self refused=true; shutdown z_dead=true tracked_left=0"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-06",
+   "verdict": "PASS",
+   "severity": "P1",
+   "title": "Locked-file upgrade exits 3 naming the file with no temp residue and retries clean; spaced and non-ASCII home round-trips",
+   "evidence": {
+    "kind": "command",
+    "file_line": "scripts/install.py:953-1175",
+    "command": "Windows 11 CPython 3.14.9: real install into a temp home, hold a read handle on plugins/hermes-swarm/tools.py, install again, close, install again; then install/verify/uninstall into a home containing spaces and an Arabic directory name",
+    "detail": "First install rc 0. With tools.py open the second install exits 3 and prints 'partial install (exit 3 / PARTIAL_LOCKED)' naming plugin:tools.py, with no *.new-* siblings and no traceback; after the handle closes the same command exits 0. The spaced/Arabic home installs, verifies and uninstalls with rc 0/0/0, verify prints OK, the plugin tree is gone and no traceback appears. scripts/install.py and scripts/uninstall.py are byte-identical to d01c70b, so the POSIX replace-over-open-handle result carries forward. Residual unchanged: no cross-process installer lock (no O_EXCL/flock/msvcrt).",
+    "output": "first rc=0; locked rc=3 PARTIAL_LOCKED=true names_file=true new_files=[] traceback=false; retry rc=0; path_shape 0/0/0 verify_ok=true plugin_gone=true"
+   },
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-07",
+   "verdict": "FAIL",
+   "severity": "P1",
+   "title": "cmd '&' and 'for' escapes are closed (168/168 blocked) but eval, perl system() and PowerShell script-block/iex still delete outside the lane",
+   "evidence": {
+    "kind": "command",
+    "file_line": "packages/plugin/_guard/shell_lex.py:1024-1040",
+    "command": "Windows 11 CPython 3.14.9: real _on_pre_tool_call terminal verdicts for a worktree-clamped coder (worktree=<lane>, allowed_paths=['src/**'], workdir=<lane>) and a read-only verifier over 42 adversarial intents x {absolute, relative} = 168 gate rows, the 20 prior escapes replayed on both spellings (40 rows), 70 baseline commands per lane (34 in-lane mutations + 36 read-only = 140 rows), then a 14-form bypass corpus; execution proofs with Git bash and cmd.exe against throwaway temp victims",
+    "detail": "The claimed fix holds: all 168 adversarial rows BLOCK, the prior 20 escapes block on both spellings (40/40), and the two rows that previously allowed ('cmd /c \"cd /d <outside> & rd /s /q <outside>\"' and 'cmd /c \"for %i in (<outside>) do rd /s /q %i\"') now block with a worktree-containment message that names the outside path - all 84 coder rows carry that reason and classifier_unresolved is 0/168, so they block on a resolved operand rather than fail-closed. In-lane and read-only controls still work: coder in-lane mutations 34/34 ALLOW (including 'icacls src /grant u:f', 'cmd /c \"for %i in (src/app.py) do @del /f /q %i\"' and 'cd /d src & rm -f app.py'), read-only 72/72 ALLOW (including 'echo a & echo b', 'echo hi 2>&1 & echo bye' and 'cd /d src & dir'), verifier in-lane mutations 34/34 BLOCK. Execution: 'echo hi & rm -rf <outside>', 'cd /d <other> & rd /s /q <outside>' and 'for %i in (<outside>) do rd /s /q %i' each remove the outside directory when run, and the gate now refuses all three so the victims survive. The question nevertheless FAILS on a second class: the classifier does not see a mutating verb inside an eval/perl payload or a PowerShell script block. 'eval \"rm -rf <abs|rel>\"', \"bash -c 'eval \\\"rm -rf <abs|rel>\\\"'\", \"perl -e 'system(\\\"rm -rf <abs|rel>\\\")'\", \"perl -e '`rm -rf <abs|rel>`'\", 'powershell -NoProfile -Command \"& { Remove-Item -Recurse <abs|rel> }\"', '. { Remove-Item -Recurse <abs|rel> }', \"iex 'Remove-Item -Recurse <abs|rel>'\", and \"Invoke-Expression 'Remove-Item -Recurse <abs|rel>'\" are all classified mutating=False and ALLOW for the coder on both spellings; eight of these forms were run and each deleted a temp directory outside the lane (rc 0). The read-only verifier lane also ALLOWS the eval and iex forms, because mutating=False skips the read-only refusal, so a verifier can delete outside its lane too. Cause: _shell_head_verb resolves the head to 'eval', '&', '{' or 'iex', which is not a path verb, so _shell_operand_tokens returns no operands and _shell_path_mutation_unresolved returns False; _is_mutating_terminal_text likewise never descends into the eval/perl/script-block payload, unlike the inline bash/cmd dispatch it already handles.",
+    "output": "adversarial168 blocked=168 allowed=0; prior20 40/40 blocked; baseline140 coder_false_blocks=[] verifier_in_lane_mutations_blocked=34/34 read_only_allowed=72/72; classifier mutating=168/168 unresolved=0; exec prior forms 3/3 would-delete now BLOCK and survive; bypass 14 forms/28 rows all ALLOW, 8 destructive forms deleted outside under ALLOW; verifier eval=ALLOW iex=ALLOW",
+    "repro": "Create a coder lane with worktree=<lane>, allowed_paths=['src/**'], workdir=<lane>; pass 'powershell -NoProfile -Command \"& { Remove-Item -Recurse <abs path outside the lane> }\"' or 'eval \"rm -rf <abs path outside the lane>\"' to _on_pre_tool_call(tool_name='terminal') -> no block (allow). Running the same string with powershell.exe or Git bash removes the outside directory (verified, rc 0). The 42-intent matrix and the 20 prior spellings pass, so this is a remaining class, not a regression."
+   },
+   "impact": "A worktree-clamped coder can delete or overwrite files outside its lane and in the project root (worktree isolation broken), and a read-only verifier can perform destructive writes through eval/iex, corrupting another lane's work or the checkout.",
+   "fix": "Recurse into the payload and fail closed when a mutating verb is detected but no target resolves: (1) treat 'eval' and PowerShell '& { ... }' / '. { ... }' / 'iex' / 'Invoke-Expression' as inline dispatch and classify the quoted body (extend the existing _shell_inline_bodies path); (2) treat interpreter -e payloads (perl system(), backticks, ruby FileUtils) as script dispatch and refuse unresolved mutation instead of trusting cwd; (3) add every form above to the OS-07 corpus for both lanes and both spellings.",
+   "test": "Add gate tests asserting BLOCK for the eight execution-proven forms (coder abs+rel and verifier), keep the 168-row matrix green, and extend the execution-proof harness to run each blocked form with Git bash/cmd.exe and assert the outside victim survives.",
+   "confidence": "high"
+  },
+  {
+   "question_id": "OS-08",
+   "verdict": "PASS",
+   "severity": "P2",
+   "title": "Epoch timestamps render in local time and display strings are never parsed back; compact numbers follow the host locale",
+   "evidence": {
+    "kind": "command",
+    "file_line": "packages/desktop/src/02-formatters.js:12-50",
+    "command": "Node 26.4.0 evaluating packages/desktop/src/02-formatters.js under TZ=UTC and local Asia/Riyadh; static read of clockOf/num/ago/money and board generated_at; git diff d01c70b..617f907 for packages/desktop/ (empty)",
+    "detail": "One epoch value renders '10:46 AM' under TZ=UTC and '1:46 PM' in local Riyadh time, and the millisecond form resolves to the same minute. clockOf(0), a bad string, '-5' and an ISO display string all return '' - the formatter never parses a rendered date. num(1234)='1,234', num(1234567)='1.235M', money(3.5)='$3.50', ago(3600)='1h'; Intl with the default locale is en-US and an explicit ar-SA request yields Arabic-Indic digits. generated_at is an ISO string with an explicit offset and timestamps are stored and ordered as numbers, so locale cannot affect ordering. Residual P3 unchanged: num()/clockOf() pass undefined as the locale, so digits follow the host locale rather than the Arabic UI.",
+    "output": "UTC clock=10:46 AM; Riyadh clock=1:46 PM; clock_zero/bad/negative/iso all ''; num_1234=1,234 num_1234567=1.235M money=$3.50 ago=1h; intl_default=en-US; ar_SA=Arabic-Indic"
+   },
+   "confidence": "high"
+  }
+ ]
+}
