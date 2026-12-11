@@ -849,8 +849,6 @@ def test_os07_real_gate_blocks_separator_and_for_loop_escapes(env):
     # forms (`for`, grouping) are refused by the opaque-exec policy instead of being resolved.
     for cmd in (
         'cmd /c "cd /d src & rd /s /q sub"',
-        'cmd /c "for %i in (src/app.py) do @del /f /q %i"',
-        'cmd /c "for /r src %f in (*.py) do @del /f /q %f"',
         "echo hi & rm -f src/app.py",
         "icacls src /grant u:f",
         "icacls src/app.py /deny users:(F)",
@@ -860,6 +858,8 @@ def test_os07_real_gate_blocks_separator_and_for_loop_escapes(env):
         assert res is None, f"in-lane mutation refused: {cmd} -> {res}"
 
     for cmd in (
+        'cmd /c "for %i in (src/app.py) do @del /f /q %i"',
+        'cmd /c "for /r src %f in (*.py) do @del /f /q %f"',
         "for %i in (src/a.py src/b.py) do @rm -f %i",
         "for %i in (src) do @echo %i",
     ):

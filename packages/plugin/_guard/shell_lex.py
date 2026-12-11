@@ -2016,7 +2016,12 @@ def _opaque_inline_code(base: str, args: list[str]) -> str:
         # (`bash -c 'git status'`) still passes.
         payload = ""
         for idx, a in enumerate(args):
-            if a in ("-c", "-Command", "-command", "/c", "/C") and idx + 1 < len(args):
+            is_c = (
+                a in ("-c", "-Command", "-command", "/c", "/C")
+                or (a.startswith("-") and not a.startswith("--") and "c" in a[1:])
+                or a in ("--command",)
+            )
+            if is_c and idx + 1 < len(args):
                 payload = str(args[idx + 1] or "").strip()
                 break
         if payload:
@@ -2130,8 +2135,14 @@ def _opaque_segment_reason(seg: str, sep_before: str, *, has_heredoc: bool = Fal
             return f"'{cand}' executes unparsed code"
     if first == "." or head == ".":
         return "'.' executes a file"
-    if head_idx < len(toks):
-        code = _opaque_inline_code(head, [str(t) for t in toks[head_idx + 1 :]])
+    inline_base = shell_base if shell_idx >= 0 else head
+    inline_args = (
+        [str(t) for t in toks[shell_idx + 1 :]]
+        if shell_idx >= 0
+        else [str(t) for t in toks[head_idx + 1 :]]
+    )
+    if inline_base:
+        code = _opaque_inline_code(inline_base, inline_args)
         if code:
             return code
     if shell_idx >= 0 and _opaque_shell_reads_stdin(toks, shell_idx):
