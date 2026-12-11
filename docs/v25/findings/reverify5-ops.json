@@ -1,0 +1,105 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "operations",
+  "commit": "6217c3c",
+  "domain": "OPS",
+  "method": "Read-only independent verification at 6217c3c (tree HEAD advanced to docs-only 290ae37 during the pass; `git diff 6217c3c..HEAD -- scripts packages` is empty). All probes ran against throwaway homes under a temp root (placeholders <tmp>/<home> below); no repository code was edited, no installs into a real HERMES_HOME, no model calls. The temp root was left for evidence and can be deleted.",
+  "findings": [
+    {
+      "question_id": "OPS-01",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "install.py now returns a typed DEPENDENCY_MISSING (exit 2) before touching the filesystem when PyYAML is absent",
+      "evidence": {
+        "kind": "command",
+        "command": "python -S scripts/install.py --dry-run --hermes-home <tmp>/home",
+        "output": "ERROR: missing dependency (exit 2 / DEPENDENCY_MISSING)\\n  - PyYAML is required (python cannot import 'yaml').\\n    install it: python -m pip install pyyaml\\n  - Nothing was changed: no installed file or config was touched.\\nrc=2",
+        "detail": "scripts/install.py wraps the module-scope import (lines 49-52) and calls _prereq.missing_requirements() at the top of main() (lines 1451-1454), before argparse and before any copy. The same typed envelope is returned for `--verify --hermes-home`, and neither run created the target directory (`<tmp>` did not exist after the run). No 'Traceback' in either output. Regression twin test_install_missing_pyyaml_is_typed_and_changes_nothing covers it.",
+        "repro": "python -S scripts/install.py --dry-run --hermes-home <tmp>/home; echo rc=$?"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-02",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Every plugin log record still carries scope/session/swarm correlation fields",
+      "evidence": {
+        "kind": "test",
+        "detail": "_hooks.logs.install_correlation_filter() + bind_scope(session_id=sess-ops, scope_id=sw_ops, swarm_id=sw_root): records emitted through logging.getLogger('hermes_swarm') and the child 'hermes_swarm.bus' both carried ('sw_ops','sess-ops','sw_root'); after unbinding the same logger emitted empty fields (no guessed attribution). Covered by test_log_correlation_tags_records_with_exactly_one_scope and test_pre_llm_binds_the_session_for_correlation.",
+        "repro": "import _hooks.logs; install_correlation_filter(); bind_scope(...); log through hermes_swarm and hermes_swarm.bus"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A target installer without --hermes-home receives HERMES_HOME via the environment; tree drill and schema refusal pass, but no existing tag can complete a rollback",
+      "evidence": {
+        "kind": "command",
+        "command": "python scripts/rollback.py --to v21.0.0 --hermes-home <home>  (home installed with 24.0.0)",
+        "output": "usage: install.py [-h] [--uninstall] [--dry-run]\\ninstall.py: error: unrecognized arguments: --verify\\nERROR: 21.0.0 installed but --verify exited 2 (exit 1 / ERROR).\\n  - restored the previous install ... installed version is now 24.0.0",
+        "detail": "The env fallback is real: _installer_supports_home_flag() probes `install.py --help` and _install() passes HERMES_HOME when the flag is missing (rollback.py:381-409); the v21.0.0 archive installed its files into the target home without rejecting the invocation, and test_rollback_falls_back_to_env_for_older_installer passes against a stub that exits 9 on --hermes-home. The tree drill (`--drill --to . --candidate <bumped copy>` and test_rollback_drill_two_versions) is green. Schema refusal re-probed independently: a corrupt bus file gave rc=5, 'ERROR: rollback blocked (exit 5 / SCHEMA_INCOMPATIBLE)', no traceback, plugins/desktop/config sha256 unchanged, no new backup directory. Residual: _verify() still passes `--verify` unconditionally, and every published tag (newest v21.0.0) predates that flag, so `--to <tag>` installs then fails verify, restores and exits 1; `--drill --to v21.0.0 --candidate .` dies at stage 1 because the v21 installer requires an existing config.yaml ('no config at <home>/config.yaml'). Docs are honest that 24.0.0 is unpublished and the newest tag is v21.0.0 (README, SUPPORT-MATRIX), and the ledger says a real tagged drill awaits a release tag, but ROLLBACK.md does not state that existing tags also lack --verify.",
+        "repro": "python scripts/rollback.py --to v21.0.0 --hermes-home <home>; python scripts/rollback.py --drill --to v21.0.0 --candidate . --hermes-home <tmp>/drill"
+      },
+      "residuals": [
+        "R1: rollback._verify passes --verify to installers that do not support it; a tag rollback ends in restore + exit 1 instead of completing.",
+        "R2: --drill --to <existing tag> fails at stage 1 because pre-v24 installers require an existing config.yaml in the target home.",
+        "R3: ROLLBACK.md documents the drill for local trees but not the --verify/config limitation of existing tags; only the ledger's 'awaits a release tag' note hints at it."
+      ],
+      "confidence": "high",
+      "accepted_residuals": [
+        "R1: rollback._verify passes --verify to installers that do not support it; a tag rollback ends in restore + exit 1 instead of completing.",
+        "R2: --drill --to <existing tag> fails at stage 1 because pre-v24 installers require an existing config.yaml in the target home.",
+        "R3: ROLLBACK.md documents the drill for local trees but not the --verify/config limitation of existing tags; only the ledger's 'awaits a release tag' note hints at it."
+      ],
+      "original_verdict": "PASS_WITH_RESIDUALS"
+    },
+    {
+      "question_id": "OPS-05",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Support bundle redacts credentials, paths and identity while keeping the diagnosing facts",
+      "evidence": {
+        "kind": "command",
+        "command": "python scripts/support_bundle.py --hermes-home <seed-home> --out <tmp>/bundle.zip --no-doctor --log-lines 50",
+        "output": "rc=0; members=[README.txt, doctor.txt, health.json, logs/gateway-tail.log, meta.json]; leaks=none; $HERMES_HOME present; correlation survives",
+        "detail": "Seeded gateway.log with an api_key value, 'Authorization: Bearer <token>', an sk- key, an email, a password value and the absolute home path. No member contained any of them; meta.json reports hermes_home='$HERMES_HOME' and installed_version 24.0.0; health.json lists db_present/counts. 'swarm_scope=sw_ops swarm_session=sess-ops' survived in the tail, so a stall stays traceable. test_support_bundle_redacts_secrets_and_paths also passes.",
+        "repro": "seed logs/gateway.log with secrets, run support_bundle.py, unzip and grep every member"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Watchdog health is consumed and closing-only partitions are swept without stealing a live close",
+      "evidence": {
+        "kind": "test",
+        "detail": "Independent probe over a real partition DB: a scope stranded in 'closing' with a done step, verdict artifact and parked roster was reopened to 'open' by watchdog.run_once (closing_recovered=1), with step and verdict counts unchanged and the qa gate still evaluating true. An in-process closing mark was not stolen (state stayed 'closing'), and the retry after clearing the mark reopened it. Health consumer: a daemon that ran then died yields health(False,'thread_dead') and the status line 'Watchdog   stopped - no further progress checks or nudges - restart the gateway if this persists'; a healthy snapshot renders an empty line. The 5 OPS-06 tests (status consumer, run_once recovery, in-flight close, closing-only partition, boot sweep with a live thread) all pass.",
+        "repro": "strand a scope in 'closing' in a partition DB, run watchdog.run_once, then read state/steps/verdicts and commands._watchdog_health_line(watchdog.health())"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Uninstall refuses a live pid (exit 4) and a held file (exit 3) with zero mutations, then converges",
+      "evidence": {
+        "kind": "command",
+        "command": "python scripts/uninstall.py --hermes-home <installed-home>  (live gateway.pid; then a held _bus/pool.py)",
+        "output": "live-pid rc=4 LIVE_PROCESS, tree+config sha256 unchanged, plugin still enabled, no traceback; held-file rc=3 IN_USE, tree+config unchanged, locked file named, config untouched; after release rc=0, plugin dir gone, hermes-swarm moved to plugins.disabled; second run rc=0 idempotent",
+        "detail": "Both refusals were preceded and followed by full sha256 snapshots of the home (backups excluded): byte-identical, config.yaml unchanged, plugin still enabled. After the holder exited the same command removed plugins/hermes-swarm and moved the plugin to the disabled list; a repeat run reported the already-requested state. Covered by the three uninstall tests in test_v25_ops_recovery.py.",
+        "repro": "hold plugins/hermes-swarm/_bus/pool.py open, run uninstall.py; also run it with a live gateway.pid"
+      },
+      "confidence": "high"
+    }
+  ],
+  "regression": {
+    "ops_suite": "19 passed (test_v25_ops_recovery.py + test_v25_ops_watchdog.py, 22.85s)",
+    "ops_selection": "pytest -k 'ops or rollback or uninstall or support_bundle or watchdog or install or lock' -> 150 passed, 2 skipped, 659 deselected (98.48s)",
+    "node_or_live": "not run (not part of OPS scope)"
+  }
+}

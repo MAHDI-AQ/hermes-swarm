@@ -2,7 +2,7 @@
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
 verification pass for this document was **2026-12-11** on branch `v25-production-readiness` at commit
-`a73f05a`/`6217c3c`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
+`6217c3c`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
 Releases for this repository is empty and the newest tag is `v21.0.0`, so there is nothing to
 download for it yet — install from a checkout.
 
@@ -88,21 +88,19 @@ reads; `install.py` imports it unconditionally.
 
 ## Components
 
-Suite counts are a snapshot of one recorded run, cited next to the CI run id. This file is the only
-place in the repository that quotes them; the CI `docs` job fails if `README.md` or `CONTRIBUTING.md`
-starts quoting a count again.
+Suite counts are a snapshot of one recorded run, cited next to the CI run id. This file is the primary place that quotes them; `docs/MARKETPLACE-CHECKLIST.md` restates the same evidence, and the CI `docs` job fails if `README.md` or `CONTRIBUTING.md` starts quoting a count again.
 
 | Component | Status | Evidence |
 |---|---|---|
-| Python plugin test suite | **Tested (local Windows + CI pending)** | Local `a73f05a`: `807 passed, 4 skipped` (`811 collected`). CI run 48796165255 is the current-sha confirmation. |
-| Python plugin test suite on macOS / Linux | **Best effort / Unverified** | The prior CI run exposed three POSIX process-tree defects; the fixes are on `a73f05a` and the new run is pending. |
+| Python plugin test suite | **Tested (local Windows + CI)** | Local `6217c3c`: `807 passed, 4 skipped` (`811 collected`); CI run 48803865663: Windows `803 passed, 8 skipped`. |
+| Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 48803865663 at `6217c3c`: `795 passed, 16 skipped` on both. |
 | Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks) locally (Node 26.4.0) and in CI (Node 20). |
-| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes in the prior run; the `a73f05a` run is pending. |
-| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 lines, 1,017,161 bytes, `node --check OK`. |
+| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `6217c3c`. |
+| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 lines, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK`. |
 | Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including the capacity/profile strip and windowed member grid. A real Hermes Desktop app mount remains unverified. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
-| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes in the prior run; the `a73f05a` run is pending. |
+| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes at `6217c3c`. |
 | Installer `--verify` | **Tested (CI, throwaway home)** | Exits `0` immediately after that install. On a long-lived host it can still fail with SHA-256 drift when the installed copy predates the checkout; that is expected drift, not a clean-install result. |
 | Uninstaller | **Tested** | Refuses while a gateway/desktop pid owns the home (`4 / LIVE_PROCESS`) or a file is held (`3 / IN_USE`) and changes nothing in either case; on success it detaches the halves into a quarantine, deletes them, and only then disables config. Proven by `test_v25_ops_recovery.py` and `test_v25_install_matrix.py`. |
 | Rollback + two-version drill | **Tested** | `scripts/rollback.py --drill --to <24.0.0> --candidate <24.1.0 copy>` runs install → upgrade → rollback → verify → bus round-trip and exits `0` (`test_rollback_drill_two_versions`). A live pid gives `4`, an unreadable database gives `5` with the install untouched. |

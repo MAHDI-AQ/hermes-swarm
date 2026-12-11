@@ -117,8 +117,8 @@ close Hermes Desktop and the gateway before a real install or uninstall; a locke
 5. **Do not weaken verification.** Do not delete, skip, or loosen assertions to make a change pass.
    Oracle-protected tests and spec paths are intentionally hard to modify.
 6. **No secrets or personal paths.** Do not commit credentials, tokens, private keys, absolute
-   user-home paths, or machine-specific screenshots. One developer path currently exists in a test;
-   do not add more.
+   user-home paths, or machine-specific screenshots. Fixtures must use synthetic paths such as
+   `C:\Users\example`; no developer path remains in the tree.
 7. **Small, scoped commits.** Keep refactors and behavior changes separate. A split or facade move
    should be one reviewable change with its own test evidence.
 8. **Tell the truth in docs.** Mark anything you did not execute as `UNVERIFIED`. Do not add
