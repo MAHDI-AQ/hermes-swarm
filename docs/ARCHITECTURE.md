@@ -49,14 +49,14 @@
 | `event_hub.py` | 1,816 L monolith | 25 L facade + `_hub/` 1,989 L over 5 modules | 974 (`live_stream.py`) |
 | `policies.py` | 1,446 L monolith | 22 L facade + `_policies/` 1,646 L over 6 modules | 631 (`capability.py`) |
 | Runtime Python | 67,755 L / 109 modules | 68,603 L / 127 modules | 974 (`_hub/live_stream.py`) |
-| Tests | 317 collected | 367 collected | 364 passed, 3 skipped |
+| Tests | 317 collected | 811 collected / 807 passed, 4 skipped | — |
 | Role aliases | documented 104 | **111** (measured; docs corrected) | — |
 
 Every Python runtime module is now `<=1,100` L. The net +848 runtime LOC is facade/scaffolding cost for the three splits plus the V25.4 security hardening; behavior and wire contracts are unchanged.
 
-**Desktop cockpit (`22` modules, `23,067` L):** `01-state` 1,383; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 403; overview `07a/07b/07c` 849/1,677/1,302; `08-board` 675; members `09a/09b/09c` 1,299/917/1,104; graph `10a/10b` 1,764/1,545; `11-panel` 1,600; `12-styles` 1,111; `13-i18n` 920; `14-index` 170. `plugin.js` is `23,067` L / `984,860` bytes with the `24.0.0` version injected from `.hermes-package.json`.
+**Desktop cockpit (`23` modules, `23,748` L):** `01-state` 1,383; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 403; overview `07a/07b/07c` 849/1,677/1,302; capacity `07d`; board `08` 675; members `09a/09b/09c` 1,299/917/1,104; graph `10a/10b` 1,764/1,545; `11-panel` 1,600; `12-styles` 1,111; `13-i18n` 920; `14-index` 170. `plugin.js` is `23,748` L / `1,017,161` bytes with the `24.0.0` version injected from `.hermes-package.json`.
 
-**Skills, packaging & tests:** `161` L across `8` skill files; `1,214` L across `3` scripts (`install.py` 1,112, `check_tool_namespaces.py` 80, `uninstall.py` 22); `45` pytest files (`24,538` L, `317` collected tests), `surface.test.mjs` 2,172, `browser_verify.mjs` 4,533, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
+**Skills, packaging & tests:** `161` L across `8` skill files; `1,214` L across `3` scripts (`install.py` 1,112, `check_tool_namespaces.py` 80, `uninstall.py` 22); `811` collected tests (`807 passed, 4 skipped`), `surface.test.mjs` 2,172, `browser_verify.mjs` 4,533, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
 
 ### 2.2 v23 baseline inventory (historical, pre-decomposition)
 

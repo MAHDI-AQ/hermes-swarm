@@ -349,15 +349,15 @@ def lane_process_pids(
                 continue
             if want_sessions and cs not in want_sessions:
                 continue
-            live = [p for p in bucket if pid_alive(p)]
-            dead = [p for p in bucket if p not in live]
+            live = [p for p in list(bucket) if pid_alive(p)]
+            dead = [p for p in list(bucket) if p not in live]
             if dead:
                 # One process-table snapshot for the whole bucket, not one per dead pid.
                 cmap = _children_map()
-                for pid in dead:
+                for pid in list(dead):
                     meta = dict(bucket.pop(pid, {}) or {})
                     _adopt_detached_children((sc, cs), pid, meta, children_map=cmap)
-                live = [p for p in bucket if pid_alive(p)]
+                live = [p for p in list(bucket) if pid_alive(p)]
             if live:
                 out[(sc, cs)] = sorted(live)
     return out

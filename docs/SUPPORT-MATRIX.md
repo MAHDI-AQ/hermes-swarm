@@ -124,8 +124,8 @@ starts quoting a count again.
 | 50 members in one root / 200 total | **Unverified** | Not executed. |
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Unverified** | Plan says only simulated; no real held handle test in this pass. |
-| macOS/Linux install | **Unverified** | Installer steps ran on hosted runners, but the suite there never completed in run 48773945254. |
-| CI matrix (Windows/macOS/Linux) | **Partially verified** | Run **48773945254** at `ab95d26`: the Windows job passed; the ubuntu and macOS jobs were cancelled mid-suite. The last all-green run was **48762693171** at `072997a` (`2026-12-11T10:20:27Z`, three jobs). |
+| macOS/Linux install | **Verified installer; suite pending** | The installer and doctor paths run on hosted runners; the `a73f05a`/`de3d54f` suite is pending after the POSIX process-tree fixes. |
+| CI matrix (Windows/macOS/Linux) | **Partially verified** | Current run `48801770676` at `de3d54f` is pending. The prior run exposed POSIX process-tree defects; the fixes are in this candidate. The last all-green run predates the audit fixes. |
 
 ## How to reproduce the tested rows
 
