@@ -149,7 +149,7 @@ The failure is not theoretical: a repo with a `swarm/<scope>/<lane>` branch alre
 
 ### RV06-06 — P1 — fixed 20 s timeout on every git call
 
-**Evidence.** `worktrees_git.py:91-110` — `subprocess.run(..., timeout=20)` for **all** calls: `worktree add` (a full checkout of the base tree), `merge`, `status -uall`, `worktree remove`, `add`. `provision_worker_worktree` calls it outside any `try` (`:407`), so `subprocess.TimeoutExpired` escapes into `spawn_step`'s `contextlib.suppress` → RV06-03's silent downgrade. `worktree add` on a monorepo with 200k files routinely exceeds 20 s on Windows with Defender in the loop.
+**Evidence.** `worktrees_git.py:91-110` — `subprocess.run(..., timeout=20)` for **all** calls: `worktree add` (a full checkout of the base tree), `merge`, `status -uall`, `worktree remove`, `add`. `provision_worker_worktree` calls it outside any `try` (`:407`), so `subprocess.TimeoutExpired` escapes into `spawn_step`'s `contextlib.suppress` → RV06-03's silent downgrade. `worktree add` on a large monorepo routinely exceeds 20 s on Windows with Defender in the loop.
 
 Secondary: `text=True` without `errors=` (the default) means a non-UTF-8 git message (cp1252 on Windows) raises `UnicodeDecodeError` instead of returning a return code — the two `text=False` calls show the author already knows the hazard.
 
