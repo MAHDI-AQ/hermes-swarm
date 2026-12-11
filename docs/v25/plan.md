@@ -353,7 +353,34 @@ Helpers are never a dependency: if no helper session is available, the worker do
 
 ---
 
-## 11. Cadence after v25
+## 11. V25.9 — human attention adapters (optional, deferred)
+
+When the Primary needs the human for a **level-4** vision or irreversible decision, it may notify the
+owner through a Hermes-connected channel the owner already configured — Telegram, Discord, Slack, email,
+SMS, push, or another host adapter. The default stays the in-chat `needs_you` badge; this feature is
+opt-in and never required by the core.
+
+Rules:
+
+- **Primary-only, level-4 only.** Workers, leads and coordinators cannot trigger an external notification.
+- **Host-mediated.** The plugin calls the Hermes connection/notification API; it does not embed provider
+  SDKs or accept arbitrary webhook URLs.
+- **Per-swarm settings.** Provider, target/chat id, severity, quiet hours, digest/cooldown, and a secret
+  reference. Off by default.
+- **Minimal payload.** Goal, scope, question, one next action, and a signed one-time approval link.
+  No secrets, no commands, no raw peer content; paths and tokens are redacted.
+- **Best-effort delivery.** Retries/backoff, dedupe, rate limit; failure falls back to in-chat
+  `needs_you` and writes an audit row.
+- **Reply path.** A signed one-time link or provider callback reaches the host approval path, not a
+  free-form agent command.
+- **No dependency.** Core coordination, escalation and `needs_you` still work with no channel configured.
+
+Acceptance: worker/lead cannot trigger; Primary can; config validation and redaction; cooldown/dedupe;
+fallback to in-chat; audit row per attempt; no duplicate approval.
+
+---
+
+## 12. Cadence after v25
 
 - **Every PR:** domain probes for changed files + full unit suite; no full audit.
 - **Every release candidate:** full 101-question audit + scenario E2E + platform matrix.
