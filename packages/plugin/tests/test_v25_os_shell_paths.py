@@ -639,6 +639,7 @@ def test_os07_in_lane_wrapper_mutations_and_read_only_controls_stay_allowed(env)
     (wt / "blank.bin").write_bytes(b"")
     (wt / "a.zip").write_bytes(b"")
     (wt / "a.tar").write_bytes(b"")
+    (wt / "clean.js").write_text("require('fs').rmSync('src/tmp',{recursive:true});\n", encoding="utf-8")
 
     for cmd in (
         'bash -lc "rm -f src/app.py"',
@@ -647,14 +648,14 @@ def test_os07_in_lane_wrapper_mutations_and_read_only_controls_stay_allowed(env)
         "Get-ChildItem src | Remove-Item",
         "Get-ChildItem src | ForEach-Object { Remove-Item $_ }",
         "find src -name *.pyc -delete",
-        "perl -pi -e s/a/b/ src/app.py",
+        "sed -i s/a/b/ src/app.py",
         "dd if=/dev/zero of=src/blank.bin",
         "echo src | xargs rm -rf",
         "rsync -a x/ src/",
         "tar -xf a.tar -C src",
         "unzip a.zip -d src",
         "ln -s x src/link",
-        """node -e "fs.rmSync('src/tmp',{recursive:true})" """.strip(),
+        "node clean.js",
         """pwsh -Command "Start-Process cmd -ArgumentList '/c rd /s /q src'" """.strip(),
     ):
         res = _gate(cmd, str(wt), "cs_os07d")
@@ -666,7 +667,7 @@ def test_os07_in_lane_wrapper_mutations_and_read_only_controls_stay_allowed(env)
         "unzip -l a.zip",
         "find src -name app.py",
         "sed s/a/b/ src/app.py",
-        'perl -e "print 1"',
+        "perl -v",
         'bash -lc "git status --short"',
         'bash -lc "grep -rn app src"',
         'pwsh -Command "Get-ChildItem src"',
@@ -844,11 +845,11 @@ def test_os07_real_gate_blocks_separator_and_for_loop_escapes(env):
         res = _gate(cmd, str(wt), "cs_os07g")
         assert _blocked(res), f"unresolved for/& body not refused: {cmd} -> {res}"
 
-    # The same intents inside the lane keep working.
+    # The same intents inside the lane keep working for literal commands; shell control
+    # forms (`for`, grouping) are refused by the opaque-exec policy instead of being resolved.
     for cmd in (
         'cmd /c "cd /d src & rd /s /q sub"',
         'cmd /c "for %i in (src/app.py) do @del /f /q %i"',
-        "for %i in (src/a.py src/b.py) do @rm -f %i",
         'cmd /c "for /r src %f in (*.py) do @del /f /q %f"',
         "echo hi & rm -f src/app.py",
         "icacls src /grant u:f",
@@ -858,7 +859,14 @@ def test_os07_real_gate_blocks_separator_and_for_loop_escapes(env):
         res = _gate(cmd, str(wt), "cs_os07g")
         assert res is None, f"in-lane mutation refused: {cmd} -> {res}"
 
-    for cmd in ("git status --short", "dir src", "cd /d src & dir", "for %i in (src) do @echo %i"):
+    for cmd in (
+        "for %i in (src/a.py src/b.py) do @rm -f %i",
+        "for %i in (src) do @echo %i",
+    ):
+        res = _gate(cmd, str(wt), "cs_os07g")
+        assert _blocked(res), f"opaque control form not refused: {cmd} -> {res}"
+
+    for cmd in ("git status --short", "dir src", "cd /d src & dir"):
         res = _gate(cmd, str(wt), "cs_os07g")
         assert res is None, f"false block on a read-only control: {cmd} -> {res}"
 

@@ -1829,6 +1829,331 @@ def _terminal_target_paths(
     return list(dict.fromkeys(t for t in targets if t))
 
 
+# ── Opaque shell execution (fail-closed lane policy) ─────────────────────────
+# A worktree-isolated lane and a path-clamped caller are judged by the argv the guard can
+# parse. Shell constructs that hand code to a later evaluation stage — grouping, subshells,
+# control keywords, `eval`/`source`/`.`, stdin interpreters, PowerShell scriptblocks and
+# inline `-c`/`-e` code — have no argv to resolve, so the whole command is refused instead
+# of being silently classified as inert. Keep this list deliberately small and structural:
+# ordinary `&&`/`;` sequences of simple commands stay allowed.
+_OPAQUE_EXEC_VERBS = frozenset({"eval", "source", "exec", "iex", "invoke-expression"})
+_OPAQUE_CONTROL_KEYWORDS = frozenset(
+    {
+        "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done",
+        "case", "esac", "select", "function", "coproc",
+    }
+)
+_OPAQUE_SHELL_HEADS = frozenset(
+    {"sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "ash", "powershell", "pwsh", "cmd"}
+)
+_OPAQUE_INLINE_FLAGS: dict[str, tuple[str, ...]] = {
+    "node": ("-e", "--eval", "-p", "--print"),
+    "nodejs": ("-e", "--eval", "-p", "--print"),
+    "perl": ("-e", "-E"),
+    "ruby": ("-e",),
+    "php": ("-r",),
+    "lua": ("-e",),
+    "luajit": ("-e",),
+    "bun": ("-e", "--eval"),
+}
+_OPAQUE_FUNC_DEF_RE = re.compile(r"^\s*(?:function\s+)?[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\)")
+_OPAQUE_PY_HEAD_RE = re.compile(r"^py(?:thon\d*(?:\.\d+)*)?$")
+
+
+def _shell_mask_quoted(text: str) -> str:
+    """Blank quoted spans and backslash escapes while preserving string positions."""
+    out = list(str(text or ""))
+    quote: str | None = None
+    i = 0
+    n = len(out)
+    while i < n:
+        ch = out[i]
+        if quote is not None:
+            out[i] = " "
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                out[i + 1] = " "
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out[i] = " "
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _opaque_backtick(text: str) -> bool:
+    """True when ``text`` contains a command substitution outside single quotes."""
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            elif ch == "`":
+                return True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            quote = "'"
+        elif ch == '"':
+            quote = '"'
+        elif ch == "`":
+            return True
+        i += 1
+    return False
+
+
+def _opaque_subshell(text: str) -> bool:
+    """True when a ``(`` starts shell syntax at a command position (not ``$(``/``<(``/array)."""
+    mask = _shell_mask_quoted(text)
+    for i, ch in enumerate(mask):
+        if ch != "(":
+            continue
+        prev = mask[i - 1] if i else " "
+        if prev in "$<>":
+            continue  # command substitution / process substitution
+        if prev == "(" and i >= 2 and mask[i - 2] == "$":
+            continue  # $(( arithmetic
+        if prev == "(" or prev.isalnum() or prev in "_-./\\]}=@?*+":
+            # function body, array assignment, extglob pattern or a word character
+            continue
+        if prev in " \t\r\n;&|!({":
+            return True
+    return False
+
+
+def _opaque_shell_reads_stdin(toks: list[str], idx: int) -> bool:
+    """True when a shell head would execute stdin instead of a named script."""
+    args = [str(t) for t in toks[idx + 1 :]]
+    if any(a.startswith("<<<") for a in args):
+        return True  # here-string: the shell executes its text from stdin
+    if any(a in ("--version", "-V", "--help", "-h") for a in args[:1]):
+        return False
+    for a in args:
+        if a.startswith("<<"):
+            continue  # heredoc operator; the body was stripped for structural scanning
+        if a in ("-c", "--command") or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+            return False  # inline -c payload: the existing dispatch classifier reads it
+        if a and not a.startswith("-"):
+            return False  # a script file is named
+    # `sh -`, `bash -s`, `sh -e`, or a bare shell with a heredoc: the program arrives on stdin.
+    return True
+
+
+def _opaque_shell_head_index(toks: list[str], start: int) -> tuple[int, str]:
+    """Index/basename of a shell that would execute *toks* (through launchers), else ``(-1, "")``."""
+    idx = start
+    n = len(toks)
+    while idx < n:
+        tok = str(toks[idx])
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        base = _shell_base_name(tok)
+        if base in _OPAQUE_SHELL_HEADS:
+            return idx, base
+        if base in _WRAPPER_SKIP_BINS:
+            nxt = _shell_skip_wrapper(toks, idx, base)
+            idx = nxt if nxt > idx else idx + 1
+            continue
+        break
+    return -1, ""
+
+
+def _opaque_wrapped_verb(toks: list[str], start: int) -> str:
+    """First non-wrapper command word (including ``exec``, which ``_shell_head_verb`` skips)."""
+    idx = start
+    n = len(toks)
+    while idx < n:
+        base = _shell_base_name(toks[idx])
+        if base in _OPAQUE_EXEC_VERBS:
+            return base
+        if base in _WRAPPER_SKIP_BINS:
+            nxt = _shell_skip_wrapper(toks, idx, base)
+            idx = nxt if nxt > idx else idx + 1
+            continue
+        break
+    return ""
+
+
+def _opaque_inline_code(base: str, args: list[str]) -> str:
+    """Label a ``-c``/``-e`` inline program for a known interpreter, or ``""``."""
+    if _OPAQUE_PY_HEAD_RE.match(base):
+        for a in args:
+            if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                return f"inline '{base} -c' code"
+        return ""
+    if base == "deno" and args and args[0] == "eval":
+        return "inline 'deno eval' code"
+    flags = _OPAQUE_INLINE_FLAGS.get(base)
+    if not flags:
+        return ""
+    short = tuple(f for f in flags if not f.startswith("--"))
+    for a in args:
+        if a in flags:
+            return f"inline '{base} {a}' code"
+        if short and a.startswith("-") and not a.startswith("--") and a != "-":
+            cluster = a[1:]
+            if any(ch in cluster for ch in (f[-1] for f in short)):
+                return f"inline '{base} {a}' code"
+    return ""
+
+
+def _split_shell_commands_with_seps(cmd: str) -> list[tuple[str, str]] | None:
+    """Split on ``&& || | |& ; &`` and newlines outside quotes, keeping the separator."""
+    text = str(cmd or "")
+    segs: list[tuple[str, str]] = []
+    cur: list[str] = []
+    quote: str | None = None
+    sep = ""
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            cur.append(ch)
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(text[i + 1])
+            i += 2
+            continue
+        if text[i : i + 2] in ("&&", "||", "|&"):
+            segs.append((sep, "".join(cur).strip()))
+            cur = []
+            sep = text[i : i + 2]
+            i += 2
+            continue
+        if ch in (";", "|", "\n"):
+            segs.append((sep, "".join(cur).strip()))
+            cur = []
+            sep = ch
+            i += 1
+            continue
+        if ch == "&":
+            if text[i + 1 : i + 2] == ">" or "".join(cur).rstrip().endswith((">", "<")):
+                cur.append(ch)
+                i += 1
+                continue
+            segs.append((sep, "".join(cur).strip()))
+            cur = []
+            sep = "&"
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if quote is not None:
+        return None
+    tail = "".join(cur).strip()
+    if tail:
+        segs.append((sep, tail))
+    return [s for s in segs if s[1]]
+
+
+def _opaque_segment_reason(seg: str, sep_before: str, *, has_heredoc: bool = False) -> str:
+    raw = str(seg or "").strip()
+    if not raw:
+        return ""
+    if _OPAQUE_FUNC_DEF_RE.match(raw):
+        return "shell function definition"
+    if raw[0] in ("(", ")", "{", "}"):
+        return f"shell grouping/subshell '{raw[0]}'"
+    if raw[0] == "!" and (len(raw) == 1 or raw[1].isspace() or raw[1] == "("):
+        return "negated command '!'"
+    toks = _tokenize_shell_segment(raw)
+    if toks is None:
+        return "unbalanced quoting"
+    i = 0
+    while i < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]):
+        i += 1
+    if i >= len(toks):
+        return ""
+    first = _shell_base_name(toks[i])
+    if first in _OPAQUE_CONTROL_KEYWORDS:
+        return f"'{first}' control form"
+    shell_idx, shell_base = _opaque_shell_head_index(toks, i)
+    head_idx, head = _shell_head_verb(toks)
+    wrapped = _opaque_wrapped_verb(toks, i)
+    for cand in (first, head, wrapped):
+        if cand and cand in _OPAQUE_EXEC_VERBS:
+            return f"'{cand}' executes unparsed code"
+    if first == "." or head == ".":
+        return "'.' executes a file"
+    if head_idx < len(toks):
+        code = _opaque_inline_code(head, [str(t) for t in toks[head_idx + 1 :]])
+        if code:
+            return code
+    if shell_idx >= 0 and _opaque_shell_reads_stdin(toks, shell_idx):
+        if sep_before in ("|", "|&"):
+            return f"pipe into '{shell_base}' executes stdin"
+        if has_heredoc:
+            return f"'{shell_base}' executes a stdin script"
+    return ""
+
+
+def _opaque_shell_reason(cmd: str) -> str:
+    """Reason a clamped caller's command executes unparsed code, or ``""`` when fully parsed.
+
+    This is intentionally a *policy* classifier, not a mutation classifier: a simple,
+    fully parsed command (including read-only git and an in-worktree commit) returns ``""``
+    no matter what it does. Only the opaque execution forms listed above are labelled.
+    """
+    text = str(cmd or "")
+    if not text.strip():
+        return ""
+    stripped = _strip_heredoc_bodies(text)
+    if _opaque_backtick(stripped):
+        return "backtick command substitution"
+    if _opaque_subshell(stripped):
+        return "subshell '( … )'"
+    segs = _split_shell_commands_with_seps(stripped)
+    if segs is None:
+        return "unbalanced quoting"
+    heredoc_bodies = _analyze_shell(text).get("heredoc_bodies") or []
+    has_heredoc = bool(heredoc_bodies) or "<<<" in stripped
+    for sep, seg in segs:
+        reason = _opaque_segment_reason(seg, sep, has_heredoc=has_heredoc)
+        if reason:
+            return reason
+    return ""
+
+
 def _split_shell_segments_outside_quotes(cmd: str) -> list[str] | None:
     """Split shell command on &&, ||, |, ;, newline outside quotes; return None on unbalanced quotes."""
     segs: list[str] = []
