@@ -2418,6 +2418,26 @@ check(
   !v3Html.includes('hsw-version-banner') && !v3Html.includes('data-version-skew')
 )
 
+const pluginSkewState = Object.assign({}, v3State, { plugin_version: '23.9.9' })
+queryHandler = () => ({ data: pluginSkewState, isError: false })
+const pluginSkewHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'UI-07 a stale gateway plugin version renders the plugin-skew banner',
+  pluginSkewHtml.includes('hsw-version-banner') &&
+    pluginSkewHtml.includes('plugin 23.9.9, cockpit 24.0.0') &&
+    pluginSkewHtml.includes('hsw-panel'),
+  `bytes=${pluginSkewHtml.length}`
+)
+
+const skeletalV3State = { ok: true, v: 3, viewer: { session: 'rt-this-chat' } }
+queryHandler = () => ({ data: skeletalV3State, isError: false })
+const skeletalV3Html = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'UI-07 a v:3-announced skeletal payload gets the partial-contract notice',
+  skeletalV3Html.includes('hsw-version-banner') &&
+    skeletalV3Html.includes('the gateway answered without the v3 state contract')
+)
+
 // UI-03: first-load failure and in-flight load are visible, and a no-room session stays silent.
 queryHandler = () => ({ data: undefined, isError: true, isLoading: false, error: new Error('gateway unreachable') })
 const firstLoadErrorHtml = renderToStaticMarkup(h(surface, { ctx }))

@@ -1,0 +1,249 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "core: forced-close reporting, typed API methods, children_max source, profile ladder, desktop capacity strip, marketplace docs",
+  "title": "Reverify 4 (core + profiles + desktop + MKT) on 68b43b7 - CORE-01/02/03 close, P3..P128 ladder, status line, capacity strip, support-matrix/ledger consistency",
+  "candidate": {
+    "commit": "68b43b7",
+    "commit_full": "68b43b7cf63397ecfbd13405d3a6a3b6bf02a86d",
+    "branch": "v25-production-readiness",
+    "version": "24.0.0",
+    "date_utc": "2026-12-11T13:44:20Z"
+  },
+  "verifier": {
+    "role": "independent read-only verifier (reverify-4 core/profiles/desktop/MKT)",
+    "constraints": [
+      "no code edits",
+      "no installs",
+      "no git writes",
+      "no swarm tools",
+      "no live model calls"
+    ],
+    "only_write": "docs/v25/findings/reverify4-core-mkt.json",
+    "probe_source": "$TMPDIR/reverify4-core-mkt/{probe_core.py,probe_mkt.py} against a read-only git archive export of 68b43b7 under Projects/MAHDI-AQ/.rv4-frozen-68b43b7"
+  },
+  "method": "Read-only probes, not the fix agent's suites. Because the shared worktree received concurrent edits during the session (HEAD stayed 68b43b7; .github/workflows/ci.yml, packages/plugin/_runner/proc_tree.py and tests/test_v25_os_process_registry.py became modified, and docs/v25/findings/reverify4-git-os.json appeared), every probe was run against a fresh `git archive 68b43b7` export outside the worktree. Modules were loaded from that export; every probe used a throwaway HERMES_HOME and its own plugin bus DB, so the repository's DB was never opened. Close/API/capacity probes drive the real bus helpers and the real hive_scope tool with a minimal PluginContext stub; API probes mount the real router in FastAPI and drive it with a TestClient; profile probes call the real preset module and the real /swarm status renderer. The repository suites were run on the same frozen export from a neutral path as secondary evidence.",
+  "environment": {
+    "python": "C:/tmp/venv-swarm/Scripts/python.exe (3.11.15)",
+    "plugin_version": "24.0.0",
+    "node": "v26.4.0",
+    "probe_cases": 14,
+    "probe_pass": 14,
+    "probe_fail": 0,
+    "doc_cases": 7,
+    "doc_pass": 5,
+    "doc_fail": 2,
+    "repo_suite_on_frozen_export": "804 passed, 4 skipped, 0 failed (238s) from Projects/MAHDI-AQ/.rv4-frozen-68b43b7; 98 targeted passes in core/profile/ux/governance suites; desktop surface ALL CHECKS PASSED",
+    "worktree_note": "Started clean at 68b43b7; a concurrent worker later left 3 tracked files modified and one untracked reverify4 finding. None of those edits are part of 68b43b7 and none were used as evidence. The frozen export was used for every result."
+  },
+  "status": "FAIL",
+  "results": [
+    {
+      "question_id": "CORE-01 (forced close over a failed non-skipped writer)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "A forced close names a failed (non-skipped) writer with id, name, status and reasons; the verification_gate refusal names it too; closed/verified/forced are unchanged.",
+      "cases": ["CORE-1a", "CORE-1b", "CORE-1c", "CORE-1d"],
+      "observed": {
+        "setup": "writer step 'api' submitted done with delta+evidence, independent verifier records FAIL -> step status failed; roster parked",
+        "refusal": "ok=false, error_code=verification_gate, scope_id=rv4-core-01, blocking_steps[0]={step_id:1,name:'api',attempt:1,status:'failed',skipped_writer:false,reasons:['failed','latest independent verdict for attempt 1 is FAIL']}",
+        "forced_close": "ok=true, closed=true, verified=false, forced=true, blocking_step_ids=[1], blocking_steps[0] same step/name/status/reasons, skipped_writers absent; DB rows: state=closed, closed_by=forced",
+        "verified_close": "ok=true, verified=true, no blocking_steps/skipped_writers/forced",
+        "force_without_blockers": "ok=true, forced=true, verified=false, no blocking_steps and no invented skipped_writers"
+      },
+      "residual": "none for this clause"
+    },
+    {
+      "question_id": "CORE-02 (typed API methods)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "HEAD is supported on /state and every safe read route; OPTIONS and wrong methods answer a typed 405 with Allow; unknown routes answer a typed 404.",
+      "cases": ["CORE-2a", "CORE-2b", "CORE-2c", "CORE-2d", "CORE-2e"],
+      "observed": {
+        "state": "GET /state 200 ok=true; HEAD /state 200 with content-type application/json",
+        "safe_reads_head_200": {"/telemetry": 200, "/brief": 200, "/audit/verify": 200, "/replay": 200, "/flamegraph": 200, "/transcript": 200},
+        "options_state": "405 {ok:false,error_code:'method_not_allowed',http_status:405,allowed_methods:['GET','HEAD']} with Allow: 'GET, HEAD' and no 'detail'",
+        "unknown_route": "GET /definitely-not-a-route -> 404 {ok:false,error_code:'not_found',http_status:404}",
+        "wrong_method": "POST /state -> 405 typed method_not_allowed",
+        "stream_route": "HEAD /events -> 405 with Allow: 'GET' (blob/SSE routes intentionally stay GET-only)"
+      },
+      "residual": "none"
+    },
+    {
+      "question_id": "CORE-03 (children_max source)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The advertised children_max follows the config source after every spawn and equals the leaf semaphore; 0 stays unlimited.",
+      "cases": ["CORE-3a", "CORE-3b", "CORE-3c"],
+      "observed": {
+        "config_3": "after hive_spawn: limits.children_max=3, children_concurrency_max=3, source='config'; _max_concurrent_children_cap=3; _effective_leaf_concurrency_cap=3",
+        "drift_reconverge": "set_limits(children_max=11) then a second spawn -> limits.children_max=3 and effective cap=3",
+        "zero_unlimited": "config max_concurrent_children=0 -> limits.children_max=0; caps=0; 0 means unlimited"
+      },
+      "residual": "none"
+    },
+    {
+      "question_id": "PROF-01 (P3..P128 preset ladder)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "All eleven presets have exact seat sums, resolvable reporting lines, Primary-only wake_human, and no engine/model/capacity values.",
+      "cases": ["PROF-1"],
+      "observed": {
+        "seats": {"P3": 3, "P5": 5, "P7": 7, "P9": 9, "P12": 12, "P16": 16, "P24": 24, "P32": 32, "P48": 48, "P64": 64, "P128": 128},
+        "reporting_lines": {
+          "P3": {"builder": "primary", "verifier": "primary"},
+          "P5": {"coordinator": "primary", "worker": "coordinator", "verifier": "primary"},
+          "P7": {"coordinator": "primary", "lead": "coordinator", "worker": "lead", "verifier": "primary"},
+          "P128": {"division_coordinator": "primary", "program_office": "primary", "lead": "division_coordinator", "worker": "lead", "verifier": "primary"}
+        },
+        "wake_human": "every preset has exactly one wake_human rung = primary; the human row is last and wake_human=false; mail.owner_wake='primary_only'",
+        "engine_values": "recursive key scan over every profile_spec found no decode_slots/context_limit/context_window/model/gpu/engine/vram/host_capacity key"
+      },
+      "residual": "none"
+    },
+    {
+      "question_id": "PROF-02 (/swarm status profile line)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The status digest renders the active preset and seat count from config, and the live /swarm status handler does the same.",
+      "cases": ["PROF-2"],
+      "observed": {
+        "rendered": {
+          "P3": "Profile    P3 Pocket · 3 seats",
+          "P5": "Profile    P5 Squad · 5 seats",
+          "P7": "Profile    P7 Team · 7 seats",
+          "P9": "Profile    P9 Program · 9 seats",
+          "P12": "Profile    P12 Studio · 12 seats",
+          "P16": "Profile    P16 Crew · 16 seats",
+          "P24": "Profile    P24 Division · 24 seats",
+          "P32": "Profile    P32 Enterprise · 32 seats",
+          "P48": "Profile    P48 Federation · 48 seats",
+          "P64": "Profile    P64 Corporation · 64 seats",
+          "P128": "Profile    P128 Portfolio · 128 seats"
+        },
+        "live_handler": "swarm_profile=P7 -> 'Profile    P7 Team · 7 seats' in real /swarm status output"
+      },
+      "residual": "none"
+    },
+    {
+      "question_id": "UI-01 (desktop capacity/profile strip)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The cockpit renders the configured capacity strip and the engine-profile badge, and hides both when capacity is unconfigured.",
+      "cases": ["UI-CAP-STRIP", "desktop-surface"],
+      "observed": {
+        "surface": "node packages/desktop/tests/surface.test.mjs -> ALL CHECKS PASSED; explicit passes: 'Capacity strip renders configured host capacity (state · active · queued · parked)', 'Capacity strip reads decode slots, context limit, latency class & wait p95 from the payload', 'Header shows the active engine profile badge from capacity.profile', 'Capacity strip and profile badge hide when capacity is unconfigured'",
+        "source": "packages/desktop/src/07d-capacity-strip.js contains hsw-cap-strip and hsw-cap-profile/data-cap-profile",
+        "bundle": "packages/desktop/plugin.js contains hsw-cap-strip and hsw-cap-profile/data-cap-profile"
+      },
+      "residual": "The real Hermes Desktop mount and the headless Chromium browser suite were not run (no npm install); this is the SSR contract plus built-bundle inspection."
+    },
+    {
+      "question_id": "E2E-01 (P3/P5/P7 end-to-end)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Deterministic P3/P5/P7 profile end-to-end tests are green on the frozen candidate.",
+      "cases": ["test_v25_profile_e2e.py"],
+      "observed": {
+        "pytest": "packages/plugin/tests/test_v25_profile_e2e.py -> 5 passed (P3 flat seats/claims/verification/close; P5 coordinator hub routing/claims/verdicts/close; P7 lead layer routing/ladder/disjoint claims/verdicts/close; P7 configured-capacity queue)",
+        "full_suite": "frozen 68b43b7 from a neutral path: 804 passed, 4 skipped, 0 failed"
+      },
+      "residual": "Live model-backed P3/P5/P7 was not run (no live model calls), matching the documented limitation."
+    },
+    {
+      "question_id": "MKT-01 (links + personal data + doctor path)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Release docs have no broken relative links, no personal data, and document a reachable doctor command.",
+      "cases": ["MKT-LINKS", "MKT-PII", "MKT-DOCTOR"],
+      "observed": {
+        "links": "62 relative links across 18 release-facing docs; 0 broken",
+        "pii": "0 hits for real home paths, emails or API keys; only placeholders (/home/x, /Users/example, C:\\Users\\example) and the MAHDI-AQ org name",
+        "doctor": "'hermes plugins doctor' documented in README, CONTRIBUTING, SUPPORT-MATRIX, SUPPORT-BUNDLE and v25/plan; `hermes plugins doctor --help` exits 0 and advertises --ci"
+      },
+      "residual": "none"
+    },
+    {
+      "question_id": "MKT-02 (question-bank/ledger counts)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The question bank, ledger domain table and findings inventory agree.",
+      "cases": ["MKT-COUNTS-BANK"],
+      "observed": {
+        "bank": "101 question ids across 13 domains (ARCH/INS/COLD/LIFE/SCALE/DATA/SEC/GIT/API 8 each; UI/MKT/OPS 7 each)",
+        "findings": "13 auditor packages + 16 verification artifacts at the candidate (17 including this reverify wave)",
+        "ledger": "13 domain rows; column sums 101 questions / 51 P0 / 41 P1 / 9 P2 / 101 answered / 76 passed / 16 open, identical to the declared Total row"
+      },
+      "residual": "none; ledger counts describe the verifier-resolved view and explicitly differ from audit_score's frozen-package pass count (53), which the ledger explains"
+    },
+    {
+      "question_id": "MKT-03 (support-matrix count vs candidate)",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "The support matrix quotes a suite count and verification commit that do not match the 68b43b7 candidate.",
+      "cases": ["MKT-COUNTS-MATRIX"],
+      "observed": {
+        "matrix_commit": "ab95d26",
+        "candidate": "68b43b7",
+        "quoted": "669 passed, 7 skipped (676 collected) at ab95d26",
+        "candidate_actual": "808 collected; 804 passed, 4 skipped on a clean frozen export",
+        "delta": "+132 tests added by 68b43b7; the matrix itself says it is an ab95d26 snapshot while the tree held uncommitted fixes, but the candidate has no recorded count"
+      },
+      "residual": "Support matrix is honest about being an ab95d26 snapshot but is not a statement about the release candidate; MKT-05 in the ledger remains open FAIL ('support matrix is 29 commits stale')."
+    },
+    {
+      "question_id": "MKT-04 (cross-document claim consistency)",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "README contradicts the support matrix and marketplace checklist on headless Chromium, and calls ab95d26 'this commit' at 68b43b7.",
+      "cases": ["MKT-CLAIM-CONSISTENCY"],
+      "observed": {
+        "chromium": "README line 224-225: 'The SSR contract, headless Chromium browser verification, and capacity/profile checks pass'; SUPPORT-MATRIX line 102 and MARKETPLACE-CHECKLIST row 11: 'Desktop headless Chromium suite | Unverified/UNVERIFIED ... not run'",
+        "sha": "README line 210: 'the latest recorded run on this commit (`ab95d26`, run 48773945254)'; HEAD is 68b43b7",
+        "sha_spread": "README/matrix cite ab95d26, ledger candidate is 3857258, release candidate is 68b43b7",
+        "other_stale_counts": "docs/ARCHITECTURE.md (240/317 collected) and docs/CONSULTATION-BRIEF.md (240 passed/2 skipped) quote pre-v25 counts against 808 now",
+        "ledger": "MKT-05 is still an open FAIL; the full audit is marked 'In progress' and release requires both the frozen-package gate and verifier view green"
+      },
+      "residual": "Documentation contradicts itself in the same commit: a reader cannot tell whether headless Chromium was run, and 'this commit' points one commit behind the candidate."
+    }
+  ],
+  "residual_risks": [
+    {
+      "id": "R1",
+      "severity": "P1",
+      "area": "marketplace/docs",
+      "statement": "README claims headless Chromium browser verification passes while SUPPORT-MATRIX and MARKETPLACE-CHECKLIST mark the same suite UNVERIFIED. This is a direct same-commit contradiction, not a missing detail."
+    },
+    {
+      "id": "R2",
+      "severity": "P2",
+      "area": "marketplace/docs",
+      "statement": "README says 'on this commit (ab95d26)' at HEAD 68b43b7; the matrix verifies ab95d26; the ledger candidate is 3857258. Three different SHAs are presented as the release/audit candidate."
+    },
+    {
+      "id": "R3",
+      "severity": "P2",
+      "area": "marketplace/docs",
+      "statement": "The matrix still quotes 669 passed / 7 skipped (676) from ab95d26 while 68b43b7 collects 808 and runs 804 passed / 4 skipped. The candidate's own suite number is unrecorded in the release docs."
+    },
+    {
+      "id": "R4",
+      "severity": "P3",
+      "area": "marketplace/docs",
+      "statement": "docs/ARCHITECTURE.md and docs/CONSULTATION-BRIEF.md quote much older test/module counts (240/317 collected; 30 modules) that no longer describe the tree."
+    },
+    {
+      "id": "R5",
+      "severity": "info",
+      "area": "verification environment",
+      "statement": "A concurrent worker modified three tracked files and added reverify4-git-os.json during the session. Those edits are not part of 68b43b7; all probes ran against a git archive export. A test that keys on a path containing 'scratch' (test_v25_policies_facade) or on a Temp-root parent (test_v11_ade) can fail from a scratch/Temp export path; both pass from the real repo path and from a neutral sibling path, so the candidate suite is green."
+    }
+  ],
+  "not_run": [
+    "External http(s) links were not fetched (relative links only; no network calls were made)",
+    "Live multi-agent / model-backed P3/P5/P7 run (no live model calls)",
+    "Real Hermes Desktop mount and headless Chromium suite (npm install is an install; SSR contract was run)",
+    "Installed-host gateway/API E2E (all probes are in-process against a frozen export)",
+    "GIT-02 escape, OS/process-registry and capacity-scrub lenses (separate reverify files)"
+  ],
+  "summary": "At 68b43b7 the code-facing clauses pass: 14/14 independent probe cases and 804 passed/4 skipped in the frozen-export repository suite (98 targeted core/profile/UX/governance tests, desktop SSR ALL CHECKS PASSED). A forced close over a failed non-skipped writer now names the step (blocking_steps with id/name/status/reasons, blocking_step_ids=[1]) in both the verification_gate refusal and the forced close while closed=true/verified=false/forced=true stay unchanged; a verified close and a blocker-free forced close stay clean. HEAD now answers 200 on /state and every safe read route, OPTIONS and wrong methods return a typed method_not_allowed 405 with Allow, and unknown routes return a typed 404 (SSE/blob routes stay GET-only). children_max follows the config source after every spawn (3 -> 3, drifted 9/11 -> 3, 0 -> unlimited) and equals the leaf semaphore. All eleven presets P3..P128 have exact seat sums, resolvable reporting lines, exactly one Primary wake_human, no engine/model/capacity keys, and each renders its profile line in /swarm status; the desktop capacity strip and profile badge pass the SSR contract. MKT is where the candidate fails: links are clean (62/62), personal data is absent, the doctor path is documented and reachable, and bank/ledger counts agree (101 questions/13 domains/13 packages/16 artifacts; 101/51/41/9/101/76/16), but the support matrix still quotes ab95d26's 669 passed/7 skipped (676) against 808 collected (804 passed/4 skipped) at 68b43b7, README calls ab95d26 'this commit' at 68b43b7, and README says headless Chromium verification passes while the support matrix and marketplace checklist both say it is UNVERIFIED. The docs themselves keep MKT-05 open FAIL, so the release documentation is not internally consistent enough for release." 
+}

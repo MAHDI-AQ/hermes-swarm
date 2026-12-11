@@ -46,9 +46,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # main() prints the typed dependency envelope
+    yaml = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _prereq  # noqa: E402  (sibling recovery-script preflight)
 PLUGIN_SRC = ROOT / "packages" / "plugin"
 DESKTOP_SRC = ROOT / "packages" / "desktop"
 SKILLS_SRC = PLUGIN_SRC / "skills"
@@ -1443,6 +1448,10 @@ def _run(args: argparse.Namespace, home: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    missing = _prereq.missing_requirements()
+    if missing:
+        print(_prereq.format_missing(missing), file=sys.stderr)
+        return _prereq.EXIT_DEPENDENCY
     ap = argparse.ArgumentParser(description="Install, verify, or uninstall Hermes Swarm.")
     ap.add_argument(
         "--uninstall",

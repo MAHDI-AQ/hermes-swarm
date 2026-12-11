@@ -97,7 +97,16 @@ def _env() -> dict[str, str]:
     return env
 
 
-def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 600) -> subprocess.CompletedProcess[str]:
+def _run(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 600,
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = _env()
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         argv,
         cwd=str(cwd) if cwd else None,
@@ -105,7 +114,7 @@ def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 600) -> sub
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=_env(),
+        env=env,
         timeout=timeout,
         check=False,
     )
@@ -369,11 +378,31 @@ def restore(home: Path, backup: Path) -> list[str]:
 # ---------------------------------------------------------------------- actions
 
 
+def _installer_supports_home_flag(tree: Path) -> bool:
+    """Older releases may predate ``install.py --hermes-home``.
+
+    A rollback must be able to target a tagged release, not only a tree built from
+    the current branch. Probe the target installer's own help; when the flag is
+    absent, pass the home through ``HERMES_HOME`` instead.
+    """
+    proc = _run(
+        [sys.executable, str(tree / "scripts" / "install.py"), "--help"],
+        cwd=tree,
+        timeout=120,
+    )
+    return "--hermes-home" in f"{proc.stdout}\n{proc.stderr}"
+
+
 def _install(from_tree: Path, home: Path, *, run_verify: bool) -> int:
-    args = [sys.executable, str(from_tree / "scripts" / "install.py"), "--hermes-home", str(home)]
+    args = [sys.executable, str(from_tree / "scripts" / "install.py")]
+    env_extra: dict[str, str] = {}
+    if _installer_supports_home_flag(from_tree):
+        args.extend(["--hermes-home", str(home)])
+    else:
+        env_extra["HERMES_HOME"] = str(home)
     if run_verify:
         args.insert(2, "--verify")
-    proc = _run(args, cwd=from_tree)
+    proc = _run(args, cwd=from_tree, env_extra=env_extra)
     sys.stdout.write(proc.stdout or "")
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr or "")
@@ -389,10 +418,13 @@ def _install_and_verify(tree: Path, home: Path) -> int:
 
 
 def _verify(tree: Path, home: Path) -> int:
-    proc = _run(
-        [sys.executable, str(tree / "scripts" / "install.py"), "--verify", "--hermes-home", str(home)],
-        cwd=tree,
-    )
+    args = [sys.executable, str(tree / "scripts" / "install.py"), "--verify"]
+    env_extra: dict[str, str] = {}
+    if _installer_supports_home_flag(tree):
+        args.extend(["--hermes-home", str(home)])
+    else:
+        env_extra["HERMES_HOME"] = str(home)
+    proc = _run(args, cwd=tree, env_extra=env_extra)
     sys.stdout.write(proc.stdout or "")
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr or "")

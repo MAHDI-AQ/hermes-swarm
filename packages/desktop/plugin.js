@@ -167,9 +167,9 @@ const isSkeletalState = data => {
 
 /** Non-null when the gateway's plugin version disagrees with the bundled one. */
 const pluginVersionSkew = data => {
-  const announced = String((data && data.plugin_version) || '').trim()
-  const bundled = String(PLUGIN_VERSION_FALLBACK || '').trim()
-  if (!announced || !bundled || bundled === PLUGIN_VERSION_FALLBACK) return null
+  const announced = String((data && data.plugin_version) || '').trim().replace(/^v/i, '')
+  const bundled = String(PLUGIN_VERSION_FALLBACK || '').trim().replace(/^v/i, '')
+  if (!announced || !bundled || bundled.startsWith('__HERMES')) return null
   if (announced === bundled) return null
   return { announced, bundled }
 }
@@ -8566,7 +8566,7 @@ function SwarmBandStandby({ t, expanded = false, loading = false, error = '', tr
 function VersionBanner({ t, data }) {
   const skew = stateVersionSkew(data)
   const pSkew = pluginVersionSkew(data)
-  const partial = !skew && isUnversionedState(data) && isSkeletalState(data)
+  const partial = !skew && isSkeletalState(data)
   if (!skew && !pSkew && !partial) return null
   const lines = []
   if (skew) lines.push(t('notice.apiLine', `v${skew.api}`, `v${skew.expected}`))
