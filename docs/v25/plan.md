@@ -227,9 +227,11 @@ Checklist, all evidence-backed:
 
 - **The inference engine owns sessions, KV caches and decode slots.** The plugin must not manage VRAM,
   KV-cache eviction, or a model runtime. Hermes sees an API capacity profile.
-- Current profile: **32 active sessions, 16 parallel decode slots, 32 KV caches ready**; 48/64 active is
-  possible but roughly doubles latency because only 16 can decode in parallel. Hundreds of agents can be
-  parked/retired to RAM/NVMe and restored in seconds.
+- Current profile: **32 active sessions, 32 KV caches ready**, with two decode modes:
+  - **Depth:** 16 parallel decode slots, **512k context per agent**, normal TPS.
+  - **Breadth:** 32 parallel decode slots, **200k context per agent**, **20–30 TPS**.
+- 48/64 active is possible but roughly doubles latency because only 16 or 32 can decode in parallel.
+  Hundreds of agents can be parked/retired to RAM/NVMe and restored in seconds.
 - **Tens to hundreds** on other hosts. The plugin limits only **logical active sessions**; role definitions,
   tasks, scopes and parked sessions are not capped.
 - No worker or helper can starve the coordinator, a lead, or an independent verifier.
@@ -245,6 +247,24 @@ Checklist, all evidence-backed:
 The plugin does **not** page, evict, or pin KV caches. It reads the capacity profile and marks logical
 sessions `active`, `queued`, `parked`, or `retired`. `park`/`unpark` are logical transitions requested
 through the host, not memory operations.
+
+### Decode profiles
+
+| Profile | Decode slots | Context per agent | TPS | Best for |
+|---|---:|---:|---|---|
+| **Depth** | 16 | 512k | normal | long-context codebases, research, control/verification, interactive work |
+| **Breadth** | 32 | 200k | 20–30 | many small tasks, parallel workers, batch work |
+| **Oversubscribed** | 16 or 32 decode | profile-dependent | doubles latency | 48/64 active; extra sessions parked/queued |
+
+Admission is **context-aware**:
+
+- An agent declares a `context_budget` and a `latency_class` (interactive or batch).
+- `context_budget > 200k` can only run in **Depth**; it is never admitted to Breadth.
+- Small, batch-tolerant tasks may run in **Breadth**; interactive control/verification prefers Depth.
+- The plugin never truncates context to fit a profile. If no suitable profile is active, the spawn queues.
+- Profile changes drain or wait for safe points; no mid-flight switch. Hysteresis prevents profile thrash.
+- Control, verifier and lead reservations apply in both profiles; workers/helpers can be parked.
+- The board exposes `profile`, `decode_slots`, `context_limit`, `tps_class`, and `queued_by_context`.
 
 ### Slot classes
 
@@ -278,6 +298,8 @@ Helpers are never a dependency: if no helper session is available, the worker do
 - Fill all 32 active sessions with helpers: a lead spawn parks a helper.
 - All workers waiting on helpers: fallback completes; no deadlock.
 - 32 active / 16 decode: engine restores parked sessions; control latency unaffected; page-in ≤3 s.
+- 16 decode × 512k and 32 decode × 200k both exercised; a >200k-context task is never admitted to Breadth.
+- Profile switch drains/waits for a safe point; no mid-flight context truncation; hysteresis prevents thrash.
 - 48/64 active: plugin marks `latency_class=degraded`, keeps control/verify/lead reserved, and does not
   spawn helpers unless a worker explicitly needs one.
 - 100-session simulation: one lead cannot monopolize; no role/tree/member cap.
@@ -288,14 +310,17 @@ Helpers are never a dependency: if no helper session is available, the worker do
 ### Implementation slices
 
 - [ ] `_bus/capacity.py`: logical slot classes, reservations, queue, leases, park/unpark requests,
-  preemption, wait-for graph. It reads an engine capacity profile; it does not manage KV cache or VRAM.
+  preemption, wait-for graph. It reads an engine capacity profile and routes by `context_budget` /
+  `latency_class`; it does not manage KV cache or VRAM.
 - [ ] `hive_spawn` / lifecycle hooks: acquire/release a logical active session; return `queued` instead of rejecting.
-- [ ] `_runner` capacity adapter: read the host/engine profile (`active_sessions`, `parallel_decode`,
-  `max_parked`, `restore_latency_s`, `latency_class`); request park/unpark through the host; no page hooks.
-- [ ] Board: `capacity` object (`active`, `parallel_decode`, `parked`, `queued`, `latency_class`,
-  `used_by_class`, `preemptions`, `wait_p95`).
-- [ ] Watchdog: expired slot leases, starvation/deadlock alerts.
-- [ ] Tests: 16/32/48/64 active profiles; 100-session simulation; 200 role definitions; helper fallback; crash/restart.
+- [ ] `_runner` capacity adapter: read the host/engine profile (`active_sessions`, `decode_slots`,
+  `context_limit`, `tps_class`, `max_parked`, `restore_latency_s`, `latency_class`); request profile
+  switches/park/unpark through the host; no page hooks.
+- [ ] Board: `capacity` object (`profile`, `active`, `decode_slots`, `context_limit`, `tps_class`,
+  `parked`, `queued`, `queued_by_context`, `latency_class`, `used_by_class`, `preemptions`, `wait_p95`).
+- [ ] Watchdog: expired slot leases, starvation/deadlock alerts, profile-thrash guard.
+- [ ] Tests: 16×512k and 32×200k profiles; 48/64 active; >200k routing; 100-session simulation;
+  200 role definitions; helper fallback; crash/restart.
 - [ ] Docs: support matrix and operator guide for capacity/residency.
 
 ---
