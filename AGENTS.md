@@ -30,16 +30,21 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 ## Hermes Lab VM (isolated plugin testing)
 
 Use the dedicated WSL2 distro `hermes-lab` for live Hermes/plugin experiments. Never restart or mutate the
-primary Hermes install to test plugin code.
+primary Hermes install to test plugin code. This section is deliberately sprint-agnostic: sync the repo to
+whatever branch or release is under test, and do not encode a version number here.
 
 - **Launch:** `wsl -d hermes-lab -u hermes -- bash -lc 'export PATH="$HOME/.local/bin:$PATH"; hermes ...'`
-- **Repo:** `~/hermes-swarm-native` (clone of this repo, branch `v25-production-readiness`). Install with
-  `python3 scripts/install.py`, verify with `hermes plugins doctor hermes-swarm --ci`.
-- **Model policy:** only `opencode-go` / `deepseek-v4.1-flash`. Set `agent.reasoning_effort: medium` and
-  `delegation.reasoning_effort: medium`; delegation provider/model must be the same. Never use another model.
-- **Quota discipline:** prefer unit/integration tests with no LLM. One minimal live completion per test batch;
-  `delegation.max_concurrent_children: 4`, `max_spawn_depth: 1`. Kill the swarm and terminate the distro after
-  the experiment. The goal is to prove functionality, not to ship a finished product in the VM.
+- **Repo:** clone this repository into `~/hermes-swarm-native`; before each experiment, fetch and check out the
+  branch under test. Install with `python3 scripts/install.py`; verify with
+  `hermes plugins doctor hermes-swarm --ci` (expect the manifest's tool/hook counts).
+- **Model policy:** use only the route configured in the VM; do not let delegation or auxiliary tasks fall back
+  to another model. The current lab route is `opencode-go` / `deepseek-v4.1-flash` with
+  `agent.reasoning_effort: medium` and `delegation.reasoning_effort: medium`. The owner may change this route;
+  change it in config, not in this file.
+- **Quota discipline:** prefer unit/integration tests that make no LLM calls. Run targeted tests first; the full
+  suite only before integration. One minimal live completion per test batch; keep
+  `delegation.max_concurrent_children` small and `max_spawn_depth: 1`. Kill the swarm and terminate the distro
+  after the experiment. The goal is to prove functionality, not to ship a finished product in the VM.
 - **Secrets:** `.env` is `0600`; copy only the needed key into the VM; never print or commit credentials.
 - **Closeout:** record the evidence, kill the swarm, `wsl --terminate hermes-lab`, and export a snapshot when a
   configuration is worth keeping. A green unit suite is not a live-swarm proof; a live-swarm proof is not a
@@ -48,7 +53,7 @@ primary Hermes install to test plugin code.
 ## Invariants
 
 - **100% Plugin-Only**: Zero edits to `hermes-agent` core. A plugin loads once per session: code changes require a new chat, config changes require a gateway restart.
-- **Canonical Version Lockstep**: `packages/plugin/plugin.yaml` (`24.0.0`) is the single source of truth across `__init__.py`, `bus.py`, `skills/*/SKILL.md`, and `packages/desktop/.hermes-package.json`.
+- **Canonical Version Lockstep**: `packages/plugin/plugin.yaml` is the single source of truth for the version; keep `__init__.py`, `bus.py`, `skills/*/SKILL.md`, and `packages/desktop/.hermes-package.json` in lockstep with it. Never hardcode a version in docs or tests.
 - **Session & Scope Isolation**: Every row is addressed by `swarm_id` / `scope_id`; a session never leaks into another session's rows.
 - **Fail-Safe Handlers & Sandbox**: Tool handlers never raise (return `{"ok": false, "error": "…"}`). Hooks never raise and are no-ops without a swarm. The desktop plugin runs in-process via `ctx.rest` and `ctx.socket('/ws')`, never importing app internals.
 - **No Idle Polling / Append-Only Messages**: `/events` SSE and `/ws` wake via `EVENT_HUB` + `PRAGMA data_version` checks (zero 1s idle SQLite polling). Messages are append-only.
