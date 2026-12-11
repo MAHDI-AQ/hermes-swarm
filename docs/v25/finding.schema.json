@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MAHDI-AQ/hermes-swarm/docs/v25/finding.schema.json",
+  "title": "hermes-swarm audit findings",
+  "description": "One file per auditor. Every FAIL must carry reproducible evidence; UNVERIFIED is a valid, honest verdict.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["audit_id", "auditor", "commit", "findings"],
+  "properties": {
+    "audit_id": {
+      "type": "string",
+      "pattern": "^v25-[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "auditor": {
+      "type": "string",
+      "enum": [
+        "architect",
+        "install-matrix",
+        "lifecycle",
+        "concurrency",
+        "storage-recovery",
+        "security",
+        "worktree-git",
+        "board-api",
+        "desktop-ui",
+        "cross-platform",
+        "marketplace",
+        "operations",
+        "verifier"
+      ]
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "domain": {
+      "type": "string",
+      "enum": ["ARCH", "INS", "COLD", "LIFE", "SCALE", "DATA", "SEC", "GIT", "API", "UI", "OS", "MKT", "OPS"]
+    },
+    "findings": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question_id", "verdict", "severity", "title", "evidence"],
+        "properties": {
+          "question_id": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}-[0-9]{2}$"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": ["PASS", "FAIL", "UNVERIFIED", "BLOCKED"]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1", "P2", "P3"]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          },
+          "evidence": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "detail"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["file_line", "command", "payload", "test", "trace", "reasoning"]
+              },
+              "detail": {
+                "type": "string",
+                "minLength": 8
+              },
+              "file_line": {
+                "type": "string",
+                "pattern": "^[^:]+:[0-9]+(-[0-9]+)?$"
+              },
+              "command": {
+                "type": "string"
+              },
+              "output": {
+                "type": "string"
+              },
+              "repro": {
+                "type": "string"
+              }
+            }
+          },
+          "impact": {
+            "type": "string"
+          },
+          "fix": {
+            "type": "string"
+          },
+          "test": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "string",
+            "enum": ["high", "medium", "low"]
+          },
+          "confirmed_by": {
+            "type": "string"
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "verdict": { "const": "FAIL" } } },
+            "then": {
+              "required": ["impact", "fix", "test"],
+              "properties": {
+                "evidence": {
+                  "required": ["kind", "detail", "repro"]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

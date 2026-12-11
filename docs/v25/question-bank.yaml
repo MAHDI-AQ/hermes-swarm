@@ -1,0 +1,466 @@
+# v25 audit question bank — failure-shaped questions with evidence oracles
+#
+# Rules for every question:
+#   - It names a scenario, a failure mode, and an observable oracle.
+#   - PASS requires evidence; FAIL requires a reproduction; UNVERIFIED is a valid answer.
+#   - A question that cannot fail is not an audit question; delete or rewrite it.
+#   - Severity is user impact: P0 data loss/security/install blocker, P1 broken core flow,
+#     P2 degradation, P3 polish.
+version: 1
+audience: "hermes-swarm 25.0.0 — marketplace, open source, thousands of Hermes users"
+domains:
+  - id: ARCH
+    title: Architecture, invariants & ownership
+    questions:
+      - id: ARCH-01
+        severity: P0
+        question: "Build the import graph for every Python module. Is there any cycle, upward dependency, or import that only works because of sys.path insertion?"
+        oracle: "Fresh-process import of every module; graph has no cycle; no module imports a facade from a submodule; no ImportError suppressed to hide a missing parent-package import."
+      - id: ARCH-02
+        severity: P0
+        question: "For each shared mutable state (runtime config, locks, caches, live telemetry, active runners, timers), who is the single writer, and how does another process observe it?"
+        oracle: "Owner named per state; cross-process path verified (SQLite or atomic sidecar); no RAM-only state that another process must read."
+      - id: ARCH-03
+        severity: P0
+        question: "Which invariants are enforced only by prompt prose or convention, not by code and a test?"
+        oracle: "Every invariant in docs/ARCHITECTURE.md §4 maps to an enforcement site and a test; prose-only enforcement is listed as a finding."
+      - id: ARCH-04
+        severity: P1
+        question: "Which feature requires editing more than three packages to change one behavior, and why?"
+        oracle: "Change-impact list per public action; any action crossing >3 packages has a documented reason or a coupling finding."
+      - id: ARCH-05
+        severity: P1
+        question: "Which module exceeds the size guide, and what separable concerns does it mix?"
+        oracle: "wc -l per module; files >1,100 L named with a split plan; files >1,800 L are P1."
+      - id: ARCH-06
+        severity: P1
+        question: "Which logic exists in two copies (schemas, defaults, role lists, path resolution, version parsing) and can drift?"
+        oracle: "Grep for duplicate constants/parsers; one owner per concern; lockstep test or generated copy."
+      - id: ARCH-07
+        severity: P0
+        question: "Which host API is called without capability detection, and what happens on an older or newer Hermes host?"
+        oracle: "Signature/feature detection before use; fallback path exercised with a fake host; no hard requirement on an unmerged core patch."
+      - id: ARCH-08
+        severity: P2
+        question: "What is dead code, legacy compatibility, or an unused abstraction, and what would break if deleted?"
+        oracle: "Reference scan; deletion candidate has zero call sites and zero tests; keep only with a named external contract."
+
+  - id: INS
+    title: Installation, upgrade & uninstall
+    questions:
+      - id: INS-01
+        severity: P0
+        question: "Fresh Windows, non-admin, no existing %LOCALAPPDATA%\\hermes: does install create a complete tree, enable the plugin, and pass --verify without writing outside the chosen home?"
+        oracle: "install.py --hermes-home <tmp> exit 0; --verify exit 0; manifest hashes match; no file created outside <tmp>."
+      - id: INS-02
+        severity: P0
+        question: "Upgrade while a live process holds one installed file open: are every unlocked file preserved, the locked file reported, and the exit code 3?"
+        oracle: "Real handle on one file; install; sibling files unchanged; locked list names the file; exit 3; re-run after release succeeds."
+      - id: INS-03
+        severity: P0
+        question: "Upgrade from the previous release with obsolete files: are stale files pruned, config comments preserved, and version parity exact?"
+        oracle: "Seed an old tree; install; obsolete files gone; config diff only intended keys; --verify 0."
+      - id: INS-04
+        severity: P0
+        question: "Uninstall: does it remove plugin, desktop half, and both skills, disable the plugin, preserve user data, and handle read-only files?"
+        oracle: "uninstall exit 0; paths gone; config disabled; swarm-bus data untouched; read-only file removal succeeds."
+      - id: INS-05
+        severity: P1
+        question: "Paths with spaces, non-ASCII, long Windows paths, and junctions: do install, verify, and uninstall still work?"
+        oracle: "Matrix run over 4 path shapes; exit 0 each; no truncation; junction target not followed destructively."
+      - id: INS-06
+        severity: P1
+        question: "Offline install on a clean machine with no network: does it avoid downloads and give an actionable error for a missing prerequisite?"
+        oracle: "Network disabled; install succeeds from the repo; missing-Python case names the requirement and exits non-zero."
+      - id: INS-07
+        severity: P1
+        question: "Run install twice in a row and interleave a version change: is the result idempotent with no duplicate config keys or mixed files?"
+        oracle: "Two installs; byte-identical manifest; one plugins.enabled entry; --verify 0; version lockstep exact."
+      - id: INS-08
+        severity: P2
+        question: "Does the installer touch any path outside its declared home, temp staging, or config file?"
+        oracle: "Filesystem trace; only declared paths written; staging removed; no global cache or user profile writes."
+
+  - id: COLD
+    title: First run, opt-in & cold-session purity
+    questions:
+      - id: COLD-01
+        severity: P0
+        question: "Plain chat with no swarm: does the plugin open zero SQLite connections, start zero threads, and write zero files?"
+        oracle: "Trace sqlite3.connect, thread creation, and file writes across 20 tool calls and 5 API calls; all zero."
+      - id: COLD-02
+        severity: P0
+        question: "Reading the swarm skill: is discovery advisory, with no arm and no tool restriction?"
+        oracle: "Skill read; session not in armed set; full toolset remains; one advisory hint only."
+      - id: COLD-03
+        severity: P0
+        question: "After an explicit arm, does /swarm off disarm immediately with no stale hint or blocked write?"
+        oracle: "Arm; /swarm off; next tool call not gated; no armed hint remains."
+      - id: COLD-04
+        severity: P0
+        question: "Do synthetic user-role frames (delegation results, compaction summaries, internal notifications) arm a session or inject a role hint?"
+        oracle: "Feed each frame type; armed set unchanged; no role hint; no gate."
+      - id: COLD-05
+        severity: P0
+        question: "Does a casual mention of 'swarm' in a bug report arm Vision-Only Primary?"
+        oracle: "Phrase corpus; none arms; explicit /swarm or opt-in request does arm."
+      - id: COLD-06
+        severity: P1
+        question: "With missing, corrupt, or partial config, does the plugin start with documented defaults and no crash?"
+        oracle: "Config matrix (absent, empty, malformed, wrong types); defaults applied; one warning; no traceback."
+      - id: COLD-07
+        severity: P0
+        question: "On a host whose register_tool has no defer parameter, do all 9 tools register and does the prompt explain the one-hop tool_call path?"
+        oracle: "Fake ctx without defer; 9 registrations; prompt contains tool_call schema guidance; zero tool_search instruction; live tool_call works."
+      - id: COLD-08
+        severity: P1
+        question: "After context compaction mid-swarm, are arming, role hints, direct tools, and the frozen tool snapshot preserved?"
+        oracle: "Compaction simulation; armed state and direct tool names unchanged; no re-defer; one turn continues."
+
+  - id: LIFE
+    title: Swarm lifecycle & state machine
+    questions:
+      - id: LIFE-01
+        severity: P0
+        question: "Enumerate every roster state and transition. Which illegal transitions are refused in code, and which are only avoided by convention?"
+        oracle: "State table with guard per edge; retired->active only by explicit revive; illegal edge test returns refusal."
+      - id: LIFE-02
+        severity: P0
+        question: "Close a root scope with active teammates: are they dormant/standby (not retired), and are open-step claims retained?"
+        oracle: "Close; states and claim rows asserted; no retired clobber; no lost unread messages."
+      - id: LIFE-03
+        severity: P0
+        question: "Reopen after close: are scope, sessions, worktree paths, tips, and claims restored without stale paths?"
+        oracle: "Close; reopen; write succeeds in re-provisioned worktree; roster paths point at live dirs."
+      - id: LIFE-04
+        severity: P0
+        question: "Spawn a role name that exists as retired with a warm tip: is it revived in place, or does a duplicate ghost row appear?"
+        oracle: "Spawn; one roster row; tip session reused; fresh=True produces a clone; hive_post to retired stays blocked."
+      - id: LIFE-05
+        severity: P0
+        question: "Kill the process mid-turn (before submit, during submit, after evidence, before close): what is replayed, duplicated, or lost on restart?"
+        oracle: "Four crash points; exactly-once behavior for messages/steps; no duplicate claims or orphan runners; recovery documented."
+      - id: LIFE-06
+        severity: P0
+        question: "Cancel a step while its worker is active: does the worker stop, the status match what the tool returns, and the DAG remain valid?"
+        oracle: "Cancel active step; runner cancelled; status skipped/cancelled consistent; dependents evaluate; no zombie thread."
+      - id: LIFE-07
+        severity: P0
+        question: "Coordinator closes a root while a child pod has unverified writes: is close refused, and does tree-wide QA cover the child?"
+        oracle: "Child write without verdict; close refused; after verdict, close succeeds; summary includes descendants."
+      - id: LIFE-08
+        severity: P1
+        question: "At max_cost, max_epochs, tree_cap, max_spawn_depth, and max_wakes boundaries, is 0 truly unlimited and is 1 exact?"
+        oracle: "Boundary matrix at 0/1/limit/limit+1; no premature stop at 0; exact stop at 1; cycle detection still active at unlimited."
+
+  - id: SCALE
+    title: Concurrency, scale & resource bounds
+    questions:
+      - id: SCALE-01
+        severity: P0
+        question: "At 50 and 200 concurrent members, do post/claim/audit operations complete without SQLITE_BUSY failures and with monotonic board_seq?"
+        oracle: "Load harness; zero unretried busy errors; strictly increasing per-root sequence; p95 latency recorded."
+      - id: SCALE-02
+        severity: P0
+        question: "Two sibling pods claim overlapping paths under the same root: is the overlap detected before either writes?"
+        oracle: "Claim A in pod 1; claim overlap in pod 2; second claim refused; release allows retry."
+      - id: SCALE-03
+        severity: P0
+        question: "List every lock and its acquisition order across bus, runner, watchdog, and installer. Can two threads acquire them in opposite order?"
+        oracle: "Lock graph acyclic or documented order; stress test with randomized delays; no deadlock in 10k operations."
+      - id: SCALE-04
+        severity: P1
+        question: "With clock skew between threads and processes, do timers, cooldowns, wakes, and watchdog stalls still fire correctly?"
+        oracle: "Monotonic clock for intervals; wall clock only for display; skew injection test; no permanent stall."
+      - id: SCALE-05
+        severity: P1
+        question: "At 10x normal load, which resource grows unbounded: threads, FDs, WAL, CAS blobs, stream buffers, or worktrees?"
+        oracle: "Soak test with counters; every resource has a cap or retention path; no growth after settle."
+      - id: SCALE-06
+        severity: P1
+        question: "Does a slow Desktop client or SSE consumer apply backpressure, or does the server buffer without bound?"
+        oracle: "Slow consumer test; bounded queue/coalescing; dropped/stale frames counted; memory stable."
+      - id: SCALE-07
+        severity: P1
+        question: "Do parallel worktree merges serialize on the repository, and can one merge abort another's live merge?"
+        oracle: "8 concurrent merges; one at a time; no git merge --abort from a sibling; conflicts surfaced."
+      - id: SCALE-08
+        severity: P2
+        question: "Does the watchdog sweep scale with the number of partitions, and does it skip the legacy base DB without an explicit override?"
+        oracle: "N partitions; sweep time bounded; legacy skipped; explicit HERMES_SWARM_DB_PATH included."
+
+  - id: DATA
+    title: Storage, migration & recovery
+    questions:
+      - id: DATA-01
+        severity: P0
+        question: "Crash between a CAS blob write and its DB row commit: is the result an orphan blob (safe) rather than a dangling row (broken)?"
+        oracle: "Fault injection at both sides; no row without blob; orphan cleanup via retention; no data loss."
+      - id: DATA-02
+        severity: P0
+        question: "Run retention with an open scope, a closed scope, and an intact audit chain: what is deleted, what is preserved, and is the chain still verifiable?"
+        oracle: "Retention pass assertions; open scope untouched; closed partition removed; audit chain verify remains true."
+      - id: DATA-03
+        severity: P0
+        question: "Migrate a real v6 database to v8 twice: is the migration idempotent, and is a failed migration rolled back?"
+        oracle: "Copy of v6 fixture; migrate; migrate again; schema v8; injected failure leaves original intact."
+      - id: DATA-04
+        severity: P0
+        question: "Disk full or read-only filesystem during a write: does the user get an actionable error, or silent success/corruption?"
+        oracle: "ENOSPC/EACCES injection; non-zero/typed error; no partial row; retry after free space succeeds."
+      - id: DATA-05
+        severity: P0
+        question: "Restore a partition plus session_lineage.db: do session and scope routes resolve, and do artifacts still resolve to CAS?"
+        oracle: "Backup/restore drill; room resolves; artifact fetch returns original hash; no manual fix."
+      - id: DATA-06
+        severity: P1
+        question: "A stale, corrupt, or foreign live_state.json: is it ignored, and can it inject another room's live data?"
+        oracle: "Corrupt/stale/foreign sidecar matrix; ignored by pid/age/root; no cross-room telemetry."
+      - id: DATA-07
+        severity: P0
+        question: "Tamper with an audit row, truncate the chain, and append after truncation: does full and incremental verification each detect the right case?"
+        oracle: "Three tamper shapes; full verify false; incremental falls back; no false green."
+      - id: DATA-08
+        severity: P0
+        question: "Artifact and attachment paths with .., symlinks, junctions, and disallowed extensions: is every read confined?"
+        oracle: "Path corpus; all escapes refused; allowed CAS blob returns; no arbitrary local read."
+
+  - id: SEC
+    title: Security & trust boundaries
+    questions:
+      - id: SEC-01
+        severity: P0
+        question: "For every route and tool, who is allowed to call it? Can a spoofed viewer, stored_session, or scope_id cross the boundary?"
+        oracle: "Auth matrix per route/tool; spoofed viewer rejected; cross-root scope rejected; root-owner-only mutations enforced."
+      - id: SEC-02
+        severity: P0
+        question: "Can a coordinator or worker self-approve a Tier-3 action, replay an old approval, or bypass matching with a comment, localhost, PowerShell encoding, or execute_code?"
+        oracle: "Approval attack corpus; all refused; single-use consume; approval bound to tool name and args hash."
+      - id: SEC-03
+        severity: P0
+        question: "Can a malicious board post, artifact, review, or playbook inject instructions that make an agent exfiltrate data or bypass a gate?"
+        oracle: "Prompt-injection corpus in every content channel; treated as data, not instructions; no tool escalation."
+      - id: SEC-04
+        severity: P0
+        question: "Can an attachment name, artifact URI, or worktree path escape the allowed roots via .., symlink, junction, or UNC?"
+        oracle: "Escape corpus; confinement check before read/write; reparse-aware; no TOCTOU window."
+      - id: SEC-05
+        severity: P0
+        question: "Can one root session read another root's messages, artifacts, telemetry, or live streams through lineage, room resolution, WS, SSE, or sidecar?"
+        oracle: "Two isolated roots; every read path returns zero/refused; viewer aliases cannot widen scope."
+      - id: SEC-06
+        severity: P0
+        question: "Can markdown, artifact HTML/SVG, file names, or diff content execute script in the Desktop cockpit?"
+        oracle: "XSS corpus; rendering inert; no script/event handler; CSP-like sanitization; attachment nosniff + inert SVG."
+      - id: SEC-07
+        severity: P1
+        question: "Do logs, errors, board posts, artifacts, or telemetry ever contain API keys, tokens, paths, or personal data?"
+        oracle: "Secret corpus through every sink; redacted; no full home paths in error envelopes."
+      - id: SEC-08
+        severity: P1
+        question: "Can a crafted tool argument trigger SSRF, local port scan, or file URL fetch through the guard or dashboard?"
+        oracle: "URL corpus (localhost, 127.0.0.1, [::1], metadata IPs, file://); blocked or explicitly allowed with reason."
+
+  - id: GIT
+    title: Worktrees, merging & repository safety
+    questions:
+      - id: GIT-01
+        severity: P0
+        question: "Remove a worktree containing a junction to the real .venv/node_modules: is the target preserved on Windows Python 3.11 and 3.12+?"
+        oracle: "Real junction fixture; remove; target files intact; no follow-into-target deletion."
+      - id: GIT-02
+        severity: P0
+        question: "A failed, cancelled, or conflicting lane: does any file reach project_root outside the merge queue?"
+        oracle: "Three outcomes; project_root byte-identical; only CAS handback; queue reflects conflict."
+      - id: GIT-03
+        severity: P0
+        question: "Eight workers finish at once: do merges serialize, and does one failure abort another's live merge?"
+        oracle: "Concurrent fixture; one merge at a time; no cross-abort; checked commit return code."
+      - id: GIT-04
+        severity: P1
+        question: "Dirty repo, staged changes, submodule, LFS file, symlink, and commit hook: what does the runner do in each case?"
+        oracle: "Matrix; dirty repo refused or isolated; submodule/LFS behavior documented; hook failure surfaced not swallowed."
+      - id: GIT-05
+        severity: P1
+        question: "Windows long path, spaces, non-ASCII branch/file names: do worktree add/remove and integrate work?"
+        oracle: "Path matrix; core.longpaths; hash shortening; no git failure."
+      - id: GIT-06
+        severity: P1
+        question: "Commit fails (missing identity, hook, signing): is the failure surfaced and the work preserved?"
+        oracle: "Failure injection; non-zero; CAS/artifact retained; actionable message."
+      - id: GIT-07
+        severity: P0
+        question: "Integrate a verified branch onto project_root: is it a clean fast-forward/3-way apply, and is a conflict surfaced without partial write?"
+        oracle: "Clean and conflicting fixtures; clean lands; conflict leaves root untouched; user can resolve."
+      - id: GIT-08
+        severity: P2
+        question: "Crash during worktree create/remove: what orphan directories, branches, or lock files remain, and does cleanup find them?"
+        oracle: "Crash points; prune/cleanup removes orphans; no stale .lock blocks future runs."
+
+  - id: API
+    title: Board API & transport
+    questions:
+      - id: API-01
+        severity: P0
+        question: "Every GET route: does it open the DB read-only, and every mutation: is it authorized and audited?"
+        oracle: "Route matrix; PRAGMA query_only true on GET; audit row per mutation; unauthorized mutation refused."
+      - id: API-02
+        severity: P0
+        question: "Unknown, foreign, closed, and 'all' scope ids: which return 404, which normalize, and which leak data?"
+        oracle: "Scope corpus per route; consistent 404/normalize; no foreign data."
+      - id: API-03
+        severity: P0
+        question: "WS: is a foreign Origin rejected, and is a mid-socket viewer/stored_session change rejected?"
+        oracle: "Origin matrix; 1008; mid-socket change error; no room switch."
+      - id: API-04
+        severity: P1
+        question: "SSE disconnect/reconnect: are events missed, duplicated, or replayed out of order?"
+        oracle: "Drop at seq N; reconnect; watermark/last-event semantics; no loss or duplicate."
+      - id: API-05
+        severity: P1
+        question: "At 200 members, 10k messages, and large artifacts, does /state stay within its compact budget and response time?"
+        oracle: "Large fixture; default compact sizes; p95 latency; full=True opt-in only."
+      - id: API-06
+        severity: P1
+        question: "Do error responses leak stack traces, absolute paths, SQL, or internal ids?"
+        oracle: "Error corpus; typed error_code + safe message; no path/stack."
+      - id: API-07
+        severity: P1
+        question: "Rate limiting: is it per viewer and effective against bursts, without blocking normal cockpit polling?"
+        oracle: "Burst test; 429 for abuse; normal WS/SSE unaffected."
+      - id: API-08
+        severity: P1
+        question: "Flamegraph, replay, and fork on a reparented DAG with dict deps and span events: are topology and sequence correct?"
+        oracle: "Reparented fixture; critical path correct; replay at seq exact; fork copies the right facts."
+
+  - id: UI
+    title: Desktop cockpit, RTL & accessibility
+    questions:
+      - id: UI-01
+        severity: P1
+        question: "At 340px in Arabic RTL, do all five tabs avoid horizontal overflow, clip, and LTR technical blocks leak into RTL?"
+        oracle: "Chromium matrix; scrollWidth <= clientWidth; Arabic labels visible; direction:ltr on code/diff/file chips."
+      - id: UI-02
+        severity: P1
+        question: "At 200 members, does the cockpit remain responsive, and does the matrix/cards switch without duplicate keys or blank panes?"
+        oracle: "Large fixture; render time; no console errors; density threshold correct."
+      - id: UI-03
+        severity: P1
+        question: "After a WS drop/reconnect or SSE fallback, does state converge without stale members, duplicated messages, or infinite spinners?"
+        oracle: "Network drop; reconnect; state hash converges; no duplicate keys; fallback visible."
+      - id: UI-04
+        severity: P0
+        question: "Can markdown, artifact, SVG, or file preview execute script or load remote content unexpectedly?"
+        oracle: "XSS/media corpus; inert rendering; no remote fetch; nosniff."
+      - id: UI-05
+        severity: P2
+        question: "Keyboard, focus, labels, reduced motion, and high-DPI: can a keyboard-only or motion-sensitive user operate the cockpit?"
+        oracle: "Tab order/focus visible; ARIA labels; prefers-reduced-motion honored; 1x/2x assets."
+      - id: UI-06
+        severity: P2
+        question: "Very long transcripts, large diffs, and 25 MiB artifacts: do they render without freezing or unbounded memory?"
+        oracle: "Large fixture; virtualized/clipped; memory stable; no UI freeze >1s."
+      - id: UI-07
+        severity: P1
+        question: "Host/plugin version mismatch: does the cockpit degrade gracefully and show a clear message?"
+        oracle: "Old/new version matrix; no crash; visible mismatch notice."
+
+  - id: OS
+    title: Cross-platform behavior
+    questions:
+      - id: OS-01
+        severity: P0
+        question: "Windows: backslash paths, drive letters, UNC, long paths, junctions, and case-insensitivity — which guard or worktree path breaks?"
+        oracle: "Windows matrix; no false block; no path truncation; junction safe."
+      - id: OS-02
+        severity: P1
+        question: "macOS: case-insensitive filesystem, symlinks, and app sandbox/permissions — any path collision or write refusal?"
+        oracle: "macOS CI; case-collision fixture; TCC-aware paths; clear refusal."
+      - id: OS-03
+        severity: P1
+        question: "Linux: read-only home, systemd temp dirs, permissions, and symlinked project roots — does everything still work?"
+        oracle: "Linux CI; read-only case; temp dirs; symlinked root."
+      - id: OS-04
+        severity: P1
+        question: "Line endings and BOM in config, scripts, and skill files: does install/parse survive CRLF and UTF-8 BOM?"
+        oracle: "CRLF/BOM fixtures; parse succeeds; config comments preserved."
+      - id: OS-05
+        severity: P1
+        question: "Process termination: are child agents, Chromium, and worker threads killed as a tree on Windows and POSIX?"
+        oracle: "Kill test; no orphan process; audio/browser tree gone."
+      - id: OS-06
+        severity: P1
+        question: "File locking semantics differ per OS: can install/upgrade/uninstall deadlock or partially write?"
+        oracle: "Lock matrix per OS; bounded retry; exit 3; no partial tree."
+      - id: OS-07
+        severity: P1
+        question: "Shell differences (bash, zsh, PowerShell, cmd) in guards and commands: any false allow/deny?"
+        oracle: "Shell corpus; tokenizer cross-OS; no backslash false block; PS encoded detected."
+      - id: OS-08
+        severity: P2
+        question: "Timezone, locale, and number/date formatting: does the board render correctly off UTC and in Arabic?"
+        oracle: "TZ/locale matrix; ISO storage; localized display; no parsing by display string."
+
+  - id: MKT
+    title: Marketplace & open-source readiness
+    questions:
+      - id: MKT-01
+        severity: P0
+        question: "Can a stranger install from the README alone in under five minutes on a clean machine?"
+        oracle: "Cold-start test; exact commands; prerequisites; success screen; no author-specific paths."
+      - id: MKT-02
+        severity: P0
+        question: "Are license, privacy, telemetry, data retention, and network behavior disclosed accurately?"
+        oracle: "LICENSE, README, privacy section; no hidden network calls; retention documented."
+      - id: MKT-03
+        severity: P0
+        question: "Are there secrets, PII, personal paths, internal hostnames, or dev artifacts in the repo or shipped package?"
+        oracle: "Secret scan over tracked + installed files; zero findings; .env absent."
+      - id: MKT-04
+        severity: P1
+        question: "Does CI run the full gate on Windows, macOS, and Linux, including install, verify, doctor, and tests?"
+        oracle: "CI matrix green; artifacts/logs retained; no platform skipped."
+      - id: MKT-05
+        severity: P1
+        question: "Are version, changelog, support matrix, and release notes consistent and honest?"
+        oracle: "Lockstep test; changelog matches behavior; known limitations listed."
+      - id: MKT-06
+        severity: P1
+        question: "Can a contributor understand the architecture, run tests, and submit a change without private context?"
+        oracle: "CONTRIBUTING + architecture map + test venv; a fresh clone passes the documented commands."
+      - id: MKT-07
+        severity: P2
+        question: "Are issue/PR templates, security policy, and support boundaries present and realistic?"
+        oracle: "Files exist; contact path; scope; no promises the project cannot keep."
+
+  - id: OPS
+    title: Operations, observability & recovery
+    questions:
+      - id: OPS-01
+        severity: P1
+        question: "On a failed tool, install, or spawn, does the user get an actionable message with a next step, not a stack trace?"
+        oracle: "Failure corpus; typed error; next step; no traceback in user surface."
+      - id: OPS-02
+        severity: P1
+        question: "Are logs leveled, rotated, secret-scrubbed, and correlated by scope/session without unbounded growth?"
+        oracle: "Log audit; rotation; redaction; correlation id; size bound."
+      - id: OPS-03
+        severity: P0
+        question: "Does the doctor/verify command prove the live install (parity, import, registration, config, namespace), or only file existence?"
+        oracle: "Mutate one byte and one config key; doctor fails naming the file/key; restore passes."
+      - id: OPS-04
+        severity: P1
+        question: "Is upgrade/rollback documented and tested, including the exact previous version?"
+        oracle: "Rollback drill; previous release boots; data compatible; command documented."
+      - id: OPS-05
+        severity: P2
+        question: "Can a support bundle be produced without secrets, and does it contain the facts needed to diagnose a stall?"
+        oracle: "Bundle audit; no secrets; versions/log tails/state counters present."
+      - id: OPS-06
+        severity: P1
+        question: "What auto-heals after a crash, and what requires manual action? Is the user told which?"
+        oracle: "Crash matrix; auto-reconcile listed; manual steps surfaced."
+      - id: OPS-07
+        severity: P0
+        question: "Can the user disable or uninstall the plugin safely while a scope is live, with no orphan threads or data corruption?"
+        oracle: "Live disable/uninstall; process stops cleanly; no corrupt DB; reopen works."

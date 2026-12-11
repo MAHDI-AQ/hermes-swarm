@@ -46,7 +46,12 @@ node packages/desktop/build.mjs
 node packages/desktop/tests/surface.test.mjs
 node packages/desktop/tests/browser_verify.mjs
 python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
+python scripts/audit_score.py --selftest
 ```
+
+The `scripts/audit_score.py` gate and the 101-question v25 bank live under
+[`docs/v25/`](docs/v25/README.md). It exits `1` on any open P0/P1 or coverage gap and `2` when it
+measured nothing.
 
 ## Versions
 
