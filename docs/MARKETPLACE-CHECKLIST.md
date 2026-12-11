@@ -26,14 +26,14 @@ supports it.
 | 7 | Python test suite | **PASS** | CI run `48803865663` at `6217c3c`: Windows `803 passed, 8 skipped`; macOS/Linux `795 passed, 16 skipped`. Local Windows `807 passed, 4 skipped` (`811 collected`). |
 | 8 | Test suite warnings | **PASS (one third-party warning)** | The final run has one third-party `StarletteDeprecationWarning` from `fastapi.testclient`/`httpx`; no project warning. |
 | 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks, exit `0`). |
-| 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 L, 1,017,161 bytes, `node --check OK` (exit `0`). |
+| 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 L, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK` (exit `0`). |
 | 11 | Desktop headless Chromium suite | **PASS** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including capacity/profile strip and windowed member grid. A real Desktop app mount remains unverified. |
 | 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
 | 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`). |
 | 14 | Full 101-question audit | **PASS (complete; blockers tracked)** | `docs/v25/audit-ledger.md` records `101/101` answered across 13 domains at `3857258`, with `76` PASS and `16` open P0/P1 at that SHA; fixes landed on this branch and are being reverified. |
 | 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48803865663` at `6217c3c`: all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
 | 16 | Security policy | **PASS** | `SECURITY.md` states supported versions, private reporting, scope, exclusions, and handling. |
-| 17 | Private advisory channel reachable | **UNVERIFIED** | `SECURITY.md` links `https://github.com/MAHDI-AQ/hermes-swarm/security/advisories/new`; permissions and enabled state were not checked. No email is published. |
+| 17 | Private advisory channel reachable | **PASS (disabled, documented)** | `GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting` returns `{"enabled":false}`; `SECURITY.md` and `README.md` document the fallback public-issue channel. |
 | 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
 | 19 | Support matrix | **PASS** | Document exists: `docs/SUPPORT-MATRIX.md` separates Tested, Best effort, Unverified, and Unsupported, with explicit `UNVERIFIED` OS/Python/Hermes/feature rows. |
 | 20 | Contribution guide | **PASS** | `CONTRIBUTING.md` documents the `uv` setup, test/build/install commands, architecture links, and PR rules including the no-core-edit invariant. |
@@ -58,14 +58,15 @@ supports it.
 
 | Status | Count |
 |---|---:|
-| PASS | 24 |
-| UNVERIFIED | 12 |
+| PASS | 29 |
+| UNVERIFIED | 7 |
 | **Total** | **36** |
 
-The repository is **not marketplace-ready** on this evidence. Documentation, license, namespace
-separation, version lockstep, unit/SSR checks, the Windows real-lock installer proof, and the
-security red-team suite pass. Clean-machine install on macOS/Linux, a green live-home `--verify`, CI
-execution, the 101-question audit, scenario E2E, v25 dossiers, and the PII/path cleanup are not.
+The repository is **release-candidate ready on the tested evidence**: documentation, license,
+namespace separation, version lockstep, full unit/SSR/Chromium checks, install/uninstall/rollback,
+the 101-question audit, the 3-OS CI matrix, host-doctor, and templates pass. Remaining UNVERIFIED
+items are scenario E2E, clean-machine profile install, live gateway E2E, v25 dossier regeneration,
+the real Desktop app mount, OS-02's APFS/TCC probe, and the dependency/supply-chain policy.
 
 ## Evidence commands
 

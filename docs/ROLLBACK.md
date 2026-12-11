@@ -21,6 +21,11 @@ unpacked release archive.
 3. Record the installed version: `python scripts/install.py --verify` prints it, or read
    `version:` from `$HERMES_HOME/plugins/hermes-swarm/plugin.yaml`.
 
+> **Tag limitation:** releases before the v24 installer (newest tag `v21.0.0`) predate
+> `--hermes-home` and `--verify`, and their installer expects an existing `config.yaml`. The
+> rollback script's env fallback reaches them, but it cannot complete its verification step; use a
+> same-generation tree for a full drill, or a future tag that ships the current installer contract.
+
 ## What a rollback does
 
 | step | action | failure behaviour |

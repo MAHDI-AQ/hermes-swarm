@@ -1,0 +1,239 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "marketplace + release docs: MKT-04/05/06/07 and README/SUPPORT-MATRIX/MARKETPLACE-CHECKLIST/ledger consistency",
+  "title": "Reverify 5 (marketplace + release docs) on 6217c3c - CI receipt, doc alignment, contributor setup, templates/CoC/advisory",
+  "candidate": {
+    "commit": "6217c3c",
+    "commit_full": "6217c3c613cc608acc95e521e1570e26b5f93a48",
+    "branch": "v25-production-readiness",
+    "version": "24.0.0",
+    "date_utc": "2026-12-11",
+    "docs_commit_under_test": "290ae37 (docs-only: README.md, docs/SUPPORT-MATRIX.md, docs/MARKETPLACE-CHECKLIST.md, docs/v25/audit-ledger.md; no code paths touched, so the code candidate stays 6217c3c)",
+    "ci_run": "48803865663 (head 6217c3c613cc608acc95e521e1570e26b5f93a48, conclusion success)",
+    "ci_run_docs_commit": "48805871787 (head 290ae37, conclusion success)"
+  },
+  "verifier": {
+    "role": "independent verifier (not the fix author)",
+    "constraints": "Read-only on the worktree. Only write is this file. No installs into the live HERMES_HOME, no git writes, no swarm tools, no model calls.",
+    "probe_source": "gh run view/log for 48803865663, 48796165255, 48801770676, 48805871787; `git archive`-equivalent clone of 6217c3c at C:/Users/mahdi/rv5-verify for the suite run; `hermes plugins doctor packages/plugin --ci` against the worktree."
+  },
+  "method": "Claims were re-derived, not read back. CI counts came from the run log lines of the windows-latest / ubuntu-latest / macos-latest jobs and the job-level conclusions of all five jobs. Suite counts were produced on a fresh clone of 6217c3c at a neutral path with a new uv venv (Python 3.11) holding exactly the dependency set CONTRIBUTING documents. Desktop metrics were measured from packages/desktop (module count, wc -l, wc -c) and by running surface.test.mjs and browser_verify.mjs and counting `ok` lines. Doc figures were compared against those numbers. Markdown links were resolved with a relative-path walker over all 48 tracked .md files. The private-advisory state was read from the GitHub API.",
+  "environment": {
+    "os": "Windows 11 x64 10.0.26200.8653",
+    "python_suite": "CPython 3.11 (fresh uv venv, documented dependency set only)",
+    "node": "v26.4.0",
+    "git": "2.56.1.windows.1",
+    "hermes_cli": "v1.0.0 (2026.9.24)"
+  },
+  "status": "FAIL",
+  "results": [
+    {
+      "id": "MKT-04",
+      "claim": "CI ran on the candidate and the doctor gate is executed on stock runners.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "gh run view 48803865663 -> headSha 6217c3c613cc608acc95e521e1570e26b5f93a48, status completed, conclusion success; all five jobs success: `windows-latest - python 3.11`, `ubuntu-latest - python 3.11`, `macos-latest - python 3.11`, `host doctor - ubuntu-latest`, `docs consistency - ubuntu-latest`. The host-doctor job's steps are `Install the Hermes host CLI (non-interactive bootstrap)`, `Require the host CLI (no silent fallback)`, `hermes plugins doctor (installed tree)`, `Negative fixture (doctor must reject a broken manifest)`, `Write doctor receipt` - every step success. The docs for this row are still wrong; see MKT-05."
+    },
+    {
+      "id": "MKT-04-DOCTOR",
+      "claim": "The doctor command is documented and reachable on the host.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "`hermes plugins doctor packages/plugin --ci` on this host -> exit 0, `manifest: hermes-swarm 24.0.0 (standalone)`, `OK: runtime discovery, manifest parsing, import, and registration passed`, `registrations: 9 tool(s), 18 hook(s)`. Documented in docs/SUPPORT-MATRIX.md:81 (`hermes plugins doctor <path> --ci`) and CONTRIBUTING.md:75 (CI job description); README.md:207-208 references the same gate. The command exists, accepts the plugin directory, and matches the numbers the matrix states (9 tools / 18 hooks)."
+    },
+    {
+      "id": "MKT-05",
+      "claim": "README, SUPPORT-MATRIX, MARKETPLACE-CHECKLIST and the audit ledger agree on candidate SHA, CI run, suite counts, desktop metrics and SSR/Chromium check counts.",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "evidence": "The primary sections do agree (README.md:15, README.md:204-209, docs/SUPPORT-MATRIX.md:9-12, docs/MARKETPLACE-CHECKLIST.md:26 and :34, docs/v25/audit-ledger.md:23 and :138 all cite 6217c3c and run 48803865663). Eleven claims elsewhere in the same four files still carry the superseded state, a wrong byte figure, or contradict their own table. See stale_claims."
+    },
+    {
+      "id": "MKT-06",
+      "claim": "The documented contributor dependency set collects the suite (the old setup died with eight ModuleNotFoundError before a single test ran).",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "Fresh uv venv (Python 3.11) + `uv pip install pytest pyyaml fastapi httpx ruamel.yaml jsonschema` (CONTRIBUTING.md:29) at 6217c3c -> `pytest packages/plugin/tests -q --collect-only` reports `811 tests collected in 6.21s`, zero ModuleNotFoundError. The set is byte-identical to the CI install lines at .github/workflows/ci.yml:48 and .github/workflows/ci.yml:365."
+    },
+    {
+      "id": "MKT-07",
+      "claim": "Issue/PR templates and a code of conduct exist, and the disabled private-advisory state is documented.",
+      "verdict": "PASS_WITH_RESIDUALS",
+      "severity": "P1",
+      "evidence": ".github/ISSUE_TEMPLATE/bug_report.yml, .github/ISSUE_TEMPLATE/feature_request.yml, .github/ISSUE_TEMPLATE/config.yml, .github/PULL_REQUEST_TEMPLATE.md and CODE_OF_CONDUCT.md are all tracked and parse (YAML files load). SECURITY.md:18-24 states `Private vulnerability reporting was disabled on this repository when checked on 2026-12-11` and gives the fallback channel; README.md:215-218 repeats it. GitHub API GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting returns {\"enabled\":false}, so the documented state is true. Residual: docs/MARKETPLACE-CHECKLIST.md:36 (item 17) still says the enabled state `was not checked` - it is now a contradiction, not a caution."
+    },
+    {
+      "id": "REV-DOC-SHA",
+      "claim": "All four release documents name 6217c3c as the candidate.",
+      "verdict": "PASS_WITH_RESIDUALS",
+      "severity": "P2",
+      "evidence": "README.md:15, README.md:204, README.md:206, README.md:209; docs/SUPPORT-MATRIX.md:9/:10/:11, :54, :56, :58, :61, :67; docs/MARKETPLACE-CHECKLIST.md:26, :34; docs/v25/audit-ledger.md:23, :138 all say 6217c3c. Residual: docs/SUPPORT-MATRIX.md:5 still prints the pair `a73f05a`/`6217c3c`, and five matrix rows plus three ledger rows still name a73f05a as the current run."
+    },
+    {
+      "id": "REV-DOC-CI",
+      "claim": "CI run 48803865663 is green on all five jobs with Windows 803/8 and macOS/Linux 795/16.",
+      "verdict": "PASS",
+      "severity": "P1",
+      "evidence": "Run log lines at 6217c3c: `windows-latest` -> `803 passed, 8 skipped, 1 warning in 264.33s`; `ubuntu-latest` -> `795 passed, 16 skipped, 1 warning in 100.48s`; `macos-latest` -> `795 passed, 16 skipped, 1 warning in 175.19s`. Job conclusions: docs consistency success, ubuntu success, host doctor success, windows success, macos success. Stated identically at docs/MARKETPLACE-CHECKLIST.md:26, docs/SUPPORT-MATRIX.md:10-11, docs/v25/audit-ledger.md:138."
+    },
+    {
+      "id": "REV-DOC-LOCAL",
+      "claim": "Local Windows run is 807 passed, 4 skipped, 811 collected.",
+      "verdict": "PASS",
+      "severity": "P2",
+      "evidence": "Fresh hardlink clone of 6217c3c at C:/Users/mahdi/rv5-verify (neutral path, live HERMES_HOME, Python 3.11 venv): `pytest packages/plugin/tests -q --collect-only` -> `811 tests collected`; full run -> `807 passed, 4 skipped, 1 warning in 227.61s`. Note for reproducibility: the same clone placed under %TEMP% fails test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay, because `cd ../../outside` then lands inside the temp sandbox the guard allows - a path-sensitivity of the test, not a product defect, and the reason a clone-under-temp rerun will not reproduce the count."
+    },
+    {
+      "id": "REV-DOC-DESKTOP",
+      "claim": "Desktop: 23 modules, 23,748 lines, 1,017,161 bytes, 121 SSR checks, 123 Chromium checks.",
+      "verdict": "FAIL",
+      "severity": "P3",
+      "evidence": "23 modules and 23,748 lines are exact (`ls packages/desktop/src/*.js | wc -l` = 23; `wc -l` total = 23,748; plugin.js = 23,748 lines). `node packages/desktop/tests/surface.test.mjs` -> ALL CHECKS PASSED with 121 `ok` lines; `node packages/desktop/tests/browser_verify.mjs` -> ALL BROWSER VERIFICATION CHECKS PASSED with 123 `ok` lines. The byte figure is wrong in three files: the build prints `23748 lines, 1017171 bytes` (build.mjs:470 reports bundled.length, i.e. UTF-16 code units), while the tracked file is 1,025,775 bytes on disk. docs/MARKETPLACE-CHECKLIST.md:29, docs/SUPPORT-MATRIX.md:101 and docs/ARCHITECTURE.md:57 all print `1,017,161` - neither the character count (1,017,171) nor the byte count."
+    },
+    {
+      "id": "REV-DOC-LINKS",
+      "claim": "Relative links resolve.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "Relative-target walk over all 48 tracked .md files (anchors and http(s)/mailto skipped): 0 broken targets. Matches the green `docs consistency` job, which lints entry-point links at 6217c3c."
+    },
+    {
+      "id": "REV-DOC-PII",
+      "claim": "No personal data in docs or packaging.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "`git grep -nIiE 'mahdi|C:\\\\Users\\\\[a-z]|/Users/[a-z]|/home/[a-z]'` over tracked files (excluding docs/v25/findings) returns only public repository URLs of the form https://github.com/MAHDI-AQ/hermes-swarm/... (README.md:83, CONTRIBUTING.md:26, SECURITY.md:18, .github templates, docs/architecture/v24-plugin-map.html:533, docs/v24-sprint-report.md:4). No home path, no email address, no hostname. The only C:\\Users string in code is the synthetic fixture `C:\\Users\\example\\...` at packages/plugin/tests/test_v24_guard_hardening.py:338. Small doc defect: CONTRIBUTING.md:120 still says `One developer path currently exists in a test`, which is no longer true."
+    },
+    {
+      "id": "REV-DOC-STALE-TOKENS",
+      "claim": "No stale 669 / 676 / 808 / ab95d26 test counts or SHAs survive as current claims.",
+      "verdict": "PASS",
+      "severity": "P3",
+      "evidence": "No `ab95d26` anywhere in tracked markdown. `669` and `676` appear only as source line counts inside longer numbers (7,669 lines in docs/ARCHITECTURE.md:71, docs/architecture/03-*.md:7/:293/:311; 4,676 lines in docs/ARCHITECTURE.md:73, docs/architecture/05-*.md:8), never as a suite total. `808` appears at no location. The superseded numbers that do survive are `a73f05a`, `48796165255` and the 24/12 checklist summary listed in stale_claims."
+    }
+  ],
+  "stale_claims": [
+    {
+      "file": "docs/SUPPORT-MATRIX.md",
+      "line": 5,
+      "claim": "`a73f05a`/`6217c3c`",
+      "should_be": "`6217c3c` only; a73f05a is the failed run's SHA (48796165255: macos + windows failed)"
+    },
+    {
+      "file": "docs/SUPPORT-MATRIX.md",
+      "line": 97,
+      "claim": "**Tested (local Windows + CI pending)** | Local `a73f05a` ... CI run 48796165255 is the current-sha confirmation",
+      "should_be": "Tested (local Windows + CI) | Local `6217c3c` ... CI run 48803865663 is the confirmation"
+    },
+    {
+      "file": "docs/SUPPORT-MATRIX.md",
+      "line": 98,
+      "claim": "Python suite on macOS / Linux: **Best effort / Unverified** ... the fixes are on `a73f05a` and the new run is pending",
+      "should_be": "Tested (CI) at 6217c3c, 795 passed / 16 skipped — which rows 56 and 58 already say"
+    },
+    {
+      "file": "docs/SUPPORT-MATRIX.md",
+      "line": 100,
+      "claim": "Desktop SSR on Node 20 (CI target): Passed on all three OSes in the prior run; the `a73f05a` run is pending",
+      "should_be": "passed on all three OSes at 6217c3c"
+    },
+    {
+      "file": "docs/SUPPORT-MATRIX.md",
+      "line": 105,
+      "claim": "Installer real install (throwaway home): ... the `a73f05a` run is pending",
+      "should_be": "passed at 6217c3c (the ubuntu/windows/macos jobs' `Install into a throwaway HERMES_HOME and verify` steps all succeeded)"
+    },
+    {
+      "file": "docs/SUPPORT-MATRIX.md",
+      "line": 101,
+      "claim": "23 modules, 23,748 lines, 1,017,161 bytes",
+      "should_be": "1,017,171 characters as printed by build.mjs (1,025,775 bytes on disk); the label `bytes` is also wrong"
+    },
+    {
+      "file": "docs/SUPPORT-MATRIX.md",
+      "line": 92,
+      "claim": "This file is the only place in the repository that quotes them",
+      "should_be": "false as written: docs/MARKETPLACE-CHECKLIST.md:26 quotes 803/8, 795/16, 807/4 and 811, and the docs gate only guards README.md and CONTRIBUTING.md (.github/workflows/ci.yml:407)"
+    },
+    {
+      "file": "docs/MARKETPLACE-CHECKLIST.md",
+      "line": 29,
+      "claim": "23 modules, 23,748 L, 1,017,161 bytes",
+      "should_be": "1,017,171 characters (1,025,775 bytes)"
+    },
+    {
+      "file": "docs/MARKETPLACE-CHECKLIST.md",
+      "line": 36,
+      "claim": "item 17 private advisory: **UNVERIFIED** ... permissions and enabled state were not checked",
+      "should_be": "PASS: GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting -> {\"enabled\":false}, matching SECURITY.md:18-24 and README.md:215-218"
+    },
+    {
+      "file": "docs/MARKETPLACE-CHECKLIST.md",
+      "line": 61,
+      "claim": "Summary table: PASS 24 / UNVERIFIED 12",
+      "should_be": "29 PASS (27 **PASS** + `PASS (one third-party warning)` + `PASS (complete; blockers tracked)`) / 7 UNVERIFIED / 36 total — the row statuses as written in the same file"
+    },
+    {
+      "file": "docs/MARKETPLACE-CHECKLIST.md",
+      "line": 67,
+      "claim": "summary prose: `Clean-machine install on macOS/Linux ... CI execution ... are not`",
+      "should_be": "CI execution and macOS/Linux install are PASS (items 15 and 26/34 rows say so); the prose contradicts the table"
+    },
+    {
+      "file": "docs/ARCHITECTURE.md",
+      "line": 57,
+      "claim": "`plugin.js` is `23,748` L / `1,017,161` bytes",
+      "should_be": "1,017,171 characters / 1,025,775 bytes"
+    },
+    {
+      "file": "docs/v25/audit-ledger.md",
+      "line": 101,
+      "claim": "MKT-04 **PENDING** CI run `48796165255` on `a73f05a`",
+      "should_be": "PASS at 6217c3c, run 48803865663 (the named run failed two of five jobs and must not be cited as current)"
+    },
+    {
+      "file": "docs/v25/audit-ledger.md",
+      "line": 102,
+      "claim": "MKT-05 **FIXED; REVERIFY PENDING** ... now cite `a73f05a`, 811 collected / 807 passed / 4 skipped",
+      "should_be": "PASS_WITH_RESIDUALS at 6217c3c/290ae37 (primary sections aligned; the eleven items above still open)"
+    },
+    {
+      "file": "docs/v25/audit-ledger.md",
+      "line": 103,
+      "claim": "MKT-06 **FIXED; REVERIFY PENDING**",
+      "should_be": "PASS: fresh venv with the documented set collects 811 tests (this pass)"
+    },
+    {
+      "file": "docs/v25/audit-ledger.md",
+      "line": 132,
+      "claim": "Final independent pass on `a73f05a` is the remaining gate",
+      "should_be": "the remaining gate is on 6217c3c"
+    },
+    {
+      "file": "docs/v25/audit-ledger.md",
+      "line": 96,
+      "claim": "OS-02 ... CI `macos-latest` on `a73f05a` pending",
+      "should_be": "macos-latest is green at 6217c3c (the case-insensitive-APFS probe itself is still unmeasured, so the row's UNVERIFIED verdict stands on different grounds)"
+    },
+    {
+      "file": "CONTRIBUTING.md",
+      "line": 120,
+      "claim": "One developer path currently exists in a test",
+      "should_be": "no developer path remains; the only C:\\Users string is the synthetic `example` fixture"
+    }
+  ],
+  "residual_risks": [
+    "The doc alignment itself is a docs-only commit (290ae37) on top of the 6217c3c candidate. At 6217c3c the tracked docs still read a73f05a/pending, so anyone checking out the candidate SHA sees the stale matrix. Cite both SHAs or move the doc fix into the candidate before release.",
+    "docs/SUPPORT-MATRIX.md:91-93 states the matrix is the only place quoting suite counts, but the docs gate enforces that rule only for README.md and CONTRIBUTING.md (.github/workflows/ci.yml:407). MARKETPLACE-CHECKLIST.md:26 already quotes four counts, so the invariant is stated but unenforced.",
+    "The desktop byte figure is printed by build.mjs from a JS string length (build.mjs:470), which is a UTF-16 code-unit count, not bytes. Any doc that copies it will be wrong on a UTF-8 artifact; the build line should print Buffer.byteLength.",
+    "test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay passes only when the checkout is outside the temp sandbox - a clone under %TEMP% fails it. Contributors who clone into a temp dir will see a red suite at 6217c3c.",
+    "MARKETPLACE-CHECKLIST item 3 (clean-profile cold install) and item 36 (live scenario E2E) remain UNVERIFIED; the checklist summary must keep saying the repo is not marketplace-ready even after the count table is corrected."
+  ],
+  "not_run": [
+    "A real tagged-release install/upgrade/rollback drill (no release or tag exists; OPS-04 residual).",
+    "Live model-backed multi-agent scenarios (no model calls in this pass by design).",
+    "A real Hermes Desktop app mount of the cockpit (SSR + headless Chromium only).",
+    "Re-running CI: conclusions and counts were read from the existing run logs of 48803865663 and 48805871787."
+  ],
+  "summary": "MKT-04, MKT-06 and MKT-07 hold; MKT-05 does not. Run 48803865663 is genuinely green on all five jobs at 6217c3c with exactly the advertised counts (windows 803/8, ubuntu 795/16, macos 795/16), the doctor gate runs on the installed tree and rejects a broken manifest, a fresh venv with the documented dependency set collects all 811 tests, the templates/CoC are present, and GitHub reports private vulnerability reporting disabled - which SECURITY.md and README already say. Desktop metrics are exact for 23 modules, 23,748 lines, 121 SSR checks and 123 Chromium checks; the byte figure is not (1,017,161 printed vs 1,017,171 characters vs 1,025,775 bytes). The four release documents agree on 6217c3c and run 48803865663 in their primary sections, but 18 stale or contradictory claims survive (docs/SUPPORT-MATRIX.md:5, 92, 97, 98, 100, 101, 105; docs/MARKETPLACE-CHECKLIST.md:29, 36, 61, 67; docs/ARCHITECTURE.md:57; docs/v25/audit-ledger.md:96, 101, 102, 103, 132; CONTRIBUTING.md:120): five SUPPORT-MATRIX rows still say a73f05a/48796165255/pending (lines 5, 97, 98, 100, 105) and even call macOS/Linux unverified while rows 56/58 call them Tested (CI); the MARKETPLACE summary still reads 24 PASS / 12 UNVERIFIED against its own 29/7 and its prose still says CI never executed; item 17 still calls the advisory state unchecked; ledger rows 101-103 still say PENDING/FIXED-REVERIFY-PENDING on a73f05a and line 132 calls a73f05a the remaining gate. Note the alignment lives in docs-only commit 290ae37 - at 6217c3c the tracked docs are the stale set. Verdict: FAIL on MKT-05 / release-doc consistency, PASS elsewhere; all links resolve and no personal data is present. Out of scope but seen while validating this file: `python scripts/audit_score.py --findings docs/v25/findings --bank docs/v25/question-bank.yaml` still REFUSES with `INVALID: findings[86] OPS-04: invalid verdict 'PASS_WITH_RESIDUALS'` and now merges 113 records (the new reverify5-ops.json is treated as a finding package, not a skipped artifact), so the audit gate is red independently of this lens."
+}

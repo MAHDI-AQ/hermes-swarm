@@ -1,0 +1,140 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "desktop-ui: version negotiation, degraded first load, transcript/grid windowing",
+  "title": "Reverify 5 (UI) — plugin_version skew banner, v:3 partial contract, first-load error/loading/no-room/offline, 1200-item cap and 120-cell member window on 6217c3c",
+  "candidate": {
+    "commit": "6217c3c",
+    "commit_full": "6217c3c",
+    "branch": "v25-production-readiness",
+    "version": "24.0.0",
+    "clean_tree": false,
+    "tree_note": "HEAD was 6217c3c when the build, gates and probes ran; packages/desktop/** was unmodified. During verification another worker advanced HEAD to 290ae37 (docs-only: 'record green 3-OS CI and final candidate counts'); `git diff 6217c3c..HEAD -- packages/desktop` is empty and the plugin.js blob is identical (f2922c16), so every result below applies to both trees. Pre-existing unrelated doc edits from other workers were present at the start and were not touched."
+  },
+  "bundle": {
+    "path": "packages/desktop/plugin.js",
+    "sha256": "3dc7da53a341de124681e351aa74a0f89f76781b3f4209ebd8de22579a3856e4",
+    "bytes": 1025775,
+    "git_blob": "f2922c165102f5fef491a340d0466a864eb09ad3",
+    "build_identical_to_committed": true,
+    "placeholder_remaining": false,
+    "plugin_version_fallback": "24.0.0",
+    "state_api_version": 3,
+    "gateway_api_version": 3
+  },
+  "verifier": {
+    "role": "independent read-only verifier (reverify-5, UI)",
+    "constraints": [
+      "no code edits",
+      "no installs",
+      "no git writes",
+      "no swarm tools",
+      "no live model calls"
+    ],
+    "only_write": "docs/v25/findings/reverify5-ui.json",
+    "probe_source": "cache/scratch/rv5-ui/{sdk.mjs,probe.mjs,extract.mjs} — an independently written @hermes/plugin-sdk stub (atoms, i18n bundles, useComposerSession, a query cache that models react-query placeholderData retention) renders the composer.top surface of the BUILT plugin.js through react-dom/server; no test-harness file is imported from the repo"
+  },
+  "method": "Ran the repo's own gates (node packages/desktop/build.mjs; node packages/desktop/tests/surface.test.mjs; node packages/desktop/tests/browser_verify.mjs) and then an independent 23-assertion SSR probe over the built bundle, plus a static reachability check of the version-skew code in the shipped plugin.js and a check that the gateway projection actually emits plugin_version.",
+  "results": [
+    {
+      "clause": "UI-07 plugin_version skew 23.9.9",
+      "verdict": "PASS",
+      "detail": "v:3 + plugin_version 23.9.9 renders the persistent banner 'Version mismatch · plugin 23.9.9, cockpit 24.0.0 · Restart the Hermes gateway…' with data-version-skew=\"0\"; tabs and panel stay mounted. Probe UI07-STALE."
+    },
+    {
+      "clause": "UI-07 plugin_version skew 25.0.0",
+      "verdict": "PASS",
+      "detail": "v:3 + plugin_version 25.0.0 renders the same banner naming 'plugin 25.0.0, cockpit 24.0.0'. Probe UI07-NEWER."
+    },
+    {
+      "clause": "UI-07 matching 24.0.0 renders none",
+      "verdict": "PASS",
+      "detail": "v:3 + plugin_version 24.0.0 (and the v-prefixed 'v24.0.0' form) renders zero hsw-version-banner nodes. Probes UI07-MATCH, UI07-VPREFIX."
+    },
+    {
+      "clause": "UI-07 no dead branch in built plugin.js",
+      "verdict": "PASS",
+      "detail": "Built bundle pins PLUGIN_VERSION_FALLBACK = '24.0.0' and pluginVersionSkew guards on bundled.startsWith('__HERMES') — the previous 'bundled === PLUGIN_VERSION_FALLBACK' guard (always true post-build, hence always-null / unreachable) is gone; the branch is dynamically proven live by UI07-STALE/UI07-NEWER. The gateway side emits plugin_version in the /state projection and in stream frames, so the announcement exists in production. Probes UI07-STATIC, UI07-BACKEND, UI07-APIPARITY."
+    },
+    {
+      "clause": "UI-07 v:3 skeletal payload gets a partial-contract notice",
+      "verdict": "PASS",
+      "detail": "{ok:true,v:3,viewer} renders the banner with class is-partial and the text 'the gateway answered without the v3 state contract (counts, roster, status)'; partial = !skew && isSkeletalState(data) no longer requires an unversioned payload. Probe UI07-SKELETAL."
+    },
+    {
+      "clause": "UI-07 v:99 banner",
+      "verdict": "PASS",
+      "detail": "v:99 renders data-version-skew=\"99\" / data-version-expected=\"3\" with 'gateway API v99, this cockpit expects v3' while the panel and band stay usable. Probe UI07-V99; repo surface + browser tests also cover it."
+    },
+    {
+      "clause": "UI-07 banner persistence",
+      "verdict": "PASS",
+      "detail": "Banner persists across Overview/Board/Members tabs, has no dismiss/close control, and v:99 + stale plugin names both lines in one banner. Probe UI07-PERSISTENT, UI07-COMBINED."
+    },
+    {
+      "clause": "UI-07 zero-member members.empty",
+      "verdict": "PASS",
+      "detail": "A zero-member room renders data-members-empty=\"1\" with 'No teammates in this room yet' and the '@coordinator spawns a teammate' guidance instead of a blank pane. Probe UI07-EMPTY."
+    },
+    {
+      "clause": "UI-03 first-load error + Retry",
+      "verdict": "PASS",
+      "detail": "A failed first /state renders data-hsw-standby=\"error\", 'Swarm state unavailable', the gateway's own text ('gateway unreachable (503)'), and data-band-retry=\"1\" Retry (638 bytes, never 0). Probe UI03-ERROR; browser suite proves Retry recovers into the live band."
+    },
+    {
+      "clause": "UI-03 loading",
+      "verdict": "PASS",
+      "detail": "In-flight first load renders data-hsw-standby=\"loading\" with 'Connecting to swarm' plus the transport badge (634 bytes). Probe UI03-LOADING."
+    },
+    {
+      "clause": "UI-03 no-room blank",
+      "verdict": "PASS",
+      "detail": "A resolved {ok:false, error:'no swarm room…'} renders exactly '' (zero bytes, no chip flash). Probe UI03-NOROOM; browser suite agrees."
+    },
+    {
+      "clause": "UI-03 offline retains payload",
+      "verdict": "PASS",
+      "detail": "After a successful payload, a transport error (query.isError) keeps the last state mounted (panel + 2/2 active counts) and swaps in the hsw-band-offline marker; no standby chip replaces the data. Probe UI03-OFFLINE (query cache models the hook's placeholderData retention)."
+    },
+    {
+      "clause": "UI-06 1200-item transcript cap",
+      "verdict": "PASS",
+      "detail": "30 older pages of 100 items converge to 1200 items with the head pinned at the newest id (5000) and the oldest 1200 kept (first=2001, last=3200); 20 live merges converge to 1200 with the newest tail (last=2000). Probes UI06-CAP-OLDER, UI06-CAP-LIVE."
+    },
+    {
+      "clause": "UI-06 120-cell member window",
+      "verdict": "PASS",
+      "detail": "200 and 1000-member rosters mount exactly 120 hsw-member-card and 120 hsw-matrix-cell nodes, with 'Showing 120 of N members', data-window-hidden, and a +120 'Show more' (80 for the 200 case); a 40-member roster mounts 40 cards and no window control. Probes UI06-WINDOW-200/1000/SMALL."
+    },
+    {
+      "clause": "SSR/browser green",
+      "verdict": "PASS",
+      "detail": "surface.test.mjs 121 ok / 0 FAIL (ALL CHECKS PASSED); browser_verify.mjs 123 ok / 0 fail (ALL BROWSER VERIFICATION CHECKS PASSED, zero console/page errors); independent SSR 23/23."
+    }
+  ],
+  "residuals": [
+    {
+      "id": "UI-RV5-1",
+      "severity": "P3",
+      "title": "Collapsed band has no plugin_version indicator",
+      "detail": "The API-skew pill (.hsw-band-skew) renders in the always-visible band, but a plugin_version mismatch only surfaces inside the expanded panel banner. A collapsed cockpit over a stale gateway shows nothing; the user must expand once. Not a regression against the stated clause (banner is persistent and non-modal once the panel is open), but the two version signals are asymmetric.",
+      "repro": "Render the composer.top surface collapsed with {ok:true,v:3,plugin_version:'23.9.9'} -> no hsw-version-banner and no hsw-band-skew; expanded -> banner present."
+    },
+    {
+      "id": "UI-RV5-2",
+      "severity": "P4",
+      "title": "isUnversionedState is now unreferenced in the built bundle",
+      "detail": "The partial-notice fix dropped the only caller of isUnversionedState; the helper survives as dead code in plugin.js (no reference, no unreachable version-skew branch). Harmless at runtime, worth deleting in a hygiene pass.",
+      "repro": "grep -n isUnversionedState packages/desktop/plugin.js -> definition only."
+    }
+  ],
+  "not_run": [
+    "Live gateway/bundle upgrade (two-half version skew against a running gateway) — read-only verifier made no installs and started no isolated profile.",
+    "Real WS close -> poll convergence and id-keyed message dedupe after reconnect (no repo reconnect test; only transport badge level is covered)."
+  ],
+  "commands": {
+    "build": "node packages/desktop/build.mjs -> Built packages/desktop/plugin.js v24.0.0 from 23 modules (433 top-level symbols, node --check OK); sha256 3dc7da5… unchanged, git tree clean under packages/desktop",
+    "surface": "node packages/desktop/tests/surface.test.mjs -> 121 ok / 0 FAIL, ALL CHECKS PASSED",
+    "browser": "node packages/desktop/tests/browser_verify.mjs -> 123 ok / 0 fail, ALL BROWSER VERIFICATION CHECKS PASSED (zero console/page errors, RTL 340/480/760/1200 zero overflow)",
+    "independent_ssr": "node cache/scratch/rv5-ui/probe.mjs -> 23/23 assertions PASS"
+  }
+}
