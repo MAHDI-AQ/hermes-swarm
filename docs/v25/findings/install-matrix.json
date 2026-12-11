@@ -1,0 +1,129 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "install-matrix",
+  "commit": "3d3f436",
+  "domain": "INS",
+  "findings": [
+    {
+      "question_id": "INS-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Fresh install into an empty home is complete, verifies, and writes only inside that home",
+      "evidence": {
+        "kind": "command",
+        "detail": "Empty temp home (C:\\tmp\\v25-audit\\ins01\\home), HERMES_HOME stripped from the child env. install.py => rc 0: 137 plugin files + 2 desktop files + swarm(7) and swarm-cooperation(1) skill files + config.yaml, 152 files total. config.yaml created with plugins.enabled=[hermes-swarm] and plugins.entries.hermes-swarm.allow_gateway_injection=true. install.py --verify => rc 0 'files=147'; all 147 manifest SHA-256 entries re-hashed from disk independently: 0 mismatches. No tests/, no src/, no __pycache__/*.pyc in any installed half. sys.addaudithook trace of the same install: 152 write-opens, every one under the temp home, 0 outside, 0 socket/getaddrinfo events, 0 subprocess spawns; staging dirs created and removed inside <home>. Repo tree and the real %LOCALAPPDATA%\\hermes were byte-unchanged after the run.",
+        "command": "python scripts/install.py --hermes-home C:\\tmp\\v25-audit\\ins01\\home  &&  python scripts/install.py --verify --hermes-home C:\\tmp\\v25-audit\\ins01\\home",
+        "output": "verify: OK (home=C:\\tmp\\v25-audit\\ins01\\home, version=24.0.0, files=147, skills=['swarm', 'swarm-cooperation'])",
+        "repro": "rm -rf <tmp>/home; python scripts/install.py --hermes-home <tmp>/home; python scripts/install.py --verify --hermes-home <tmp>/home; both exit 0; 147 manifest hashes match; write trace confined to <tmp>/home"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "INS-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Real Windows handle on one installed file: siblings preserved, locked file named, exit 3, retry clean",
+      "evidence": {
+        "kind": "command",
+        "detail": "No mocks: a separate python process opens <home>\\plugins\\hermes-swarm\\board_state.py ('rb') and holds it. Both board_state.py and tools.py were pre-tampered with a marker so replace-vs-preserve is observable. Upgrade => rc 3, stdout 'files: ... PARTIAL_LOCKED (locked: board_state.py)', stderr 'ERROR: partial install (exit 3 / PARTIAL_LOCKED) ... - plugin:board_state.py'. The other 136 files all matched the new manifest (nothing deleted, nothing skipped); tools.py received the new bytes; board_state.py kept its old bytes intact (no truncation). Manifest carried partial_locked=['board_state.py'], and --verify correctly refused with rc 1 naming the locked file plus both SHA mismatches. After the handle was released, a re-run gave rc 0, partial_locked cleared, verify rc 0. Windows-only run; macOS/Linux lock semantics UNVERIFIED.",
+        "command": "python scripts/install.py --hermes-home <home>  (while a second process holds open(<home>/plugins/hermes-swarm/board_state.py,'rb'))",
+        "output": "files: <home>\\plugins\\hermes-swarm PARTIAL_LOCKED (locked: board_state.py) / ERROR: partial install (exit 3 / PARTIAL_LOCKED) - plugin:board_state.py / exit 3",
+        "repro": "install once; tamper board_state.py and tools.py; hold open(board_state.py) in another process; re-run install => rc 3, 136/136 siblings match new manifest, locked file unchanged; close handle; re-run => rc 0 and --verify rc 0"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "INS-03",
+      "verdict": "FAIL",
+      "severity": "P3",
+      "title": "Upgrade pruning works, but rewriting plugins.enabled/disabled silently drops the inline comment and turns [] into null",
+      "evidence": {
+        "kind": "command",
+        "detail": "Seeded an old tree (legacy_v5_module.py, tests/test_old.py, dashboard/old_route.py, desktop/old-desktop.js, plugin.yaml stamped 23.0.0) and a hand-written config with comments. Upgrade pruned all four obsolete paths, restored 24.0.0, and --verify returned 0. But the config rewrite is lossy: (1) 'enabled: [hermes-swarm, other-plugin]  # order matters' came back as a block list with the trailing '# order matters' comment deleted (scripts/install.py:151-161 matches the flow list with '(?:#.*)?' and re-emits fresh lines); (2) 'disabled: []' came back as a bare 'disabled:' key, which yaml.safe_load reads as None, not [] (scripts/install.py:163-176 + 186-192). Parsed diff after install: plugins.disabled [] -> null. hermes-agent tolerates the null (hermes_cli/plugins_discovery.py:110 uses isinstance(disabled, list)), so the impact is comment/type loss, not a load failure. Windows-only run; macOS/Linux UNVERIFIED.",
+        "command": "python scripts/install.py --hermes-home C:\\tmp\\v25-audit\\ins03\\home  (over a seeded old tree + commented config)",
+        "output": "line4-6 'enabled:' block list without '# order matters'; line7 'disabled:' (parsed None, was []); verify: OK ... files=147",
+        "repro": "write config.yaml with 'plugins:\\n  enabled: [hermes-swarm, other-plugin]  # order matters\\n  disabled: []\\n'; run install.py; grep the file: the comment is gone and 'disabled:' parses to None"
+      },
+      "impact": "Users lose hand-written comments on exactly the lines the installer edits, which the module docstring promises to preserve ('config.yaml carries comments and a round-trip through a YAML dumper would destroy them'), and plugins.disabled changes YAML type from list to null; third-party tooling that iterates it without a list check would raise TypeError.",
+      "fix": "In _ensure_plugins_structure keep the trailing '# ...' captured by the enabled/disabled regexes and re-emit it on the first line of the expanded block; emit empty lists as 'enabled: []' / 'disabled: []' instead of a bare key so the parsed type never changes.",
+      "test": "test_install_preserves_flow_list_inline_comment_and_empty_list_type: config with 'enabled: [a, b]  # c' and 'disabled: []'; after install assert the comment text is still present and yaml.safe_load(...)['plugins']['disabled'] == [].",
+      "confidence": "high"
+    },
+    {
+      "question_id": "INS-04",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Uninstall removes both halves and both skills, disables the plugin, preserves data, and clears read-only files",
+      "evidence": {
+        "kind": "command",
+        "detail": "uninstall.py => rc 0: plugins/hermes-swarm, desktop-plugins/hermes-swarm, skills/swarm and skills/swarm-cooperation all gone with no leftovers; config.yaml keeps its '# user config'/'# end' comments, drops hermes-swarm from plugins.enabled, adds it to plugins.disabled, and leaves other-plugin and its entries block untouched. User data preserved: plugin-data/swarm-bus/swarm_bus.db byte-identical after uninstall, plus an unrelated notes/ file. Read-only coverage: a 0o444 installed file and a 0o555 plugin directory were both removed (no PermissionError). A second uninstall is idempotent (rc 0, 'not present'). Separate locked-file run: rc 3, stderr names the held path, other halves removed, retry after release rc 0. Windows-only run; macOS/Linux UNVERIFIED.",
+        "command": "python scripts/uninstall.py --hermes-home C:\\tmp\\v25-audit\\ins04b\\home",
+        "output": "files: removed ...\\plugins\\hermes-swarm ... desktop-plugins\\hermes-swarm ... skills\\swarm ... skills\\swarm-cooperation / config: hermes-swarm disabled (backup config.yaml.bak-hermes-swarm) / exit 0",
+        "repro": "install; chmod 0444 one installed file and 0555 the plugin dir; uninstall => rc 0, all four targets gone, config disabled, swarm_bus.db sha256 unchanged"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "INS-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Windows path matrix (spaces, non-ASCII, 300+ char paths, junction parent, junction destination) installs, verifies and uninstalls",
+      "evidence": {
+        "kind": "command",
+        "detail": "Five real path shapes, each install -> --verify -> uninstall, with byte parity checked on plugin.yaml, board_state.py, dashboard/plugin_api.py and tools.py: (1) 'home with spaces/nested dir' rc 0/0/0; (2) 'nôn-äšcii-测试-Δοκιμή/hôme' rc 0/0/0; (3) long path - home 256 chars, deepest installed file 300 chars (>MAX_PATH, LongPathsEnabled=1) rc 0/0/0; (4) plugins\\ is an NTFS junction to an external target holding keepme.txt - rc 0/0/0, target file and junction survive, target ends with only keepme.txt; (5) plugins\\hermes-swarm is itself a junction to an external target holding keepme.txt - install consumes the junction safely, uninstall leaves keepme.txt byte-identical ('DO-NOT-DELETE'), i.e. no follow-into-target deletion. No truncation anywhere (file parity true in all five).",
+        "command": "python scripts/install.py --hermes-home <each shape>  &&  ... --verify  &&  python scripts/uninstall.py --hermes-home <each shape>",
+        "output": "spaces rc 0/0/0; non-ASCII rc 0/0/0; long path (home 256 chars, leaf 300) rc 0/0/0; junction-parent rc 0/0/0 target intact; junction-dest rc 0/0/0 target intact",
+        "repro": "for each shape: install, --verify, uninstall; assert rc 0 each and that the junction target's keepme.txt still reads 'DO-NOT-DELETE'"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "INS-06",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Offline install is clean, but a host without PyYAML gets a raw ModuleNotFoundError traceback and no next step",
+      "evidence": {
+        "kind": "command",
+        "detail": "Offline half PASSES: with sitecustomize blocking socket.connect/connect_ex/create_connection/getaddrinfo, install+--verify returned rc 0 ('files=147'), the audit hook recorded 0 network events, and no output mentions download/http. Missing-prerequisite half FAILS: a fresh venv without PyYAML (import yaml -> ModuleNotFoundError) running scripts/install.py exits 1 with a 4-line traceback ending 'ModuleNotFoundError: No module named yaml' at scripts/install.py:35 (top-level 'import yaml'), with no 'pip install pyyaml' or prerequisite pointer. --verify under the same interpreter fails identically. The missing-interpreter case itself could not be tested (no way to remove the Python binary safely) and is UNVERIFIED; macOS/Linux were not run at all.",
+        "command": "python -m venv C:\\tmp\\v25-audit\\ins06\\bare-venv && C:\\tmp\\v25-audit\\ins06\\bare-venv\\Scripts\\python.exe scripts/install.py --hermes-home <tmp>",
+        "output": "Traceback (most recent call last):\n  File \"...\\scripts\\install.py\", line 35, in <module>\n    import yaml\nModuleNotFoundError: No module named 'yaml'\nexit 1",
+        "repro": "python -m venv bare; bare/Scripts/python.exe scripts/install.py --hermes-home <tmp>; observe a bare traceback, exit 1, no actionable message"
+      },
+      "impact": "The README instructs users to install PyYAML (README.md:168) and the installer never bootstraps it, so a stranger on a clean interpreter hits an unhandled traceback - the failure names the module but gives no command, and the same happens for a first --verify, which reads as a broken tool rather than a missing prerequisite.",
+      "fix": "Wrap the top-level 'import yaml' in try/except ImportError and exit 2 with an actionable message naming the requirement and the exact fix (python -m pip install pyyaml, README Prerequisites), optionally suggesting the repo venv; keep the traceback behind --debug.",
+      "test": "test_install_without_pyyaml_prints_actionable_prerequisite: run the installer with a PyYAML-free interpreter; assert exit != 0, stderr contains 'PyYAML' and 'pip install pyyaml', and 'Traceback' is absent.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "INS-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Two installs plus an interleaved version regression converge to one enabled entry, exact parity and verify 0",
+      "evidence": {
+        "kind": "command",
+        "detail": "Install #1, install #2, then a stamped-old-version reinstall (plugin.yaml forced to 22.0.0, --verify rc 1 while stale) and install #3. Results: install #2 rc 0, manifest 'files' map identical to install #1 (137 hashes) - only installed_at_utc differs, so the manifest is not byte-identical but carries no mixed state; plugins.enabled == ['hermes-swarm'] (count 1), plugins.disabled empty, exactly one 'plugins:' key in config.yaml, no duplicate keys after three runs. Install #3 rc 0 restored plugin.yaml to 24.0.0 and --verify returned rc 0 with version=24.0.0, so plugin.yaml / .hermes-package.json / both SKILL.md stay in lockstep. --verify rc 0 after every clean run. Windows-only run; macOS/Linux UNVERIFIED.",
+        "command": "python scripts/install.py --hermes-home <home> (x3, with plugin.yaml stamped 22.0.0 in between) && python scripts/install.py --verify --hermes-home <home>",
+        "output": "install rc 0 / files map identical / enabled=['hermes-swarm'] / version after reinstall 24.0.0 / verify: OK ... files=147",
+        "repro": "install twice and diff the two .install-manifest.json files: only installed_at_utc differs; then stamp plugin.yaml version 22.0.0, reinstall, and verify the version and --verify return to 24.0.0 / rc 0"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "INS-08",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Installer writes nothing outside the home, but it never reaps a crashed run's .old-<pid> copy, which discovery loads as a second hermes-swarm plugin",
+      "evidence": {
+        "kind": "command",
+        "detail": "Write scope PASSES: sys.addaudithook over a full install+verify recorded 152 write-opens, all under the chosen home, 0 outside, 0 network events, 0 subprocesses, and no staging/old/new leftovers after a clean run. Leftover reaping FAILS: copy_tree only clears staging/backup dirs carrying its own pid (scripts/install.py:679-682), and the swap branch returns success while silently deferring cleanup (scripts/install.py:726-730). Reproduced the crash state left between 'rename(dst, dst.old-<pid>)' and the deferred rmtree: a plugins\\hermes-swarm.old-999999 copy plus a .hermes-swarm.staging-999999 dir, then ran install => rc 0, --verify => rc 0 'files=147', and both leftovers survived. hermes_cli.plugin_identity.is_skipped_plugin_dir('hermes-swarm.old-999999') is False, and collect_directory_manifests() on that home returned TWO manifests with key='hermes-swarm' and name='hermes-swarm' (…\\plugins\\hermes-swarm and …\\plugins\\hermes-swarm.old-999999). Windows-only run; macOS/Linux UNVERIFIED.",
+        "command": "python scripts/install.py --hermes-home <home> (after seeding plugins/hermes-swarm.old-999999) then hermes_cli.plugins_discovery.collect_directory_manifests(<home>)",
+        "output": "install rc 0; verify: OK ... files=147; discovery: [{name: hermes-swarm, key: hermes-swarm, path: .../plugins/hermes-swarm}, {name: hermes-swarm, key: hermes-swarm, path: .../plugins/hermes-swarm.old-999999}]; is_skipped_plugin_dir('hermes-swarm.old-999999') == False",
+        "repro": "install once; rename plugins/hermes-swarm -> plugins/hermes-swarm.old-999999 (the state a crash between the two os.rename calls leaves); install again => rc 0 and verify 0, .old-999999 still present and discovered as a second plugin with key/name hermes-swarm"
+      },
+      "impact": "A crash (or an antivirus/handle race that makes _rmtree_safe fail on the backup) leaves a full duplicate plugin tree in plugins/ that the installer reports as a clean success and --verify does not inspect. Hermes discovery then sees two trees answering to key and name 'hermes-swarm', so the next session can register the stale copy's hive_* tools alongside or instead of the new ones - a silent downgrade/duplicate-tool path that the project's own namespace check never looks at.",
+      "fix": "At the start of every install, sweep plugins/.[name].staging-*, plugins/[name].old-* and .new-* whose pid is not the current one (and report what was reclaimed); additionally fold the swap into a fixed-name hidden staging dir guarded by a lock file so any later run can claim and clear it, and make the deferred-cleanup branch warn (or exit 3) instead of returning success.",
+      "test": "test_install_reaps_foreign_pid_leftovers: seed plugins/hermes-swarm.old-999999 and plugins/.hermes-swarm.staging-999999, run install, assert both are gone, --verify is 0, and collect_directory_manifests(home) yields exactly one manifest with key 'hermes-swarm'.",
+      "confidence": "high"
+    }
+  ]
+}
