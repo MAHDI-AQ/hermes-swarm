@@ -2009,6 +2009,21 @@ def _opaque_inline_code(base: str, args: list[str]) -> str:
         return ""
     if base == "deno" and args and args[0] == "eval":
         return "inline 'deno eval' code"
+    if base in _OPAQUE_SHELL_HEADS:
+        # `bash -c`, `sh -c`, `powershell -Command`, `cmd /c`: the payload is a
+        # program, not an operand. Recursively classify it so wrapping an opaque
+        # form in a shell does not launder it, while a simple read-only payload
+        # (`bash -c 'git status'`) still passes.
+        payload = ""
+        for idx, a in enumerate(args):
+            if a in ("-c", "-Command", "-command", "/c", "/C") and idx + 1 < len(args):
+                payload = str(args[idx + 1] or "").strip()
+                break
+        if payload:
+            inner = _opaque_shell_reason(payload)
+            if inner:
+                return f"inline '{base} -c' payload: {inner}"
+        return ""
     flags = _OPAQUE_INLINE_FLAGS.get(base)
     if not flags:
         return ""
