@@ -171,8 +171,9 @@ python scripts/audit_score.py --selftest
 
 The v25 audit kit (101 questions, runbook, schema, and score gate) lives in
 [docs/v25/](docs/v25/README.md). `scripts/audit_score.py` exits `1` on an open P0/P1 or a coverage
-gap and `2` when it measured nothing. The kit is present; the full v25 audit has not yet been run
-against this branch, so the gate is not a release claim.
+gap and `2` when it measured nothing. The audit is **in progress** against a frozen candidate: the
+per-SHA evidence lives in [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md), and open P0/P1
+findings are still being fixed and re-verified. A passing run is not yet a release claim.
 
 ## Screenshots
 
@@ -187,8 +188,12 @@ pretend otherwise.
 - **CI has not run.** `.github/workflows/ci.yml` defines a Windows/macOS/Linux matrix on Python
   `3.11`, but no CI run result is recorded in this tree. Treat cross-platform claims as unverified
   until it runs.
-- **The full v25 audit has not run.** The ledger in [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md)
-  records `0/101` answered questions and no frozen candidate SHA.
+- **The v25 audit is incomplete, not unstarted.** Nine of the 13 domains are answered against a
+  frozen candidate; UI, OS, MKT, and OPS are still open, and some blockers (for example the GIT-02
+  alias/script escape and the unmatched-route 405 envelope) are still being fixed. Current per-domain
+  counts, blockers, and the exact candidate SHA are in
+  [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md); that ledger, not this summary, is the
+  authoritative status.
 - **Live multi-agent scenarios are pending.** The v25 plan lists real software and knowledge-work
   runs, crash recovery, scale, and upgrade scenarios as not yet executed on the release candidate.
 - **Desktop cockpit mounting is unverified in this tree.** The SSR surface contract passes; a real
@@ -211,8 +216,8 @@ this plugin's control. Full details, retention, and deletion steps are in [PRIVA
 - [docs/QUICKSTART.md](docs/QUICKSTART.md) — the five-minute path from install to a first result.
 - [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) — tested, best-effort, and unverified
   OS/Python/Hermes combinations.
-- [docs/MARKETPLACE-CHECKLIST.md](docs/MARKETPLACE-CHECKLIST.md) — evidence-backed readiness status
-  (`19` PASS, `17` UNVERIFIED at the time of writing).
+- [docs/MARKETPLACE-CHECKLIST.md](docs/MARKETPLACE-CHECKLIST.md) — evidence-backed readiness status;
+  the checklist is the source of truth for its current PASS/UNVERIFIED totals.
 - [SECURITY.md](SECURITY.md) — supported versions, private reporting, and scope.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR expectations.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map, storage, hooks, tools, and Board API.

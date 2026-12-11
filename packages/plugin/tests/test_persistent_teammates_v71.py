@@ -593,7 +593,7 @@ def test_scenario_l_boot_reconcile_legacy_ro_migration_and_say_wake_retire_graph
     assert bus.open_claims(conn, "sw_l") == []
 
     # 2. Exact 15-route surface preserved (/artifact & /attachment for v10 media; /brief & /campaign/control for v18; /audit/verify & /approvals/resolve for v19; /replay, /fork, /flamegraph for v20); POST /say handles wake + reply_to_seq resolve + retire
-    assert {r.path for r in plugin_api.router.routes} == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript", "/artifact", "/attachment", "/brief", "/campaign/control", "/audit/verify", "/approvals/resolve", "/replay", "/fork", "/flamegraph"}
+    assert {r.path for r in plugin_api.router.routes} - {"/{unmatched_path:path}"} == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript", "/artifact", "/attachment", "/brief", "/campaign/control", "/audit/verify", "/approvals/resolve", "/replay", "/fork", "/flamegraph"}  # typed 405/404 fallback excluded
     esc = bus.escalation_open(conn, "sw_l", asked_by="stale_a", question="Use JSONL?")
     wake_say = plugin_api.say(
         {
@@ -1010,6 +1010,8 @@ def test_wave_d1_bug_c_rich_wait_payload_and_fast_error_wakeup(v71_env):
     sid = "sw_bugc"
     bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_c", tier="B", vision_anchor="Rich Wait", scope_id=sid)
     bus.roster_upsert(conn, sid, "sim_c", role_name="sim", role_profile="coder", parent_session="prim_c")
+    # The worker's route upward is its coordinator; it must never wake the root Primary session.
+    bus.roster_upsert(conn, sid, "coord_c", role_name="coordinator", role_profile="coordinator", parent_session="prim_c")
     st1 = bus.step_create(conn, sid, name="sim", role_profile="coder")
     bus.step_claim_cas(conn, sid, "sim_c", role_name="sim", step_id=st1)
 
@@ -1018,7 +1020,7 @@ def test_wave_d1_bug_c_rich_wait_payload_and_fast_error_wakeup(v71_env):
         time.sleep(0.15)
         c2 = bus.connect(db)
         try:
-            bus.post_msg(c2, sid, "sim_c", "", "info", "@primary physics ready", to_session="prim_c")
+            bus.post_msg(c2, sid, "sim_c", "", "info", "@coordinator physics ready", to_session="coord_c")
             loop_driver.signal_board_event()
         finally:
             bus.close_pooled(db)
@@ -1031,7 +1033,7 @@ def test_wave_d1_bug_c_rich_wait_payload_and_fast_error_wakeup(v71_env):
     assert w_res["change_reason"] in ("new_messages", "step_changed")
     assert w_res["head_seq"] > 0
     assert any(m["name"] == "sim" for m in w_res["members"])
-    assert any(m["from"] == "sim" and m["to"] == "primary" and "physics ready" in m["preview"] for m in w_res["new_messages"])
+    assert any(m["from"] == "sim" and m["to"] == "coordinator" and "physics ready" in m["preview"] for m in w_res["new_messages"])
 
     # 2. Targeted wait breaks immediately (< 2s) when roster.state flips to 'error' even while steps.status == 'active'
     def _flip_error() -> None:
@@ -1070,11 +1072,11 @@ def test_wave_d1_bug_d_resolved_verdict_and_status_names_and_member_counts(v71_e
     assert v_msg["sender_name"] == "verifier"
 
     # 2. Legacy raw suffix row '0_7b3843' is resolved via roster in hive_scope(status, include_messages=True) + member_counts present
-    bus.post_msg(conn, sid, "20261207_042720_0_7b3843", "0_7b3843", "info", "All checks green", to_session="prim_d")
+    bus.post_msg(conn, sid, "20261207_042720_0_7b3843", "0_7b3843", "info", "All checks green", to_session="sim_d")
     st_out = json.loads(tools.hive_scope({"action": "status", "scope_id": sid, "include_messages": True}, session_id="prim_d"))
     assert st_out["ok"] is True
     assert st_out["member_counts"]["active"] == 2
-    assert any(m.get("from") == "verifier" and m.get("to") == "primary" for m in st_out["messages"])
+    assert any(m.get("from") == "verifier" and m.get("to") == "sim" for m in st_out["messages"])
 
 
 def test_wave_d1_bug_e_intentional_cancel_and_retire_skip_crash_retry(v71_env):

@@ -51,6 +51,316 @@ def _parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, 
 
 parse_mentions = _parse_mentions
 
+# ── Authority-aware escalation routing ──────────────────────────────────────
+#: Pyramid rungs, indexed by the *rank of the audience*: 0 self/peer, 1 worker→lead,
+#: 2 lead→coordinator, 3 coordinator→Primary, 4 Primary→human. Because a rung's level
+#: is the audience rank, `hive_escalate(up)` is exactly ``level + 1`` — never a skip.
+AUTHORITY_RANKS: dict[str, int] = {"worker": 0, "lead": 1, "coordinator": 2, "primary": 3, "human": 4}
+AUDIENCE_BY_LEVEL: dict[int, str] = {0: "", 1: "lead", 2: "coordinator", 3: "primary", 4: "human"}
+#: Aliases that mean "the next authority", never the human and — while an internal lead or
+#: coordinator is alive — never the root Primary either.
+AUTHORITY_ALIASES = frozenset({"owner", "primary", "human", "lead", "coordinator"})
+HUMAN_LEVEL = 4
+
+
+def _canon_session(conn: sqlite3.Connection, scope_id: str, session_id: str) -> str:
+    """Canonical (roster child_session) form of a live session, else the raw value."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    row = _b.member_row(conn, scope_id, sid)
+    return str(row["child_session"]) if row and row.get("child_session") else sid
+
+
+def _role_profile_for_scope(conn: sqlite3.Connection, scope: dict[str, Any], session_id: str) -> str:
+    """Role profile of a session as seen from ``scope``, walking ancestors for scope owners."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    cur: dict[str, Any] | None = scope
+    seen: set[str] = set()
+    while cur:
+        cur_id = str(cur.get("scope_id") or "")
+        if not cur_id or cur_id in seen:
+            break
+        seen.add(cur_id)
+        row = conn.execute(
+            "SELECT role_profile FROM roster WHERE scope_id=? AND child_session=? LIMIT 1",
+            (cur_id, sid),
+        ).fetchone()
+        if row is not None and str(row["role_profile"] or "").strip():
+            return str(row["role_profile"]).strip().lower()
+        parent_id = str(cur.get("parent_scope_id") or "")
+        cur = _b.scope_get(conn, parent_id) if parent_id else None
+    return ""
+
+
+def sender_authority(conn: sqlite3.Connection, scope_id: str, session_id: str) -> str:
+    """Classify a sender as ``worker`` | ``lead`` | ``coordinator`` | ``primary`` in ``scope_id``."""
+    sid = _canon_session(conn, scope_id, session_id)
+    if not sid:
+        return "worker"
+    scope = _b.scope_get(conn, scope_id) or {}
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    root = _b.scope_get(conn, root_id) or scope
+    if sid == str(root.get("owner_session") or "").strip():
+        return "primary"
+    owner = str(scope.get("owner_session") or "").strip()
+    if owner and sid == owner:
+        return "lead" if _role_profile_for_scope(conn, scope, sid) == "lead" else "coordinator"
+    prof = _role_profile_for_scope(conn, scope, sid)
+    if prof in ("lead", "coordinator"):
+        return prof
+    # A parent/ancestor owner acting in a child scope keeps its managing rank.
+    cur, seen = scope, set()
+    while cur:
+        parent_id = str(cur.get("parent_scope_id") or "")
+        if not parent_id or parent_id in seen:
+            break
+        seen.add(parent_id)
+        parent = _b.scope_get(conn, parent_id) or {}
+        if sid == str(parent.get("owner_session") or "").strip():
+            return "lead" if _role_profile_for_scope(conn, parent, sid) == "lead" else "coordinator"
+        cur = parent
+    return "worker"
+
+
+def authority_chain(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    session_id: str,
+    *,
+    full: bool = False,
+) -> list[dict[str, Any]]:
+    """Ordered authority rungs above ``session_id`` (nearest first), one entry per level.
+
+    Each rung is ``{level, audience, session, scope_id}``. ``full=True`` drops the
+    sender-rank filter so ``hive_escalate(up)`` can climb the escalation's own ladder
+    (the caller of ``up`` is not necessarily the original asker).
+
+    The root Primary rung (level 3, still internal) is deferred until the whole chain has
+    been scanned: a worker/lead may reach it only when no live lead/coordinator rung sits
+    above them. In a leaderless flat scope the Primary *is* the next authority, and parking
+    on an empty coordinator rung would strand the ask with nobody to wake.
+    """
+    scope = _b.scope_get(conn, scope_id)
+    if scope is None:
+        return []
+    sender = _canon_session(conn, scope_id, session_id)
+    rank = -1 if full else AUTHORITY_RANKS.get(sender_authority(conn, scope_id, sender), 0)
+    rungs: list[dict[str, Any]] = []
+    seen: set[str] = {sender} if sender else set()
+    primary_targets: list[tuple[str, str]] = []
+
+    def _add(level: int, audience: str, sess: str, sid: str) -> None:
+        if level <= rank:
+            return
+        real = str(sess or "").strip()
+        if real:
+            if real in seen:
+                return
+        elif any(r["level"] == level and r["audience"] == audience and not r["session"] for r in rungs):
+            return
+        rungs.append({"level": int(level), "audience": audience, "session": real, "scope_id": str(sid or scope_id)})
+        if real:
+            seen.add(real)
+
+    def _defer_primary(sess: str, sid: str) -> None:
+        """Collect the root-Primary rung; whether it is reachable is decided after the scan."""
+        real = str(sess or "").strip()
+        if real and real in seen:
+            return
+        entry = (real, str(sid or scope_id))
+        if entry not in primary_targets:
+            primary_targets.append(entry)
+
+    cur: dict[str, Any] | None = scope
+    seen_scopes: set[str] = set()
+    while cur is not None:
+        cur_id = str(cur.get("scope_id") or "")
+        if not cur_id or cur_id in seen_scopes:
+            break
+        seen_scopes.add(cur_id)
+        owner = str(cur.get("owner_session") or "").strip()
+        if owner:
+            if int(cur.get("depth") or 0) == 0:
+                _defer_primary(owner, cur_id)
+            elif _role_profile_for_scope(conn, cur, owner) == "lead":
+                _add(1, "lead", owner, cur_id)
+            else:
+                _add(2, "coordinator", owner, cur_id)
+        for row in conn.execute(
+            "SELECT child_session, role_profile FROM roster WHERE scope_id=? AND state!='retired' "
+            "ORDER BY (state IN ('active','waiting','idle','sleeping','spawning')) DESC, started_ts DESC, rowid DESC",
+            (cur_id,),
+        ).fetchall():
+            prof = str(row["role_profile"] or "").strip().lower()
+            child = str(row["child_session"] or "").strip()
+            if prof == "lead":
+                _add(1, "lead", child, cur_id)
+            elif prof == "coordinator":
+                _add(2, "coordinator", child, cur_id)
+        parent_id = str(cur.get("parent_scope_id") or "")
+        cur = _b.scope_get(conn, parent_id) if parent_id else None
+    root = _b.scope_get(conn, str(scope.get("root_swarm_id") or scope_id)) or scope
+    _defer_primary(str(root.get("owner_session") or ""), str(root.get("scope_id") or scope_id))
+    # A live lead/coordinator rung always outranks the Primary; without one the Primary is
+    # the next authority (level 3, internal — only a Primary mints the level-4 human rung).
+    has_internal = any(int(r["level"]) <= 2 and r["session"] for r in rungs)
+    if full or rank >= 2 or not has_internal:
+        for sess, sid in primary_targets:
+            if any(int(r["level"]) == 3 and r["audience"] == "primary" for r in rungs):
+                break
+            rungs.append({"level": 3, "audience": "primary", "session": sess, "scope_id": sid})
+            if sess:
+                break
+    if full or rank >= 3:
+        rungs.append({
+            "level": HUMAN_LEVEL, "audience": "human", "session": "",
+            "scope_id": str(root.get("scope_id") or scope_id),
+        })
+    elif not any(r["session"] for r in rungs):
+        # No reachable authority at all (no lead/coordinator and no Primary owner): park at the
+        # coordinator rung with no target. Never the main chat, and never the human rung.
+        rungs.append({"level": 2, "audience": "coordinator", "session": "", "scope_id": scope_id})
+    rungs.sort(key=lambda r: int(r["level"]))
+    return rungs
+
+
+def escalation_ladder(conn: sqlite3.Connection, scope_id: str, session_id: str) -> list[dict[str, Any]]:
+    """Full ladder (lead → coordinator → Primary → human) used by ``hive_escalate(up)``."""
+    return authority_chain(conn, scope_id, session_id, full=True)
+
+
+def next_authority(conn: sqlite3.Connection, scope_id: str, session_id: str, want: str = "") -> dict[str, Any]:
+    """Resolve ``@owner``/``@primary``/``@human`` to the lowest unresolved authority above the sender.
+
+    The human is not a member: only a Primary sender resolves to the level-4 human rung, and
+    that rung carries no session. Workers/leads reach the root Primary session only when no
+    internal lead/coordinator exists above them (a leaderless flat scope) — still level 3.
+    """
+    want_s = str(want or "").strip().lstrip("@").strip().lower()
+    sender = _canon_session(conn, scope_id, session_id)
+    rank = AUTHORITY_RANKS.get(sender_authority(conn, scope_id, sender), 0)
+    if rank >= 3 and want_s in ("", "auto", "owner", "primary"):
+        return {"level": 0, "audience": "", "session": sender, "scope_id": scope_id,
+                "self": True, "clamped": False, "requested": want_s}
+    rungs = authority_chain(conn, scope_id, sender)
+    if not rungs:
+        return {"level": 0, "audience": "", "session": sender, "scope_id": scope_id,
+                "self": True, "clamped": False, "requested": want_s}
+    pick: dict[str, Any] | None = None
+    if want_s in ("lead", "coordinator"):
+        pick = next((r for r in rungs if r["audience"] == want_s and r["session"]), None)
+    elif want_s == "primary":
+        pick = next((r for r in rungs if r["audience"] == "primary"), None)
+    pick = pick or rungs[0]
+    nominal = {"owner": 3, "primary": 3, "human": HUMAN_LEVEL, "coordinator": 2, "lead": 1}.get(want_s)
+    clamped = bool(nominal) and (
+        int(pick["level"]) < int(nominal)
+        or (not pick["session"] and want_s in ("owner", "primary", "human"))
+    )
+    return {
+        "level": int(pick["level"]),
+        "audience": str(pick["audience"]),
+        "session": str(pick["session"] or ""),
+        "scope_id": str(pick["scope_id"]),
+        "self": False,
+        "clamped": clamped,
+        "requested": want_s,
+    }
+
+
+def clamp_target(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    sender_session: str,
+    target_session: str | None,
+    *,
+    requested: str = "",
+) -> dict[str, Any]:
+    """Clamp one resolved addressee to the sender's next authority.
+
+    Applies to authority aliases (``owner``/``primary``/``human``) and to an explicit
+    root-Primary session from a worker/lead, so a clamped label can never coexist with an
+    unauthorized wake of the main chat. A leaderless scope legitimately clamps to the Primary.
+    """
+    raw = str(target_session or "").strip()
+    out: dict[str, Any] = {"session": raw, "audience": "", "level": 0, "clamped": False,
+                           "authority": False, "requested": requested or raw}
+    if not raw:
+        return out
+    low = raw.lstrip("@").strip().lower()
+    if low in AUTHORITY_ALIASES:
+        res = next_authority(conn, scope_id, sender_session, low)
+        out.update({
+            "session": "" if res.get("self") else str(res.get("session") or ""),
+            "audience": str(res.get("audience") or ""),
+            "level": int(res.get("level") or 0),
+            "clamped": bool(res.get("clamped")) or bool(res.get("self")),
+            "authority": True,
+        })
+        return out
+    scope = _b.scope_get(conn, scope_id) or {}
+    root = _b.scope_get(conn, str(scope.get("root_swarm_id") or scope_id)) or scope
+    root_owner = str(root.get("owner_session") or "").strip()
+    if root_owner and _canon_session(conn, scope_id, raw) == root_owner:
+        rank = AUTHORITY_RANKS.get(sender_authority(conn, scope_id, sender_session), 0)
+        if rank < 3:
+            res = next_authority(conn, scope_id, sender_session, "auto")
+            out.update({
+                "session": str(res.get("session") or ""),
+                "audience": str(res.get("audience") or ""),
+                "level": int(res.get("level") or 0),
+                "clamped": True,
+            })
+            return out
+        out.update({"audience": "primary", "level": 3})
+    return out
+
+
+def clamped_roster_names(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    session_id: str,
+    names: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Roster alias map whose authority aliases point at the sender's next authority.
+
+    ``@owner``/``@primary``/``@human`` therefore resolve to the lead, else the coordinator,
+    else the root Primary (leaderless scope), for a worker; to the coordinator, else the
+    Primary, for a lead; to the Primary for a coordinator; and are dropped for the Primary
+    (a self-mention is not a wake). ``@all``/``@#channel`` and role-name mentions are untouched.
+    """
+    base = dict(names) if names else dict(_roster_names(conn, scope_id))
+    for alias in ("owner", "primary", "human"):
+        base.pop(alias, None)
+    try:
+        res = next_authority(conn, scope_id, session_id, "auto")
+    except Exception:
+        return base
+    target = str(res.get("session") or "")
+    if res.get("self") or not target:
+        return base
+    for alias in ("owner", "primary", "human"):
+        base[alias] = target
+    return base
+
+
+def escalation_level(esc: Any) -> int:
+    """Read the escalation rung from an escalation record (explicit ``level``, else audience)."""
+    data = esc if isinstance(esc, dict) else {}
+    try:
+        level = int(data.get("level") or 0)
+    except Exception:
+        level = 0
+    if level > 0:
+        return min(level, HUMAN_LEVEL)
+    aud = str(data.get("audience") or "").strip().lower()
+    return {"human": HUMAN_LEVEL, "primary": 3, "coordinator": 2, "lead": 1}.get(aud, 0)
+
+
+
 def _resolve_sender_name(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -189,7 +499,8 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
              *, to_session: str | None = None, channel: str = DEFAULT_CHANNEL, verdict_of_step: int = 0,
              verdict_of_attempt: int = 0, audience: str = "", parse_mentions: bool = True,
              attachments: list[dict[str, Any]] | None = None, reply_to: int = 0, thread_id: str = "",
-             urgency: str = "normal", pin: bool = False, wake_target: bool = True) -> MsgRef:
+             urgency: str = "normal", pin: bool = False, wake_target: bool = True,
+             clamp_targets: bool = True) -> MsgRef:
     if kind not in _b.MESSAGE_KINDS:
         raise ValueError(f"kind must be one of {', '.join(_b.MESSAGE_KINDS)}")
     att_list = _normalize_attachments(attachments)
@@ -232,7 +543,7 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
         keep_n = max(64, _b.MAX_BODY - 180)
         pre_stored_body = raw_body[:keep_n].rstrip() + f"\n\n[Body truncated at {keep_n} chars; full {len(raw_body)} chars stored in CAS {pre_spill_desc['sha256'][:12]}]"
 
-    def _op() -> tuple[MsgRef, str, str | None, list[dict[str, Any]]]:
+    def _op() -> tuple[MsgRef, str, str | None, list[dict[str, Any]], str]:
         scope = _b.scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
@@ -244,14 +555,23 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
         chan = _b.normalise_channel(channel)
         sm = _b.member_row(conn, scope_id, sender_session) if sender_session else None
         sender_ids = {x for x in (sender_session, str(sm["child_session"]) if sm else "") if x}
+        eff_aud = aud
+        names_map = clamped_roster_names(conn, scope_id, sender_session) if clamp_targets else _roster_names(conn, scope_id)
         if parse_mentions:
-            named, _bcast, named_chan = _parse_mentions(stored_body, _roster_names(conn, scope_id))
+            named, _bcast, named_chan = _parse_mentions(stored_body, names_map)
             named = [x for x in named if x not in sender_ids]
         else:
             named, named_chan = [], ""
         if named_chan and chan == _b.DEFAULT_CHANNEL:
             chan = _b.normalise_channel(named_chan)
         target = to_session or (named[0] if named else None)
+        if target and clamp_targets:
+            # Authority clamp: a rewritten addressee must not still wake the root Primary (or the human).
+            clamp_res = clamp_target(conn, scope_id, sender_session, target)
+            if clamp_res.get("authority") or clamp_res.get("clamped"):
+                target = str(clamp_res.get("session") or "").strip() or None
+                if int(clamp_res.get("level") or 0) > 0 and clamp_res.get("audience"):
+                    eff_aud = str(clamp_res["audience"])
         if target:
             tm = _b.member_row(conn, scope_id, target)
             if tm is not None:
@@ -280,7 +600,7 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
             "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session, channel, verdict_of_step, verdict_of_attempt, ts, audience, board_seq, attachments_json, reply_to, thread_id, urgency, pinned, wake_exempt)"
             " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (scope_id, sender_session or "", (sender_name or "")[:128], kind, stored_body, target, chan,
-             int(verdict_of_step or 0), int(verdict_of_attempt or 0), now, aud, bseq,
+             int(verdict_of_step or 0), int(verdict_of_attempt or 0), now, eff_aud, bseq,
              json.dumps(local_atts, ensure_ascii=False), reply_id, eff_thread, urg, pinned_int, wake_exempt_int),
         ).lastrowid or 0)
         art_producer = sender_session or str(scope.get("owner_session") or "") or "system"
@@ -322,8 +642,8 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
         if sender_session:
             conn.execute("UPDATE roster SET last_seen_ts=? WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?))",
                          (now, scope_id, sender_session, sender_session))
-        return MsgRef(msg_id, bseq), root_id, target, local_atts
-    ref, root_id, target, final_atts = _b._run_immediate(conn, _op)
+        return MsgRef(msg_id, bseq), root_id, target, local_atts, eff_aud
+    ref, root_id, target, final_atts, final_aud = _b._run_immediate(conn, _op)
     _b._publish_scope_event(
         conn,
         "board.post",
@@ -337,7 +657,7 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
             "kind": kind,
             "sender_name": (sender_name or "")[:128],
             "to_session": target,
-            "audience": aud,
+            "audience": final_aud,
             "urgency": urg,
             "pinned": bool(pinned_int),
             "wake_exempt": bool(wake_exempt_int),
@@ -632,40 +952,18 @@ def _resolve_non_human_escalations_tx(
     return resolved
 
 def escalation_target(conn: sqlite3.Connection, scope_id: str, session_id: str) -> str:
-    scope = _b.scope_get(conn, scope_id)
-    if scope is None:
+    """Return the next authority above ``session_id`` (``OWNER`` sentinel when only the human is left).
+
+    Delegates to :func:`next_authority` so the ladder (worker→lead→coordinator→Primary→human)
+    is defined once. A Primary resolves to ``OWNER`` (the human rung), never to itself.
+    """
+    try:
+        res = next_authority(conn, scope_id, session_id, "auto")
+    except Exception:
         return _b.OWNER
-    root = _b.scope_get(conn, str(scope["root_swarm_id"]))
-    root_owner = (root.get("owner_session") or "") if root else (scope.get("owner_session") or "")
-    if not session_id or session_id == root_owner:
+    if res.get("audience") == "human" or res.get("self"):
         return _b.OWNER
-    if session_id == (scope.get("owner_session") or ""):
-        parent = _b.scope_get(conn, str(scope["parent_scope_id"])) if scope.get("parent_scope_id") else None
-        if parent is not None:
-            p_owner = str(parent.get("owner_session") or "")
-            if int(parent.get("depth") or 0) > 0 and p_owner:
-                return p_owner
-            p_coord = conn.execute(
-                "SELECT child_session FROM roster WHERE scope_id=? AND state!='retired' AND lower(role_profile) IN ('coordinator','lead')"
-                " ORDER BY (state IN ('active','waiting','idle','sleeping','spawning')) DESC, started_ts DESC LIMIT 1",
-                (str(parent["scope_id"]),),
-            ).fetchone()
-            if p_coord and p_coord["child_session"] and str(p_coord["child_session"]) != session_id:
-                return str(p_coord["child_session"])
-            return p_owner or (root_owner or _b.OWNER)
-        return root_owner or _b.OWNER
-    row = _b.member_row(conn, scope_id, session_id)
-    if row is not None and str(row.get("role_profile") or "").lower() not in ("coordinator", "lead"):
-        coord = conn.execute(
-            "SELECT child_session FROM roster WHERE scope_id=? AND state!='retired' AND lower(role_profile) IN ('coordinator','lead')"
-            " ORDER BY (state IN ('active','waiting','idle','sleeping','spawning')) DESC, started_ts DESC LIMIT 1",
-            (scope_id,),
-        ).fetchone()
-        if coord and coord["child_session"] and str(coord["child_session"]) != str(row["child_session"]):
-            return str(coord["child_session"])
-        if int(scope.get("depth") or 0) > 0 and scope.get("owner_session"):
-            return str(scope["owner_session"])
-    return (row.get("parent_session") if row else "") or scope.get("owner_session") or root_owner or _b.OWNER
+    return str(res.get("session") or "") or _b.OWNER
 
 def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0,
                     asked_by: str = "", question: str, tried: str = "", to: str = "",
@@ -678,67 +976,59 @@ def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
         root = _b.scope_get(conn, str(scope["root_swarm_id"])) or scope
-        root_owner, scope_owner = str(root.get("owner_session") or ""), str(scope.get("owner_session") or "")
+        root_owner = str(root.get("owner_session") or "")
         am = _b.member_row(conn, scope_id, asked_by) if asked_by else None
         canon_asked = str(am["child_session"]) if am else asked_by
         req_to = (to_session or to or "").strip()
-        req_to_was_human = req_to.lower().lstrip("@") == "human"
         req_aud = (audience or "").strip().lower()
         is_root_caller = (not canon_asked) or (canon_asked == root_owner)
-        if not is_root_caller and req_to_was_human:
-            req_to = ""
-        if req_to:
-            clean_to = req_to.lstrip("@").strip()
-            low_to = clean_to.lower()
-            if low_to in (_b.OWNER, "human"):
-                req_to = _b.OWNER
+        # ── Authority routing: level == rank of the audience; only the Primary mints human ──
+        clean_to = req_to.lstrip("@").strip()
+        low_to = clean_to.lower()
+        named_member = None
+        if clean_to and low_to not in AUTHORITY_ALIASES:
+            named_member = _b.resolve_member(conn, scope_id, clean_to)
+            if named_member is not None and str(named_member.get("state") or "") == _b.STATE_RETIRED:
+                named_member = None
+        if is_root_caller:
+            if low_to == "human" or req_aud == "human":
+                level, aud, holder = HUMAN_LEVEL, "human", _b.OWNER
             else:
-                rnames = _roster_names(conn, scope_id)
-                if low_to in rnames:
-                    req_to = rnames[low_to]
-                elif low_to in ("coordinator", "lead"):
-                    crow = conn.execute(
-                        "SELECT child_session FROM roster WHERE scope_id=? AND state!='retired' AND lower(role_profile) IN ('coordinator','lead')"
-                        " ORDER BY (state IN ('active','waiting','idle','sleeping','spawning')) DESC, started_ts DESC LIMIT 1",
-                        (scope_id,),
-                    ).fetchone()
-                    if crow and crow["child_session"]:
-                        req_to = str(crow["child_session"])
-                else:
-                    rm = _b.resolve_member(conn, scope_id, clean_to)
-                    if rm is not None and rm.get("state") != _b.STATE_RETIRED:
-                        req_to = str(rm["child_session"])
-        holder = req_to or escalation_target(conn, scope_id, canon_asked)
-        holder = _b.OWNER if holder.lower() in (_b.OWNER, "human") else holder
-        has_coord_ancestor = _b._has_coordinator_ancestor(conn, scope_id, scope)
-        if is_root_caller and (req_aud == "human" or req_to_was_human):
-            aud = "human"
-        elif is_root_caller:
-            aud = req_aud if req_aud in ("primary", "coordinator", "lead") else "primary"
-        elif holder in (_b.OWNER, root_owner):
-            aud = req_aud if req_aud in ("primary", "lead", "coordinator") else "primary"
-        elif canon_asked == scope_owner:
-            if req_aud in ("primary", "lead", "coordinator"):
-                aud = req_aud
-            else:
-                aud = "coordinator" if (int(scope.get("depth") or 0) >= 1 and has_coord_ancestor) else "primary"
+                # The Primary's own open question stays internal (level 3, addressed to itself).
+                level, aud, holder = 3, "primary", ""
+        elif named_member is not None and named_member.get("child_session"):
+            holder = str(named_member["child_session"])
+            hrank = AUTHORITY_RANKS.get(sender_authority(conn, scope_id, holder), 0)
+            level = hrank if hrank > 0 else 0
+            aud = AUDIENCE_BY_LEVEL.get(level, "")
         else:
-            aud = req_aud if req_aud in ("coordinator", "lead", "primary") else ("coordinator" if (has_coord_ancestor or holder != root_owner) else "primary")
+            want = low_to if low_to in AUTHORITY_ALIASES else (req_aud if req_aud in AUTHORITY_ALIASES else "auto")
+            rung = next_authority(conn, scope_id, canon_asked, want)
+            level = int(rung.get("level") or 0)
+            aud = str(rung.get("audience") or "") if not rung.get("self") else ""
+            holder = "" if rung.get("self") else str(rung.get("session") or "")
+            if level >= HUMAN_LEVEL:
+                # Defensive: a non-Primary sender can never mint a level-4 human escalation.
+                level, aud, holder = 2, "coordinator", ""
         now, sid = _b._now(), int(step_id or 0)
         if sid <= 0 and canon_asked:
             found = _b.step_for_session(conn, scope_id, canon_asked)
             sid = int(found["step_id"]) if found else 0
-        msg_to = None if (holder == _b.OWNER or aud == "human") else holder
+        # Level 3+ is held by the root Primary ("owner" sentinel → root-owner-only resolution);
+        # a level-3 ask is still delivered to that session, while level 4 has no session at all.
+        deliver_to = None if (level >= HUMAN_LEVEL or is_root_caller or not holder) else holder
+        holder = _b.OWNER if level >= 3 else holder
         msg_ref = post_msg(conn, scope_id, canon_asked, _resolve_sender_name(conn, scope_id, canon_asked, scope=scope, member=am), "need_decision",
-                           question[:_b.MAX_BODY], to_session=msg_to, audience=aud)
+                           question[:_b.MAX_BODY], to_session=deliver_to, audience=aud, clamp_targets=False)
         msg_id = int(msg_ref)
-        esc = {"state": "open", "holder": holder, "audience": aud, "asked_by": canon_asked, "question": question[:4000],
+        esc = {"state": "open", "holder": holder, "audience": aud, "level": int(level),
+               "asked_by": canon_asked, "question": question[:4000],
                "tried": (tried or "")[:4000], "msg_id": msg_id, "board_seq": msg_ref.board_seq, "created_ts": now, "updated_ts": now}
         if sid > 0:
             conn.execute("UPDATE steps SET escalation_json=?, status=CASE WHEN status='active' THEN 'waiting' ELSE status END WHERE scope_id=? AND step_id=?",
                          (json.dumps(esc, ensure_ascii=False), scope_id, sid))
         return {"ok": True, "scope_id": scope_id, "step_id": sid, "holder": holder, "audience": aud,
-                "state": "open", "message_id": msg_id, "board_seq": msg_ref.board_seq}
+                "level": int(level), "state": "open", "message_id": msg_id, "board_seq": msg_ref.board_seq}
     return _b._run_immediate(conn, _op)
 
 def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by_session: str, answer: str) -> dict[str, Any]:

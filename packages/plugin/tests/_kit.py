@@ -121,6 +121,14 @@ def load(name: str):
     if existing is not None and not getattr(existing, "__swarm_test_placeholder__", False):
         _loaded[name] = existing
         return existing
+    # A bare ``load("_bus.capacity")`` leaves a placeholder ``<pkg>._bus`` whose
+    # ``__init__`` never ran; a top-level module's ``from ._bus import ...`` needs
+    # the real package, so drop those placeholders before importing one.
+    if "." not in name:
+        for sub in ("_bus", "_hooks", "_board", "_tools", "_policies", "_hub", "_watchdog"):
+            placeholder = sys.modules.get(f"{PKG}.{sub}")
+            if placeholder is not None and getattr(placeholder, "__swarm_test_placeholder__", False):
+                sys.modules.pop(f"{PKG}.{sub}", None)
     if "." in name:
         parts = name.split(".")
         subpkg_name = f"{PKG}.{'.'.join(parts[:-1])}"
@@ -128,6 +136,7 @@ def load(name: str):
             subpkg = types.ModuleType(subpkg_name)
             subpkg.__path__ = [str(PLUGIN_DIR.joinpath(*parts[:-1]))]
             subpkg.__package__ = subpkg_name
+            subpkg.__swarm_test_placeholder__ = True
             sys.modules[subpkg_name] = subpkg
         path = PLUGIN_DIR.joinpath(*parts[:-1], f"{parts[-1]}.py")
         kwargs = {}

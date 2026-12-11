@@ -204,6 +204,122 @@ def _submit_replay_signature(summary: str, files_changed: list[str] | None) -> t
     return (" ".join(str(summary or "").split()), sorted(str(f) for f in (files_changed or [])))
 
 
+class _StaleOwner(Exception):
+    """A submit from a generation that no longer owns the step (R-08)."""
+
+    def __init__(self, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.details: dict[str, Any] = dict(details)
+
+
+def _step_generation(step: dict[str, Any]) -> tuple[int, int]:
+    """``(run_token, owner_pid)`` stamped on a step by the run that owns it."""
+    try:
+        pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
+    except Exception:
+        pkt = {}
+    if not isinstance(pkt, dict):
+        pkt = {}
+    try:
+        token = int(pkt.get(_t._driver.RUN_TOKEN_KEY) or 0)
+    except Exception:
+        token = 0
+    try:
+        owner_pid = int(pkt.get("owner_run_pid") or 0)
+    except Exception:
+        owner_pid = 0
+    return token, owner_pid
+
+
+def _assert_owner_generation(
+    step: dict[str, Any],
+    *,
+    scope_id: str,
+    canon_caller: str,
+    judge_without_own_step: bool = False,
+) -> None:
+    """Fail closed when the caller no longer owns the step's current run generation.
+
+    A reclaim (watchdog restart-orphan requeue, retry, forced close) clears
+    ``child_session``; before the fix any session could then submit ``done`` for the step,
+    so a late runner overwrote the new owner's result and appended a duplicate message.
+    """
+    if judge_without_own_step:
+        return
+    status = str(step.get("status") or "").strip().lower()
+    owner = str(step.get("child_session") or "").strip()
+    if not owner:
+        if status in ("pending", "active"):
+            raise _StaleOwner(
+                "this step was reclaimed and is no longer assigned to you; "
+                "another teammate owns it now",
+                scope_id=scope_id,
+                step_id=int(step.get("step_id") or 0),
+                step_status=status,
+                reason="unowned_step",
+            )
+        return
+    if canon_caller and canon_caller != owner:
+        raise _StaleOwner(
+            "this step is owned by another teammate; your submission belongs to an "
+            "earlier run generation",
+            scope_id=scope_id,
+            step_id=int(step.get("step_id") or 0),
+            owner_session=owner,
+            caller_session=canon_caller,
+            reason="owner_changed",
+        )
+    stamped, stamped_pid = _step_generation(step)
+    token_fn = getattr(_t._driver, "current_run_token", None)
+    caller_token = int(token_fn() or 0) if callable(token_fn) else 0
+    if stamped > 0 and caller_token > 0 and caller_token != stamped:
+        raise _StaleOwner(
+            "your run generation was superseded (the step was reclaimed and reassigned); "
+            "this submission is ignored",
+            scope_id=scope_id,
+            step_id=int(step.get("step_id") or 0),
+            step_generation=stamped,
+            caller_generation=caller_token,
+            reason="generation_mismatch",
+        )
+    if stamped > 0 and caller_token == 0 and stamped_pid and stamped_pid != os.getpid():
+        # Cross-process submit from an unmanaged caller: the generation cannot be compared,
+        # so it is allowed but flagged rather than silently accepted as fresh.
+        raise _StaleOwner(
+            "this step's run generation belongs to another process; submit from that "
+            "process or ask the coordinator to reassign the step",
+            scope_id=scope_id,
+            step_id=int(step.get("step_id") or 0),
+            step_generation=stamped,
+            reason="generation_other_process",
+        )
+
+
+def _audit_stale_owner(conn: Any, scope_id: str, step_id: int, canon_caller: str, err: _StaleOwner) -> None:
+    """Record the refusal so the board/audit trail shows a rejected generation."""
+    now = time.time()
+    with contextlib.suppress(Exception):
+        _t._bus.audit_append(
+            conn,
+            scope_id,
+            actor_session=str(canon_caller or "")[:128],
+            role="teammate",
+            event_type="submit_stale_owner",
+            tool_name="hive_submit",
+            decision="deny",
+            reason=str(err)[:400],
+            ts=now,
+        )
+    with contextlib.suppress(Exception):
+        _t._bus._publish_scope_event(
+            conn,
+            "submit.stale_owner",
+            scope_id=scope_id,
+            session_id=str(canon_caller or ""),
+            payload={"step_id": int(step_id or 0), **{k: v for k, v in err.details.items() if k != "scope_id"}},
+        )
+
+
 def _find_prior_submit(
     conn: Any,
     scope_id: str,
@@ -364,6 +480,23 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             return _t._fail(
                 f"Cannot submit work owned by @{step_label}; submit only your own work."
             )
+
+    # R-08: refuse a submit from a generation that no longer owns the step, before any
+    # artifact/message row is written (the authoritative check re-runs inside the
+    # submit transaction below).
+    try:
+        _assert_owner_generation(
+            step, scope_id=scope_id, canon_caller=canon_caller, judge_without_own_step=judge_without_own_step
+        )
+    except _StaleOwner as exc:
+        _audit_stale_owner(conn, scope_id, step_id, canon_caller, exc)
+        return _t._fail(
+            str(exc),
+            error_code="stale_owner",
+            scope_id=scope_id,
+            step_id=step_id,
+            **{k: v for k, v in exc.details.items() if k not in ("scope_id", "step_id")},
+        )
 
     summary = _t._text(
         args.get("summary")
@@ -918,18 +1051,47 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     submit_kwargs: dict[str, Any] = {}
     if _t._BUS_CAPS.has(_t._bus.step_submit, "attempt_override"):
         submit_kwargs["attempt_override"] = attempt_cur
-    sres = _t._bus.step_submit(
-        conn,
-        scope_id,
-        step_id,
-        producer,
-        status_norm,
-        summary,
-        files_changed,
-        evidence_refs,
-        submit_tree_sha,
-        **submit_kwargs,
-    )
+    stale_owner_res: list[dict[str, Any]] = []
+
+    def _fenced_step_submit() -> dict[str, Any]:
+        """Re-check the owner generation and apply the submit in ONE transaction.
+
+        Running both inside the same ``BEGIN IMMEDIATE`` removes the window between the
+        optimistic check above and the row writes: a reclaim cannot land in between.
+        """
+        fresh = _t._driver._step_fetch(conn, scope_id, step_id) or step
+        try:
+            _assert_owner_generation(
+                fresh, scope_id=scope_id, canon_caller=canon_caller, judge_without_own_step=judge_without_own_step
+            )
+        except _StaleOwner as exc:
+            stale_owner_res.append({"error": str(exc), **exc.details})
+            return {"ok": False, "error": str(exc), "error_code": "stale_owner", "stale_owner": True, **exc.details}
+        return _t._bus.step_submit(
+            conn,
+            scope_id,
+            step_id,
+            producer,
+            status_norm,
+            summary,
+            files_changed,
+            evidence_refs,
+            submit_tree_sha,
+            **submit_kwargs,
+        )
+
+    if stale_owner_res:
+        # The optimistic check already returned on a stale owner; this guards the race where
+        # the reclaim landed between that check and the transaction.
+        with contextlib.suppress(Exception):
+            _audit_stale_owner(
+                conn,
+                scope_id,
+                step_id,
+                canon_caller,
+                _StaleOwner(str(stale_owner_res[0].get("error") or "stale owner")),
+            )
+    sres = _t._bus._run_immediate(conn, _fenced_step_submit)
     if isinstance(sres, dict) and sres.get("ok") is False:
         return json.dumps({**sres, "scope_id": scope_id, "step_id": step_id})
     if status_norm == "done" and structured_bundle:

@@ -124,11 +124,26 @@ _GIT_UNVERIFIABLE_SUBS = frozenset(
     }
 )
 _GIT_PROTECTED_REFS = frozenset({"main", "master"})
+# Subcommands whose arguments this guard models. A subcommand outside this set may be a
+# user-configured alias (`~/.gitconfig`), whose body the guard cannot read: such calls stay
+# allowed but arm the project_root snapshot, so a committing alias is still latched.
+_GIT_KNOWN_SUBS = _GIT_WRITE_SUBS | frozenset(
+    {
+        "status", "log", "diff", "show", "rev-parse", "cat-file", "ls-files", "ls-tree", "describe",
+        "blame", "shortlog", "help", "version", "name-rev", "merge-base", "for-each-ref", "reflog",
+        "whatchanged", "grep", "count-objects", "fsck", "var", "check-ignore", "check-attr",
+        "verify-commit", "verify-tag", "show-ref", "cherry", "range-diff", "show-branch",
+        "rev-list", "diff-tree", "diff-index", "diff-files", "hash-object", "archive", "bundle",
+        "format-patch", "request-pull", "show-index", "unpack-file", "check-ref-format",
+        "column", "credential", "difftool", "mergetool", "pager", "rerere", "send-email",
+        "sh-i18n", "sh-setup", "stripspace", "svn", "web--browse", "citool", "gui",
+    }
+)
 
-# Post-tool integrity net: watch the project root while a worktree-isolated caller runs a
-# mutating tool. The static guard cannot see every route (a repo alias, `python -c`, a
-# script the lane wrote), so the plugin also asserts that project_root's HEAD and working
-# tree are unchanged outside the caller's claimed paths.
+# Post-tool integrity net: watch the project root while a lane or a path-clamped caller runs a
+# mutating tool. The static guard cannot see every route (a repo alias, `python -c`, a script the
+# lane wrote), so the plugin also asserts that project_root's HEAD and working tree are unchanged
+# outside the caller's claimed paths.
 _GIT_INTEGRITY_LOCK = threading.Lock()
 _GIT_INTEGRITY_WATCH: dict[str, dict[str, Any]] = {}
 _GIT_INTEGRITY_ESCAPES: dict[str, dict[str, Any]] = {}
@@ -186,27 +201,100 @@ def _git_segments(cmd: str) -> list[tuple[str, list[str]]] | None:
     return out
 
 
-def _git_note_alias(aliases: dict[str, str], val: str) -> None:
-    """Record ``-c alias.<name>=<cmd>`` so a mutating alias cannot hide its subcommand."""
+def _git_alias_entry(val: str) -> dict[str, Any] | None:
+    """Parse ``-c alias.<name>=<body>`` into an entry the resolver can follow.
+
+    A ``!`` body is *shell*, not a git subcommand: its whole text is kept so the nested
+    git calls (or the opaque shell work) can be classified instead of taking its first word.
+    """
     s = str(val or "").strip()
     if not s.lower().startswith("alias."):
-        return
+        return None
     name, _eq, body = s[6:].partition("=")
     name = name.strip().lower()
-    words = body.strip().split()
-    if not name or not words:
-        return
-    if words[0].startswith("!"):
-        shell_body = body.strip()[1:].strip().split()
-        if not shell_body:
-            return
-        if _git_basename(shell_body[0]) in ("git",):
-            shell_body = shell_body[1:]
-        if not shell_body:
-            return
-        aliases[name] = _git_basename(shell_body[0])
-        return
-    aliases[name] = _git_basename(words[0])
+    body = body.strip()
+    if not name or not body:
+        return None
+    if body.startswith("!"):
+        shell = body[1:].strip()
+        return {"name": name, "kind": "shell", "body": shell} if shell else None
+    toks = [str(t) for t in (_ig._tokenize_shell_segment(body) or []) if str(t)]
+    return {"name": name, "kind": "git", "tokens": toks} if toks else None
+
+
+def _alias_body_unresolved_write(body: str) -> bool:
+    """True when a ``!`` alias body writes (or runs opaque code) outside its own git calls.
+
+    ``!git status && touch <root>/x`` hides a filesystem write next to a harmless git command;
+    only the git segments are resolvable, so any other mutating segment is unresolved.
+    """
+    text = str(body or "").strip()
+    if not text:
+        return False
+    segs = _ig._split_shell_segments_outside_quotes(text)
+    if segs is None:
+        return True
+    for seg in segs:
+        toks = _ig._tokenize_shell_segment(seg) or []
+        if not toks:
+            continue
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            if _git_env_assignment(tok) or _git_ps_env_assignment(tok):
+                i += 1
+                continue
+            base_tok = _git_basename(tok)
+            if base_tok in _GIT_WRAPPER_BINS:
+                nxt, _chdir = _git_wrapper_advance(toks, i, base_tok, {})
+                i = nxt if nxt > i else i + 1
+                continue
+            break
+        if i >= len(toks):
+            continue
+        base = _git_basename(toks[i])
+        seg_redirect = bool(_ig._analyze_shell(seg)["has_redirect"])
+        if base == "git":
+            # the nested invocation list resolves each git call (and its files) on its own
+            if seg_redirect:
+                return True
+            continue
+        if base in ("cd", "pushd", "popd", "chdir") or base in _GIT_EXPORT_BINS:
+            if seg_redirect:
+                return True
+            continue
+        if seg_redirect or _ig._is_mutating_terminal_text(seg) or _script_dispatch_kind(seg):
+            return True
+    return False
+
+
+def _git_note_alias(aliases: dict[str, dict[str, Any]], val: str) -> None:
+    """Record ``-c alias.<name>=<cmd>`` so a mutating alias cannot hide its subcommand."""
+    entry = _git_alias_entry(val)
+    if entry:
+        aliases[str(entry["name"])] = entry
+
+
+def _git_resolve_alias(
+    name: str, aliases: Mapping[str, Mapping[str, Any]], depth: int = 0
+) -> tuple[str, list[str], str]:
+    """Follow ``alias.<name>`` indirection: ``(subcommand, prepended args, shell body)``."""
+    entry = aliases.get(str(name or "").strip().lower())
+    if not entry or depth > 4:
+        return name, [], ""
+    if str(entry.get("kind") or "") == "shell":
+        return "", [], str(entry.get("body") or "")
+    toks = [str(t) for t in (entry.get("tokens") or []) if str(t)]
+    if not toks:
+        return name, [], ""
+    sub = _git_basename(toks[0])
+    tail = toks[1:]
+    if sub in aliases:
+        nested_sub, nested_args, nested_shell = _git_resolve_alias(sub, aliases, depth + 1)
+        if nested_shell:
+            return "", [], nested_shell
+        return nested_sub, [*nested_args, *tail], ""
+    return sub, tail, ""
 
 
 def _git_parse_args(args: list[str]) -> dict[str, Any] | None:
@@ -216,7 +304,7 @@ def _git_parse_args(args: list[str]) -> dict[str, Any] | None:
     git_dir = ""
     sub = ""
     sub_args: list[str] = []
-    aliases: dict[str, str] = {}
+    aliases: dict[str, dict[str, Any]] = {}
     i = 0
     while i < len(args):
         a = args[i]
@@ -262,13 +350,17 @@ def _git_parse_args(args: list[str]) -> dict[str, Any] | None:
     if not sub:
         return None
     low = sub.lower()
+    resolved, alias_args, alias_shell = low, [], ""
+    if low in aliases:
+        resolved, alias_args, alias_shell = _git_resolve_alias(low, aliases)
     return {
-        "sub": aliases.get(low, low),
+        "sub": resolved,
         "raw_sub": sub,
-        "args": sub_args,
+        "args": [*alias_args, *sub_args],
         "dash_c": dash_c,
         "work_tree": work_tree,
         "git_dir": git_dir,
+        "shell_alias": alias_shell,
     }
 
 
@@ -346,7 +438,9 @@ def _git_shell_script(tokens: list[str], idx: int, bin_name: str) -> str | None:
     return None
 
 
-def _iter_git_invocations(cmd: str, base_cwd: str = "", *, _depth: int = 0) -> list[dict[str, Any]]:
+def _iter_git_invocations(
+    cmd: str, base_cwd: str = "", *, _depth: int = 0, _base_env: Mapping[str, str] | None = None
+) -> list[dict[str, Any]]:
     """Yield every git invocation in *cmd*, descending shell/env/sudo/xargs wrappers.
 
     Each entry is the parsed invocation plus ``env`` (GIT_DIR/GIT_WORK_TREE/GIT_* seen as
@@ -364,9 +458,12 @@ def _iter_git_invocations(cmd: str, base_cwd: str = "", *, _depth: int = 0) -> l
     var_map = _ig._extract_shell_vars(text)
     # The tool shell inherits the host environment: an ambient GIT_DIR/GIT_WORK_TREE redirects
     # git exactly like an inline assignment does, so it is part of the baseline.
-    sticky_env: dict[str, str] = {
-        k: str(os.environ.get(k) or "") for k in _GIT_REPO_ENV_VARS if str(os.environ.get(k) or "").strip()
-    }
+    if _base_env is None:
+        sticky_env: dict[str, str] = {
+            k: str(os.environ.get(k) or "") for k in _GIT_REPO_ENV_VARS if str(os.environ.get(k) or "").strip()
+        }
+    else:
+        sticky_env = {str(k).upper(): str(v) for k, v in _base_env.items() if str(v or "").strip()}
     anchor = str(base_cwd or "")
     for raw, toks in segs:
         first = _git_basename(toks[0])
@@ -421,6 +518,15 @@ def _iter_git_invocations(cmd: str, base_cwd: str = "", *, _depth: int = 0) -> l
                     parsed["env"] = dict(env)
                     parsed["anchor"] = seg_anchor
                     out.append(parsed)
+                    body = str(parsed.get("shell_alias") or "")
+                    if body:
+                        # A `!` alias body runs through the shell with the parent git's cwd and
+                        # environment: resolve that body's own git calls instead of trusting its
+                        # first word. No resolvable git call => the body is opaque shell work.
+                        nested = _iter_git_invocations(
+                            body, _git_alias_anchor(parsed, seg_anchor), _depth=_depth + 1, _base_env=env,
+                        )
+                        out.extend(nested)
                 break
             break
     return out
@@ -463,19 +569,197 @@ def _git_command_is_mutating(cmd: str) -> bool:
     for inv in _iter_git_invocations(cmd):
         if inv.get("unparseable"):
             return True
+        body = str(inv.get("shell_alias") or "")
+        if body and _alias_body_unresolved_write(body):
+            # A `!` alias body may hold a write (or opaque exec) the argv parser cannot see;
+            # classify the whole invocation so the isolation guard is reached.
+            return True
         if _git_sub_is_mutating(str(inv.get("sub") or ""), list(inv.get("args") or [])):
             return True
     return False
 
 
+def _git_has_unverified_sub(cmd: str) -> bool:
+    """True when *cmd* calls a git subcommand this guard does not model (a config alias)."""
+    if not cmd or "git" not in cmd:
+        return False
+    for inv in _iter_git_invocations(cmd):
+        sub = str(inv.get("sub") or "").strip().lower()
+        if sub and sub not in _GIT_KNOWN_SUBS:
+            return True
+    return False
+
+
+_GIT_COMMIT_VALUE_LONG = frozenset(
+    {
+        "--message", "--file", "--reuse-message", "--reedit-message", "--author", "--date",
+        "--cleanup", "--template", "--fixup", "--squash", "--trailer",
+    }
+)
+
+
 def _git_pathspecs(sub: str, args: list[str]) -> list[str]:
     if "--" in args:
         return [a for a in args[args.index("--") + 1 :] if a]
-    if sub in ("add", "rm", "mv", "restore", "clean", "checkout", "commit"):
-        if sub in ("checkout", "commit"):
-            return []
+    if sub == "commit":
+        # `git commit -m msg -- <paths>` and `git commit -m msg <paths>` both land only the
+        # listed paths; flags (and their values) are not pathspecs.
+        specs: list[str] = []
+        skip_next = False
+        for a in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if a.startswith("--"):
+                if a in _GIT_COMMIT_VALUE_LONG:
+                    skip_next = True
+                continue
+            if a.startswith("-") and a != "-":
+                if any(ch in a[1:] for ch in ("m", "F", "C", "c", "t")):
+                    skip_next = True
+                continue
+            specs.append(a)
+        return specs
+    if sub in ("add", "rm", "mv", "restore", "clean"):
         return [a for a in args if a and not a.startswith("-")]
     return []
+
+
+# ── Script / exec dispatch (GIT-02) ──────────────────────────────────────────
+# `sh esc.sh`, `./esc.sh`, `python build.py`, `node b.js`, `make`, `npm test`, `pytest -q`
+# run code this guard never reads, so their effects are unverifiable from the command alone.
+# They are not "mutating shell" in the byte sense; instead a lane or a path-clamped caller
+# gets a project_root snapshot around them, and the post-tool net latches any root change
+# that the call's own claims do not cover.
+_SCRIPT_INTERP_BINS = frozenset(
+    {
+        "node", "nodejs", "ruby", "perl", "php", "lua", "luajit", "rscript", "julia", "java",
+        "dotnet", "deno", "bun", "tsx", "ts-node", "elixir", "escript", "swift", "groovy", "py",
+    }
+)
+_SCRIPT_PYTHON_RE = re.compile(r"^python\d*(?:\.\d+)*$")
+_SCRIPT_RUNNER_BINS = frozenset(
+    {
+        "make", "gmake", "bmake", "npm", "npx", "pnpm", "yarn", "pytest", "py.test", "tox", "nox",
+        "poetry", "pdm", "hatch", "uv", "cargo", "go", "mvn", "mvnw", "gradle", "gradlew", "ant",
+        "just", "rake", "task", "invoke", "bundle", "tsc", "eslint", "webpack", "vite", "gulp",
+        "grunt", "rollup", "esbuild", "cmake", "ctest", "meson", "ninja", "bazel", "bazelisk",
+        "flutter", "dart", "composer", "mix", "stack", "cabal", "lein", "sbt", "xcodebuild",
+        "msbuild", "mypy", "ruff", "black", "pylint", "flake8",
+    }
+)
+_SCRIPT_BENIGN_FLAGS = frozenset({"-h", "--help", "-v", "--version", "-version", "--collect-only", "--co"})
+_SCRIPT_FILE_EXTS = (
+    ".sh", ".bash", ".zsh", ".ksh", ".dash", ".ps1", ".bat", ".cmd",
+    ".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".lua", ".r", ".jl",
+)
+
+
+def _script_token_is_file(tok: str) -> bool:
+    raw = str(tok or "").strip().strip("'\"")
+    if not raw:
+        return False
+    low = raw.replace("\\", "/").lower()
+    return low.endswith(_SCRIPT_FILE_EXTS) or low.startswith(("./", "../", "/", "~/")) or bool(
+        re.match(r"^[a-z]:/", low)
+    )
+
+
+def _script_inline_code(tokens: list[str], idx: int) -> str | None:
+    """Return inline ``-c``/``-e``/``-Command`` code for an interpreter, else None."""
+    i = idx + 1
+    while i < len(tokens):
+        raw = str(tokens[i])
+        low = raw.lower().lstrip("-/")
+        if low in ("c", "command", "k", "eval", "e", "p", "print"):
+            return str(tokens[i + 1]) if i + 1 < len(tokens) else ""
+        if low in ("encodedcommand", "enc"):
+            return ""
+        if not raw.startswith(("-", "/")):
+            return None
+        i += 1
+    return None
+
+
+def _script_dispatch_scan(cmd: str, *, paths: list[str] | None = None, _depth: int = 0) -> str:
+    """Label the opaque-code dispatch in *cmd* (or ""), collecting dispatched script paths."""
+    text = str(cmd or "")
+    if _depth > 3 or not text.strip():
+        return ""
+    segs = _git_segments(text)
+    if segs is None:
+        return "unparseable"
+    for _raw, toks in segs:
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            if _git_env_assignment(tok) or _git_ps_env_assignment(tok):
+                i += 1
+                continue
+            base = _git_basename(tok)
+            if base in ("cd", "pushd", "popd", "chdir") or base in _GIT_EXPORT_BINS:
+                break
+            if base in _GIT_WRAPPER_BINS:
+                i, _chdir = _git_wrapper_advance(toks, i, base, {})
+                continue
+            if base == "git":
+                break  # the git guard resolves git on its own
+            tail = [str(t) for t in toks[i + 1 :]]
+            if tail and all(t.lower() in _SCRIPT_BENIGN_FLAGS for t in tail):
+                break  # `pytest --collect-only`, `make --version`: nothing to run
+            if base in _GIT_SHELL_BINS:
+                script = _git_shell_script(toks, i, base)
+                if script is not None:
+                    nested = _script_dispatch_scan(script, paths=paths, _depth=_depth + 1)
+                    if nested:
+                        return nested
+                    if _ig._is_mutating_terminal_text(script) or _git_command_is_mutating(script):
+                        return "inline"
+                    break
+                file_arg = next((t for t in tail if not t.startswith("-")), "")
+                if paths is not None and file_arg:
+                    paths.append(file_arg)
+                return "shell-script"
+            if base in _SCRIPT_INTERP_BINS or _SCRIPT_PYTHON_RE.match(base):
+                code = _script_inline_code(toks, i)
+                if code is not None:
+                    nested = _script_dispatch_scan(code, paths=paths, _depth=_depth + 1)
+                    if nested:
+                        return nested
+                    if _ig._is_mutating_terminal_text(code) or _git_command_is_mutating(code):
+                        return "inline"
+                    break
+                file_arg = next((t for t in tail if not t.startswith("-")), "")
+                if file_arg:
+                    if tail and tail[0] in ("-m", "--module"):
+                        return "interpreter-script"  # a module name is not a path to contain
+                    if paths is not None:
+                        paths.append(file_arg)
+                    return "interpreter-script"
+                break  # bare/flag-only interpreter: no program to execute
+            if base in _SCRIPT_RUNNER_BINS:
+                return "runner"
+            if _script_token_is_file(tok):
+                if paths is not None:
+                    paths.append(tok)
+                return "script-file"
+            break
+    return ""
+
+
+def _script_dispatch_kind(cmd: str) -> str:
+    """True-ish label when *cmd* dispatches opaque code a static guard cannot read."""
+    return _script_dispatch_scan(cmd)
+
+
+def _script_dispatch_paths(cmd: str) -> list[str]:
+    """Script files a dispatch command names (relative stays relative; cwd resolves later)."""
+    found: list[str] = []
+    try:
+        _script_dispatch_scan(cmd, paths=found)
+    except Exception:
+        return []
+    return list(dict.fromkeys(p for p in found if p))
 
 
 def _git_resolve_path(cur: Path | None, raw: str) -> Path | None:
@@ -590,6 +874,15 @@ def _git_effective_dir(parsed: Mapping[str, Any], base_cwd: str) -> str:
     return str(_git_effective_repo(parsed, base_cwd).get("worktree") or "")
 
 
+def _git_alias_anchor(parsed: Mapping[str, Any], fallback: str) -> str:
+    """Directory a ``-c alias.x=!<body>`` shell body runs in: the invocation's work tree."""
+    with contextlib.suppress(Exception):
+        eff = str(_git_effective_repo(parsed, str(fallback or "")).get("worktree") or "")
+        if eff:
+            return eff
+    return str(fallback or "")
+
+
 def _path_in_any(target: str, roots: tuple[str, ...]) -> bool:
     if not target or not roots:
         return False
@@ -643,6 +936,16 @@ def _git_isolation_violation(
     claim_targets: list[str] = []
     for inv in invocations:
         sub = str(inv.get("sub") or "")
+        alias_body = str(inv.get("shell_alias") or "").strip()
+        if alias_body and (wt_vars or restricted) and _alias_body_unresolved_write(alias_body):
+            # A body may smuggle a direct write or opaque exec next to a harmless git call; the
+            # git parser would only see the git half.
+            return (
+                f"[swarm] `git -c alias.<name>=!{alias_body[:80]}` mixes a write or opaque command with "
+                f"its git call, which cannot be resolved against {project_root!r}. Run each command "
+                "directly, inside your assigned worktree, so it can be checked.",
+                claim_targets,
+            )
         if not _git_sub_is_mutating(sub, list(inv.get("args") or [])):
             continue
         repo = _git_effective_repo(inv, str(inv.get("anchor") or anchor_base))
@@ -713,6 +1016,18 @@ def _git_isolation_violation(
                 if not un_ok:
                     staged_ok = False
                 changed.extend(unstaged)
+            if specs:
+                # `git commit -- <pathspec>` lands only the listed paths and ignores the rest of
+                # the index, so judging the whole index would false-positive on unrelated staging.
+                if not any(a in ("-a", "--all") for a in inv.get("args") or []):
+                    spec_ok, spec_unstaged = _git_changed_paths(eff, unstaged=True)
+                    if spec_ok:
+                        changed.extend(spec_unstaged)
+                changed = [
+                    p
+                    for p in dict.fromkeys(changed)
+                    if any(_ig._matches_allowed_target(p, s, project_root=project_root) for s in abs_specs)
+                ]
             if not staged_ok:
                 return (
                     f"[swarm] Could not verify what `git commit` would land in {project_root!r} under your "
@@ -1536,11 +1851,18 @@ def _on_pre_tool_call(
             # `git -C/--git-dir/GIT_DIR/...` moves the subcommand out of the plain `git <sub>`
             # regex; resolve it here so the guard below is reachable and the integrity net arms.
             w_git_mut = bool(w_shell and not w_exec and _git_command_is_mutating(str(w_cmd or "")))
+            # A script/interpreter/task-runner dispatch runs code the guard never reads; a lane
+            # or path-clamped caller gets a project_root snapshot so its effects are still seen.
+            w_script = bool(w_shell and not w_exec and _script_dispatch_kind(str(w_cmd or "")))
+            # A git subcommand the guard does not model may be a user-configured alias whose body
+            # is invisible here; it stays allowed, but the project_root snapshot is armed.
+            w_git_unknown = bool(w_shell and not w_exec and _git_has_unverified_sub(str(w_cmd or "")))
             entry_checks.append(
                 {
                     "name": wn, "args": wa, "args_dict": w_args_d, "shell_args": w_shell_args, "cmd": w_cmd,
                     "is_delegate": wn == "delegate_task", "is_write": wn in _rs.WRITE_TOOLS,
                     "is_shell": w_shell, "is_exec": w_exec, "is_mut_shell": w_mut_shell, "git_mut": w_git_mut,
+                    "script_dispatch": w_script, "git_unknown": w_git_unknown,
                     "is_browser": wn == "browser_exec" or wn.startswith("browser_"),
                     "is_primary_qa_shell": w_shell and _ig._is_primary_disallowed_shell(w_cmd, w_shell_args),
                 }
@@ -1555,18 +1877,27 @@ def _on_pre_tool_call(
         # `git -C <root> commit` is a mutation the plain `git <sub>` regex never sees; keep the
         # envelope-moving paths below reachable so the git isolation guard can judge it.
         any_git_mut = any(e["git_mut"] for e in entry_checks)
+        any_script = any(e["script_dispatch"] for e in entry_checks)
+        any_git_unknown = any(e["git_unknown"] for e in entry_checks)
         any_tier3 = any(e["is_shell"] and bool(_match_tier3_label(e["cmd"], is_exec_code=e["is_exec"])) for e in entry_checks)
         saw_primary_disallowed = any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
 
         if entry_checks and all(_ig._is_active_vault_read(e["name"], e["args_dict"], coords, session_id=session_id) for e in entry_checks):
             return _allow_or_modify()
 
-        if not (saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser or any_primary_qa_shell or any_exec or any_tier3 or any_git_mut):
+        if not (
+            saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser
+            or any_primary_qa_shell or any_exec or any_tier3 or any_git_mut or any_script or any_git_unknown
+        ):
             return _allow_or_modify()
 
         # GIT-02 defence in depth: the post-tool integrity net saw project_root change outside
         # this caller's claims. Refuse further mutations until the lane escalates.
-        if coords and any(e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"] for e in entry_checks):
+        if coords and any(
+            e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"]
+            or e["script_dispatch"] or e["git_unknown"]
+            for e in entry_checks
+        ):
             escape = _project_root_escape_for(session_id)
             if escape is not None:
                 return _block_pre_tool_call(
@@ -1746,7 +2077,10 @@ def _on_pre_tool_call(
                             "[swarm] Avoid sleep-polling loops in the terminal. End your turn cleanly — "
                             "your session pauses automatically and wakes when a teammate posts or submits.",
                         )
-                    if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"]):
+                    if not (
+                        e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"]
+                        or e["script_dispatch"] or e["git_unknown"]
+                    ):
                         continue
                     base_cwd = _ig._session_or_process_cwd(e["args_dict"]) or _ig._session_or_process_cwd(eff_args)
                     eff_cwd = _ig._extract_shell_cd(e["cmd"], base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
@@ -1756,8 +2090,34 @@ def _on_pre_tool_call(
                         # `git -C <dir>/GIT_DIR ... add|checkout <pathspec>` has no shell write
                         # target; the resolver already produced the real pathspecs.
                         targets = list(dict.fromkeys([*targets, *e["git_targets"]]))
-                    if wt_raw and project_root and (e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"]):
+                    if e["script_dispatch"] and wt_raw:
+                        # A lane may dispatch a script that lives in its own worktree or scratch,
+                        # but not one from the project root (or anywhere outside the lane). The
+                        # script itself is not a write claim: claim paths govern edits, not the
+                        # runner a lane invokes from inside its own tree.
+                        script_paths = _script_dispatch_paths(str(e["cmd"] or ""))
+                        if script_paths:
+                            allowed_script_dirs = [
+                                *_ig._realpath_variants(Path(_ig._from_msys_drive_path(wt_raw))),
+                                *own_scratch_dirs,
+                            ]
+                            for sp in script_paths:
+                                if not _ig._is_target_in_dirs(
+                                    sp, allowed_script_dirs, base_cwd=base_cwd,
+                                    project_root=project_root, target_cwd=cd_target, worktree_root=wt_raw,
+                                ):
+                                    return _block_pre_tool_call(
+                                        session_id, coords, wn,
+                                        f"[swarm] Worker is worktree-isolated: script {sp!r} to dispatch is "
+                                        f"outside assigned worktree {wt_raw!r} and own scratch.",
+                                    )
+                    if project_root and (wt_raw or git_clamped) and (
+                        e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"]
+                        or e["script_dispatch"] or e["git_unknown"]
+                    ):
                         # Snapshot project_root HEAD + working tree for the post-tool assertion.
+                        # Worktree-less but path-clamped callers (a docs-only coordinator) are
+                        # watched too: their escape has no lane branch to audit afterwards.
                         _watch_project_root(
                             session_id, tcid,
                             project_root=project_root, worktree_root=wt_raw,
@@ -1774,7 +2134,7 @@ def _on_pre_tool_call(
                         allow_safe_tmp=not bool(wt_raw),
                     ):
                         continue
-                    if wt_raw and (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                    if wt_raw and (e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["script_dispatch"]):
                         wt_dirs = _ig._realpath_variants(Path(_ig._from_msys_drive_path(wt_raw)))
                         allowed_wt_dirs = [*wt_dirs, *own_scratch_dirs]
                         if not targets:

@@ -946,6 +946,19 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         "verified": is_verified,
         "summary": summary or str((res or {}).get("digest") or "")[:600],
     }
+    # Reporting integrity: a forced/partial close must name what it skipped, so an agent never
+    # reads a bare {ok:true, verified:false} and guesses why. ``closed_by`` stays internal (the
+    # v12 zero-slop contract forbids echoing it); the ``forced`` flag carries that signal.
+    res_d = res if isinstance(res, dict) else {}
+    skipped_w = [w for w in (res_d.get("skipped_writers") or []) if isinstance(w, dict)]
+    if eff_force:
+        out_res["forced"] = True
+    if skipped_w:
+        out_res["skipped_writers"] = [str(w.get("name") or w.get("step_id") or "") for w in skipped_w]
+        out_res["skipped_writer_steps"] = skipped_w
+        out_res["verified"] = False
+    if isinstance(mark_res, dict) and mark_res.get("recovered_from_closing"):
+        out_res["recovered_from_stuck_closing"] = list(mark_res.get("recovered_from_closing") or [])
     if integration:
         out_res["integration"] = integration
         if sid_integration:
@@ -981,6 +994,21 @@ def _scope_action_reopen(tctx: _ToolCtx, scope_id: str, *, session_id: str = "",
     scope = _t._bus.scope_get(conn, scope_id)
     if not scope:
         return _t._fail(f"scope {scope_id!r} not found")
+    # A scope stranded in 'closing' by a crashed two-phase close can be recovered instead of
+    # being permanently unusable; only a close that is genuinely running in this process blocks.
+    if str(scope.get("state") or "").strip().lower() == "closing":
+        rec_fn = getattr(_t._bus, "scope_reconcile_stuck_closing", None)
+        if callable(rec_fn):
+            with contextlib.suppress(Exception):
+                rec_fn(conn, scope_id, reason=f"reopen requested by {session_id or 'owner'}")
+            scope = _t._bus.scope_get(conn, scope_id) or scope
+        if str(scope.get("state") or "").strip().lower() == "closing":
+            return _t._fail(
+                "swarm is closing: a two-phase close is in flight in this process, so it cannot be reopened yet.",
+                error_code="scope_close_in_progress",
+                scope_id=scope_id,
+                operator_action="Wait for hive_scope(action='close') to finish, or abandon with hive_scope(action='cancel').",
+            )
     is_child_scope = bool(scope.get("parent_scope_id"))
     root_id_ro = str(scope.get("root_swarm_id") or scope_id)
     root_sc_ro = (_t._bus.scope_get(conn, root_id_ro) or scope) if root_id_ro != scope_id else scope

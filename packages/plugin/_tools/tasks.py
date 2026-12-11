@@ -823,17 +823,37 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
 
         if action == "skip":
             skip_fn = getattr(_t._bus, "step_skip", None)
+            skip_res: dict[str, Any] = {}
             if callable(skip_fn):
                 s_res = skip_fn(conn, scope_id, target_sid, actor_session=canon_caller or session_id, reason=reason_t)
                 if isinstance(s_res, dict) and not s_res.get("ok", True):
                     return _t._fail(str(s_res.get("error") or "step skip failed"), scope_id=scope_id)
+                skip_res = s_res if isinstance(s_res, dict) else {}
             else:
                 _t._driver._mark_step_terminal(conn, scope_id, target_sid, "skipped")
             if hasattr(_t._bus, "claim_release_all"):
                 with contextlib.suppress(Exception):
                     _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
             _t._driver.signal_board_event()
-            return _t._ok(scope_id=scope_id, action="skip", step_id=target_sid, status="skipped")
+            # Skip honesty: skipping an already-terminal step changes nothing, so it must not
+            # report status='skipped' (which implies the work was discarded).
+            if skip_res.get("already"):
+                cur_status = str(skip_res.get("status") or target_step.get("status") or "").strip().lower() or "unknown"
+                return _t._ok(
+                    scope_id=scope_id,
+                    action="skip",
+                    step_id=target_sid,
+                    status=cur_status,
+                    skipped=False,
+                    changed=False,
+                    already_terminal=True,
+                    next=(
+                        f"Step #{target_sid} is already {cur_status}; nothing was changed. "
+                        "A terminal step cannot be re-labelled as skipped, so it still needs its own "
+                        "exit=0 evidence or an independent PASS before the scope can close."
+                    ),
+                )
+            return _t._ok(scope_id=scope_id, action="skip", step_id=target_sid, status="skipped", skipped=True, changed=True)
 
         if action == "reparent":
             raw_deps_rp = args.get("depends_on")

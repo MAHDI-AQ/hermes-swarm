@@ -66,6 +66,7 @@ from .escalations import (
     _build_viewer_and_badges,
 )
 from .base_slices import (
+    _build_capacity_slice,
     _compute_slice_revs,
     _load_base_room_slices,
 )
@@ -664,6 +665,11 @@ def state_payload(
         eff_pending_approvals=eff_pending_approvals,
     )
 
+    # V25.8: logical capacity is process state, not a SQLite slice — the rev
+    # hash keeps the panel in sync when only admission state changed.
+    capacity_payload = _build_capacity_slice(root_swarm_id)
+    slice_revs["capacity"] = _slice_hash(capacity_payload)
+
     payload_out = {
         "ok": True,
         "v": API_VERSION,
@@ -672,6 +678,7 @@ def state_payload(
         "rev": rev,
         "live_rev": eff_live_rev,
         "slice_revs": slice_revs,
+        "capacity": capacity_payload,
         "ui_prefs": ui_prefs,
         "campaign": campaign_summary,
         "domain_pack": v19_meta["domain_pack"],

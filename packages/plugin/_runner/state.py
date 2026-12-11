@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import importlib
 import importlib.util
 import inspect
@@ -224,6 +225,10 @@ class RunnerState:
         self.cooldown_lock = threading.Lock()
         self.cooldown_timers: dict[tuple[str, str], threading.Timer] = {}
 
+        # R-04 launch window + R-08 run-generation fence bookkeeping.
+        self.launching: dict[tuple[str, str], float] = {}
+        self.cancel_reports: dict[str, dict[str, Any]] = {}
+
 
 STATE = RunnerState()
 
@@ -273,6 +278,15 @@ _BOARD_EVENT_COND = STATE.board_event_cond
 _BOARD_EVENT_GEN: int = STATE.board_event_gen
 _COOLDOWN_LOCK = STATE.cooldown_lock
 _COOLDOWN_TIMERS = STATE.cooldown_timers
+_LAUNCHING = STATE.launching
+_CANCEL_REPORTS = STATE.cancel_reports
+
+#: Run generation of the child turn executing in this thread (R-08). A submit can only
+#: transition a step it still owns; a late runner carries its own (older) token here.
+RUN_TOKEN_CTX: contextvars.ContextVar[int] = contextvars.ContextVar("hermes_swarm_run_token", default=0)
+#: Per-step generation stamp column inside ``steps.work_packet_json``.
+RUN_TOKEN_KEY = "owner_run_token"
+
 
 _STATE_ATTR_MAP: dict[str, str] = {
     "_PoolCls": "pool_cls",

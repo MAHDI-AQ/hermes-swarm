@@ -104,7 +104,7 @@ def _has_busy_child_scope(
             return True
         for rm in b.roster_list(conn, ch_id):
             if str(rm.get("state") or "").lower() != "retired" and (
-                _discovery._session_is_live(ch_id, rm, str(rm.get("child_session") or ""), rt, act_map, now_ts)
+                _discovery._session_is_live(ch_id, rm, str(rm.get("child_session") or ""), rt, act_map, now_ts, root_swarm_id=str(ch_d.get("root_swarm_id") or scope_id))
                 or _discovery._has_queued_or_cooldown(ch_id, rm, str(rm.get("child_session") or ""), rt)
             ):
                 return True
@@ -170,6 +170,10 @@ def _run_scope(
     scope_grace_s = _state._stall_threshold("scope_grace_s", "SCOPE_GRACE_S", ctx)
     member_start_grace_s = _state._stall_threshold("member_start_grace_s", "MEMBER_START_GRACE_S", ctx)
     zombie_stale_s = _state._stall_threshold("zombie_active_stale_s", "ZOMBIE_ACTIVE_STALE_S", ctx)
+    foreign_zombie_stale_s = max(
+        zombie_stale_s,
+        _state._stall_threshold("foreign_zombie_stale_s", "FOREIGN_ZOMBIE_STALE_S", ctx),
+    )
     all_parked_stale_s = _state._stall_threshold("all_parked_stale_s", "ALL_PARKED_STALE_S", ctx)
     parked_active_step_stale_s = _state._stall_threshold("parked_active_step_stale_s", "PARKED_ACTIVE_STEP_STALE_S", ctx)
     unread_mention_stale_s = _state._stall_threshold("unread_mention_stale_s", "UNREAD_MENTION_STALE_S", ctx)
@@ -191,7 +195,7 @@ def _run_scope(
     has_pw_any = any(int(m.get("pending_wake") or 0) == 1 and str(m.get("state") or "") != "retired" for m in roster_rows)
     has_live_any = any(
         str(m.get("state") or "").lower() != "retired"
-        and _discovery._session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx)
+        and _discovery._session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id)
         for m in roster_rows
     )
     if not has_live_any and not has_pw_any and _scope_idle_age(conn, scope, now_ts, mono_ages=mono_ages) > idle_abandonment_s:
@@ -219,7 +223,7 @@ def _run_scope(
         if _member_age(scope_id, m, now_ts, m.get("started_ts"), mono_ages=mono_ages, field="started") < member_start_grace_s:
             continue
         cs = str(m.get("child_session") or "")
-        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx):
+        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id):
             continue
         opid = int(m.get("owner_pid") or 0)
         pid_dead = bool(opid > 0 and opid != cur_pid and not b._pid_is_alive(opid))
@@ -229,8 +233,14 @@ def _run_scope(
         is_restart_orphan = pid_dead or boot_mismatch or (pre_boot_started and int(m.get("pending_wake") or 0) == 1)
         seen_stamp = m["last_seen_ts"] if m.get("last_seen_ts") is not None else (m.get("started_ts") or 0.0)
         seen_age = _member_age(scope_id, m, now_ts, seen_stamp, mono_ages=mono_ages)
-        if pid_dead or boot_mismatch or seen_age > zombie_stale_s:
-            z_reason = "restart_orphan" if is_restart_orphan else "stale_active"
+        # R-04: a member owned by a *different, still-living* process is only reclaimable
+        # after the long-tool heartbeat window, and only when the sidecar union showed no
+        # live turn for it (checked above). Reclaiming on the 45s roster stamp alone
+        # released a live peer's claims while it was inside one long tool.
+        peer_alive = bool(opid > 0 and opid != cur_pid and not pid_dead)
+        stale_threshold = foreign_zombie_stale_s if peer_alive else zombie_stale_s
+        if pid_dead or boot_mismatch or seen_age > stale_threshold:
+            z_reason = "restart_orphan" if is_restart_orphan else ("peer_silent" if peer_alive else "stale_active")
             zombies.append((m, z_reason, is_restart_orphan))
 
     if zombies:
@@ -355,7 +365,7 @@ def _run_scope(
         str(rm.get("state") or "").lower() != "retired"
         and str(rm.get("role_profile") or "").lower() not in ("coordinator", "lead")
         and (
-            _discovery._session_is_live(scope_id, rm, str(rm.get("child_session") or ""), rt, act_map, now_ts)
+            _discovery._session_is_live(scope_id, rm, str(rm.get("child_session") or ""), rt, act_map, now_ts, root_swarm_id=root_id)
             or _discovery._has_queued_or_cooldown(scope_id, rm, str(rm.get("child_session") or ""), rt)
         )
         for rm in roster_rows
@@ -375,7 +385,7 @@ def _run_scope(
             # Coordinator is intentionally parked waiting on active worker steps / child scopes.
             continue
         cs = str(m["child_session"])
-        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
+        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
             continue
         turn_end = float(m.get("last_turn_end_ts") or m.get("stopped_ts") or m.get("last_seen_ts") or 0.0)
         if turn_end <= 0.0 or _member_age(scope_id, m, now_ts, turn_end, mono_ages=mono_ages, field="turn_end") < parked_active_step_stale_s:
@@ -413,7 +423,7 @@ def _run_scope(
         tip = str(m.get("tip_session_id") or "")
         if not cs or cs in woken_by_s4:
             continue
-        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
+        if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
             continue
         has_pw = int(m.get("pending_wake") or 0) == 1
         seen_stamp = m.get("last_seen_ts") or m.get("stopped_ts") or m.get("started_ts") or 0.0
@@ -515,7 +525,7 @@ def _run_scope(
         if not holder:
             continue
         if holder_m is not None:
-            if _discovery._session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, holder_m, holder, rt):
+            if _discovery._session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id) or _discovery._has_queued_or_cooldown(scope_id, holder_m, holder, rt):
                 continue
             t_tier = "primary" if holder == root_owner else "coordinator"
         else:
@@ -584,7 +594,7 @@ def _run_scope(
         if not holder:
             continue
         if holder_m is not None:
-            if _discovery._session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, holder_m, holder, rt):
+            if _discovery._session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id) or _discovery._has_queued_or_cooldown(scope_id, holder_m, holder, rt):
                 continue
         elif _discovery._is_fresh_activity(act_map.get(holder), now_ts, ctx=ctx) or _discovery._has_live_stream_activity(holder, now_ts, ctx=ctx) or holder in (rt.get("active_sessions") or ()):
             continue
@@ -614,7 +624,7 @@ def _run_scope(
         any_worker_busy = any(
             str(m.get("state") or "").lower() != "retired"
             and (
-                _discovery._session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx)
+                _discovery._session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id)
                 or _discovery._has_queued_or_cooldown(scope_id, m, str(m.get("child_session") or ""), rt)
             )
             for m in roster_rows

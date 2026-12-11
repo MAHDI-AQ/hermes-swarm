@@ -48,17 +48,22 @@ def test_escalation_resolve_strict_owner_only(env):
     )
     bus.roster_upsert(conn, "sc_sub", "coder_1", role_name="coder-1", role_profile="coder", parent_session="sub_mgr")
     st = bus.step_create(conn, "sc_sub", name="hard-step", role_profile="coder")
-    bus.escalation_open(conn, "sc_sub", step_id=st, asked_by="coder_1", question="Proceed with migration?", to="OWNER")
 
-    # Worker or sub-manager spoofing OWNER answer must be rejected
+    # A worker's to=OWNER ask is clamped to its coordinator (level 2): the main chat is never woken,
+    # and the worker cannot resolve its own escalation.
+    esc = bus.escalation_open(conn, "sc_sub", step_id=st, asked_by="coder_1", question="Proceed with migration?", to="OWNER")
+    assert esc["level"] == 2 and esc["audience"] == "coordinator" and esc["holder"] == "sub_mgr"
     with pytest.raises(PermissionError):
         bus.escalation_resolve(conn, "sc_sub", st, "coder_1", "Approved")
-    with pytest.raises(PermissionError):
-        bus.escalation_resolve(conn, "sc_sub", st, "sub_mgr", "Approved")
+    assert bus.escalation_resolve(conn, "sc_sub", st, "sub_mgr", "Yes")["ok"] is True
 
-    # Only root_scope.owner_session resolves OWNER escalations
-    res = bus.escalation_resolve(conn, "sc_sub", st, "human_owner", "Yes, migrate.")
-    assert res["ok"] is True
+    # Level 3 (coordinator → Primary) is held by the root owner and only they may resolve it.
+    st2 = bus.step_create(conn, "sc_sub", name="escalated-step", role_profile="coder")
+    esc2 = bus.escalation_open(conn, "sc_sub", step_id=st2, asked_by="sub_mgr", question="Ship it?", to="human")
+    assert esc2["level"] == 3 and esc2["audience"] == "primary" and esc2["holder"] == "owner"
+    with pytest.raises(PermissionError):
+        bus.escalation_resolve(conn, "sc_sub", st2, "sub_mgr", "Approved")
+    assert bus.escalation_resolve(conn, "sc_sub", st2, "human_owner", "Yes, migrate.")["ok"] is True
 
 
 def test_claims_enforce_refuse_windows_paths_read_allowed_and_claim_transfer(env, tmp_path):

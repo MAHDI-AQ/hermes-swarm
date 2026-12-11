@@ -143,6 +143,33 @@ def _next_escalated_target(
     return "", "", "human"
 
 
+def _delivery_ok(res: Any) -> tuple[bool, str]:
+    """Classify a nudge transport result as delivered or undelivered (R-05).
+
+    A refused/unavailable transport is *not* a nudge: it must never consume a ladder
+    budget or advance a tier, because two such "nudges" used to latch ``watchdog_muted``
+    and turn a transient runtime gap into a permanent human-required pause.
+    """
+    if not isinstance(res, dict):
+        return False, "no delivery result"
+    if res.get("ok") is False:
+        return False, str(res.get("error") or "refused")
+    skipped = str(res.get("skipped") or "").strip()
+    if skipped:
+        return False, f"skipped:{skipped}"
+    if res.get("woke") is False and not (
+        res.get("deferred_cooldown")
+        or res.get("steered")
+        or res.get("deduped")
+        or res.get("injected")
+        or res.get("queued")
+        or res.get("audience")
+        or res.get("method")
+    ):
+        return False, str(res.get("error") or "not delivered")
+    return True, ""
+
+
 def _send_nudge_action(
     conn: sqlite3.Connection,
     scope: dict[str, Any],
@@ -164,16 +191,22 @@ def _send_nudge_action(
     scope_id = str(scope["scope_id"])
     root_owner = str(root_scope.get("owner_session") or scope.get("owner_session") or "")
     if ld is None:
-        return {"ok": False, "error": "loop_driver unavailable"}
+        return {"ok": False, "error": "loop_driver unavailable", "transport": "loop_driver"}
+
+    # Replay is the cheapest delivery for a parked member with a persisted wake; an empty
+    # replay is not a delivery, so fall through to a direct wake instead of counting it.
     if use_replay and callable(getattr(ld, "replay_pending_wakes", None)):
         res = ld.replay_pending_wakes(conn, root_id, ctx=ctx)
-        return {"ok": True, "method": "replay_pending_wakes", "results": res}
+        if isinstance(res, list) and res:
+            return {"ok": True, "method": "replay_pending_wakes", "results": res}
+
     t_member = b.member_row(conn, target_scope_id or scope_id, target_session) or b.roster_find_in_tree(conn, root_id, target_session)
     is_owner_or_primary = (tier == "primary" or target_session == root_owner or t_member is None)
-    if is_owner_or_primary:
+
+    def _notify_owner() -> dict[str, Any]:
         fn = getattr(ld, "notify_owner_or_wake", None)
         if not callable(fn):
-            return {"ok": False, "error": "notify_owner_or_wake unavailable"}
+            return {"ok": False, "error": "notify_owner_or_wake unavailable", "transport": "notify_owner_or_wake"}
         aud = "primary" if (target_session == root_owner or tier == "primary") else "coordinator"
         kw: dict[str, Any] = {
             "ctx": ctx,
@@ -186,22 +219,56 @@ def _send_nudge_action(
                 kw["bypass_dedup"] = True
         except Exception:
             pass
-        return fn(conn, root_id, target_scope_id or scope_id, target_session, message, **kw)
-    fn = getattr(ld, "wake_teammate", None)
-    if not callable(fn):
-        return {"ok": False, "error": "wake_teammate unavailable"}
-    return fn(
-        root_id,
-        str(t_member["scope_id"]),
-        str(t_member["child_session"]),
-        message,
-        ctx=ctx,
-        conn=conn,
-        reason=f"watchdog_{rule}",
-        step_id=int(step_id or 0),
-        ticket=int(ticket or 0),
-        allow_stand_in=True,
-    )
+        res = fn(conn, root_id, target_scope_id or scope_id, target_session, message, **kw)
+        if isinstance(res, dict):
+            res = dict(res)
+            res.setdefault("transport", "notify_owner_or_wake")
+        return res if isinstance(res, dict) else {"ok": False, "error": "notify_owner_or_wake returned no result", "transport": "notify_owner_or_wake"}
+
+    def _wake_member() -> dict[str, Any]:
+        fn = getattr(ld, "wake_teammate", None)
+        if not callable(fn) or t_member is None:
+            return {"ok": False, "error": "wake_teammate unavailable", "transport": "wake_teammate"}
+        res = fn(
+            root_id,
+            str(t_member["scope_id"]),
+            str(t_member["child_session"]),
+            message,
+            ctx=ctx,
+            conn=conn,
+            reason=f"watchdog_{rule}",
+            step_id=int(step_id or 0),
+            ticket=int(ticket or 0),
+            allow_stand_in=True,
+        )
+        if isinstance(res, dict):
+            res = dict(res)
+            res.setdefault("transport", "wake_teammate")
+        return res if isinstance(res, dict) else {"ok": False, "error": "wake_teammate returned no result", "transport": "wake_teammate"}
+
+    primary = _notify_owner if is_owner_or_primary else _wake_member
+    alternate = _wake_member if is_owner_or_primary else _notify_owner
+    attempts: list[dict[str, Any]] = []
+    res = primary()
+    ok, why = _delivery_ok(res)
+    if ok:
+        return res
+    attempts.append({"transport": str(res.get("transport") or ""), "error": why})
+    # Transport fallback only: a *refusal of the work* (breaker cap, cooldown) is retried on
+    # the next tick, but an unbound/unavailable transport must try the other delivery path.
+    if "unavailable" in why.lower() or "shutting down" in why.lower() or not res.get("transport"):
+        alt = alternate()
+        alt_ok, alt_why = _delivery_ok(alt)
+        if alt_ok:
+            alt["fallback_from"] = attempts[0]["transport"]
+            return alt
+        attempts.append({"transport": str(alt.get("transport") or ""), "error": alt_why})
+        return {"ok": False, "error": alt_why or why or "nudge transport unavailable", "attempts": attempts}
+    out = dict(res)
+    out["attempts"] = attempts
+    out["ok"] = False
+    out.setdefault("error", why)
+    return out
 
 
 def _dispatch_with_ladder(
@@ -264,17 +331,58 @@ def _dispatch_with_ladder(
         count = int(entry.get("count") or 0) if entry else 0
         last_ts = float(entry.get("last_nudge_ts") or 0.0) if entry else 0.0
         already_esc = bool(entry.get("escalated")) if entry else False
+        undelivered_n = int(entry.get("undelivered") or 0) if entry else 0
+
+        def _deliver() -> dict[str, Any]:
+            msg = escalated_message_fn(cur_target, cur_tier) if (was_escalated and callable(escalated_message_fn)) else message
+            return _send_nudge_action(
+                conn, scope, root_scope,
+                target_session=cur_target, target_scope_id=cur_scope, tier=cur_tier,
+                rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
+                use_replay=use_replay and not was_escalated,
+            )
+
+        def _record_undelivered(res: dict[str, Any], why: str) -> tuple[dict[str, Any], bool]:
+            """R-05: a refused/unavailable wake is NOT a nudge. Keep the budget intact."""
+            nonlocal undelivered_n
+            undelivered_n += 1
+            _state._budget_save(
+                conn, scope_id, progress_epoch, cur_target,
+                {
+                    "count": count,
+                    "last_nudge_ts": last_ts,
+                    "escalated": already_esc,
+                    "undelivered": undelivered_n,
+                    "last_undelivered_ts": now_ts,
+                    "last_delivery_error": str(why or "")[:300],
+                },
+            )
+            with _state._STATE_LOCK:
+                _state._STATS["undelivered_nudges"] = int(_state._STATS.get("undelivered_nudges") or 0) + 1
+            degraded = undelivered_n >= _state.UNDELIVERED_TRANSPORT_ALERT_N
+            act = {
+                "rule": f"{rule}_undelivered",
+                "scope_id": scope_id,
+                "target_session": cur_target,
+                "tier": cur_tier,
+                "nudge": count,
+                "step_id": int(step_id or 0),
+                "result": dict(res or {}),
+                "delivery_error": str(why or "")[:300],
+                "undelivered_streak": undelivered_n,
+                "retry": True,
+                "transport_degraded": bool(degraded),
+            }
+            _emit_hub_event(scope_id, root_id, cur_target, act, root_owner_session=root_owner)
+            return act, False
 
         if not already_esc:
             if count == 0:
-                msg = escalated_message_fn(cur_target, cur_tier) if (was_escalated and callable(escalated_message_fn)) else message
-                res = _send_nudge_action(
-                    conn, scope, root_scope,
-                    target_session=cur_target, target_scope_id=cur_scope, tier=cur_tier,
-                    rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
-                    use_replay=use_replay and not was_escalated,
-                )
-                _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": 1, "last_nudge_ts": now_ts, "escalated": False})
+                res = _deliver()
+                ok, why = _delivery_ok(res)
+                if not ok:
+                    return _record_undelivered(res if isinstance(res, dict) else {}, why)
+                _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": 1, "last_nudge_ts": now_ts, "escalated": False, "undelivered": undelivered_n})
                 act = {
                     "rule": rule if not was_escalated else f"{rule}_escalated",
                     "scope_id": scope_id,
@@ -291,14 +399,11 @@ def _dispatch_with_ladder(
                 backoff_1_2 = _state._stall_threshold("nudge_backoff_1_to_2_s", "NUDGE_BACKOFF_1_TO_2_S", ctx)
                 if (now_ts - last_ts) < backoff_1_2:
                     return None, True
-                msg = escalated_message_fn(cur_target, cur_tier) if (was_escalated and callable(escalated_message_fn)) else message
-                res = _send_nudge_action(
-                    conn, scope, root_scope,
-                    target_session=cur_target, target_scope_id=cur_scope, tier=cur_tier,
-                    rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
-                    use_replay=use_replay and not was_escalated,
-                )
-                _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count + 1, "last_nudge_ts": now_ts, "escalated": False})
+                res = _deliver()
+                ok, why = _delivery_ok(res)
+                if not ok:
+                    return _record_undelivered(res if isinstance(res, dict) else {}, why)
+                _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count + 1, "last_nudge_ts": now_ts, "escalated": False, "undelivered": undelivered_n})
                 act = {
                     "rule": rule if not was_escalated else f"{rule}_escalated",
                     "scope_id": scope_id,
@@ -316,7 +421,7 @@ def _dispatch_with_ladder(
                 return None, True
 
             # Budget exhausted without epoch progress -> mark exhausted and advance ONE tier up.
-            _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count, "last_nudge_ts": last_ts, "escalated": True})
+            _state._budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count, "last_nudge_ts": last_ts, "escalated": True, "undelivered": undelivered_n})
 
         nxt_target, nxt_scope, nxt_tier = _next_escalated_target(conn, scope, root_scope, cur_target, cur_tier, visited=visited)
         cur_target, cur_scope, cur_tier = nxt_target, nxt_scope, nxt_tier

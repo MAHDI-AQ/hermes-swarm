@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sys
 import threading
@@ -11,14 +12,17 @@ from typing import Any
 
 from .state import (
     MISSED_STEER_REDELIVERY_DELAY_S,
+    RUN_TOKEN_CTX,
     _ACTIVE_RUNNERS,
     _AIMD_HYDRATED_DBS,
+    _CANCEL_REPORTS,
     _COOLDOWN_LOCK,
     _COOLDOWN_TIMERS,
     _EXECUTOR_LOCK,
     _INTENTIONAL_CANCELS,
     _IN_FLIGHT_STEERS,
     _IN_FLIGHT_STEER_TEXTS,
+    _LAUNCHING,
     _LEAF_CONCURRENCY_SEM,
     _OWNER_NOTICE_LOCK,
     _PAIR_BOUNCE_HYDRATED_SCOPES,
@@ -39,6 +43,7 @@ from .state import (
     _SHUTTING_DOWN,
     _STEER_REDELIVERY_CTX,
     _SYN_TICKET_SEQ,
+    RUN_TOKEN_KEY,
     _WAKE_TOKEN_SEQ,
     _bus,
     _cancel_all_cooldown_timers,
@@ -59,6 +64,7 @@ from .state import (
     set_scalar,
     signal_board_event,
 )
+from . import proc_tree as _proc_tree
 from .runtime_kv import _persist_pending_wake_payload
 from .hermes_bridge import _get_pool_cls, _lazy_hermes_attr
 
@@ -101,6 +107,10 @@ def reset_runtime_for_start() -> None:
     _AIMD_HYDRATED_DBS.clear()
     with _PAIR_BOUNCE_LOCK:
         _PAIR_BOUNCE_HYDRATED_SCOPES.clear()
+    with _RUNNERS_LOCK:
+        _LAUNCHING.clear()
+        _CANCEL_REPORTS.clear()
+    _proc_tree.reset_process_registry_for_tests()
 
 
 def _schedule_retire_grace_cancel(scope_id: str, child_session: str, reason: str = "retired", delay_s: float = 3.0) -> None:
@@ -415,7 +425,142 @@ def _schedule_missed_steer_redelivery(
     tm.start()
 
 
-def _interrupt_live_runner(rec: dict[str, Any], reason: str) -> None:
+def mark_launch_started(scope_id: str, child_session: str) -> None:
+    """Mark the worker build/launch window so a sweep cannot reclaim a starting member."""
+    with _RUNNERS_LOCK:
+        _LAUNCHING[(str(scope_id), str(child_session))] = time.monotonic()
+
+
+def mark_launch_finished(scope_id: str, child_session: str) -> None:
+    with _RUNNERS_LOCK:
+        _LAUNCHING.pop((str(scope_id), str(child_session)), None)
+
+
+def launching_sessions(*, max_age_s: float = 600.0) -> set[str]:
+    """Sessions currently inside the launch window (bounded so a lost marker expires)."""
+    now_m = time.monotonic()
+    limit = max(1.0, float(max_age_s or 600.0))
+    out: set[str] = set()
+    with _RUNNERS_LOCK:
+        for (sc, cs), ts in list(_LAUNCHING.items()):
+            if (now_m - float(ts or 0.0)) > limit:
+                _LAUNCHING.pop((sc, cs), None)
+                continue
+            if cs:
+                out.add(str(cs))
+    return out
+
+
+def current_run_token() -> int:
+    """Run generation of the child turn executing in this thread (0 outside a turn)."""
+    try:
+        return int(RUN_TOKEN_CTX.get() or 0)
+    except Exception:
+        return 0
+
+
+def get_active_run_token(scope_id: str, child_session: str) -> int:
+    """Run generation currently registered for (scope, session); 0 when not not running."""
+    with _RUNNERS_LOCK:
+        rec = _ACTIVE_RUNNERS.get((str(scope_id), str(child_session)))
+        return int((rec or {}).get("run_token") or 0)
+
+
+def stamp_step_run_generation(
+    conn: Any,
+    scope_id: str,
+    child_session: str,
+    run_token: int,
+) -> list[int]:
+    """Bind the steps a run now owns to that run generation (R-08 submit fence).
+
+    The stamp lives in ``steps.work_packet_json`` so it needs no schema change and travels
+    with the step row across processes; ``hive_submit`` refuses a submit whose caller token
+    differs from the stamp (a reclaimed generation's late runner).
+    """
+    sid = str(scope_id or "")
+    cs = str(child_session or "")
+    tok = int(run_token or 0)
+    if not (sid and cs and tok > 0):
+        return []
+    try:
+        boot = str(getattr(_bus, "BOOT_EPOCH_ID", "") or "")
+    except Exception:
+        boot = ""
+
+    def _op() -> list[int]:
+        rows = conn.execute(
+            "SELECT step_id, work_packet_json FROM steps WHERE scope_id=? AND child_session=?"
+            " AND status IN ('active', 'waiting')",
+            (sid, cs),
+        ).fetchall()
+        stamped: list[int] = []
+        for row in rows:
+            try:
+                pkt = _bus._parse_meta(row["work_packet_json"])
+            except Exception:
+                pkt = {}
+            if not isinstance(pkt, dict):
+                pkt = {}
+            pkt[RUN_TOKEN_KEY] = tok
+            pkt["owner_run_pid"] = os.getpid()
+            pkt["owner_run_boot"] = boot
+            pkt["owner_run_ts"] = time.time()
+            conn.execute(
+                "UPDATE steps SET work_packet_json=? WHERE scope_id=? AND step_id=?",
+                (json.dumps(pkt, ensure_ascii=False), sid, int(row["step_id"])),
+            )
+            stamped.append(int(row["step_id"]))
+        return stamped
+
+    return list(_bus._run_immediate(conn, _op) or [])
+
+
+def scope_cancel_report(scope_id: str) -> dict[str, Any]:
+    """Last enforcement outcome for a scope cancel/close (see ``cancel_scope_runners``)."""
+    with _RUNNERS_LOCK:
+        return dict(_CANCEL_REPORTS.get(str(scope_id or "")) or {})
+
+
+def clear_scope_cancel_report(scope_id: str) -> None:
+    with _RUNNERS_LOCK:
+        _CANCEL_REPORTS.pop(str(scope_id or ""), None)
+
+
+def lane_cancel_status(scope_id: str) -> dict[str, Any]:
+    """Whether any lane process or runner is still alive for ``scope_id``.
+
+    Callers that delete worktrees must treat ``safe_to_delete=False`` as "retain the
+    worktree": an external process is still writing files for that lane.
+    """
+    report = scope_cancel_report(scope_id)
+    with _RUNNERS_LOCK:
+        runners = sorted(
+            {cs for (sc, cs) in _ACTIVE_RUNNERS if sc == str(scope_id or "")}
+        )
+    procs = _proc_tree.lane_process_pids(scope_id)
+    survivors = [
+        int(d.get("pid") or 0)
+        for d in (report.get("kill") or {}).get("details") or []
+        if d.get("survivors")
+    ]
+    return {
+        "scope_id": str(scope_id or ""),
+        "active_runners": runners,
+        "lane_pids": {f"{k[0]}/{k[1]}": v for k, v in procs.items()},
+        "kill_survivors": survivors,
+        "safe_to_delete": not runners and not procs and not survivors,
+        "report": report,
+    }
+
+
+def _interrupt_live_runner(
+    rec: dict[str, Any],
+    reason: str,
+    *,
+    kill_tree: bool = False,
+    grace_s: float = 0.0,
+) -> dict[str, Any]:
     ev = rec.get("cancel_event")
     if ev is not None:
         ev.set()
@@ -431,12 +576,41 @@ def _interrupt_live_runner(rec: dict[str, Any], reason: str) -> None:
         if callable(int_sub):
             with contextlib.suppress(Exception):
                 int_sub(sub_id)
+    out: dict[str, Any] = {"cooperative": True, "reason": str(reason or "")[:120]}
+    # R-07: the enforced half. Cooperative flags cannot stop a child inside a long tool,
+    # so once the run is still registered after the grace period the lane's OS processes
+    # are terminated as a tree (taskkill /T on Windows, process group + SIGKILL on POSIX).
+    if kill_tree:
+        taskkill_res: dict[str, Any] = {}
+        unregistered = bool(rec.get("unregistered"))
+        if not unregistered and float(grace_s or 0.0) > 0.0:
+            deadline = time.monotonic() + min(float(grace_s), 30.0)
+            while time.monotonic() < deadline:
+                if _SHUTTING_DOWN or bool(rec.get("exiting")):
+                    break
+                time.sleep(0.05)
+        scope_id = str(rec.get("scope_id") or "")
+        session_id = str(rec.get("child_session") or "")
+        if scope_id:
+            taskkill_res = _proc_tree.kill_lane_processes(
+                scope_id,
+                (session_id,) if session_id else (),
+                grace_s=0.0,
+                reason=reason,
+            )
+        rec["kill_requested"] = True
+        rec["killed"] = int(taskkill_res.get("killed") or 0)
+        out["kill"] = taskkill_res
+    return out
 
 
 def cancel_active_runner(
     scope_id: str,
     child_session: str,
     reason: str = "cancelled",
+    *,
+    kill_tree: bool = False,
+    grace_s: float = 0.0,
 ) -> bool:
     """Cancel any queued wake, cooldown timer, or running child agent for (scope_id, child_session)."""
     key = (str(scope_id), str(child_session))
@@ -450,7 +624,9 @@ def cancel_active_runner(
         rec = _ACTIVE_RUNNERS.get(key)
     if rec:
         signalled = True
-        _interrupt_live_runner(rec, reason)
+        rec.setdefault("scope_id", str(scope_id))
+        rec.setdefault("child_session", str(child_session))
+        _interrupt_live_runner(rec, reason, kill_tree=kill_tree, grace_s=grace_s)
     return signalled
 
 
@@ -462,6 +638,9 @@ def cancel_scope_runners(
     drain_s: float = 0.0,
     exclude_session: str = "",
     exclude_sessions: list[str] | tuple[str, ...] | set[str] = (),
+    kill_tree: bool = True,
+    kill_grace_s: float = 1.5,
+    release_claims: bool = True,
 ) -> int:
     """Cancel all queued/cooldown/active runners belonging to scope_id, excluding optional caller sessions."""
     _cancel_scope_cooldown_timers(scope_id)
@@ -519,6 +698,50 @@ def cancel_scope_runners(
             if not still_running:
                 break
             time.sleep(0.05)
+    # R-07: the cooperative drain is advisory. When a runner is still registered past the
+    # drain (a child inside a long tool), enforce the boundary: kill the lane's process
+    # tree and record a durable report so close/cancel never deletes a live worktree.
+    kill_report: dict[str, Any] = {}
+    with _RUNNERS_LOCK:
+        still_registered = sorted({cs for (sc, cs) in _ACTIVE_RUNNERS if sc == str(scope_id)})
+    if kill_tree:
+        kill_report = _proc_tree.kill_lane_processes(
+            scope_id,
+            tuple({cs for (_sc, cs) in keys}),
+            grace_s=max(0.0, float(kill_grace_s)),
+            reason=reason,
+        )
+    with _RUNNERS_LOCK:
+        _CANCEL_REPORTS[str(scope_id)] = {
+            "ts": time.time(),
+            "reason": str(reason or "")[:120],
+            "cancelled": int(count),
+            "still_registered": still_registered,
+            "cancelled_while_running": bool(still_registered),
+            "kill": kill_report,
+            "enforced": bool(kill_tree),
+        }
+    if still_registered:
+        logger.warning(
+            "cancel_scope_runners: %d runner(s) still registered in %s after %.1fs drain (%s)",
+            len(still_registered), scope_id, float(drain_s or 0.0), reason,
+        )
+    # A stopped lane must not keep holding path leases: the next owner would collide with
+    # claims nobody is working under (R-07 "release claims/slots").
+    if release_claims and keys:
+        rc_conn = None
+        rc_close = False
+        try:
+            rc_conn, rc_close = _connect_for_scope(_db_for_scope_or_conn(scope_id=scope_id))
+            for sc, cs in keys:
+                with contextlib.suppress(Exception):
+                    _bus.claim_release_all_for_session(rc_conn, sc, cs)
+        except Exception as exc:
+            logger.debug("cancel claim release skipped for %s: %s", scope_id, exc)
+        finally:
+            if rc_close and rc_conn is not None:
+                with contextlib.suppress(Exception):
+                    rc_conn.close()
     return count
 
 
@@ -573,6 +796,7 @@ def _silence_scope_runtime(
             mark_intentional="cancel",
             exclude_session=exclude_session,
             exclude_sessions=excluded,
+            kill_tree=True,
         )
         _cancel_scope_cooldown_timers(sc_i)
         _cancel_scope_retire_timers(sc_i)
@@ -667,6 +891,9 @@ def get_runtime_liveness_snapshot() -> dict[str, set[Any]]:
                 active_sessions.add(ag_sid)
     with _COOLDOWN_LOCK:
         cooldown_timers = set(_COOLDOWN_TIMERS.keys())
+    # R-04 sub-case: the child build/persisted-history load happens after the queued wake is
+    # popped and before register_active_child, leaving tens of seconds with no liveness mark.
+    launching = launching_sessions()
 
     subagent_registry_active: set[str] = set()
     active_map = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents")
@@ -687,6 +914,7 @@ def get_runtime_liveness_snapshot() -> dict[str, set[Any]]:
         "queued_wakes": queued_wakes,
         "cooldown_timers": cooldown_timers,
         "subagent_registry_active": subagent_registry_active,
+        "launching": launching,
     }
 
 
@@ -714,7 +942,15 @@ def shutdown_runtime() -> None:
         with contextlib.suppress(Exception):
             tm_rd.cancel()
     for (_sc, _cs), rec in active_items:
-        _interrupt_live_runner(rec, "shutdown")
+        rec.setdefault("scope_id", str(_sc))
+        rec.setdefault("child_session", str(_cs))
+        _interrupt_live_runner(rec, "shutdown", kill_tree=True, grace_s=0.0)
+    # R-07: terminate every lane process tree still registered (nothing may outlive the
+    # gateway and keep writing files into a worktree nobody owns any more).
+    with contextlib.suppress(Exception):
+        shutdown_kill = _proc_tree.kill_lane_processes("", (), grace_s=1.0, reason="shutdown")
+        if int(shutdown_kill.get("killed") or 0):
+            logger.info("shutdown killed %s lane process tree(s)", shutdown_kill.get("killed"))
     if executor is not None:
         with contextlib.suppress(Exception):
             executor.shutdown(wait=False, cancel_futures=True)

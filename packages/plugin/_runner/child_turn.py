@@ -10,6 +10,7 @@ import uuid
 from typing import Any
 
 from .state import (
+    RUN_TOKEN_CTX,
     _GLOBAL_CONCURRENCY_SEM,
     _LEAF_CONCURRENCY_SEM,
     _PAIR_BOUNCES,
@@ -68,7 +69,14 @@ from .hermes_bridge import (
     bind_scope_owner,
 )
 from .work_packet import _clip, _steps_in_scope, compile_work_packet
-from .cancel_steer import _get_executor, register_active_child, unregister_active_child
+from .cancel_steer import (
+    _get_executor,
+    mark_launch_finished,
+    mark_launch_started,
+    register_active_child,
+    stamp_step_run_generation,
+    unregister_active_child,
+)
 
 
 def _escalate_runner_failure(
@@ -344,6 +352,7 @@ def _submit_persistent_child_turn(
         leaf_acq = False
         scope_acq = False
         lifecycle_started = False
+        run_context_token: Any = None
         m_now: dict[str, Any] | None = None
         sc_now: dict[str, Any] | None = None
         worker_conn: Any = None
@@ -433,6 +442,10 @@ def _submit_persistent_child_turn(
                     return
                 _QUEUED_WAKES.pop(key, None)
                 extra_queued_texts = _QUEUED_WAKE_TEXTS.pop(key, [])
+            # R-04: the child build + persisted history load below can take tens of seconds
+            # with no runner registered; mark the launch window so a sweep cannot reclaim
+            # (and release the claims of) a member that is actively starting.
+            mark_launch_started(scope_id, canon_sid)
 
             if extra_queued_texts:
                 parts = [effective_wake_text] if effective_wake_text else []
@@ -587,6 +600,12 @@ def _submit_persistent_child_turn(
                     scope_id, canon_sid, active_child, subagent_id=subagent_id, run_token=wake_token
                 )
 
+            # R-08: bind this run generation to the steps it now owns and carry the token
+            # in a contextvar for the whole turn so hive_submit can fence stale owners.
+            run_context_token = RUN_TOKEN_CTX.set(int(run_token or 0))
+            with contextlib.suppress(Exception):
+                stamp_step_run_generation(conn, scope_id, canon_sid, run_token)
+
             run_fn = _lazy_hermes_attr("agent.subagents.results", "_run_child_lifecycle")
             if callable(run_fn):
                 lifecycle_started = True
@@ -672,6 +691,9 @@ def _submit_persistent_child_turn(
             if worker_close and worker_conn is not None:
                 with contextlib.suppress(Exception):
                     worker_conn.close()
+            mark_launch_finished(scope_id, canon_sid)
+            with contextlib.suppress(Exception):
+                RUN_TOKEN_CTX.reset(run_context_token)
             unregister_active_child(scope_id, canon_sid, run_token=run_token)
             _release_parked_child_ram(active_child)
             active_child = None
