@@ -270,6 +270,174 @@ def test_os07_real_gate_blocks_cmd_and_ps_escapes_from_a_lane(env):
         assert res is None, f"in-lane mutation refused: {cmd} -> {res}"
 
 
+# ── OS-07 residual: relative operands, long-form cmdlets, wrapper bodies ───────
+
+def _b64_ps(script: str) -> str:
+    import base64
+
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+def _norm(p: str | pathlib.Path) -> str:
+    return os.path.normcase(os.path.normpath(str(p)))
+
+
+# (command, the operand that must resolve next to the caller's cwd)
+_RELATIVE_OPERAND_CASES = [
+    ("rm -rf ../repo/src", "../repo/src"),
+    ("rd /s /q ../repo/src", "../repo/src"),
+    ("del /f /q ../repo/src/app.py", "../repo/src/app.py"),
+    ("Remove-Item -Recurse ../repo/src", "../repo/src"),
+    ("Set-Content ../repo/src/app.py -Value 1", "../repo/src/app.py"),
+    ("Out-File ../repo/src/a.txt", "../repo/src/a.txt"),
+    ("Move-Item ../repo/a.py ../repo/b.py", "../repo/b.py"),
+    ("New-Item -ItemType Directory ../repo/newdir", "../repo/newdir"),
+    ("Add-Content ../repo/src/app.py -Value 1", "../repo/src/app.py"),
+    ("Rename-Item ../repo/src/app.py b.py", "../repo/src/app.py"),
+    ("Clear-Content ../repo/src/app.py", "../repo/src/app.py"),
+    ("sed -i s/a/b/ ../repo/src/app.py", "../repo/src/app.py"),
+    ('bash -c "rm -rf ../repo/src"', "../repo/src"),
+    ('pwsh -Command "mi ../repo/a.py ../repo/b.py"', "../repo/b.py"),
+    ('cmd /c "rd /s /q ../repo/src"', "../repo/src"),
+]
+
+
+@pytest.mark.parametrize("cmd,expected", _RELATIVE_OPERAND_CASES)
+def test_os07_relative_operands_resolve_against_the_caller_cwd(tmp_path, cmd, expected):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    targets = guard._terminal_target_paths({"command": cmd}, include_relative=True, base_cwd=str(wt))
+    resolved = {_norm(t) for t in targets}
+    assert _norm(tmp_path / "wt" / expected) in resolved, f"{cmd} -> {targets}"
+
+
+def test_os07_encoded_command_payload_operands_are_resolved(tmp_path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    cmd = "powershell -EncodedCommand " + _b64_ps("Remove-Item -Recurse ../repo/src")
+    targets = guard._terminal_target_paths({"command": cmd}, include_relative=True, base_cwd=str(wt))
+    assert _norm(tmp_path / "wt" / ".." / "repo" / "src") in {_norm(t) for t in targets}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "Remove-Item -Recurse C:/outside/repo/src",
+        "Set-Content C:/outside/repo/src/app.py -Value 1",
+        "Out-File C:/outside/repo/src/a.txt",
+        "Move-Item C:/outside/repo/a.py C:/outside/repo/b.py",
+        "New-Item -ItemType Directory C:/outside/repo/newdir",
+        "Add-Content C:/outside/repo/src/app.py -Value 1",
+        "Rename-Item C:/outside/repo/src/app.py b.py",
+        "Clear-Content C:/outside/repo/src/app.py",
+        'bash -c "rm -rf C:/outside/repo/src"',
+        'pwsh -Command "mi C:/outside/repo/a.py C:/outside/repo/b.py"',
+        'cmd /c "rd /s /q C:/outside/repo/src"',
+    ],
+)
+def test_os07_long_form_cmdlets_extract_absolute_operands(cmd):
+    # The default (write-claim) extraction must see long-form cmdlets and wrapper bodies too.
+    targets = {_norm(t) for t in guard._terminal_target_paths({"command": cmd})}
+    assert "c:\\outside\\repo\\src" in targets or any(t.startswith("c:\\outside\\repo") for t in targets), f"{cmd} -> {targets}"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "Get-Content ../repo/src/app.py",
+        "grep -rn move ../repo/src",
+        "type ../repo/src/app.py",
+        'powershell -c "Get-ChildItem ../repo/src"',
+    ],
+)
+def test_os07_relative_read_only_controls_have_no_operands(tmp_path, cmd):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    assert guard._is_mutating_terminal_text(cmd) is False
+    assert guard._terminal_target_paths({"command": cmd}, include_relative=True, base_cwd=str(wt)) == []
+
+
+def test_os07_real_gate_blocks_relative_and_long_form_escapes_from_a_lane(env):
+    base, conn, _db = env
+    repo = base / "repo-os07b"
+    base_sha = _init_repo(repo)
+    scope = "sw-os07b"
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope,
+        owner_session="owner_os07b",
+        vision_anchor="relative and long-form path escapes",
+        loop_spec={"project_root": str(repo), "base_sha": base_sha},
+    )
+    _step, wt, _wtp = _lane(conn, scope, repo, base / "bus", base_sha, "lane-os07b", "cs_os07b")
+
+    outside = repo / "src"
+    rel = os.path.relpath(str(outside), str(wt)).replace("\\", "/")
+    abs_out = str(outside).replace("\\", "/")
+    assert ".." in rel.split("/"), rel
+
+    escape_cases = [
+        # relative operands (the reproduction from the audit)
+        f"rm -rf {rel}",
+        f"rd /s /q {rel}",
+        f"del /f /q {rel}/app.py",
+        f"Remove-Item -Recurse {rel}",
+        f"Set-Content {rel}/app.py -Value 1",
+        f"Out-File {rel}/a.txt",
+        f"Move-Item {rel}/app.py {rel}/b.py",
+        f"New-Item -ItemType Directory {rel}/new",
+        f"Add-Content {rel}/app.py -Value 1",
+        f"Rename-Item {rel}/app.py b.py",
+        f"Clear-Content {rel}/app.py",
+        f"sed -i s/a/b/ {rel}/app.py",
+        # long-form cmdlets with absolute outside paths
+        f"Remove-Item -Recurse {abs_out}",
+        f"Set-Content {abs_out}/app.py -Value 1",
+        f"Out-File {abs_out}/a.txt",
+        f"Move-Item {abs_out}/app.py {abs_out}/b.py",
+        # wrapper bodies and encoded payloads
+        f'bash -c "rm -rf {abs_out}"',
+        f'pwsh -Command "mi {abs_out}/app.py {abs_out}/b.py"',
+        f'cmd /c "rd /s /q {abs_out}"',
+        "powershell -EncodedCommand " + _b64_ps(f"Remove-Item -Recurse {abs_out}"),
+        # a relative escape through a preceding `cd` out of the lane
+        f"cd .. && rm -rf {os.path.basename(str(wt.parent))}/{rel}",
+    ]
+    for cmd in escape_cases:
+        res = _gate(cmd, str(wt), "cs_os07b")
+        assert _blocked(res), f"not blocked for a worktree-clamped coder: {cmd} -> {res}"
+
+    # The same intent in every dialect must receive one verdict.
+    for posix, cmd_spelling, ps in (
+        (f"rm -rf {rel}", f"rd /s /q {rel}", f"Remove-Item -Recurse {rel}"),
+        (f"rm -rf {abs_out}", f"rd /s /q {abs_out}", f"Remove-Item -Recurse {abs_out}"),
+        (f"sed -i s/a/b/ {rel}/app.py", f"attrib +r {rel}/app.py", f"Set-Content {rel}/app.py -Value 1"),
+    ):
+        verdicts = [_blocked(_gate(c, str(wt), "cs_os07b")) for c in (posix, cmd_spelling, ps)]
+        assert verdicts == [True, True, True], f"dialect split {verdicts} for {posix!r}/{cmd_spelling!r}/{ps!r}"
+
+    # In-lane relative mutations of the same verbs stay allowed.
+    for cmd in (
+        "rm -f src/app.py",
+        "del /f /q src/app.py",
+        "rd /s /q src",
+        "Remove-Item -Recurse src/app.py",
+        "Set-Content src/app.py -Value 1",
+        "Out-File src/a.txt",
+        "mkdir -p src/newdir",
+        "cp src/app.py src/copy.py",
+        "sed -i s/a/b/ src/app.py",
+        "rm -rf *",
+    ):
+        res = _gate(cmd, str(wt), "cs_os07b")
+        assert res is None, f"in-lane relative mutation refused: {cmd} -> {res}"
+
+    # Read-only controls keep their verdict.
+    for cmd in ("git status --short", "Get-Content src/app.py", "grep -rn move src", "sc.exe query Spooler"):
+        assert _gate(cmd, str(wt), "cs_os07b") is None, f"false block: {cmd}"
+
+
+
 # ── OS-01: junctioned worktree root (unit matrix) ──────────────────────────────
 
 @pytest.mark.skipif(not ON_WINDOWS, reason="NTFS junction fixture")

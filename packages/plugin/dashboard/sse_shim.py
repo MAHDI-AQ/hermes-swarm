@@ -10,6 +10,13 @@ from typing import Any
 
 from . import auth as _auth
 from . import ws_transport as _ws_transport
+
+try:  # pragma: no cover - the host always ships FastAPI; the fallback keeps import safe
+    from fastapi.responses import JSONResponse, StreamingResponse
+except Exception:  # pragma: no cover
+    JSONResponse = None  # type: ignore[assignment]
+    StreamingResponse = None  # type: ignore[assignment]
+
 from .auth import Request, Response  # noqa: F401
 
 
@@ -44,31 +51,92 @@ def _sse_poll_snapshot(
         _auth._close_quietly(conn)
 
 
+def _json_failure(payload: dict[str, Any]) -> Any:
+    """Return an HTTP failure body that carries ``error_code`` + ``http_status``.
+
+    Every other route answers a refusal as ``{ok: false, error, error_code,
+    http_status}`` at the matching transport status. ``/events`` is an
+    ``EventSource`` target, so the failure must leave the stream contract loudly
+    (a JSON body with a real status) instead of a 200 that a client reads as a
+    successful connection.
+    """
+    status = int(payload.get("http_status") or 400)
+    if JSONResponse is None:  # pragma: no cover - no FastAPI, nothing to build a response with
+        return payload
+    return JSONResponse(content=payload, status_code=status)
+
+
+def _room_refusal(
+    board: Any,
+    eff_viewer: str,
+    aliases: tuple[str, ...],
+    swarm_ref: str,
+    response: Any,
+) -> dict[str, Any] | None:
+    """Room auth identical to the JSON read routes: a named swarm must contain the viewer.
+
+    ``resolve_room`` never falls back to another room when a ref is named, so an
+    unknown/foreign ``?swarm=`` is a 403 ``forbidden`` (as on /state) instead of a
+    retry-only stream. An empty ref keeps the documented "stream until this session
+    has a room" bootstrap: no bus file is not a refusal.
+    """
+    ref = (swarm_ref or "").strip()
+    if not ref:
+        return None
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return None
+    conn = None
+    try:
+        conn = _auth._open_ro(bus_path)
+        room = board.resolve_room(conn, ref, eff_viewer, viewer_aliases=aliases)
+    except Exception as exc:
+        return _auth._error_payload(
+            "unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response
+        )
+    finally:
+        _auth._close_quietly(conn)
+    if not room:
+        return _auth._refused_payload(
+            "forbidden",
+            "viewer is not a member of the requested swarm",
+            response=response,
+            status=403,
+            board=board,
+        )
+    return None
+
+
 async def events(
+    request: Request,
     viewer: str = "",
     swarm: str = "",
     scope_id: str = "",
     stored_session: str = "",
-    request: Any = None,
 ):
-    """Thin event-driven SSE invalidation shim over ``EVENT_HUB`` + lightweight rev signature."""
-    eff_viewer, aliases, err, mismatch = _auth._resolve_viewer_and_aliases(request, viewer, stored_session)
-    if err:
-        if mismatch:
-            try:
-                from fastapi.responses import JSONResponse
+    """Thin event-driven SSE invalidation shim over ``EVENT_HUB`` + lightweight rev signature.
 
-                return JSONResponse({"ok": False, "error": err}, status_code=403)
-            except Exception:
-                pass
-        return {"ok": False, "error": err}
-    try:
-        from fastapi.responses import StreamingResponse
-    except Exception:  # pragma: no cover
-        return {"ok": False, "error": "streaming is unavailable in this host: poll /state"}
-
+    The first parameter is the real ``Request`` so FastAPI injects it: host-attested
+    state and ``X-Swarm-Viewer-Token`` are seen exactly as the JSON read routes see
+    them. Refusals leave as typed JSON envelopes, never as an untyped 200/403 body.
+    """
     board = _auth._board_state()
+    resp = Response() if callable(Response) else None
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, resp, board=board
+    )
+    if err_payload is not None:
+        return _json_failure(err_payload)
+    refusal = _room_refusal(board, eff_viewer, aliases, swarm, resp)
+    if refusal is not None:
+        return _json_failure(refusal)
+    if StreamingResponse is None:  # pragma: no cover
+        return _json_failure(
+            _auth._error_payload("unavailable", "streaming is unavailable in this host: poll /state")
+        )
+
     ref, req_scope = (swarm or "").strip(), (scope_id or "").strip()
+
     hub, _ = _auth._event_hub(board)
     alias_set = set(aliases)
 

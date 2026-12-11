@@ -520,3 +520,146 @@ def test_read_model_still_serves_the_local_cockpit(env):
 
     tel = env["rr"].telemetry(viewer=owner_a, scope_id="", request=_Req())
     assert tel.get("ok") is True, tel
+
+
+# ── API-06d: /events is an authenticated, typed read route ──────────────────
+# The SSE handler used to take ``request: Any = None``, so FastAPI never injected
+# the Request: with HERMES_SWARM_VIEWER_TOKEN set even the correct header was refused,
+# a host/viewer mismatch was ignored, and refusals left as untyped 200/403 bodies.
+
+
+def _first_sse_frame(client, params: dict[str, Any], headers: dict[str, str] | None = None):
+    """Open /events, read only the first line (``retry:``), and close the stream."""
+    with client.stream(
+        "GET", f"{PREFIX}/events", params=dict(params), headers=dict(headers or {})
+    ) as resp:
+        ctype = str(resp.headers.get("content-type") or "")
+        if resp.status_code != 200:
+            return resp.status_code, ctype, b"".join(resp.iter_bytes())
+        first = next(resp.iter_lines())
+        return resp.status_code, ctype, first
+
+
+def test_api06_events_requires_a_viewer_and_refuses_a_host_mismatch(env):
+    client = _client(env)
+    owner_a, owner_b, room_a, room_b = env["owner_a"], env["owner_b"], env["room_a"], env["room_b"]
+
+    # No viewer, no host attestation: a typed 400, not a 200 that a client reads as success.
+    missing = client.get(f"{PREFIX}/events", params={"swarm": room_a})
+    assert missing.status_code == 400, missing.text
+    _assert_typed(missing.json(), "viewer_required", 400)
+    assert "text/event-stream" not in str(missing.headers.get("content-type") or "")
+
+    # The host-attested session outranks the claim here exactly as it does on /state:
+    # a mismatch is a typed 403 and must never open room A's stream.
+    mismatch = client.get(
+        f"{PREFIX}/events",
+        params={"viewer": owner_a, "swarm": room_a},
+        headers={"x-test-host-session": owner_b},
+    )
+    assert mismatch.status_code == 403, mismatch.text
+    body = mismatch.json()
+    assert body.get("ok") is False, body
+    assert body.get("error_code") in ("viewer_mismatch", "forbidden"), body
+    assert body.get("http_status") == 403, body
+    assert "mismatch" in str(body.get("error") or "").lower(), body
+    assert "text/event-stream" not in str(mismatch.headers.get("content-type") or "")
+    assert env["sentinel"] not in mismatch.text
+
+    # Room auth matches the JSON read routes: a foreign/unknown ?swarm= is 403 forbidden,
+    # never a retry-only stream that silently serves the viewer's own room.
+    foreign = client.get(f"{PREFIX}/events", params={"viewer": owner_a, "swarm": room_b})
+    assert foreign.status_code == 403, foreign.text
+    _assert_typed(foreign.json(), "forbidden", 403)
+
+    unknown = client.get(f"{PREFIX}/events", params={"viewer": owner_a, "swarm": "sw-does-not-exist"})
+    assert unknown.status_code == 403, unknown.text
+    _assert_typed(unknown.json(), "forbidden", 403)
+
+    # Positive control: the host-attested viewer needs no ?viewer= at all. This only
+    # passes when FastAPI actually injects the Request into the handler.
+    status, ctype, first = _first_sse_frame(client, {"swarm": room_a}, {"x-test-host-session": owner_a})
+    assert status == 200, first
+    assert "text/event-stream" in ctype, ctype
+    assert str(first).startswith("retry:"), first
+
+
+def test_api06_events_honors_the_viewer_token_header(env, monkeypatch):
+    client = _client(env)
+    owner_a, room_a = env["owner_a"], env["room_a"]
+    token = "v25-sse-token"
+    monkeypatch.setenv("HERMES_SWARM_VIEWER_TOKEN", token)
+
+    # /state and /events must agree on the same credential.
+    state_ok = client.get(
+        f"{PREFIX}/state",
+        params={"viewer": owner_a, "swarm": room_a},
+        headers={"x-swarm-viewer-token": token},
+    )
+    assert state_ok.status_code == 200 and state_ok.json().get("ok") is True, state_ok.text
+
+    status, ctype, first = _first_sse_frame(
+        client, {"viewer": owner_a, "swarm": room_a}, {"x-swarm-viewer-token": token}
+    )
+    assert status == 200, first
+    assert "text/event-stream" in ctype, ctype
+    assert str(first).startswith("retry:"), first
+
+    # A missing token and a wrong token are both typed 403s (previously both were a
+    # bare 200/403 body without error_code, indistinguishable from a connection).
+    for headers in ({}, {"x-swarm-viewer-token": "not-the-token"}):
+        refused = client.get(
+            f"{PREFIX}/events", params={"viewer": owner_a, "swarm": room_a}, headers=headers
+        )
+        assert refused.status_code == 403, refused.text
+        body = refused.json()
+        assert body.get("ok") is False, body
+        assert body.get("error_code") in ("viewer_mismatch", "forbidden"), body
+        assert body.get("http_status") == 403, body
+        assert "text/event-stream" not in str(refused.headers.get("content-type") or "")
+
+
+# ── API-06e: every approval failure is self-describing ──────────────────────
+
+
+def test_api06_approval_failures_carry_http_status(env):
+    client = _client(env)
+    bus, owner_a, room_a, worker_a = env["bus"], env["owner_a"], env["room_a"], env["worker_a"]
+    host = {"x-test-host-session": owner_a}
+
+    self_approval = client.post(
+        f"{PREFIX}/approvals/resolve",
+        json={"viewer": owner_a, "swarm": room_a, "id": env["approval_id"], "action": "approve"},
+        headers=host,
+    )
+    assert self_approval.status_code == 403, self_approval.text
+    body = self_approval.json()
+    assert body.get("error_code") == "self_approval", body
+    assert body.get("http_status") == 403, body
+
+    # A pending action filed by a worker is resolved once by the owner, then replay is a
+    # self-describing 409 instead of an error_code with no transport status.
+    conn = bus.connect(env["db"])
+    try:
+        pending = bus.pending_action_enqueue(
+            conn,
+            room_a,
+            actor_session=worker_a,
+            tool_name="terminal",
+            args_json=json.dumps({"command": "git push origin feat/api-06"}),
+            args_sha256="b" * 64,
+            reason="Tier-3 git push",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    payload = {"viewer": owner_a, "swarm": room_a, "id": int(pending["id"]), "action": "approve"}
+    first = client.post(f"{PREFIX}/approvals/resolve", json=payload, headers=host)
+    assert first.status_code == 200 and first.json().get("ok") is True, first.text
+
+    replay = client.post(f"{PREFIX}/approvals/resolve", json=payload, headers=host)
+    assert replay.status_code == 409, replay.text
+    body = replay.json()
+    assert body.get("error_code") == "already_resolved", body
+    assert body.get("http_status") == 409, body

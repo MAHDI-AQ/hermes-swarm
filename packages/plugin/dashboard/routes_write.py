@@ -800,6 +800,7 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
                     "cannot be replayed"
                 ),
                 "error_code": "already_resolved",
+                "http_status": 409,
                 "status": row_status,
             }
 
@@ -817,6 +818,7 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
                     "independent authenticated owner must resolve it"
                 ),
                 "error_code": "self_approval",
+                "http_status": 403,
             }
 
         new_status = "approved" if action == "approve" else "rejected"

@@ -98,7 +98,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
         "_ws_reader", "ws_events",
     ),
     _sse_shim: (
-        "_sse_poll_snapshot", "events",
+        "_sse_poll_snapshot", "_json_failure", "_room_refusal", "events",
     ),
     _routes_write: (
         "_write_say", "say", "campaign_control", "approvals_resolve", "fork_endpoint",
@@ -113,6 +113,9 @@ router = _auth.APIRouter()
 # Safe read routes answer HEAD as well as GET: FastAPI does not add HEAD to a GET APIRoute, so a
 # client health-probing with HEAD used to see the typed 405 while GET succeeded. Streaming
 # (/events) and blob (/artifact, /attachment) routes stay GET-only; OPTIONS stays a typed 405.
+# /events declares the real Request (host state + X-Swarm-Viewer-Token are injected) and answers
+# an auth/room refusal as the same typed {ok:false,error_code,http_status} JSON envelope the
+# JSON read routes use, never an untyped 200.
 _READ_METHODS = ["GET", "HEAD"]
 router.api_route("/telemetry", methods=_READ_METHODS)(_routes_read.telemetry)
 router.api_route("/state", methods=_READ_METHODS)(_routes_read.state)
