@@ -62,20 +62,34 @@ actual findings. If the two disagree, the JSON wins.
 | COLD-03 | P0 | `/swarm off` leaves the armed prompt/hint live and the next turn silently re-arms | lifecycle | fixed in `5e78998` | **PASS** `reverify-cold.json` |
 | COLD-05 | P0 | Docker/Kubernetes “swarm mode” phrases arm Vision-Only Primary and block writes, including from history | lifecycle | fixed in `5e78998` | **PASS** `reverify-cold.json` |
 | COLD-08 | P1 | rotated compaction loses the Primary’s scope binding; gates open while `hive_*` says no scope | lifecycle | fixed in `5e78998` | **PASS** `reverify-cold.json` |
-| COLD-03-R1 | P1 | `/swarm <goal>` after `/swarm off` reuses the suspended scope; prompt/gates stay empty while an armed hint is queued | lifecycle | new residual | open |
+| COLD-03-R1 | P1 | `/swarm <goal>` after `/swarm off` reuses the suspended scope; prompt/gates stay empty while an armed hint is queued | lifecycle | fixed in `35620dd` | reverify pending |
 | SCALE-04 | P1 | wall-clock time drives lease/stall decisions; a clock step mass-expires live claims or suppresses zombie recovery | concurrency | fixed in `6614c3a` | **PASS_WITH_RESIDUALS** `reverify-scale.json` |
-| SCALE-04-WAL | P1 | `maybe_passive_wal_checkpoint` still throttles on the caller’s wall clock; a backward step suppresses checkpoints | concurrency | new residual | open |
+| SCALE-04-WAL | P1 | `maybe_passive_wal_checkpoint` still throttles on the caller’s wall clock; a backward step suppresses checkpoints | concurrency | fixed in `35620dd` | reverify pending |
 | DATA-06 | P2 | legacy `live_state.json` union has no room filter or PID fence | storage-recovery | fixed in `6614c3a` | **PASS** `reverify-data.json` |
 | DATA-07 | P0 | audit-chain truncation and truncate-then-append verify green; no persisted chain head/count | storage-recovery | fixed in `6614c3a` | **PASS_WITH_RESIDUALS** `reverify-data.json` |
-| GIT-02 | P0 | worktree-isolated coder can commit/check out source into `project_root` with `git -C <root>`, bypassing the merge queue | worktree-git | fixed in `6614c3a` | **FAIL** `reverify-git.json` — GIT_DIR/GIT_WORK_TREE and `bash -lc` still escape; no post-tool integrity check |
+| GIT-02 | P0 | worktree-isolated coder can commit/check out source into `project_root` with `git -C <root>`, bypassing the merge queue | worktree-git | fixed in `35620dd` | reverify pending |
 | GIT-04 | P1 | lane commits bypass hooks (`--no-verify`); worker worktrees get uninitialised submodules | worktree-git | fixed in `6614c3a` | **PASS** `reverify-git.json` |
 | GIT-07 | P0 | verified close returns `ok:true` while zero verified work landed; merge result is discarded | worktree-git | fixed in `6614c3a` | **PASS** `reverify-git.json` |
 | GIT-08 | P2 | stale `.git/index.lock` permanently blocks integration; cleanup never detects or repairs it | worktree-git | fixed in `6614c3a` | **PASS** `reverify-git.json` |
 | API-02 | P2 | `/state` and `/telemetry` silently root-fallback unknown/foreign scope ids | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
 | API-03 | P1 | WS admits `Origin: null` then binds any claimed viewer | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
-| API-06 | P2 | error envelopes are untyped: 19/21 omit `error_code`, many refusals return 200 | board-api | fixed in `6614c3a` | **FAIL** `reverify-api.json` — /artifact and /attachment still 200 untyped; 405 default; oversized seq 200/500 |
+| API-06 | P2 | error envelopes are untyped: 19/21 omit `error_code`, many refusals return 200 | board-api | fixed in `35620dd` | reverify pending |
 | API-07 | P2 | rate limiting misses mutations and most reads; rotating claimed viewer bypasses it | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
 | API-08 | P1 | `/replay` applies one seq to per-root message `board_seq` and DB-global event seq | board-api | fixed in `6614c3a` | **PASS** `reverify-api.json` |
+
+## Review blockers (six lenses)
+
+| ID | Severity | Finding | Status |
+|---|---|---|---|
+| REV-GOV-VERIFY | P0 | verifier self-PASS / coordinator step-skip / one PASS for many steps | fixed in `35620dd`; reverify pending |
+| REV-TIER3 | P0 | Tier-3 self-approval via `hive_scope(approval_resolve)` | fixed in `35620dd`; reverify pending |
+| REV-UX | P0 | no five-minute first-run path | fixed in `35620dd`; reverify pending |
+| REV-GIT | P0 | `git -C`/env/shell worktree escape | fixed in `35620dd`; reverify pending |
+| REV-CLOSE | P0 | close reports verified with zero landed work | fixed in `6614c3a`; reverify PASS |
+| REV-AUDIT | P0 | audit-chain truncation verifies green | fixed in `6614c3a`; reverify PASS_WITH_RESIDUALS |
+| REV-DEPTH | P1 | depth-4 helpers / verifier write ban | fixed in `35620dd`; reverify pending |
+| REV-RELIABILITY | P1 | stuck closing, cross-process liveness, nudge delivery, watchdog supervisor, cancellation, generation fence | open |
+| REV-CAPACITY | P1 | logical slot governor not yet wired into `hive_spawn` | open |
 
 **Re-verified:** ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 all PASS on `b20c185` (code identical to `5e931e8`; docs-only commits after). Independent probes: flat/package imports, two real writer processes with shard fencing, fake older host, unauthenticated mutation 403, loopback Tier-3, envelope framing, per-step/per-scope gate, roster revival audit, submit replay.
 
@@ -117,3 +131,4 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | 2026-12-11 | `6614c3a` | GIT/DATA/SCALE/API fixes landed: native worktrees + argv git guard + close integration gate; audit-chain anchor/receipt; monotonic lease projection + fair write admission; WS host attestation + room-scoped replay + typed API errors. Full suite 500 passed / 5 skipped / 4 pre-existing order-dependent env failures (base 457/5/5) |
 | 2026-12-11 | `9b23b4e` | Independent reverify: GIT-04/07/08, DATA-06/07, SCALE-04 (with WAL residual), API-02/03/07/08, COLD-03/05/08 PASS. GIT-02 FAIL (GIT_DIR/GIT_WORK_TREE + `bash -lc` escape), API-06 partial, SCALE WAL throttle, COLD-03-R1 P1 |
 | 2026-12-11 | `plan.md` | Added V25.8 capacity/residency/deadlock roadmap: 32 live sessions with hot VRAM + warm RAM/cold NVMe paging, slot classes, reservations, queueing, preemption, and 16/32/100-slot acceptance matrix |
+| 2026-12-11 | `35620dd` | Closed GIT-02 env/shell escape, verifier self-PASS/skip/depth-4/verifier-write, Tier-3 host attestation, API-06/WS/approval-card/read-auth, first-run UX, capacity governor, WAL throttle and COLD-03-R1. Full suite 594 passed / 5 skipped / 4 pre-existing order-dependent env failures; desktop build + SSR all checks passed |
