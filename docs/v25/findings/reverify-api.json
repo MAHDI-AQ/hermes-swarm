@@ -1,0 +1,237 @@
+{
+  "status": "complete",
+  "commit": "6614c3a32f80c61470c2f68bda5e36617d493ec0",
+  "branch": "v25-production-readiness",
+  "domain": "API",
+  "auditor": "independent-reverify",
+  "verifier_path": "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/reverify_api",
+  "method": "Fresh process per probe batch, throwaway HERMES_HOME under TMPDIR (no repo DB); packages/plugin loaded by tests/_kit.load the way the host loader does; router mounted in fastapi.FastAPI and driven by starlette TestClient(raise_server_exceptions=False). An ASGI seam copies a test-only header (x-test-host-session) into scope['state']['session_id'] to stand in for the Hermes gateway's host attestation; ordinary identity headers were never promoted. Rooms were seeded through bus.scope_open/post_msg/roster_upsert plus direct events/facts/artifacts rows. No live model calls, no installs, no swarm tools.",
+  "environment": {
+    "python": "C:/tmp/venv-swarm/Scripts/python.exe",
+    "plugin_version": "24.0.0",
+    "plugin_api_version": 3,
+    "routes_mounted": 14
+  },
+  "results": [
+    {
+      "question_id": "API-02",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Unknown and foreign scope ids now answer typed 404 scope_not_found on /state, /telemetry, /brief, /replay and /flamegraph; foreign swarm refs answer 403 forbidden; no root fallback on the HTTP surface",
+      "cases": 24,
+      "observed": {
+        "/state": {
+          "scope='' -> 200 active_scope=roomA": true,
+          "scope='all' -> 200 active_scope=roomA": true,
+          "scope=roomA:sub -> 200 active_scope=roomA:sub": true,
+          "scope=roomA:closed -> 200 active_scope=roomA:closed": true,
+          "scope=sw-does-not-exist -> 404 scope_not_found": true,
+          "scope=<foreign root roomB> -> 404 scope_not_found": true,
+          "scope=<foreign sub roomB:sub> -> 404 scope_not_found": true,
+          "404 body has no active_scope/steps": true
+        },
+        "/telemetry": {
+          "valid root/sub/all -> 200 with matching scope_id": true,
+          "unknown/foreign root/foreign sub -> 404 scope_not_found": true
+        },
+        "/replay,/flamegraph,/brief": "unknown, foreign root and foreign sub -> 404 scope_not_found",
+        "foreign swarm ref": "/state,/telemetry,/brief -> 403 forbidden+refused; /replay,/flamegraph -> 403 forbidden",
+        "cross_room_leak": "room-B sentinel absent from every HTTP body"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "/state?viewer=ownerA&swarm=roomA&scope_id=sw-does-not-exist -> HTTP 404 {\"ok\":false,\"error\":\"scope 'sw-does-not-exist' does not belong to this swarm\",\"error_code\":\"scope_not_found\",\"http_status\":404} with no active_scope/messages/steps. The same id 404s identically on /telemetry, /replay, /flamegraph and /brief. scope_id=<foreign room root> and <foreign room sub-scope> also 404 on all five routes. A valid room sub-scope and the closed sub-scope still render (200, active_scope echoed exactly); '' and 'all' resolve the root. /state?viewer=ownerA&swarm=<foreign room> -> 403 {\"ok\":false,\"refused\":true,\"error_code\":\"forbidden\",\"http_status\":403}; an unknown swarm ref behaves the same on all five routes. The room-B sentinel never appears in any room-A response.",
+        "paths": [
+          "packages/plugin/dashboard/auth.py:872-884 (_scope_in_room)",
+          "packages/plugin/dashboard/auth.py:1187-1268 (_open_ro_board_room scope guard)",
+          "packages/plugin/dashboard/routes_read.py:289-367 (/state), 232-287 (/telemetry), 368-457 (/brief)",
+          "packages/plugin/dashboard/routes_read.py:530-589 (/replay), 630-647 (/flamegraph)"
+        ]
+      },
+      "residual_risks": [
+        "The WebSocket path still falls back to the root board for an unknown or foreign ?scope_id: /ws?viewer=ownerA&swarm=roomA&scope_id=<foreign sub> paints hello with state.ok=true and active_scope=roomA (no cross-room data, but the same wrong-scope rendering the HTTP routes were fixed for). _ws_compute_bundle passes req_scope_id straight into board.payload_for without the _scope_in_room guard.",
+        "GET /attachment with a foreign scope_id still answers HTTP 200 {ok:false,error:\"scope '...' does not belong to this room\"} without error_code (untyped sibling of the same contract)."
+      ]
+    },
+    {
+      "question_id": "API-03",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "WS handshake rejects null/file/app/tauri/other opaque origins without host attestation, ignores forged session headers, and closes 1008 on a claimed-viewer/host-session mismatch",
+      "cases": 16,
+      "observed": {
+        "without_attestation": {
+          "origin null": "close 1008",
+          "origin 'NULL'": "close 1008",
+          "origin ' null '": "close 1008",
+          "origin file://": "close 1008",
+          "origin file://evil.example/x": "close 1008",
+          "origin app://tauri.localhost": "close 1008",
+          "origin app://x": "close 1008",
+          "origin tauri://localhost": "close 1008",
+          "origin capacitor://localhost": "close 1008",
+          "origin blob:null": "close 1008",
+          "origin https://evil.example": "close 1008",
+          "origin https://localhost.evil.example": "close 1008",
+          "origin http://127.0.0.1@evil.example": "close 1008"
+        },
+        "forged_headers": {
+          "origin null + x-hermes-session-id": "close 1008, no room bound",
+          "origin null + x-session-id": "close 1008, no room bound",
+          "origin http://127.0.0.1:8787 + x-hermes-session-id=ownerB": "hello binds claimed roomA only; sentinel absent",
+          "no viewer + x-hermes-session-id=ownerA": "error frame 'viewer is required' then close 1008"
+        },
+        "host_attested": {
+          "origin null, no ?viewer=": "hello roomA (identity = host session)",
+          "origin null, ?viewer=ownerA": "hello roomA",
+          "origin http://localhost:8787, ?viewer=ownerB": "error 'viewer mismatch with authenticated session' then close 1008",
+          "host ownerB + claimed ownerA": "error mismatch then close 1008"
+        },
+        "mid_socket": {
+          "subscribe viewer=ownerB": "error 'cannot switch viewer on bound websocket'"
+        },
+        "legit_origins": {
+          "http://localhost:8787": "hello",
+          "https://localhost": "hello",
+          "http://[::1]:8787": "hello"
+        }
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "A real TestClient WebSocket handshake to /api/plugins/hermes-swarm/ws with Origin: null, file://, app://tauri.localhost, tauri://localhost, capacitor://localhost and blob:null now fails with close 1008 (previously accepted) unless the scope carries a host-attested session. https://evil.example and https://localhost.evil.example also close 1008. A forged x-hermes-session-id/x-session-id is not host attestation: with Origin: null both still close 1008, and with no ?viewer= the socket sends {\"type\":\"error\",\"error\":\"viewer is required\"} before closing 1008, so the header binds nothing. With a host session on scope.state, Origin: null is admitted and the socket binds the host session: ?viewer omitted and ?viewer=host both return hello for roomA. A claimed viewer that disagrees with the host session returns an error frame ('viewer mismatch with authenticated session') and then closes 1008 in both directions. The mid-socket viewer-switch guard still refuses rebinding.",
+        "paths": [
+          "packages/plugin/dashboard/ws_transport.py:137-172 (_ws_origin_allowed)",
+          "packages/plugin/dashboard/ws_transport.py:422-450 (origin gate + _ws_auth_view + 1008)",
+          "packages/plugin/dashboard/auth.py:964-1014 (_AuthView, _host_attested, _ws_auth_view)"
+        ]
+      },
+      "residual_risks": [
+        "Reads remain claim-based by design: a loopback origin (or no Origin at all) with no host attestation still binds any ?viewer= member id, so a local page on another localhost port can stream a known room's board. That is the documented local-cockpit read model, not a cross-site browser vector.",
+        "Host attestation stays permissive when the plugin can see a deployment token: a caller presenting the provisioned HERMES_DASHBOARD_SESSION_TOKEN is admitted with an opaque origin, as designed.",
+        "HERMES_SWARM_ALLOWED_ORIGINS is checked before the opaque-origin branch, so an operator who lists 'null' re-admits sandboxed iframes globally (explicit opt-in, but a sharp edge).",
+        "The loopback test is hostname-only: Origin 'http://localhost:8787.evil.example' is accepted because urlsplit().hostname is 'localhost' and the port suffix is never validated. Browsers cannot serialize that value as an origin, so it is not reachable cross-site, but the parser is lenient."
+      ]
+    },
+    {
+      "question_id": "API-06",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Most 400/403/404/409/429 failures now carry error_code and the right HTTP status, but /artifact and /attachment still answer HTTP 200 with an untyped body, 405 stays FastAPI-default, and an oversized replay seq returns HTTP 200 whose body claims http_status 500",
+      "cases": 24,
+      "observed": {
+        "typed_and_correct": {
+          "/state no viewer": "400 viewer_required",
+          "/state board_before=2^70": "400 invalid_query_parameter",
+          "/state board_limit=501": "400 invalid_query_parameter",
+          "/state board_limit=abc": "400 invalid_query_parameter (no 422 detail array)",
+          "/replay seq=-1": "400 invalid_query_parameter",
+          "/replay seq=1e9": "400 invalid_query_parameter",
+          "/transcript missing member": "400 invalid_request",
+          "/replay unknown scope": "404 scope_not_found",
+          "/transcript foreign member": "404 member_not_found",
+          "/state foreign room": "403 forbidden",
+          "/state foreign stored_session": "403 typed (invalid_viewer)",
+          "/say,/campaign/control,/fork unauthenticated": "403 unauthenticated",
+          "replayed approval": "409 already_resolved",
+          "self-approval": "403 self_approval",
+          "61st /say": "429 rate_limited"
+        },
+        "still_broken": {
+          "/artifact?id=999999": "HTTP 200 {\"ok\":false,\"error\":\"artifact #999999 not found in this room\"} (no error_code; should be 404)",
+          "/attachment?sha256=0*64": "HTTP 200 {\"ok\":false,\"error\":\"attachment 000000000000 not found in this room\"} (no error_code)",
+          "DELETE /state": "405 {\"detail\":\"Method Not Allowed\"} (not the plugin envelope)",
+          "/replay?seq=10^30": "HTTP 200 {\"ok\":false,\"error\":\"replay failed: Python int too large to convert to SQLite INTEGER\",\"error_code\":\"internal\",\"http_status\":500} (transport 200, body says 500)",
+          "/state?viewer=owner (generic) or 400-char viewer": "403 invalid_viewer while _ERROR_STATUS maps invalid_viewer->400"
+        },
+        "redaction": "caller-supplied C:\\\\Users\\\\mahdi\\\\secret echoed as '<home>\\\\secret'; no Traceback/sqlite3./bus-file/SELECT markers in any probed body"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "The five error classes on the hardened routes behave: 400 viewer_required/invalid_query_parameter/invalid_request, 403 unauthenticated/forbidden, 404 scope_not_found/member_not_found, 409 already_resolved, 429 rate_limited, all with {ok:false,error,error_code,http_status}. A malformed board_limit now returns 400 invalid_query_parameter instead of FastAPI's 422 {detail:[...]}. But the envelope is not universal: GET /artifact with an unknown id and GET /attachment with an unknown sha still return HTTP 200 with {ok:false,error} and no error_code (attachments.py was not touched by the fix), DELETE returns 405 {\"detail\":\"Method Not Allowed\"}, and a replay seq above SQLite's integer range returns HTTP 200 with a body that self-reports http_status 500 and error_code internal (the route's except branch calls _error_payload without response=, so the transport status is never set and client input is classified as an internal fault). Malformed/oversized viewers are typed invalid_viewer but at 403, contradicting the module's own invalid_viewer->400 mapping. Redaction holds: the caller's Windows path is rewritten to <home> and no stack/SQL/DB-path markers appear.",
+        "paths": [
+          "packages/plugin/dashboard/auth.py:801-869 (_ERROR_STATUS, _error_payload)",
+          "packages/plugin/dashboard/routes_read.py:530-589 (/replay: internal error omits response=)",
+          "packages/plugin/dashboard/attachments.py:493-539 (artifact), 542-607 (attachment)",
+          "packages/plugin/dashboard/auth.py:1100-1126 (_resolve_viewer_or_error mismatch->403 override)"
+        ]
+      },
+      "residual_risks": [
+        "Untyped 200s are invisible to status-based monitoring and retry logic, exactly the API-06 defect, now limited to /artifact and /attachment (and the 405 default).",
+        "A client cannot rely on one error shape while 405 and (elsewhere) Starlette validation responses bypass the plugin envelope.",
+        "500-with-200 mislabels a client input error; an upstream retry loop would retry a non-retryable request.",
+        "invalid_viewer is 400 by table but 403 by path; clients branching on status cannot distinguish a malformed id from an authorization refusal."
+      ]
+    },
+    {
+      "question_id": "API-07",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Mutations and expensive reads are rate-limited by host identity/peer, always with 429, and rotating the claimed viewer does not reset the bucket",
+      "cases": 8,
+      "observed": {
+        "62 valid host-attested POST /say": {"200": 60, "429": 2, "first_429_index": 61},
+        "62 POST /campaign/control": {"404": 60, "429": 2, "first_429_index": 61, "note": "limiter fires before route work; 404=no campaign in fixture"},
+        "125 GET /state": {"200": 120, "429": 5, "first_429_index": 121},
+        "125 GET /telemetry": {"200": 120, "429": 5, "first_429_index": 121},
+        "61 GET /replay": {"200": 60, "429": 1, "first_429_index": 61},
+        "GET /flamegraph after replay exhaustion": "429",
+        "GET /replay rotated viewer=workerA after ownerA exhaustion": "429 (same peer bucket)",
+        "POST /say rotated viewer=workerA with host=ownerA": "403 unauthenticated (viewer mismatch)",
+        "POST /say rotated viewer without host attestation": "403 unauthenticated",
+        "WS after the HTTP burst": "hello roomA (normal cockpit transport not blocked)"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "Rate identity is _session_from_host_state when the host attested, else the transport peer (request.client.host), never ?viewer=. Under a host-attested owner, 60 valid POST /say succeed and the 61st returns HTTP 429 {ok:false,error:\"rate limit exceeded; slow down\",error_code:\"rate_limited\",http_status:429} (the pre-fix 200+ok:false shape is gone). /campaign/control shares the mutation bucket and 429s at the same index. Reads carry a per-identity bucket plus a per-peer aggregate: 120 GET /state then 429 at 121, same for /telemetry; /replay 60 then 429, and /flamegraph immediately 429 (shared replay bucket). Rotating the claimed viewer to workerA after ownerA's replay budget is spent still returns 429 because the key is the peer, and on mutations a rotated claim without a matching host session is refused 403 before the limiter. The WebSocket still connects after the HTTP burst.",
+        "paths": [
+          "packages/plugin/dashboard/auth.py:887-961 (_peer_host, _rate_identity, _rate_ok_request, _rate_limited)",
+          "packages/plugin/dashboard/auth.py:50-57 (limits: SAY 60, READ 120, READ_PEER 600, REPLAY 60, MUTATION 60/240)",
+          "packages/plugin/dashboard/routes_write.py:45-57,592-601,762-769,911-918 (say/campaign/approvals/fork)",
+          "packages/plugin/dashboard/routes_read.py:255-264,314-323,391-399,1200-1210 (read limiters)"
+        ]
+      },
+      "residual_risks": [
+        "WS and SSE remain exempt by design; an idle cockpit is unaffected but a client can also stream there instead of polling.",
+        "The peer aggregate caps reads at 600/min and mutations at 240/min, so one peer can still spend 4 mutation identities (60 each) before the peer cap; bounded, not unlimited.",
+        "With no host attestation the peer key is request.client.host; behind a reverse proxy without trusted-proxy handling every caller shares one bucket (availability, not bypass).",
+        "Untyped same-peer 404s from /campaign/control still consume mutation budget, so a burst of failing mutations can lock out a legitimate client for the window."
+      ]
+    },
+    {
+      "question_id": "API-08",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "/replay reads one room-scoped board clock: messages cut by board_seq, events ranked per room and bounded by one cutoff_ts, and another room's writes between snapshots do not move the cut",
+      "cases": 12,
+      "observed": {
+        "seq=0": "0 messages, 0 events",
+        "messages by board_seq": {"seq1": [1], "seq2": [1, 2], "seq3": [1, 2, 3]},
+        "room events visible": {"seq1": 1, "seq2": 2, "seq3": 3, "seq4": 4},
+        "cutoff_ts": {"seq1": 1700100010.0, "seq2": 1700100020.0, "seq3": 1700100040.0, "seq4": 1700100055.0},
+        "late rows beyond cutoff": "none (messages or events) at seq 1/2/3/4",
+        "room isolation": "event scopes only roomA:replay1; room-B rows and sentinel never appear",
+        "room-B 6 events + 1 message between snapshots": "seq=2 response byte-identical before/after",
+        "later same-room write (m4 + span at t0+50)": "seq=3 unchanged (3 msgs/3 events); seq=4 admits them",
+        "future-dated room event (t0+999)": "excluded at seq=4",
+        "back-dated event inserted after the cut": "admitted by the ts<=cutoff branch (see residual)"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "Room R was seeded with 5 noise events in room B first, then three room-R span events interleaved with three messages (board_seq 1..3 at t0+10/20/40), facts at t0+5/15/25 and a git artifact at t0+6. GET /replay at seq=1/2/3 now returns the room's own events (1/2/3) alongside the messages (1/2/3) - the original defect returned 0 events at seq 1..3 while returning the messages. Every returned message and event is at or before the single cutoff_ts reported in the body; nothing later leaks in. After room B appended 6 more events and one message between two snapshots, the seq=2 snapshot was byte-identical (same messages, same events, same cutoff) - the cut no longer tracks the DB-global events.seq. A later same-room write is excluded from seq=3 and admitted at seq=4; an event with a future ts is excluded from a cut that precedes it in room order.",
+        "paths": [
+          "packages/plugin/_bus/replay.py:40-52 (room_event_rows / room_seq)",
+          "packages/plugin/_bus/replay.py:62-155 (replay_state_at_seq: board_seq cut, cutoff_ts, event filter)",
+          "packages/plugin/dashboard/routes_read.py:530-589 (replay_endpoint uses replay_state_at_seq)",
+          "packages/plugin/_bus/scope_ops.py:412-470 (fork consumes the same cutoff)"
+        ]
+      },
+      "residual_risks": [
+        "Events are admitted by 'room_seq <= seq OR ts <= cutoff_ts'. A back-dated event inserted after the snapshot is admitted by the ts branch even though it postdates the cut in room order; only affects rows with non-monotonic timestamps (my probe inserted one at t0+1 after message 3 and it appeared at seq=4).",
+        "room_event_rows loads every event of the room (all columns, ordered by seq) and ranks in Python on each replay; cost grows with the room's event history (no LIMIT/window).",
+        "Event rows expose an extra room_seq key (the filter strips '_room_seq', not 'room_seq') and event_boundary_seq is the DB-global seq of the last included event, which can confuse a client that assumes it is room-scoped.",
+        "Message admission still falls back to messages.id when board_seq is 0 (legacy rows), mixing clocks for pre-migration history."
+      ]
+    }
+  ],
+  "summary": "API-02 PASS (HTTP contract): unknown/foreign scope ids are 404 scope_not_found on /state,/telemetry,/brief,/replay,/flamegraph and foreign swarm refs are 403 forbidden, with no root fallback and no cross-room data; residual: the WS ?scope_id path still silently renders root. API-03 PASS: null/file/app/tauri/capacitor origins close 1008 without host attestation, forged session headers bind nothing, host-attested sockets bind the host session on opaque origins, and a claimed-viewer/host-session mismatch errors then closes 1008. API-06 FAIL (partial): 400/403/404/409/429 are typed on the hardened routes, but /artifact and /attachment still return HTTP 200 untyped, 405 is FastAPI-default, and an oversized /replay seq returns HTTP 200 with a body claiming http_status 500; redaction holds. API-07 PASS: 60 then 429 on mutations, 120 then 429 on /state and /telemetry, 60 then 429 on /replay and /flamegraph, keyed by host identity/peer so viewer rotation stays 429. API-08 PASS: messages cut by board_seq, events ranked per room and bounded by one cutoff_ts, seq=2 snapshot byte-identical after another room writes; residual: back-dated-timestamp events can enter via the ts branch and the room event history is scanned in full per replay. Net: 4 of 5 verified findings are fixed on 6614c3a; API-06 remains incomplete."
+}

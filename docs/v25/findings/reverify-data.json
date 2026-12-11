@@ -1,0 +1,211 @@
+{
+  "status": "verified_with_residuals",
+  "verifier_path": "docs/v25/findings/reverify-data.json",
+  "audit_id": "v25-2026-12-11",
+  "verifier": "independent read-only reverify (DATA)",
+  "commit_under_test": "6614c3a",
+  "workspace_head": "15c4396 (diff 6614c3a..HEAD is docs/v25/audit-ledger.md only; packages/ identical)",
+  "method": "Own probes, not the fix agent's tests. Every scenario ran in a fresh temp directory with its own SQLite file and HERMES_HOME; the repo's swarm_bus.db was never opened. Tampering was done through separate sqlite3 connections and raw SQL, the way any local agent process could. Python: C:/tmp/venv-swarm/Scripts/python.exe (3.11.15), PYTHONPATH=packages. Fix-agent tests (16) were run once as an informational cross-check only and are not the basis of any verdict.",
+  "results": [
+    {
+      "question_id": "DATA-07",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Audit chain truncation, truncate-then-append, middle rewrite, anchor loss and restart all fail closed; the warm incremental verifier no longer hides a rewrite",
+      "checks": [
+        {
+          "id": "D07-1",
+          "claim": "Clean 6-row chain verifies green and seeds an anchor + JSONL receipt",
+          "observed": "full verify {verified:true, entries:6, anchored:true, anomalies:[]}; incremental {verified:true, entries:6}; audit_receipts.jsonl exists with 6 lines; anchor {chain_count:6, head_seq:6, head_hash:a743b9e7..., generation:1}; verify on a mode=ro connection also true",
+          "pass": true
+        },
+        {
+          "id": "D07-2",
+          "claim": "Tail truncation fails closed in both verifiers",
+          "observed": "DELETE seq>4 -> full {verified:false, entries:4, error_code:audit_chain_tampered, anomalies:[chain_truncated, chain_head_seq_mismatch, chain_head_hash_mismatch, receipt_mismatch_seq_5, receipt_mismatch_seq_6]}; incremental {verified:false, error_code:audit_chain_tampered}",
+          "pass": true
+        },
+        {
+          "id": "D07-3",
+          "claim": "Truncate-then-append cannot be re-anchored and stays red",
+          "observed": "bus.audit_append after truncation -> {ok:false, error_code:audit_chain_tampered, anomalies:[chain_truncated, chain_head_seq_mismatch, chain_head_hash_mismatch]}; raw-SQL forged append linking to the surviving head -> seqs [1,2,3,4,7], full {verified:false, anomalies:[seq_gap_4_7, chain_truncated, ...], error_code:audit_chain_tampered}, incremental false; a fully re-linked 5-row chain (seq explicitly 5, hashes recomputed) also false via chain_truncated/head mismatch",
+          "pass": true
+        },
+        {
+          "id": "D07-4",
+          "claim": "Middle-row rewrite is detected by the full verifier and by a warm incremental verifier",
+          "observed": "prime incremental (true,6) -> separate-connection UPDATE reason WHERE seq=3 -> warm incremental {verified:false, anomalies:[hash_mismatch_seq_3], error_code:audit_chain_tampered}; full {verified:false, broken_seq:3}. A stronger attacker rewrite that recomputes entry_hash/prev_hash for seq 3..6 (internally valid chain, same count) -> full false [chain_head_hash_mismatch, receipt_mismatch_seq_3..6]; warm incremental false [chain_head_hash_mismatch]",
+          "pass": true
+        },
+        {
+          "id": "D07-5",
+          "claim": "The warm cache is invalidated even when the tamper commits on the board's own connection",
+          "observed": "same-connection UPDATE + commit -> incremental {verified:false, anomalies:[hash_mismatch_seq_3]}; the dedicated read-only data_version witness sees the commit",
+          "pass": true
+        },
+        {
+          "id": "D07-6",
+          "claim": "Anchor row deletion (and anchor table drop) fails closed with audit_anchor_missing",
+          "observed": "DELETE FROM audit_chain_anchor -> full {verified:false, error_code:audit_anchor_missing, anchored:false}; incremental {verified:false, error_code:audit_anchor_missing}; DROP TABLE -> same in both",
+          "pass": true
+        },
+        {
+          "id": "D07-7",
+          "claim": "Receipt fallback is wired in production and catches what the anchor cannot",
+          "observed": "auto receipt derived beside the DB (audit_receipts.jsonl) and passed implicitly by audit_verify; with the anchor deleted + receipt present + tail truncation -> full false, anomalies [audit_anchor_missing, receipt_mismatch_seq_5, receipt_mismatch_seq_6]; with the anchor intact and the receipt deleted -> still false via [chain_truncated, chain_head_seq_mismatch, chain_head_hash_mismatch]",
+          "pass": true
+        },
+        {
+          "id": "D07-8",
+          "claim": "Verdicts survive a process restart",
+          "observed": "tamper -> close pooled conn -> bus.connect -> full {verified:false, error_code:audit_chain_tampered, anomalies:[chain_truncated, ...]} and incremental false; clean 4-row chain reopened -> full true, incremental true",
+          "pass": true
+        },
+        {
+          "id": "D07-9",
+          "claim": "The production read paths never report green on a tampered chain",
+          "observed": "audit_verify_endpoint (auth seam stubbed to a room ctx) on UPDATE reason seq=3 -> {ok:true, verified:false, entries:6, anomalies:[hash_mismatch_seq_3]}; /state audit_chain_status -> {verified:false, entries:6, anomalies:[hash_mismatch_seq_3], error_code:audit_chain_tampered}",
+          "pass": true
+        },
+        {
+          "id": "D07-10",
+          "claim": "The operational re-anchor escape hatch refuses a hash-broken chain",
+          "observed": "bus.audit_chain_reanchor -> {ok:false, error_code:audit_chain_tampered, anomalies:[hash_mismatch_seq_3], broken_seq:3}; on a chain that is only missing its anchor it re-seeds and verifies true (intended)",
+          "pass": true
+        }
+      ],
+      "commands": [
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/probe07.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/probe07b.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg2.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg3.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg4.py",
+        "cd C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native && C:/tmp/venv-swarm/Scripts/python.exe -m pytest packages/plugin/tests/test_v25_data_integrity.py packages/plugin/tests/test_v25_sidecar_shards.py -q --tb=short   # informational: 16 passed in 1.36s"
+      ],
+      "paths": [
+        "packages/plugin/_bus/audit_anchor.py:99-253 (anchor table, live state, anomaly compare, upsert)",
+        "packages/plugin/_bus/governance.py:346-479 (append validates pre-state in BEGIN IMMEDIATE and re-anchors in the same tx)",
+        "packages/plugin/_bus/governance.py:574-633 (audit_verify: hash scan + anchor + auto receipt)",
+        "packages/plugin/_board/watermarks.py:396-689 (incremental: anchor columns + data_version witness + delta/full scan)",
+        "packages/plugin/dashboard/routes_read.py:479-527 (/audit/verify calls audit_verify(conn, scope_id=None) with the auto receipt)"
+      ],
+      "residual_risks": [
+        {
+          "id": "R1",
+          "severity": "medium",
+          "detail": "A full wipe that also removes the anchor row makes the warm verifier green: DELETE FROM audit_chain; DELETE FROM audit_chain_anchor; -> incremental returns {verified:true, entries:0, anomalies:[]} because the total_count==0 branch is taken after anchor_anomalies(anchor=None, count=0) returns []. The full verifier still returns false (receipt_mismatch_seq_1..6) only because audit_receipts.jsonl exists. So /state (badge source = incremental) and /audit/verify disagree after this tamper.",
+          "evidence": "dbg3.py: wipe_rows_anchor_receipt_present {verified:false, error_code:audit_anchor_missing, anomalies:[receipt_mismatch_seq_1..6]} vs wipe_rows_anchor_receipt_present_inc {verified:true, entries:0, anomalies:[]}"
+        },
+        {
+          "id": "R2",
+          "severity": "medium",
+          "detail": "The in-file anchor is defeatable by an attacker who also deletes the adjacent receipt file: truncate to 4 rows + delete audit_chain_anchor + delete audit_receipts.jsonl + reset sqlite_sequence to 4 + one public audit_append -> the append trust-on-first-use seeds a new anchor (chain_count 5) and audit_verify returns verified=true. Same class: rewriting the anchor row to match a truncated chain and deleting the receipt also verifies green ({verified:true, entries:4}). This is the documented 'anchor deletion is not defended in-file' boundary, but the second anchor is a same-user writable file, so a local agent process can remove both; the guarantee holds only against SQL/DB-only tampering.",
+          "evidence": "dbg2.py (verified:true, entries:5 after re-anchor) and dbg3.py anchor_rewritten_no_receipt {verified:true, entries:4}"
+        },
+        {
+          "id": "R3",
+          "severity": "low",
+          "detail": "A fully emptied chain with the anchor still present is treated as a legitimate generation restart: the next audit_append is accepted with reset=true (generation bumps, receipt is archived, not deleted) and the chain then verifies green. The only in-DB signal is audit_chain_anchor.generation/reset_count; nothing in /state surfaces either.",
+          "evidence": "dbg3.py wipe_rows_anchor_intact -> full false (chain_truncated), wipe_append_refused {ok:true, anchor_reset:true path}, after_wipe_append {verified:true, entries:1}; audit_anchor.py:23-28 documents this escape"
+        },
+        {
+          "id": "R4",
+          "severity": "low",
+          "detail": "Upgrade path: an existing install whose audit_chain predates the anchor has no anchor row and no receipt, so audit_verify/incremental report verified=false (audit_anchor_missing, fail-closed) until the next audit_append trust-on-first-use seeds it. There is no startup/migration seeding call. Expect a first-boot red badge after upgrade that self-heals on the first append.",
+          "evidence": "S7 anchor_table_dropped {verified:false, error_code:audit_anchor_missing}; S8 append after anchor loss {ok:true} then anchored"
+        },
+        {
+          "id": "R5",
+          "severity": "low",
+          "detail": "The /audit/verify HTTP response drops error_code and anchored; it returns only ok/root_swarm_id/verified/entries/anomalies (routes_read.py:509-515). Fail-closed is preserved (verified:false), but the typed audit_chain_tampered / audit_anchor_missing code never reaches the dashboard JSON; /state does carry it.",
+          "evidence": "dbg4.py endpoint_tampered {verified:false, entries:6, anomalies:[hash_mismatch_seq_3]} (no error_code key)"
+        }
+      ],
+      "notes": "The fix does what the finding asked for: the anchor is validated before insert and rewritten inside the same BEGIN IMMEDIATE, verify compares live (count, head_seq, head_hash) against it on every call, a non-empty unanchored chain fails closed, the receipt path is production-defaulted, and the warm cache keys on a data_version witness so out-of-band rewrites invalidate it. Every enumerated DATA-07 scenario failed closed. The residuals are all in the 'attacker can also delete the out-of-band anchor' class, except R1, which is a real warm-verifier green on a total wipe."
+    },
+    {
+      "question_id": "DATA-06",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The legacy live_state.json is PID-fenced and room-filtered, a same-room live writer still merges, and the sharded path still works",
+      "checks": [
+        {
+          "id": "D06-1",
+          "claim": "A dead writer's legacy mirror is fenced",
+          "observed": "legacy pid = exited child, fresh updated_ts, room-B payload -> read_live_state_union(bus_dir, root_swarm_id='sw-room-a') returns None; read_live_state_sidecar(root_swarm_id=A, require_alive=True) returns None; with a live shard present the same legacy is {legacy_status:'dead_pid', legacy_fenced:true, legacy_pid:0} and contributes no session/cost",
+          "pass": true
+        },
+        {
+          "id": "D06-2",
+          "claim": "A foreign-room legacy mirror contributes no foreign telemetry or session",
+          "observed": "live pid, top-level root_swarm_id='sw-room-b', scopes {sw-room-a:1.0, sw-room-b:99.0}, sessions {sess_foreign:77.0} -> union(room A) telemetry.scopes {sw-room-a:1.0} only, sessions {}, active_turns only the labelled room-A session; a purely room-B payload -> union(room A) {turns:[], activity:[], scopes:[], sessions:[]}; read_live_state_sidecar rejects the declared-foreign file outright (None)",
+          "pass": true
+        },
+        {
+          "id": "D06-3",
+          "claim": "A same-room live writer still appears",
+          "observed": "live pid, root_swarm_id=A, telemetry {A:0.5}, one A-labelled turn -> union(room A) {legacy_status:'merged', legacy_pid:<live ppid>, active_turns:['sess_a'], activity:['sess_a'], telemetry_scopes:{sw-room-a:0.5}, telemetry_sessions:['sess_a']}; read_live_state_sidecar returns the filtered payload with pid/turns/telemetry",
+          "pass": true
+        },
+        {
+          "id": "D06-4",
+          "claim": "The sharded path is unaffected and applies the same fences",
+          "observed": "shards: live child pid room A (0.25), live ppid room B (99.0), dead pid room A (42.0) -> union(room A) writers=[child, live], shard_count=2, active_turns ['sess_shard_a'], telemetry_scopes {sw-room-a:0.25}; the B shard and the dead shard are absent. union() without a room sees both live shards incl. sw-room-b 99.0 (expected unfiltered call). shards + dead legacy together: shards intact, legacy dead_pid fenced",
+          "pass": true
+        },
+        {
+          "id": "D06-5",
+          "claim": "telemetry_shared's cross-process reader applies the room and liveness fence",
+          "observed": "_read_cross_process_sidecar(db, pid, 'sw-room-a') on a room-B legacy -> telemetry_scopes {sw-room-a:1.0} only, no sw-room-b/foreign session; the same call with root_swarm_id='' returns sw-room-b 99.0 and sess_foreign (unfiltered by design for that call shape); the legacy fallback now calls read_live_state_sidecar(root_swarm_id=..., require_alive=True) and returns None on a TypeError instead of merging raw",
+          "pass": true
+        },
+        {
+          "id": "D06-6",
+          "claim": "The real board payload for the room renders no foreign room number",
+          "observed": "room-A DB with a roster row owned by a live foreign pid (forces the sidecar path), in-process LIVE_TELEMETRY cleared, legacy mirror declared room B with scopes {A:0.5, B:99.0, cs_foreign:77.0} and turns/activity for both A's worker and cs_foreign -> state_payload(room A) contains none of 'sw-room-b', '99.0', 'cs_foreign', '77.0'; the room-A worker still gets live_activity {kind:'working', tool:'pytest'} from the mirror",
+          "pass": true
+        },
+        {
+          "id": "D06-7",
+          "claim": "Negative controls still reject corrupt and stale mirrors",
+          "observed": "corrupt JSON ('{not json') -> union None; updated_ts 120 s old -> union None",
+          "pass": true
+        }
+      ],
+      "commands": [
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/probe06.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg5.py"
+      ],
+      "paths": [
+        "packages/plugin/_hub/sidecar.py:394-473 (read_live_state_sidecar: declared room + liveness + payload filter)",
+        "packages/plugin/_hub/sidecar.py:585-657 (_merge_telemetry room proof, _telemetry_entry_in_room)",
+        "packages/plugin/_hub/sidecar.py:660-786 (read_live_state_union: dead-pid fence + legacy_status/legacy_fenced)",
+        "packages/plugin/_board/telemetry_shared.py:672-722 (_read_cross_process_sidecar passes root_swarm_id; legacy fallback requires room + alive pid)",
+        "packages/plugin/_board/base_slices.py:202 (call site still omits root_swarm_id)",
+        "packages/plugin/_board/telemetry_shared.py:409-489 (consumers only fold live scopes for the room's scope ids)"
+      ],
+      "residual_risks": [
+        {
+          "id": "R1",
+          "severity": "medium",
+          "detail": "The finding's explicit fix item 'pass root_swarm_id from base_slices.py:202' is NOT implemented: the call is still _read_cross_process_sidecar(db_key, cur_pid), so the /state sidecar fallback merges the legacy mirror with room='' and the union-level room filter is inactive on the main board path. Measured today: no foreign number reaches the payload because collect_room_telemetry only folds live scopes into the room's own scope ids and only maps live sessions that are already in the roster, but the fence is being enforced by the consumers, not by the reader the finding called out. One consumer change away from the original latent leak.",
+          "evidence": "probe06 D5_base_slices_call_src: \"sidecar_data = _read_cross_process_sidecar(db_key, cur_pid) if has_foreign_active_pid else None\"; D6_markers all false"
+        },
+        {
+          "id": "R2",
+          "severity": "low",
+          "detail": "read_live_state_union never inspects the payload's top-level root_swarm_id (read_live_state_sidecar does). A live mirror declaring room B is still admitted as a source for room A when any bucket is keyed to room A, and entries with no root_swarm_id at all (active_turns/activity) are merged into every room. A purely unfiltered payload therefore still surfaces its unlabelled sessions in another room's activity feed; telemetry buckets without proof are dropped.",
+          "evidence": "dbg5.py unlabelled_foreign_room_a -> turns/activity ['sess_unlabelled'] while scopes []; probe06 D2 active_turns ['sess_unlabelled'] with top-level root_swarm_id='sw-room-b'"
+        },
+        {
+          "id": "R3",
+          "severity": "low",
+          "detail": "A live foreign-room writer is still reported as legacy_status='merged' with its legacy_pid in the room-A union even when every bucket is filtered out. The data is fenced; the source is not, so a consumer that trusts legacy_pid/legacy_status sees another room's live writer.",
+          "evidence": "dbg5.py pure_foreign_room_a {legacy_pid: <ppid>, legacy_status: 'merged', turns:[], scopes:[]}"
+        }
+      ],
+      "notes": "The advertised DATA-06 contract now holds for the data that matters: a dead writer's mirror is never merged or reported, foreign-room telemetry keys and labelled foreign sessions are dropped by read_live_state_union, read_live_state_sidecar rejects a declared-foreign file, the same-room live mirror still merges, and the sharded path is untouched and room-filtered. What did not land is the base_slices room argument; the /state path is protected by downstream key filtering rather than by the reader."
+    }
+  ],
+  "summary": "Both findings verified PASS on 6614c3a (workspace HEAD 15c4396; packages/ identical, only docs/v25/audit-ledger.md differs). DATA-07: clean chain green (6 rows, anchor + 6-line receipt); tail truncation, truncate-then-append (public append refused with audit_chain_tampered, raw and fully re-linked forgeries red), middle rewrite including a fully rehashed one, anchor row/table deletion (audit_anchor_missing), receipt fallback, restart, and the /audit/verify + /state surfaces all fail closed; the warm incremental verifier now sees out-of-band rewrites via the data_version witness. DATA-06: dead-PID mirrors are fenced (union None / legacy_status dead_pid, legacy_pid 0), foreign-room telemetry and labelled sessions are dropped while a same-room live mirror still merges, the sharded path is unaffected, and a real room-A /state payload contains none of the foreign markers. Residuals, all documented in the file: DATA-07 R1 a total chain wipe plus anchor-row deletion still makes the incremental (badge) verifier green while full verify stays red on the receipt; R2 anchor+receipt deletion lets one append trust-on-first-use re-anchor and verify green; R3 an anchor rewrite plus receipt deletion also verifies green; R4 upgraded installs show audit_anchor_missing until the first append; R5 /audit/verify omits error_code. DATA-06 R1 base_slices.py:202 still omits root_swarm_id (finding's fix item unimplemented; currently masked by consumer key-filtering); R2 the union ignores the payload's declared top-level room and admits unlabelled sessions; R3 a live foreign writer is still surfaced as legacy_status merged. No repo DB, no installed plugin, no git write and no model call was touched; the only file written is this one."
+}

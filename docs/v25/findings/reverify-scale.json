@@ -1,0 +1,221 @@
+{
+  "status": "verified_with_residuals",
+  "verifier_path": "docs/v25/findings/reverify-scale.json",
+  "audit_id": "v25-2026-12-11",
+  "verifier": "independent read-only reverify (SCALE)",
+  "commit_under_test": "6614c3a",
+  "workspace_head": "15c4396 (differing paths vs 6614c3a: docs/v25/audit-ledger.md only; packages/ identical)",
+  "host": {
+    "os": "Windows 11",
+    "cpu_logical": 32,
+    "python": "3.11.15 (C:/tmp/venv-swarm/Scripts/python.exe)",
+    "sqlite": "3.53.1"
+  },
+  "method": "Own probes, not the fix agent's tests. Every scenario used a fresh temp HERMES_HOME + temp SQLite file under C:/tmp/reverify_scale; the repo's swarm_bus.db was never opened. Clock steps were simulated with process-local patches of time.time (wall) and time.monotonic (elapsed), so the real claim_upsert / sweep_expired_claims / watchdog.run_once / maybe_passive_wal_checkpoint code paths executed unmodified. Fairness and budget probes used 50/100/200 real threads and 50/300 real scopes. The fix-agent test file was run once for information only (11 passed, 1.01s) and is not the basis of any verdict.",
+  "results": [
+    {
+      "question_id": "SCALE-04",
+      "verdict": "PASS_WITH_RESIDUALS",
+      "severity": "P1",
+      "title": "A wall-clock step no longer mass-expires live leases, no longer lets a second holder take the path, and no longer silences zombie recovery",
+      "checks": [
+        {
+          "id": "S04-1",
+          "claim": "A +1801s step against a live 1800s lease must not release or steal it",
+          "observed": "grant ok lease_gen=1 expires=now+1800; wall +1801s, elapsed monotonic ~0 -> sweep_expired_claims released 0, row holder='a', lease_gen still 1, deadline republished 1800.0s ahead of the stepped clock; competing claim_upsert by 'b' -> ok:false held_by:'a'",
+          "pass": true
+        },
+        {
+          "id": "S04-2",
+          "claim": "After the step the lease must still expire on true elapsed time",
+          "observed": "alive at 1799s elapsed (released 0, holder 'a'); released 1 at 1802s elapsed, holder cleared, 'b' then acquires ok:true",
+          "pass": true
+        },
+        {
+          "id": "S04-3",
+          "claim": "A -3600s step must not release or steal a live 1800s lease",
+          "observed": "sweep released 0, holder 'a2', lease_gen 1, deadline 5400.0s ahead of the stepped clock; competing claim by 'b2' -> ok:false held_by:'a2'",
+          "pass": true
+        },
+        {
+          "id": "S04-4",
+          "claim": "A lease stamped absurdly far in the future is treated as stale",
+          "observed": "row expires_ts = now + MAX_CLAIM_TTL(14400) + CLOCK_SKEW_MAX_S(300) + 600 -> sweep released 1, holder '', lease_gen 2 (horizon 14700s)",
+          "pass": true
+        },
+        {
+          "id": "S04-5",
+          "claim": "Future-dated heartbeat stamps are stale, so a hung-but-alive member is still recovered",
+          "observed": "roster last_seen=now+600, owner_pid=os.getpid(), boot epoch current -> run_once(now=now) recovered it (state active->waiting) at once, not after +600s; a genuinely stale member (last_seen now-3600, alive pid) also recovered; a fresh member (now-5) untouched",
+          "pass": true
+        },
+        {
+          "id": "S04-6",
+          "claim": "On the live daemon path (monotonic heartbeat anchoring) a forward step must not zombify a live member",
+          "observed": "anchor pass at age 5s, wall +600s with monotonic elapsed ~0 -> member stayed 'active'",
+          "pass": true
+        },
+        {
+          "id": "S04-7",
+          "claim": "On the live daemon path a truly hung member is still recovered",
+          "observed": "last_seen now-400 (alive pid, current boot) -> state active->waiting while the fresh peer (now-5) stayed active",
+          "pass": true
+        }
+      ],
+      "notes": "Lease liveness now has two clocks: wall for candidacy/cross-process visibility, monotonic projection for the decision (claims.py:286-357, _lease_ref/_projected_wall at 46-80) and a bounded-skew horizon for absurd stamps. Heartbeat ages use monotonic anchors on the daemon path and a future-stamp-is-stale rule on injected clocks (state.py:119-173, sweep.py:80-136)."
+    },
+    {
+      "question_id": "SCALE-04/WAL-throttle",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "The WAL checkpoint throttle still runs on the wall clock: a backward step still reports 'throttled'",
+      "checks": [
+        {
+          "id": "S04-8",
+          "claim": "A decreasing 'now' must not be read as 'checked recently'",
+          "observed": "maybe_passive_wal_checkpoint(now=1000, force=True) -> checkpointed true; then now=900 -> checkpointed false reason='throttled'; then now=1061 -> checkpointed true. retention.py:32-44 still computes eff_now from the caller's wall value and stores it in _LAST_WAL_CHECK_TS; the file is unchanged since 8eec919 and no test covers it",
+          "pass": false
+        }
+      ],
+      "notes": "Impact is bounded: SQLite's 1000-page autocheckpoint still cap the WAL (4.1KB-4.4MB measured in these runs), so the un-throttled 16MiB passive checkpoint is a maintenance optimization, not the WAL size bound. A backward step of N seconds suppresses it for N seconds. This is the one SCALE-04 sub-claim that is not fixed."
+    },
+    {
+      "question_id": "RV03-01/fair-write-admission",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Per-database admission gate removes the busy-retry lottery: 100 and 200 mixed writers finish with sub-second tails, zero errors and gapless board_seq",
+      "checks": [
+        {
+          "id": "W-1",
+          "claim": "N=50 mixed writers",
+          "observed": "300 ops / 0.30s = 989 ops/s; p50 32.5ms p95 38.4ms max 43.9ms; 0 errors; 0 outer backoff calls; max_inflight 50; 50/50 steps claimed dup 0; board_seq unique+contiguous 1..300; no deadlock (50/50 joined, timeout 300s)",
+          "pass": true
+        },
+        {
+          "id": "W-2",
+          "claim": "N=100 mixed writers (review budget: p95 <= 120ms)",
+          "observed": "600 ops / 0.69s = 873.6 ops/s; p50 71.3ms p95 101.4ms p99 102.9ms max 103.0ms; 0 errors; 0/701 BEGIN IMMEDIATE calls exceeded 8ms (no inner busy retry); board_seq 1..400; 100 in flight; 100/100 steps dup 0",
+          "pass": true
+        },
+        {
+          "id": "W-3",
+          "claim": "N=200 mixed writers",
+          "observed": "1200 ops / 1.73s = 694.5 ops/s; p50 183.4ms p95 343.9ms p99 368.1ms max 513.6ms; 0 errors; 0 outer backoff calls; 1/1401 BEGIN IMMEDIATE calls >8ms (0.07% inner retries); board_seq unique+contiguous 1..600; max_inflight 200; 200/200 steps claimed dup 0; no deadlock. Audit baseline at the same shape was 135.3 ops/s, p95 4350ms, max 8384ms",
+          "pass": true
+        },
+        {
+          "id": "W-4",
+          "claim": "No arbitrary role or worker cap",
+          "observed": "limits() = children_max 0, workers_max 0, spawn_depth 0, tree_cap 0, member_cap 0 (0 = unlimited, source 'probe'); 200 members live with tree_cap 0 and budget unlimited:true; observed max_inflight 200. The only admission control in the path is the per-database RLock",
+          "pass": true
+        },
+        {
+          "id": "W-5",
+          "claim": "Cross-process writers (gate is process-local) still make progress",
+          "observed": "4 OS processes x 100 posts on one family DB: 400 posts / 0.35s = 1156 ops/s, 0 errors, per-op p50 0.38-0.42ms, worst op 62.6ms, board_seq contiguous 1..400",
+          "pass": true
+        }
+      ],
+      "notes": "Single-thread post service time is p50 0.39-0.49ms. p50 at N=200 (183ms) is queue time (1200 ops x ~0.4ms of service, all 200 threads arriving at once), not a lottery: p99/p50 = 2.0 and max is 514ms. The gate is a re-entrant lock keyed by database path, not a strict FIFO, so fairness is 'bounded tail' rather than provable arrival order."
+    },
+    {
+      "question_id": "SCALE-02-residual/claim-fairness",
+      "verdict": "PASS_WITH_RESIDUALS",
+      "severity": "P2",
+      "title": "A competing holder can no longer be starved of every path, renewals and solo holders are unaffected, and there is no total worker cap",
+      "checks": [
+        {
+          "id": "F-1",
+          "claim": "A solo holder is not capped",
+          "observed": "300/300 distinct paths acquired while no other holder exists (CLAIM_FAIR_SHARE 0.5, CLAIM_FAIR_FLOOR 32)",
+          "pass": true
+        },
+        {
+          "id": "F-2",
+          "claim": "One holder cannot keep taking every path once a rival is live",
+          "observed": "after rival took 60 live paths, solo's 301st distinct path -> ok:false error_code='claim_quota', held 300, quota 181, group_live 360; rival itself got 60/60 before that",
+          "pass": true
+        },
+        {
+          "id": "F-3",
+          "claim": "Renewals of already-held paths are unaffected by the quota",
+          "observed": "renew of an existing path while over quota -> ok:true lease_gen 1",
+          "pass": true
+        },
+        {
+          "id": "F-4",
+          "claim": "The ceiling follows the group, so releasing restores acquisition",
+          "observed": "after releasing 250 paths (solo held 51), a new path was accepted (group_live 232, quota 117 at that point)",
+          "pass": true
+        },
+        {
+          "id": "F-5",
+          "claim": "No total worker cap",
+          "observed": "120 distinct holders each acquired one path -> 120/120 ok; 231 claim rows total = 51 solo + 60 rival + 120 wide",
+          "pass": true
+        }
+      ],
+      "notes": "The quota is prospective, not retroactive: a holder that already accumulated leases before competition keeps them until TTL or release (the 300-path hog was blocked from growing, not shrunk), and the floor of 32 means any holder above 32 leases is blocked from new acquisitions as soon as any other holder is live."
+    },
+    {
+      "question_id": "RV03-06/sweep-budget-and-cursor",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The sweep is time-bounded with a resume cursor that visits every open scope exactly once, with guaranteed progress",
+      "checks": [
+        {
+          "id": "B-1",
+          "claim": "Default budget fits inside one poll interval",
+          "observed": "sweep_budget_s() 6.0s vs POLL_DEFAULT_S 10.0s",
+          "pass": true
+        },
+        {
+          "id": "B-2",
+          "claim": "A full pass over 300 open scopes stays far inside the budget",
+          "observed": "300 scopes (depth 0-3), 1 hung member each: default-budget pass 0.291s, 300 actions, 300/300 recovered, truncated false",
+          "pass": true
+        },
+        {
+          "id": "B-3",
+          "claim": "A tiny budget truncates, resumes from the cursor, and still covers every scope exactly once",
+          "observed": "budget 0.02s -> 4 passes visiting 60, 84, 73, 83 (total 300); no pass visited 0; pass wall 0.022-0.031s; recovered 300/300 with no scope visited twice; cursor advanced through (depth, created_ts, scope_id) and was cleared on the final pass",
+          "pass": true
+        },
+        {
+          "id": "B-4",
+          "claim": "Progress continues in the next cycle after the cursor clears",
+          "observed": "second cycle first pass visited 49 and truncated true (not zero)",
+          "pass": true
+        }
+      ],
+      "notes": "The budget is checked between scopes, so a pass can overshoot by one scope + the bounded retention pass (31ms against a 20ms budget measured); acceptable vs the 10s poll."
+    },
+    {
+      "question_id": "SCALE-08/50-partitions",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "50 partitions with hung-but-alive members are all recovered in one sweep, at linear cost",
+      "checks": [
+        {
+          "id": "P-1",
+          "claim": "Every partition is visited and recovered",
+          "observed": "50 partitions, each 1 member with owner_pid=os.getpid(), current boot epoch and last_seen=now-3600 (so recovery depends on the age rule, not a dead pid): cold sweep 0.694s / 50 actions, warm sweep 0.226s / 0 actions, 50/50 members state='waiting'",
+          "pass": true
+        }
+      ],
+      "notes": "Matches the audit's 0.86s cold / 0.19-0.22s warm shape. The budget is per partition, not global: 50 x up to 6s is theoretically 300s, so a host with thousands of partitions can still exceed one poll (measured cost is ~4ms/partition warm and ~14ms/partition cold)."
+    }
+  ],
+  "residual_risks": [
+    "WAL checkpoint throttle is still wall-clock driven (retention.py:32-44): a backward step of N seconds suppresses the 16MiB passive checkpoint for N seconds. Bounded by SQLite's 1000-page autocheckpoint (the -wal file was 4.1KB at the end of these runs; the prior audit measured 4.4MB under a 4k-message burst).",
+    "A backward step inflates lease retention by exactly the step size: an 1800s lease granted just before a -3600s step was released only after 5401s of true elapsed time (3601s extra). Safety holds (never stealable); availability of the path is the cost.",
+    "Steps smaller than CLOCK_SKEW_MAX_S (300s) are still trusted: a +250s step can expire leases that had <250s left, and a -250s step extends them by 250s. Bounded by the skew window, self-corrected by _sync_projection once the gap exceeds it.",
+    "A forward step that is honoured rewrites expires_ts for every live lease in the scope inside one sweep transaction (one UPDATE per row); not measured at thousands of live claims.",
+    "The admission gate is per process, not per host: desktop, gateway and any second process on one HERMES_HOME still fall back to SQLite's busy handler with busy_timeout=15000 and the 8s retry budget. 4 processes x 100 posts was clean, but a single slow writer can still hold peers for up to the 8s budget.",
+    "p50 latency at high N is queue time, not service time (N=200: p50 183ms vs 0.4ms single-thread). At 200 writers p95 is 344ms, above the review's 100-worker p95 budget of 120ms; the 100-worker run met it (101ms).",
+    "The claim fair-share gate is prospective and per claim group: an existing hog keeps its leases until TTL/release, and a holder above the 32-path floor is frozen out of new paths as soon as any competitor is live.",
+    "Sweep budget is applied per partition with no cross-partition deadline; at thousands of partitions one tick can exceed POLL_DEFAULT_S. 50 partitions measured 0.694s cold / 0.226s warm.",
+    "The watchdog 'future timestamp is stale' rule is only exercised on an explicitly injected clock or via the monotonic anchor; a first observation of a member after a large forward step (no prior anchor) still computes a stale age and can recover it as a zombie once. Not reproducible in these probes."
+  ],
+  "summary": "SCALE-04 is fixed for the safety-critical behaviour and the scale residuals are substantially resolved on 6614c3a. Measured independently: a +1801s wall step against a live 1800s lease released nothing, kept lease_gen, refused the competing holder, and the lease still expired after 1802s of true elapsed time; a -3600s step also refused the competitor. Future stamps are stale (lease expires_ts beyond MAX_TTL+skew reaped; last_seen=now+600 with an alive pid recovered as a zombie at once), and the live daemon path kept a live member active through a +600s step while still recovering a genuinely hung member. One sub-claim fails: maybe_passive_wal_checkpoint is still wall-clock throttled (t=1000 force, t=900 -> 'throttled'). Fair write admission passes at 50/100/200 mixed writers: 989/874/695 ops/s, p95 38/101/344ms, max 43.9/103.0/513.6ms, zero errors, zero outer backoff, at most 1/1401 inner busy retries, board_seq unique and gapless 1..N, 200 in flight, no deadlock, no role or tree cap (limits 0=unlimited). Claim fairness blocks a 300-path hog's next acquisition with error_code claim_quota (held 300, quota 181) while renewals, solo holders and 120 distinct holders are unaffected (no total worker cap). The sweep budget (6.0s < 10s poll) truncates and resumes over 300 scopes in 4 passes visiting 60/84/73/83 with zero skipped scopes, and 50 partitions with hung-but-alive members are all recovered in one 0.694s cold / 0.226s warm sweep. Residual risks: WAL throttle on wall clock, backward steps extending lease retention by the step size (measured +3601s), sub-300s steps still trusted, process-local admission gate, and per-partition sweep budget."
+}

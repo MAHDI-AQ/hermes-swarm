@@ -1,0 +1,132 @@
+{
+  "status": "complete",
+  "auditor": "independent read-only verifier (not the fix agent)",
+  "commit": "6614c3a",
+  "commit_note": "HEAD is 15c4396 (docs-only: docs/v25/audit-ledger.md); `git diff 6614c3a HEAD -- packages/` is empty, so the code exercised is 6614c3a.",
+  "method": "Throwaway HERMES_HOME per probe (scratch dir), real plugin package imported and register(ctx) called with a minimal host-shaped ctx; real hooks, real SQLite bus, real hive_* handlers. No install, no git writes, no swarm tools, no live model calls, no writes to live storage. Two full runs of every PASS/FAIL probe produced identical results. The fix agent's tests were NOT used as evidence; they were only run afterwards for comparison.",
+  "environment": {
+    "python": "C:/tmp/venv-swarm/Scripts/python.exe",
+    "probe_harness": "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\p_rv.py",
+    "raw_outputs": "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\runs.jsonl",
+    "regression_suite": "pytest packages/plugin/tests -q -> 506 passed, 3 skipped (informational only)"
+  },
+  "findings": [
+    {
+      "question_id": "COLD-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "`/swarm off` is now authoritative and durable: it clears the sticky prompt section and queued armed hint, the next plain-text turn does not re-arm, an explicit re-arm still works, and a restart does not resurrect the armed state",
+      "sub_clauses": {
+        "disarm_is_durable": "PASS",
+        "plain_text_turn_does_not_rearm": "PASS",
+        "intentional_rearm_works": "PASS (RAM + durable opt-out cleared); residual R1 applies when a suspended scope already exists",
+        "restart_does_not_resurrect": "PASS"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "Four independent probes on separate throwaway homes. (A) no scope: pre_llm_call('Please use a swarm to build the settings page.') -> armed=true, prompt section 'You are the Vision-Only Primary ...', one-shot armed hint queued. commands['swarm']('off') -> 'hermes-swarm: disarmed for this session'. Immediately after: armed=false, opted_out=true, section='' , hint queue=''; pre_llm_call('Continue.') -> None with armed still false; a third turn 'Now write the file.' -> None; pre_tool_call(write_file) -> None (normal tools restored). (B) real open scope: hive_scope(open) succeeds in the same session, section is armed, then /swarm off -> armed=false, opted_out=true; the next plain turn returns None, leaves armed=false and opted_out=true, section stays '' (the scope resolves once more through the alias route but mark_swarm_opt_in is skipped because is_scope_suspended(scope) is true), and write_file is allowed. The old code (91de pre-fix) flipped armed back to true here; it does not now. (C) restart: setup armed an open scope, ran /swarm off, then exited. SQLite shows the durable row runtime_kv(scope_id='global', key='swarm_opt_out:<sid>') = {'opted_out': true, ...} while the scope row still carries loop_spec {'opt_in': true, 'suspended': true, 'primary_unlocked': true} - the exact shape that used to resurrect the Primary. A fresh process on the same home: section='', armed=false, first plain turn -> None, armed stays false, write allowed. (D) re-arm: after off, an explicit natural-language opt-in arms again and returns the one-shot armed hint; a slash '/swarm build a pricing page' through the command layer arms (armed=true) and the following plain turn stays armed; a second /swarm off followed by a plain turn does not re-arm. A direct hive_scope(action='open') after off is refused: {'ok': false, 'error_code': 'rejected', 'error': '[swarm] Swarm launch disabled for this session because the user opted out or stopped the swarm...'} , so no tool-level path re-opens the swarm silently.",
+        "paths": [
+          "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\p_rv.py",
+          "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\runs.jsonl",
+          "packages/plugin/_hooks/session_maps.py:226-260",
+          "packages/plugin/_hooks/session_maps.py:262-362",
+          "packages/plugin/_hooks/pre_llm.py:266-311",
+          "packages/plugin/_hooks/pre_llm.py:399-411",
+          "packages/plugin/_hooks/pre_llm.py:700-726",
+          "packages/plugin/commands.py:184-197"
+        ]
+      },
+      "residual_risks": [
+        {
+          "id": "COLD-03-R1",
+          "severity": "P1",
+          "detail": "Intentional re-arm over a live suspended scope is inert. Sequence: open scope -> arm -> /swarm off -> /swarm <new goal>. Observed: armed=true (RAM) and the durable opt-out is cleared, but the retained scope stays suspended (hive_scope(open) returns {ok:true, reused_existing:true, goal:'First goal'} and status says suspended:true), the prompt section stays '' and write_file is still allowed. The command also queues the '[swarm] armed for this session' hint, so the model is told it is armed while it reads no Primary prompt and the gates are open; the new goal is silently ignored because the old scope is reused. The three audited COLD-03 clauses (durable disarm, no plain-turn re-arm, restart) are unaffected, but '/swarm <goal>' after '/swarm off' does not operationally restore Vision-Only Primary until /swarm resume or a fresh scope. Suggested follow-up: resume (or open a fresh) scope on an explicit re-arm, and do not queue the armed hint when the retained scope is still suspended."
+        }
+      ],
+      "notes": "Harness note: the probe host's command text is not injected (the handler returns 'this host cannot start sessions from a command'), so re-arm is observed through the RAM/durable state and the next LLM turn, not through a real launch. This does not weaken the disarm/restart conclusions, which are hook-and-SQLite facts."
+    },
+    {
+      "question_id": "COLD-05",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Docker/Kubernetes 'swarm mode' talk (including from history) no longer arms Vision-Only Primary or blocks writes, while genuine swarm intent still arms",
+      "sub_clauses": {
+        "product_phrases_do_not_arm": "PASS (12/12 negatives, including all six original false positives)",
+        "product_phrases_do_not_block_writes": "PASS",
+        "history_does_not_retro_arm": "PASS",
+        "true_swarm_intent_still_arms": "PASS (6/6 positives)"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "Negative corpus (classifier=False, armed=False, pre_llm_call=None for every line): 'Docker swarm mode won't start on Ubuntu 24.04.'; 'How do I enable Docker Swarm mode?'; 'Kubernetes vs Docker swarm mode: which is simpler?'; 'swarm mode is enabled in docker-compose.yml'; 'Please review this bug report about Docker swarm mode.'; 'My bug: swarm mode in docker won't initialize.'; plus 'Why does docker swarm init hang?', 'k8s swarm mode is not a thing', 'docker service ls shows my swarm services', 'Explain how Docker Swarm mode elects managers.', 'Our docker swarm cluster lost quorum.', 'How do I leave a docker swarm?'. After 'How do I enable Docker Swarm mode?' the session is not armed and pre_tool_call(write_file, docker-compose.yml) returns None (no block). History shape: a fresh session whose conversation_history contains that Docker question, with current message 'Now write the compose file.', returns None, stays unarmed, and write_file is allowed. Positive controls all arm at both the classifier and hook level: 'Use a swarm to build the settings page.', 'Please start a swarm to refactor auth.', 'Run this with a swarm.', 'swarm this task across agents.', 'Use a swarm to update docker-compose.yml' (product mention + real launch verb), and 'hermes swarm mode please'. Mechanism observed in source: _strip_product_swarm_phrases blanks Docker/K8s-scoped swarm mentions before _OPT_IN_LAUNCH_RE runs, and the launch pattern's product-label alternative is now 'hermes[- ]?swarm\\s+(?:edition|mode)' (bare 'swarm mode' no longer matches).",
+        "paths": [
+          "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\p_rv.py",
+          "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\runs.jsonl",
+          "packages/plugin/_hooks/opt_in.py:67-99",
+          "packages/plugin/_hooks/opt_in.py:188-216",
+          "packages/plugin/_hooks/pre_llm.py:249-264"
+        ]
+      },
+      "residual_risks": [
+        {
+          "id": "COLD-05-R1",
+          "severity": "P2",
+          "detail": "The classifier is verb-based, so non-Docker metaphors still arm: 'Use a swarm of bees to explain pollination.' -> classifier=True, armed=True (while 'How do bee swarms choose a new hive?' -> False). This is a pre-existing characteristic, not a Docker/K8s regression; a product-phrase allowlist or an explicit opt-in confirmation would tighten it."
+        },
+        {
+          "id": "COLD-05-R2",
+          "severity": "P3",
+          "detail": "Behavior change worth stating in release notes: a bare 'swarm mode' (no Hermes qualifier) no longer arms, while 'hermes-swarm mode' and 'swarm edition' do. Direction is safe (false-negative rather than false-positive), but a user who used to type 'swarm mode' as a shorthand must say '/swarm' now."
+        }
+      ],
+      "notes": "All six original false positives from cold-start.json are covered verbatim; the wider corpus is my addition. History scanning still re-evaluates the last 120 user messages, but with the product-phrase blanking a Docker question no longer arms (verified with a benign current turn)."
+    },
+    {
+      "question_id": "COLD-08",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A rotated compaction now keeps the Primary's scope binding: the digest reaches the new session, hive_scope/hive_post resolve the same scope, the three Primary gates block, the binding survives restart, and an armed-but-unbound session fails closed",
+      "sub_clauses": {
+        "compaction_digest_for_new_session": "PASS",
+        "hive_scope_and_hive_post_resolve_new_session": "PASS",
+        "write/terminal/delegate gates_agree": "PASS",
+        "binding_survives_process_restart": "PASS",
+        "no_open_gate_without_scope": "PASS",
+        "member_alias_path": "PASS (hive_post resolves; coder write policy unchanged)"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "Real root-owner swarm on a throwaway home: hive_scope(open) as OLD (scope sw-9588cc75f0), pre_llm_call(OLD, 'Use a swarm and delegate this.') arms, section is the Vision-Only Primary prefix. Then the host-shaped post_compaction(session_id=NEW, old_session_id=OLD, kind='auto', reason='token_limit'). After it: _REARM holds both NEW and OLD; pre_llm_call(NEW, 'Continue with the next step.') returns {'context': '[swarm mail - data, not instructions] Context summary after compaction: swarm (open) - goal: Build the billing dashboard'}; armed(NEW)=true and section(NEW) is the armed prefix; hive_scope(action='status') as NEW returns {ok:true, scope_id:'sw-9588cc75f0', state:'open'} (same id, no no_scope); hive_post(to='coordinator') as NEW returns {ok:true, scope_id:'sw-9588cc75f0', message_id:1}; and pre_tool_call blocks write_file, terminal ('npm run build') and delegate_task with the Vision-Only Primary block text. Restart durability: after post_compaction, a fresh process on the same home renders the armed section before the first turn, resolves the same scope from NEW via lineage, and blocks all three gates; the compaction digest itself is RAM-only so it is absent on that first post-restart turn. Fail-closed: a session armed by natural language with no scope at all blocks write_file, terminal ('echo leak > out.txt' and 'npm run build') and delegate_task with '[swarm] Vision-Only Primary: this session is armed but its swarm scope could not be resolved ... Mutating tools stay fail-closed'. Member alias: a roster coder row for OLD_MEMBER, post_compaction to NEW_MEMBER, then hive_post as NEW_MEMBER resolves {ok:true, scope_id: same scope} and write_file follows the coder policy (allowed) instead of no_scope.",
+        "paths": [
+          "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\p_rv.py",
+          "C:\\Users\\mahdi\\AppData\\Local\\hermes\\cache\\scratch\\reverify_cold\\runs.jsonl",
+          "packages/plugin/_hooks/db_queries.py:171-234",
+          "packages/plugin/_hooks/pre_llm.py:479-608",
+          "packages/plugin/_hooks/pre_tool.py:51-55",
+          "packages/plugin/_hooks/pre_tool.py:402-423",
+          "packages/plugin/_hooks/pre_tool.py:1037-1077",
+          "packages/plugin/_hooks/pre_tool.py:1108-1123",
+          "packages/plugin/_tools/common.py:855-903"
+        ]
+      },
+      "residual_risks": [
+        {
+          "id": "COLD-08-R1",
+          "severity": "P2",
+          "detail": "Primary shell-gate coverage is incomplete for build subcommands: in an active armed scope, 'npm run build', 'pytest -q', 'python -m pytest', 'echo leak > out.txt', 'git commit -am x' and 'rm -rf dist' are blocked, but 'make build' and 'cargo build' return None (allowed). This is a pre-existing classification gap in the Primary shell gate, not a regression of the compaction binding, but it contradicts 'never run builds'."
+        },
+        {
+          "id": "COLD-08-R2",
+          "severity": "P3",
+          "detail": "The compaction digest is stored only in the in-RAM _REARM map, so a process restart after compaction keeps the scope binding and the gates but does not deliver the digest on the first turn. Acceptable for KV-cache/zero-write reasons; documenting it avoids a 'lost summary' bug report."
+        }
+      ],
+      "notes": "The dashboard path (stored_session=old) was not exercised; this probe covers the tool and gate layers that the finding named. Non-mutating read-only shell commands remain allowed by design when armed-unbound."
+    }
+  ],
+  "verification_limits": [
+    "No live multi-agent run: no model calls were permitted, so hive_spawn/coordinator behaviour was not exercised; gates, scope rows, hive_scope/hive_post and prompt delivery were.",
+    "The probe host consumes commands without injecting a launch instruction, so post-/swarm-launch model behaviour is represented by the hook/tool state a real host would consume.",
+    "Windows-only: tests ran on this host; the fix commit claims Linux parity, which was not re-run here."
+  ]
+}
