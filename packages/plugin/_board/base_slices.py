@@ -592,15 +592,16 @@ def _load_base_room_slices(
 
 
 _CAPACITY_SLICE_DEFAULTS: dict[str, Any] = {
-    "profile": "depth",
+    "profile": "",
+    "configured": False,
     "active": 0,
-    "active_sessions": 32,
-    "decode_slots": 16,
-    "context_limit": 512_000,
-    "tps_class": "normal",
+    "active_sessions": 0,
+    "decode_slots": 0,
+    "context_limit": 0,
+    "tps_class": "",
     "parked": 0,
     "queued": 0,
-    "queued_by_context": {"<=200k": 0, ">200k": 0, "unspecified": 0},
+    "queued_by_context": {"<=limit": 0, ">limit": 0, "unspecified": 0},
     "latency_class": "nominal",
     "used_by_class": {"control": 0, "verify": 0, "lead": 0, "worker": 0, "helper": 0},
     "preemptions": 0,

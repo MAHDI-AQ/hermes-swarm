@@ -430,7 +430,7 @@ def test_approval_preview_scrubs_credentials_and_home_paths(env):
     bus, owner_a, room_a = env["bus"], env["owner_a"], env["room_a"]
     conn = bus.connect(env["db"])
     args = {
-        "command": "curl -H 'Authorization: Bearer sk-live-abcdefgh12345678' C:\\Users\\mahdi\\secret.txt",
+        "command": "curl -H 'Authorization: Bearer sk-live-abcdefgh12345678' C:\\Users\\v25probe\\secret.txt",
         "password": "hunter2",
     }
     try:
@@ -451,7 +451,7 @@ def test_approval_preview_scrubs_credentials_and_home_paths(env):
     blob = json.dumps([a for a in (out.get("pending_approvals") or []) if a.get("args_sha256") == "a" * 64])
     assert "sk-live-abcdefgh12345678" not in blob, blob
     assert "hunter2" not in blob, blob
-    assert "mahdi" not in blob, blob
+    assert "v25probe" not in blob, blob
     assert "<redacted>" in blob or "<home>" in blob, blob
 
 

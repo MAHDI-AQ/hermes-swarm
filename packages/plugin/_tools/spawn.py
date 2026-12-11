@@ -140,6 +140,7 @@ def _capacity_brief(root_id: str) -> dict[str, Any]:
         key: snap.get(key)
         for key in (
             "profile",
+            "configured",
             "active",
             "active_sessions",
             "decode_slots",
@@ -165,11 +166,24 @@ def _capacity_admit(
 ) -> Any:
     """Acquire one logical active session before a teammate is launched.
 
-    Returns ``None`` when no governor is available (spawn proceeds exactly as
-    before): capacity integration must never block a spawn on its own failure.
+    Returns ``None`` when no governor is available, or when the host/config has not
+    configured capacity at all (the plugin must not invent a ceiling): the spawn
+    then proceeds exactly as if the governor were absent. Capacity integration must
+    never block a spawn on its own failure.
     """
     cap = _capacity_module()
     if cap is None or not root_id or int(step_id or 0) <= 0:
+        return None
+    try:
+        governor = cap.REGISTRY.peek(root_id)
+        configured = (
+            bool(governor.configured)
+            if governor is not None
+            else bool(cap.capacity_config().configured)
+        )
+        if not configured:
+            return None
+    except Exception:
         return None
     role_name = str(getattr(profile, "name", "") or "")
     try:

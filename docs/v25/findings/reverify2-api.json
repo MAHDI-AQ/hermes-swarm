@@ -4,7 +4,7 @@
   "branch": "v25-production-readiness",
   "domain": "API",
   "auditor": "independent-reverify-2",
-  "verifier_path": "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/reverify2_api",
+  "verifier_path": "C:/Users/example/AppData/Local/hermes/cache/scratch/reverify2_api",
   "method": "Read-only independent probes. Throwaway HERMES_HOME under TMPDIR (no repo DB, no installed plugin); packages/plugin modules loaded by tests/_kit.load the way the host loader does; the plugin router mounted in fastapi.FastAPI and driven by starlette TestClient(raise_server_exceptions=False). An ASGI seam copies only a test-private header (x-test-host-session) into scope['state']['session_id'] to stand in for gateway host attestation; no ordinary header is promoted. Rooms/scopes/roster/messages were seeded through bus.scope_open/roster_upsert/post_msg plus direct artifacts and pending_external_actions rows. Approval-card escaping was rendered from the built packages/desktop/plugin.js with the repo's React SDK stub harness copied into the verifier dir and driven with hostile approval text. No code edits, no installs, no git writes, no swarm tools, no live model calls.",
   "environment": {
     "python": "C:/tmp/venv-swarm/Scripts/python.exe",
@@ -35,7 +35,7 @@
           "foreign sub-scope": "HTTP 404 {error_code:'scope_not_found',http_status:404}",
           "too_large helper mapping (10MB image path)": "status 413, error_code too_large"
         },
-        "redaction": "GET /attachment?scope_id=C:\\Users\\mahdi\\secret -> 404, error 'scope '<home>\\\\secret' does not belong to this room'; zero leak markers (Traceback/sqlite3./SELECT /C:\\Users\\/swarm_bus.db)",
+        "redaction": "GET /attachment?scope_id=C:\\Users\\example\\secret -> 404, error 'scope '<home>\\\\secret' does not belong to this room'; zero leak markers (Traceback/sqlite3./SELECT /C:\\Users\\/swarm_bus.db)",
         "replay": {
           "seq=10^30": "HTTP 400 {error_code:'invalid_query_parameter',http_status:400,error:'seq must be <= 4611686018427387904'}",
           "seq=1e9": "HTTP 200 ok:true",
@@ -116,7 +116,7 @@
           "args_preview.files": ["packages/plugin/dashboard/attachments.py"],
           "args_preview.summary": "terminal: git push origin feat/reverify2-api (1 file)"
         },
-        "scrub": "hostile command with password=hunter2 and C:\\Users\\mahdi\\secret.txt -> args_json shows password '<redacted>' and path '<home>\\\\secret.txt'; 'hunter2' and 'mahdi' absent from the whole /state body",
+        "scrub": "hostile command with password=hunter2 and C:\\Users\\example\\secret.txt -> args_json shows password '<redacted>' and path '<home>\\\\secret.txt'; 'hunter2' and 'example' absent from the whole /state body",
         "desktop_render": {
           "slots": "data-approval-command/pre, data-approval-branch, data-approval-file, data-approval-summary all render",
           "hostile_inputs": "command 'git push && <img onerror>', branch 'feat/<svg onload>', files '<script>' and '\" onmouseover=\"'",

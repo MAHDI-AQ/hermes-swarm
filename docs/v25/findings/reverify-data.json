@@ -75,12 +75,12 @@
         }
       ],
       "commands": [
-        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/probe07.py",
-        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/probe07b.py",
-        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg2.py",
-        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg3.py",
-        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg4.py",
-        "cd C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native && C:/tmp/venv-swarm/Scripts/python.exe -m pytest packages/plugin/tests/test_v25_data_integrity.py packages/plugin/tests/test_v25_sidecar_shards.py -q --tb=short   # informational: 16 passed in 1.36s"
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/example/AppData/Local/hermes/cache/scratch/rev/probe07.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/example/AppData/Local/hermes/cache/scratch/rev/probe07b.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/example/AppData/Local/hermes/cache/scratch/rev/dbg2.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/example/AppData/Local/hermes/cache/scratch/rev/dbg3.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/example/AppData/Local/hermes/cache/scratch/rev/dbg4.py",
+        "cd C:/Users/example/workspace && C:/tmp/venv-swarm/Scripts/python.exe -m pytest packages/plugin/tests/test_v25_data_integrity.py packages/plugin/tests/test_v25_sidecar_shards.py -q --tb=short   # informational: 16 passed in 1.36s"
       ],
       "paths": [
         "packages/plugin/_bus/audit_anchor.py:99-253 (anchor table, live state, anomaly compare, upsert)",
@@ -173,8 +173,8 @@
         }
       ],
       "commands": [
-        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/probe06.py",
-        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/mahdi/AppData/Local/hermes/cache/scratch/rev/dbg5.py"
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/example/AppData/Local/hermes/cache/scratch/rev/probe06.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe C:/Users/example/AppData/Local/hermes/cache/scratch/rev/dbg5.py"
       ],
       "paths": [
         "packages/plugin/_hub/sidecar.py:394-473 (read_live_state_sidecar: declared room + liveness + payload filter)",

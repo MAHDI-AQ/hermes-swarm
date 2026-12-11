@@ -57,7 +57,7 @@ Copy this verbatim into `delegate_task` (or the swarm if one is running later). 
 
 ```text
 You are the [ROLE] auditor for hermes-swarm 25.0.0, an independent, read-only architecture
-and production-readiness audit. Repo: C:\Users\mahdi\Projects\MAHDI-AQ\hermes-swarm-native
+and production-readiness audit. Repo: &lt;workspace&gt;
 Candidate: [FULL SHA]. You may read and run non-destructive commands/tests. You must NOT edit,
 create, or delete any file, and must NOT commit, install, or restart Hermes.
 

@@ -1,8 +1,7 @@
-# `hermes-swarm` v23.0.0 — Independent Frontier Architecture Consultation Brief
+# `hermes-swarm` — Independent Architecture Consultation Brief
 
-- **Owner:** Mahdi Almiskin (`hermes-swarm-native`)
 - **Audience:** Independent frontier architecture consultant (read-only analysis + concrete decomposition/hardening plan; **zero code edits**).
-- **Date / Baseline:** `2026-12-10` (`2026-12-10T08:44:19Z`) · Repo `C:\Users\mahdi\Projects\MAHDI-AQ\hermes-swarm-native` · Branch `v23-production-hardening` · `HEAD 87df413` · Manifest `version: "23.0.0"` · `Board API v3`.
+- **Baseline:** Repo `<workspace>` · Manifest `version: "23.0.0"` · `Board API v3`.
 - **Evidence Convention:** Every metric, bug, and line reference below is `[observed]` directly from the `v23.0.0` source tree and the six verified architecture dossiers (`docs/architecture/01..06.md`). Open design choices are marked `[question]`.
 
 ---
@@ -11,7 +10,7 @@
 
 `hermes-swarm` grew from a single-file v7 plugin into an `~82.7K`-LOC multi-agent orchestration, verification, worktree-isolation, and Desktop mission-control platform across `v7`–`v23` without breaking its core architectural vow: **100% plugin-only, zero edits to `hermes-agent` core**. That rapid feature growth succeeded functionally, but concentrated `57.5K` Python LOC and `24.3K` Desktop JS LOC into a handful of large modules (`tools.py`, `bus.py`, `loop_driver.py`, `board_state.py`, `plugin_api.py`, `hooks.py`, `03-mascot.js`, `07-overview.js`), introduced minor schema/config drift, and exposed scaling bottlenecks at 50–200+ concurrent agents.
 
-### Measured Baseline (`2026-12-10`, `HEAD 87df413`)
+### Measured Baseline (`v23.0.0` tree)
 
 | Surface | Baseline / Current Measurement | Notes |
 |---|---:|---|
@@ -129,7 +128,7 @@ Every item below was directly observed in the `v23.0.0` source during dossier au
 - **D1 — Root-Cause Diagnosis & Bug Triage:** Validate/prioritize the 15 verified findings in §3 (distinguishing silent correctness bugs, cold-session safety leaks, scale cliffs, and pure tech debt).
 - **D2 — Target Architecture:** Exact module boundaries (Python & Desktop JS), concurrency/SQLite write-path design for `50–200+` agents, incremental Board projection & transport consolidation, schema/tool contract alignment, and Tier-3/retention lifecycle.
 - **D3 — Ordered Implementation Plan:** Numbered, dependency-ordered phases executable by an implementer agent from the plan alone — each step specifying exact file paths, net LOC/complexity impact, **acceptance oracle**, and **rollback**.
-- **D4 — Explicit Non-Changes & Open Owner Decisions (`<= 5`):** What must *not* be rewritten, plus at most 5 concise tradeoff decisions requiring Mahdi's sign-off.
+- **D4 — Explicit Non-Changes & Open Owner Decisions (`<= 5`):** What must *not* be rewritten, plus at most 5 concise tradeoff decisions requiring product-owner sign-off.
 
 **Mandatory Acceptance Oracles & No-Regret Invariants:**
 

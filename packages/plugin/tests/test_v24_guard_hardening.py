@@ -335,7 +335,7 @@ def test_cross_os_tokenizer_js_pipe_and_nc5_budget_readonly(guard_env, monkeypat
     tools = guard_env["tools"]
 
     # Windows backslash path measurement shell must pass (not fail shlex.split)
-    assert ig._is_measurement_shell(r"cat C:\Users\mahdi\Projects\repo\README.md") is True
+    assert ig._is_measurement_shell(r"cat C:\Users\example\Projects\repo\README.md") is True
     assert ig._is_measurement_shell(r"rg TODO .\src\main.py") is True
     assert ig._tokenize_shell_segment('cat "unterminated') is None
 

@@ -921,7 +921,7 @@ function makeStressState() {
         role: 'coder',
         group: 'team',
         state: 'working',
-        model: 'deepseek-v4.1-flash-preview',
+        model: 'batch-worker-model',
         tasks_done: 3,
         tasks_total: 5,
         wake_count: 2,

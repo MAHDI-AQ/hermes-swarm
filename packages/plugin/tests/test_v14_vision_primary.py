@@ -789,7 +789,7 @@ def test_v14_unconditional_skill_hermes_home_and_memory_quarantine(v14_env):
     # Personal non-swarm direct write to MEMORY.md is allowed on cold non-swarm sessions
     assert ctx.hooks["pre_tool_call"](
         tool_name="write_file",
-        args={"path": str(mem_md), "content": "Docker VHDX sits on NVMe drive."},
+        args={"path": str(mem_md), "content": "Docker VHDX sits on an SSD drive."},
         session_id=cold_sid,
     ) is None
 
@@ -937,7 +937,7 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
     ):
         assert not leak_re.search(txt), f"Unexpected leak token in {label}"
         if label not in ("plugin.yaml",):
-            assert not re.search(r"\bmahdi\b", txt, re.IGNORECASE), f"Unexpected personal reference in {label}"
+            assert not re.search(r"(?:[A-Za-z]:\\Users\\|/home/|/Users/)[A-Za-z0-9._-]+", txt), f"Unexpected personal path in {label}"
 
     forb_re = re.compile(r"\b(?:" + "gi" + "rl" + r")\b", re.IGNORECASE)
     for prod_file in [*PLUGIN_DIR.rglob("*.py"), *PLUGIN_DIR.rglob("*.md"), PLUGIN_DIR / "plugin.yaml", DESKTOP_DIR / "plugin.js"]:

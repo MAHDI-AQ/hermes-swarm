@@ -4,7 +4,7 @@
   "branch": "v25-production-readiness",
   "domain": "API",
   "auditor": "independent-reverify",
-  "verifier_path": "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/reverify_api",
+  "verifier_path": "C:/Users/example/AppData/Local/hermes/cache/scratch/reverify_api",
   "method": "Fresh process per probe batch, throwaway HERMES_HOME under TMPDIR (no repo DB); packages/plugin loaded by tests/_kit.load the way the host loader does; router mounted in fastapi.FastAPI and driven by starlette TestClient(raise_server_exceptions=False). An ASGI seam copies a test-only header (x-test-host-session) into scope['state']['session_id'] to stand in for the Hermes gateway's host attestation; ordinary identity headers were never promoted. Rooms were seeded through bus.scope_open/post_msg/roster_upsert plus direct events/facts/artifacts rows. No live model calls, no installs, no swarm tools.",
   "environment": {
     "python": "C:/tmp/venv-swarm/Scripts/python.exe",
@@ -143,7 +143,7 @@
           "/replay?seq=10^30": "HTTP 200 {\"ok\":false,\"error\":\"replay failed: Python int too large to convert to SQLite INTEGER\",\"error_code\":\"internal\",\"http_status\":500} (transport 200, body says 500)",
           "/state?viewer=owner (generic) or 400-char viewer": "403 invalid_viewer while _ERROR_STATUS maps invalid_viewer->400"
         },
-        "redaction": "caller-supplied C:\\\\Users\\\\mahdi\\\\secret echoed as '<home>\\\\secret'; no Traceback/sqlite3./bus-file/SELECT markers in any probed body"
+        "redaction": "caller-supplied C:\\\\Users\\\\example\\\\secret echoed as '<home>\\\\secret'; no Traceback/sqlite3./bus-file/SELECT markers in any probed body"
       },
       "evidence": {
         "kind": "probe",

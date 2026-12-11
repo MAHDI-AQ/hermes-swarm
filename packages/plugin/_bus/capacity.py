@@ -1,19 +1,23 @@
 """Swarm bus submodule: capacity.
 
-Logical capacity governor for plan V25.8 — active sessions, engine decode profiles,
-reservations, queueing and deadlock freedom.
+Logical capacity governor for plan V25.8 — active sessions, engine decode
+profiles, reservations, queueing and deadlock freedom.
 
 The inference engine owns sessions, KV caches, decode slots and residency. The
-plugin does **not** page VRAM, evict KV cache, truncate context or switch the
-engine. What it sees is an API capacity profile reported by the host:
+plugin does **not** manage the engine's memory, evict caches, truncate context or
+switch the engine. What it sees is a capacity profile reported by the host:
 
-* ``profile``         — engine profile being served (``depth`` / ``breadth``).
-* ``active_sessions`` — logical admission ceiling (32 now; 48/64 legal but slow).
-* ``decode_slots``    — sessions decoding in parallel (16 depth / 32 breadth).
-* ``context_limit``   — per-agent context (512k depth / 200k breadth).
-* ``tps_class``       — throughput class (``normal`` depth / ``batch`` breadth).
+* ``profile``         — engine profile label being served (opaque to the plugin).
+* ``active_sessions`` — logical admission ceiling (``0`` = unconfigured/unbounded).
+* ``decode_slots``    — sessions decoding in parallel (``0`` = not reported).
+* ``context_limit``   — per-agent context of the current profile (``0`` = not set).
+* ``tps_class``       — throughput class label (host vocabulary, opaque here).
 * ``max_parked``      — parked sessions the host accepts (0 = unbounded).
 * ``restore_latency_s`` — host restore time for a parked session (informational).
+
+No engine numbers live in this module. Every ceiling, slot count and context
+limit comes from the host/config profile, and :class:`CapacityConfig` defaults to
+**unconfigured** (``active_sessions=0``), which admits every request.
 
 Logical states: ``active`` (holds an admission slot), ``queued`` (waiting, holds
 nothing), ``parked`` (session the host may restore later, costs no active slot),
@@ -21,12 +25,12 @@ nothing), ``parked`` (session the host may restore later, costs no active slot),
 real residency action. Profile switches are host/engine requests with drain,
 safe-point and hysteresis — the plugin never switches mid-flight.
 
-Context routing: a spawn carries ``context_budget``. A request above 200k tokens
-can only run on Depth; small batch work may use Breadth; interactive
-control/verification prefers Depth but is never queued just for the preference.
-If the current profile cannot hold the context the request is queued (never
-truncated); if no profile can hold it the result is a typed ``fallback`` asking
-the caller to split the task.
+Context routing: a spawn carries ``context_budget``. A request above the current
+``context_limit`` can only run on a profile whose ``context_limit`` holds it, and
+only profiles supplied by the host/config are considered. If the current profile
+cannot hold the context the request is queued (never truncated); if no profile
+can hold it the result is a typed ``fallback`` asking the caller to split the
+task.
 
 Design rules (plan §V25.8):
 
@@ -76,12 +80,14 @@ CLASS_RANK: dict[str, int] = {HELPER: 0, WORKER: 10, LEAD: 20, VERIFY: 30, CONTR
 
 #: Queue floors. Aging adds at most ``aging_cap`` (90_000), so a worker can never
 #: overtake a lead, a lead a verifier, or a verifier control.
+_CLASS_PRIORITY_STEP = 100_000
+
 CLASS_BASE_PRIORITY: dict[str, int] = {
     HELPER: 0,
-    WORKER: 100_000,
-    LEAD: 200_000,
-    VERIFY: 300_000,
-    CONTROL: 400_000,
+    WORKER: _CLASS_PRIORITY_STEP,
+    LEAD: 2 * _CLASS_PRIORITY_STEP,
+    VERIFY: 3 * _CLASS_PRIORITY_STEP,
+    CONTROL: 4 * _CLASS_PRIORITY_STEP,
 }
 
 CAN_SPAWN: dict[str, bool] = {
@@ -138,14 +144,13 @@ SLOT_CLASS_SPECS: dict[str, dict[str, Any]] = {
 }
 
 # --------------------------------------------------------------------------- #
-# Engine decode profiles
+# Engine decode profiles (labels only; values come from the host/config)
 # --------------------------------------------------------------------------- #
 
+#: Label strings used in prompts and docs. They carry **no** engine numbers: every
+#: decode-slot count and context limit is supplied by the host/config profile.
 DEPTH = "depth"
 BREADTH = "breadth"
-
-BREADTH_CONTEXT_LIMIT = 200_000
-DEPTH_CONTEXT_LIMIT = 512_000
 
 
 @dataclass(frozen=True)
@@ -153,37 +158,66 @@ class DecodeProfile:
     """One engine profile as reported by the host. The plugin never switches it."""
 
     name: str
-    decode_slots: int
-    context_limit: int
-    tps_class: str
+    decode_slots: int = 0
+    context_limit: int = 0
+    tps_class: str = ""
     description: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "profile": self.name,
-            "decode_slots": self.decode_slots,
-            "context_limit": self.context_limit,
+            "decode_slots": int(self.decode_slots),
+            "context_limit": int(self.context_limit),
             "tps_class": self.tps_class,
             "description": self.description,
         }
 
 
-PROFILES: dict[str, DecodeProfile] = {
-    DEPTH: DecodeProfile(
-        name=DEPTH,
-        decode_slots=16,
-        context_limit=DEPTH_CONTEXT_LIMIT,
-        tps_class="normal",
-        description="16 parallel decode slots, 512k context per agent.",
-    ),
-    BREADTH: DecodeProfile(
-        name=BREADTH,
-        decode_slots=32,
-        context_limit=BREADTH_CONTEXT_LIMIT,
-        tps_class="batch",
-        description="32 parallel decode slots, 200k context per agent, 20-30 TPS.",
-    ),
-}
+def decode_profile(name: Any, spec: Mapping[str, Any] | DecodeProfile | None = None) -> DecodeProfile:
+    """Build a :class:`DecodeProfile` from host/config data (a label plus values)."""
+    if isinstance(spec, DecodeProfile):
+        label = normalise_role(spec.name or name)
+        if not label:
+            raise CapacityError("profile name must be non-empty")
+        return DecodeProfile(
+            name=label,
+            decode_slots=int(spec.decode_slots or 0),
+            context_limit=int(spec.context_limit or 0),
+            tps_class=str(spec.tps_class or ""),
+            description=str(spec.description or ""),
+        )
+    data = dict(spec) if isinstance(spec, Mapping) else {}
+    label = normalise_role(data.get("name") or data.get("profile") or name)
+    if not label:
+        raise CapacityError("profile name must be non-empty")
+    return DecodeProfile(
+        name=label,
+        decode_slots=int(data.get("decode_slots") or 0),
+        context_limit=int(data.get("context_limit") or 0),
+        tps_class=str(data.get("tps_class") or ""),
+        description=str(data.get("description") or ""),
+    )
+
+
+def decode_profiles(raw: Any) -> dict[str, DecodeProfile]:
+    """Normalise a host-supplied ``label -> profile`` catalog.
+
+    There are no built-in profiles: an empty catalog means "the host has not told
+    the plugin about any engine profile", and nothing is routed or switched.
+    """
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        raise CapacityError("profiles must be a mapping or a list of profile objects")
+    if isinstance(raw, Mapping):
+        items: Iterable[tuple[Any, Any]] = raw.items()
+    else:
+        items = [(getattr(item, "name", ""), item) for item in raw]
+    catalog: dict[str, DecodeProfile] = {}
+    for key, value in items:
+        profile = decode_profile(key, value)
+        catalog[profile.name] = profile
+    return catalog
 
 # --------------------------------------------------------------------------- #
 # Logical session states and latency classes
@@ -258,8 +292,8 @@ CONTEXT_TOO_LARGE_FALLBACK = (
     "sub-tasks; context is never truncated to fit."
 )
 
-DEFAULT_PROFILE = DEPTH
-DEFAULT_ACTIVE_SESSIONS = 32
+#: Unconfigured defaults: no profile label, no ceiling, no decode/context values.
+DEFAULT_PROFILE = ""
 
 _PRIORITY_HINT_CLAMP = 500
 
@@ -274,21 +308,29 @@ class CapacityError(ValueError):
 
 @dataclass(frozen=True)
 class CapacityConfig:
-    """Logical capacity profile, normally read from the host.
+    """Logical capacity profile, normally read from the host/config.
 
-    ``active_sessions`` is the admission ceiling; ``decode_slots`` is a latency
-    property, not a ceiling. ``context_limit`` is the per-agent context of the
-    current profile. ``max_parked`` bounds parked sessions (0 = unbounded).
-    Reservation overrides are exact slot counts; when omitted the class reserves
-    are derived from the fractions below and always fit inside ``active_sessions``.
+    The defaults are **unconfigured**: ``active_sessions=0`` means "no admission
+    ceiling — admit every request", ``decode_slots=0`` means "the host did not
+    report a decode width" (so no latency class is asserted) and
+    ``context_limit=0`` means "no context routing limit". ``max_parked`` bounds
+    parked sessions (0 = unbounded).
+
+    No engine values live here. ``profiles`` is a host/config-supplied
+    ``label -> :class:`DecodeProfile``` catalog; a profile label with no catalog
+    entry is just a label. Reservation overrides are exact slot counts; when
+    omitted the class reserves are derived from the fractions below and always fit
+    inside ``active_sessions``.
     """
 
     profile: str = DEFAULT_PROFILE
-    active_sessions: int = DEFAULT_ACTIVE_SESSIONS
+    active_sessions: int = 0
 
-    decode_slots: int | None = None
-    context_limit: int | None = None
+    decode_slots: int = 0
+    context_limit: int = 0
     tps_class: str = ""
+
+    profiles: Mapping[str, DecodeProfile] | Iterable[Any] = field(default_factory=dict)
 
     max_parked: int = 0  # 0 = unbounded
     restore_latency_s: float = 2.0
@@ -321,28 +363,32 @@ class CapacityConfig:
     clock: Callable[[], float] | None = None
 
     def __post_init__(self) -> None:
-        name = str(self.profile or "").strip().lower()
-        if not name:
-            raise CapacityError("profile must be non-empty")
-        object.__setattr__(self, "profile", name)
-        known = PROFILES.get(name)
-        if self.decode_slots is None:
-            if known is None:
-                raise CapacityError(f"unknown profile {name!r} requires decode_slots")
-            object.__setattr__(self, "decode_slots", int(known.decode_slots))
-        if self.context_limit is None:
-            if known is None:
-                raise CapacityError(f"unknown profile {name!r} requires context_limit")
-            object.__setattr__(self, "context_limit", int(known.context_limit))
-        if not self.tps_class:
-            object.__setattr__(self, "tps_class", known.tps_class if known else "custom")
+        object.__setattr__(self, "profile", normalise_role(self.profile))
+        catalog = decode_profiles(self.profiles)
+        object.__setattr__(self, "profiles", catalog)
 
-        if int(self.active_sessions) < 1:
-            raise CapacityError("active_sessions must be >= 1")
-        if int(self.decode_slots or 0) < 1:
-            raise CapacityError("decode_slots must be >= 1")
-        if int(self.context_limit or 0) < 1:
-            raise CapacityError("context_limit must be >= 1")
+        object.__setattr__(self, "active_sessions", int(self.active_sessions or 0))
+        object.__setattr__(self, "decode_slots", int(self.decode_slots or 0))
+        object.__setattr__(self, "context_limit", int(self.context_limit or 0))
+        object.__setattr__(self, "tps_class", str(self.tps_class or ""))
+        object.__setattr__(self, "max_parked", int(self.max_parked or 0))
+
+        # A configured profile object fills any value the caller left blank.
+        known = catalog.get(self.profile)
+        if known is not None:
+            if int(self.decode_slots) <= 0:
+                object.__setattr__(self, "decode_slots", int(known.decode_slots))
+            if int(self.context_limit) <= 0:
+                object.__setattr__(self, "context_limit", int(known.context_limit))
+            if not self.tps_class:
+                object.__setattr__(self, "tps_class", known.tps_class)
+
+        if int(self.active_sessions) < 0:
+            raise CapacityError("active_sessions must be >= 0 (0 = unconfigured)")
+        if int(self.decode_slots) < 0:
+            raise CapacityError("decode_slots must be >= 0 (0 = not reported)")
+        if int(self.context_limit) < 0:
+            raise CapacityError("context_limit must be >= 0 (0 = not set)")
         if int(self.max_parked) < 0:
             raise CapacityError("max_parked must be >= 0 (0 = unbounded)")
         if self.max_queue is not None and int(self.max_queue) < 0:
@@ -352,13 +398,29 @@ class CapacityConfig:
         if float(self.degraded_latency_factor) < 1.0:
             raise CapacityError("degraded_latency_factor must be >= 1.0")
 
+    @property
+    def configured(self) -> bool:
+        """True when the host/config supplied at least one real capacity value."""
+        return bool(
+            int(self.active_sessions) > 0
+            or int(self.decode_slots) > 0
+            or int(self.context_limit) > 0
+            or self.profiles
+        )
+
     def reserves(self) -> dict[str, int]:
         return derive_reserves(self)
 
 
 def derive_reserves(config: CapacityConfig) -> dict[str, int]:
-    """Derive per-class active-slot reservations that always sum to the profile."""
-    total = max(1, int(config.active_sessions))
+    """Derive per-class active-slot reservations that always sum to the profile.
+
+    An unconfigured ceiling (``active_sessions=0``) reserves nothing: admission is
+    unbounded and every class may run.
+    """
+    total = int(config.active_sessions)
+    if total <= 0:
+        return {"control": 0, "verify": 0, "lead": 0, "elastic": 0}
 
     def _pick(override: int | None, fraction: float, minimum: int) -> int:
         if override is not None:
@@ -597,14 +659,24 @@ def normalise_slot_class(raw: Any) -> str:
     return cls
 
 
-def context_bucket(budget: int) -> str:
-    """Coarse bucket used by the board's ``queued_by_context`` field."""
+def context_bucket(budget: int, limit: int = 0) -> str:
+    """Generic context bucket used by the board's ``queued_by_context`` field.
+
+    Labels are relative to the configured ``context_limit`` (``0`` = no limit set),
+    so the plugin never publishes an engine-specific token count.
+    """
     value = int(budget or 0)
     if value <= 0:
         return "unspecified"
-    if value > BREADTH_CONTEXT_LIMIT:
-        return ">200k"
-    return "<=200k"
+    bound = int(limit or 0)
+    if bound > 0 and value > bound:
+        return ">limit"
+    return "<=limit"
+
+
+def context_buckets(limit: int = 0) -> dict[str, int]:
+    """Zeroed ``queued_by_context`` counters (labels only, no engine numbers)."""
+    return {"<=limit": 0, ">limit": 0, "unspecified": 0}
 
 
 # --------------------------------------------------------------------------- #
@@ -648,6 +720,10 @@ class CapacityGovernor:
         self._decode_slots = int(self._cfg.decode_slots or 0)
         self._context_limit = int(self._cfg.context_limit or 0)
         self._tps_class = str(self._cfg.tps_class)
+        self._profiles: dict[str, DecodeProfile] = dict(self._cfg.profiles)
+        self._configured = bool(self._cfg.configured)
+        #: ``active_sessions=0`` means "the host configured no ceiling".
+        self._unbounded = int(self._cfg.active_sessions) <= 0
 
         self._draining = False
         self._switch_target: str | None = None
@@ -720,6 +796,15 @@ class CapacityGovernor:
         return self._cfg.reserves()
 
     @property
+    def configured(self) -> bool:
+        """True when the host/config supplied a real capacity value."""
+        return self._configured
+
+    @property
+    def profiles(self) -> dict[str, DecodeProfile]:
+        return dict(self._profiles)
+
+    @property
     def active_count(self) -> int:
         with self._lock:
             return sum(1 for slot in self._slots if slot.holder is not None)
@@ -745,7 +830,7 @@ class CapacityGovernor:
     def profile_info(self, name: str | None = None) -> dict[str, Any]:
         with self._lock:
             target = name or self._profile
-            known = PROFILES.get(target)
+            known = self._profiles.get(target)
             if known is not None:
                 return known.to_dict()
             return {
@@ -753,6 +838,7 @@ class CapacityGovernor:
                 "decode_slots": self._decode_slots,
                 "context_limit": self._context_limit,
                 "tps_class": self._tps_class,
+                "configured": self._configured,
             }
 
     # -- latency class ------------------------------------------------------- #
@@ -766,10 +852,12 @@ class CapacityGovernor:
             return self._latency_factor_locked()
 
     def _latency_class_locked(self) -> str:
+        if self._decode_slots <= 0:
+            return LATENCY_NOMINAL
         return LATENCY_DEGRADED if len(self._leases) > self._decode_slots else LATENCY_NOMINAL
 
     def _latency_factor_locked(self) -> float:
-        if len(self._leases) > self._decode_slots:
+        if self._decode_slots > 0 and len(self._leases) > self._decode_slots:
             return float(self._cfg.degraded_latency_factor)
         return 1.0
 
@@ -778,16 +866,22 @@ class CapacityGovernor:
     def route_profile(self, context_budget: int) -> str | None:
         """Profile that can hold ``context_budget`` (current first), or None.
 
-        ``0`` means unspecified and fits the current profile. Context is never
+        ``0`` means unspecified and fits the current profile. Only profiles the
+        host/config supplied are considered; with no catalog (or no configured
+        context limit) everything fits the current label. Context is never
         modified; the caller runs here, queues, or splits the task.
         """
         budget = int(context_budget or 0)
-        if budget <= 0 or budget <= self._context_limit:
+        if budget <= 0:
+            return self._profile
+        if self._context_limit <= 0 or budget <= self._context_limit:
             return self._profile
         best: str | None = None
-        for name, profile in PROFILES.items():
-            if budget <= profile.context_limit:
-                if best is None or profile.context_limit > PROFILES[best].context_limit:
+        for name, profile in self._profiles.items():
+            limit = int(profile.context_limit)
+            if limit > 0 and budget <= limit:
+                best_limit = int(self._profiles[best].context_limit) if best else 0
+                if best is None or limit > best_limit:
                     best = name
         return best
 
@@ -797,23 +891,48 @@ class CapacityGovernor:
         context_budget: int = 0,
         workload: str = "",
     ) -> str:
-        """Advisory routing: Depth for long context and interactive control/verify."""
+        """Advisory routing over the host-supplied profiles (never a hardcoded one).
+
+        Control/verification/lead work prefers the profile with the most context
+        headroom; ``batch`` work prefers the widest decode profile; everything else
+        keeps the current profile when it fits. Advisory only — a granted spawn is
+        never refused for a preference.
+        """
         budget = int(context_budget or 0)
-        if budget > BREADTH_CONTEXT_LIMIT:
-            return DEPTH
+        if not self._profiles:
+            return self._profile
+        fits = [
+            (name, profile)
+            for name, profile in self._profiles.items()
+            if int(profile.context_limit) <= 0 or budget <= int(profile.context_limit)
+        ]
+        if not fits:
+            return self._profile
+
+        def by_context(item: tuple[str, DecodeProfile]) -> tuple[float, int]:
+            limit = int(item[1].context_limit)
+            return (float(limit) if limit > 0 else math.inf, -int(item[1].decode_slots))
+
+        def by_slots(item: tuple[str, DecodeProfile]) -> tuple[int, float]:
+            limit = int(item[1].context_limit)
+            return (int(item[1].decode_slots), float(limit) if limit > 0 else math.inf)
+
         cls = _CLASS_SYNONYMS.get(normalise_role(slot_class), str(slot_class))
         if cls in (CONTROL, VERIFY, LEAD):
-            return DEPTH
-        if str(workload or "").strip().lower() == "batch" and 0 < budget <= BREADTH_CONTEXT_LIMIT:
-            return BREADTH
-        return DEPTH
+            return max(fits, key=by_context)[0]
+        if str(workload or "").strip().lower() == "batch":
+            return max(fits, key=by_slots)[0]
+        for name, _profile in fits:
+            if name == self._profile:
+                return name
+        return max(fits, key=by_slots)[0]
 
     # -- profile switching (host/engine request) ----------------------------- #
 
     def request_profile_switch(self, profile: str, *, reason: str = "") -> CapacityResult:
         """Ask the host to switch profiles: drain, no mid-flight switch, hysteresis."""
         name = normalise_role(profile)
-        if name not in PROFILES:
+        if name not in self._profiles:
             raise CapacityError(f"unknown profile: {profile!r}")
         with self._lock:
             now = self._clock()
@@ -895,7 +1014,7 @@ class CapacityGovernor:
                     },
                 )
             target = self._switch_target or self._profile
-            applied = PROFILES.get(target)
+            applied = self._profiles.get(target)
             if applied is None:  # pragma: no cover
                 self._draining = False
                 self._switch_target = None
@@ -1177,7 +1296,10 @@ class CapacityGovernor:
                     fallback=CONTEXT_TOO_LARGE_FALLBACK,
                     detail={
                         "context_budget": budget,
-                        "profiles": {name: profile.context_limit for name, profile in PROFILES.items()},
+                        "profiles": {
+                            name: int(profile.context_limit)
+                            for name, profile in self._profiles.items()
+                        },
                     },
                 )
 
@@ -1210,7 +1332,12 @@ class CapacityGovernor:
                 )
 
             # Degraded latency: do not add a speculative helper.
-            if cls == HELPER and not req.essential and len(self._leases) >= self._decode_slots:
+            if (
+                cls == HELPER
+                and not req.essential
+                and self._decode_slots > 0
+                and len(self._leases) >= self._decode_slots
+            ):
                 return CapacityResult(
                     STATUS_FALLBACK,
                     agent_id=agent,
@@ -1370,6 +1497,11 @@ class CapacityGovernor:
     def _place_or_park(self, cls: str, now: float) -> int | None:
         index = self._free_slot_index(cls)
         if index is not None:
+            return index
+        if self._unbounded:
+            # No host ceiling: grow the slot table instead of queueing.
+            index = len(self._slots)
+            self._slots.append(_Slot(index=index, reserved_for=None))
             return index
         index = self._find_preemption_slot(cls, now)
         if index is not None:
@@ -1920,6 +2052,8 @@ class CapacityGovernor:
         with self._lock:
             if self._draining:
                 return False
+            if self._unbounded:
+                return True
             if self._free_slot_index(VERIFY) is not None:
                 return True
             return self._find_preemption_slot(VERIFY, self._clock()) is not None
@@ -1962,15 +2096,16 @@ class CapacityGovernor:
             for lease in self._leases.values():
                 used_by_class[lease.slot_class] = used_by_class.get(lease.slot_class, 0) + 1
             queued_by_class = {cls: 0 for cls in SLOT_CLASSES}
-            queued_by_context = {"<=200k": 0, ">200k": 0, "unspecified": 0}
+            queued_by_context = context_buckets(self._context_limit)
             for pending in self._pending.values():
                 queued_by_class[pending.slot_class] = queued_by_class.get(pending.slot_class, 0) + 1
-                bucket = context_bucket(pending.request.context_budget)
+                bucket = context_bucket(pending.request.context_budget, self._context_limit)
                 queued_by_context[bucket] = queued_by_context.get(bucket, 0) + 1
             active = sum(1 for slot in self._slots if slot.holder is not None)
             samples = list(self._wait_samples)
             return {
                 "profile": self._profile,
+                "configured": self._configured,
                 "decode_slots": self._decode_slots,
                 "context_limit": self._context_limit,
                 "tps_class": self._tps_class,
@@ -2022,12 +2157,17 @@ def _p95(samples: Iterable[float]) -> float:
 #: JSON object merged over the config-file profile (highest precedence).
 CAPACITY_ENV_JSON = "HERMES_SWARM_CAPACITY_JSON"
 
+#: Unconfigured defaults: nothing here encodes a particular engine. The host or
+#: config supplies ``profile``, ``active_sessions``, ``decode_slots``,
+#: ``context_limit``, ``tps_class`` and the ``profiles`` catalog; until it does,
+#: admission is unbounded and no profile is assumed.
 DEFAULT_CAPACITY_PROFILE: dict[str, Any] = {
-    "profile": DEPTH,
-    "active_sessions": DEFAULT_ACTIVE_SESSIONS,
-    "decode_slots": PROFILES[DEPTH].decode_slots,
-    "context_limit": PROFILES[DEPTH].context_limit,
-    "tps_class": PROFILES[DEPTH].tps_class,
+    "profile": "",
+    "active_sessions": 0,
+    "decode_slots": 0,
+    "context_limit": 0,
+    "tps_class": "",
+    "profiles": {},
     "max_parked": 0,
     "restore_latency_s": 2.0,
     # A logical lease survives a long turn; only a crashed/never-stopped
@@ -2202,7 +2342,7 @@ def _host_profile_layer() -> dict[str, Any]:
 
 
 def capacity_profile(overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Host/config capacity profile merged over the documented defaults."""
+    """Host/config capacity profile merged over the unconfigured defaults."""
     merged = dict(DEFAULT_CAPACITY_PROFILE)
     try:
         merged.update(_host_profile_layer())
@@ -2214,11 +2354,13 @@ def capacity_profile(overrides: Mapping[str, Any] | None = None) -> dict[str, An
 
 
 def capacity_config(overrides: Mapping[str, Any] | None = None) -> CapacityConfig:
-    """Build a :class:`CapacityConfig`; a bad host value degrades to defaults."""
+    """Build a :class:`CapacityConfig`; a bad host value degrades to unconfigured."""
     merged = capacity_profile(overrides)
     kwargs: dict[str, Any] = {}
     for key, value in merged.items():
         if key not in _CONFIG_KEYS:
+            continue
+        if key == "profiles" and not isinstance(value, (Mapping, list, tuple)):
             continue
         coerced = _coerce_profile_value(key, value)
         if coerced is _SKIP:
@@ -2226,9 +2368,12 @@ def capacity_config(overrides: Mapping[str, Any] | None = None) -> CapacityConfi
         kwargs[key] = coerced
     try:
         return CapacityConfig(**kwargs)
-    except CapacityError:
+    except (CapacityError, TypeError, ValueError):
         base = {k: v for k, v in DEFAULT_CAPACITY_PROFILE.items() if k in _CONFIG_KEYS}
-        return CapacityConfig(**base)
+        try:
+            return CapacityConfig(**base)
+        except (CapacityError, TypeError, ValueError):  # pragma: no cover
+            return CapacityConfig()
 
 
 def slot_class_for(
@@ -2384,8 +2529,21 @@ def admit(
     parent_id: str = "",
     session_id: str = "",
 ) -> CapacityResult:
-    """Acquire one logical active session, queueing instead of rejecting."""
+    """Acquire one logical active session, queueing instead of rejecting.
+
+    When the host/config reports no capacity (``configured`` is False) admission is
+    skipped entirely: the caller proceeds exactly as if the governor were absent.
+    """
     g = governor_for(room)
+    if not g.configured:
+        return CapacityResult(
+            STATUS_NOOP,
+            agent_id=str(agent_id),
+            profile=g.profile,
+            context_budget=int(context_budget or 0),
+            reason="capacity_unconfigured",
+            detail={"configured": False},
+        )
     g.expire_leases()
     g.cancel_pending(agent_id)
     request = SpawnRequest(
@@ -2499,6 +2657,7 @@ def expire_room_leases(room: Any, now: float | None = None) -> list[str]:
 
 _CAPACITY_BOARD_KEYS: tuple[str, ...] = (
     "profile",
+    "configured",
     "active",
     "active_sessions",
     "decode_slots",
@@ -2533,6 +2692,7 @@ def board_capacity(room: Any) -> dict[str, Any]:
         cfg = capacity_config()
         return {
             "profile": cfg.profile,
+            "configured": cfg.configured,
             "active": 0,
             "active_sessions": int(cfg.active_sessions),
             "decode_slots": int(cfg.decode_slots or 0),
@@ -2540,7 +2700,7 @@ def board_capacity(room: Any) -> dict[str, Any]:
             "tps_class": cfg.tps_class,
             "parked": 0,
             "queued": 0,
-            "queued_by_context": {"<=200k": 0, ">200k": 0, "unspecified": 0},
+            "queued_by_context": context_buckets(int(cfg.context_limit or 0)),
             "queued_by_class": {cls: 0 for cls in SLOT_CLASSES},
             "latency_class": LATENCY_NOMINAL,
             "degraded_latency_factor": float(cfg.degraded_latency_factor),
@@ -2561,8 +2721,7 @@ def board_capacity(room: Any) -> dict[str, Any]:
     snapshot = g.snapshot()
     capacity = {key: snapshot[key] for key in _CAPACITY_BOARD_KEYS if key in snapshot}
     capacity["queued_by_context"] = dict(
-        snapshot.get("queued_by_context")
-        or {"<=200k": 0, ">200k": 0, "unspecified": 0}
+        snapshot.get("queued_by_context") or context_buckets(g.context_limit)
     )
     capacity["used_by_class"] = {
         cls: int((snapshot.get("used_by_class") or {}).get(cls, 0)) for cls in SLOT_CLASSES
@@ -2590,10 +2749,9 @@ __all__ = [
     "SLOT_CLASS_SPECS",
     "DEPTH",
     "BREADTH",
-    "PROFILES",
-    "BREADTH_CONTEXT_LIMIT",
-    "DEPTH_CONTEXT_LIMIT",
     "DecodeProfile",
+    "decode_profile",
+    "decode_profiles",
     "ACTIVE",
     "QUEUED",
     "PARKED",
@@ -2623,7 +2781,6 @@ __all__ = [
     "PARKED_FULL_FALLBACK",
     "CONTEXT_TOO_LARGE_FALLBACK",
     "DEFAULT_PROFILE",
-    "DEFAULT_ACTIVE_SESSIONS",
     "CapacityConfig",
     "CapacityError",
     "RoleDefinition",
@@ -2635,6 +2792,7 @@ __all__ = [
     "normalise_role",
     "normalise_slot_class",
     "context_bucket",
+    "context_buckets",
     # Integration surface
     "CAPACITY_ENV_JSON",
     "DEFAULT_CAPACITY_PROFILE",

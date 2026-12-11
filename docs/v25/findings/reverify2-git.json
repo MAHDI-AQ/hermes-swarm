@@ -5,7 +5,7 @@
   "head_observed": "35620dd1bf0cfa5ad58b9713c03587dc93edd283",
   "branch": "v25-production-readiness",
   "verifier": "independent-reverify2-git",
-  "method": "Read-only independent verification of 35620dd. Fresh throwaway repos + real native worktrees under temp dirs; the plugin package was loaded the way the host loader does (packages/plugin/tests/_kit.py, no install, no code edits). Every assertion comes from purpose-built probes (C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify2/probe_*.py) that drive the real _on_pre_tool_call / _on_post_tool_call hooks and the real worktree commit path. Shell execution probes used git-bash explicitly (C:/Program Files/Git/bin/bash.exe) because plain `bash` in this environment resolves to WSL bash. The POSIX hook probe ran inside WSL2 hermes-lab (ext4, core.filemode=true, git 2.43.0). Host: Windows 11, git 2.56.1, Python 3.14.9 (C:/tmp/venv-swarm).",
+  "method": "Read-only independent verification of 35620dd. Fresh throwaway repos + real native worktrees under temp dirs; the plugin package was loaded the way the host loader does (packages/plugin/tests/_kit.py, no install, no code edits). Every assertion comes from purpose-built probes (C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify2/probe_*.py) that drive the real _on_pre_tool_call / _on_post_tool_call hooks and the real worktree commit path. Shell execution probes used git-bash explicitly (C:/Program Files/Git/bin/bash.exe) because plain `bash` in this environment resolves to WSL bash. The POSIX hook probe ran inside an isolated WSL2 distro (ext4, core.filemode=true, git 2.43.0). Host: Windows 11, git 2.56.1, Python 3.14.9 (C:/tmp/venv-swarm).",
   "results": [
     {
       "clause": "GIT-02a: git repository environment (GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_COMMON_DIR / GIT_OBJECT_DIRECTORY, inline and exported) must block for a worktree coder and a docs-clamped coordinator",
@@ -179,7 +179,7 @@
       "clause": "POSIX hook: a 0644 pre-commit is ignored (commit succeeds) and a 0755 pre-commit runs and fails the commit with stderr, on the real commit path; os.access(X_OK) matches",
       "verdict": "PASS",
       "evidence": {
-        "host": "WSL2 hermes-lab, Linux, ext4 (statfs 'ext2/ext3'), git 2.43.0, core.fileMode=true, Python 3.12.3; plugin imported from the working tree, real _stage_and_commit_worktree",
+        "host": "isolated WSL2 distro, Linux, ext4 (statfs 'ext2/ext3'), git 2.43.0, core.fileMode=true, Python 3.12.3; plugin imported from the working tree, real _stage_and_commit_worktree",
         "hook_0644": {"mode": "0o644", "os_access_X_OK": false, "commit_ok": true, "did_commit": true, "head_moved": true, "hook_marker_exists": false},
         "hook_0755": {"mode": "0o755", "os_access_X_OK": true, "commit_ok": false, "commit_info": "BLOCKED-BY-POLICY: secret scan failed", "did_commit": false, "head_unchanged": true, "hook_marker_exists": true},
         "direct_git_control": "git commit -am in the same worktree with the 0755 hook: rc=1, stderr 'BLOCKED-BY-POLICY: secret scan failed'",
@@ -187,7 +187,7 @@
         "windows_note": "The 0755 chmod added in 35620dd is test-only (packages/plugin/tests/test_v25_git_isolation.py:50-59,458); Windows ignores the exec bit, so the POSIX semantics can only be proven on a POSIX filesystem, which this probe did."
       },
       "commands": [
-        "wsl -d hermes-lab -u hermes -- python3 /mnt/c/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify2/probe_c_posix_hook.py"
+        "wsl -d <distro> -u <user> -- python3 /mnt/c/Users/example/AppData/Local/hermes/cache/scratch/git-reverify2/probe_c_posix_hook.py"
       ],
       "residual_risks": [
         "Only pre-commit was exercised; commit-msg and post-commit hooks share the same git invocation, so they follow.",

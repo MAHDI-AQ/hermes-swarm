@@ -184,7 +184,7 @@ def test_live_hermes_deferral_never_defer_registry_and_config(tmp_path, monkeypa
         cfg = deferral.ToolSearchConfig.from_raw({"enabled": "on", "never_defer": [cfg_tool]})
         assembled = deferral.assemble_tool_defs(
             [td_for(eager_tool), td_for(normal_tool), td_for(cfg_tool)],
-            context_length=200_000,
+            context_length=64_000,
             config=cfg,
         )
         visible_names = {td["function"]["name"] for td in assembled.tool_defs}

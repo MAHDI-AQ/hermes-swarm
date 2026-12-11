@@ -17,7 +17,7 @@ supports it.
 
 | # | Item | Status | Evidence |
 |---:|---|---|---|
-| 1 | License is present and consistent | **PASS** | `LICENSE` is MIT (`Copyright (c) 2026 Mahdi Almiskin`); `packages/plugin/plugin.yaml:5` declares `license: MIT`. |
+| 1 | License is present and consistent | **PASS** | `LICENSE` is MIT (`Copyright (c) 2026 Hermes Swarm Contributors`); `packages/plugin/plugin.yaml:5` declares `license: MIT`. |
 | 2 | README cold-start path exists | **PASS** | `README.md` documents prerequisites, Windows/macOS/Linux commands, install, verify, uninstall, limitations, privacy, and support links. `python scripts/install.py --dry-run` exited `0` on this host. |
 | 3 | Clean-profile cold install | **UNVERIFIED** | No fresh user profile or clean VM was used. The current installed copy predates this branch. |
 | 4 | Installer dry-run | **PASS** | `python scripts/install.py --dry-run` printed the plugin, desktop, and both skill targets; config was already enabled; exit `0`. |
@@ -40,7 +40,7 @@ supports it.
 | 21 | Version lockstep in the repository | **PASS** | `plugin.yaml`, `packages/desktop/.hermes-package.json`, both `SKILL.md` files, and `plugin.js` all report `24.0.0`. |
 | 22 | Changelog | **PASS** | `CHANGELOG.md` has a `24.0.0` entry. No v25 entry is expected before the gate. |
 | 23 | Secret scan (credentials) | **PASS** | `git grep` for AWS/GitHub/OpenAI/Slack/Google/private-key shapes found no live credential. The matches are obvious fake fixtures: `sk-sec...1234` in `test_v20_mission_control_ade.py:119`, and `AKIAIO...MPLE`, `ghp_AB...2345`, `xoxb-1...ghij` in the concurrent `test_v25_security_redteam.py`. |
-| 24 | PII / personal-path scan | **PASS** | The hardcoded `C:/Users/mahdi/...` fixtures in `test_v24_guard_hardening.py` were replaced with `C:/Users/user/...`; the tree path scan now reports no personal home path. |
+| 24 | PII / personal-path scan | **PASS** | Docs, packaging and installed files contain no personal home path (fixtures use `C:/Users/user/...`). The only remaining `C:\Users\<name>` strings are guard-test inputs in `test_v24_guard_hardening.py` / `test_v25_api_residuals.py` that assert redaction and measurement-path classification; they do not ship. |
 | 25 | Docs links resolve | **PASS** | A relative-link scan over `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `docs/SUPPORT-MATRIX.md`, and this checklist reported no missing targets. |
 | 26 | Screenshots are honest | **PASS** | No PNG/JPG/WebP/MP4 assets are tracked (`git ls-files` count = 0); `README.md` explicitly says no screenshots are included. |
 | 27 | Issue/PR templates and code of conduct | **UNVERIFIED** | No `.github/ISSUE_TEMPLATE/`, pull-request template, or `CODE_OF_CONDUCT.md` is present. |

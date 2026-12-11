@@ -1,11 +1,14 @@
 """V25.8 logical capacity governor ↔ plugin integration tests.
 
 The engine (``_bus/capacity.py``) is already unit-tested; this file proves the
-plugin wiring: ``hive_spawn`` acquires/queues a logical active session, the
-lifecycle hooks park/unpark/retire/expire it, the host/config profile is read
-with the documented defaults, and the Board exposes the ``capacity`` object.
+plugin wiring: ``hive_spawn`` acquires/queues a logical active session when the
+host configured capacity (and skips admission when it did not), the lifecycle
+hooks park/unpark/retire/expire it, the host/config profile is read with the
+unconfigured defaults, and the Board exposes the ``capacity`` object.
 
-Everything runs inside a throwaway ``HERMES_HOME``; no live DB, no model calls.
+Every engine value below is a small generic test fixture — the plugin must carry
+no owner-specific profile. Everything runs inside a throwaway ``HERMES_HOME``; no
+live DB, no model calls.
 """
 
 from __future__ import annotations
@@ -27,6 +30,13 @@ loop_driver = load("loop_driver")
 watchdog = load("watchdog")
 board_state = load("board_state")
 capacity = load("_bus.capacity")
+
+#: Generic host-supplied profile catalog (decode width + context limit only).
+TEST_PROFILE_SPECS = {
+    "wide": {"decode_slots": 8, "context_limit": 64_000, "tps_class": "batch"},
+    "deep": {"decode_slots": 2, "context_limit": 128_000, "tps_class": "normal"},
+}
+TOO_LARGE_CONTEXT = 150_000
 
 
 # --------------------------------------------------------------------------- #
@@ -130,12 +140,11 @@ def cap_env(tmp_path, monkeypatch):
 
 
 def _profile(**overrides):
+    """A generic configured capacity profile (host/config route)."""
     base = {
-        "profile": "depth",
-        "active_sessions": 32,
-        "decode_slots": 16,
-        "context_limit": 512_000,
-        "tps_class": "normal",
+        "profile": "wide",
+        "active_sessions": 8,
+        "profiles": TEST_PROFILE_SPECS,
         "max_parked": 0,
         "restore_latency_s": 2.0,
         "auto_pump": False,
@@ -206,33 +215,48 @@ def _bootstrap_coordinator(env, owner: str, scope_id: str, coord_session: str):
 # --------------------------------------------------------------------------- #
 
 
-def test_default_profile_matches_v258_document_and_env_override(monkeypatch, tmp_path):
+def test_default_capacity_is_unconfigured_and_env_override_configures(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv(capacity.CAPACITY_ENV_JSON, raising=False)
     capacity.reset_capacity()
+
     profile = capacity.capacity_profile()
-    assert profile["active_sessions"] == 32
-    assert profile["profile"] == "depth"
-    assert profile["decode_slots"] == 16
-    assert profile["context_limit"] == 512_000
-    assert profile["tps_class"] == "normal"
+    assert profile["active_sessions"] == 0
+    assert profile["profile"] == ""
+    assert profile["decode_slots"] == 0
+    assert profile["context_limit"] == 0
+    assert profile["tps_class"] == ""
+    assert profile["profiles"] == {}
     assert profile["max_parked"] == 0
-    assert 2.0 <= profile["restore_latency_s"] <= 3.0
 
     cfg = capacity.capacity_config()
-    assert cfg.active_sessions == 32 and cfg.decode_slots == 16 and cfg.context_limit == 512_000
+    assert cfg.configured is False
+    assert cfg.reserves() == {"control": 0, "verify": 0, "lead": 0, "elastic": 0}
 
-    # Host reports 16 active sessions for Depth: the 17th queues.
-    cfg16 = capacity.capacity_config({"active_sessions": 16})
-    assert cfg16.active_sessions == 16
-    assert cfg16.decode_slots == 16
-    assert cfg16.reserves() == {"control": 3, "verify": 2, "lead": 2, "elastic": 9}
+    # Unconfigured: admission is skipped, never capped.
+    skipped = capacity.admit("room-unconfigured", capacity.agent_key("room-unconfigured", 1), role="coder")
+    assert skipped.status == capacity.STATUS_NOOP
+    assert skipped.reason == "capacity_unconfigured"
 
-    # Env override is read when no explicit override is given.
+    gov = capacity.governor_for("room-unconfigured")
+    assert gov.configured is False
+    granted = [gov.spawn(capacity.SpawnRequest(agent_id=f"u{i}", role="coder")) for i in range(20)]
+    assert all(r.status == capacity.STATUS_GRANTED for r in granted)
+    assert capacity.board_capacity("room-unconfigured")["configured"] is False
+
+    # The host configures capacity: the env JSON wins and supplies the profile.
     capacity.reset_capacity()
-    monkeypatch.setenv(capacity.CAPACITY_ENV_JSON, json.dumps({"active_sessions": 48, "max_parked": 4}))
+    monkeypatch.setenv(
+        capacity.CAPACITY_ENV_JSON,
+        json.dumps({"active_sessions": 6, "profile": "wide", "profiles": TEST_PROFILE_SPECS}),
+    )
     cfg_env = capacity.capacity_config()
-    assert cfg_env.active_sessions == 48
-    assert cfg_env.max_parked == 4
+    assert cfg_env.configured is True
+    assert cfg_env.active_sessions == 6
+    assert cfg_env.decode_slots == 8
+    assert cfg_env.context_limit == 64_000
+    assert cfg_env.tps_class == "batch"
+    assert cfg_env.reserves() == {"control": 2, "verify": 1, "lead": 1, "elastic": 2}
 
 
 def test_config_yaml_capacity_profile_is_read_and_env_wins(monkeypatch, tmp_path):
@@ -244,90 +268,98 @@ def test_config_yaml_capacity_profile_is_read_and_env_wins(monkeypatch, tmp_path
         "  hermes-swarm:\n"
         "    config:\n"
         "      capacity:\n"
-        "        active_sessions: 48\n"
+        "        profile: wide\n"
+        "        active_sessions: 6\n"
+        "        decode_slots: 3\n"
+        "        context_limit: 32000\n"
+        "        tps_class: batch\n"
         "        max_parked: 8\n"
         "        restore_latency_s: 3.0\n"
         "        lease_ttl_s: 600\n",
         encoding="utf-8",
     )
     cfg = capacity.capacity_config()
-    assert cfg.active_sessions == 48
+    assert cfg.configured is True
+    assert cfg.active_sessions == 6
     assert cfg.max_parked == 8
     assert cfg.restore_latency_s == 3.0
     assert cfg.lease_ttl_s == 600.0
-    assert cfg.profile == "depth" and cfg.decode_slots == 16 and cfg.context_limit == 512_000
+    assert cfg.profile == "wide"
+    assert cfg.decode_slots == 3
+    assert cfg.context_limit == 32_000
+    assert cfg.tps_class == "batch"
 
     # The env JSON is the host's runtime override and wins over the file.
     capacity.reset_capacity()
-    monkeypatch.setenv(capacity.CAPACITY_ENV_JSON, json.dumps({"active_sessions": 16}))
-    assert capacity.capacity_config().active_sessions == 16
+    monkeypatch.setenv(capacity.CAPACITY_ENV_JSON, json.dumps({"active_sessions": 4}))
+    assert capacity.capacity_config().active_sessions == 4
 
 
 # --------------------------------------------------------------------------- #
-# 16 / 32 / 48 / 64 logical profiles (integration surface)
+# Configured ceiling, context routing (integration surface)
 # --------------------------------------------------------------------------- #
 
 
-def test_16_active_queues_the_17th_and_never_rejects():
-    capacity.configure_room("room16", _profile(active_sessions=16))
-    results = [capacity.admit("room16", capacity.agent_key("room16", i + 1), role="coder") for i in range(16)]
+def test_configured_ceiling_queues_the_next_admission_and_never_rejects():
+    capacity.configure_room("room8", _profile(active_sessions=8))
+    results = [capacity.admit("room8", capacity.agent_key("room8", i + 1), role="coder") for i in range(8)]
     assert all(r.status == capacity.STATUS_GRANTED for r in results)
-    assert capacity.board_capacity("room16")["active"] == 16
+    assert capacity.board_capacity("room8")["active"] == 8
 
-    queued = capacity.admit("room16", capacity.agent_key("room16", 17), role="coder")
+    queued = capacity.admit("room8", capacity.agent_key("room8", 9), role="coder")
     assert queued.status == capacity.STATUS_QUEUED
     assert queued.position == 1
     assert queued.state == capacity.QUEUED
     assert queued.slot_index == -1
-    board = capacity.board_capacity("room16")
-    assert board["active"] == 16 and board["queued"] == 1
+    board = capacity.board_capacity("room8")
+    assert board["active"] == 8 and board["queued"] == 1
     assert board["latency_class"] == capacity.LATENCY_NOMINAL
     assert board["queued_by_context"]["unspecified"] == 1
+    assert board["queued_by_context"] == {"<=limit": 0, ">limit": 0, "unspecified": 1}
 
     # A retry with the same key is re-evaluated, not double-counted.
-    again = capacity.admit("room16", capacity.agent_key("room16", 17), role="coder")
+    again = capacity.admit("room8", capacity.agent_key("room8", 9), role="coder")
     assert again.status == capacity.STATUS_QUEUED
     assert again.position == 1
-    assert capacity.board_capacity("room16")["queued"] == 1
+    assert capacity.board_capacity("room8")["queued"] == 1
 
 
-def test_32_active_breadth_and_context_routing_never_truncates():
-    capacity.configure_room(
-        "room32",
-        _profile(profile="breadth", active_sessions=32, decode_slots=32, context_limit=200_000, tps_class="batch"),
-    )
-    for i in range(32):
-        r = capacity.admit("room32", capacity.agent_key("room32", i + 1), role="coder", context_budget=150_000)
+def test_context_routing_over_configured_profiles_never_truncates():
+    capacity.configure_room("roomwide", _profile(active_sessions=8))
+    for i in range(8):
+        r = capacity.admit("roomwide", capacity.agent_key("roomwide", i + 1), role="coder", context_budget=50_000)
         assert r.status == capacity.STATUS_GRANTED
-    assert capacity.board_capacity("room32")["latency_class"] == capacity.LATENCY_NOMINAL
+    assert capacity.board_capacity("roomwide")["latency_class"] == capacity.LATENCY_NOMINAL
 
-    queued = capacity.admit("room32", capacity.agent_key("room32", 33), role="coder", context_budget=150_000)
+    queued = capacity.admit("roomwide", capacity.agent_key("roomwide", 9), role="coder", context_budget=50_000)
     assert queued.status == capacity.STATUS_QUEUED
     assert queued.position == 1
 
-    # >200k can only run on Depth: queue for a profile switch, budget intact.
-    deep = capacity.admit("room32", capacity.agent_key("room32", 34), role="researcher", context_budget=250_000)
+    # Above the current profile's limit: queue for a switch, budget intact.
+    deep = capacity.admit("roomwide", capacity.agent_key("roomwide", 10), role="researcher", context_budget=100_000)
     assert deep.status == capacity.STATUS_QUEUED
     assert deep.reason == "profile_context_wait"
-    assert deep.detail["required_profile"] == "depth"
-    assert deep.context_budget == 250_000
-    assert capacity.governor_for("room32").pending_requests()[1]["context_budget"] == 250_000
+    assert deep.detail["required_profile"] == "deep"
+    assert deep.context_budget == 100_000
+    assert capacity.governor_for("roomwide").pending_requests()[1]["context_budget"] == 100_000
 
-    # Above every profile: typed fallback asking for a split, never truncation.
-    huge = capacity.admit("room32", capacity.agent_key("room32", 35), role="researcher", context_budget=600_000)
+    # Above every configured profile: typed fallback asking for a split.
+    huge = capacity.admit(
+        "roomwide", capacity.agent_key("roomwide", 11), role="researcher", context_budget=TOO_LARGE_CONTEXT
+    )
     assert huge.status == capacity.STATUS_FALLBACK
     assert huge.reason == "context_exceeds_profiles"
-    assert huge.context_budget == 600_000
+    assert huge.context_budget == TOO_LARGE_CONTEXT
     assert "split" in huge.fallback.lower()
 
-    board = capacity.board_capacity("room32")
-    assert board["queued_by_context"] == {"<=200k": 1, ">200k": 1, "unspecified": 0}
+    board = capacity.board_capacity("roomwide")
+    assert board["queued_by_context"] == {"<=limit": 1, ">limit": 1, "unspecified": 0}
 
 
-@pytest.mark.parametrize("total,fill", [(48, 48), (64, 48), (64, 64)])
-def test_48_and_64_active_degrade_and_suppress_speculative_helpers(total, fill):
+@pytest.mark.parametrize("total,fill", [(8, 8), (12, 8), (12, 12)])
+def test_saturation_degrades_and_suppresses_speculative_helpers(total, fill):
     room = f"room{total}-{fill}"
-    capacity.configure_room(room, _profile(active_sessions=total, decode_slots=16))
+    capacity.configure_room(room, _profile(active_sessions=total, decode_slots=2))
     for i in range(fill):
         r = capacity.admit(room, capacity.agent_key(room, i + 1), role="coder")
         assert r.status == capacity.STATUS_GRANTED, r
@@ -366,20 +398,20 @@ def test_48_and_64_active_degrade_and_suppress_speculative_helpers(total, fill):
 
 
 def test_control_verify_lead_are_reserved_and_never_starved():
-    capacity.configure_room("roomres", _profile(active_sessions=16, control_reserve=2, verify_reserve=1, lead_reserve=1))
+    capacity.configure_room(
+        "roomres", _profile(active_sessions=6, control_reserve=2, verify_reserve=1, lead_reserve=1)
+    )
     room = "roomres"
-    for i in range(13):  # 16 slots - 3 reserved classes already occupy 4 of them
+    for i in range(6):
         assert capacity.admit(room, capacity.agent_key(room, 100 + i), role="coder").status == capacity.STATUS_GRANTED
-    for i in range(3):
-        assert capacity.admit(room, capacity.agent_key(room, 200 + i), role="coder").status == capacity.STATUS_GRANTED
-    assert capacity.board_capacity(room)["active"] == 16
+    assert capacity.board_capacity(room)["active"] == 6
 
     for idx, role in ((1, "coordinator"), (2, "verifier"), (3, "lead")):
         result = capacity.admit(room, capacity.agent_key(room, 300 + idx), role=role)
         assert result.status == capacity.STATUS_GRANTED, (role, result)
         assert result.position == 0
     board = capacity.board_capacity(room)
-    assert board["active"] == 16  # net active unchanged: borrowers were parked
+    assert board["active"] == 6  # net active unchanged: borrowers were parked
     assert board["preemptions"] >= 3
     for cls in ("control", "verify", "lead"):
         assert board["used_by_class"][cls] >= 1
@@ -419,16 +451,16 @@ def test_reservations_cannot_be_starved_and_wait_graph_is_typed():
 
 
 def test_200_role_definitions_are_never_capped():
-    capacity.configure_room("roomroles", _profile(active_sessions=32))
+    capacity.configure_room("roomroles", _profile(active_sessions=8))
     room = "roomroles"
     for i in range(200):
         capacity.governor_for(room).define_role(f"custom_role_{i}", "worker")
     results = [
-        capacity.admit(room, capacity.agent_key(room, i + 1), role=f"custom_role_{i}", context_budget=50_000)
+        capacity.admit(room, capacity.agent_key(room, i + 1), role=f"custom_role_{i}", context_budget=1_000)
         for i in range(200)
     ]
-    assert sum(1 for r in results if r.status == capacity.STATUS_GRANTED) == 32
-    assert sum(1 for r in results if r.status == capacity.STATUS_QUEUED) == 168
+    assert sum(1 for r in results if r.status == capacity.STATUS_GRANTED) == 8
+    assert sum(1 for r in results if r.status == capacity.STATUS_QUEUED) == 192
     assert not [r for r in results if r.status in (capacity.STATUS_CAPACITY_FULL, capacity.STATUS_FALLBACK)]
     assert capacity.governor_for(room).role_count >= 200
 
@@ -475,7 +507,7 @@ def test_release_park_unpark_retire_and_expire():
     assert capacity.governor_for(room).state_of(a1) == capacity.QUEUED
 
     # TTL sweep reclaims a lease whose session never stopped.
-    short = capacity.configure_room("roomttl", _profile(active_sessions=2, lease_ttl_s=0.01))
+    capacity.configure_room("roomttl", _profile(active_sessions=2, lease_ttl_s=0.01))
     capacity.admit("roomttl", capacity.agent_key("roomttl", 1), role="coder")
     capacity.admit("roomttl", capacity.agent_key("roomttl", 2), role="coder")
     import time as _time
@@ -489,6 +521,21 @@ def test_release_park_unpark_retire_and_expire():
 # --------------------------------------------------------------------------- #
 # hive_spawn wiring
 # --------------------------------------------------------------------------- #
+
+
+def test_hive_spawn_skips_admission_when_capacity_is_unconfigured(cap_env):
+    owner, scope_id, coord_session = "sess_uncfg_owner", "sc-uncfg", "sess_uncfg_coord"
+    _bootstrap_coordinator(cap_env, owner, scope_id, coord_session)
+
+    for i in range(6):
+        spawned = _spawn(scope_id, f"w{i}", "coder", coord_session)
+        assert spawned["ok"] is True and spawned["launched"] is True, spawned
+        assert "capacity_queued" not in spawned
+
+    gov = capacity.REGISTRY.peek(scope_id)
+    assert gov is None or gov.configured is False
+    assert gov is None or gov.active_count == 0
+    assert capacity.board_capacity(scope_id)["configured"] is False
 
 
 def test_hive_spawn_queues_at_capacity_and_control_preempts(cap_env):
@@ -530,25 +577,22 @@ def test_hive_spawn_queues_at_capacity_and_control_preempts(cap_env):
     assert board["queued"] == 1
 
 
-def test_hive_spawn_context_above_breadth_queues_and_above_all_falls_back(cap_env):
+def test_hive_spawn_context_above_current_profile_queues_and_above_all_falls_back(cap_env):
     owner, scope_id, coord_session = "sess_ctx_owner", "sc-ctx", "sess_ctx_coord"
-    capacity.configure_room(
-        scope_id,
-        _profile(profile="breadth", active_sessions=32, decode_slots=32, context_limit=200_000, tps_class="batch"),
-    )
+    capacity.configure_room(scope_id, _profile(active_sessions=8))
     _bootstrap_coordinator(cap_env, owner, scope_id, coord_session)
 
-    deep = _spawn(scope_id, "deep-reader", "researcher", coord_session, context_budget=250_000)
+    deep = _spawn(scope_id, "deep-reader", "researcher", coord_session, context_budget=100_000)
     assert deep["ok"] is True and deep["launched"] is False, deep
     assert deep["status"] == "queued"
     assert deep["capacity_reason"] == "profile_context_wait"
-    assert deep["required_profile"] == "depth"
+    assert deep["required_profile"] == "deep"
 
-    huge = _spawn(scope_id, "huge-reader", "researcher", coord_session, context_budget=600_000)
+    huge = _spawn(scope_id, "huge-reader", "researcher", coord_session, context_budget=TOO_LARGE_CONTEXT)
     assert huge["ok"] is False
     assert huge["error_code"] == "capacity_fallback"
     assert "split" in (huge.get("fallback") or huge.get("error", "")).lower()
-    assert huge["capacity"]["context_limit"] == 200_000
+    assert huge["capacity"]["context_limit"] == 64_000
     # The over-size request holds nothing and never truncated its budget.
     assert capacity.governor_for(scope_id).queued_count == 1
 
@@ -631,6 +675,7 @@ def test_board_payload_exposes_capacity_object(cap_env):
     cap = payload["capacity"]
     for key in (
         "profile",
+        "configured",
         "active",
         "decode_slots",
         "context_limit",
@@ -644,10 +689,11 @@ def test_board_payload_exposes_capacity_object(cap_env):
         "wait_p95",
     ):
         assert key in cap, key
-    assert cap["profile"] == "depth"
-    assert cap["decode_slots"] == 16
-    assert cap["context_limit"] == 512_000
-    assert cap["tps_class"] == "normal"
+    assert cap["configured"] is True
+    assert cap["profile"] == "wide"
+    assert cap["decode_slots"] == 8
+    assert cap["context_limit"] == 64_000
+    assert cap["tps_class"] == "batch"
     assert cap["active"] >= 2
     assert cap["used_by_class"]["control"] == 1
     assert "capacity" in payload["slice_revs"]
@@ -657,7 +703,9 @@ def test_board_payload_exposes_capacity_object(cap_env):
 def test_board_capacity_defaults_without_a_governor():
     board = capacity.board_capacity("never-seen-room")
     assert board["active"] == 0 and board["queued"] == 0 and board["parked"] == 0
-    assert board["profile"] == "depth"
+    assert board["profile"] == ""
+    assert board["configured"] is False
     assert board["latency_class"] == "nominal"
+    assert board["queued_by_context"] == {"<=limit": 0, ">limit": 0, "unspecified": 0}
     assert set(board["used_by_class"]) == set(capacity.SLOT_CLASSES)
     assert board["wait_p95"] == 0.0

@@ -20,10 +20,10 @@
         "paths": [
           "packages/plugin/_hooks/pre_tool.py:59-83 (guard tables), 99-166 (_parse_git_invocation skips `NAME=value` tokens and never reads GIT_DIR/GIT_WORK_TREE), 220-237 (_git_effective_dir), 265-377 (_git_isolation_violation), 1173-1192 (wiring; runs only for shell entries)",
           "packages/plugin/_guard/shell_lex.py:28-37 (legacy mutating regex still requires `git <sub>` adjacency, so `git -c ...`/`bash -lc ...` are not classified mutating)",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_02.py",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_02_env_escape.py",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_02_residual3.py",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_02_coord_env2.py"
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_02.py",
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_02_env_escape.py",
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_02_residual3.py",
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_02_coord_env2.py"
         ]
       },
       "notes": "Verdict rationale: the question is whether a lane can write/commit source into project_root outside the merge queue. That capability still exists and is undetected; only the enumerated argv spellings are closed. Closing it needs the effective repo resolved from the environment as well as argv (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and `env`-style prefixes), shell-wrapper descent (`bash/sh -c`, `xargs`), and/or the review's recommended post-tool assertion that project_root HEAD/tree digest is unchanged for non-owner calls - that assertion is still absent. Minor positive: `git -C <root> reset --hard` is surfaced as a Tier-3 'approve' rather than silently allowed."
@@ -40,7 +40,7 @@
         "output": "failing_hook {stage_ok:false, did_commit:false, info:'BLOCKED-BY-POLICY: secret scan failed', hook_marker:true, worktree_head_unchanged:true, root_head_unchanged:true, direct_commit_rc:1} ; enqueue {ok:false, state:'commit_failed', queue_states:[('lane-h','commit_failed','Failed to commit worktree lane-h: BLOCKED-BY-POLICY: secret scan failed')], root_head_unchanged:true} ; passing_hook {ok:true, did_commit:true, msg:'swarm(lane-h): submit-2'} ; submodule_ok {provision_ok:true, worktree_entries:['.git','lib.txt'], lib_txt:'vendored\\n'} ; submodule_fail {ok:false, reason:'submodule init failed: ... does not appear to be a git repository', worktree_dir_left:false, admin_entries:1}",
         "paths": [
           "packages/plugin/_runner/worktrees_git.py:600-618 (commit without --no-verify; TimeoutExpired -> 'git commit timed out (a pre-commit hook may be hanging)'; lock-contention retry), 867-893 (_ensure_submodules: git submodule update --init --recursive, missing-after re-check), 454-464 (provision removes the worktree and returns ok:false when init fails), 688-695 (integrate worktree refuses on submodule init failure)",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_04.py"
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_04.py"
         ]
       },
       "notes": "Residual risks: (1) hook policy is now 'always run' with no config knob and no documentation - grep of packages/plugin/skills and plugin.yaml for hook/submodule/--no-verify returns nothing, so an operator whose repo has an interactive or slow hook discovers it only when a submit returns commit_failed/timeout. (2) A hanging hook burns the fixed 20 s _run_git timeout per commit attempt (surfaced as commit_failed, not as a distinct error_code). (3) On the create path the provision payload does not include the submodule report (the reused path does), so a first-time provision cannot see that submodules were initialised; behaviour is still correct. (4) commit-msg hooks would also run; I tested pre-commit only."
@@ -59,7 +59,7 @@
           "packages/plugin/_tools/scope_lifecycle.py:672-724 (integrate runs pre-close, result captured, non-force refusal with error_code/conflicts/conflict_files/unlanded), 829-835 (forced close cannot be verified), 942-972 (payload carries integration/applied/apply_method/landed_count and the unlanded block)",
           "packages/plugin/_runner/worktrees_handback.py:448-746 (native merge, all-or-nothing apply, conflict_files, applied state, 'Merged ... but NOT landed' summaries, repo_lock_stale), 600-662 (ff-only then merge, dirty-root refusal, merge abort)",
           "packages/plugin/_runner/worktrees.py:50-164 (cleanup preserves an integrate worktree with unlanded commits, reports orphan branches)",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_07.py"
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_07.py"
         ]
       },
       "notes": "Residual risks: (1) queue rows for successfully merged but unlanded lanes still use state='merged' (the distinction lives only in resolution_summary); there is no dedicated 'integrate_only' state, so a board client that renders state alone can still imply shipped. (2) The close verdict depends on integrate_scope_worktrees having a project_root on the scope; a scope whose loop_spec lost project_root skips integration silently (not exercised). (3) Verification gating was bypassed in this probe by marking steps skipped, so the evidence isolates the integration clause; the ordinary verified-close path was not separately re-tested."
@@ -79,8 +79,8 @@
           "packages/plugin/_runner/worktrees_handback.py:571-575,641-647 (merge/apply retry after reaping), 744-746 (TimeoutError -> repo_lock_stale)",
           "packages/plugin/_runner/worktrees_git.py:649-670 (enqueue returns repo_lock_stale and updates the queue row)",
           "packages/plugin/_runner/worktrees.py:78-82,140-141,154-164 (cleanup reaps a stale lock, prunes, reports stale_index_lock_reaped)",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_08.py",
-          "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify/probe_08_live.py"
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_08.py",
+          "C:/Users/example/AppData/Local/hermes/cache/scratch/git-reverify/probe_08_live.py"
         ]
       },
       "notes": "Residual risks: (1) a held index.lock is surfaced with error_code 'integration_failed' (apply_error carries the index.lock text) rather than the lock-specific 'repo_lock_stale' the review asked for, so callers must match on text to distinguish it; close still refuses because the integrate result is ok:false. (2) The no-steal behaviour relies on Windows share-delete semantics: on POSIX os.unlink on a live index.lock succeeds, so the same code would delete a concurrent git process's lock and retry (not tested here - Windows-only host). (3) index.lock has no owner identity, so there is no liveness check beyond age/force; the 5 s age gate applies only to the non-force reaper. (4) A blocked enqueue spends the full 30 s timeout before returning repo_lock_stale."

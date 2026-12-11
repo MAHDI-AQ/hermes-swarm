@@ -27,28 +27,15 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 | `packages/plugin/skills/` | Bundled `swarm` and `swarm-cooperation` skills installed to `$HERMES_HOME/skills/` |
 | `scripts/install.py` + `scripts/uninstall.py` | Idempotent installer/uninstaller & `--verify` parity check |
 
-## Hermes Lab VM (isolated plugin testing)
+## Isolated live testing
 
-Use the dedicated WSL2 distro `hermes-lab` for live Hermes/plugin experiments. Never restart or mutate the
-primary Hermes install to test plugin code. This section is deliberately sprint-agnostic: sync the repo to
-whatever branch or release is under test, and do not encode a version number here.
-
-- **Launch:** `wsl -d hermes-lab -u hermes -- bash -lc 'export PATH="$HOME/.local/bin:$PATH"; hermes ...'`
-- **Repo:** clone this repository into `~/hermes-swarm-native`; before each experiment, fetch and check out the
-  branch under test. Install with `python3 scripts/install.py`; verify with
-  `hermes plugins doctor hermes-swarm --ci` (expect the manifest's tool/hook counts).
-- **Model policy:** use only the route configured in the VM; do not let delegation or auxiliary tasks fall back
-  to another model. The current lab route is `opencode-go` / `deepseek-v4.1-flash` with
-  `agent.reasoning_effort: medium` and `delegation.reasoning_effort: medium`. The owner may change this route;
-  change it in config, not in this file.
-- **Quota discipline:** prefer unit/integration tests that make no LLM calls. Run targeted tests first; the full
-  suite only before integration. One minimal live completion per test batch; keep
-  `delegation.max_concurrent_children` small and `max_spawn_depth: 1`. Kill the swarm and terminate the distro
-  after the experiment. The goal is to prove functionality, not to ship a finished product in the VM.
-- **Secrets:** `.env` is `0600`; copy only the needed key into the VM; never print or commit credentials.
-- **Closeout:** record the evidence, kill the swarm, `wsl --terminate hermes-lab`, and export a snapshot when a
-  configuration is worth keeping. A green unit suite is not a live-swarm proof; a live-swarm proof is not a
-  reason to leave the VM running.
+Run live Hermes/plugin experiments in an isolated Hermes profile or a throwaway VM/container with its own
+`HERMES_HOME`. Never mutate or restart the primary Hermes install to test plugin code: install with
+`python3 scripts/install.py`, verify with `hermes plugins doctor hermes-swarm --ci`, and prove live behaviour
+there. Prefer tests that make no LLM calls; use the host's configured model route rather than hardcoding one.
+Record the evidence, tear down the test profile/VM, and leave no credentials or state behind. A green unit
+suite is not a live-swarm proof, and a live-swarm proof is not a reason to leave the isolated environment
+running.
 
 ## Invariants
 
