@@ -228,8 +228,8 @@ Checklist, all evidence-backed:
 - **The inference engine owns sessions, KV caches and decode slots.** The plugin must not manage VRAM,
   KV-cache eviction, or a model runtime. Hermes sees an API capacity profile.
 - Current profile: **32 active sessions, 32 KV caches ready**, with two decode modes:
-  - **Depth:** 16 parallel decode slots, **512k context per agent**, normal TPS.
-  - **Breadth:** 32 parallel decode slots, **200k context per agent**, **20–30 TPS**.
+  - **Depth:** 16 parallel decode slots, **512k context per agent**, ~70 TPS/slot, **~1,200 aggregate TPS**.
+  - **Breadth:** 32 parallel decode slots, **200k context per agent**, **20–30 TPS/slot**, **~640–960 aggregate TPS**.
 - 48/64 active is possible but roughly doubles latency because only 16 or 32 can decode in parallel.
   Hundreds of agents can be parked/retired to RAM/NVMe and restored in seconds.
 - **Tens to hundreds** on other hosts. The plugin limits only **logical active sessions**; role definitions,
@@ -250,11 +250,11 @@ through the host, not memory operations.
 
 ### Decode profiles
 
-| Profile | Decode slots | Context per agent | TPS | Best for |
-|---|---:|---:|---|---|
-| **Depth** | 16 | 512k | normal | long-context codebases, research, control/verification, interactive work |
-| **Breadth** | 32 | 200k | 20–30 | many small tasks, parallel workers, batch work |
-| **Oversubscribed** | 16 or 32 decode | profile-dependent | doubles latency | 48/64 active; extra sessions parked/queued |
+| Profile | Decode slots | Context per agent | TPS per slot | Aggregate TPS | Best for |
+|---|---:|---:|---:|---:|---|
+| **Depth** | 16 | 512k | ~70 | ~1,200 | long-context codebases, research, control/verification, interactive work |
+| **Breadth** | 32 | 200k | 20–30 | ~640–960 | many small tasks, parallel workers, batch work |
+| **Oversubscribed** | 16 or 32 decode | profile-dependent | profile-dependent | no decode gain | 48/64 active; extra sessions parked/queued |
 
 Admission is **context-aware**:
 
