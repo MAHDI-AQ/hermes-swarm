@@ -225,36 +225,39 @@ Checklist, all evidence-backed:
 
 ### Target
 
-- **32 live sessions on the current server**: a hot VRAM set plus warm RAM / cold NVMe sessions,
-  paged in on demand with ~2–3 s added latency. Agents mostly wait on tool calls, so paging is
-  acceptable outside the control plane.
-- **Tens to hundreds** on other hosts. The only hard limit is the number of hot/parallel slots.
-  Role definitions, tasks, scopes and messages are **not** capped.
+- **The inference engine owns sessions, KV caches and decode slots.** The plugin must not manage VRAM,
+  KV-cache eviction, or a model runtime. Hermes sees an API capacity profile.
+- Current profile: **32 active sessions, 16 parallel decode slots, 32 KV caches ready**; 48/64 active is
+  possible but roughly doubles latency because only 16 can decode in parallel. Hundreds of agents can be
+  parked/retired to RAM/NVMe and restored in seconds.
+- **Tens to hundreds** on other hosts. The plugin limits only **logical active sessions**; role definitions,
+  tasks, scopes and parked sessions are not capped.
 - No worker or helper can starve the coordinator, a lead, or an independent verifier.
 
-### Residency tiers
+### Residency is engine-owned
 
-| Tier | Medium | Page-in | Used by |
-|---|---|---|---|
-| **Hot** | VRAM | 0 | Primary, coordinator, chief of staff, active verifier, active leads, running workers |
-| **Warm** | RAM | 1–3 s | parked workers/helpers, idle leads |
-| **Cold** | NVMe | 2–3 s+ | idle sessions, completed workstreams |
+| Layer | Owner | What the plugin sees |
+|---|---|---|
+| Inference engine | engine | active sessions, parallel decode slots, KV-cache readiness, parked/retired state, restore latency |
+| Hermes harness | host | API capacity profile and session lifecycle |
+| Plugin capacity governor | plugin | logical active/queued/parked agents, reservations, queue, preemption requests, wait-for graph |
 
-The scheduler pages an agent in when it has a turn, a message, a claim, or a verification request.
-Control/verify/lead sessions keep hot reservations; workers and helpers are parkable.
+The plugin does **not** page, evict, or pin KV caches. It reads the capacity profile and marks logical
+sessions `active`, `queued`, `parked`, or `retired`. `park`/`unpark` are logical transitions requested
+through the host, not memory operations.
 
 ### Slot classes
 
 | Class | Roles | Reservation | Preemptible | Can spawn |
 |---|---|---|---|---|
-| Control | Primary, coordinator, chief of staff, program office | 2 hot slots or 15–20% | No | Yes |
-| Verify | Independent verifier/auditor | 1 hot slot or 10% | No | No |
-| Lead | Active workstream leads | 1 hot slot per active lead | No | Workers |
+| Control | Primary, coordinator, chief of staff, program office | 2 active-session reservations or 15–20% | No | Yes |
+| Verify | Independent verifier/auditor | 1 active-session reservation or 10% | No | No |
+| Lead | Active workstream leads | 1 active-session reservation per active lead | No | Workers |
 | Worker | Engineers, designers, researchers, writers, testers | Elastic | Park at a safe point | Helpers |
 | Helper | Depth-4 research/test/triage/format helpers | Elastic, lowest | Park immediately | No |
 
-Workers may borrow unused control/lead hot slots, but a control/lead request preempts the borrower.
-Helpers are never a dependency: if no helper slot is available, the worker does the subtask itself.
+Workers may borrow unused control/lead active reservations, but a control/lead request preempts the borrower.
+Helpers are never a dependency: if no helper session is available, the worker does the subtask itself.
 
 ### Admission and deadlock prevention
 
@@ -271,23 +274,28 @@ Helpers are never a dependency: if no helper slot is available, the worker does 
 
 ### Acceptance
 
-- Fill all 16 hot slots with workers: coordinator, lead and verifier still act.
-- Fill all slots with helpers: a lead spawn parks a helper.
+- Fill all 16 decode-parallel slots with workers: coordinator, lead and verifier still act.
+- Fill all 32 active sessions with helpers: a lead spawn parks a helper.
 - All workers waiting on helpers: fallback completes; no deadlock.
-- 32 live sessions with 16 hot: paging preserves state; page-in ≤3 s; control latency unaffected.
-- 100-slot simulation: one lead cannot monopolize; no role/tree/member cap.
-- 200 role definitions, 16 live slots: spawns queue; roles are not capped.
+- 32 active / 16 decode: engine restores parked sessions; control latency unaffected; page-in ≤3 s.
+- 48/64 active: plugin marks `latency_class=degraded`, keeps control/verify/lead reserved, and does not
+  spawn helpers unless a worker explicitly needs one.
+- 100-session simulation: one lead cannot monopolize; no role/tree/member cap.
+- 200 role definitions, 32 active sessions: spawns queue; roles are not capped.
 - Crash/restart: slot leases expire; queue resumes.
 - Close during saturation: verifier reservation holds; no false verified close.
 
 ### Implementation slices
 
-- [ ] `_bus/capacity.py`: slot classes, reservations, queue, leases, park/unpark, preemption, wait-for graph.
-- [ ] `hive_spawn` / lifecycle hooks: acquire/release slot; return `queued` instead of rejecting.
-- [ ] `_runner` residency adapter: page-out/page-in hooks for the host; no plugin-owned model runtime.
-- [ ] Board: `capacity` object (`total`, `hot`, `warm`, `cold`, `used_by_class`, `queued`, `preemptions`, `wait_p95`).
+- [ ] `_bus/capacity.py`: logical slot classes, reservations, queue, leases, park/unpark requests,
+  preemption, wait-for graph. It reads an engine capacity profile; it does not manage KV cache or VRAM.
+- [ ] `hive_spawn` / lifecycle hooks: acquire/release a logical active session; return `queued` instead of rejecting.
+- [ ] `_runner` capacity adapter: read the host/engine profile (`active_sessions`, `parallel_decode`,
+  `max_parked`, `restore_latency_s`, `latency_class`); request park/unpark through the host; no page hooks.
+- [ ] Board: `capacity` object (`active`, `parallel_decode`, `parked`, `queued`, `latency_class`,
+  `used_by_class`, `preemptions`, `wait_p95`).
 - [ ] Watchdog: expired slot leases, starvation/deadlock alerts.
-- [ ] Tests: 16/32/100-slot matrix; 200 role definitions; helper fallback; crash/restart.
+- [ ] Tests: 16/32/48/64 active profiles; 100-session simulation; 200 role definitions; helper fallback; crash/restart.
 - [ ] Docs: support matrix and operator guide for capacity/residency.
 
 ---
