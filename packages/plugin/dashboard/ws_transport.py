@@ -134,27 +134,41 @@ def _hub_resubscribe(
     return new_id, new_room, new_q
 
 
-def _ws_origin_allowed(websocket: Any) -> bool:
-    """Reject cross-site browser WebSocket handshakes; allow native, Desktop, and loopback origins."""
+#: Schemes that carry no trustworthy origin: a sandboxed iframe, a data:/blob: page
+#: and a packaged webview all present one of these, so they are only honoured when
+#: the host itself attested the connection (API-03).
+_OPAQUE_WS_SCHEMES = frozenset({"file", "app", "tauri", "capacitor", "vscode-webview"})
+
+
+def _ws_origin_allowed(websocket: Any, *, host_authenticated: bool = False) -> bool:
+    """Reject cross-site and opaque-origin handshakes unless the host vouched for the caller.
+
+    * no ``Origin`` at all -> a native/Desktop IPC client (``ctx.socket``), allowed;
+    * ``http(s)`` on loopback -> the local cockpit, allowed;
+    * ``null``, ``file:``, ``app:``, ``tauri:`` and other opaque schemes -> accepted only
+      when the host authenticated the socket (or an operator allowlist names it), because
+      any website can frame a document with an opaque origin;
+    * everything else (a real cross-site origin) -> refused.
+    """
     headers = getattr(websocket, "headers", None)
     origin = _auth._header_value(headers, "origin")
-    if not origin:
-        return True
     low = origin.lower().strip()
-    if low == "null":
+    if not low:
         return True
-    parsed = urllib.parse.urlsplit(low)
-    scheme = parsed.scheme
-    host = (parsed.hostname or "").strip("[]").lower()
-    if scheme in ("app", "file", "tauri", "capacitor", "vscode-webview"):
-        return True
-    if scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1"):
-        return True
+
     extra = os.environ.get("HERMES_SWARM_ALLOWED_ORIGINS", "").strip()
     if extra:
         allowed = {x.strip().lower().rstrip("/") for x in extra.split(",") if x.strip()}
         if low.rstrip("/") in allowed:
             return True
+
+    parsed = urllib.parse.urlsplit(low)
+    scheme = parsed.scheme
+    host = (parsed.hostname or "").strip("[]").lower()
+    if scheme in ("http", "https"):
+        return host in ("127.0.0.1", "localhost", "::1")
+    if low == "null" or scheme in _OPAQUE_WS_SCHEMES:
+        return bool(host_authenticated)
     return False
 
 
@@ -414,13 +428,18 @@ async def ws_events(
     stored_session: str = "",
 ):
     """Event-driven WebSocket stream (``hello`` / ``patch`` / ``lane_delta`` / ``heartbeat``)."""
-    if not _ws_origin_allowed(websocket):
+    # API-03: an opaque/null origin is only admitted for a host-attested socket, and the
+    # socket's identity is the host session - never a claimed ?viewer= or a forged header.
+    host_attested = _auth._host_attested(websocket)
+    if not _ws_origin_allowed(websocket, host_authenticated=host_attested):
         try:
             await websocket.close(code=1008)
         except Exception:
             pass
         return
-    eff_viewer, aliases, err, _ = _auth._resolve_viewer_and_aliases(websocket, viewer, stored_session)
+    eff_viewer, aliases, err, _ = _auth._resolve_viewer_and_aliases(
+        _auth._ws_auth_view(websocket), viewer, stored_session
+    )
     await websocket.accept()
     if err:
         try:

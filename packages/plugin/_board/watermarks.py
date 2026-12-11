@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from .room_auth import (
@@ -14,6 +16,19 @@ from .room_auth import (
     _conn_db_identity,
     _get_schema_info,
 )
+
+_AUDIT_ANCHOR_MOD = None
+
+
+def _audit_anchor():
+    """Lazy handle on ``_bus.audit_anchor`` (imported on first use to avoid an import cycle)."""
+    global _AUDIT_ANCHOR_MOD
+    if _AUDIT_ANCHOR_MOD is None:
+        from .._bus import audit_anchor as _mod
+
+        _AUDIT_ANCHOR_MOD = _mod
+    return _AUDIT_ANCHOR_MOD
+
 
 # ── Wave 2.2: Per-Table Watermark Slice Cache & O(1) Incremental audit_verify ──
 
@@ -26,6 +41,59 @@ _AUDIT_CACHE_LOCK = threading.RLock()
 _AUDIT_CACHE_MAX = 64
 _AUDIT_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _AUDIT_INCREMENTAL_STATS: dict[str, int] = {"rows_verified": 0, "full_verifies": 0, "cache_hits": 0}
+
+_DV_WITNESS_LOCK = threading.Lock()
+_DV_WITNESS: dict[str, Any] = {}
+_DV_WITNESS_MAX = 8
+
+
+def _witness_data_version(db_path: str) -> tuple[int, int]:
+    """Return ``(witness_id, data_version)`` from a dedicated read-only connection.
+
+    SQLite only exposes ``PRAGMA data_version`` per connection, and it increments whenever
+    *another* connection commits. Reading it through a small witness connection lets the
+    incremental verifier stay at one statement on the board's own connection while still
+    invalidating the cache when the chain was rewritten out of band (DATA-07).
+    """
+    if not db_path or db_path.startswith(":memory:"):
+        return (0, 0)
+    with _DV_WITNESS_LOCK:
+        conn = _DV_WITNESS.get(db_path)
+        if conn is not None and not Path(db_path).is_file():
+            # Never hold a handle to a deleted partition (Windows would refuse the delete).
+            _DV_WITNESS.pop(db_path, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+        if conn is None:
+            try:
+                conn = sqlite3.connect(
+                    f"file:{Path(db_path).as_posix()}?mode=ro",
+                    uri=True,
+                    timeout=0.5,
+                    check_same_thread=False,
+                )
+                conn.execute("PRAGMA busy_timeout=500")
+            except Exception:
+                return (0, 0)
+            _DV_WITNESS[db_path] = conn
+            while len(_DV_WITNESS) > _DV_WITNESS_MAX:
+                old_path = next(iter(_DV_WITNESS))
+                if old_path == db_path:
+                    break
+                old = _DV_WITNESS.pop(old_path, None)
+                try:
+                    if old is not None:
+                        old.close()
+                except Exception:
+                    pass
+        try:
+            row = conn.execute("PRAGMA data_version").fetchone()
+            return (id(conn), int(row[0] or 0) if row else 0)
+        except Exception:
+            return (0, 0)
 
 
 def clear_audit_cache() -> None:
@@ -333,8 +401,16 @@ def _audit_verify_incremental(
 ) -> dict[str, Any]:
     """O(1) / O(delta) incremental SHA-256 verification of ``audit_chain`` for ``/state`` & ``/ws``.
 
-    Verifies ONLY rows with ``seq > last_seq`` (0 rows when nothing changed). Automatically falls
-    back to full genesis verification from ``"0"*64`` whenever count/max_seq/min_seq shrink or diverge.
+    v25 DATA-07: every call also compares the live table against the persisted
+    ``audit_chain_anchor`` (count, head seq, head hash) and against SQLite's
+    ``data_version``.  Truncation, reordering, in-place rewrites and unexplained
+    extensions therefore fail closed (``error_code = "audit_chain_tampered"``) instead of
+    re-verifying a prefix that is still self-consistent.  A non-empty chain with no anchor
+    fails closed with ``audit_anchor_missing``.
+
+    * unchanged chain AND unchanged ``data_version`` -> exactly one statement, no row scan;
+    * a chain that only grew -> verify ONLY rows with ``seq > last_seq``;
+    * anything else (shrink, rewrite, anchor mismatch) -> full genesis verification.
     """
     if db_key is None or db_ino is None:
         dk, dino = _conn_db_identity(conn)
@@ -344,31 +420,103 @@ def _audit_verify_incremental(
         eff_key = db_key if db_key != ":memory:" else f":memory:{id(conn)}"
         eff_ino = db_ino
 
-    head_row = conn.execute(
-        "SELECT COUNT(*), COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0) FROM audit_chain"
-    ).fetchone()
-    total_count = int(head_row[0] or 0) if head_row else 0
-    max_seq = int(head_row[1] or 0) if head_row else 0
-    min_seq = int(head_row[2] or 0) if head_row else 0
+    _aa = _audit_anchor()
+    anchor_aware = True
+    try:
+        head_row = conn.execute(_aa.INCREMENTAL_STATE_SQL).fetchone()
+    except sqlite3.OperationalError:
+        anchor_aware = False
+        head_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0),"
+            " (SELECT seq FROM audit_chain ORDER BY seq DESC LIMIT 1),"
+            " (SELECT entry_hash FROM audit_chain ORDER BY seq DESC LIMIT 1)"
+            " FROM audit_chain"
+        ).fetchone()
+    vals = tuple(head_row) if head_row is not None else ()
+    while len(vals) < 8:
+        vals = vals + (None,)
+    total_count = int(vals[0] or 0)
+    max_seq = int(vals[1] or 0)
+    min_seq = int(vals[2] or 0)
+    head_seq = int(vals[3] or 0)
+    head_hash = str(vals[4] or "")
+    a_count = int(vals[5]) if (anchor_aware and vals[5] is not None) else None
+    a_head_seq = int(vals[6] or 0) if vals[6] is not None else 0
+    a_head_hash = str(vals[7] or "") if vals[7] is not None else ""
+    # (witness id, data_version): increments when another connection commits, so an
+    # out-of-band rewrite invalidates the warm cache without a second board statement.
+    dv_token = _witness_data_version(eff_key)
 
-    if total_count == 0:
-        state_rec = {
-            "ino": eff_ino,
-            "verified": True,
-            "last_seq": 0,
-            "min_seq": 0,
-            "last_hash": "0" * 64,
-            "entries": 0,
-            "recent_denials": {},
-            "anomalies": [],
-        }
+    def _store(state: dict[str, Any]) -> None:
         with _AUDIT_CACHE_LOCK:
-            _AUDIT_CACHE[eff_key] = state_rec
+            _AUDIT_CACHE[eff_key] = state
             _AUDIT_CACHE.move_to_end(eff_key)
             while len(_AUDIT_CACHE) > _AUDIT_CACHE_MAX:
                 _AUDIT_CACHE.popitem(last=False)
+
+    def _result(verified: bool, entries: int, anomalies: list[str], error_code: str = "") -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "verified": bool(verified),
+            "entries": int(entries),
+            "anomalies": [str(a)[:180] for a in anomalies[:10]],
+        }
+        if error_code:
+            out["error_code"] = error_code
+            out["anchored"] = a_count is not None
+        return out
+
+    anchor_dict = (
+        None
+        if a_count is None
+        else {"chain_count": a_count, "head_seq": a_head_seq, "head_hash": a_head_hash}
+    )
+    anchor_anoms = _aa.anchor_anomalies(
+        anchor_dict, count=total_count, head_seq=head_seq, head_hash=head_hash
+    )
+    if anchor_anoms:
+        err = (
+            _aa.ERROR_ANCHOR_MISSING
+            if set(anchor_anoms) == {_aa.ERROR_ANCHOR_MISSING}
+            else _aa.ERROR_TAMPERED
+        )
+        _store(
+            {
+                "ino": eff_ino,
+                "verified": False,
+                "last_seq": max_seq,
+                "min_seq": min_seq,
+                "last_hash": head_hash or ("0" * 64),
+                "entries": total_count,
+                "recent_denials": {},
+                "anomalies": list(anchor_anoms),
+                "dv_token": dv_token,
+                "anchor_count": a_count,
+                "anchor_head_seq": a_head_seq,
+                "anchor_head_hash": a_head_hash,
+            }
+        )
+        return _result(False, total_count, anchor_anoms, err)
+
+    if total_count == 0:
+        _store(
+            {
+                "ino": eff_ino,
+                "verified": True,
+                "last_seq": 0,
+                "min_seq": 0,
+                "last_hash": "0" * 64,
+                "entries": 0,
+                "recent_denials": {},
+                "anomalies": [],
+                "dv_token": dv_token,
+                "anchor_count": a_count,
+                "anchor_head_seq": a_head_seq,
+                "anchor_head_hash": a_head_hash,
+            }
+        )
+        with _AUDIT_CACHE_LOCK:
             _AUDIT_INCREMENTAL_STATS["cache_hits"] += 1
-        return {"verified": True, "entries": 0, "anomalies": []}
+        return _result(True, 0, [])
 
     with _AUDIT_CACHE_LOCK:
         cached = _AUDIT_CACHE.get(eff_key)
@@ -382,6 +530,10 @@ def _audit_verify_incremental(
                 "entries": int(cached["entries"]),
                 "recent_denials": {str(k): list(v) for k, v in (cached.get("recent_denials") or {}).items()},
                 "anomalies": [str(a) for a in (cached.get("anomalies") or ())],
+                "dv_token": tuple(cached.get("dv_token") or (0, 0)),
+                "anchor_count": cached.get("anchor_count"),
+                "anchor_head_seq": int(cached.get("anchor_head_seq") or 0),
+                "anchor_head_hash": str(cached.get("anchor_head_hash") or ""),
             }
             if cached is not None
             else None
@@ -392,17 +544,33 @@ def _audit_verify_incremental(
         c_entries = int(cached_snap["entries"])
         c_last_seq = int(cached_snap["last_seq"])
         c_min_seq = int(cached_snap["min_seq"])
-        if total_count == c_entries and max_seq == c_last_seq and min_seq == c_min_seq:
+        anchor_same = (
+            cached_snap["anchor_count"] == a_count
+            and int(cached_snap["anchor_head_seq"]) == a_head_seq
+            and str(cached_snap["anchor_head_hash"]) == a_head_hash
+        )
+        if (
+            total_count == c_entries
+            and max_seq == c_last_seq
+            and min_seq == c_min_seq
+            and anchor_same
+            and tuple(cached_snap["dv_token"]) == tuple(dv_token)
+        ):
             with _AUDIT_CACHE_LOCK:
                 if eff_key in _AUDIT_CACHE:
                     _AUDIT_CACHE.move_to_end(eff_key)
                 _AUDIT_INCREMENTAL_STATS["cache_hits"] += 1
-            return {
-                "verified": bool(cached_snap["verified"]),
-                "entries": c_entries,
-                "anomalies": [str(a)[:180] for a in cached_snap["anomalies"][:10]],
-            }
-        if total_count > c_entries and max_seq > c_last_seq and min_seq == c_min_seq:
+            return _result(
+                bool(cached_snap["verified"]),
+                c_entries,
+                [str(a) for a in cached_snap["anomalies"]],
+            )
+        if (
+            bool(cached_snap["verified"])
+            and total_count > c_entries
+            and max_seq > c_last_seq
+            and min_seq == c_min_seq
+        ):
             need_full = False
 
     def _run_verify(
@@ -462,6 +630,10 @@ def _audit_verify_incremental(
             "entries": entries,
             "recent_denials": denials,
             "anomalies": anomalies,
+            "dv_token": dv_token,
+            "anchor_count": a_count,
+            "anchor_head_seq": a_head_seq,
+            "anchor_head_hash": a_head_hash,
         }
 
     audit_select = (
@@ -484,17 +656,15 @@ def _audit_verify_incremental(
                 denials_in=cached_snap["recent_denials"],
                 anomalies_in=cached_snap["anomalies"],
             )
+            _store(new_state)
             with _AUDIT_CACHE_LOCK:
-                _AUDIT_CACHE[eff_key] = new_state
-                _AUDIT_CACHE.move_to_end(eff_key)
-                while len(_AUDIT_CACHE) > _AUDIT_CACHE_MAX:
-                    _AUDIT_CACHE.popitem(last=False)
                 _AUDIT_INCREMENTAL_STATS["rows_verified"] += len(delta_rows)
-            return {
-                "verified": bool(new_state["verified"]),
-                "entries": int(new_state["entries"]),
-                "anomalies": [str(a)[:180] for a in new_state["anomalies"][:10]],
-            }
+            return _result(
+                bool(new_state["verified"]),
+                int(new_state["entries"]),
+                [str(a) for a in new_state["anomalies"]],
+                "" if new_state["verified"] else _aa.ERROR_TAMPERED,
+            )
 
     # Full genesis verification fallback
     all_rows = conn.execute(f"{audit_select} ORDER BY seq ASC").fetchall()
@@ -507,15 +677,13 @@ def _audit_verify_incremental(
         denials_in={},
         anomalies_in=[],
     )
+    _store(new_state)
     with _AUDIT_CACHE_LOCK:
-        _AUDIT_CACHE[eff_key] = new_state
-        _AUDIT_CACHE.move_to_end(eff_key)
-        while len(_AUDIT_CACHE) > _AUDIT_CACHE_MAX:
-            _AUDIT_CACHE.popitem(last=False)
         _AUDIT_INCREMENTAL_STATS["rows_verified"] += len(all_rows)
         _AUDIT_INCREMENTAL_STATS["full_verifies"] += 1
-    return {
-        "verified": bool(new_state["verified"]),
-        "entries": int(new_state["entries"]),
-        "anomalies": [str(a)[:180] for a in new_state["anomalies"][:10]],
-    }
+    return _result(
+        bool(new_state["verified"]),
+        int(new_state["entries"]),
+        [str(a) for a in new_state["anomalies"]],
+        "" if new_state["verified"] else _aa.ERROR_TAMPERED,
+    )

@@ -77,12 +77,21 @@ def _last_scope_activity_ts(conn: sqlite3.Connection, scope: dict[str, Any]) -> 
     return max(vals) if vals else 0.0
 
 
+def _scope_idle_age(conn: sqlite3.Connection, scope: dict[str, Any], now_ts: float, *, mono_ages: bool) -> float:
+    """Step-robust seconds since the scope last showed activity (see ``state.stall_age_s``)."""
+    sid = str(scope.get("scope_id") or "")
+    last = _last_scope_activity_ts(conn, scope)
+    return _state.stall_age_s(sid, "scope:activity", now_ts, last, allow_mono=mono_ages, future_is_fresh=True)
+
+
 def _has_busy_child_scope(
     conn: sqlite3.Connection,
     scope_id: str,
     rt: dict[str, Any],
     act_map: dict[str, dict[str, Any]],
     now_ts: float,
+    *,
+    mono_ages: bool = True,
 ) -> bool:
     b = _state._bus()
     for ch in conn.execute(
@@ -91,7 +100,7 @@ def _has_busy_child_scope(
     ).fetchall():
         ch_d = dict(ch)
         ch_id = str(ch_d["scope_id"])
-        if _last_scope_activity_ts(conn, ch_d) >= now_ts - _state.ALL_PARKED_STALE_S:
+        if _scope_idle_age(conn, ch_d, now_ts, mono_ages=mono_ages) <= _state.ALL_PARKED_STALE_S:
             return True
         for rm in b.roster_list(conn, ch_id):
             if str(rm.get("state") or "").lower() != "retired" and (
@@ -110,6 +119,23 @@ def _step_summary_text(scope: dict[str, Any], steps: list[dict[str, Any]]) -> st
     return f"{done_n}/{len(steps)} tasks complete ({', '.join(parts)})"
 
 
+def _member_anchor_id(member: dict[str, Any]) -> str:
+    """Stable per-member identity for monotonic heartbeat anchoring."""
+    return str(
+        member.get("child_session")
+        or member.get("tip_session_id")
+        or member.get("subagent_id")
+        or member.get("role_name")
+        or ""
+    )
+
+
+def _member_age(scope_id: str, member: dict[str, Any], now_ts: float, stamp: Any, *, mono_ages: bool, field: str = "last_seen") -> float:
+    """Step-robust age of one member heartbeat column (see ``state.stall_age_s``)."""
+    anchor = f"{_member_anchor_id(member)}:{field}"
+    return _state.stall_age_s(scope_id, anchor, now_ts, stamp, allow_mono=mono_ages)
+
+
 def _run_scope(
     conn: sqlite3.Connection,
     scope: dict[str, Any],
@@ -120,6 +146,7 @@ def _run_scope(
     rt: dict[str, Any],
     act_map: dict[str, dict[str, Any]],
     replayed_roots: set[str] | None = None,
+    mono_ages: bool = True,
 ) -> list[dict[str, Any]]:
     b = _state._bus()
     ld = _state._loop_driver()
@@ -167,7 +194,7 @@ def _run_scope(
         and _discovery._session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx)
         for m in roster_rows
     )
-    if not has_live_any and not has_pw_any and _last_scope_activity_ts(conn, scope) < now_ts - idle_abandonment_s:
+    if not has_live_any and not has_pw_any and _scope_idle_age(conn, scope, now_ts, mono_ages=mono_ages) > idle_abandonment_s:
         return []
     epoch = _scope_progress_epoch(conn, scope_id, steps)
     actions: list[dict[str, Any]] = []
@@ -189,7 +216,7 @@ def _run_scope(
         m_state = str(m.get("state") or "").lower()
         if m_state not in ("active", "spawning"):
             continue
-        if float(m.get("started_ts") or 0.0) > now_ts - member_start_grace_s:
+        if _member_age(scope_id, m, now_ts, m.get("started_ts"), mono_ages=mono_ages, field="started") < member_start_grace_s:
             continue
         cs = str(m.get("child_session") or "")
         if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx):
@@ -200,8 +227,9 @@ def _run_scope(
         boot_mismatch = bool(m_boot and cur_boot_epoch and m_boot != cur_boot_epoch)
         pre_boot_started = bool(0.0 < float(m.get("started_ts") or 0.0) < _state._BOOT_TS and (opid != cur_pid or opid == 0))
         is_restart_orphan = pid_dead or boot_mismatch or (pre_boot_started and int(m.get("pending_wake") or 0) == 1)
-        seen = float(m["last_seen_ts"] if m.get("last_seen_ts") is not None else (m.get("started_ts") or 0.0))
-        if pid_dead or boot_mismatch or seen < now_ts - zombie_stale_s:
+        seen_stamp = m["last_seen_ts"] if m.get("last_seen_ts") is not None else (m.get("started_ts") or 0.0)
+        seen_age = _member_age(scope_id, m, now_ts, seen_stamp, mono_ages=mono_ages)
+        if pid_dead or boot_mismatch or seen_age > zombie_stale_s:
             z_reason = "restart_orphan" if is_restart_orphan else "stale_active"
             zombies.append((m, z_reason, is_restart_orphan))
 
@@ -318,7 +346,7 @@ def _run_scope(
                 by_sid[tip_k] = m
 
     # S3: Parked worker holding an active step (no open escalation on that step).
-    busy_child_scopes = _has_busy_child_scope(conn, scope_id, rt, act_map, now_ts)
+    busy_child_scopes = _has_busy_child_scope(conn, scope_id, rt, act_map, now_ts, mono_ages=mono_ages)
     has_open_worker_work = busy_child_scopes or any(
         str(s.get("role_profile") or "").lower() not in ("coordinator", "lead")
         and str(s.get("status") or "").lower() in ("pending", "active", "waiting")
@@ -350,7 +378,7 @@ def _run_scope(
         if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
             continue
         turn_end = float(m.get("last_turn_end_ts") or m.get("stopped_ts") or m.get("last_seen_ts") or 0.0)
-        if turn_end <= 0.0 or turn_end >= now_ts - parked_active_step_stale_s:
+        if turn_end <= 0.0 or _member_age(scope_id, m, now_ts, turn_end, mono_ages=mono_ages, field="turn_end") < parked_active_step_stale_s:
             continue
         st_id = int(st["step_id"])
         role_label = str(m.get("role_name") or st.get("name") or cs[-8:])
@@ -388,11 +416,11 @@ def _run_scope(
         if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
             continue
         has_pw = int(m.get("pending_wake") or 0) == 1
-        seen_ts = float(m.get("last_seen_ts") or m.get("stopped_ts") or m.get("started_ts") or 0.0)
+        seen_stamp = m.get("last_seen_ts") or m.get("stopped_ts") or m.get("started_ts") or 0.0
         m_pid = int(m.get("owner_pid") or 0)
         turn_end_ts = float(m.get("last_turn_end_ts") or 0.0)
         boot_replay = (m_pid > 0 and m_pid != cur_pid) or (0.0 < turn_end_ts < _state._BOOT_TS)
-        pw_ready = has_pw and (boot_replay or seen_ts < now_ts - pending_wake_stale_s)
+        pw_ready = has_pw and (boot_replay or _member_age(scope_id, m, now_ts, seen_stamp, mono_ages=mono_ages, field="seen") > pending_wake_stale_s)
         direct_unread: list[dict[str, Any]] = []
         if not pw_ready:
             ids_set = {x for x in (cs, tip) if x}
@@ -453,7 +481,7 @@ def _run_scope(
         if is_frozen_esc and _state._is_freeze_notified(conn, scope_id, st_id, st_att):
             continue
         esc_ts = float(esc.get("updated_ts") or esc.get("created_ts") or 0.0)
-        if esc_ts <= 0.0 or esc_ts >= now_ts - stale_esc_s:
+        if esc_ts <= 0.0 or _state.stall_age_s(scope_id, f"esc:{st_id}", now_ts, esc_ts, allow_mono=mono_ages) < stale_esc_s:
             continue
         asked_by = str(esc.get("asked_by") or st.get("child_session") or "")
         holder = str(esc.get("holder") or "")
@@ -600,8 +628,7 @@ def _run_scope(
                 or root_owner in {str(x) for x in (rt.get("subagent_registry_active") or ()) if x}
             )
         )
-        last_act = _last_scope_activity_ts(conn, scope)
-        if not any_worker_busy and not owner_busy and last_act < now_ts - all_parked_stale_s:
+        if not any_worker_busy and not owner_busy and _scope_idle_age(conn, scope, now_ts, mono_ages=mono_ages) > all_parked_stale_s:
             active_view = [s for s in steps if not _is_superseded_step(s, steps)]
             non_skipped = [s for s in active_view if s.get("status") != "skipped"]
             all_done = bool(active_view) and all(s.get("status") == "done" for s in non_skipped)
@@ -639,6 +666,21 @@ def _run_scope(
     return actions
 
 
+def _scope_key(scope: dict[str, Any]) -> tuple[float, float, str]:
+    """Deterministic resume-cursor key; matches ``ORDER BY depth, created_ts`` plus scope_id."""
+    return (float(scope.get("depth") or 0.0), float(scope.get("created_ts") or 0.0), str(scope.get("scope_id") or ""))
+
+
+def _sweep_db_key(conn: sqlite3.Connection) -> str:
+    """Per-partition cursor key so one partition's resume cursor never skips another's scopes."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        path = str(row[2] or "") if row is not None else ""
+    except sqlite3.Error:
+        path = ""
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
 def run_once(
     conn: sqlite3.Connection,
     *,
@@ -646,19 +688,36 @@ def run_once(
     now: float | None = None,
     runtime_snapshot: dict[str, Any] | None = None,
     live_activity: dict[str, Any] | None = None,
+    budget_s: float | None = None,
+    cursor: tuple[float, float, str] | None = None,
+    use_cursor: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run one deterministic self-healing watchdog sweep across all open scopes."""
+    """Run one *bounded* self-healing watchdog sweep pass.
+
+    ``budget_s`` caps the pass in monotonic seconds (default ``watchdog_sweep_budget_s`` /
+    ``state.SWEEP_BUDGET_S``, chosen to fit inside one ``POLL_DEFAULT_S`` 10s interval) so a
+    partition with thousands of open scopes can never exceed the poll window and degrade
+    stall detection. The pass stops on the budget and records a resume cursor, so the next
+    tick continues after the last visited scope and every scope still gets visited (worst
+    case one extra tick of latency instead of an unbounded sweep). One scope always runs per
+    pass, so the cursor cannot deadlock progress.
+    """
     if _state._STOP_EVENT.is_set():
         return []
     b = _state._bus()
     if b is None:
         return []
-    now_ts = float(now) if now is not None else time.time()
+    explicit_clock = now is not None
+    mono_ages = not explicit_clock
+    now_ts = float(now) if explicit_clock else time.time()
     eff_ctx = ctx if ctx is not None else _state._get_ctx()
     rt, shutting_down = _discovery._runtime_snapshot(runtime_snapshot)
     if shutting_down:
         return []
     act_map = _discovery._live_activity_map(live_activity)
+    deadline = _state.sweep_deadline(eff_ctx, budget_s)
+    db_key = _sweep_db_key(conn)
+    cur_cursor = cursor if cursor is not None else (_state.sweep_cursor_get(db_key) if use_cursor else None)
 
     sweep_fn = getattr(b, "sweep_expired_claims", None)
     if callable(sweep_fn):
@@ -680,10 +739,19 @@ def run_once(
             "SELECT * FROM scopes WHERE state='open' AND closed_ts IS NULL ORDER BY depth ASC, created_ts ASC"
         ).fetchall()
     ]
+    open_scopes.sort(key=_scope_key)
     all_actions: list[dict[str, Any]] = []
     replayed_roots: set[str] = set()
+    truncated = False
+    visited = 0
     for scope in open_scopes:
         if _state._STOP_EVENT.is_set():
+            break
+        key = _scope_key(scope)
+        if use_cursor and cur_cursor is not None and key <= cur_cursor:
+            continue
+        if visited and _state.sweep_budget_exhausted(deadline):
+            truncated = True
             break
         root_id = str(scope.get("root_swarm_id") or scope["scope_id"])
         root_scope = b.scope_get(conn, root_id) or scope
@@ -696,8 +764,16 @@ def run_once(
             rt=rt,
             act_map=act_map,
             replayed_roots=replayed_roots,
+            mono_ages=mono_ages,
         )
         all_actions.extend(acts)
+        visited += 1
+        cur_cursor = key
+
+    next_cursor = cur_cursor if truncated else None
+    if use_cursor and cursor is None:
+        _state.sweep_cursor_set(db_key, next_cursor)
+    _state.sweep_note(truncated, next_cursor, visited)
 
     with _state._STATE_LOCK:
         _state._STATS["sweeps"] += 1

@@ -20,6 +20,54 @@ def _state_table_columns(state: sqlite3.Connection, table: str) -> set[str]:
         return set()
 
 
+def _int_param(
+    value: Any,
+    name: str,
+    default: int,
+    response: Any,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> tuple[int, dict[str, Any] | None]:
+    """Parse a query integer; a bad value is a typed 400, never FastAPI's bare 422."""
+    if value is None or str(value).strip() == "":
+        return default, None
+    try:
+        out = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default, _auth._error_payload(
+            "invalid_query_parameter", f"{name} must be an integer", response=response
+        )
+    if minimum is not None and out < minimum:
+        return default, _auth._error_payload(
+            "invalid_query_parameter", f"{name} must be >= {minimum}", response=response
+        )
+    if maximum is not None and out > maximum:
+        return default, _auth._error_payload(
+            "invalid_query_parameter", f"{name} must be <= {maximum}", response=response
+        )
+    return out, None
+
+
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+
+
+def _bool_param(value: Any, name: str, default: bool, response: Any) -> tuple[bool, dict[str, Any] | None]:
+    """Parse a query boolean; a bad value is a typed 400, never FastAPI's bare 422."""
+    if value is None or str(value).strip() == "":
+        return default, None
+    if isinstance(value, bool):
+        return value, None
+    token = str(value).strip().lower()
+    if token in _TRUE_WORDS:
+        return True, None
+    if token in ("0", "false", "no", "off"):
+        return False, None
+    return default, _auth._error_payload(
+        "invalid_query_parameter", f"{name} must be a boolean", response=response
+    )
+
+
 def _empty_totals() -> dict[str, Any]:
     return {
         "pure": 0,
@@ -184,6 +232,7 @@ def _telemetry_for_conn(
 def telemetry(
     viewer: str = "",
     scope_id: str = "",
+    swarm: str = "",
     stored_session: str = "",
     request: Request = None,
     response: Response = None,
@@ -192,27 +241,46 @@ def telemetry(
     eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(request, viewer, stored_session, response)
     if err_payload is not None:
         return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
 
-    bus_path, _, _ = _auth._resolve_viewer_db(aliases)
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     state_path = _auth._state_db()
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "telemetry unavailable: swarm_bus.db not found"}
+        return _auth._error_payload("no_room", "telemetry unavailable: bus store not found")
 
+    bus = None
     state_conn = None
     try:
-        bus = _auth._open_ro(bus_path)
-        if state_path.exists():
-            state_conn = _auth._open_state()
-    except sqlite3.Error as exc:
-        return {"ok": False, "error": f"telemetry unavailable: {_auth._redact_error_text(exc)}"}
+        try:
+            bus = _auth._open_ro(bus_path)
+            if state_path.exists():
+                state_conn = _auth._open_state()
+        except sqlite3.Error as exc:
+            return _auth._error_payload("unavailable", f"telemetry unavailable: {_auth._redact_error_text(exc)}")
 
-    try:
         board = _auth._board_state()
-        root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
+        root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return {"ok": False, "error": "no swarm room for this viewer"}
+            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response)
+        target_scope, present = _auth._scope_in_room(bus, root_id, scope_id)
+        if not present:
+            return _auth._error_payload(
+                "scope_not_found",
+                f"scope {target_scope!r} does not belong to this swarm",
+                response=response,
+            )
         return _telemetry_for_conn(
-            bus, state_conn, board, root_id=root_id, eff_viewer=eff_viewer, scope_id=scope_id
+            bus, state_conn, board, root_id=root_id, eff_viewer=eff_viewer, scope_id=(scope_id or target_scope)
         )
     finally:
         _auth._close_quietly(bus, state_conn)
@@ -223,8 +291,8 @@ def state(
     swarm: str = "",
     scope_id: str = "",
     owner: str = "",
-    board_before: int = 0,
-    board_limit: int = 100,
+    board_before: Any = 0,
+    board_limit: Any = 100,
     stored_session: str = "",
     request: Request = None,
     response: Response = None,
@@ -236,36 +304,63 @@ def state(
     )
     if err_payload is not None:
         return err_payload
+
+    before, bad = _int_param(board_before, "board_before", 0, response, minimum=0, maximum=1 << 62)
+    if bad is not None:
+        return bad
+    limit, bad = _int_param(board_limit, "board_limit", 100, response, minimum=1, maximum=500)
+    if bad is not None:
+        return bad
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
+
     ref = (swarm or "").strip()
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
-        return {
-            "ok": False,
-            "v": board.API_VERSION,
-            "generated_at": board.now_iso(),
-            "error": "no_room",
-            "swarms": [],
-        }
+        payload = _auth._error_payload("no_room", "no_room")
+        payload.update({"v": board.API_VERSION, "generated_at": board.now_iso(), "swarms": []})
+        return payload
 
     try:
         conn = _auth._open_ro(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
     try:
+        root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            return _auth._refused_payload(
+                "forbidden", "no swarm room in this session yet", response=response, board=board
+            )
+        req_scope = (scope_id or "").strip()
+        target_scope, present = _auth._scope_in_room(conn, root_id, req_scope)
+        if not present:
+            return _auth._error_payload(
+                "scope_not_found",
+                f"scope {target_scope!r} does not belong to this swarm",
+                response=response,
+            )
         payload, _ = board.payload_for(
             conn,
             swarm_ref=ref,
             viewer=eff_viewer,
-            scope_id=(scope_id or "").strip(),
+            scope_id=(req_scope or target_scope),
             owner=(owner or "").strip().lower() in ("1", "true", "yes"),
-            board_before=max(0, int(board_before or 0)),
-            board_limit=max(1, min(int(board_limit or 100), 500)),
+            board_before=before,
+            board_limit=limit,
             stored_session="",
             viewer_aliases=aliases,
         )
         return payload
     except Exception as exc:
-        return {"ok": False, "error": f"state read failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("internal", f"state read failed: {_auth._redact_error_text(exc)}")
     finally:
         _auth._close_quietly(conn)
 
@@ -285,23 +380,46 @@ def brief(
     )
     if err_payload is not None:
         return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
     ref = (swarm or "").strip()
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "no_room"}
+        return _auth._error_payload("no_room", "no_room")
 
     try:
         conn = _auth._open_ro(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
     state_conn = None
     try:
+        root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            return _auth._refused_payload(
+                "forbidden", "no swarm room in this session yet", response=response, board=board
+            )
+        req_scope = (scope_id or "").strip()
+        target_scope, present = _auth._scope_in_room(conn, root_id, req_scope)
+        if not present:
+            return _auth._error_payload(
+                "scope_not_found",
+                f"scope {target_scope!r} does not belong to this swarm",
+                response=response,
+            )
         st, refused_flag = board.payload_for(
-            conn, swarm_ref=ref, viewer=eff_viewer, scope_id=(scope_id or "").strip(), viewer_aliases=aliases
+            conn, swarm_ref=ref, viewer=eff_viewer, scope_id=(req_scope or target_scope), viewer_aliases=aliases
         )
         if refused_flag or not st.get("ok"):
             return st
-        root_id = str((st.get("root_swarm") or {}).get("id") or "")
+        root_id = str((st.get("root_swarm") or {}).get("id") or root_id)
         act_scope_id = str((st.get("active_scope") or {}).get("id") or root_id)
 
         morning_digest = ""
@@ -367,9 +485,18 @@ def audit_verify_endpoint(
     response: Response = None,
 ) -> dict[str, Any]:
     """Verify the tamper-evident SHA-256 audit_chain for the authenticated viewer's swarm."""
-    ctx, err_payload = _auth._open_ro_board_room(request, viewer, swarm, stored_session, response)
+    ctx, err_payload = _auth._open_ro_board_room(
+        request,
+        viewer,
+        swarm,
+        stored_session,
+        response,
+        rate_limit=True,
+        rate_bucket="read",
+        rate_limit_per_minute=_auth.READ_PER_MINUTE,
+    )
     if err_payload is not None or ctx is None:
-        return err_payload or {"ok": False, "error": "no_room"}
+        return err_payload or _auth._error_payload("no_room", "no_room")
     conn, root_id = ctx["conn"], ctx["root_id"]
     try:
         if "audit_chain" not in _auth._table_names(conn):
@@ -395,7 +522,7 @@ def audit_verify_endpoint(
             "anomalies": [],
         }
     except Exception as exc:
-        return {"ok": False, "error": f"audit verify failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("internal", f"audit verify failed: {_auth._redact_error_text(exc)}")
     finally:
         _auth._close_quietly(conn)
 
@@ -404,26 +531,44 @@ def replay_endpoint(
     viewer: str = "",
     swarm: str = "",
     scope_id: str = "",
-    seq: int = 0,
+    seq: Any = 0,
     stored_session: str = "",
     request: Request = None,
     response: Response = None,
 ) -> dict[str, Any]:
-    """Time-travel replay snapshot for a scope up to ``seq`` (read-only, authenticated, IDOR-checked)."""
+    """Time-travel replay snapshot for a room at ``seq`` on one clock (see ``_bus/replay.py``)."""
+    at_seq, bad = _int_param(seq, "seq", 0, response, minimum=0)
+    if bad is not None:
+        return bad
     ctx, err_payload = _auth._open_ro_board_room(
-        request, viewer, swarm, stored_session, response, rate_limit=True, scope_id=scope_id
+        request,
+        viewer,
+        swarm,
+        stored_session,
+        response,
+        rate_limit=True,
+        rate_bucket="replay",
+        rate_limit_per_minute=_auth.REPLAY_PER_MINUTE,
+        scope_id=scope_id,
     )
     if err_payload is not None or ctx is None:
-        return err_payload or {"ok": False, "error": "no_room"}
+        return err_payload or _auth._error_payload("no_room", "no_room")
     conn, root_id, target_scope = ctx["conn"], ctx["root_id"], ctx["target_scope"]
     try:
-        at_seq = max(0, int(seq or 0))
         bus_mod = _auth._bus_module()
         replay_fn = getattr(bus_mod, "replay_state_at_seq", None) if bus_mod is not None else None
         if callable(replay_fn):
             snap = replay_fn(conn, target_scope, at_seq)
             if isinstance(snap, dict):
-                return {"ok": True, "root_swarm_id": root_id, "scope_id": target_scope, "at_seq": at_seq, **snap}
+                out = {
+                    "ok": True,
+                    "root_swarm_id": root_id,
+                    "scope_id": target_scope,
+                    "at_seq": at_seq,
+                    "seq_clock": "board_seq",
+                }
+                out.update(snap)
+                return out
 
         msgs = [
             dict(r)
@@ -477,7 +622,7 @@ def replay_endpoint(
             "git_tree_sha": "",
         }
     except Exception as exc:
-        return {"ok": False, "error": f"replay failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("internal", f"replay failed: {_auth._redact_error_text(exc)}")
     finally:
         _auth._close_quietly(conn)
 
@@ -498,11 +643,13 @@ def flamegraph_endpoint(
         stored_session,
         response,
         rate_limit=True,
+        rate_bucket="replay",
+        rate_limit_per_minute=_auth.REPLAY_PER_MINUTE,
         scope_id=scope_id,
         scope_cols="scope_id, created_ts",
     )
     if err_payload is not None or ctx is None:
-        return err_payload or {"ok": False, "error": "no_room"}
+        return err_payload or _auth._error_payload("no_room", "no_room")
     conn, board, root_id = ctx["conn"], ctx["board"], ctx["root_id"]
     target_scope, sc_row = ctx["target_scope"], ctx["sc_row"]
     try:
@@ -725,7 +872,7 @@ def flamegraph_endpoint(
             "spans": spans,
         }
     except Exception as exc:
-        return {"ok": False, "error": f"flamegraph failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("internal", f"flamegraph failed: {_auth._redact_error_text(exc)}")
     finally:
         _auth._close_quietly(conn)
 
@@ -772,6 +919,7 @@ def _transcript_for_conn(
                 "owner only: a lane's conversation is readable only by the root swarm's "
                 "owner_session."
             ),
+            "error_code": "forbidden",
         }
 
     req_scope = (scope_id or "").strip()
@@ -795,7 +943,12 @@ def _transcript_for_conn(
         tr_params,
     ).fetchone()
     if row is None:
-        return {"ok": False, "error": "that member is not in this room"}
+        return {
+            "ok": False,
+            "error": "that member is not in this room",
+            "error_code": "member_not_found",
+            "http_status": 404,
+        }
 
     canon_session_id = str(row["child_session"] or "")
     tip_session_id = str(row["tip_session_id"] or "")
@@ -984,11 +1137,11 @@ def transcript(
     viewer: str = "",
     member: str = "",
     scope_id: str = "",
-    limit: int = 100,
-    after: int = 0,
-    before: int = 0,
-    include_tools: bool = False,
-    max_bytes: int = 512_000,
+    limit: Any = 100,
+    after: Any = 0,
+    before: Any = 0,
+    include_tools: Any = False,
+    max_bytes: Any = 512_000,
     stored_session: str = "",
     request: Request = None,
     response: Response = None,
@@ -997,28 +1150,55 @@ def transcript(
     eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(request, viewer, stored_session, response)
     if err_payload is not None:
         return err_payload
+    lim, bad = _int_param(limit, "limit", 100, response, minimum=1, maximum=500)
+    if bad is not None:
+        return bad
+    after_id, bad = _int_param(after, "after", 0, response, minimum=0)
+    if bad is not None:
+        return bad
+    before_id, bad = _int_param(before, "before", 0, response, minimum=0)
+    if bad is not None:
+        return bad
+    budget, bad = _int_param(max_bytes, "max_bytes", 512_000, response, minimum=2000, maximum=2_000_000)
+    if bad is not None:
+        return bad
+    include_tools, bad = _bool_param(include_tools, "include_tools", False, response)
+    if bad is not None:
+        return bad
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
 
     bus_path, _, _ = _auth._resolve_viewer_db(aliases)
     state_path = _auth._state_db()
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "transcript unavailable: swarm_bus.db not found"}
+        return _auth._error_payload("no_room", "transcript unavailable: bus store not found")
     if not state_path.exists():
-        return {"ok": False, "error": f"transcript unavailable: {state_path.name} not found"}
+        return _auth._error_payload("unavailable", f"transcript unavailable: {state_path.name} not found")
     member_id = (member or "").strip()
     if not member_id:
-        return {"ok": False, "error": "member is required (a roster session id)"}
+        return _auth._error_payload(
+            "invalid_request", "member is required (a roster session id)", response=response
+        )
 
     try:
         bus = _auth._open_ro(bus_path)
         state_conn = _auth._open_state()
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"transcript unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"transcript unavailable: {_auth._redact_error_text(exc)}")
 
     try:
         board = _auth._board_state()
         root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return {"ok": False, "error": "no swarm room for this viewer"}
+            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response)
         out = _transcript_for_conn(
             bus,
             state_conn,
@@ -1027,17 +1207,23 @@ def transcript(
             eff_viewer=eff_viewer,
             member_id=member_id,
             scope_id=scope_id,
-            limit=limit,
-            after=after,
-            before=before,
+            limit=lim,
+            after=after_id,
+            before=before_id,
             include_tools=include_tools,
-            max_bytes=max_bytes,
+            max_bytes=budget,
             viewer_aliases=aliases,
         )
-        if not out.get("ok") and "owner only" in str(out.get("error") or "").lower() and response is not None:
-            response.status_code = 403
+        if not out.get("ok"):
+            if "owner only" in str(out.get("error") or "").lower():
+                return _auth._refused_payload(
+                    "forbidden", str(out.get("error") or ""), response=response, board=board
+                )
+            code = str(out.get("error_code") or "")
+            if code and response is not None:
+                response.status_code = _auth._ERROR_STATUS.get(code, 200)
         return out
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"transcript unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"transcript unavailable: {_auth._redact_error_text(exc)}")
     finally:
         _auth._close_quietly(bus, state_conn)

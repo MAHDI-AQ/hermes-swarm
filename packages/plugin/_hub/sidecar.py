@@ -395,12 +395,19 @@ def read_live_state_sidecar(
     bus_dir: str | os.PathLike[str],
     *,
     max_age_s: float = _SIDECAR_MAX_AGE_S,
+    exclude_pid: int = 0,
+    root_swarm_id: str = "",
+    require_alive: bool = False,
 ) -> dict[str, Any] | None:
     """Read the legacy single-file ``live_state.json`` if present and fresh.
 
     Kept for compatibility with older installs and for callers that only need the
     last writer's mirror. Multi-writer consumers must use
     :func:`read_live_state_union`.
+
+    ``exclude_pid`` / ``require_alive`` / ``root_swarm_id`` apply the same fences as the
+    sharded reader (DATA-06): a mirror written by the caller itself, by a dead writer, or
+    for another room is refused (or room-filtered) instead of being returned raw.
     """
     if not bus_dir:
         return None
@@ -419,7 +426,51 @@ def read_live_state_sidecar(
         updated_ts = float(st.st_mtime or 0.0)
     if max_age_s > 0.0 and updated_ts > 0.0 and (now - updated_ts) > float(max_age_s):
         return None
+    try:
+        payload_pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        payload_pid = 0
+    if exclude_pid and payload_pid == int(exclude_pid):
+        return None
+    if require_alive and not _pid_is_alive(payload_pid):
+        return None
+    room = str(root_swarm_id or "").strip()
+    if room:
+        declared = str(data.get("root_swarm_id") or "").strip()
+        if declared and declared != room:
+            return None
+        data = _filter_legacy_payload(data, room, updated_ts)
     return data
+
+
+def _filter_legacy_payload(data: dict[str, Any], room: str, src_ts: float) -> dict[str, Any]:
+    """Room-filter every section of a legacy ``live_state.json`` payload (DATA-06).
+
+    Sessions first (so ``activity`` and session telemetry can be mapped to the room), then
+    activity and telemetry through the same ``_merge_session_map``/``_merge_telemetry``
+    filters the shard union uses. The result is a payload that only contains this room.
+    """
+    out: dict[str, Any] = dict(data)
+    session_roots: dict[str, str] = {}
+    for section in ("active_turns", "streams"):
+        merged: dict[str, dict[str, Any]] = {}
+        _merge_session_map(merged, data.get(section), room, session_roots)
+        out[section] = merged
+    activity: dict[str, dict[str, Any]] = {}
+    _merge_session_map(activity, data.get("activity"), room, session_roots)
+    out["activity"] = activity
+    telemetry: dict[str, dict[str, dict[str, Any]]] = {"scopes": {}, "sessions": {}}
+    _merge_telemetry(
+        telemetry,
+        data.get("telemetry"),
+        float(src_ts or 0.0),
+        {},
+        room=room,
+        session_roots=session_roots,
+    )
+    out["telemetry"] = telemetry
+    out["legacy_pid"] = int(out.get("pid") or 0)
+    return out
 
 
 def fresh_live_state_shards(
@@ -536,8 +587,18 @@ def _merge_telemetry(
     src: Any,
     shard_ts: float,
     seen_ts: dict[tuple[str, str], float],
+    *,
+    room: str = "",
+    session_roots: dict[str, str] | None = None,
 ) -> None:
-    """Union telemetry ``scopes``/``sessions`` groups, newest reporter wins per key."""
+    """Union telemetry ``scopes``/``sessions`` groups, newest reporter wins per key.
+
+    ``room`` scopes the union exactly like :func:`_merge_session_map`: a bucket is merged
+    only when it positively belongs to the room (its own ``root_swarm_id``/``scope_id``, its
+    key, or a session already mapped to the room by ``active_turns``/``streams``).  An
+    unlabelled bucket is dropped when a room filter is requested, because it cannot be
+    proven to belong to the caller's room - this is the DATA-06 cross-room leak.
+    """
     if not isinstance(src, dict):
         return
     for group, aliases in (("scopes", ("scopes", "by_scope")), ("sessions", ("sessions", "by_session"))):
@@ -550,6 +611,8 @@ def _merge_telemetry(
                 if not isinstance(value, dict):
                     continue
                 k = str(key)
+                if not _telemetry_entry_in_room(value, k, room, session_roots):
+                    continue
                 prev_ts = seen_ts.get((group, k))
                 if prev_ts is not None and shard_ts < prev_ts:
                     continue
@@ -567,6 +630,31 @@ def _merge_telemetry(
                         merged[field] = fval
                 bucket[k] = merged
                 seen_ts[(group, k)] = max(shard_ts, _entry_ts(value))
+
+
+def _telemetry_entry_in_room(
+    entry: dict[str, Any],
+    key: str,
+    room: str,
+    session_roots: dict[str, str] | None,
+) -> bool:
+    """True when one telemetry bucket provably belongs to ``room`` (see ``_merge_telemetry``)."""
+    if not room:
+        return True
+    entry_root = str(entry.get("root_swarm_id") or entry.get("room") or "").strip()
+    if entry_root:
+        return entry_root == room
+    if str(key) == room:
+        return True
+    entry_scope = str(entry.get("scope_id") or "").strip()
+    if entry_scope and entry_scope == room:
+        return True
+    sid = str(entry.get("session_id") or key or "").strip()
+    if sid and session_roots is not None:
+        mapped = str(session_roots.get(sid) or "").strip()
+        if mapped:
+            return mapped == room
+    return False
 
 
 def read_live_state_union(
@@ -601,15 +689,20 @@ def read_live_state_union(
     newest_ts = 0.0
     legacy_pid = 0
     legacy_ts = 0.0
+    legacy_status = "absent"
 
-    # 1. Legacy mirror first, so newer shards win on ties.
+    # 1. Legacy mirror first, so newer shards win on ties. The mirror carries no boot
+    #    epoch, so it gets the same writer-PID liveness fence as a shard (DATA-06): a dead
+    #    writer's last-writer file must never be merged, and its pid must not be reported.
     try:
         legacy_st = (d / _SIDECAR_FILENAME).stat()
     except OSError:
         legacy_st = None
     if legacy_st is not None:
         legacy = _read_json(d / _SIDECAR_FILENAME)
-        if legacy is not None:
+        if legacy is None:
+            legacy_status = "unreadable"
+        else:
             try:
                 legacy_pid = int(legacy.get("pid") or 0)
             except (TypeError, ValueError):
@@ -621,8 +714,19 @@ def read_live_state_union(
             age_ok = not (
                 max_age_s > 0.0 and legacy_ts > 0.0 and (now - legacy_ts) > float(max_age_s)
             )
-            if age_ok and (not skip_pid or legacy_pid != skip_pid):
+            if not age_ok:
+                legacy_status = "stale"
+            elif skip_pid and legacy_pid == skip_pid:
+                legacy_status = "own_pid"
+            elif legacy_pid <= 0:
+                legacy_status = "no_pid"
+            elif not _pid_is_alive(legacy_pid):
+                legacy_status = "dead_pid"
+            else:
+                legacy_status = "merged"
                 sources.append((legacy, legacy_ts))
+    if legacy_status != "merged":
+        legacy_pid = 0
 
     # 2. Fresh shards, oldest first.
     for item in fresh_live_state_shards(d, max_age_s=max_age_s, exclude_pid=skip_pid):
@@ -645,7 +749,14 @@ def read_live_state_union(
     for payload, src_ts in sources:
         _merge_session_map(active_turns, payload.get("active_turns"), room, session_roots)
         _merge_session_map(streams, payload.get("streams"), room, session_roots)
-        _merge_telemetry(telemetry, payload.get("telemetry"), src_ts, seen_tele)
+        _merge_telemetry(
+            telemetry,
+            payload.get("telemetry"),
+            src_ts,
+            seen_tele,
+            room=room,
+            session_roots=session_roots,
+        )
         try:
             live_rev = max(live_rev, int(payload.get("live_rev") or 0))
         except (TypeError, ValueError):
@@ -664,6 +775,8 @@ def read_live_state_union(
         "shard_count": len(writers),
         "legacy_pid": legacy_pid,
         "legacy_ts": legacy_ts,
+        "legacy_status": legacy_status,
+        "legacy_fenced": legacy_status not in ("absent", "merged"),
         "updated_ts": newest_ts,
         "live_rev": live_rev,
         "active_turns": active_turns,

@@ -709,8 +709,13 @@ def _read_cross_process_sidecar(
     if not callable(read_fn):
         return None
     try:
-        sc = read_fn(bus_dir)
-        if isinstance(sc, dict) and int(sc.get("pid") or 0) != cur:
+        try:
+            sc = read_fn(bus_dir, exclude_pid=cur, root_swarm_id=rid, require_alive=True)
+        except TypeError:
+            # A reader that cannot apply the room filter + PID liveness fence cannot be
+            # trusted with another writer's mirror: fail closed instead of merging it raw.
+            return None
+        if isinstance(sc, dict) and sc:
             return sc
     except Exception:
         pass

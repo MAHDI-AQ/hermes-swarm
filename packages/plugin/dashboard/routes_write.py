@@ -49,31 +49,43 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
     )
     if err_payload is not None:
         return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="mutation",
+        limit=_auth.MUTATION_PER_MINUTE,
+        peer_limit=_auth.MUTATION_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
     bus_path, resolved_owner, is_legacy = _auth._resolve_viewer_db(aliases)
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "no_room"}
+        return _auth._error_payload("no_room", "no_room")
 
     try:
         bus_mod = _auth._bus_module()
     except Exception as exc:  # pragma: no cover
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
 
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
 
     try:
         board = _auth._board_state()
         root_id = board.resolve_room(conn, "", eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return {"ok": False, "error": "no swarm room for this viewer"}
+            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response)
 
         root_row, root_owner, root_owner_aliases = _auth._effective_root_owner(conn, board, root_id)
         if not _auth._viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
-            if response is not None:
-                response.status_code = 403
-            return {"ok": False, "error": "only the root room's primary owner_session may post via /say"}
+            return _auth._refused_payload(
+                "forbidden",
+                "only the root room's primary owner_session may post via /say",
+                response=response,
+            )
         say_actor = next((a for a in aliases if a in root_owner_aliases), eff_viewer)
 
         req_scope = str(payload.get("scope_id") or "").strip()
@@ -87,7 +99,11 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 (req_scope, root_id),
             ).fetchone()
             if sc_row is None:
-                return {"ok": False, "error": f"scope {req_scope!r} does not belong to this swarm"}
+                return _auth._error_payload(
+                    "scope_not_found",
+                    f"scope {req_scope!r} does not belong to this swarm",
+                    response=response,
+                )
             target_scope = str(sc_row["scope_id"])
 
         action = str(payload.get("action") or "say").strip().lower()
@@ -105,19 +121,20 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             "resume_pod",
             "steer_pod",
         ):
-            return {
-                "ok": False,
-                "error": "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog, cancel_scope, pause_pod, resume_pod, steer_pod",
-            }
+            return _auth._error_payload(
+                "invalid_request",
+                "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog, cancel_scope, pause_pod, resume_pod, steer_pod",
+                response=response,
+            )
 
         body = str(payload.get("body") or "").strip()
 
         if action in ("pause_pod", "resume_pod"):
             pod_label = str(payload.get("pod_label") or payload.get("pod") or "").strip()[:120]
             if not pod_label:
-                return {"ok": False, "error": "pod_label is required for pause_pod/resume_pod"}
-            if not _auth._rate_ok(eff_viewer):
-                return {"ok": False, "error": f"slow down: {_auth.SAY_PER_MINUTE} messages a minute"}
+                return _auth._error_payload(
+                    "invalid_request", "pod_label is required for pause_pod/resume_pod", response=response
+                )
             paused_flag = action == "pause_pod"
             set_pod_fn = getattr(bus_mod, "pod_set_paused", None)
             if callable(set_pod_fn):
@@ -147,11 +164,13 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
         if action == "steer_pod":
             pod_label = str(payload.get("pod_label") or payload.get("pod") or "").strip()[:120]
             if not pod_label:
-                return {"ok": False, "error": "pod_label is required for steer_pod"}
+                return _auth._error_payload(
+                    "invalid_request", "pod_label is required for steer_pod", response=response
+                )
             if not body:
-                return {"ok": False, "error": "body is required for steer_pod"}
-            if not _auth._rate_ok(eff_viewer):
-                return {"ok": False, "error": f"slow down: {_auth.SAY_PER_MINUTE} messages a minute"}
+                return _auth._error_payload(
+                    "invalid_request", "body is required for steer_pod", response=response
+                )
             msg_id = bus_mod.post_msg(
                 conn,
                 target_scope,
@@ -166,8 +185,6 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             return {"ok": True, "action": "steer_pod", "scope_id": target_scope, "pod_label": pod_label, "msg_id": msg_id}
 
         if action == "dismiss_watchdog":
-            if not _auth._rate_ok(eff_viewer):
-                return {"ok": False, "error": f"slow down: {_auth.SAY_PER_MINUTE} messages a minute"}
             if req_scope:
                 scopes_to_mute = [target_scope]
             else:
@@ -212,8 +229,6 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             }
 
         if action == "cancel_scope":
-            if not _auth._rate_ok(eff_viewer):
-                return {"ok": False, "error": f"slow down: {_auth.SAY_PER_MINUTE} messages a minute"}
             cancel_fn = getattr(bus_mod, "scope_cancel", None)
             if not callable(cancel_fn):
                 return {"ok": False, "error": "scope_cancel is unavailable in bus module"}
@@ -276,9 +291,13 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             }
 
         if sc_row is not None and (sc_row["state"] == "closed" or sc_row["closed_ts"] is not None):
-            return {"ok": False, "error": "this scope is closed — a closed scope takes no new mail"}
+            return _auth._error_payload(
+                "scope_closed", "this scope is closed — a closed scope takes no new mail", response=response
+            )
         if sc_row is None and root_row and (root_row["state"] == "closed" or root_row["closed_ts"] is not None):
-            return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
+            return _auth._error_payload(
+                "scope_closed", "this wave is closed — a closed room takes no new mail", response=response
+            )
 
         to = str(payload.get("to") or payload.get("target") or payload.get("member") or "").strip()
         raw_kind = str(payload.get("kind") or "steer").strip().lower()
@@ -287,10 +306,14 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
         reply_to_seq = payload.get("reply_to_seq")
 
         if not to:
-            return {"ok": False, "error": "to is required (a role name or session id)"}
+            return _auth._error_payload(
+                "invalid_request", "to is required (a role name or session id)", response=response
+            )
         if action not in ("retire", "pause"):
             if canonical_kind not in _auth.SAY_KINDS:
-                return {"ok": False, "error": f"kind must be one of: {', '.join(_auth.SAY_KINDS)}"}
+                return _auth._error_payload(
+                    "invalid_request", f"kind must be one of: {', '.join(_auth.SAY_KINDS)}", response=response
+                )
             if not body:
                 if action == "wake":
                     body = "Wake up and check unread board messages or your current assignment."
@@ -299,11 +322,15 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 elif action == "nudge":
                     body = "Nudge: please check unread board messages and report your current progress."
                 else:
-                    return {"ok": False, "error": "body is required"}
+                    return _auth._error_payload("invalid_request", "body is required", response=response)
             if len(body) > _auth.SAY_MAX_CHARS:
-                return {"ok": False, "error": f"body exceeds {_auth.SAY_MAX_CHARS} chars"}
+                return _auth._error_payload(
+                    "invalid_request", f"body exceeds {_auth.SAY_MAX_CHARS} chars", response=response
+                )
         elif body and len(body) > _auth.SAY_MAX_CHARS:
-            return {"ok": False, "error": f"body exceeds {_auth.SAY_MAX_CHARS} chars"}
+            return _auth._error_payload(
+                "invalid_request", f"body exceeds {_auth.SAY_MAX_CHARS} chars", response=response
+            )
 
         has_tip = "tip_session_id" in _auth._table_columns(conn, "roster")
         tip_match = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
@@ -322,10 +349,10 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             params,
         ).fetchone()
         if row is None:
-            return {"ok": False, "error": f"no live lane matching {to!r} in this room"}
+            return _auth._error_payload(
+                "member_not_found", f"no live lane matching {to!r} in this room", response=response
+            )
 
-        if not _auth._rate_ok(eff_viewer):
-            return {"ok": False, "error": f"slow down: {_auth.SAY_PER_MINUTE} messages a minute"}
 
         target_session = str(row["child_session"])
         post_scope = str(row["scope_id"])
@@ -541,7 +568,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
         }
     except Exception as exc:
         _auth.logger.debug("_write_say failed: %s", exc)
-        return {"ok": False, "error": f"say failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("internal", f"say failed: {_auth._redact_error_text(exc)}", response=response)
     finally:
         try:
             conn.close()
@@ -562,40 +589,54 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
     )
     if err_payload is not None:
         return err_payload
-    if not _auth._rate_ok(eff_viewer):
-        return {"ok": False, "error": f"slow down: {_auth.SAY_PER_MINUTE} requests a minute"}
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="mutation",
+        limit=_auth.MUTATION_PER_MINUTE,
+        peer_limit=_auth.MUTATION_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
 
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=str(body_in.get("swarm") or ""))
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "no_room"}
+        return _auth._error_payload("no_room", "no_room")
 
     try:
         bus_mod = _auth._bus_module()
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
 
     try:
         board = _auth._board_state()
         root_id = board.resolve_room(conn, str(body_in.get("swarm") or ""), eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return {"ok": False, "error": "no swarm room for this viewer"}
+            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response)
         _, _, root_owner_aliases = _auth._effective_root_owner(conn, board, root_id)
         if not _auth._viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
-            if response is not None:
-                response.status_code = 403
-            return {"ok": False, "error": "only the root room's primary owner_session may control campaigns"}
+            return _auth._refused_payload(
+                "forbidden",
+                "only the root room's primary owner_session may control campaigns",
+                response=response,
+            )
 
         action = str(body_in.get("action") or "").strip().lower()
         if action not in ("pause", "resume", "inject_backlog"):
-            return {"ok": False, "error": "action must be one of: pause, resume, inject_backlog"}
+            return _auth._error_payload(
+                "invalid_request", "action must be one of: pause, resume, inject_backlog", response=response
+            )
 
         tables = _auth._table_names(conn)
         if "campaigns" not in tables:
-            return {"ok": False, "error": "campaigns table is unavailable in this bus"}
+            return _auth._error_payload(
+                "unavailable", "campaigns table is unavailable in this bus", response=response
+            )
 
         req_cid = str(body_in.get("campaign_id") or "").strip()
         camp_cols = _auth._table_columns(conn, "campaigns")
@@ -603,9 +644,9 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
         if req_cid:
             crow = conn.execute("SELECT * FROM campaigns WHERE campaign_id=? LIMIT 1", (req_cid,)).fetchone()
             if crow is not None and str(dict(crow).get("scope_id") or root_id) not in scope_rows and str(dict(crow).get("root_swarm_id") or "") != root_id:
-                if response is not None:
-                    response.status_code = 403
-                return {"ok": False, "error": "campaign does not belong to this room"}
+                return _auth._refused_payload(
+                    "forbidden", "campaign does not belong to this room", response=response
+                )
         else:
             s_marks = ",".join("?" * max(1, len(scope_rows)))
             s_vals = tuple(scope_rows or [root_id])
@@ -615,7 +656,7 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
                 s_vals,
             ).fetchone()
         if crow is None:
-            return {"ok": False, "error": "campaign not found"}
+            return _auth._error_payload("not_found", "campaign not found", response=response)
 
         cd = dict(crow)
         cid = str(cd.get("campaign_id") or "")
@@ -637,10 +678,14 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
 
         # inject_backlog
         if "backlog_items" not in tables:
-            return {"ok": False, "error": "backlog_items table is unavailable in this bus"}
+            return _auth._error_payload(
+                "unavailable", "backlog_items table is unavailable in this bus", response=response
+            )
         title = str(body_in.get("title") or body_in.get("objective") or body_in.get("body") or "").strip()[:240]
         if not title:
-            return {"ok": False, "error": "title or body is required for inject_backlog"}
+            return _auth._error_payload(
+                "invalid_request", "title or body is required for inject_backlog", response=response
+            )
         priority = int(body_in.get("priority") or 1)
         add_fn = getattr(bus_mod, "backlog_add", None)
         if callable(add_fn):
@@ -662,7 +707,9 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
         _auth._audit({"action": "campaign_inject_backlog", "room": root_id, "campaign_id": cid, "item_id": item_id, "viewer": eff_viewer})
         return {"ok": True, "action": "inject_backlog", "campaign_id": cid, "item_id": item_id, "title": title}
     except Exception as exc:
-        return {"ok": False, "error": f"campaign control failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload(
+            "internal", f"campaign control failed: {_auth._redact_error_text(exc)}", response=response
+        )
     finally:
         _auth._close_quietly(conn)
 
@@ -688,17 +735,17 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
     if err_payload is not None:
         return err_payload
     if action not in ("approve", "reject"):
-        if response is not None:
-            response.status_code = 400
-        return {"ok": False, "error": "action must be 'approve' or 'reject'"}
+        return _auth._error_payload(
+            "invalid_request", "action must be 'approve' or 'reject'", response=response
+        )
     if item_id <= 0:
-        if response is not None:
-            response.status_code = 400
-        return {"ok": False, "error": "valid positive 'id' is required"}
+        return _auth._error_payload(
+            "invalid_request", "valid positive 'id' is required", response=response
+        )
 
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=swarm_ref)
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "no_room"}
+        return _auth._error_payload("no_room", "no_room")
 
     root_id, _, owner_err = _auth._verify_root_owner_ro(
         bus_path,
@@ -712,19 +759,25 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
     if owner_err is not None:
         return owner_err
 
-    if not _auth._rate_ok(eff_viewer):
-        if response is not None:
-            response.status_code = 429
-        return {"ok": False, "error": "rate limit exceeded; slow down"}
+    if not _auth._rate_ok_request(
+        request,
+        eff_viewer,
+        limit=_auth.MUTATION_PER_MINUTE,
+        bucket="mutation",
+        peer_limit=_auth.MUTATION_PEER_PER_MINUTE,
+    ):
+        return _auth._error_payload("rate_limited", "rate limit exceeded; slow down", response=response)
 
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
     try:
         tables = _auth._table_names(conn)
         if "pending_external_actions" not in tables:
-            return {"ok": False, "error": "pending_external_actions table is unavailable in this bus"}
+            return _auth._error_payload(
+                "unavailable", "pending_external_actions table is unavailable in this bus", response=response
+            )
         row = conn.execute(
             "SELECT p.id, p.scope_id, p.epoch_num, p.tool_name, p.args_sha256, p.status, p.actor_session "
             "FROM pending_external_actions p JOIN scopes s ON p.scope_id=s.scope_id "
@@ -732,9 +785,9 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
             (item_id, root_id),
         ).fetchone()
         if row is None:
-            if response is not None:
-                response.status_code = 404
-            return {"ok": False, "error": f"pending action {item_id} not found for this swarm"}
+            return _auth._error_payload(
+                "not_found", f"pending action {item_id} not found for this swarm", response=response
+            )
 
         row_status = str(row["status"] or "pending").strip().lower()
         if row_status != "pending":
@@ -806,7 +859,9 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
         _auth._audit({"action": f"approval_{action}", "room": root_id, "id": item_id, "viewer": eff_viewer})
         return {"ok": True, "id": item_id, "action": action, "status": new_status}
     except Exception as exc:
-        return {"ok": False, "error": f"approval resolve failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload(
+            "internal", f"approval resolve failed: {_auth._redact_error_text(exc)}", response=response
+        )
     finally:
         _auth._close_quietly(conn)
 
@@ -825,8 +880,10 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
     raw_seq = body_in.get("at_seq") if body_in.get("at_seq") is not None else body_in.get("seq")
     try:
         at_seq = max(0, int(raw_seq or 0))
-    except Exception:
-        at_seq = 0
+    except (TypeError, ValueError):
+        return _auth._error_payload(
+            "invalid_request", "at_seq must be a non-negative integer", response=response
+        )
 
     eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
         request, viewer, stored_session, response, board=board
@@ -836,7 +893,7 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
 
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=swarm_ref)
     if bus_path is None or not bus_path.exists():
-        return {"ok": False, "error": "no_room"}
+        return _auth._error_payload("no_room", "no_room")
 
     root_id, source_scope, owner_err = _auth._verify_root_owner_ro(
         bus_path,
@@ -851,15 +908,19 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
     if owner_err is not None:
         return owner_err
 
-    if not _auth._rate_ok(eff_viewer):
-        if response is not None:
-            response.status_code = 429
-        return {"ok": False, "error": "rate limit exceeded; slow down"}
+    if not _auth._rate_ok_request(
+        request,
+        eff_viewer,
+        limit=_auth.MUTATION_PER_MINUTE,
+        bucket="mutation",
+        peer_limit=_auth.MUTATION_PEER_PER_MINUTE,
+    ):
+        return _auth._error_payload("rate_limited", "rate limit exceeded; slow down", response=response)
 
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
     try:
         bus_mod = _auth._bus_module()
         fork_fn = getattr(bus_mod, "fork_scope_from_seq", None) if bus_mod is not None else None
@@ -910,6 +971,6 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
         )
         return out
     except Exception as exc:
-        return {"ok": False, "error": f"fork failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload("internal", f"fork failed: {_auth._redact_error_text(exc)}", response=response)
     finally:
         _auth._close_quietly(conn)

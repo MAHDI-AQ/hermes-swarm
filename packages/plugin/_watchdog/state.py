@@ -22,6 +22,7 @@ _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _log = logging.getLogger("hermes_swarm.watchdog")
 
 POLL_DEFAULT_S = 10.0
+SWEEP_BUDGET_S = 6.0
 SCOPE_GRACE_S = 20.0
 MEMBER_START_GRACE_S = 15.0
 ZOMBIE_ACTIVE_STALE_S = 45.0
@@ -44,6 +45,7 @@ _BOOT_TS = time.time()
 _STANDALONE_PKG = "_hermes_swarm_plugin_pkg"
 _DEFAULT_THRESHOLDS: dict[str, float] = {
     "poll_s": POLL_DEFAULT_S,
+    "sweep_budget_s": SWEEP_BUDGET_S,
     "scope_grace_s": SCOPE_GRACE_S,
     "member_start_grace_s": MEMBER_START_GRACE_S,
     "zombie_active_stale_s": ZOMBIE_ACTIVE_STALE_S,
@@ -85,7 +87,117 @@ _STATS: dict[str, Any] = {
     "last_sweep_ts": 0.0,
     "last_error": "",
     "last_actions": [],
+    "sweep_truncated": False,
+    "sweep_cursor": None,
+    "sweep_scopes": 0,
 }
+
+
+FUTURE_SKEW_EPS_S = 2.0
+_ANCHOR_MAX = 4096
+_HEARTBEAT_LOCK = threading.RLock()
+# (scope_id, member_id) -> (age_s at observation, monotonic at observation, wall stamp observed)
+_HEARTBEAT_ANCHORS: collections.OrderedDict[tuple[str, str], tuple[float, float, float]] = collections.OrderedDict()
+_SWEEP_CURSORS: dict[str, tuple[float, float, str]] = {}
+
+
+def sweep_cursor_get(db_key: str = "") -> tuple[float, float, str] | None:
+    with _STATE_LOCK:
+        return _SWEEP_CURSORS.get(str(db_key or ""))
+
+
+def sweep_cursor_set(db_key: str, key: tuple[float, float, str] | None) -> None:
+    with _STATE_LOCK:
+        if key is None:
+            _SWEEP_CURSORS.pop(str(db_key or ""), None)
+            return
+        if len(_SWEEP_CURSORS) > 256:
+            _SWEEP_CURSORS.clear()
+        _SWEEP_CURSORS[str(db_key or "")] = key
+
+
+def stall_age_s(
+    scope_id: str,
+    member_id: str,
+    now_ts: float,
+    wall_ts: Any,
+    *,
+    allow_mono: bool = True,
+    future_eps_s: float = FUTURE_SKEW_EPS_S,
+    future_is_fresh: bool = False,
+) -> float:
+    """Seconds since a member's last observed heartbeat, robust to wall-clock steps.
+
+    ``allow_mono`` (the live daemon path) anchors the age to a monotonic observation:
+    ``age = age_at_observation + monotonic_since_observation``, re-anchored whenever the
+    stored wall stamp changes. A forward wall step therefore cannot make a *live* member
+    look stale -- which would recover it as a zombie and release its live path leases --
+    and a backward step cannot make a *hung* member look fresh -- which would silence S1.
+
+    Without ``allow_mono`` (an explicitly injected clock: tests, replay) the wall
+    arithmetic is used verbatim, except that a stamp dated more than ``future_eps_s`` in
+    the future is reported as stale: a timestamp from an epoch ahead of ours cannot prove
+    liveness, and before the fix a +600s stamp silenced zombie recovery for 600s.
+
+    ``future_is_fresh`` flips that rule for *activity* stamps (scope/message/artifact
+    timestamps), where a future value must never be read as "abandoned": it means recent.
+    """
+    try:
+        wt = float(wall_ts or 0.0)
+    except (TypeError, ValueError):
+        return float("inf")
+    if wt <= 0.0:
+        return float("inf")
+    now_wall = float(now_ts)
+    eps = max(0.0, float(future_eps_s))
+    if not allow_mono:
+        age = now_wall - wt
+        if age < -eps:
+            return 0.0 if future_is_fresh else float("inf")
+        return max(0.0, age)
+    mono = time.monotonic()
+    key = (str(scope_id or ""), str(member_id or ""))
+    with _HEARTBEAT_LOCK:
+        rec = _HEARTBEAT_ANCHORS.get(key)
+        if rec is not None and abs(rec[2] - wt) <= 1e-9:
+            _HEARTBEAT_ANCHORS.move_to_end(key)
+            return max(0.0, rec[0] + (mono - rec[1]))
+        base = now_wall - wt
+        if base < -eps:
+            _HEARTBEAT_ANCHORS.pop(key, None)
+            return 0.0 if future_is_fresh else float("inf")
+        _HEARTBEAT_ANCHORS[key] = (max(0.0, base), mono, wt)
+        _HEARTBEAT_ANCHORS.move_to_end(key)
+        while len(_HEARTBEAT_ANCHORS) > _ANCHOR_MAX:
+            _HEARTBEAT_ANCHORS.popitem(last=False)
+        return max(0.0, base)
+
+
+def reset_heartbeat_anchors() -> None:
+    """Drop monotonic heartbeat anchors (tests only)."""
+    with _HEARTBEAT_LOCK:
+        _HEARTBEAT_ANCHORS.clear()
+
+
+def sweep_budget_s(ctx: Any = None) -> float:
+    """Resolve the global per-pass sweep time budget (must fit inside one poll interval)."""
+    return max(0.25, float(_stall_threshold("sweep_budget_s", "SWEEP_BUDGET_S", ctx)))
+
+
+def sweep_deadline(ctx: Any = None, budget_s: float | None = None) -> float:
+    """Monotonic deadline for one bounded sweep pass."""
+    return time.monotonic() + float(budget_s if budget_s is not None else sweep_budget_s(ctx))
+
+
+def sweep_budget_exhausted(deadline: float) -> bool:
+    return bool(deadline > 0.0 and time.monotonic() >= deadline)
+
+
+def sweep_note(truncated: bool, cursor: tuple[float, float, str] | None, scopes: int) -> None:
+    with _STATE_LOCK:
+        _STATS["sweep_truncated"] = bool(truncated)
+        _STATS["sweep_cursor"] = cursor
+        _STATS["sweep_scopes"] = int(scopes)
 
 
 def _resolve_mod(name: str) -> Any:

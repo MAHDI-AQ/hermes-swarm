@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from ._ref import bus_ref as _b
+from . import audit_anchor
+from .audit_anchor import AuditChainTamperedError
 
 def _format_merge_queue_row(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     d = dict(r)
@@ -369,16 +371,62 @@ def audit_append(
     dec = str(decision or "allow").strip().lower()[:32]
     rsn = str(reason or "")[:1000]
     cost = float(cost_usd or 0.0)
+    auto_receipt = None if receipt_path is not None else audit_anchor.auto_receipt_path(conn)
+    anchor_state: dict[str, Any] = {"reset": False, "generation": 0}
 
     def _op() -> dict[str, Any]:
-        last = conn.execute("SELECT entry_hash FROM audit_chain ORDER BY seq DESC LIMIT 1").fetchone()
-        prev_h = str(last["entry_hash"]) if last is not None else ("0" * 64)
+        # v25 DATA-07: the persisted anchor is validated *before* the insert and rewritten
+        # in the same transaction. A chain that diverges from the anchor is never extended
+        # nor silently re-anchored: the append fails closed with a typed error.
+        if not audit_anchor.anchor_table_exists(conn):
+            try:
+                audit_anchor.ensure_anchor_table(conn)
+            except sqlite3.Error:
+                pass
+        anchor = audit_anchor.read_anchor(conn)
+        live = audit_anchor.live_chain_state(conn)
+        reset = False
+        if anchor is None or int(anchor.get("chain_count") or 0) == 0:
+            # Trust-on-first-use for a chain written before this release, or a fresh DB.
+            anomalies: list[str] = []
+        elif int(live.get("count") or 0) == 0:
+            # A fully emptied chain has no surviving history to anchor; restart it and
+            # record the generation bump (the external receipt is archived, not deleted).
+            anomalies = []
+            reset = True
+        else:
+            anomalies = audit_anchor.anchor_anomalies(
+                anchor,
+                count=int(live.get("count") or 0),
+                head_seq=int(live.get("head_seq") or 0),
+                head_hash=str(live.get("head_hash") or ""),
+            )
+        if anomalies:
+            return {
+                "ok": False,
+                "error": "audit_chain does not match its persisted anchor; refusing to extend a tampered chain",
+                "error_code": audit_anchor.ERROR_TAMPERED,
+                "retryable": False,
+                "anomalies": anomalies,
+                "anchor": anchor,
+                "live": live,
+            }
+        prev_h = str(live.get("head_hash") or "") or audit_anchor.ZERO_HASH
         entry_h = _compute_audit_hash(prev_h, eff_ts, sc, ep, actor, rl, ev_t, tname, asha, dec, rsn, cost)
         seq = int(conn.execute(
             "INSERT INTO audit_chain(ts, scope_id, epoch_num, actor_session, role, event_type, tool_name, args_sha256, decision, reason, cost_usd, prev_hash, entry_hash)"
             " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (eff_ts, sc, ep, actor, rl, ev_t, tname, asha, dec, rsn, cost, prev_h, entry_h),
         ).lastrowid or 0)
+        new_anchor = audit_anchor.write_anchor(
+            conn,
+            count=int(live.get("count") or 0) + 1,
+            head_seq=seq,
+            head_hash=entry_h,
+            reset=reset,
+        )
+        anchor_state["reset"] = bool(reset)
+        anchor_state["generation"] = int(new_anchor.get("generation") or 0)
         denial_spike = False
         if dec in ("block", "blocked", "deny", "denied") and actor:
             cnt = int(conn.execute(
@@ -391,10 +439,31 @@ def audit_append(
         out = dict(row)
         out["ok"] = True
         out["denial_spike"] = denial_spike
+        out["anchor"] = new_anchor
+        out["anchor_reset"] = bool(reset)
         return out
 
     res = _b._run_immediate(conn, _op)
-    if receipt_path is not None and res.get("ok"):
+    # Only write the external receipt once the row is actually durable; a nested call
+    # (savepoint) defers to the outer commit, so its receipt is skipped.
+    if receipt_path is None and res.get("ok") and not getattr(conn, "in_transaction", False):
+        target = auto_receipt
+        if target is not None:
+            try:
+                if anchor_state.get("reset"):
+                    audit_anchor.rotate_receipt(target, int(anchor_state.get("generation") or 0))
+                write_epoch_receipt(target, {
+                    "seq": res["seq"],
+                    "scope_id": sc,
+                    "event_type": ev_t,
+                    "decision": dec,
+                    "entry_hash": res["entry_hash"],
+                    "prev_hash": res["prev_hash"],
+                    "generation": int(anchor_state.get("generation") or 0),
+                })
+            except Exception:
+                pass
+    elif receipt_path is not None and res.get("ok") and not getattr(conn, "in_transaction", False):
         try:
             write_epoch_receipt(receipt_path, {
                 "seq": res["seq"],
@@ -403,25 +472,23 @@ def audit_append(
                 "decision": dec,
                 "entry_hash": res["entry_hash"],
                 "prev_hash": res["prev_hash"],
+                "generation": int(anchor_state.get("generation") or 0),
             })
         except Exception:
             pass
     return res
 
-def audit_verify(
-    conn: sqlite3.Connection,
-    scope_id: str | None = None,
-    receipt_path: str | os.PathLike[str] | None = None,
-) -> dict[str, Any]:
-    """Verify full SHA-256 audit_chain integrity, optional external JSONL receipt anchor, and denial spikes."""
-    rows = conn.execute("SELECT * FROM audit_chain ORDER BY seq ASC").fetchall()
-    expected_prev = "0" * 64
+def _scan_chain(conn: sqlite3.Connection, scope_id: str | None = None) -> dict[str, Any]:
+    """Hash-scan the whole ``audit_chain`` prefix (no anchor/receipt input)."""
+    rows = [dict(r) for r in conn.execute("SELECT * FROM audit_chain ORDER BY seq ASC").fetchall()]
+    expected_prev = audit_anchor.ZERO_HASH
     anomalies: list[str] = []
     broken_seq: int | None = None
     verified = True
     denials_by_actor: dict[str, list[float]] = {}
     scope_entries = 0
     chain_hashes: dict[int, str] = {}
+    prev_seq = 0
 
     for r in rows:
         seq = int(r["seq"])
@@ -447,7 +514,15 @@ def audit_verify(
                 verified = False
                 broken_seq = seq
                 anomalies.append(f"hash_mismatch_seq_{seq}")
+        elif prev_seq and seq != prev_seq + 1:
+            # Consecutive surviving rows must be adjacent. A gap means rows were removed
+            # (and possibly re-linked) without disturbing the head.
+            if verified:
+                verified = False
+                broken_seq = seq
+            anomalies.append(f"seq_gap_{prev_seq}_{seq}")
         expected_prev = entry_h
+        prev_seq = seq
         if scope_id is None or str(r["scope_id"] or "") == str(scope_id):
             scope_entries += 1
             dec = str(r["decision"] or "").lower()
@@ -461,25 +536,163 @@ def audit_verify(
                 if len(recent) >= 5 and "possible_prompt_injection" not in anomalies:
                     anomalies.append("possible_prompt_injection")
 
-    if receipt_path is not None and Path(receipt_path).is_file():
-        try:
-            for line in Path(receipt_path).read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                r_seq = int(rec.get("seq") or 0)
-                r_hash = str(rec.get("entry_hash") or "")
-                if r_seq > 0 and r_hash and chain_hashes.get(r_seq) != r_hash:
-                    verified = False
-                    anomalies.append(f"receipt_mismatch_seq_{r_seq}")
-        except Exception as exc:
-            verified = False
-            anomalies.append(f"receipt_parse_error:{exc}")
-
     return {
+        "rows": rows,
         "verified": verified,
-        "entries": scope_entries if scope_id is not None else len(rows),
-        "total_chain_entries": len(rows),
         "broken_seq": broken_seq,
         "anomalies": anomalies,
+        "chain_hashes": chain_hashes,
+        "entries": scope_entries,
     }
+
+
+def _receipt_anomalies(
+    receipt_path: str | os.PathLike[str] | None,
+    chain_hashes: dict[int, str],
+) -> list[str]:
+    """Compare the external JSONL receipt anchor against the live chain hashes."""
+    if receipt_path is None:
+        return []
+    path = Path(receipt_path)
+    if not path.is_file():
+        return []
+    out: list[str] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            r_seq = int(rec.get("seq") or 0)
+            r_hash = str(rec.get("entry_hash") or "")
+            if r_seq > 0 and r_hash and chain_hashes.get(r_seq) != r_hash:
+                out.append(f"receipt_mismatch_seq_{r_seq}")
+    except Exception as exc:
+        out.append(f"receipt_parse_error:{exc}")
+    return out
+
+
+def audit_verify(
+    conn: sqlite3.Connection,
+    scope_id: str | None = None,
+    receipt_path: str | os.PathLike[str] | None = None,
+    *,
+    auto_receipt: bool = True,
+) -> dict[str, Any]:
+    """Verify SHA-256 chain integrity, the persisted chain anchor, and the receipt anchor.
+
+    Fails closed: ``verified`` is ``False`` (with ``error_code`` set) when the row hashes do
+    not recompute, when the live chain disagrees with the persisted ``(count, head)`` anchor
+    (truncation / extension / reordering / head rewrite), when a non-empty chain has no
+    anchor, or when the external receipt disagrees with a row hash.
+
+    ``receipt_path`` defaults to ``<db_dir>/audit_receipts.jsonl`` (see
+    :func:`packages.plugin._bus.audit_anchor.auto_receipt_path`) so production callers that
+    pass nothing still get the file-level anchor.
+    """
+    scan = _scan_chain(conn, scope_id)
+    rows = scan["rows"]
+    verified = bool(scan["verified"])
+    anomalies: list[str] = list(scan["anomalies"])
+    anchor = audit_anchor.read_anchor(conn)
+    live = {
+        "count": len(rows),
+        "head_seq": int(rows[-1]["seq"]) if rows else 0,
+        "head_hash": str(rows[-1]["entry_hash"] or "") if rows else "",
+    }
+    anchor_anoms = audit_anchor.anchor_anomalies(anchor, **live)
+    if anchor_anoms:
+        verified = False
+        for a in anchor_anoms:
+            if a not in anomalies:
+                anomalies.append(a)
+
+    rp = receipt_path
+    if rp is None and auto_receipt:
+        rp = audit_anchor.auto_receipt_path(conn)
+    receipt_anoms = _receipt_anomalies(rp, scan["chain_hashes"])
+    if receipt_anoms:
+        verified = False
+        anomalies.extend(receipt_anoms)
+
+    error_code = ""
+    if not verified:
+        error_code = (
+            audit_anchor.ERROR_ANCHOR_MISSING
+            if anchor is None and all(a == audit_anchor.ERROR_ANCHOR_MISSING for a in anchor_anoms)
+            else audit_anchor.ERROR_TAMPERED
+        )
+    return {
+        "verified": verified,
+        "entries": scan["entries"] if scope_id is not None else len(rows),
+        "total_chain_entries": len(rows),
+        "broken_seq": scan["broken_seq"],
+        "anomalies": anomalies,
+        "error_code": error_code,
+        "anchored": anchor is not None,
+        "anchor": anchor,
+    }
+
+
+def audit_verify_strict(
+    conn: sqlite3.Connection,
+    scope_id: str | None = None,
+    receipt_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Like :func:`audit_verify`, but raises :class:`AuditChainTamperedError` on failure."""
+    res = audit_verify(conn, scope_id, receipt_path)
+    if not res.get("verified"):
+        raise audit_anchor.AuditChainTamperedError(
+            "audit_chain failed integrity verification",
+            anomalies=res.get("anomalies") or [],
+            error_code=str(res.get("error_code") or audit_anchor.ERROR_TAMPERED),
+            anchor=res.get("anchor"),
+            broken_seq=res.get("broken_seq"),
+        )
+    return res
+
+
+def audit_chain_reanchor(
+    conn: sqlite3.Connection,
+    *,
+    reason: str = "",
+    scope_id: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly re-seed the persisted anchor after a full hash re-verification.
+
+    Operational escape hatch for restore/compaction; never re-anchors a chain whose row
+    hashes do not recompute. Returns ``{"ok": False, "error_code": "audit_chain_tampered"}``
+    (never raises) when the chain itself is broken.
+    """
+    scan = _scan_chain(conn, scope_id)
+    if not scan["verified"]:
+        return {
+            "ok": False,
+            "error": f"refusing to re-anchor a broken audit_chain: {reason or 'no reason given'}",
+            "error_code": audit_anchor.ERROR_TAMPERED,
+            "retryable": False,
+            "anomalies": list(scan["anomalies"]),
+            "broken_seq": scan["broken_seq"],
+        }
+    rows = scan["rows"]
+    live = {
+        "count": len(rows),
+        "head_seq": int(rows[-1]["seq"]) if rows else 0,
+        "head_hash": str(rows[-1]["entry_hash"] or "") if rows else "",
+    }
+
+    def _op() -> dict[str, Any]:
+        audit_anchor.ensure_anchor_table(conn)
+        anchored = audit_anchor.write_anchor(
+            conn,
+            count=int(live["count"]),
+            head_seq=int(live["head_seq"]),
+            head_hash=str(live["head_hash"]),
+        )
+        return {
+            "ok": True,
+            "anchor": anchored,
+            "reason": str(reason or "")[:500],
+            "anomalies": [],
+        }
+
+    return _b._run_immediate(conn, _op)

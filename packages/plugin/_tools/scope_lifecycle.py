@@ -669,6 +669,60 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             except Exception as rb_exc:
                 _t.logger.warning("scope_reopen_from_closing failed for %s: %s", r_sid, rb_exc)
 
+    # GIT-07: land verified lane branches with native git merge BEFORE closing. A conflicted or
+    # unlanded integration must never produce a verified close — the scope stays open and the
+    # conflict is reported with conflict_files so the operator/coordinator can resolve it.
+    integration: dict[str, Any] = {}
+    integration_fail: dict[str, Any] | None = None
+    if hasattr(_t._driver, "integrate_scope_worktrees"):
+        for target_sid in [*descendants, scope_id]:
+            _sc_t = _t._bus.scope_get(conn, target_sid) or {}
+            if str(_sc_t.get("closed_by") or "").strip().lower() == "cancelled" or str(_sc_t.get("state") or "").lower() == "cancelled":
+                continue
+            wt_proj_t = _t._scope_project_root(conn, target_sid)
+            if not wt_proj_t:
+                continue
+            try:
+                ires = _t._driver.integrate_scope_worktrees(
+                    conn,
+                    target_sid,
+                    bus_root=_t._bus_root_for_conn(conn),
+                    project_root=wt_proj_t,
+                )
+            except Exception as int_exc:
+                ires = {"ok": False, "error": f"integration failed: {int_exc}", "error_code": "integration_error"}
+            if not isinstance(ires, dict):
+                continue
+            integration[target_sid] = ires
+            if ires.get("ok") is False and integration_fail is None:
+                integration_fail = {"scope_id": target_sid, **ires}
+    if integration_fail is not None and not eff_force:
+        _rollback_closing([scope_id, *descendants])
+        int_err = str(
+            integration_fail.get("apply_error")
+            or integration_fail.get("error")
+            or "lane branches did not land on the project root"
+        )
+        return json.dumps(
+            {
+                "ok": False,
+                "scope_id": scope_id,
+                "closed": False,
+                "verified": False,
+                "error": f"Integration blocked close of {integration_fail.get('scope_id')!r}: {int_err}",
+                "error_code": integration_fail.get("error_code") or "integration_conflict",
+                "integration": integration,
+                "needs_refinery": bool(integration_fail.get("needs_refinery")),
+                "conflicts": integration_fail.get("conflicts") or [],
+                "conflict_files": integration_fail.get("conflict_files") or [],
+                "unlanded": integration_fail.get("unlanded") or [],
+                "next": (
+                    "Resolve the conflict on the integrate branch with normal git (or land the lane branch "
+                    "directly), call hive_scope(action='integrate') to confirm, then close again."
+                ),
+            }
+        )
+
     for child_sid in descendants:
         try:
             cres = _t._bus.scope_close(
@@ -706,11 +760,9 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     for closed_sid in [*descendants, scope_id]:
         _cleanup_scope_headless_tabs(closed_sid)
         _handback_scope_worktrees(conn, closed_sid)
-        wt_proj = _t._scope_project_root(conn, closed_sid)
-        if wt_proj and hasattr(_t._driver, "integrate_scope_worktrees"):
-            with contextlib.suppress(Exception):
-                _t._driver.integrate_scope_worktrees(conn, closed_sid, bus_root=_t._bus_root_for_conn(conn), project_root=wt_proj)
+        # Integration already ran (pre-close). Never re-run it here with a suppressed result.
         if hasattr(_t._driver, "cleanup_scope_worktrees"):
+            wt_proj = _t._scope_project_root(conn, closed_sid)
             if wt_proj:
                 with contextlib.suppress(Exception):
                     _t._driver.cleanup_scope_worktrees(wt_proj, _t._bus_root_for_conn(conn), closed_sid)
@@ -775,6 +827,12 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
     root_owner = str((root_scope or scope).get("owner_session") or "")
     is_verified = bool((res or {}).get("verified", not force)) if isinstance(res, dict) else (not force)
+    sid_integration = integration.get(scope_id) or {}
+    integration_unlanded = bool(integration_fail)
+    if integration_unlanded:
+        # A forced close may proceed, but it can never be reported as verified when lane work
+        # (or the integrate branch) did not land on the project root.
+        is_verified = False
     rollup_res: dict[str, Any] | None = None
 
     # Child scope rollup -> unblock parent tasks and wake parent @coordinator/@lead first (never bypass to Primary!)
@@ -888,6 +946,30 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         "verified": is_verified,
         "summary": summary or str((res or {}).get("digest") or "")[:600],
     }
+    if integration:
+        out_res["integration"] = integration
+        if sid_integration:
+            out_res["applied"] = bool(sid_integration.get("applied"))
+            out_res["apply_method"] = str(sid_integration.get("apply_method") or "")
+            out_res["landed_count"] = int(sid_integration.get("landed_count") or 0)
+    if integration_unlanded:
+        fail = integration_fail or {}
+        out_res.update(
+            {
+                "verified": False,
+                "integration_failed": True,
+                "error_code": fail.get("error_code") or "integration_unlanded",
+                "needs_refinery": bool(fail.get("needs_refinery")),
+                "conflicts": fail.get("conflicts") or [],
+                "conflict_files": fail.get("conflict_files") or [],
+                "unlanded": fail.get("unlanded") or [],
+                "next": (
+                    "Close proceeded (force) but lane work did not land on the project root. "
+                    "Resolve the conflict on the integrate branch with normal git, then "
+                    "hive_scope(action='integrate')."
+                ),
+            }
+        )
     if rollup_res:
         out_res["rollup"] = rollup_res
     if stored_atts:

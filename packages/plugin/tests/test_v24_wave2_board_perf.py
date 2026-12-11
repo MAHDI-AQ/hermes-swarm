@@ -486,7 +486,10 @@ def test_v24_cross_process_sidecar_roundtrip_and_idle_cleanup(tmp_path: Path, mo
     db_path = bus_dir / "swarm_bus.db"
     pri = "sess_pri_xproc"
     root_id = "sw-xproc-w24"
-    foreign_pid = os.getpid() + 77777
+    # DATA-06: the legacy mirror is fenced on writer-PID liveness, so the "foreign writer"
+    # must be a real live process (a fabricated pid is now correctly ignored).
+    foreign_pid = int(os.getppid() or 0)
+    assert foreign_pid > 0 and foreign_pid != os.getpid()
     rw_conn = bus.connect(db_path)
     try:
         bus.scope_open(rw_conn, root_swarm_id=root_id, owner_session=pri, vision_anchor="Cross Process CLI+Desktop")

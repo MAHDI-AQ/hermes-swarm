@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 import time
+import types
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +48,13 @@ _SAY_LEGACY_KIND_MAP = {
 }
 SAY_MAX_CHARS = 16000
 SAY_PER_MINUTE = 60
+#: Rate-limit budgets (hits per rolling 60 s), keyed by authenticated identity or peer address.
+RATE_WINDOW_S = 60.0
+READ_PER_MINUTE = 120
+READ_PEER_PER_MINUTE = 600
+REPLAY_PER_MINUTE = 60
+MUTATION_PER_MINUTE = SAY_PER_MINUTE
+MUTATION_PEER_PER_MINUTE = 240
 _VIEWER_MAX_CHARS = 256
 _ARTIFACT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _ARTIFACT_MAX_TEXT_BYTES = 2 * 1024 * 1024
@@ -478,12 +486,7 @@ def _host_admitted(request: Any) -> bool:
     A bare ``x-hermes-session-id`` is *not* enough: any local process can set it,
     which is exactly the SEC-02 loopback-forgery path.
     """
-    if _session_from_host_state(request):
-        return True
-    state = getattr(request, "state", None)
-    if state is not None and getattr(state, "hosted_http_authenticated", None) is True:
-        return True
-    return _gateway_token_matches(request)
+    return _host_attested(request)
 
 
 def _authenticated_session(request: Any) -> str:
@@ -795,18 +798,220 @@ def _audit(entry: dict[str, Any]) -> None:
         logger.debug("audit log write failed: %s", exc)
 
 
+# ── Typed error envelopes (API-06) ──────────────────────────────────────────
+#: Machine-readable error codes and the HTTP status each one maps to. Every route
+#: answers failures with ``{ok: false, error, error_code}`` so a client never has to
+#: parse English, and status-based monitoring sees the failure.
+_ERROR_STATUS: dict[str, int] = {
+    "viewer_required": 400,
+    "invalid_viewer": 400,
+    "invalid_request": 400,
+    "invalid_query_parameter": 400,
+    "unauthenticated": 403,
+    "viewer_mismatch": 403,
+    "forbidden": 403,
+    "scope_closed": 409,
+    "already_resolved": 409,
+    "conflict": 409,
+    "no_room": 200,  # bootstrap answer ("this session has no room yet"), not a transport error
+    "scope_not_found": 404,
+    "not_found": 404,
+    "member_not_found": 404,
+    "rate_limited": 429,
+    "unavailable": 503,
+    "internal": 500,
+}
+
+
+def _error_payload(
+    code: str,
+    message: str,
+    *,
+    response: Any = None,
+    status: int | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """One failure shape for every route: ``{ok, error, error_code}`` plus a status."""
+    st = int(_ERROR_STATUS.get(code, 400) if status is None else status)
+    if response is not None:
+        try:
+            response.status_code = st
+        except Exception:
+            pass
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error": _redact_error_text(message),
+        "error_code": code,
+        "http_status": st,
+    }
+    payload.update(extra)
+    return payload
+
+
+def _refused_payload(
+    code: str,
+    message: str,
+    *,
+    response: Any = None,
+    status: int | None = None,
+    board: Any = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """A read refusal the cockpit can render (``refused: true``, API version, no rows)."""
+    payload = _error_payload(code, message, response=response, status=status, refused=True, **extra)
+    if board is not None:
+        payload["v"] = getattr(board, "API_VERSION", 3)
+        payload.setdefault("swarms", [])
+        try:
+            payload["generated_at"] = board.now_iso()
+        except Exception:
+            pass
+    return payload
+
+
+def _scope_in_room(conn: sqlite3.Connection, root_id: str, requested: Any) -> tuple[str, bool]:
+    """Resolve a requested scope against a room: ``''``/``'all'`` -> root; else must be a member scope."""
+    req = str(requested or "").strip()
+    if not req or req.lower() == "all":
+        return str(root_id), True
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM scopes WHERE scope_id=? AND root_swarm_id=?",
+            (req, root_id),
+        ).fetchone()
+    except sqlite3.Error:
+        return req, False
+    return req, row is not None
+
+
+# ── Rate limiting (API-07) ──────────────────────────────────────────────────
+#: Buckets are keyed by authenticated identity (host-attested session) or by peer
+#: address when the caller is unauthenticated. A claimed ``?viewer=`` is never the
+#: key, so rotating member ids cannot multiply a caller's budget.
 _SAY_SEEN: dict[str, list[float]] = {}
+_RATE_SEEN = _SAY_SEEN
 
 
-def _rate_ok(viewer: str) -> bool:
+def _rate_reset() -> None:
+    """Drop every bucket. Tests (and auth-mode changes) start from a clean slate."""
+    _RATE_SEEN.clear()
+
+
+def _rate_ok(key: str, limit: int = SAY_PER_MINUTE) -> bool:
+    """False when ``key`` already spent ``limit`` hits inside the rolling window."""
     now = time.time()
-    window = [t for t in _SAY_SEEN.get(viewer, []) if now - t < 60.0]
-    if len(window) >= SAY_PER_MINUTE:
-        _SAY_SEEN[viewer] = window
+    window = [t for t in _RATE_SEEN.get(key, []) if now - t < RATE_WINDOW_S]
+    cap = max(1, int(limit))
+    if len(window) >= cap:
+        _RATE_SEEN[key] = window
         return False
     window.append(now)
-    _SAY_SEEN[viewer] = window
+    _RATE_SEEN[key] = window
+    if len(_RATE_SEEN) > 4096:
+        for gone in [k for k, v in _RATE_SEEN.items() if not v or now - v[-1] >= RATE_WINDOW_S]:
+            _RATE_SEEN.pop(gone, None)
     return True
+
+
+def _peer_host(request: Any) -> str:
+    """The transport peer (never a header a browser can forge for itself)."""
+    client = getattr(request, "client", None) if request is not None else None
+    host = str(getattr(client, "host", "") or "").strip() if client is not None else ""
+    if not host:
+        host = _header_value(getattr(request, "headers", None), "x-forwarded-for").split(",")[0].strip()
+    return host or "local"
+
+
+def _rate_identity(request: Any, eff_viewer: str = "") -> str:
+    """Authenticated identity when the host attested one, else the peer address."""
+    session = _session_from_host_state(request) if request is not None else ""
+    if session:
+        return f"id:{session}"
+    return f"ip:{_peer_host(request)}"
+
+
+def _rate_ok_request(
+    request: Any,
+    eff_viewer: str,
+    *,
+    limit: int,
+    bucket: str,
+    peer_limit: int = 0,
+) -> bool:
+    """Check this caller's identity bucket and (optionally) a per-peer aggregate cap."""
+    if not _rate_ok(f"{bucket}:{_rate_identity(request, eff_viewer)}", limit):
+        return False
+    if peer_limit > 0 and not _rate_ok(f"{bucket}:peer:{_peer_host(request)}", peer_limit):
+        return False
+    return True
+
+
+def _rate_limited(
+    request: Any,
+    eff_viewer: str,
+    response: Any,
+    *,
+    bucket: str,
+    limit: int,
+    peer_limit: int = 0,
+) -> dict[str, Any] | None:
+    """Return a 429 envelope when this caller is over budget, else ``None``."""
+    if _rate_ok_request(request, eff_viewer, limit=limit, bucket=bucket, peer_limit=peer_limit):
+        return None
+    return _error_payload("rate_limited", "rate limit exceeded; slow down", response=response)
+
+
+# ── WebSocket identity (API-03) ─────────────────────────────────────────────
+class _AuthView:
+    """Minimal request facade for a WebSocket handshake.
+
+    It deliberately exposes **no** caller-supplied identity headers: a browser cannot
+    set ``x-hermes-session-id`` on a socket, but a local process can, and it must not
+    become the socket's identity. Only the host-attested session (``scope.state``)
+    is visible, plus the plugin's own viewer token.
+    """
+
+    __slots__ = ("headers", "query_params", "state", "client")
+
+    def __init__(self, headers: Any, query_params: Any, state: Any, client: Any = None) -> None:
+        self.headers = headers or {}
+        self.query_params = query_params
+        self.state = state
+        self.client = client
+
+
+def _host_attested(conn: Any) -> bool:
+    """True when the Hermes host itself vouched for this connection.
+
+    Signals a caller cannot mint: a session/principal the gateway stamped on
+    ``scope.state``, the hosted-plugin admission flag over the host's private IPC,
+    or the deployment dashboard token verified verbatim.
+    """
+    if conn is None:
+        return False
+    if _session_from_host_state(conn):
+        return True
+    state = getattr(conn, "state", None)
+    if state is not None:
+        if getattr(state, "hosted_http_authenticated", None) is True:
+            return True
+        native = getattr(state, "native_http_principal", None)
+        if isinstance(native, dict) and native:
+            return True
+    return _gateway_token_matches(conn)
+
+
+def _ws_auth_view(websocket: Any) -> _AuthView:
+    """Hand a WebSocket the same resolution helpers, with identity limited to host state."""
+    host_session = _session_from_host_state(websocket)
+    token = _header_value(getattr(websocket, "headers", None), "x-swarm-viewer-token")
+    state = types.SimpleNamespace(session_id=host_session) if host_session else types.SimpleNamespace()
+    return _AuthView(
+        {"x-swarm-viewer-token": token} if token else {},
+        getattr(websocket, "query_params", None),
+        state,
+        getattr(websocket, "client", None),
+    )
 
 
 def _viewer_is_authorized_root_owner(
@@ -900,14 +1105,24 @@ def _resolve_viewer_or_error(
     *,
     board: Any = None,
 ) -> tuple[str, tuple[str, ...], dict[str, Any] | None]:
-    """Authenticate viewer & aliases; return ``(eff_viewer, aliases, error_payload_or_None)``."""
+    """Authenticate viewer & aliases; return ``(eff_viewer, aliases, typed error or None)``."""
     eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
-        if mismatch and response is not None:
-            response.status_code = 403
+        if mismatch:
+            # A spoofed/foreign identity is a refusal, never a 400: the caller is not
+            # who they claim to be, regardless of the message wording.
+            code = "viewer_mismatch" if "mismatch" in err else "invalid_viewer"
+            return "", (), _refused_payload(code, err, response=response, status=403, board=board)
+        code = "viewer_required" if err == "viewer is required" else "invalid_viewer"
+        payload = _error_payload(code, err, response=response)
         if board is not None:
-            return "", (), (board.refused(err) if mismatch else board.no_room(""))
-        return "", (), {"ok": False, "error": err}
+            payload["v"] = getattr(board, "API_VERSION", 3)
+            payload["swarms"] = []
+            try:
+                payload["generated_at"] = board.now_iso()
+            except Exception:
+                pass
+        return "", (), payload
     return eff_viewer, aliases, None
 
 
@@ -945,20 +1160,26 @@ def _resolve_mutation_viewer_or_error(
     """
     eff_viewer, err, _mismatch = _mutation_viewer(request, viewer)
     if err:
-        if response is not None:
-            response.status_code = 403
         if board is not None:
-            return "", (), board.refused(err)
-        return "", (), {"ok": False, "error": err, "error_code": "unauthenticated"}
+            payload = board.refused(err)
+            payload["error_code"] = "unauthenticated"
+            payload["http_status"] = 403
+            if response is not None:
+                response.status_code = 403
+            return "", (), payload
+        return "", (), _error_payload("unauthenticated", err, response=response)
     # A host-admitted request may still carry a stored_session; re-check aliases.
     if str(stored_session or "").strip():
         eff_viewer, aliases, err2, _mismatch2 = _resolve_viewer_and_aliases(request, viewer, stored_session)
         if err2:
-            if response is not None:
-                response.status_code = 403
             if board is not None:
-                return "", (), board.refused(err2)
-            return "", (), {"ok": False, "error": err2, "error_code": "unauthenticated"}
+                payload = board.refused(err2)
+                payload["error_code"] = "unauthenticated"
+                payload["http_status"] = 403
+                if response is not None:
+                    response.status_code = 403
+                return "", (), payload
+            return "", (), _error_payload("unauthenticated", err2, response=response)
         return eff_viewer, aliases, None
     return eff_viewer, (eff_viewer,), None
 
@@ -971,6 +1192,8 @@ def _open_ro_board_room(
     response: Any,
     *,
     rate_limit: bool = False,
+    rate_bucket: str = "read",
+    rate_limit_per_minute: int = 0,
     scope_id: str | None = None,
     scope_cols: str = "scope_id",
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -981,41 +1204,55 @@ def _open_ro_board_room(
     )
     if err_payload is not None:
         return None, err_payload
-    if rate_limit and not _rate_ok(eff_viewer):
-        if response is not None:
-            response.status_code = 429
-        return None, {"ok": False, "error": "rate limit exceeded; slow down"}
+    if rate_limit:
+        limited = _rate_limited(
+            request,
+            eff_viewer,
+            response,
+            bucket=rate_bucket,
+            limit=int(rate_limit_per_minute or (REPLAY_PER_MINUTE if rate_bucket == "replay" else READ_PER_MINUTE)),
+            peer_limit=READ_PEER_PER_MINUTE,
+        )
+        if limited is not None:
+            return None, limited
     ref = (swarm or "").strip()
     bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
-        return None, {"ok": False, "error": "no_room"}
+        return None, _error_payload("no_room", "no_room")
     try:
         conn = _open_ro(bus_path)
     except Exception as exc:
-        return None, {"ok": False, "error": f"bus unavailable: {_redact_error_text(exc)}"}
+        return None, _error_payload("unavailable", f"bus unavailable: {_redact_error_text(exc)}")
     try:
         root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            if response is not None:
-                response.status_code = 403
             _close_quietly(conn)
-            return None, board.refused("viewer is not a member of any room")
+            return None, _refused_payload(
+                "forbidden", "viewer is not a member of any room", response=response, board=board
+            )
         root_id = str(root_id)
         target_scope = root_id
         sc_row = None
         if scope_id is not None:
-            target_scope = (scope_id or root_id).strip()
-            if target_scope.lower() == "all":
-                target_scope = root_id
+            target_scope, present = _scope_in_room(conn, root_id, scope_id)
+            if not present:
+                _close_quietly(conn)
+                return None, _error_payload(
+                    "scope_not_found",
+                    f"scope {target_scope!r} does not belong to this swarm",
+                    response=response,
+                )
             sc_row = conn.execute(
                 f"SELECT {scope_cols} FROM scopes WHERE scope_id=? AND root_swarm_id=?",
                 (target_scope, root_id),
             ).fetchone()
             if sc_row is None:
-                if response is not None:
-                    response.status_code = 404
                 _close_quietly(conn)
-                return None, {"ok": False, "error": f"scope {target_scope!r} does not belong to this swarm"}
+                return None, _error_payload(
+                    "scope_not_found",
+                    f"scope {target_scope!r} does not belong to this swarm",
+                    response=response,
+                )
         return {
             "board": board,
             "conn": conn,
@@ -1028,7 +1265,7 @@ def _open_ro_board_room(
         }, None
     except Exception as exc:
         _close_quietly(conn)
-        return None, {"ok": False, "error": f"room resolution failed: {_redact_error_text(exc)}"}
+        return None, _error_payload("internal", f"room resolution failed: {_redact_error_text(exc)}")
 
 
 def _verify_root_owner_ro(
@@ -1050,26 +1287,22 @@ def _verify_root_owner_ro(
     try:
         root_id = board.resolve_room(ro, swarm_ref=swarm_ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            if response is not None:
-                response.status_code = 403
-            return "", "", board.refused("viewer is not a member of any room")
+            return "", "", _refused_payload(
+                "forbidden", "viewer is not a member of any room", response=response, board=board
+            )
         root_id = str(root_id)
         _, _, root_owner_aliases = _effective_root_owner(ro, board, root_id)
         if not _viewer_is_authorized_root_owner(ro, root_id, eff_viewer, aliases, root_owner_aliases):
-            if response is not None:
-                response.status_code = 403
-            return "", "", board.refused(denied_msg)
+            return "", "", _refused_payload("forbidden", denied_msg, response=response, board=board)
         source_scope = root_id
         if req_scope is not None:
-            source_scope = req_scope or root_id
-            sc_row = ro.execute(
-                "SELECT scope_id FROM scopes WHERE scope_id=? AND root_swarm_id=?",
-                (source_scope, root_id),
-            ).fetchone()
-            if sc_row is None:
-                if response is not None:
-                    response.status_code = 404
-                return "", "", {"ok": False, "error": f"scope {source_scope!r} does not belong to this swarm"}
+            source_scope, present = _scope_in_room(ro, root_id, req_scope)
+            if not present:
+                return "", "", _error_payload(
+                    "scope_not_found",
+                    f"scope {source_scope!r} does not belong to this swarm",
+                    response=response,
+                )
         return root_id, source_scope, None
     finally:
         _close_quietly(ro)

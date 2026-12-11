@@ -238,11 +238,14 @@ def test_sec01_route_auth_matrix_and_scope_spoofing(sec):
         out = route(viewer=owner_a, swarm=scope_a, scope_id=scope_b, request=_FakeRequest(), response=_FakeResponse())
         assert out.get("ok") is False, f"{route.__name__} accepted foreign scope"
         assert scope_b in str(out.get("error") or "") or "does not belong" in str(out.get("error") or "")
-    # …and silently clamped (never leaked) on projectors that take scope_id as a lens.
+    # …and API-02: projectors answer the same typed 404 as /replay instead of silently
+    # rendering the root board for a foreign/unknown scope id.
     lens = rr.state(viewer=owner_a, swarm=scope_a, scope_id=scope_b, request=_FakeRequest())
+    assert lens.get("ok") is False and lens.get("error_code") == "scope_not_found", lens
     assert sec["beta_sentinel"] not in json.dumps(lens)
-    assert (lens.get("active_scope") or {}).get("scope_id") == scope_a
-    assert sec["beta_sentinel"] not in json.dumps(rr.telemetry(viewer=owner_a, scope_id=scope_b, request=_FakeRequest()))
+    lens_tele = rr.telemetry(viewer=owner_a, scope_id=scope_b, request=_FakeRequest())
+    assert lens_tele.get("ok") is False and lens_tele.get("error_code") == "scope_not_found", lens_tele
+    assert sec["beta_sentinel"] not in json.dumps(lens_tele)
 
     # Mutations are root-owner only: a roster member cannot /say or resolve approvals.
     say = rw.say(

@@ -17,10 +17,17 @@ from .work_packet import _step_fetch, _steps_in_scope, _update_step_packet
 from .worktrees_git import (
     _HANDBACK_DEFAULT_MAX_BYTES,
     _HANDBACK_SKIP_DIRS,
+    _add_worktree_native,
     _classify_handback_kind,
+    _ensure_submodules,
+    _git_error_is_lock_contention,
     _git_identity_fallback_args,
     _git_repo_lock,
+    _git_worktree_is_healthy,
     _handback_skip_rel,
+    _reap_stale_index_lock,
+    _registered_worktree_for_branch,
+    _remove_worktree_dir_force,
     _run_git,
     _safe_wt_slug,
     _worktree_dir_for_lane,
@@ -315,6 +322,129 @@ def _collect_scope_worktree_handbacks(conn: Any, scope_id: str, *, project_root:
     return harvested
 
 
+def _ref_exists(repo_root: str, branch: str) -> bool:
+    proc = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
+    return proc.returncode == 0
+
+
+def _is_ancestor(repo_root: str, ancestor: str, descendant: str = "HEAD") -> bool:
+    proc = _run_git(repo_root, ["merge-base", "--is-ancestor", ancestor, descendant])
+    return proc.returncode == 0
+
+
+def _rows_conflict_files(row: dict[str, Any]) -> list[str]:
+    raw = row.get("conflict_files")
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    return _json_loads(row.get("conflict_files_json"), []) or []
+
+
+def _integration_candidates(c: Any, scope_id: str, rows: list[dict[str, Any]], proj: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Lane branches to integrate plus rows already marked conflicted, and refs that vanished."""
+    candidates: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    for r in rows:
+        st = str(r.get("state") or "").strip().lower()
+        br = str(r.get("branch_name") or "").strip()
+        if not br or br in seen:
+            continue
+        if not _ref_exists(proj, br):
+            missing.append(br)
+            continue
+        seen.add(br)
+        item = {
+            "queue_id": int(r.get("id") or 0),
+            "branch_name": br,
+            "lane_name": str(r.get("lane_name") or ""),
+            "step_id": int(r.get("step_id") or 0),
+            "state": st,
+            "conflict_files": _rows_conflict_files(r),
+        }
+        if st in ("conflict", "commit_failed", "abandoned", "dropped", "cancelled"):
+            blocked.append(item)
+        else:
+            candidates.append(item)
+    # Metadata fallback: a lane whose step packet records a branch but that never reached the
+    # (now legacy) merge queue still integrates through plain git.
+    with contextlib.suppress(Exception):
+        for st_row in _steps_in_scope(c, scope_id):
+            pkt = _json_loads(st_row.get("work_packet_json"), {})
+            br = str(pkt.get("branch_name") or "").strip()
+            if not br or br in seen:
+                continue
+            if not _ref_exists(proj, br):
+                missing.append(br)
+                continue
+            seen.add(br)
+            candidates.append(
+                {
+                    "queue_id": 0,
+                    "branch_name": br,
+                    "lane_name": str(st_row.get("lane_key") or st_row.get("name") or ""),
+                    "step_id": int(st_row.get("step_id") or 0),
+                    "state": "metadata",
+                    "base_sha": str(pkt.get("base_sha") or ""),
+                }
+            )
+    return candidates, blocked, missing
+
+
+def _ensure_integrate_worktree(proj: str, int_wt: str, int_branch: str, base_sha: str) -> tuple[bool, str, str]:
+    """Create/reuse the native integrate worktree; repair stale locks/admin entries once.
+
+    Returns ``(ok, error, worktree_path)``. Git's own registration wins: if the integrate branch is
+    already checked out in another worktree, that worktree is adopted instead of failing.
+    """
+    registered = _registered_worktree_for_branch(proj, int_branch)
+    if registered and _git_worktree_is_healthy(registered):
+        sub = _ensure_submodules(registered)
+        return (True, "", registered) if sub.get("ok") else (False, f"submodule init failed: {sub.get('error')}", registered)
+    if _git_worktree_is_healthy(int_wt):
+        sub = _ensure_submodules(int_wt)
+        return (True, "", int_wt) if sub.get("ok") else (False, f"submodule init failed: {sub.get('error')}", int_wt)
+    if os.path.isdir(int_wt):
+        _run_git(proj, ["worktree", "prune"])
+        if not _git_worktree_is_healthy(int_wt):
+            _remove_worktree_dir_force(int_wt)
+    chk = _run_git(proj, ["rev-parse", "--verify", int_branch])
+    if chk.returncode != 0:
+        br = _run_git(proj, ["branch", int_branch, base_sha or "HEAD"])
+        if br.returncode != 0:
+            return False, (br.stderr or br.stdout or "git branch integrate failed").strip()[:300], ""
+    add = _add_worktree_native(proj, int_wt, int_wt, int_branch)
+    if add.returncode != 0:
+        adopted = _registered_worktree_for_branch(proj, int_branch)
+        if adopted and _git_worktree_is_healthy(adopted):
+            return True, "", adopted
+        return False, (add.stderr or add.stdout or "git worktree add integrate failed").strip()[:300], ""
+    sub = _ensure_submodules(int_wt)
+    if not sub.get("ok"):
+        return False, f"submodule init failed: {sub.get('error')}", int_wt
+    return True, "", int_wt
+
+
+def _project_dirty_paths(proj: str) -> set[str]:
+    dirty: set[str] = set()
+    st_p = _run_git(proj, ["status", "--porcelain=v1", "-z", "-uall"], text=False)
+    if st_p.returncode == 0 and st_p.stdout:
+        toks = st_p.stdout.decode("utf-8", errors="replace").split("\x00")
+        ti = 0
+        while ti < len(toks):
+            item = toks[ti]
+            ti += 1
+            if len(item) < 4:
+                continue
+            xy = item[:2]
+            rel = item[3:].replace("\\", "/").lstrip("./")
+            if "R" in xy or "C" in xy:
+                ti += 1
+            if rel:
+                dirty.add(rel)
+    return dirty
+
+
 def integrate_scope_worktrees(
     store: Any,
     scope_id: str,
@@ -322,14 +452,21 @@ def integrate_scope_worktrees(
     bus_root: str = "",
     project_root: str = "",
 ) -> dict[str, Any]:
-    """Harvest CAS handbacks, drain merge_queue onto integrate branch under repo lock, and cleanly apply to project_root."""
+    """Integrate verified lane branches into ``project_root`` with native ``git merge``.
+
+    Truth comes from git, not from queue state: every recorded lane branch is checked against
+    ``project_root`` HEAD, merged onto ``swarm/<scope>/integrate`` with plain git, and the queue
+    rows are updated to ``applied`` only after the integrate branch actually lands. Conflicts are
+    returned with ``conflict_files`` and leave the worktrees/branches in place. No worktree,
+    branch, or queue row is deleted here.
+    """
     c = getattr(store, "conn", None) or (store if hasattr(store, "execute") else None)
     close_c = False
     if c is None and isinstance(store, (str, os.PathLike)):
         c = _bus.connect(str(store))
         close_c = True
     if c is None:
-        return {"ok": False, "error": "no store connection for integrate_scope_worktrees"}
+        return {"ok": False, "error": "no store connection for integrate_scope_worktrees", "error_code": "no_store"}
     try:
         proj = str(_path_utils.norm_abs_path(project_root)) if project_root else ""
         if not proj:
@@ -342,13 +479,33 @@ def integrate_scope_worktrees(
 
         mq_list = getattr(_bus, "merge_queue_list", None)
         mq_upd = getattr(_bus, "merge_queue_update", None)
-        if not callable(mq_list):
-            return {"ok": True, "scope_id": scope_id, "merged": [], "conflicts": [], "note": "merge_queue unavailable"}
-        rows = list(mq_list(c, scope_id, limit=200) or [])
-        queued = [r for r in rows if str(r.get("state") or "").lower() in ("queued", "pending")]
-        existing_conflicts = [r for r in rows if str(r.get("state") or "").lower() == "conflict"]
+        mq_enq = getattr(_bus, "merge_queue_enqueue", None)
         sc_slug = _safe_wt_slug(scope_id, "scope")
         int_branch = f"swarm/{sc_slug}/integrate"
+        base_out: dict[str, Any] = {
+            "ok": True,
+            "scope_id": scope_id,
+            "integrate_branch": int_branch,
+            "merged": [],
+            "conflicts": [],
+            "applied": False,
+            "apply_method": "",
+            "mirrored_handback_count": 0,
+            "needs_refinery": False,
+            "landed_count": 0,
+            "candidate_count": 0,
+        }
+        if not callable(mq_list):
+            base_out["note"] = "merge_queue unavailable"
+            return base_out
+        if not (proj and os.path.isdir(proj)):
+            base_out["note"] = "no project root"
+            return base_out
+        in_repo = _run_git(proj, ["rev-parse", "--is-inside-work-tree"])
+        if in_repo.returncode != 0 or str(in_repo.stdout or "").strip().lower() != "true":
+            base_out["note"] = "project root is not a git repository"
+            return base_out
+
         b_root = str(_path_utils.norm_abs_path(bus_root)) if bus_root else ""
         if not b_root:
             with contextlib.suppress(Exception):
@@ -356,104 +513,143 @@ def integrate_scope_worktrees(
                 if db_p and db_p != ":memory:":
                     b_root = str(os.path.dirname(os.path.abspath(db_p)))
         int_wt, int_hashed = _worktree_dir_for_lane(b_root, scope_id, "_integrate") if b_root else ("", False)
+        rows = list(mq_list(c, scope_id, limit=200) or [])
+        candidates, blocked, missing_refs = _integration_candidates(c, scope_id, rows, proj)
+
         merged: list[dict[str, Any]] = []
-        conflicts: list[dict[str, Any]] = list(existing_conflicts)
+        conflicts: list[dict[str, Any]] = []
         applied = False
         apply_method = ""
         apply_error = ""
         apply_conflict_files: list[str] = []
+        stale_lock_reaped = False
 
-        if proj and os.path.isdir(proj):
+        try:
             with _git_repo_lock(proj):
-                if queued and int_wt:
+                # Rows that previously conflicted but whose branch is now an ancestor are landed.
+                for item in list(blocked):
+                    if _is_ancestor(proj, item["branch_name"]):
+                        blocked.remove(item)
+                        if item.get("queue_id") and callable(mq_upd):
+                            mq_upd(c, int(item["queue_id"]), state="applied", resolution_summary="Landed on project_root (already an ancestor)")
+                        item["state"] = "applied"
+                        merged.append({**item, "landed": True})
+                for item in blocked:
+                    conflicts.append(
+                        {
+                            "queue_id": item.get("queue_id", 0),
+                            "branch_name": item["branch_name"],
+                            "lane_name": item.get("lane_name", ""),
+                            "conflict_files": item.get("conflict_files") or [],
+                            "state": item.get("state") or "conflict",
+                        }
+                    )
+
+                landed_now: list[dict[str, Any]] = []
+                pending: list[dict[str, Any]] = []
+                for item in candidates:
+                    if _is_ancestor(proj, item["branch_name"]):
+                        landed_now.append(item)
+                    else:
+                        pending.append(item)
+
+                if pending and int_wt:
                     os.makedirs(os.path.dirname(int_wt), exist_ok=True)
-                    if not os.path.isdir(int_wt):
-                        chk = _run_git(proj, ["rev-parse", "--verify", int_branch])
-                        if chk.returncode != 0:
-                            _run_git(proj, ["branch", int_branch, "HEAD"])
-                        _run_git(proj, ["worktree", "add", int_wt, int_branch])
-                    if int_hashed:
-                        _write_wt_sidecar(int_wt, scope_id, "_integrate", int_branch)
-                    id_args = _git_identity_fallback_args(int_wt)
-                    for qr in queued:
-                        qid = int(qr.get("id") or 0)
-                        br = str(qr.get("branch_name") or "").strip()
-                        if not br:
-                            continue
-                        mp = _run_git(int_wt, [*id_args, "merge", "--no-edit", br])
-                        if mp.returncode == 0:
-                            if qid and callable(mq_upd):
-                                mq_upd(c, qid, state="merged", resolution_summary=f"Auto-integrated {br} onto {int_branch}")
-                            merged.append({"queue_id": qid, "branch_name": br, "lane_name": qr.get("lane_name")})
-                        else:
+                    int_ok, int_err, int_wt_eff = _ensure_integrate_worktree(proj, int_wt, int_branch, "")
+                    if not int_ok:
+                        apply_error = int_err or "integrate worktree unavailable"
+                    else:
+                        int_wt = int_wt_eff or int_wt
+                        if int_hashed:
+                            _write_wt_sidecar(int_wt, scope_id, "_integrate", int_branch)
+                        id_args = _git_identity_fallback_args(int_wt)
+                        for item in pending:
+                            br = item["branch_name"]
+                            mp = _run_git(int_wt, [*id_args, "merge", "--no-edit", br])
+                            if mp.returncode != 0:
+                                m_err = str(mp.stderr or mp.stdout or "")
+                                if _git_error_is_lock_contention(m_err):
+                                    reap = _reap_stale_index_lock(int_wt, force=True)
+                                    if reap.get("reaped"):
+                                        stale_lock_reaped = True
+                                        mp = _run_git(int_wt, [*id_args, "merge", "--no-edit", br])
+                            if mp.returncode == 0:
+                                merged.append({**item, "landed": False})
+                                continue
                             cf = _run_git(int_wt, ["diff", "--name-only", "--diff-filter=U"])
                             cfiles = [ln.strip() for ln in (cf.stdout or "").splitlines() if ln.strip()]
                             _run_git(int_wt, ["merge", "--abort"])
-                            if qid and callable(mq_upd):
-                                mq_upd(c, qid, state="conflict", conflict_files=cfiles, resolution_summary=f"Conflict integrating {br}")
-                            conflicts.append({"queue_id": qid, "branch_name": br, "lane_name": qr.get("lane_name"), "conflict_files": cfiles})
-
-                # Cleanly apply verified integrate branch back to project_root ONLY when zero conflicts exist.
-                if not conflicts:
-                    chk_int = _run_git(proj, ["rev-parse", "--verify", int_branch])
-                    if chk_int.returncode == 0:
-                        anc_chk = _run_git(proj, ["merge-base", "--is-ancestor", int_branch, "HEAD"])
-                        if anc_chk.returncode == 0:
-                            applied = True
-                            apply_method = "already_up_to_date"
-                        else:
-                            # Detect dirty working-tree edits overlapping files modified by int_branch.
-                            dirty_set: set[str] = set()
-                            st_p = _run_git(proj, ["status", "--porcelain=v1", "-z", "-uall"], text=False)
-                            if st_p.returncode == 0 and st_p.stdout:
-                                toks = st_p.stdout.decode("utf-8", errors="replace").split("\x00")
-                                ti = 0
-                                while ti < len(toks):
-                                    t_item = toks[ti]
-                                    ti += 1
-                                    if len(t_item) < 4:
-                                        continue
-                                    txy = t_item[:2]
-                                    trel = t_item[3:].replace("\\", "/").lstrip("./")
-                                    if "R" in txy or "C" in txy:
-                                        ti += 1
-                                    if trel:
-                                        dirty_set.add(trel)
-                            diff_int = _run_git(proj, ["diff", "--name-only", "-z", f"HEAD...{int_branch}"], text=False)
-                            int_changed = {
-                                p.replace("\\", "/").lstrip("./")
-                                for p in (diff_int.stdout or b"").decode("utf-8", errors="replace").split("\x00")
-                                if p.strip()
-                            }
-                            overlapping_dirty = sorted(dirty_set & int_changed)
-                            if overlapping_dirty:
-                                apply_error = "dirty_project_root_conflict"
-                                apply_conflict_files = overlapping_dirty
-                                conflicts.append(
-                                    {
-                                        "queue_id": 0,
-                                        "branch_name": int_branch,
-                                        "lane_name": "project_root",
-                                        "conflict_files": overlapping_dirty,
-                                        "error": "project_root has uncommitted changes overlapping integrated files",
-                                    }
+                            if item.get("queue_id") and callable(mq_upd):
+                                mq_upd(
+                                    c,
+                                    int(item["queue_id"]),
+                                    state="conflict",
+                                    conflict_files=cfiles,
+                                    resolution_summary=f"Conflict merging {br} onto {int_branch} (native git merge)",
                                 )
+                            merged.append({**item, "landed": False, "state": "conflict", "conflict_files": cfiles})
+                            conflicts.append(
+                                {
+                                    "queue_id": item.get("queue_id", 0),
+                                    "branch_name": br,
+                                    "lane_name": item.get("lane_name", ""),
+                                    "conflict_files": cfiles,
+                                }
+                            )
+
+                # Apply only when every candidate merged and no conflict remains (all-or-nothing).
+                if not conflicts and not apply_error and (landed_now or pending):
+                    chk_int = _run_git(proj, ["rev-parse", "--verify", int_branch])
+                    if chk_int.returncode != 0:
+                        apply_error = "integrate branch missing"
+                    elif _is_ancestor(proj, int_branch):
+                        applied = True
+                        apply_method = "already_up_to_date"
+                    else:
+                        dirty_set = _project_dirty_paths(proj)
+                        diff_int = _run_git(proj, ["diff", "--name-only", "-z", f"HEAD...{int_branch}"], text=False)
+                        int_changed = {
+                            p.replace("\\", "/").lstrip("./")
+                            for p in (diff_int.stdout or b"").decode("utf-8", errors="replace").split("\x00")
+                            if p.strip()
+                        }
+                        overlapping = sorted(dirty_set & int_changed)
+                        if overlapping:
+                            apply_error = "dirty_project_root_conflict"
+                            apply_conflict_files = overlapping
+                            conflicts.append(
+                                {
+                                    "queue_id": 0,
+                                    "branch_name": int_branch,
+                                    "lane_name": "project_root",
+                                    "conflict_files": overlapping,
+                                    "error": "project_root has uncommitted changes overlapping integrated files",
+                                }
+                            )
+                        else:
+                            ff = _run_git(proj, ["merge", "--ff-only", int_branch])
+                            if ff.returncode == 0:
+                                applied = True
+                                apply_method = "ff-only"
                             else:
-                                ff_proc = _run_git(proj, ["merge", "--ff-only", int_branch])
-                                if ff_proc.returncode == 0:
+                                proj_id = _git_identity_fallback_args(proj)
+                                mg = _run_git(proj, [*proj_id, "merge", "--no-edit", int_branch])
+                                if mg.returncode == 0:
                                     applied = True
-                                    apply_method = "ff-only"
+                                    apply_method = "merge"
                                 else:
-                                    proj_id_args = _git_identity_fallback_args(proj)
-                                    m3_proc = _run_git(proj, [*proj_id_args, "merge", "--no-edit", int_branch])
-                                    if m3_proc.returncode == 0:
-                                        applied = True
-                                        apply_method = "merge"
-                                    else:
+                                    if _git_error_is_lock_contention(str(mg.stderr or mg.stdout or "")):
+                                        if _reap_stale_index_lock(proj, force=True).get("reaped"):
+                                            stale_lock_reaped = True
+                                            mg = _run_git(proj, [*proj_id, "merge", "--no-edit", int_branch])
+                                            if mg.returncode == 0:
+                                                applied = True
+                                                apply_method = "merge"
+                                    if not applied:
                                         cf_p = _run_git(proj, ["diff", "--name-only", "--diff-filter=U"])
                                         cfiles_p = [ln.strip() for ln in (cf_p.stdout or "").splitlines() if ln.strip()]
                                         _run_git(proj, ["merge", "--abort"])
-                                        apply_error = (m3_proc.stderr or m3_proc.stdout or "git merge integrate into project_root failed").strip()[:300]
+                                        apply_error = (mg.stderr or mg.stdout or "git merge integrate into project_root failed").strip()[:300]
                                         apply_conflict_files = cfiles_p
                                         conflicts.append(
                                             {
@@ -465,23 +661,91 @@ def integrate_scope_worktrees(
                                             }
                                         )
 
-        out: dict[str, Any] = {
-            "ok": len(conflicts) == 0 and not apply_error,
-            "scope_id": scope_id,
-            "integrate_branch": int_branch,
-            "merged": merged,
-            "conflicts": conflicts,
-            "applied": applied,
-            "apply_method": apply_method,
-            "mirrored_handback_count": 0,
-            "needs_refinery": len(conflicts) > 0,
-        }
-        if apply_error:
-            out["apply_error"] = apply_error
-        if apply_conflict_files:
-            out["conflict_files"] = apply_conflict_files
-        return out
+                head_sha = str(_run_git(proj, ["rev-parse", "HEAD"]).stdout or "").strip()
+                landed_branches = [it["branch_name"] for it in [*landed_now, *pending] if _is_ancestor(proj, it["branch_name"])]
+                landed_set = set(landed_branches)
+                for item in landed_now:
+                    merged.append({**item, "landed": True})
+                for item in merged:
+                    if item["branch_name"] not in landed_set:
+                        continue
+                    item["landed"] = True
+                    if item.get("queue_id") and callable(mq_upd):
+                        mq_upd(
+                            c,
+                            int(item["queue_id"]),
+                            state="applied",
+                            resolution_summary=f"Landed on project_root via {apply_method or 'existing'} at {head_sha[:12]}",
+                        )
+                # No row may keep claiming success when the apply was skipped or failed.
+                if not applied:
+                    for item in merged:
+                        if item.get("queue_id") and callable(mq_upd) and item["branch_name"] not in landed_set:
+                            mq_upd(
+                                c,
+                                int(item["queue_id"]),
+                                state="merged",
+                                resolution_summary=(
+                                    f"Merged onto {int_branch} but NOT landed on project_root"
+                                    + (f": {apply_error}" if apply_error else " (apply skipped)")
+                                )[:2000],
+                            )
+                # Record metadata-only lanes that were never queued so the board can see them.
+                if applied and callable(mq_enq):
+                    for item in candidates:
+                        if item.get("queue_id") or not item.get("step_id"):
+                            continue
+                        if item["branch_name"] in landed_set:
+                            with contextlib.suppress(Exception):
+                                mq_enq(
+                                    c,
+                                    scope_id,
+                                    int(item["step_id"]),
+                                    str(item.get("lane_name") or item["branch_name"]),
+                                    item["branch_name"],
+                                    str(item.get("base_sha") or ""),
+                                    state="applied",
+                                )
+                landed_count = len(landed_set)
+                candidate_count = len(candidates)
+                unlanded = [it["branch_name"] for it in candidates if it["branch_name"] not in landed_set]
+                out = {
+                    **base_out,
+                    "merged": merged,
+                    "conflicts": conflicts,
+                    "applied": applied,
+                    "apply_method": apply_method,
+                    "needs_refinery": bool(conflicts),
+                    "landed_count": landed_count,
+                    "candidate_count": candidate_count,
+                    "unlanded": unlanded,
+                    "missing_branches": missing_refs,
+                    "integrate_worktree": str(int_wt) if int_wt else "",
+                }
+                if stale_lock_reaped:
+                    out["stale_index_lock_reaped"] = True
+                if apply_error:
+                    out["apply_error"] = apply_error
+                    out["error_code"] = "dirty_project_root_conflict" if apply_error == "dirty_project_root_conflict" else "integration_failed"
+                if apply_conflict_files:
+                    out["conflict_files"] = apply_conflict_files
+                if conflicts:
+                    agg: list[str] = []
+                    for cf_item in conflicts:
+                        for fp in cf_item.get("conflict_files") or []:
+                            if fp not in agg:
+                                agg.append(fp)
+                    out["conflict_files"] = agg or out.get("conflict_files", [])
+                    out.setdefault("error_code", "integration_conflict")
+                if candidate_count and landed_count < candidate_count:
+                    out.setdefault("error_code", "integration_unlanded")
+                out["ok"] = bool(not conflicts and not apply_error and landed_count == candidate_count)
+                return out
+        except TimeoutError as exc:
+            out = {**base_out, "ok": False, "error_code": "repo_lock_stale", "error": str(exc)}
+            return out
     finally:
         if close_c and c is not None:
             with contextlib.suppress(Exception):
                 c.close()
+
