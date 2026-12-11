@@ -370,10 +370,22 @@ _getpgid = getattr(os, "getpgid", None)
 
 
 def _signal_group(pid: int, sig: int) -> None:
-    """Signal the process group (POSIX) so a shell's children die with it."""
+    """Signal the process group (POSIX) so a shell's children die with it.
+
+    Never signal our own group: a lane child started without its own session shares
+    the gateway/test-runner group, and ``killpg`` there would take the host down with
+    it. In that case the caller still kills the individual pid and descendants.
+    """
     if callable(_killpg) and callable(_getpgid):
+        try:
+            target_pgid = _getpgid(pid)
+            own_pgid = _getpgid(0)
+        except (OSError, ProcessLookupError, PermissionError):
+            return
+        if target_pgid == own_pgid:
+            return
         with contextlib.suppress(OSError, ProcessLookupError, PermissionError):
-            _killpg(_getpgid(pid), sig)
+            _killpg(target_pgid, sig)
 
 
 def _signal_posix(pid: int, sig: int) -> None:

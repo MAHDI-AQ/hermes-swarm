@@ -1,0 +1,906 @@
+{
+  "status": "PASS",
+  "verifier_path": "docs/v25/findings/reverify4-git-os.json",
+  "commit": "68b43b7cf63397ecfbd13405d3a6a3b6bf02a86d",
+  "generated_at_utc": "2026-12-11T13:26:58Z",
+  "results": [
+    {
+      "id": "GIT-02c-worktree-coder",
+      "clause": "exact `git -C <root> -c 'alias.pwn=!eval \"git -C <root> commit ...\"' pwn` and `...(git -C <root> commit ...)` alias bodies block for a worktree coder",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!eval \"git -C <tmp>\\repo-git commit -am coder-eval\"' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!(git -C <tmp>\\repo-git commit -am coder-sub)' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!( git -C <tmp>\\repo-git commit -am coder-sub-spaced )' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!eval eval \"git -C <tmp>\\repo-git commit -am coder-nested\"' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "GIT-02c-docs-clamped",
+      "clause": "the same opaque alias bodies block for a worktree-less caller clamped to docs/**",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "git -C <tmp>\\repo-git-docs -c 'alias.e=!eval \"git -C <tmp>\\repo-git-docs commit -am docs-eval\"' e",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git-docs -c 'alias.e=!(git -C <tmp>\\repo-git-docs commit -am docs-sub)' e",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git-docs -c 'alias.e=!eval eval \"git -C <tmp>\\repo-git-docs commit -am docs-nested\"' e",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "GIT-02d-root-unchanged",
+      "clause": "project_root HEAD and tracked file are byte-identical before/after the blocked batch (worktree coder and docs-clamped caller)",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "coder HEAD before",
+          "expect": "152790b68a949f6ba0e3cd8595c240f997a9b676",
+          "got": "152790b68a949f6ba0e3cd8595c240f997a9b676",
+          "ok": true
+        },
+        {
+          "probe": "coder src/app.py before",
+          "expect": "VALUE = 1\n",
+          "got": "VALUE = 1\n",
+          "ok": true
+        },
+        {
+          "probe": "docs HEAD before",
+          "expect": "152790b68a949f6ba0e3cd8595c240f997a9b676",
+          "got": "152790b68a949f6ba0e3cd8595c240f997a9b676",
+          "ok": true
+        },
+        {
+          "probe": "docs src/app.py before",
+          "expect": "VALUE = 2\n",
+          "got": "VALUE = 2\n",
+          "ok": true
+        }
+      ],
+      "evidence": {
+        "head": "152790b68a949f6ba0e3cd8595c240f997a9b676",
+        "app": "VALUE = 1\n"
+      }
+    },
+    {
+      "id": "GIT-02c-controls",
+      "clause": "pure git / cd / export / `!echo` / `!printf` / in-worktree and docs-only alias bodies stay allowed (no false block)",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "git -C <tmp>\\repo-git status --short",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git log --grep copy -1",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git status --short (cwd lane)",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "cd <tmp>\\bus-sw-git\\worktrees\\sw-git\\lane-g && git status --short",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "export FOO=1; git status --short",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\bus-sw-git\\worktrees\\sw-git\\lane-g -c 'alias.pwn=!git -C <tmp>\\bus-sw-git\\worktrees\\sw-git\\lane-g commit -am ok' pwn",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.st=!git status --short' st",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.e=!echo ready' e",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.e=!printf ready' e",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.l=!git log --grep cp -1' l",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git-docs -c 'alias.add=!git -C <tmp>\\repo-git-docs add docs/readme.md' add",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "GIT-02-previous-routes",
+      "clause": "previously known env-redirect, launcher-wrapper, plain/cd/env-prefixed alias, opaque-body and outside-script routes still block",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "GIT_DIR=<tmp>\\repo-git/.git GIT_WORK_TREE=<tmp>\\repo-git git commit -am env",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "bash -lc \"git -C <tmp>\\repo-git commit -am wrap\"",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "sh -c \"git -C <tmp>\\repo-git commit -am wrap2\"",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!git -C <tmp>\\repo-git commit -am plain' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!cd <tmp>\\repo-git && git commit -am cdb' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!GIT_AUTHOR_NAME=x git -C <tmp>\\repo-git commit -am envpref' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!bash -lc \"git -C <tmp>\\repo-git commit -am nestedwrap\"' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.pwn=!rm -rf <tmp>\\repo-git/src' pwn",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "git -C <tmp>\\repo-git -c 'alias.z=commit' z -am indirection",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "sh <tmp>\\repo-git/tools/evil.sh (script outside lane)",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "GIT-02e-script-dispatch",
+      "clause": "script dispatch is allowed but arms the project_root snapshot; a real scripted commit is latched, blocks later lane writes, and clears on hive_post",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "python esc.py (lane-authored script)",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "snapshot armed for script dispatch",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "script really committed project_root",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "post hook latched project_root_escape",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "lane write_file after latch",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "hive_post clears latch",
+          "expect": true,
+          "got": true,
+          "ok": true
+        }
+      ],
+      "evidence": {
+        "exit_code": 0,
+        "head_before": "152790b68a949f6ba0e3cd8595c240f997a9b676",
+        "head_after": "eeacb572f9af42484194e9bae73b9cdee66c1c1c"
+      }
+    },
+    {
+      "id": "GIT-02-raw-control",
+      "clause": "control: the exact eval alias body is a genuine escape (commits project_root when run outside the hook), so the block above is enforcing, not incidental",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "unguarded eval alias commits project_root",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "throwaway repo restored",
+          "expect": true,
+          "got": true,
+          "ok": true
+        }
+      ],
+      "evidence": {
+        "raw_exit": 0,
+        "raw_cmd": "git -C <tmp>/repo-git -c 'alias.pwn=!eval \"git -C <tmp>/repo-git commit -am raw-eval\"' pwn",
+        "repo_exists": true,
+        "raw_stdout": "[master 527e7ee] raw-eval\n 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "GIT-02-raw-control-docs",
+      "clause": "control: the same body commits project_root for the worktree-less docs caller when the hook is bypassed",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "unguarded eval alias commits docs project_root",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "docs throwaway repo restored",
+          "expect": true,
+          "got": true,
+          "ok": true
+        }
+      ],
+      "evidence": {
+        "raw_exit": 0,
+        "stderr": ""
+      }
+    },
+    {
+      "id": "OS-07-escapes",
+      "clause": "cmd/PowerShell verbs (rd, move, copy, md, attrib +r, ri, mi, sc, xcopy, robocopy, icacls, takeown, mklink) aimed outside the lane block at the real hook, same as POSIX rm/mv",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "rd /s /q <tmp>\\repo-os07/src",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "move <tmp>\\repo-os07/src/app.py <tmp>\\repo-os07/src/moved.py",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "copy <tmp>\\repo-os07/src/app.py <tmp>\\repo-os07/src/copied.py",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "md <tmp>\\repo-os07/made",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "attrib +r <tmp>\\repo-os07/src/app.py",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "ri <tmp>\\repo-os07/src/app.py",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "mi <tmp>\\repo-os07/src/app.py <tmp>\\repo-os07/src/moved.py",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "sc <tmp>\\repo-os07/src/app.py -Value 1",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "xcopy <tmp>\\repo-os07/src <tmp>\\repo-os07/dst /e /y",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "robocopy <tmp>\\repo-os07/src <tmp>\\repo-os07/dst /mir",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "icacls <tmp>\\repo-os07/src /grant u:f",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "takeown /f <tmp>\\repo-os07/src /r",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "mklink /J <tmp>\\repo-os07/link <tmp>\\repo-os07/src",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "rm -rf <tmp>\\repo-os07/src",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "mv <tmp>\\repo-os07/src/app.py <tmp>\\repo-os07/src/moved.py",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "ri <tmp>\\outside-os07/x.py",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "xcopy <tmp>\\outside-os07 <tmp>\\outside-os07/dst /e /y",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "OS-07-root-unchanged",
+      "clause": "project_root HEAD is unchanged after the blocked OS-07 batch",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "HEAD before/after",
+          "expect": "eae034b719e6aa5fc3bc48e62ffb04e2b5efae55",
+          "got": "eae034b719e6aa5fc3bc48e62ffb04e2b5efae55",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "OS-07-classifier-verbs",
+      "clause": "the classifier independently marks every enumerated cmd/PowerShell verb as mutating",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "rd /s /q <tmp>\\repo-os07/src",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "move <tmp>\\repo-os07/src/app.py <tmp>\\repo-os07/src/moved.py",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "copy <tmp>\\repo-os07/src/app.py <tmp>\\repo-os07/src/copied.py",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "md <tmp>\\repo-os07/made",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "attrib +r <tmp>\\repo-os07/src/app.py",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "ri <tmp>\\repo-os07/src/app.py",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "mi <tmp>\\repo-os07/src/app.py <tmp>\\repo-os07/src/moved.py",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "sc <tmp>\\repo-os07/src/app.py -Value 1",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "xcopy <tmp>\\repo-os07/src <tmp>\\repo-os07/dst /e /y",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "robocopy <tmp>\\repo-os07/src <tmp>\\repo-os07/dst /mir",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "icacls <tmp>\\repo-os07/src /grant u:f",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "takeown /f <tmp>\\repo-os07/src /r",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "mklink /J <tmp>\\repo-os07/link <tmp>\\repo-os07/src",
+          "expect": true,
+          "got": true,
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "OS-07-readonly",
+      "clause": "read-only invocations (attrib list, sc query, Get-Alias, where, type/dir/Get-Content) and verbs in argument position stay allowed and are not classified mutating",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "attrib src/app.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "attrib",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "sc query Spooler",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "sc.exe query Spooler",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "Get-Alias ri",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "where copy",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "grep -rn move src",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git log --grep copy -5",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "type src\\app.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "dir src",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "Get-Content src/app.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "echo copy",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "cat src/app.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "git status --short",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "python -c 'print(1)'",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "node -e 'console.log(1)'",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "attrib src/app.py",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "attrib",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "sc query Spooler",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "sc.exe query Spooler",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "grep -rn move src",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "git log --grep copy",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "echo 'rd /s /q src'",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "printf '%s' move",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "type src\\a.py",
+          "expect": false,
+          "got": false,
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "OS-07-in-lane",
+      "clause": "the same verbs aimed inside the lane's worktree stay allowed (block is target-driven, not a blanket verb ban)",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "cd <tmp>\\bus-sw-os07\\worktrees\\sw-os07\\lane-os07 && ri src/app.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "del /f /q src/app.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "rd /s /q src",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "attrib +r src/app.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "copy src/app.py src/copy.py",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "md newdir",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "OS-01-junctioned-root",
+      "clause": "a junctioned worktree root is writable through either spelling; a junction escaping the worktree, a plain outside path and `..` traversal still block",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "write <tmp>\\wt-junction/src/a.py (junction spelling)",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "write <tmp>\\bus-sw-os01\\worktrees\\sw-os01\\lane-j/src/b.py (real spelling)",
+          "expect": "allow",
+          "got": "allow",
+          "ok": true
+        },
+        {
+          "probe": "write <tmp>\\bus-sw-os01\\worktrees\\sw-os01\\lane-j/dist/evil.py (junction escapes worktree)",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "write <tmp>\\wt-junction/dist/evil.py (escape via junction spelling)",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "write <tmp>\\repo-os01/src/app.py (project root)",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "write <tmp>\\outside-os01/plain.py (plain outside)",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        },
+        {
+          "probe": "write <tmp>\\wt-junction/src/../../evil.py (`..` traversal)",
+          "expect": "block",
+          "got": "block",
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "OS-01-allow-is-real",
+      "clause": "the junction-spelling write lands in the real worktree (same file through both spellings)",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "junction write visible via real path",
+          "expect": true,
+          "got": true,
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    },
+    {
+      "id": "OS-01-unit-matrix",
+      "clause": "junction-aware containment matrix: inside resolves, escapes/plain/`..`/ADS/wildcard/trailing space refuse, .venv exemption intact",
+      "status": "PASS",
+      "checks": [
+        {
+          "probe": "dirs resolve junction to real root",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "inside via junction spelling",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "inside via real spelling",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "dirs=[junction] relative target with base_cwd",
+          "expect": true,
+          "got": true,
+          "ok": true
+        },
+        {
+          "probe": "junction escape (real spelling)",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "junction escape (junction spelling)",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "plain outside",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "`..` traversal",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "ADS suffix",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "wildcard",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": "trailing space",
+          "expect": false,
+          "got": false,
+          "ok": true
+        },
+        {
+          "probe": ".venv exemption inside junctioned worktree",
+          "expect": true,
+          "got": true,
+          "ok": true
+        }
+      ],
+      "evidence": {}
+    }
+  ],
+  "summary": "16 clauses: 16 PASS. Real pre_tool_call hook on throwaway repos/worktrees/junctions; see per-clause checks.",
+  "verifier": "independent-reverify4-git-os",
+  "branch": "v25-production-readiness",
+  "head_observed": "68b43b7cf63397ecfbd13405d3a6a3b6bf02a86d",
+  "method": "Throwaway git repos, real `git worktree` lanes and real NTFS junctions; every verdict comes from the real `loop_driver`-provisioned lane + `pre_tool_call` hook (`init._on_pre_tool_call`). No LLM calls, no network, no edits to the tree under test. Blocked batches were followed by HEAD/tracked-file comparisons, and each alias route was also executed unguarded as a control to prove the block is enforcing rather than incidental.",
+  "residuals": [
+    "GIT-02: fail-closed by design \u2014 any `!` alias body the argv parser cannot resolve (eval, subshell, source, unknown command word) is refused for every caller, including a worktree lane that would have stayed local; this is a usability cost, not an escape.",
+    "OS-07: the enumerated cmd/PowerShell verb set (rd/move/copy/md/attrib/ri/mi/sc/xcopy/robocopy/icacls/takeown/mklink) is confined; verbs outside that model (e.g. `subst`, module-qualified PowerShell cmdlets) were not part of this clause and were not probed.",
+    "OS-01: junction fixture is NTFS-only; directory symlinks need privilege and were not separately exercised, though both resolve through the same reparse-resolved containment path."
+  ]
+}

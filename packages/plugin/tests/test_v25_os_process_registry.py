@@ -405,3 +405,27 @@ def test_detached_start_child_is_adopted_and_killed(rel_env):
         _cleanup_pids(detached_pid)
         if lease:
             loop_driver.end_lane_run(sid, sess, lease=lease)
+
+
+def test_signal_group_refuses_to_kill_our_own_process_group(monkeypatch):
+    """A lane child that shares the runner's group must never take the runner down.
+
+    POSIX cancel kills the registered tree with ``killpg``. A child started without
+    its own session inherits pytest's/gateway's group; signaling that group kills the
+    host. The guard must skip the group signal and leave the individual pid kill to
+    the caller.
+    """
+    import signal
+
+    runner = load("_runner")
+    proc_tree = runner._proc_tree_mod
+    sigkill = getattr(signal, "SIGKILL", 9)
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(proc_tree, "_getpgid", lambda pid: 4242 if int(pid) in (0, 777) else 9999)
+    monkeypatch.setattr(proc_tree, "_killpg", lambda pgid, sig: calls.append((pgid, sig)))
+
+    proc_tree._signal_group(777, sigkill)
+    assert calls == [], "own-group target must not be signaled"
+
+    proc_tree._signal_group(888, sigkill)
+    assert calls == [(9999, sigkill)], "a distinct child group is still signaled"

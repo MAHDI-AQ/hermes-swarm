@@ -256,12 +256,18 @@ jobs:
           fi
 
       - name: Require the host CLI (no silent fallback)
+        env:
+          HERMES_HOME: ${{ runner.temp }}/host-home
         run: |
           if ! command -v hermes >/dev/null 2>&1; then
             echo "::error::The Hermes host CLI is not on PATH after the bootstrap. The doctor gate is required; fix the install step instead of skipping it."
             exit 1
           fi
           command -v hermes
+          # The non-interactive bootstrap installs the launcher but not its
+          # dependency environment; the launcher itself tells the operator to run
+          # this repair. Do it before the version/doctor gates.
+          hermes pm repair
           hermes --version
 
       - name: Install the plugin into a throwaway HERMES_HOME
