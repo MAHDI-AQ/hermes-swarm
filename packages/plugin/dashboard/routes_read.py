@@ -471,7 +471,9 @@ def brief(
             "morning_digest": morning_digest,
         }
     except Exception as exc:
-        return {"ok": False, "error": f"brief read failed: {_auth._redact_error_text(exc)}"}
+        return _auth._error_payload(
+            "internal", f"brief read failed: {_auth._redact_error_text(exc)}", response=response
+        )
     finally:
         _auth._close_quietly(state_conn, conn)
 
@@ -537,7 +539,7 @@ def replay_endpoint(
     response: Response = None,
 ) -> dict[str, Any]:
     """Time-travel replay snapshot for a room at ``seq`` on one clock (see ``_bus/replay.py``)."""
-    at_seq, bad = _int_param(seq, "seq", 0, response, minimum=0)
+    at_seq, bad = _int_param(seq, "seq", 0, response, minimum=0, maximum=1 << 62)
     if bad is not None:
         return bad
     ctx, err_payload = _auth._open_ro_board_room(
@@ -622,7 +624,9 @@ def replay_endpoint(
             "git_tree_sha": "",
         }
     except Exception as exc:
-        return _auth._error_payload("internal", f"replay failed: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload(
+            "internal", f"replay failed: {_auth._redact_error_text(exc)}", response=response
+        )
     finally:
         _auth._close_quietly(conn)
 
@@ -1153,10 +1157,10 @@ def transcript(
     lim, bad = _int_param(limit, "limit", 100, response, minimum=1, maximum=500)
     if bad is not None:
         return bad
-    after_id, bad = _int_param(after, "after", 0, response, minimum=0)
+    after_id, bad = _int_param(after, "after", 0, response, minimum=0, maximum=1 << 62)
     if bad is not None:
         return bad
-    before_id, bad = _int_param(before, "before", 0, response, minimum=0)
+    before_id, bad = _int_param(before, "before", 0, response, minimum=0, maximum=1 << 62)
     if bad is not None:
         return bad
     budget, bad = _int_param(max_bytes, "max_bytes", 512_000, response, minimum=2000, maximum=2_000_000)

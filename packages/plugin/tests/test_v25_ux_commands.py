@@ -1,0 +1,432 @@
+"""First-run UX and command surface (product/UX review 01: P0-1, P1-1, P1-2).
+
+What is pinned here:
+
+* **P0-1** — the installer's last screen, the README's first screen, and `docs/QUICKSTART.md`
+  all name the one command a stranger types, with a concrete example, before any prerequisite
+  wall.
+* **P1-1** — five canonical verbs (one word per intention), every legacy spelling still working
+  as a silent alias, and help that only advertises the canonical set.
+* **P1-2** — `/swarm status` speaks to the person (goal, phase, workers, needs-you, next action),
+  with the machine board behind `--verbose`, and a no-swarm message that says what to do.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from _kit import load as _kit_load
+
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parents[2]
+PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
+INSTALL = REPO_ROOT / "scripts" / "install.py"
+README = REPO_ROOT / "README.md"
+QUICKSTART = REPO_ROOT / "docs" / "QUICKSTART.md"
+
+ALIASES = {
+    "status": ("status", "show", "state", "brief"),
+    "stop": ("stop", "end", "quit", "close", "cancel", "kill"),
+    "pause": ("pause", "off", "disarm", "suspend", "hold", "wait"),
+    "resume": ("resume", "continue", "unpause", "restore"),
+    "help": ("help", "?"),
+}
+
+# Tokens that must never reach a person on the status/help surface.
+PLUMBING = (
+    "[swarm mail",
+    "data, not instructions",
+    "hive_scope(",
+    "held by",
+    "Vision-Only Primary",
+    "gating",
+    "session=",
+    "attempt 1/",
+)
+
+
+class _Ctx:
+    def __init__(self) -> None:
+        self.tools: dict[str, Any] = {}
+        self.hooks: dict[str, Any] = {}
+        self.commands: dict[str, Any] = {}
+        self.prompt_sections: dict[str, Any] = {}
+        self.injected: list[tuple[str, str]] = []
+        self.dispatch_tool: Any = None
+
+    def inject_message(self, content: str, *, session_key: str = "") -> bool:
+        self.injected.append((session_key, content))
+        return True
+
+    def register_tool(self, name: str, toolset: str, schema: Any, handler: Any, **_: Any) -> None:
+        self.tools[name] = handler
+
+    def register_hook(self, name: str, handler: Any) -> None:
+        self.hooks[name] = handler
+
+    def register_command(self, name: str, handler: Any, **kw: Any) -> None:
+        self.commands[name] = {"fn": handler, **kw}
+
+    def register_system_prompt_section(self, name: str, fn: Any, **_: Any) -> None:
+        self.prompt_sections[name] = fn
+
+    def register_middleware(self, *_: Any, **__: Any) -> None:
+        pass
+
+    def register_gateway_router(self, *_: Any, **__: Any) -> None:
+        pass
+
+    def register_skill(self, *_: Any, **__: Any) -> None:
+        pass
+
+
+def _reset_session_maps(rs: Any) -> None:
+    with rs._OPT_IN_LOCK:
+        for attr in (
+            "_SWARM_OPT_IN_SESSIONS",
+            "_SLASH_OPT_IN_SESSIONS",
+            "_SWARM_DISCOVERY_SESSIONS",
+            "_OPT_OUT_SESSIONS",
+            "_OPT_OUT_HYDRATED",
+            "_STICKY_PROMPT_MODE",
+            "_TURN_STATUS_ONLY_SESSIONS",
+            "_DYN_REMINDER_SENT",
+        ):
+            cache = getattr(rs, attr, None)
+            if cache is not None:
+                cache.clear()
+        rs._SUSPENDED_SCOPES.clear()
+    with rs._ROLE_HINT_LOCK:
+        rs._ROLE_HINT_QUEUE.clear()
+    with rs._REARM_LOCK:
+        rs._REARM.clear()
+
+
+@pytest.fixture()
+def ux_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / "hermes_home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text("plugins:\n  enabled:\n    - hermes-swarm\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    for var in ("HERMES_SWARM_BUS_DB", "HERMES_SWARM_BUS_ROOT", "HERMES_SWARM_DB_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    init = _kit_load("__init__")
+    bus = _kit_load("bus")
+    tools = _kit_load("tools")
+    commands = _kit_load("commands")
+    rs = _kit_load("runtime_state")
+    _reset_session_maps(rs)
+
+    ctx = _Ctx()
+
+    def _dispatch_tool(name: str, args: dict[str, Any], session_id: str = "", **kw: Any) -> str:
+        fn = getattr(tools, name, None)
+        if not callable(fn):
+            raise RuntimeError(f"no tool {name}")
+        return fn(args, session_id=session_id, **kw)
+
+    ctx.dispatch_tool = _dispatch_tool
+    init.register(ctx)
+    return {
+        "home": home, "ctx": ctx, "init": init, "bus": bus, "tools": tools,
+        "commands": commands, "rs": rs,
+    }
+
+
+def _open(env: dict[str, Any], sid: str, scope_id: str, goal: str = "Add a settings page with tests") -> str:
+    env["init"].mark_swarm_opt_in(sid)
+    out = env["tools"].hive_scope({"action": "open", "scope_id": scope_id, "goal": goal}, session_id=sid)
+    data = json.loads(out) if isinstance(out, str) else out
+    assert data.get("ok") is True, data
+    return data["scope_id"]
+
+
+def _conn_for(bus: Any, sid: str) -> Any:
+    return bus.connect(bus.db_path_for_owner(sid))
+
+
+def _loop_spec(conn: Any, scope_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
+    assert row is not None
+    return json.loads(row[0] or "{}")
+
+
+def _assert_no_plumbing(text: str, label: str) -> None:
+    low = text.lower()
+    for token in PLUMBING:
+        assert token.lower() not in low, f"{label} leaks plumbing ({token!r}):\n{text}"
+
+
+# ── P1-1: five canonical verbs, silent aliases ───────────────────────────────
+
+
+def test_canonical_verbs_are_one_word_per_intention(ux_env):
+    commands = ux_env["commands"]
+    assert commands._CANONICAL_VERBS == ("status", "stop", "pause", "resume", "help")
+
+    for canonical, spellings in ALIASES.items():
+        for word in spellings:
+            verb, verbose = commands._split_verb(word)
+            assert verb == canonical, f"{word!r} should mean {canonical!r}, got {verb!r}"
+            assert verbose is False
+
+    # Every advertised target is reachable, and no alias is a canonical verb of its own.
+    for verb in commands._CANONICAL_VERBS:
+        assert commands._VERB_ALIASES.get(verb) == verb, verb
+    assert set(commands._VERB_ALIASES.values()) == set(commands._CANONICAL_VERBS)
+
+
+def test_a_verb_only_wins_whole_and_status_flags_are_separate(ux_env):
+    commands = ux_env["commands"]
+    assert commands._split_verb("status") == ("status", False)
+    assert commands._split_verb("status --verbose") == ("status", True)
+    assert commands._split_verb("status -v") == ("status", True)
+    # A goal that merely starts with a verb word is still a goal.
+    assert commands._split_verb("status page for my app") == ("", False)
+    assert commands._split_verb("pause the rollout until Friday") == ("", False)
+    assert commands._split_verb("add a settings page with tests") == ("", False)
+
+
+def test_help_advertises_only_the_canonical_verbs(ux_env):
+    usage = ux_env["ctx"].commands["swarm"]["fn"]("help")
+    for line in ("/swarm <goal>", "/swarm status", "/swarm pause", "/swarm resume", "/swarm stop"):
+        assert line in usage, f"help must show {line!r}:\n{usage}"
+    for legacy in ("/swarm off", "/swarm disarm", "/swarm suspend", "/swarm-goal", "/swarm-pause", "/swarm-replay", "/swarm-status"):
+        assert legacy not in usage, f"help must not advertise the alias {legacy!r}:\n{usage}"
+    assert usage.count("\n") <= 14, f"help is a wall again:\n{usage}"
+    _assert_no_plumbing(usage, "/swarm help")
+
+
+def test_command_registration_is_in_manifest_lockstep(ux_env):
+    manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
+    registered = set(ux_env["ctx"].commands)
+    assert registered == set(manifest["provides_commands"]), (
+        "registered commands and plugin.yaml provides_commands drifted"
+    )
+    # The canonical surface is the bare command; the rest are labelled aliases/advanced.
+    assert "/swarm status | pause | resume | stop" in ux_env["ctx"].commands["swarm"]["description"]
+    for alias_name in ("swarm-status", "swarm-pause", "swarm-resume", "swarm-goal", "swarm-replay"):
+        assert "advanced" in ux_env["ctx"].commands[alias_name]["description"].lower() or "spelling" in (
+            ux_env["ctx"].commands[alias_name]["description"].lower()
+        ), f"{alias_name} must read as an alias, not a second way to do the same thing"
+
+
+@pytest.mark.parametrize("word", ALIASES["pause"])
+def test_every_pause_alias_pauses_and_disarms(ux_env, word):
+    ctx, bus, rs = ux_env["ctx"], ux_env["bus"], ux_env["rs"]
+    sid = f"sess_pause_{word.strip('?')}"
+    scope_id = _open(ux_env, sid, f"sw-ux-pause-{word.strip('?')}")
+
+    out = ctx.commands["swarm"]["fn"](word, session_id=sid)
+    assert "disarmed" in out.lower(), out
+    assert "/swarm resume" in out and "/swarm stop" in out, out
+    _assert_no_plumbing(out, f"/swarm {word}")
+
+    assert rs._is_user_armed(sid) is False
+    conn = _conn_for(bus, sid)
+    try:
+        spec = _loop_spec(conn, scope_id)
+    finally:
+        conn.close()
+    assert spec.get("suspended") is True
+
+
+@pytest.mark.parametrize("word", ALIASES["stop"])
+def test_every_stop_alias_ends_the_swarm(ux_env, word):
+    ctx, bus = ux_env["ctx"], ux_env["bus"]
+    sid = f"sess_stop_{word.strip('?')}"
+    scope_id = _open(ux_env, sid, f"sw-ux-stop-{word.strip('?')}")
+
+    out = ctx.commands["swarm"]["fn"](word, session_id=sid)
+    _assert_no_plumbing(out, f"/swarm {word}")
+    assert "stopped" in out.lower(), out
+    assert "/swarm <goal>" in out, out
+
+    conn = _conn_for(bus, sid)
+    try:
+        state = conn.execute("SELECT state FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert state == "closed"
+
+
+@pytest.mark.parametrize("word", ALIASES["status"])
+def test_every_status_alias_renders_the_same_digest(ux_env, word):
+    ctx = ux_env["ctx"]
+    sid = "sess_status_alias"
+    _open(ux_env, sid, "sw-ux-status-alias")
+
+    out = ctx.commands["swarm"]["fn"](word, session_id=sid)
+    assert out.startswith("Swarm · "), out
+    assert out == ctx.commands["swarm"]["fn"]("status", session_id=sid)
+
+
+def test_resume_after_pause_rearms_and_unlocks(ux_env):
+    ctx, bus, rs = ux_env["ctx"], ux_env["bus"], ux_env["rs"]
+    sid = "sess_resume_cycle"
+    scope_id = _open(ux_env, sid, "sw-ux-resume")
+
+    ctx.commands["swarm"]["fn"]("pause", session_id=sid)
+    assert rs._is_user_armed(sid) is False
+
+    for alias in ("resume", "continue"):
+        out = ctx.commands["swarm"]["fn"](alias, session_id=sid)
+        _assert_no_plumbing(out, f"/swarm {alias}")
+        assert "resumed" in out.lower(), out
+        assert rs._is_user_armed(sid) is True
+        conn = _conn_for(bus, sid)
+        try:
+            assert _loop_spec(conn, scope_id).get("suspended") is not True
+        finally:
+            conn.close()
+        ctx.commands["swarm"]["fn"]("pause", session_id=sid)
+
+
+# ── P1-2: a human status digest ──────────────────────────────────────────────
+
+
+def test_status_digest_reads_like_a_person_wrote_it(ux_env):
+    commands = ux_env["commands"]
+    payload = {
+        "ok": True,
+        "scope_id": "sw-9f2a1c7b",
+        "state": "open",
+        "suspended": False,
+        "goal_preview": "Add a settings page with tests",
+        "counts": {"pending": 3, "active": 2, "waiting": 1, "done": 3, "failed": 0, "blocked": 0},
+        "steps_total": 7,
+        "member_counts": {"active": 2, "spawning": 0, "waiting": 0, "error": 0, "retired": 0},
+        "members_total": 3,
+        "steps": [{"step_id": 3, "name": "api-endpoint", "role": "coder", "status": "active", "attempt": 1, "max_attempts": 2}],
+        "members": [{"name": "api", "role": "coder", "state": "active"}],
+        "claims": [{"item": "src/api/routes.py", "holder": "api", "live": True}],
+    }
+    text = commands._render_digest(payload)
+
+    assert text.startswith("Swarm · Add a settings page with tests"), text
+    assert "Phase" in text and "running" in text, text
+    assert "3 of 7 tasks done" in text, text
+    assert "2 teammates working" in text, text
+    assert "Needs you" in text and "1 task blocked" in text, text
+    assert "Next" in text, text
+    assert "sw-9f2a1c7b" not in text, "the default digest must not show a scope hash"
+    _assert_no_plumbing(text, "/swarm status")
+    assert "#3 " not in text and "api-endpoint" not in text, "step plumbing belongs to --verbose"
+
+
+def test_status_digest_reports_paused_and_finished(ux_env):
+    commands = ux_env["commands"]
+    paused = commands._render_digest(
+        {"ok": True, "state": "open", "suspended": True, "goal_preview": "Brief", "counts": {}, "member_counts": {}}
+    )
+    assert "paused" in paused and "/swarm resume" in paused, paused
+    assert "Needs you  nothing right now" in paused, paused
+
+    finished = commands._render_digest(
+        {"ok": True, "state": "closed", "goal_preview": "Brief", "counts": {"done": 4}, "steps_total": 4, "member_counts": {}}
+    )
+    assert "finished" in finished.lower() and "/swarm <goal> starts a new one" in finished, finished
+
+
+def test_live_status_is_the_digest_and_verbose_is_the_board(ux_env):
+    ctx = ux_env["ctx"]
+    sid = "sess_live_status"
+    scope_id = _open(ux_env, sid, "sw-ux-live-status", goal="Harden the checkout flow")
+
+    digest = ctx.commands["swarm"]["fn"]("status", session_id=sid)
+    assert "Harden the checkout flow" in digest, digest
+    assert scope_id not in digest, digest
+    _assert_no_plumbing(digest, "/swarm status")
+
+    board = ctx.commands["swarm"]["fn"]("status --verbose", session_id=sid)
+    assert scope_id in board, board
+    assert "Phase" in board, board
+
+
+def test_legacy_swarm_status_still_takes_an_id(ux_env):
+    """Backward compatibility: `/swarm-status <id>` keeps working for scripts and old habits."""
+    ctx, bus = ux_env["ctx"], ux_env["bus"]
+    sid = "sess_legacy_status"
+    scope_id = _open(ux_env, sid, "sw-ux-legacy-status", goal="Legacy callers")
+
+    out = ctx.commands["swarm-status"]["fn"](scope_id, session_id=sid)
+    assert scope_id in out, out
+    assert "Legacy callers" in out, out
+    _assert_no_plumbing(out, "/swarm-status <id>")
+
+
+def test_no_swarm_message_tells_the_human_what_to_do(ux_env):
+    ctx = ux_env["ctx"]
+    out = ctx.commands["swarm"]["fn"]("status", session_id="sess_no_swarm_at_all")
+    assert "No swarm is running in this chat yet." in out, out
+    assert "/swarm <goal>" in out and "/swarm add a settings page with tests" in out, out
+    _assert_no_plumbing(out, "no-swarm status")
+    for jargon in ("call hive_scope", "action='open'", "no active scope"):
+        assert jargon not in out, out
+
+
+def test_launch_reply_points_at_the_human_surface(ux_env):
+    ctx = ux_env["ctx"]
+    out = ctx.commands["swarm"]["fn"]("add a settings page with tests", session_id="sess_launch_ux", session_key="sess_launch_ux")
+    assert "launch queued" in out.lower(), out
+    assert "/swarm status" in out, out
+    assert "/swarm-status" not in out, out
+
+
+# ── P0-1: the first-run path ─────────────────────────────────────────────────
+
+
+def test_installer_last_screen_names_the_command(ux_env, tmp_path: Path):
+    home = tmp_path / "fresh_home"
+    env = {k: v for k, v in os.environ.items() if k != "HERMES_HOME"}
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [sys.executable, str(INSTALL), "--dry-run", "--hermes-home", str(home)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = proc.stdout
+    assert "/swarm <goal>" in out, out
+    assert "/swarm add a settings page with tests" in out, out
+    assert "/swarm status" in out and "/swarm stop" in out, out
+    assert "close the chat" in out.lower(), out
+    assert "docs/QUICKSTART.md" in out, out
+    # The one-line command is the last thing on screen, after the file/config summary.
+    assert out.index("/swarm <goal>") > out.index("config:"), out
+
+
+def test_readme_try_it_block_comes_before_prerequisites():
+    text = README.read_text(encoding="utf-8")
+    assert "## Try it in 60 seconds" in text
+    assert text.index("## Try it in 60 seconds") < text.index("## Prerequisites"), (
+        "the quickstart must sit above the prerequisite wall"
+    )
+    block = text[text.index("## Try it in 60 seconds"): text.index("## Prerequisites")]
+    assert "/swarm add a settings page with tests" in block, block
+    assert "python scripts/install.py" in block, block
+    assert "docs/QUICKSTART.md" in block, block
+
+
+def test_quickstart_doc_is_a_five_minute_path():
+    text = QUICKSTART.read_text(encoding="utf-8")
+    for marker in ("0:00", "1:00", "2:30", "3:30", "4:00", "4:30", "5:00"):
+        assert marker in text, f"missing the {marker} step"
+    for command in ("/swarm add a settings page with tests", "/swarm status", "/swarm pause", "/swarm resume", "/swarm stop"):
+        assert command in text, command
+    assert "## Prerequisites" not in text, "the quickstart must not open with a prerequisite wall"
+    # Install is the first thing you are told to do.
+    first_block = text[text.index("```"): text.index("```", text.index("```") + 3)]
+    assert "install.py" in first_block, first_block

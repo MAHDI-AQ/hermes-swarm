@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
@@ -36,6 +37,160 @@ _SLASH_SWARM_CMD_RE = re.compile(r"^/swarm(?:-goal)?(?:\s|$)", re.IGNORECASE)
 def _is_slash_swarm_command_message(user_message: Any) -> bool:
     text = _extract_message_text(user_message, 2048).lstrip()
     return bool(text and _SLASH_SWARM_CMD_RE.match(text))
+
+
+# A re-arm over a live *suspended* scope must be all-or-nothing (COLD-03-R1). If the scope
+# cannot be restored, this typed refusal is returned and nothing is left armed.
+_REARM_SUSPENDED_BLOCK_MSG = (
+    "[swarm] scope_suspended: this session still holds a suspended swarm scope ({scope_id}) "
+    "and it could not be re-armed ({reason}). Nothing was armed: the session stays disarmed "
+    "until you run `/swarm resume` to re-arm that scope, or `/swarm stop` and then "
+    "`/swarm <goal>` to start a fresh one."
+)
+
+
+def _scope_owner_matches_session(conn: Any, session_id: str, scope: Mapping[str, Any]) -> bool:
+    """True when ``session_id`` is the scope owner (directly or through the compaction lineage)."""
+    owner = str(scope.get("owner_session") or "").strip()
+    if not owner:
+        return True
+    sid = str(session_id or "").strip()
+    alias = str(_rs._tip_alias_get(sid) or "").strip()
+    if owner in (sid, alias):
+        return True
+    route = _rs._lineage_route_for_session(conn, sid) or {}
+    route_owner = str(route.get("root_owner_session") or "").strip()
+    return bool(route_owner) and route_owner == owner
+
+
+def _rearm_prompt_text() -> str:
+    """The Primary prompt section text, with the stock-host one-hop note when it is needed."""
+    text = _ROOT_PROMPT_PREFIX
+    if not _HOST_TOOL_DEFER_SUPPORTED:
+        text = f"{text}\n\n{_HOST_DEFERRED_HIVE_HINT}"
+    return text
+
+
+def _unfreeze_rearm_prompt(session_id: str, *, queue: bool = True) -> bool:
+    """Re-render the Primary prompt section that `/swarm off` froze to "". Returns True if flipped.
+
+    ``/swarm off`` pins ``_STICKY_PROMPT_MODE[sid] = False`` for KV-cache safety. An explicit
+    re-arm must undo that pin, otherwise the session is armed but reads no Primary prompt.
+    ``queue=True`` also queues the prompt once for hosts that already composed the empty section
+    and never recompose it; ``queue=False`` lets the caller deliver it inline on this turn.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _rs._OPT_IN_LOCK:
+        frozen = _rs._STICKY_PROMPT_MODE.get(sid) is False
+        if frozen:
+            _rs._STICKY_PROMPT_MODE[sid] = True
+            _rs._STICKY_PROMPT_MODE.move_to_end(sid)
+            while len(_rs._STICKY_PROMPT_MODE) > _rs._TELEMETRY_CAP:
+                _rs._STICKY_PROMPT_MODE.popitem(last=False)
+    if not frozen:
+        return False
+    if queue:
+        _rs._role_hint_put(sid, _rearm_prompt_text())
+    return True
+
+
+def _rearm_suspended_scope(
+    session_id: str, *, unfreeze_when_unbound: bool = False, queue_prompt_hint: bool = True
+) -> tuple[str, bool]:
+    """Atomically re-arm a retained suspended scope after `/swarm off`; typed refusal on failure.
+
+    Returns ``(refusal, prompt_restored)``. ``refusal`` is ``""`` when there is nothing to re-arm
+    (no scope, a closed scope, an already un-suspended scope, or no DB) and a user-facing message
+    when the re-arm cannot be applied. On success the scope's ``loop_spec`` is un-suspended in one
+    write, the in-RAM suspension flag and watchdog mute are cleared, and the frozen prompt section
+    is restored — prompt + gates + scope binding change together, so no half-armed state can persist.
+
+    Only called from an explicit user re-arm turn (a `/swarm ...` command or an explicit
+    opt-in message), never from the read-only hot path.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return "", False
+    scope_id = ""
+    prompt_restored = False
+    conn, must_close = _rs._open_hook_conn(sid)
+    if conn is None:
+        if unfreeze_when_unbound:
+            prompt_restored = _unfreeze_rearm_prompt(sid, queue=queue_prompt_hint)
+        return "", prompt_restored
+    try:
+        scope_id = _rs._resolve_scope_for_session(conn, sid, prefer_owned=True) or ""
+        if not scope_id:
+            if unfreeze_when_unbound:
+                prompt_restored = _unfreeze_rearm_prompt(sid, queue=queue_prompt_hint)
+            return "", prompt_restored
+        scope = _rs._scope_get(conn, scope_id) or {}
+        if not _scope_owner_matches_session(conn, sid, scope):
+            return _REARM_SUSPENDED_BLOCK_MSG.format(
+                scope_id=scope_id, reason="it belongs to another session"
+            ), False
+        state = str(scope.get("state") or "open").strip().lower()
+        if state in ("closed", "closing", "cancelled") or scope.get("closed_ts"):
+            # A closed scope is not re-armable; the launch legitimately opens a fresh one.
+            if unfreeze_when_unbound:
+                prompt_restored = _unfreeze_rearm_prompt(sid, queue=queue_prompt_hint)
+            return "", prompt_restored
+        if not _rs.is_scope_suspended(scope):
+            if unfreeze_when_unbound:
+                prompt_restored = _unfreeze_rearm_prompt(sid, queue=queue_prompt_hint)
+            return "", prompt_restored
+        try:
+            spec = json.loads(str(scope.get("loop_spec_json") or "{}"))
+        except Exception:
+            spec = {}
+        if not isinstance(spec, dict):
+            spec = {}
+        spec["suspended"] = False
+        spec["primary_unlocked"] = False
+        spec["resumed_ts"] = time.time()
+        spec["resumed_by"] = "explicit re-arm after /swarm off"
+        payload = json.dumps(spec, ensure_ascii=False)
+
+        def _update() -> None:
+            conn.execute(
+                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (payload, scope_id)
+            )
+
+        run_write = getattr(_rs, "_run_write", None)
+        if callable(run_write):
+            run_write(conn, _update)
+        else:
+            _update()
+            conn.commit()
+        # Read the write back before clearing the RAM suspension flag: a half-applied
+        # re-arm (flag cleared, row still suspended) is exactly the defect being fixed.
+        stored = _rs._scope_get(conn, scope_id) or {}
+        try:
+            stored_spec = json.loads(str(stored.get("loop_spec_json") or "{}"))
+        except Exception:
+            stored_spec = {}
+        if not isinstance(stored_spec, dict) or bool(stored_spec.get("suspended")) or bool(
+            stored_spec.get("primary_unlocked")
+        ):
+            return _REARM_SUSPENDED_BLOCK_MSG.format(
+                scope_id=scope_id, reason="the scope update did not persist"
+            ), False
+        _rs.set_scope_suspended(scope_id, False)
+        mute_fn = getattr(_rs._bus_mod(), "scope_set_watchdog_muted", None)
+        if callable(mute_fn):
+            with contextlib.suppress(Exception):
+                mute_fn(conn, scope_id, False)
+        prompt_restored = _unfreeze_rearm_prompt(sid, queue=queue_prompt_hint)
+        return "", prompt_restored
+    except Exception as exc:
+        logger.debug("hermes-swarm suspended-scope re-arm failed: %s", exc)
+        return _REARM_SUSPENDED_BLOCK_MSG.format(
+            scope_id=scope_id or "(unknown)", reason=str(exc)
+        ), False
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
 
 
 def _mark_steer_seen_ram(session_id: str, msg_id: int) -> bool:
@@ -247,6 +402,7 @@ def _on_pre_llm_call(
                 return None
 
         explicit_opt_in = False
+        current_opt_in = False
         slash_rearm_after_off = False
         if not is_subagent and "user_message" in kwargs and not has_notice:
             hist = kwargs.get("conversation_history")
@@ -283,6 +439,7 @@ def _on_pre_llm_call(
                     slash_rearm_after_off = _is_slash_swarm_command_message(user_msg) and _rs._is_opted_out(session_id)
                     _rs.mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(user_msg), user_armed=True)
                     explicit_opt_in = True
+                    current_opt_in = True
                     if slash_rearm_after_off:
                         # Queue the one-shot hint for the NEXT turn (the command layer's channel)
                         # so the re-armed mid-session Primary still learns the one-hop hive_* rule.
@@ -308,7 +465,35 @@ def _on_pre_llm_call(
                 _rearm_put(session_id, rearmed)
             if role_hint and _rs._SWARM_ARMED_HINT not in role_hint:
                 _rs._role_hint_put(session_id, role_hint)
+            # COLD-03-R1: `/swarm off` suspended the live scope and froze the prompt section. The
+            # explicit re-arm either restores prompt + gates + binding together, or refuses with a
+            # typed message; it never leaves the session armed with open gates and no Primary prompt.
+            refusal, _prompt_restored = _rearm_suspended_scope(
+                session_id, unfreeze_when_unbound=True
+            )
+            if refusal:
+                _rs.mark_swarm_opt_out(session_id, persist=True)
+                if rearmed:
+                    _rearm_put(session_id, rearmed)
+                return {"action": "block", "message": refusal}
             return None
+
+        # A launch delivered as an injected turn (the command layer's `inject_message` path) is an
+        # explicit opt-in too; it must take the same atomic re-arm when a suspended scope is retained.
+        # Only the *current* message may trigger it: a historical opt-in must never un-suspend a scope
+        # that `/swarm off` deliberately suspended (COLD-03: a plain turn never re-arms).
+        if current_opt_in and not is_subagent:
+            refusal, prompt_restored = _rearm_suspended_scope(
+                session_id, queue_prompt_hint=False
+            )
+            if refusal:
+                _rs.mark_swarm_opt_out(session_id, persist=True)
+                return {"action": "block", "message": refusal}
+            if prompt_restored:
+                # Deliver the restored Primary prompt inline: this turn already closes the gates,
+                # so it must not read as merely "armed" while the prompt is still missing.
+                text = _rearm_prompt_text()
+                role_hint = f"{text}\n\n{role_hint}" if role_hint else text
 
         # Stock hosts freeze plugin prompt sections for the whole session, so a cold-started
         # session armed later can only learn the one-hop hive_* rule through this turn's hint.

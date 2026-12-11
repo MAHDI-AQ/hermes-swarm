@@ -81,8 +81,10 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
                     break
                 walk_pid = (str(anc.get("parent_scope_id") or "").strip()) or None
             depth = int(parent["depth"] or 0) + 1
-            if _b.DEPTH_LIMIT > 0 and depth >= _b.DEPTH_LIMIT:
-                raise ValueError(f"scope depth {depth} reaches DEPTH_LIMIT={_b.DEPTH_LIMIT}")
+            # max_spawn_depth is "maximum nested sub-swarm depth": a limit of N allows a depth-N
+            # sub-swarm and refuses depth N+1 (0 = unlimited).
+            if _b.DEPTH_LIMIT > 0 and depth > _b.DEPTH_LIMIT:
+                raise ValueError(f"scope depth {depth} exceeds max_spawn_depth={_b.DEPTH_LIMIT}")
             spath = scope_path or f"{str(parent['scope_path']).rstrip('/')}/{sid}"
         else:
             sid, depth, spath = (scope_id or "").strip() or root_id, 0, scope_path or "/"
@@ -405,13 +407,15 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
         open_steps, unverified = [], []
         for st in steps:
             status = st["status"] or "pending"
-            if status == "skipped":
+            if status in ("skipped", "cancelled", "canceled"):
                 continue
             ev = _b.gate_eval(conn, scope_id, int(st["step_id"]))
             if status in _b.STEP_OPEN or status in ("failed", "blocked"):
                 open_steps.append({"step_id": int(st["step_id"]), "name": st["name"], "status": status, "gate_ok": ev["ok"], "reason": ev.get("reason", "")})
             elif status == "done" and not ev["ok"]:
                 unverified.append({"step_id": int(st["step_id"]), "name": st["name"], "reason": ev.get("reason", "")})
+        skipped_writers = _skipped_writer_blocks(conn, scope_id, steps)
+        unverified.extend(skipped_writers)
         if cur_state == "closing" and not force:
             has_live_workers = conn.execute(
                 "SELECT 1 FROM roster WHERE scope_id=? AND state IN ('active', 'spawning') LIMIT 1",
@@ -423,6 +427,7 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
             return {
                 "ok": False, "closed": False, "closing": False, "scope_id": scope_id,
                 "open_children": direct_open, "open": open_steps, "unverified": unverified,
+                "skipped_writers": skipped_writers,
                 "error": "scope has open child scopes" if direct_open else "scope has non-terminal or unverified steps",
             }
         pre_verified = (not open_desc and not open_steps and not unverified)
@@ -497,6 +502,31 @@ def _scope_member_sessions(conn: sqlite3.Connection, scope_ids: list[str]) -> li
                 out.append(s)
     return out
 
+def _skipped_writer_blocks(conn: sqlite3.Connection, scope_id: str, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Skipped/cancelled writer steps that produced a delta and lack an independent PASS verdict.
+
+    Skipping a writer is not a verification: the work happened and nobody reviewed it, so the
+    close gate must treat it exactly like an unverified done step until a judge PASS lands.
+    """
+    out: list[dict[str, Any]] = []
+    gate = getattr(_b, "step_skip_gate", None)
+    if not callable(gate):
+        return out
+    for st in steps:
+        try:
+            res = gate(conn, scope_id, st)
+        except Exception:
+            continue
+        if res.get("applicable") and not res.get("ok"):
+            out.append({
+                "step_id": int(st["step_id"]),
+                "name": str(st.get("name") or st.get("lane_key") or f"step-{st['step_id']}"),
+                "reason": "; ".join(res.get("reasons") or []) or "skipped writer step is unverified",
+                "skipped": True,
+            })
+    return out
+
+
 def scope_close(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -534,16 +564,22 @@ def scope_close(
         open_steps, unverified = [], []
         for st in steps:
             status = st["status"] or "pending"
-            if status == "skipped":
+            if status in ("skipped", "cancelled", "canceled"):
                 continue
             ev = _b.gate_eval(conn, scope_id, int(st["step_id"]))
             if status in _b.STEP_OPEN or status in ("failed", "blocked"):
                 open_steps.append({"step_id": int(st["step_id"]), "name": st["name"], "status": status, "gate_ok": ev["ok"], "reason": ev.get("reason", "")})
             elif status == "done" and not ev["ok"]:
                 unverified.append({"step_id": int(st["step_id"]), "name": st["name"], "reason": ev.get("reason", "")})
+        skipped_writers = _skipped_writer_blocks(conn, scope_id, steps)
+        unverified.extend(skipped_writers)
         if not force and (open_steps or unverified):
-            return {"ok": False, "closed": False, "scope_id": scope_id, "open": open_steps, "unverified": unverified, "error": "scope has non-terminal or unverified steps"}
+            return {"ok": False, "closed": False, "scope_id": scope_id, "open": open_steps, "unverified": unverified,
+                    "skipped_writers": skipped_writers, "error": "scope has non-terminal or unverified steps"}
         verified = bool(pre_force_verified) if pre_force_verified is not None else (not open_steps and not unverified)
+        if skipped_writers:
+            # A skip that hides a delta is never a verified close, even when forced.
+            verified = False
         eff_closed_by = closed_by or ""
         if force and not scope.get("parent_scope_id"):
             vsum = _b.scope_verification_summary(conn, scope_id)
@@ -595,7 +631,8 @@ def scope_close(
         return {"ok": True, "closed": True, "already": False, "scope_id": scope_id, "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
                 "scope_ids": all_scopes, "session_ids": all_sessions,
                 "closed_ts": now, "closed_by": eff_closed_by, "summary": final_summary, "digest": digest,
-                "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified}
+                "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified,
+                "skipped_writers": skipped_writers}
     res = _b._run_immediate(conn, _op)
     if res.get("closed"):
         for sid in (res.get("scope_ids") or [scope_id]):

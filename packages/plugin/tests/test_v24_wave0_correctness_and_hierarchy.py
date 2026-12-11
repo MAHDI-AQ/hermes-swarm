@@ -587,9 +587,20 @@ def test_nc24_coordinator_cannot_self_approve_tier3(w01_env):
     bad = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": "sw-nc24", "approval_id": aid, "status": "approved"}, session_id=coord_sid))
     assert bad["ok"] is False and bad.get("error_code") == "unauthorized"
 
-    # Root human owner succeeds
+    # A bare root-owner session is the agent's own session: refused without host attestation.
+    bare = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": "sw-nc24", "approval_id": aid, "status": "approved"}, session_id=pri))
+    assert bare["ok"] is False and bare.get("error_code") == "unauthorized"
+
+    # Human/host-attested approval succeeds exactly once.
+    conn = bus.connect(dbp)
+    try:
+        bus.host_approval_attest(conn, aid, decision="approved", actor_session="host-human", role="owner")
+    finally:
+        bus.close_pooled(dbp)
     good = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": "sw-nc24", "approval_id": aid, "status": "approved"}, session_id=pri))
     assert good["ok"] is True, good
+    again = json.loads(tools.hive_scope({"action": "approval_resolve", "scope_id": "sw-nc24", "approval_id": aid, "status": "approved"}, session_id=pri))
+    assert again["ok"] is False and again.get("error_code") == "already_resolved"
 
 
 def test_nc12_nc16_cancel_skips_handback_and_clean_close_parks_not_retires(w01_env, monkeypatch):

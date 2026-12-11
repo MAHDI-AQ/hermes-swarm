@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -57,14 +59,55 @@ _PRIMARY_SCOPE_UNRESOLVED_BLOCK_MSG = (
 
 
 # ── Git isolation guard (GIT-02) ─────────────────────────────────────────────
-# Global git options sit between `git` and the subcommand, so a regex on `git <sub>`
-# misses `git -C <project_root> commit`. Resolve the effective repository first, then
-# decide: a worktree-isolated caller may only mutate its own worktree, and a
-# path-clamped caller may only mutate paths it is allowed to write.
+# Global git options sit between `git` and the subcommand, and git also reads its
+# repository location from the environment (GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/
+# GIT_OBJECT_DIRECTORY/GIT_COMMON_DIR) and from shell wrappers (`bash -lc`, `sh -c`,
+# `env`, `sudo`, `xargs`, `timeout`). Resolve the *effective* repository from argv AND
+# environment before any policy decision: a worktree-isolated caller may only mutate its
+# own worktree, and a path-clamped caller may only mutate paths it is allowed to write.
 _GIT_BIN_RE = re.compile(r"(?:^|[/\\])git(?:\.exe)?$", re.IGNORECASE)
 _GIT_VALUE_OPTS = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"}
+    {
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env",
+        "--super-prefix", "--attr-source", "--list-cmds", "--shallow-file", "--path-format",
+    }
 )
+_GIT_REPO_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")
+_GIT_REPO_ENV_SET = frozenset(_GIT_REPO_ENV_VARS)
+_GIT_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_GIT_UNRESOLVED_RE = re.compile(r"\$|\{\}")
+_GIT_EXPORT_BINS = frozenset({"export", "declare", "typeset", "local", "readonly"})
+_GIT_SHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "pwsh", "powershell", "cmd"})
+_GIT_WRAPPER_BINS = frozenset(
+    {
+        "env", "sudo", "doas", "pkexec", "xargs", "nice", "timeout", "nohup", "time", "stdbuf",
+        "ionice", "exec", "command", "builtin", "setsid", "busybox", "chrt",
+    }
+)
+_GIT_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "sudo": frozenset(
+        {
+            "-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from", "-h", "--host",
+            "-r", "--role", "-t", "--type", "-U", "--other-user", "-T", "--command-timeout", "-D",
+            "--chdir", "-R", "--chroot",
+        }
+    ),
+    "doas": frozenset({"-u", "-C"}),
+    "pkexec": frozenset({"--user"}),
+    "xargs": frozenset(
+        {
+            "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace", "-L",
+            "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars",
+            "--process-slot-var",
+        }
+    ),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "ionice": frozenset({"-c", "-n"}),
+    "chrt": frozenset({"-p"}),
+}
 _GIT_WRITE_SUBS = frozenset(
     {
         "add", "commit", "checkout", "restore", "switch", "reset", "clean", "rm", "mv", "merge",
@@ -82,49 +125,98 @@ _GIT_UNVERIFIABLE_SUBS = frozenset(
 )
 _GIT_PROTECTED_REFS = frozenset({"main", "master"})
 
+# Post-tool integrity net: watch the project root while a worktree-isolated caller runs a
+# mutating tool. The static guard cannot see every route (a repo alias, `python -c`, a
+# script the lane wrote), so the plugin also asserts that project_root's HEAD and working
+# tree are unchanged outside the caller's claimed paths.
+_GIT_INTEGRITY_LOCK = threading.Lock()
+_GIT_INTEGRITY_WATCH: dict[str, dict[str, Any]] = {}
+_GIT_INTEGRITY_ESCAPES: dict[str, dict[str, Any]] = {}
+_GIT_INTEGRITY_WATCH_TTL_S = 300.0
+_GIT_INTEGRITY_ESCAPE_TTL_S = 900.0
+_GIT_INTEGRITY_WATCH_CAP = 128
+_GIT_ENV_SCRUB_RE = re.compile(
+    r"^GIT_(?:DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR|CEILING_DIRECTORIES"
+    r"|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX|CONFIG|EXEC_PATH)$",
+    re.IGNORECASE,
+)
+_PROJECT_ROOT_ESCAPE_REASON = "project_root_escape"
 
-def _git_tokenize(cmd: str) -> list[list[str]] | None:
-    """Split a shell command into per-segment token lists (None when quoting is unbalanced)."""
+
+def _git_basename(tok: str) -> str:
+    s = str(tok or "").strip().strip("'\"")
+    s = s.replace("\\", "/").rsplit("/", 1)[-1]
+    low = s.lower()
+    return low[:-4] if low.endswith(".exe") else low
+
+
+def _git_expand_token(raw: str, var_map: Mapping[str, str]) -> str:
+    val = str(raw or "")
+    if not val or "$" not in val:
+        return val
+
+    def _sub(m: re.Match[str]) -> str:
+        name = m.group(1) or m.group(2) or ""
+        got = var_map.get(name)
+        return str(got) if got is not None else m.group(0)
+
+    return _GIT_VAR_REF_RE.sub(_sub, val)
+
+
+def _git_env_assignment(tok: str) -> tuple[str, str] | None:
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", str(tok or ""), re.DOTALL)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _git_ps_env_assignment(tok: str) -> tuple[str, str] | None:
+    m = re.match(r"^\$env:([A-Za-z_][A-Za-z0-9_]*)=(.*)$", str(tok or ""), re.DOTALL | re.IGNORECASE)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _git_segments(cmd: str) -> list[tuple[str, list[str]]] | None:
+    """Split a shell command into ``(raw_segment, tokens)`` pairs (None when quoting is unbalanced)."""
     segs = _ig._split_shell_segments_outside_quotes(cmd)
     if segs is None:
         return None
-    out: list[list[str]] = []
+    out: list[tuple[str, list[str]]] = []
     for seg in segs:
         toks = _ig._tokenize_shell_segment(seg)
         if toks:
-            out.append(toks)
+            out.append((seg, toks))
     return out
 
 
-def _parse_git_invocation(tokens: list[str]) -> dict[str, Any] | None:
-    """Parse ``git [global opts] <subcommand> [args]``; returns None when not a git call."""
-    idx = 0
-    seen_wrapper = False
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if _GIT_BIN_RE.match(tok.replace("\\", "/")) or tok.lower() in ("git", "git.exe"):
-            break
-        if tok.lower() == "command":
-            idx += 1
-            continue
-        # Allow leading env assignments / wrappers (`env`, `sudo`) but nothing else.
-        if "=" in tok or tok.lower() in ("env", "sudo", "exec", "time", "nohup"):
-            seen_wrapper = True
-            idx += 1
-            continue
-        if seen_wrapper and tok.startswith("-"):
-            idx += 1
-            continue
-        return None
-    else:
-        return None
-    idx += 1
-    args = tokens[idx:]
+def _git_note_alias(aliases: dict[str, str], val: str) -> None:
+    """Record ``-c alias.<name>=<cmd>`` so a mutating alias cannot hide its subcommand."""
+    s = str(val or "").strip()
+    if not s.lower().startswith("alias."):
+        return
+    name, _eq, body = s[6:].partition("=")
+    name = name.strip().lower()
+    words = body.strip().split()
+    if not name or not words:
+        return
+    if words[0].startswith("!"):
+        shell_body = body.strip()[1:].strip().split()
+        if not shell_body:
+            return
+        if _git_basename(shell_body[0]) in ("git",):
+            shell_body = shell_body[1:]
+        if not shell_body:
+            return
+        aliases[name] = _git_basename(shell_body[0])
+        return
+    aliases[name] = _git_basename(words[0])
+
+
+def _git_parse_args(args: list[str]) -> dict[str, Any] | None:
+    """Parse ``git [global opts] <subcommand> [args]`` from the tokens after the git binary."""
     dash_c: list[str] = []
     work_tree = ""
     git_dir = ""
     sub = ""
     sub_args: list[str] = []
+    aliases: dict[str, str] = {}
     i = 0
     while i < len(args):
         a = args[i]
@@ -143,6 +235,8 @@ def _parse_git_invocation(tokens: list[str]) -> dict[str, Any] | None:
                     work_tree = val
                 elif a == "--git-dir":
                     git_dir = val
+                elif a == "-c":
+                    _git_note_alias(aliases, val)
                 i += 2
                 continue
             if a.startswith("--work-tree="):
@@ -151,6 +245,10 @@ def _parse_git_invocation(tokens: list[str]) -> dict[str, Any] | None:
                 continue
             if a.startswith("--git-dir="):
                 git_dir = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a.startswith("-c") and not a.startswith("--") and len(a) > 2:
+                _git_note_alias(aliases, a[2:])
                 i += 1
                 continue
             if a.startswith("-"):
@@ -163,7 +261,169 @@ def _parse_git_invocation(tokens: list[str]) -> dict[str, Any] | None:
         i += 1
     if not sub:
         return None
-    return {"sub": sub.lower(), "args": sub_args, "dash_c": dash_c, "work_tree": work_tree, "git_dir": git_dir}
+    low = sub.lower()
+    return {
+        "sub": aliases.get(low, low),
+        "raw_sub": sub,
+        "args": sub_args,
+        "dash_c": dash_c,
+        "work_tree": work_tree,
+        "git_dir": git_dir,
+    }
+
+
+def _git_wrapper_advance(
+    tokens: list[str], idx: int, bin_name: str, var_map: Mapping[str, str]
+) -> tuple[int, str]:
+    """Skip a wrapper binary and its options; return (next token index, ``env -C`` dir)."""
+    flags = _GIT_WRAPPER_VALUE_FLAGS.get(bin_name, frozenset())
+    i = idx + 1
+    chdir = ""
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if bin_name == "env" and (tok in ("-C", "--chdir") or tok.startswith("--chdir=")):
+            if tok.startswith("--chdir="):
+                chdir = tok.split("=", 1)[1]
+                i += 1
+            else:
+                chdir = tokens[i + 1] if i + 1 < len(tokens) else ""
+                i += 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            if tok in flags and i + 1 < len(tokens):
+                i += 2
+                continue
+            i += 1
+            continue
+        if bin_name == "timeout" and re.match(r"^[0-9]", tok):
+            i += 1
+            continue
+        break
+    return i, _git_expand_token(chdir, var_map)
+
+
+def _git_shell_script(tokens: list[str], idx: int, bin_name: str) -> str | None:
+    """Return the ``-c`` script of a shell wrapper, or None when the target is a file."""
+    n = len(tokens)
+    i = idx + 1
+    c_flag = False
+    while i < n:
+        tok = tokens[i]
+        is_flag = tok.startswith("-") and tok != "-"
+        if bin_name == "cmd":
+            low = tok.lower().lstrip("/-")
+            if low in ("c", "k"):
+                return " ".join(tokens[i + 1 :]) if i + 1 < n else None
+            if is_flag or tok.startswith("/"):
+                i += 1
+                continue
+            return None
+        if bin_name in ("pwsh", "powershell"):
+            low = tok.lower().lstrip("/-")
+            if low in ("command", "c"):
+                return " ".join(tokens[i + 1 :]) if i + 1 < n else None
+            if low in ("encodedcommand", "e", "ec"):
+                return None
+            if is_flag:
+                i += 1
+                continue
+            return None
+        if is_flag:
+            low = tok.lstrip("-").lower()
+            if low in ("o", "+o"):
+                i += 2  # `bash -o pipefail -c ...`
+                continue
+            if low == "c" or re.fullmatch(r"[a-z]*c[a-z]*", low or ""):
+                c_flag = True
+            i += 1
+            continue
+        if c_flag:
+            return tok
+        return None
+    return None
+
+
+def _iter_git_invocations(cmd: str, base_cwd: str = "", *, _depth: int = 0) -> list[dict[str, Any]]:
+    """Yield every git invocation in *cmd*, descending shell/env/sudo/xargs wrappers.
+
+    Each entry is the parsed invocation plus ``env`` (GIT_DIR/GIT_WORK_TREE/GIT_* seen as
+    assignments or ``export``-ed earlier in the same command) and ``anchor`` (the cwd the
+    invocation actually runs in after ``cd``/``env -C``). ``{"unparseable": True}`` is
+    returned instead when quoting cannot be balanced.
+    """
+    out: list[dict[str, Any]] = []
+    text = str(cmd or "")
+    if _depth > 3 or not text.strip():
+        return out
+    segs = _git_segments(text)
+    if segs is None:
+        return [{"unparseable": True}]
+    var_map = _ig._extract_shell_vars(text)
+    # The tool shell inherits the host environment: an ambient GIT_DIR/GIT_WORK_TREE redirects
+    # git exactly like an inline assignment does, so it is part of the baseline.
+    sticky_env: dict[str, str] = {
+        k: str(os.environ.get(k) or "") for k in _GIT_REPO_ENV_VARS if str(os.environ.get(k) or "").strip()
+    }
+    anchor = str(base_cwd or "")
+    for raw, toks in segs:
+        first = _git_basename(toks[0])
+        if first in ("cd", "pushd", "popd", "chdir"):
+            moved = _ig._extract_shell_cd(raw, base_cwd=anchor)
+            if moved:
+                anchor = moved
+            continue
+        if first in _GIT_EXPORT_BINS:
+            for tok in toks[1:]:
+                nv = _git_env_assignment(tok)
+                if nv is not None and nv[0].upper() in _GIT_REPO_ENV_SET:
+                    sticky_env[nv[0].upper()] = _git_expand_token(nv[1], var_map)
+            continue
+        env = dict(sticky_env)
+        seg_anchor = anchor
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            nv = _git_env_assignment(tok)
+            if nv is not None:
+                if nv[0].upper() in _GIT_REPO_ENV_SET:
+                    env[nv[0].upper()] = _git_expand_token(nv[1], var_map)
+                i += 1
+                continue
+            pnv = _git_ps_env_assignment(tok)
+            if pnv is not None:
+                if pnv[0].upper() in _GIT_REPO_ENV_SET:
+                    sticky_env[pnv[0].upper()] = _git_expand_token(pnv[1], var_map)
+                    env[pnv[0].upper()] = sticky_env[pnv[0].upper()]
+                i += 1
+                continue
+            base = _git_basename(tok)
+            if base in _GIT_SHELL_BINS:
+                script = _git_shell_script(toks, i, base)
+                if script:
+                    out.extend(_iter_git_invocations(script, seg_anchor, _depth=_depth + 1))
+                break
+            if base in _GIT_WRAPPER_BINS:
+                i, chdir = _git_wrapper_advance(toks, i, base, var_map)
+                if chdir:
+                    moved = _git_resolve_path(
+                        Path(_ig._from_msys_drive_path(seg_anchor)).resolve(strict=False) if seg_anchor else None,
+                        chdir,
+                    )
+                    if moved is not None:
+                        seg_anchor = str(moved)
+                continue
+            if base == "git" or _GIT_BIN_RE.match(str(tok).replace("\\", "/")):
+                parsed = _git_parse_args(toks[i + 1 :])
+                if parsed:
+                    parsed["env"] = dict(env)
+                    parsed["anchor"] = seg_anchor
+                    out.append(parsed)
+                break
+            break
+    return out
 
 
 def _git_sub_is_mutating(sub: str, args: list[str]) -> bool:
@@ -197,12 +457,13 @@ def _git_sub_is_mutating(sub: str, args: list[str]) -> bool:
 
 
 def _git_command_is_mutating(cmd: str) -> bool:
-    """True when *cmd* contains any mutating git invocation (global options included)."""
+    """True when *cmd* contains any mutating git invocation (env vars and wrappers included)."""
     if not cmd or "git" not in cmd:
         return False
-    for toks in _git_tokenize(cmd) or []:
-        parsed = _parse_git_invocation(toks)
-        if parsed and _git_sub_is_mutating(str(parsed["sub"]), list(parsed["args"])):
+    for inv in _iter_git_invocations(cmd):
+        if inv.get("unparseable"):
+            return True
+        if _git_sub_is_mutating(str(inv.get("sub") or ""), list(inv.get("args") or [])):
             return True
     return False
 
@@ -217,24 +478,116 @@ def _git_pathspecs(sub: str, args: list[str]) -> list[str]:
     return []
 
 
-def _git_effective_dir(parsed: Mapping[str, Any], base_cwd: str) -> str:
-    cur = Path(_ig._from_msys_drive_path(str(base_cwd or ""))).resolve(strict=False) if str(base_cwd or "").strip() else None
+def _git_resolve_path(cur: Path | None, raw: str) -> Path | None:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    try:
+        p = Path(_ig._from_msys_drive_path(txt))
+        if p.is_absolute():
+            return p.resolve(strict=False)
+        return (cur / p).resolve(strict=False) if cur is not None else None
+    except Exception:
+        return None
+
+
+def _git_repo_root_from_git_dir(gd: Path) -> Path:
+    parts = gd.parts
+    if gd.name == ".git":
+        return gd.parent
+    if len(parts) >= 3 and parts[-2] == "worktrees" and parts[-3] == ".git":
+        return Path(*parts[:-3])
+    return gd
+
+
+def _git_root_containing_git(path_obj: Path) -> Path | None:
+    """Return the work tree owning the nearest ``.git`` component of *path_obj*."""
+    cand = path_obj if path_obj.is_dir() else path_obj.parent
+    parts = cand.parts
+    lowered = [str(x).lower() for x in parts]
+    if ".git" not in lowered:
+        return None
+    idx = len(lowered) - 1 - lowered[::-1].index(".git")
+    rest = lowered[idx + 1 :]
+    if rest and rest[0] == "worktrees":
+        return None  # a lane's own admin dir is not the project's repository
+    return Path(*parts[:idx]) if idx > 0 else None
+
+
+def _git_same_dir(a: str, b: str) -> bool:
+    if not str(a or "").strip() or not str(b or "").strip():
+        return False
+    for av in _ig._realpath_variants(Path(_ig._from_msys_drive_path(a))):
+        for bv in _ig._realpath_variants(Path(_ig._from_msys_drive_path(b))):
+            if str(av).lower().rstrip("/\\") == str(bv).lower().rstrip("/\\"):
+                return True
+    return False
+
+
+def _git_effective_repo(parsed: Mapping[str, Any], base_cwd: str) -> dict[str, Any]:
+    """Resolve the repository a git invocation actually targets from argv AND git env vars."""
+    cur: Path | None = None
+    if str(base_cwd or "").strip():
+        with contextlib.suppress(Exception):
+            cur = Path(_ig._from_msys_drive_path(str(base_cwd))).resolve(strict=False)
     for d in parsed.get("dash_c") or []:
-        if not str(d or "").strip():
+        moved = _git_resolve_path(cur, str(d))
+        if moved is not None:
+            cur = moved
+    env = {str(k).upper(): str(v) for k, v in (parsed.get("env") or {}).items()}
+    git_dir_raw = str(parsed.get("git_dir") or env.get("GIT_DIR") or "").strip()
+    work_tree_raw = str(parsed.get("work_tree") or env.get("GIT_WORK_TREE") or "").strip()
+    explicit_git_dir = ""
+    if git_dir_raw:
+        gd = _git_resolve_path(cur, git_dir_raw)
+        if gd is not None:
+            explicit_git_dir = str(gd)
+    work_tree = ""
+    if work_tree_raw:
+        wt = _git_resolve_path(cur, work_tree_raw)
+        if wt is not None:
+            work_tree = str(wt)
+    aux_roots: list[str] = []
+    for var in ("GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
+        raw = str(env.get(var) or "").strip()
+        if not raw:
             continue
-        p = Path(_ig._from_msys_drive_path(str(d)))
-        cur = p.resolve(strict=False) if p.is_absolute() or cur is None else (cur / p).resolve(strict=False)
-    wt = str(parsed.get("work_tree") or "").strip()
-    if wt:
-        p = Path(_ig._from_msys_drive_path(wt))
-        cur = p.resolve(strict=False) if p.is_absolute() or cur is None else (cur / p).resolve(strict=False)
-    elif parsed.get("git_dir"):
-        gd = Path(_ig._from_msys_drive_path(str(parsed["git_dir"])))
-        if not gd.is_absolute() and cur is not None:
-            gd = cur / gd
-        # --git-dir alone points at the repo; its work tree is the parent for a standard layout.
-        cur = gd.resolve(strict=False).parent
-    return str(cur) if cur is not None else str(base_cwd or "")
+        p = _git_resolve_path(cur, raw)
+        root = _git_root_containing_git(p) if p is not None else None
+        if root is not None:
+            aux_roots.append(str(root))
+    if work_tree:
+        eff = work_tree
+    elif explicit_git_dir:
+        eff = str(_git_repo_root_from_git_dir(Path(explicit_git_dir)))
+    elif aux_roots:
+        eff = aux_roots[0]
+    else:
+        eff = str(cur) if cur is not None else str(base_cwd or "")
+    unknown = any(_GIT_UNRESOLVED_RE.search(str(d or "")) for d in (parsed.get("dash_c") or [])) or bool(
+        _GIT_UNRESOLVED_RE.search(f"{git_dir_raw} {work_tree_raw}".strip())
+    )
+    sources: list[str] = []
+    if explicit_git_dir:
+        sources.append("GIT_DIR" if not str(parsed.get("git_dir") or "").strip() else "--git-dir")
+    if work_tree:
+        sources.append("GIT_WORK_TREE" if not str(parsed.get("work_tree") or "").strip() else "--work-tree")
+    if aux_roots:
+        sources.append("GIT_*")
+    if parsed.get("dash_c"):
+        sources.append("-C")
+    return {
+        "worktree": eff,
+        "git_dir": explicit_git_dir,
+        "aux_roots": aux_roots,
+        "unknown": unknown,
+        "sources": sources or ["cwd"],
+    }
+
+
+def _git_effective_dir(parsed: Mapping[str, Any], base_cwd: str) -> str:
+    """Back-compat helper: the effective work tree directory of *parsed*."""
+    return str(_git_effective_repo(parsed, base_cwd).get("worktree") or "")
 
 
 def _path_in_any(target: str, roots: tuple[str, ...]) -> bool:
@@ -253,7 +606,7 @@ def _git_changed_paths(repo: str, *, unstaged: bool) -> tuple[bool, list[str]]:
     args = ["diff", "--name-only", "-z"] + ([] if unstaged else ["--cached"])
     cmd = ["git", "-c", "core.longpaths=true", "-C", repo, *args]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False, env=_hook_git_env())
     except Exception:
         return False, []
     if proc.returncode != 0:
@@ -279,34 +632,50 @@ def _git_isolation_violation(
     """
     if not cmd or "git" not in cmd:
         return "", []
-    segments = _git_tokenize(cmd)
-    if segments is None:
+    anchor_base = str(base_cwd or target_cwd or "")
+    invocations = _iter_git_invocations(cmd, anchor_base)
+    if any(inv.get("unparseable") for inv in invocations):
         return ("[swarm] Could not parse the git command safely (unbalanced quotes); rewrite it.", [])
-    if not segments:
+    if not invocations:
         return "", []
     proj_vars = (project_root,) if str(project_root or "").strip() else ()
     wt_vars = (worktree_root,) if str(worktree_root or "").strip() else ()
-    anchor = str(target_cwd or base_cwd or "").strip()
     claim_targets: list[str] = []
-    for toks in segments:
-        parsed = _parse_git_invocation(toks)
-        if not parsed:
+    for inv in invocations:
+        sub = str(inv.get("sub") or "")
+        if not _git_sub_is_mutating(sub, list(inv.get("args") or [])):
             continue
-        sub = str(parsed["sub"])
-        if not _git_sub_is_mutating(sub, list(parsed["args"])):
-            continue
-        eff = _git_effective_dir(parsed, anchor)
+        repo = _git_effective_repo(inv, str(inv.get("anchor") or anchor_base))
+        eff = str(repo.get("worktree") or "")
         eff_in_proj = _path_in_any(eff, proj_vars)
         eff_in_wt = _path_in_any(eff, wt_vars) if wt_vars else False
-        specs = _git_pathspecs(sub, list(parsed["args"]))
-        abs_specs = [str((Path(eff) / s).resolve(strict=False)) if not Path(s).is_absolute() else s for s in specs]
+        via = "/".join(repo.get("sources") or [])
+        specs = _git_pathspecs(sub, list(inv.get("args") or []))
+        abs_specs = [
+            str(_git_resolve_path(Path(eff) if eff else None, s) or (Path(eff) / s if eff else s))
+            for s in specs
+        ]
         claim_targets.extend(abs_specs)
 
-        if wt_vars and eff_in_proj and not eff_in_wt:
+        if repo.get("unknown") and (wt_vars or restricted):
             return (
-                f"[swarm] Git command `git {sub}` targets the project root {project_root!r} from outside your "
-                f"assigned worktree {worktree_root!r}. Run git inside the worktree (`git -C {worktree_root} ...`); "
-                "your branch reaches the project only through hive_scope(action='integrate'|'close').",
+                f"[swarm] `git {sub}` resolves its repository through a value that cannot be checked "
+                f"statically ({via or 'unresolved path'}). Use a literal absolute path inside your "
+                "assigned worktree, or run git from the worktree root.",
+                claim_targets,
+            )
+        if wt_vars and eff_in_proj and not eff_in_wt:
+            extra = (
+                " Git's own environment variables (GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / "
+                "GIT_OBJECT_DIRECTORY / GIT_COMMON_DIR) and shell wrappers are resolved too."
+                if not str(inv.get("dash_c") or [])
+                else ""
+            )
+            return (
+                f"[swarm] Git command `git {sub}` targets the project root {project_root!r} "
+                f"(resolved via {via or 'cwd'}) from outside your assigned worktree {worktree_root!r}. "
+                f"Run git inside the worktree (`git -C {worktree_root} ...`); your branch reaches the "
+                "project only through hive_submit / hive_scope(action='integrate'|'close')." + extra,
                 claim_targets,
             )
         if wt_vars and sub == "worktree":
@@ -321,7 +690,7 @@ def _git_isolation_violation(
                 claim_targets,
             )
         if wt_vars and sub == "branch":
-            args_l = list(parsed["args"])
+            args_l = list(inv.get("args") or [])
             deleting = any(a in ("-d", "-D", "-m", "-M", "-f", "--force") for a in args_l)
             named = [a for a in args_l if not a.startswith("-")]
             if deleting and any(n in _GIT_PROTECTED_REFS for n in named):
@@ -337,7 +706,9 @@ def _git_isolation_violation(
         if sub == "commit":
             staged_ok, staged = _git_changed_paths(eff, unstaged=False)
             changed = list(staged)
-            if any(a in ("-a", "--all") for a in parsed["args"]) or not any(a for a in parsed["args"] if not a.startswith("-")):
+            if any(a in ("-a", "--all") for a in inv.get("args") or []) or not any(
+                a for a in inv.get("args") or [] if not a.startswith("-")
+            ):
                 un_ok, unstaged = _git_changed_paths(eff, unstaged=True)
                 if not un_ok:
                     staged_ok = False
@@ -350,14 +721,16 @@ def _git_isolation_violation(
                 )
             claim_targets.extend(changed)
             offenders = [
-                p for p in changed
+                p
+                for p in changed
                 if not any(_ig._matches_allowed_target(p, pat, project_root=project_root) for pat in allowed_patterns)
             ]
             if not changed and not allowed_patterns:
                 offenders = ["(repository)"]
         elif abs_specs:
             offenders = [
-                p for p in abs_specs
+                p
+                for p in abs_specs
                 if not any(_ig._matches_allowed_target(p, pat, project_root=project_root) for pat in allowed_patterns)
             ]
         elif sub in _GIT_UNVERIFIABLE_SUBS or sub in ("checkout", "switch", "add", "rm", "mv", "apply", "am", "push"):
@@ -376,6 +749,165 @@ def _git_isolation_violation(
             )
     return "", claim_targets
 
+
+# ── Post-tool project_root integrity net ─────────────────────────────────────
+
+
+def _hook_git_env() -> dict[str, str]:
+    """Environment for the plugin's own git probes: ambient repo-redirecting GIT_* removed."""
+    env = {str(k): str(v) for k, v in os.environ.items() if not _GIT_ENV_SCRUB_RE.match(str(k))}
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    return env
+
+
+def _project_root_probe(root: str) -> dict[str, Any]:
+    """Return ``{ok, head, digest, paths}`` for *root*; HEAD plus a tracked/untracked working-tree digest."""
+    base = str(_ig._from_msys_drive_path(str(root or ""))).strip()
+    empty: dict[str, Any] = {"ok": False, "head": "", "digest": "", "paths": {}, "error": "no project root"}
+    if not base or not os.path.isdir(base):
+        return empty
+    cmd: list[str] = ["git"]
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+    kw: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": 8.0,
+        "check": False,
+        "env": _hook_git_env(),
+    }
+    try:
+        head_res = subprocess.run([*cmd, "-C", base, "rev-parse", "HEAD"], **kw)
+        if head_res.returncode != 0 or not str(head_res.stdout or "").strip():
+            return {**empty, "error": "rev-parse HEAD failed"}
+        st_res = subprocess.run([*cmd, "-C", base, "status", "--porcelain=v1", "-z"], **kw)
+        if st_res.returncode != 0:
+            return {**empty, "error": "git status failed"}
+    except Exception as exc:
+        return {**empty, "error": str(exc)[:120]}
+    entries: dict[str, str] = {}
+    toks = [t for t in str(st_res.stdout or "").split("\x00") if t]
+    idx = 0
+    while idx < len(toks):
+        tok = toks[idx]
+        idx += 1
+        if len(tok) < 4:
+            continue
+        xy = tok[:2]
+        rel = tok[3:]
+        if "R" in xy or "C" in xy:
+            if idx < len(toks):
+                idx += 1
+        rel = rel.replace("\\", "/")
+        try:
+            st = (Path(base) / rel).stat()
+            entries[rel] = f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            entries[rel] = "missing"
+    payload = json.dumps({"head": str(head_res.stdout).strip(), "status": sorted(entries.items())}, sort_keys=True)
+    return {
+        "ok": True,
+        "head": str(head_res.stdout).strip(),
+        "digest": hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16],
+        "paths": entries,
+    }
+
+
+def _watch_project_root(
+    session_id: str,
+    tool_call_id: str,
+    *,
+    project_root: str,
+    worktree_root: str,
+    claims: list[str],
+) -> None:
+    """Snapshot project_root before a mutating call from a worktree-isolated caller."""
+    sid = str(session_id or "").strip()
+    root = str(project_root or "").strip()
+    if not sid or not root:
+        return
+    key = f"{sid}\x00{str(tool_call_id or '')}"
+    now = time.monotonic()
+    probe = _project_root_probe(root)
+    if not probe.get("ok"):
+        with _GIT_INTEGRITY_LOCK:
+            _GIT_INTEGRITY_WATCH.pop(key, None)
+        return
+    with _GIT_INTEGRITY_LOCK:
+        prev = _GIT_INTEGRITY_WATCH.get(key) or {}
+        merged = list(dict.fromkeys([*(prev.get("claims") or []), *claims]))
+        _GIT_INTEGRITY_WATCH[key] = {
+            "session_id": sid,
+            "project_root": root,
+            "worktree_root": str(worktree_root or ""),
+            "before": probe if not prev else prev.get("before") or probe,
+            "claims": merged,
+            "ts": now,
+            "tool_call_id": str(tool_call_id or ""),
+        }
+        if len(_GIT_INTEGRITY_WATCH) > _GIT_INTEGRITY_WATCH_CAP:
+            for k in [k for k, v in _GIT_INTEGRITY_WATCH.items() if now - float(v.get("ts") or 0.0) > _GIT_INTEGRITY_WATCH_TTL_S]:
+                _GIT_INTEGRITY_WATCH.pop(k, None)
+            while len(_GIT_INTEGRITY_WATCH) > _GIT_INTEGRITY_WATCH_CAP:
+                _GIT_INTEGRITY_WATCH.pop(next(iter(_GIT_INTEGRITY_WATCH)))
+
+
+def _take_project_root_watch(session_id: str, tool_call_id: str) -> dict[str, Any] | None:
+    """Consume the pre-call snapshot for (session, tool_call), dropping stale ones."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    now = time.monotonic()
+    with _GIT_INTEGRITY_LOCK:
+        for k in [k for k, v in _GIT_INTEGRITY_WATCH.items() if now - float(v.get("ts") or 0.0) > _GIT_INTEGRITY_WATCH_TTL_S]:
+            _GIT_INTEGRITY_WATCH.pop(k, None)
+        entry = _GIT_INTEGRITY_WATCH.pop(f"{sid}\x00{str(tool_call_id or '')}", None)
+    return entry
+
+
+def _note_project_root_escape(session_id: str, detail: Mapping[str, Any]) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _GIT_INTEGRITY_LOCK:
+        _GIT_INTEGRITY_ESCAPES[sid] = {"ts": time.monotonic(), "detail": dict(detail)}
+
+
+def _project_root_escape_for(session_id: str) -> dict[str, Any] | None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    now = time.monotonic()
+    with _GIT_INTEGRITY_LOCK:
+        entry = _GIT_INTEGRITY_ESCAPES.get(sid)
+        if entry is not None and now - float(entry.get("ts") or 0.0) > _GIT_INTEGRITY_ESCAPE_TTL_S:
+            _GIT_INTEGRITY_ESCAPES.pop(sid, None)
+            entry = None
+    return entry
+
+
+def _clear_project_root_escape(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _GIT_INTEGRITY_LOCK:
+        _GIT_INTEGRITY_ESCAPES.pop(sid, None)
+
+
+def _project_root_escape_message(detail: Mapping[str, Any]) -> str:
+    root = str(detail.get("project_root") or "")
+    paths = [str(p) for p in (detail.get("paths") or [])][:4]
+    changed = f" ({', '.join(paths)})" if paths else ""
+    head = ""
+    if detail.get("head_changed"):
+        head = f" HEAD {str(detail.get('head_before') or '?')[:12]} -> {str(detail.get('head_after') or '?')[:12]}."
+    return (
+        f"[swarm] {_PROJECT_ROOT_ESCAPE_REASON}: the project root {root!r} changed outside your claimed "
+        f"paths after your last tool call{changed}.{head} Mutating tools are blocked until you escalate — "
+        "call hive_post(to='@coordinator', message=..., decision=True) and let the integration path land "
+        "your work; a lane never writes the project root directly."
+    )
 
 
 def _open_gate_conn(session_id: str) -> tuple[Any, bool]:
@@ -965,6 +1497,9 @@ def _on_pre_tool_call(
             )
 
         if all(wn.startswith("hive_") for wn, _ in wrapped_calls):
+            # Escalating/landing through the swarm tools is the remediation path for a
+            # project_root_escape latch; it must never itself be blocked.
+            _clear_project_root_escape(session_id)
             return _allow_or_modify()
 
         if tool_name == "tool_call" and eff_tool == "tool_call" and len(wrapped_calls) == 1:
@@ -998,11 +1533,14 @@ def _on_pre_tool_call(
             w_shell_args = w_args_d if (wn != tool_name and w_args_d) else eff_args
             w_cmd = _ig._terminal_command(w_shell_args) if w_shell else ""
             w_mut_shell = _ig._is_mutating_execute_code(w_shell_args) if w_exec else (w_shell and _ig._is_mutating_terminal(w_shell_args))
+            # `git -C/--git-dir/GIT_DIR/...` moves the subcommand out of the plain `git <sub>`
+            # regex; resolve it here so the guard below is reachable and the integrity net arms.
+            w_git_mut = bool(w_shell and not w_exec and _git_command_is_mutating(str(w_cmd or "")))
             entry_checks.append(
                 {
                     "name": wn, "args": wa, "args_dict": w_args_d, "shell_args": w_shell_args, "cmd": w_cmd,
                     "is_delegate": wn == "delegate_task", "is_write": wn in _rs.WRITE_TOOLS,
-                    "is_shell": w_shell, "is_exec": w_exec, "is_mut_shell": w_mut_shell,
+                    "is_shell": w_shell, "is_exec": w_exec, "is_mut_shell": w_mut_shell, "git_mut": w_git_mut,
                     "is_browser": wn == "browser_exec" or wn.startswith("browser_"),
                     "is_primary_qa_shell": w_shell and _ig._is_primary_disallowed_shell(w_cmd, w_shell_args),
                 }
@@ -1016,7 +1554,7 @@ def _on_pre_tool_call(
         any_exec = any(e["is_exec"] for e in entry_checks)
         # `git -C <root> commit` is a mutation the plain `git <sub>` regex never sees; keep the
         # envelope-moving paths below reachable so the git isolation guard can judge it.
-        any_git_mut = any(e["is_shell"] and not e["is_exec"] and _git_command_is_mutating(str(e["cmd"] or "")) for e in entry_checks)
+        any_git_mut = any(e["git_mut"] for e in entry_checks)
         any_tier3 = any(e["is_shell"] and bool(_match_tier3_label(e["cmd"], is_exec_code=e["is_exec"])) for e in entry_checks)
         saw_primary_disallowed = any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
 
@@ -1025,6 +1563,16 @@ def _on_pre_tool_call(
 
         if not (saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser or any_primary_qa_shell or any_exec or any_tier3 or any_git_mut):
             return _allow_or_modify()
+
+        # GIT-02 defence in depth: the post-tool integrity net saw project_root change outside
+        # this caller's claims. Refuse further mutations until the lane escalates.
+        if coords and any(e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"] for e in entry_checks):
+            escape = _project_root_escape_for(session_id)
+            if escape is not None:
+                return _block_pre_tool_call(
+                    session_id, coords, eff_tool,
+                    _project_root_escape_message(escape.get("detail") or {}),
+                )
 
         conn, must_close = _open_gate_conn(session_id)
         if conn is None:
@@ -1173,7 +1721,8 @@ def _on_pre_tool_call(
                 for e in entry_checks:
                     wn = e["name"]
                     if e["is_shell"]:
-                        # GIT-02: resolve `git -C/--git-dir/--work-tree` before classification so a
+                        # GIT-02: resolve `-C/--git-dir/--work-tree`, the git environment
+                        # (GIT_DIR/GIT_WORK_TREE/GIT_*) and shell wrappers before classification so a
                         # lane cannot materialise or commit into the project root.
                         git_base_cwd = _ig._session_or_process_cwd(e["args_dict"]) or _ig._session_or_process_cwd(eff_args)
                         git_cd = _ig._extract_shell_cd(e["cmd"], base_cwd=git_base_cwd, project_root=project_root, scratch_dir=scratch_dir) or git_base_cwd
@@ -1190,18 +1739,30 @@ def _on_pre_tool_call(
                             return _block_pre_tool_call(session_id, coords, wn, git_reason)
                         if git_targets:
                             git_claim_targets.extend(git_targets)
+                            e["git_targets"] = list(git_targets)
                     if role_profile in ("coordinator", "lead") and e["is_shell"] and _ig._is_coordinator_sleep_poll(e["cmd"]):
                         return _block_pre_tool_call(
                             session_id, coords, wn,
                             "[swarm] Avoid sleep-polling loops in the terminal. End your turn cleanly — "
                             "your session pauses automatically and wakes when a teammate posts or submits.",
                         )
-                    if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                    if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"]):
                         continue
                     base_cwd = _ig._session_or_process_cwd(e["args_dict"]) or _ig._session_or_process_cwd(eff_args)
                     eff_cwd = _ig._extract_shell_cd(e["cmd"], base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
                     cd_target = eff_cwd if eff_cwd != base_cwd else ""
                     targets = _ig._mut_target_paths(wn, e["shell_args"] if e["is_shell"] else e["args_dict"], is_write_tool=e["is_write"], is_exec_code=e["is_exec"], scratch_dir=scratch_dir)
+                    if e["git_mut"] and e.get("git_targets"):
+                        # `git -C <dir>/GIT_DIR ... add|checkout <pathspec>` has no shell write
+                        # target; the resolver already produced the real pathspecs.
+                        targets = list(dict.fromkeys([*targets, *e["git_targets"]]))
+                    if wt_raw and project_root and (e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"]):
+                        # Snapshot project_root HEAD + working tree for the post-tool assertion.
+                        _watch_project_root(
+                            session_id, tcid,
+                            project_root=project_root, worktree_root=wt_raw,
+                            claims=[*targets, *git_claim_targets],
+                        )
                     for tgt in targets:
                         unsafe_msg = _ig._has_unsafe_target_path(tgt, worktree_root=wt_raw)
                         if unsafe_msg:

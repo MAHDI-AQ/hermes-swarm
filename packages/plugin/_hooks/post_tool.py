@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -34,6 +35,111 @@ _NON_EVIDENCE_SHELL_VERBS = frozenset(
         "get-content", "gc", "select-string", "sls", "measure-object", "select-object", "format-table", "out-string",
     }
 )
+
+
+# ── GIT-02 post-tool project_root integrity assertion ────────────────────────
+
+
+def _claim_covers(root: str, rel: str, claims: list[str]) -> bool:
+    """True when *rel* (relative to *root*) is inside one of the caller's claimed paths."""
+    rel = str(rel or "").strip()
+    if not rel:
+        return False
+    target = Path(root) / rel
+    for hv in _ig._realpath_variants(target):
+        for claim in claims:
+            c = str(claim or "").strip()
+            if not c:
+                continue
+            for cv in _ig._realpath_variants(Path(_ig._from_msys_drive_path(c))):
+                if hv == cv or hv.is_relative_to(cv) or cv.is_relative_to(hv):
+                    return True
+    return False
+
+
+def _post_escape_board_note(session_id: str, detail: Mapping[str, Any]) -> None:
+    """Surface a detected escape as a pinned need_decision so the board shows it."""
+    conn = None
+    must_close = False
+    try:
+        conn, must_close = _rs._open_hook_conn(session_id)
+    except Exception:
+        return
+    if conn is None:
+        return
+    try:
+        scope_id = _rs._resolve_scope_for_session(conn, session_id)
+        if not scope_id:
+            return
+        post_fn = getattr(_rs._bus_mod(), "post_msg", None)
+        if not callable(post_fn):
+            return
+        body = (
+            "[swarm] project_root_escape blocked: the project root "
+            f"{detail.get('project_root')!r} changed outside the lane's claimed paths after a tool call "
+            f"(head_changed={bool(detail.get('head_changed'))}, paths={detail.get('paths') or []}). "
+            "Further mutating calls from this lane are blocked until it escalates."
+        )
+        post_fn(conn, scope_id, str(session_id), "swarm-guard", "need_decision", body, urgency="high", pin=True)
+    except Exception as exc:
+        logger.debug("project_root_escape board note skipped: %s", exc)
+    finally:
+        with contextlib.suppress(Exception):
+            _rs._close_conn(conn, force_close=must_close)
+
+
+def _project_root_integrity_check(session_id: str, tool_call_id: str) -> None:
+    """Compare project_root HEAD + working-tree digest around a mutating lane tool call.
+
+    The static pre-tool guard cannot see every route into the project root (a repo alias, a
+    script the lane wrote, `python -c`). This assertion is the detection net: any change not
+    covered by the call's own claims latches ``project_root_escape`` for the session, which
+    pre_tool then uses to block further mutations until the lane escalates.
+    """
+    from .pre_tool import (
+        _note_project_root_escape,
+        _project_root_escape_message,
+        _project_root_probe,
+        _take_project_root_watch,
+    )
+
+    snap = _take_project_root_watch(session_id, tool_call_id)
+    if not snap:
+        return
+    root = str(snap.get("project_root") or "")
+    before = snap.get("before") or {}
+    if not root or not before.get("ok"):
+        return
+    after = _project_root_probe(root)
+    if not after.get("ok"):
+        logger.debug("project_root integrity probe unavailable for %s: %s", root, after.get("error"))
+        return
+    head_changed = str(before.get("head") or "") != str(after.get("head") or "")
+    before_paths = before.get("paths") or {}
+    after_paths = after.get("paths") or {}
+    changed: list[str] = [rel for rel, sig in after_paths.items() if before_paths.get(rel) != sig]
+    changed.extend(rel for rel in before_paths if rel not in after_paths)
+    claims = [str(c) for c in (snap.get("claims") or [])]
+    offenders = [rel for rel in dict.fromkeys(changed) if not _claim_covers(root, rel, claims)]
+    if not head_changed and not offenders:
+        return
+    detail: dict[str, Any] = {
+        "project_root": root,
+        "worktree_root": str(snap.get("worktree_root") or ""),
+        "head_before": str(before.get("head") or ""),
+        "head_after": str(after.get("head") or ""),
+        "head_changed": head_changed,
+        "paths": offenders[:8],
+        "tool_call_id": str(tool_call_id or ""),
+    }
+    _note_project_root_escape(session_id, detail)
+    logger.warning(
+        "hermes-swarm project_root_escape: %s changed outside lane claims (head_changed=%s, paths=%s)",
+        root, head_changed, offenders[:4],
+    )
+    with contextlib.suppress(Exception):
+        _rs._role_hint_put(session_id, _project_root_escape_message(detail))
+    _post_escape_board_note(session_id, detail)
 
 
 def _invalidate_git_sha_cache(cwd: str = "") -> None:
@@ -337,6 +443,10 @@ def _on_post_tool_call(
         eff_args = primary["args"]
         coords = _rs._resolve_swarm_coords(session_id) if session_id else None
         is_swarm = coords is not None
+
+        # GIT-02: assert project_root did not move outside the lane's claims during this call.
+        if session_id:
+            _project_root_integrity_check(session_id, tcid)
 
         if is_swarm and session_id and resolved_tool:
             _rs._mark_recent_swarm_session(session_id)

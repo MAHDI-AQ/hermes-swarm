@@ -27,16 +27,59 @@ else:
         _path_utils = None  # type: ignore[assignment]
 
 _SWARM_USAGE = (
-    "hermes-swarm usage:\n"
-    "  /swarm <goal>              — start a swarm in chat\n"
-    "  /swarm off | disarm        — disarm swarm mode and restore normal tools\n"
-    "  /swarm suspend | resume    — pause/restore Vision-Only Primary gating for the active swarm\n"
-    "  /swarm stop                — stop and close this session's active swarm\n"
-    "  /swarm status              — show this session's active swarm\n"
-    "  /swarm-status [id|stop]    — inspect or close a swarm\n"
-    "  /swarm-goal <goal>         — open a multi-epoch campaign\n"
-    "  /swarm-pause / /swarm-resume / /swarm-replay <seq>"
+    "hermes-swarm — hand one goal to a team of agents, inside this chat.\n"
+    "\n"
+    "  /swarm <goal>    start a swarm, e.g. /swarm add a settings page with tests\n"
+    "  /swarm status    where it is, and whether anything needs you\n"
+    "  /swarm pause     pause the work and give me my own tools back\n"
+    "  /swarm resume    carry on from a pause\n"
+    "  /swarm stop      end the swarm in this session\n"
+    "  /swarm help      this message\n"
+    "\n"
+    "  /swarm status --verbose    the full board: tasks, teammates, claims\n"
 )
+
+# One word per intention. Every other spelling stays a silent alias so old habits,
+# scripts, and bookmarks keep working — but help only advertises the canonical verbs.
+_CANONICAL_VERBS = ("status", "stop", "pause", "resume", "help")
+
+_VERB_ALIASES: dict[str, str] = {
+    "status": "status", "show": "status", "state": "status", "brief": "status",
+    "stop": "stop", "end": "stop", "quit": "stop", "close": "stop", "cancel": "stop", "kill": "stop",
+    "pause": "pause", "off": "pause", "disarm": "pause", "suspend": "pause", "hold": "pause", "wait": "pause",
+    "resume": "resume", "continue": "resume", "unpause": "resume", "restore": "resume",
+    "help": "help", "?": "help",
+}
+
+_VERBOSE_FLAGS = frozenset({"--verbose", "-v", "verbose", "--detail", "detail", "--all"})
+
+
+def _split_verb(raw: str) -> tuple[str, bool]:
+    """Canonical verb for a *whole* argument, or ``("", False)`` when it is a goal.
+
+    A verb only wins when the entire argument is that verb (plus optional status flags),
+    so ``/swarm status page for my app`` is still a goal and not a status call.
+    """
+    words = (raw or "").split()
+    if not words:
+        return "", False
+    verb = _VERB_ALIASES.get(words[0].lower(), "")
+    if not verb:
+        return "", False
+    rest = [w.lower() for w in words[1:]]
+    if verb == "status":
+        if all(w in _VERBOSE_FLAGS for w in rest):
+            return verb, bool(rest)
+        return "", False
+    if rest:
+        return "", False
+    return verb, False
+
+
+def _swarm_usage(alias: str = "") -> str:
+    if alias == "swarm-status":
+        return _SWARM_USAGE + "\n(`/swarm-status` is the long spelling of `/swarm status`.)\n"
+    return _SWARM_USAGE
 
 _SWARM_LAUNCH_TEXT = (
     "Start a persistent-teammate swarm for {target} (see the `hermes-swarm:swarm` skill)."
@@ -47,13 +90,13 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
     route_key = (inject_key or "").strip() or _rs._session_env_key()
     if not route_key:
         return (
-            "hermes-swarm: cannot resolve this session for launch (session=(unresolved)).\n"
+            "hermes-swarm: cannot start a swarm from this command in this chat.\n"
             "  Send the goal as a normal chat message instead."
         )
     inject = getattr(ctx, "inject_message", None)
     if inject is None:
         return (
-            "hermes-swarm: this host cannot start sessions from a command.\n"
+            "hermes-swarm: this host cannot start a swarm from a command.\n"
             "  Send the goal as a normal chat message instead."
         )
     target = f"this goal: {goal}" if goal else "this session's current work"
@@ -65,30 +108,139 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
         accepted = False
     if accepted:
         return (
-            "hermes-swarm: swarm launch queued — the session's agent starts the wave now.\n"
-            "  watch it: /swarm-status"
+            "hermes-swarm: swarm launch queued — the agent is briefing the team now.\n"
+            "  /swarm status shows progress; you can close this chat and come back later."
         )
     return (
-        "hermes-swarm: launch refused — turn injection is not enabled for this plugin.\n"
+        "hermes-swarm: launch refused — this host does not let the plugin start a turn.\n"
         "  enable in config.yaml:\n"
         "    plugins.entries.hermes-swarm.allow_gateway_injection: true\n"
         "  or send the goal as a normal chat message."
     )
 
 
-def _render_digest(data: dict[str, Any]) -> str:
-    raw_scope = data.get("scope")
-    scope: Mapping[str, Any] = raw_scope if isinstance(raw_scope, Mapping) else data
-    scope_id = scope.get("scope_id") or data.get("scope_id") or data.get("swarm_id") or "?"
-    state = scope.get("state") or ("closed" if data.get("closed") else "open")
-    lines = [_rs.DATA_PREFIX, f"Scope {scope_id} — {state}"]
+def _digest_source(data: Mapping[str, Any]) -> Mapping[str, Any]:
+    scope = data.get("scope")
+    return scope if isinstance(scope, Mapping) else data
+
+
+def _digest_goal(data: Mapping[str, Any]) -> str:
+    for src in (_digest_source(data), data):
+        if not isinstance(src, Mapping):
+            continue
+        for key in ("goal_preview", "goal", "vision_anchor", "title"):
+            raw = src.get(key)
+            if isinstance(raw, Mapping):
+                raw = raw.get("goal")
+            text = _rs._flat(raw, 200).strip() if raw else ""
+            if text:
+                return text
+    return ""
+
+
+def _digest_phase(data: Mapping[str, Any]) -> str:
+    src = _digest_source(data)
+    if bool(src.get("suspended") or data.get("suspended")):
+        return "paused"
+    state = str(
+        src.get("state") or data.get("state") or ("closed" if data.get("closed") else "open")
+    ).strip().lower()
+    if state in {"closed", "done", "complete", "completed", "converged", "archived", "cancelled", "canceled", "retired", "failed"}:
+        return "finished"
+    if state in {"", "open", "active", "running", "spawning", "planning"}:
+        return "running"
+    return state
+
+
+def _count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _digest_counts(data: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    counts: Mapping[str, Any] = {}
+    members: Mapping[str, Any] = {}
+    raw_counts = data.get("counts")
+    raw_members = data.get("member_counts")
+    src = _digest_source(data)
+    if isinstance(raw_counts, Mapping):
+        counts = raw_counts
+    elif isinstance(src.get("counts"), Mapping):
+        counts = src["counts"]
+    if isinstance(raw_members, Mapping):
+        members = raw_members
+    elif isinstance(src.get("member_counts"), Mapping):
+        members = src["member_counts"]
+    return counts, members
+
+
+def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
+    """Human digest: goal, phase, workers, what needs the user, and one next action."""
+    counts, members = _digest_counts(data)
+    phase = _digest_phase(data)
+    goal = _digest_goal(data) or "(no goal recorded yet)"
+
+    done = _count(counts.get("done"))
+    total = _count(data.get("steps_total"))
+    if not total:
+        total = sum(_count(v) for v in counts.values())
+    workers = _count(members.get("active")) + _count(members.get("spawning"))
+    if not workers and not members:
+        workers = len([m for m in (data.get("members") or []) if isinstance(m, Mapping) and str(m.get("state")) == "active"])
+
+    phase_bits = [phase]
+    phase_bits.append(f"{done} of {total} tasks done" if total else "no tasks planned yet")
+    if phase != "finished":
+        phase_bits.append(
+            f"{workers} teammate{'s' if workers != 1 else ''} working" if workers else "no teammates yet"
+        )
+
+    blocked = _count(counts.get("blocked")) + _count(counts.get("waiting"))
+    failed = _count(counts.get("failed"))
+    orphans = _count(data.get("orphaned_count"))
+    if blocked:
+        needs = f"{blocked} task{'s' if blocked != 1 else ''} blocked — approve or reject in the Swarm panel (Desktop)"
+    elif failed:
+        needs = f"{failed} task{'s' if failed != 1 else ''} failed — /swarm status --verbose shows which"
+    elif orphans:
+        needs = f"{orphans} teammate{'s' if orphans != 1 else ''} stopped responding — /swarm status --verbose lists them"
+    else:
+        needs = "nothing right now"
+
+    if phase == "paused":
+        nxt = "/swarm resume to carry on, or /swarm stop to end it"
+    elif phase == "finished":
+        nxt = "/swarm <goal> starts a new one"
+    elif needs != "nothing right now":
+        nxt = "open the Swarm panel (Desktop) and approve or reject"
+    else:
+        nxt = "open the Swarm panel (Desktop) for the live board, or just wait"
+
+    lines = [
+        f"Swarm · {goal}",
+        f"Phase      {' · '.join(phase_bits)}",
+        f"Needs you  {needs}",
+        f"Next       {nxt}",
+    ]
+    if show_ref:
+        ref = str(data.get("scope_id") or _digest_source(data).get("scope_id") or "").strip()
+        if ref:
+            lines.append(f"Swarm id   {ref} (use it with /swarm-status <id>)")
+    return "\n".join(lines)
+
+
+def _render_detail(data: dict[str, Any]) -> str:
+    """The board view behind ``/swarm status --verbose``."""
+    lines: list[str] = []
 
     steps = data.get("steps") or []
     if steps:
         lines.append("Steps:")
         for s in steps[: _rs.ROSTER_DISPLAY_CAP]:
             lines.append(
-                f"  - #{s.get('step_id')} {s.get('name')} [{s.get('role_profile')}] "
+                f"  - #{s.get('step_id')} {s.get('name')} [{s.get('role_profile') or s.get('role')}] "
                 f"{s.get('status')} (attempt {s.get('attempt', 1)}/{s.get('max_attempts', 2)})"
             )
 
@@ -122,113 +274,171 @@ def _render_digest(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _make_swarm_handler(ctx: Any):
+def _dispatch_scope(ctx: Any, args: dict[str, Any], session: str) -> Any:
+    out = ctx.dispatch_tool("hive_scope", args, session_id=session)
+    return json.loads(out) if isinstance(out, str) else out
+
+
+def _no_swarm_text(ref: str = "") -> str:
+    lead = (
+        f"No swarm called {ref} in this chat."
+        if ref
+        else "No swarm is running in this chat yet."
+    )
+    return (
+        f"{lead}\n"
+        "  start one:    /swarm <goal>\n"
+        "  for example:  /swarm add a settings page with tests\n"
+    )
+
+
+def _scope_error(data: Any) -> str:
+    return str((data.get("error") if isinstance(data, Mapping) else "") or "")
+
+
+def _status_text(
+    ctx: Any,
+    session: str,
+    ref: str = "",
+    *,
+    verbose: bool = False,
+    show_ref: bool = False,
+) -> str:
+    args: dict[str, Any] = {"action": "status"}
+    if ref:
+        args["scope_id"] = ref
+    if verbose:
+        args["compact"] = False
+    try:
+        data = _dispatch_scope(ctx, args, session)
+    except Exception as exc:
+        return f"hermes-swarm: could not read the swarm just now ({exc}). Try /swarm status again."
+    if not isinstance(data, Mapping) or not data.get("ok"):
+        err = _scope_error(data)
+        if "not authorized" in err.lower():
+            return (
+                f"That swarm ({ref}) belongs to another chat.\n"
+                "  /swarm status shows the swarm in this one."
+            )
+        if ref or err:
+            return _no_swarm_text(ref)
+        return _no_swarm_text()
+    payload = dict(data)
+    if not verbose:
+        return _render_digest(payload, show_ref=show_ref)
+    detail = _render_detail(payload)
+    head = _render_digest(payload, show_ref=True)
+    return head + ("\n\n" + detail if detail else "")
+
+
+def _stop_swarm(ctx: Any, session: str) -> str:
+    try:
+        data = _dispatch_scope(ctx, {"action": "close", "force": True}, session)
+    except Exception as exc:
+        return (
+            f"hermes-swarm: could not stop the swarm ({exc}).\n"
+            "  /swarm pause gives you your tools back without ending it."
+        )
+    if isinstance(data, Mapping) and data.get("ok"):
+        if session:
+            _rs.mark_swarm_opt_out(session)
+        return "Swarm stopped — this chat is back to normal.\n  /swarm <goal> starts a new one."
+    err = _scope_error(data)
+    if not err or "no active" in err.lower() or "not found" in err.lower():
+        return "No swarm is running in this chat.\n  /swarm <goal> starts one."
+    return (
+        f"hermes-swarm: could not stop the swarm ({err}).\n"
+        "  /swarm pause gives you your tools back without ending it."
+    )
+
+
+def _pause_swarm(ctx: Any, session: str, *, via: str = "pause") -> str:
+    if session:
+        _rs.mark_swarm_opt_out(session)
+        try:
+            data = _dispatch_scope(ctx, {"action": "suspend", "reason": f"user /swarm {via}"}, session)
+            if isinstance(data, Mapping) and data.get("scope_id"):
+                _rs.set_scope_suspended(str(data["scope_id"]), True)
+        except Exception:
+            pass
+    return (
+        "Swarm paused — swarm mode is disarmed for this session, so your own tools work again.\n"
+        "  /swarm resume picks the work back up · /swarm stop ends it"
+    )
+
+
+def _resume_swarm(ctx: Any, session: str) -> str:
+    if not session:
+        return (
+            "hermes-swarm: cannot resume — this chat's session is not resolved yet.\n"
+            "  /swarm <goal> starts a swarm here instead."
+        )
+    _rs.mark_swarm_opt_in(session, slash_or_skill=True, user_armed=True)
+    _rs._clear_swarm_discovery(session)
+    try:
+        data = _dispatch_scope(ctx, {"action": "resume"}, session)
+    except Exception as exc:
+        return f"hermes-swarm: could not resume the swarm ({exc}). Try /swarm status."
+    if isinstance(data, Mapping) and data.get("ok"):
+        sc_id = str(data.get("scope_id") or "")
+        if sc_id:
+            _rs.set_scope_suspended(sc_id, False)
+        return (
+            "Swarm resumed — the team is working, and the guard is back on until it pauses again.\n"
+            "  /swarm stop ends it."
+        )
+    err = _scope_error(data)
+    if not err or "no active" in err.lower() or "not found" in err.lower():
+        return "No paused swarm in this chat.\n  /swarm <goal> starts one."
+    return f"hermes-swarm: could not resume the swarm ({err})."
+
+
+def _run_verb(ctx: Any, verb: str, session: str, *, verbose: bool = False, show_ref: bool = False, via: str = "") -> str:
+    if verb == "status":
+        return _status_text(ctx, session, verbose=verbose, show_ref=show_ref)
+    if verb == "stop":
+        return _stop_swarm(ctx, session)
+    if verb == "pause":
+        return _pause_swarm(ctx, session, via=via or "pause")
+    if verb == "resume":
+        return _resume_swarm(ctx, session)
+    return ""
+
+
+def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
+    """`/swarm-status` — the long spelling of `/swarm status` (also accepts a swarm id)."""
+    alias = "swarm-status" if legacy else ""
+
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
         ref = (raw_args or "").strip()
         low = ref.lower()
         if low in {"help", "?"}:
-            return _SWARM_USAGE
-        if low == "stop":
-            session = (session_id or "").strip() or _rs._session_env_session()
-            try:
-                out = ctx.dispatch_tool("hive_scope", {"action": "close", "force": True}, session_id=session)
-                data = json.loads(out) if isinstance(out, str) else out
-                if isinstance(data, dict) and data.get("ok"):
-                    _rs.mark_swarm_opt_out(session)
-                    return f"hermes-swarm: closed scope {data.get('scope_id') or '(active)'}."
-                err = data.get("error") if isinstance(data, dict) else str(out)
-                return f"hermes-swarm: stop could not close scope ({err})."
-            except Exception as exc:
-                return f"hermes-swarm stop unavailable: {exc}"
-        if low == "status":
-            ref = ""
-        elif ref and not _rs._SWARM_REF_RE.match(ref):
-            return _SWARM_USAGE
-
+            return _swarm_usage(alias)
         session = (session_id or "").strip() or _rs._session_env_session()
-        args: dict[str, Any] = {"action": "status"}
-        if ref:
-            args["scope_id"] = ref
-        try:
-            out = ctx.dispatch_tool("hive_scope", args, session_id=session)
-        except Exception as exc:
-            return f"hermes-swarm unavailable: {exc}"
-        try:
-            data = json.loads(out) if isinstance(out, str) else out
-        except Exception:
-            return out if isinstance(out, str) else "hermes-swarm: unreadable status"
-        if not isinstance(data, dict) or not data.get("ok"):
-            err = (data.get("error") if isinstance(data, dict) else None) or "no active swarm for this session"
-            diag = f" (session={session or '(unresolved)'})"
-            return (
-                f"hermes-swarm: {err}{diag}\n"
-                "  /swarm <goal> starts a swarm cleanly in chat; /swarm-status <swarm-id> inspects a swarm in this session."
-            )
-        return _render_digest(data)
+        verb, verbose = _split_verb(ref)
+        if verb:
+            return _run_verb(ctx, verb, session, verbose=verbose, show_ref=True, via=low)
+        if ref and not _rs._SWARM_REF_RE.match(ref):
+            return _swarm_usage(alias)
+        return _status_text(ctx, session, ref=ref, show_ref=True)
 
     return handler
 
 
 def _make_swarm_launch_handler(ctx: Any):
-    """`/swarm <goal|off|disarm|stop|suspend|resume|status|help>`."""
-    status_handler = _make_swarm_handler(ctx)
+    """`/swarm <goal|status|pause|resume|stop|help>` — one verb per intention."""
 
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
         raw = (raw_args or "").strip()
         low = raw.lower()
         session = (session_id or "").strip() or _rs._session_env_session()
         if not raw or low in {"help", "?"}:
-            return _SWARM_USAGE
-        if low == "status":
-            return status_handler("status", session_key=session_key, session_id=session)
-        if low in {"off", "disarm"}:
-            if session:
-                _rs.mark_swarm_opt_out(session)
-                try:
-                    out = ctx.dispatch_tool("hive_scope", {"action": "suspend", "reason": "user /swarm off"}, session_id=session)
-                    data = json.loads(out) if isinstance(out, str) else out
-                    if isinstance(data, dict) and data.get("scope_id"):
-                        _rs.set_scope_suspended(str(data["scope_id"]), True)
-                except Exception:
-                    pass
-            return (
-                "hermes-swarm: disarmed for this session — normal tools restored.\n"
-                "  re-arm with /swarm <goal>"
-            )
-        if low == "stop":
-            return status_handler("stop", session_key=session_key, session_id=session)
-        if low == "suspend":
-            if not session:
-                return "hermes-swarm: cannot suspend (session unresolved)."
-            try:
-                out = ctx.dispatch_tool("hive_scope", {"action": "suspend", "reason": "user /swarm suspend"}, session_id=session)
-                data = json.loads(out) if isinstance(out, str) else out
-                if isinstance(data, dict) and data.get("ok"):
-                    sc_id = str(data.get("scope_id") or "")
-                    if sc_id:
-                        _rs.set_scope_suspended(sc_id, True)
-                    return f"hermes-swarm: suspended scope {sc_id or '(active)'} — Primary tools unlocked."
-                err = data.get("error") if isinstance(data, dict) else str(out)
-                return f"hermes-swarm: suspend could not update scope ({err})."
-            except Exception as exc:
-                return f"hermes-swarm suspend unavailable: {exc}"
-        if low == "resume":
-            if not session:
-                return "hermes-swarm: cannot resume (session unresolved)."
-            _rs.mark_swarm_opt_in(session, slash_or_skill=True, user_armed=True)
-            _rs._clear_swarm_discovery(session)
-            try:
-                out = ctx.dispatch_tool("hive_scope", {"action": "resume"}, session_id=session)
-                data = json.loads(out) if isinstance(out, str) else out
-                if isinstance(data, dict) and data.get("ok"):
-                    sc_id = str(data.get("scope_id") or "")
-                    if sc_id:
-                        _rs.set_scope_suspended(sc_id, False)
-                    return f"hermes-swarm: resumed scope {sc_id or '(active)'}."
-                err = data.get("error") if isinstance(data, dict) else str(out)
-                return f"hermes-swarm: resume could not update scope ({err})."
-            except Exception as exc:
-                return f"hermes-swarm resume unavailable: {exc}"
+            return _swarm_usage()
+        verb, verbose = _split_verb(raw)
+        if verb == "help":
+            return _swarm_usage()
+        if verb:
+            return _run_verb(ctx, verb, session, verbose=verbose, via=low)
 
         if session:
             was_armed = _rs._is_user_armed(session)
@@ -247,7 +457,7 @@ def _make_swarm_goal_handler(ctx: Any):
         if not goal or goal.lower() in {"help", "?"}:
             return (
                 "Usage: /swarm-goal <goal>\n"
-                "  Opens a Loops-Within-Loops multi-epoch campaign using default_epoch_cap and max_cost_usd_default."
+                "  Runs the goal over several rounds until it converges or the epoch and cost caps are reached."
             )
         session = (session_id or "").strip() or _rs._session_env_session()
         if session:
@@ -309,8 +519,8 @@ def _make_swarm_replay_handler(ctx: Any):
         ref = (raw_args or "").strip()
         if not ref or ref.lower() in {"help", "?"}:
             return (
-                "Usage: /swarm-replay <seq> | <scope_id>:<seq>\n"
-                "  Reconstructs messages, steps, facts, events, and git_tree_sha up to seq without mutating live state."
+                "Usage: /swarm-replay <seq> | <swarm id>:<seq>\n"
+                "  Shows what the swarm knew at that point in time, without changing anything."
             )
         session = (session_id or "").strip() or _rs._session_env_session()
         scope_arg = ""

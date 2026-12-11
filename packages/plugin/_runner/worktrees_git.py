@@ -94,6 +94,25 @@ def _handback_skip_rel(rel: str) -> bool:
     return False
 
 
+_GIT_REDIRECT_ENV_RE = re.compile(
+    r"^GIT_(?:DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR|CEILING_DIRECTORIES"
+    r"|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX|CONFIG|EXEC_PATH)$",
+    re.IGNORECASE,
+)
+
+
+def _git_exec_env() -> dict[str, str]:
+    """Environment for plugin-owned git commands with repo-redirecting GIT_* variables removed.
+
+    A shell (or hook) that exports GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE must not silently
+    retarget provisioning, commit or integration at a different repository: git's -C is the
+    only repository selector the plugin uses.
+    """
+    env = {str(k): str(v) for k, v in os.environ.items() if not _GIT_REDIRECT_ENV_RE.match(str(k))}
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return env
+
+
 def _run_git(
     cwd: str | os.PathLike[str],
     args: list[str],
@@ -113,6 +132,7 @@ def _run_git(
         text=text,
         timeout=timeout,
         check=False,
+        env=_git_exec_env(),
     )
 
 

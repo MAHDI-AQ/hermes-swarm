@@ -6,6 +6,28 @@ from typing import Any
 
 from ._ref import tools_ref as _t
 
+def _agent_depth(conn: Any, root_swarm_id: str, session_id: str, *, cap: int = 64) -> int:
+    """Number of agent levels below the primary/root owner (root owner = 0, coordinator = 1, ...)."""
+    sid = str(session_id or "").strip()
+    finder = getattr(_t._bus, "roster_find_in_tree", None)
+    if not sid or not root_swarm_id or not callable(finder):
+        return 0
+    row = finder(conn, root_swarm_id, sid)
+    depth, seen = 0, set()
+    while row is not None and depth < cap:
+        cs = str(row.get("child_session") or "").strip()
+        if cs and cs in seen:
+            break
+        if cs:
+            seen.add(cs)
+        depth += 1
+        parent = str(row.get("parent_session") or row.get("root_parent_session_id") or "").strip()
+        if not parent or parent in seen:
+            break
+        row = finder(conn, root_swarm_id, parent)
+    return depth
+
+
 def _concise_dispatch_objective(raw: str, *, limit: int = 160) -> str:
     """Return a clean single-line summary of the first non-empty line in a spawn brief."""
     for raw_ln in str(raw or "").splitlines():
@@ -338,6 +360,17 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
     model_tier = _t._text(args.get("model_tier"), "model_tier", limit=32).strip()
     ephemeral = bool(_t._parse_bool(args.get("ephemeral"), False))
     read_only: bool | None = _t._parse_bool(args.get("read_only"), None)
+    if profile.can_judge:
+        # Verifier write ban: a can_judge role may never be handed source write, whatever
+        # read_only= says. Its toolset stays read-only.
+        if read_only is False:
+            return _t._fail(
+                f"role {profile.name!r} is a judge and stays read-only; hive_spawn(read_only=false) "
+                "is not permitted for verifier/auditor/breaker/critic/security roles.",
+                error_code="verifier_write_forbidden",
+                next="Spawn a coder to make the change and a separate judge lane to verify it.",
+            )
+        read_only = True
     workstream = _t._text(args.get("workstream"), "workstream", limit=128).strip()
     race_group = _t._text(args.get("race_group"), "race_group", limit=128).strip()
     max_attempts_arg = _t._int(args.get("max_attempts"), 0, low=0)
@@ -595,6 +628,21 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 step_id = int(adopt_cand["step_id"])
                 created_here = False
                 adopted_step = True
+    depth_limit = int(getattr(_t._bus, "DEPTH_LIMIT", 0) or 0)
+    if created_here and depth_limit > 0:
+        # hive_spawn must honor the same depth policy as hive_scope: max_spawn_depth=4 allows
+        # levels 1..4 below the primary and makes depth-4 teammates leaves.
+        parent_depth = _agent_depth(conn, root_id, canon_caller or session_id)
+        child_depth = parent_depth + 1
+        if child_depth > depth_limit:
+            return _t._fail(
+                f"spawn depth {child_depth} exceeds max_spawn_depth={depth_limit}; "
+                f"depth-{depth_limit} helpers are leaves and cannot spawn further teammates. "
+                "Route the work through your parent coordinator or the primary owner.",
+                error_code="depth_limit",
+                depth=child_depth,
+                max_spawn_depth=depth_limit,
+            )
     raw_iso_sp = _t._text(args.get("isolation_mode") or args.get("isolation"), "isolation_mode", limit=32).strip().lower()
     want_fresh = bool(
         _t._parse_bool(

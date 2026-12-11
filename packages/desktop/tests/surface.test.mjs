@@ -2168,5 +2168,55 @@ check('v22 Uncapped $liveStreams, SSE stream.close() + gateway base URL, replayS
   v22OrphanHtml.includes('Recover')
 )
 
+// ── v25 approval card: the human sees the command, not just a 10-char hash ──
+const approvalState = {
+  ...makeState('local-abc', { needsYou: true }),
+  pending_approvals: [
+    {
+      id: 7,
+      scope_id: 'local-abc',
+      epoch_num: 2,
+      actor_session: 'rt-this-chat',
+      tool_name: 'terminal',
+      args_sha256: 'a'.repeat(64),
+      tier: 3,
+      reason: 'Tier-3 git push',
+      status: 'pending',
+      created_ts: 1,
+      args_json: '{"command":"git push origin feat/api-residuals"}',
+      args_preview: {
+        tool: 'terminal',
+        command: 'git push origin feat/api-residuals && echo "<script>alert(1)</script>"',
+        branch: 'feat/api-residuals',
+        files: ['packages/plugin/dashboard/auth.py'],
+        summary: 'terminal: git push origin feat/api-residuals → feat/api-residuals (1 file)',
+        truncated: false
+      }
+    }
+  ]
+}
+const prevQhApproval = queryHandler
+queryHandler = () => ({ data: approvalState, isError: false })
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const approvalHtml = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = prevQhApproval
+check(
+  'v25 approval card shows command, branch, files & readable summary (not only a hash)',
+  approvalHtml.includes('data-approval-id="7"') &&
+    approvalHtml.includes('data-approval-command') &&
+    approvalHtml.includes('hsw-tool-pre') &&
+    approvalHtml.includes('feat/api-residuals') &&
+    approvalHtml.includes('data-approval-branch') &&
+    approvalHtml.includes('data-approval-file') &&
+    approvalHtml.includes('packages/plugin/dashboard/auth.py') &&
+    approvalHtml.includes('data-approval-summary')
+)
+check(
+  'v25 approval card escapes untrusted command text (text children only)',
+  !approvalHtml.includes('<script>') &&
+    !approvalHtml.includes('<img') &&
+    approvalHtml.includes('&lt;script&gt;')
+)
+
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

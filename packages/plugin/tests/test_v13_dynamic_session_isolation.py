@@ -585,7 +585,8 @@ def test_v13_front_door_fail_closed_slash_status_blob_uri_and_closed_exclusion(v
     assert scope_b in b_status and scope_a not in b_status
 
     cold_status = cmd_fn("", session_id="sess_fd_cold")
-    assert "no active scope" in cold_status.lower() and scope_a not in cold_status and scope_b not in cold_status
+    assert "no swarm is running in this chat yet" in cold_status.lower()
+    assert scope_a not in cold_status and scope_b not in cold_status
 
     a_status = cmd_fn("", session_id=owner_a)
     assert scope_a in a_status and scope_b not in a_status
@@ -595,7 +596,7 @@ def test_v13_front_door_fail_closed_slash_status_blob_uri_and_closed_exclusion(v
     assert init._has_open_or_recent_swarm_ro("stranger_fd_x") is False
 
     stop_msg = cmd_fn("stop", session_id=owner_a)
-    assert "closed scope" in stop_msg.lower() and init._is_opted_out_ram(owner_a) is True
+    assert "stopped" in stop_msg.lower() and init._is_opted_out_ram(owner_a) is True
 
     # Closed scope excluded from bus.scope_of_session & init._resolve_scope_for_session
     conn_a = bus.connect(bus.db_path_for_owner(owner_a))
