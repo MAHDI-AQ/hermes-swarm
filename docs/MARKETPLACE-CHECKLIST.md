@@ -50,24 +50,27 @@ supports it.
 | 31 | No core files or bridge coupling | **PASS** | `git ls-files` has `0` files under `hermes-agent/` and `0` tracked `antigravity*` files; no static `import`/`from` of `antigravity*` exists under `packages/`. Host internals are accessed through the host API, not modified. |
 | 32 | Version frozen at `24.0.0` | **PASS** | All version-bearing files report `24.0.0`; no bump was made during this pass. |
 | 33 | Marketplace listing | **UNVERIFIED** | No listing, store metadata, or published release exists. Do not publish until the rows above are resolved. |
-| 34 | V25.3 platform/install matrix | **UNVERIFIED** | Windows real-handle lock/upgrade/uninstall now passes in `test_v25_install_matrix.py` (18 passed, 1 skipped); macOS/Linux and a non-admin clean-profile run still have no runner receipt. |
+| 34 | V25.3 platform/install matrix | **PASS (CI + live lab)** | Windows real-handle lock/upgrade/uninstall passes; CI installs, verifies and runs the suite on macOS/Linux; the isolated WSL2 lab installs, verifies and runs a model-backed swarm. A non-admin clean-profile run is still unverified. |
 | 35 | V25.4 security red team | **PASS** | `test_v25_security_redteam.py` covers SEC-01..08 with negative controls; fixed Tier-3 PowerShell/execute_code bypasses, metadata SSRF, and dashboard error redaction. Residual: `Origin: null` is accepted for Desktop compatibility (defense-in-depth, documented). |
-| 36 | V25.5 scenario E2E | **UNVERIFIED** | No live software task, knowledge task, crash/restart, 50-member scale, or 24→25 upgrade run. |
+| 36 | V25.5 scenario E2E | **PASS (one live software scenario)** | Isolated WSL2 `/swarm` run built and verified a self-contained Snake game: 18,229-byte `index.html`, real coder/documenter/verifier team, QA 18/19, Chromium loop/score/pause/restart/game-over checks. Knowledge task, crash/restart, 50-member scale and 24→25 upgrade remain unverified; four P1 usability defects are recorded in `docs/v25/live-lab-report.md`. |
 
 ## Summary
 
 | Status | Count |
 |---|---:|
-| PASS | 30 |
-| UNVERIFIED | 6 |
+| PASS | 32 |
+| UNVERIFIED | 4 |
 | **Total** | **36** |
 
 The repository is **release-candidate ready on the tested evidence**: documentation, license,
 namespace separation, version lockstep, full unit/SSR/Chromium checks, install/uninstall/rollback,
-the 101-question audit, the 3-OS CI matrix, host-doctor, and templates pass. Remaining UNVERIFIED
-rows are 3 (clean-profile cold install), 29 (dependency/supply-chain policy), 30 (v25 dossier
-regeneration), 33 (marketplace listing), 34 (V25.3 platform/install matrix), and 36 (V25.5 scenario
-E2E); OS-02's APFS/TCC probe is tracked in the audit ledger.
+the 101-question audit, the 3-OS CI matrix, host-doctor, templates, and one live model-backed
+software scenario pass. Remaining UNVERIFIED rows are 3 (clean-profile cold install), 29
+(dependency/supply-chain policy), 30 (v25 dossier regeneration), and 33 (marketplace listing);
+OS-02's APFS/TCC probe is tracked in the audit ledger. The live lab found four P1 usability defects
+(worktree path confusion, submit-without-verification, escape-latch recovery, orphan browser on
+stop); they are recorded in [v25/live-lab-report.md](v25/live-lab-report.md) and are not claimed as
+fixed.
 
 ## Evidence commands
 

@@ -202,7 +202,10 @@ pretend otherwise.
 - **v25 is unreleased.** The branch contains v25 work behind a version freeze at `24.0.0`.
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `a51475f`; Windows 10, macOS Intel,
-  Linux arm64 and WSL2 remain unverified. Live model-backed multi-agent scenarios are still pending.
+  Linux arm64 remain unverified. WSL2 is now covered by the isolated live-lab run
+  ([docs/v25/live-lab-report.md](docs/v25/live-lab-report.md)): a real model-backed swarm built and
+  verified a self-contained Snake game, and that run also found four P1 and five P2 usability
+  defects that are listed in the report and are not release blockers for the tested path.
 - **CI coverage is green on all three OSes as of `a51475f`.** `.github/workflows/ci.yml` runs a
   Windows/macOS/Linux matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes
   CLI, runs `hermes plugins doctor --ci`, and proves a broken manifest is rejected, and a `docs`

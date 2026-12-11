@@ -57,7 +57,7 @@ interpreters from the absence of a declaration.
 | macOS (Intel) | **Best effort / Unverified** | No run. |
 | Linux x86_64 (glibc) | **Tested (CI)** | CI `ubuntu-latest` at `a51475f`: `941 passed, 16 skipped`; desktop build/SSR and install passed. |
 | Linux arm64 | **Unverified** | No run. |
-| WSL2 | **Unverified** | No run. The Windows installer path is not a substitute for a native Linux run. |
+| WSL2 | **Tested (live lab)** | Isolated `hermes-lab` distro with its own `$HERMES_HOME`: install, `--verify` (153 files), `doctor` (9 tools/18 hooks), a model-backed `/swarm` run that produced an 18,229-byte Snake game, and headless Chromium QA at 18/19. One scenario only; see [v25/live-lab-report.md](v25/live-lab-report.md) for the four P1 usability defects it found. |
 | Containers / CI containers | **Verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners all completed the suite at `a51475f`. |
 
 ## Python versions
