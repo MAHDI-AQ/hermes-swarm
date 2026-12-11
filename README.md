@@ -9,10 +9,12 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
-> **Status:** `24.0.0` is the current release. The `v25-production-readiness` branch contains
-> unreleased work; the version remains `24.0.0` until the v25 release gate passes. Windows is the
-> only platform verified in the current tree. See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md)
-> for the exact tested and unverified rows.
+> **Status:** `24.0.0` is the version frozen in the source tree. It is **not published** —
+> there is no tag or GitHub Release for it yet (the newest tag is `v21.0.0`), so install from a
+> checkout. The `v25-production-readiness` branch contains unreleased work; the version remains
+> `24.0.0` until the v25 release gate passes. Windows is the only platform whose suite has completed
+> in CI. See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified
+> rows, including the CI run ids they come from.
 
 ---
 
@@ -137,6 +139,8 @@ python scripts/install.py --dry-run   # show the plan; modify nothing
 python scripts/install.py             # install and enable
 python scripts/install.py --verify    # SHA-256 parity, manifests, config, versions, namespaces, imports
 python scripts/uninstall.py           # remove both halves and bundled skills; disable in config.yaml
+python scripts/rollback.py --to <tag>  # return to a previous release (see docs/ROLLBACK.md)
+python scripts/support_bundle.py      # redacted diagnostics zip (see docs/SUPPORT-BUNDLE.md)
 ```
 
 `--verify` checks:
@@ -152,8 +156,21 @@ python scripts/uninstall.py           # remove both halves and bundled skills; d
 plugin in `config.yaml`. It does **not** delete `$HERMES_HOME/plugin-data/swarm-bus/` or any files in
 your project. See [PRIVACY.md](PRIVACY.md) for what is stored and how to delete it.
 
-On Windows, close Hermes Desktop and the gateway before installing or uninstalling. If a file is
-locked, the script exits `3` and leaves existing siblings intact; close the process and re-run.
+Uninstall refuses to run while a process owns the install, and it never disables the plugin
+while files are still present:
+
+| exit | meaning | what to do |
+|---:|---|---|
+| `0` | removed and disabled | open a new chat so the tools unload |
+| `2` | PyYAML missing | `python -m pip install pyyaml`, then re-run |
+| `3` | a file is held | close the process holding it and re-run the same command |
+| `4` | a live gateway/desktop pid owns this home | stop it and re-run |
+
+Exits `2`, `3`, and `4` change nothing: the installed tree and `config.yaml` are untouched, and
+the same command finishes an interrupted removal (`--force` overrides the refusal at your own risk).
+
+[`docs/ROLLBACK.md`](docs/ROLLBACK.md) covers returning to a previous release, the database
+compatibility probe, and the two-version drill.
 
 ## Development and verification
 
@@ -183,21 +200,30 @@ pretend otherwise.
 ## Known limitations
 
 - **v25 is unreleased.** The branch contains v25 work behind a version freeze at `24.0.0`.
-- **Platform coverage is narrow.** Windows 11 was used for the checks recorded in the support
-  matrix. macOS and Linux installs have not been executed in this tree.
-- **CI has not run.** `.github/workflows/ci.yml` defines a Windows/macOS/Linux matrix on Python
-  `3.11`, but no CI run result is recorded in this tree. Treat cross-platform claims as unverified
-  until it runs.
-- **The v25 audit is incomplete, not unstarted.** Nine of the 13 domains are answered against a
-  frozen candidate; UI, OS, MKT, and OPS are still open, and some blockers (for example the GIT-02
-  alias/script escape and the unmatched-route 405 envelope) are still being fixed. Current per-domain
-  counts, blockers, and the exact candidate SHA are in
-  [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md); that ledger, not this summary, is the
-  authoritative status.
-- **Live multi-agent scenarios are pending.** The v25 plan lists real software and knowledge-work
-  runs, crash recovery, scale, and upgrade scenarios as not yet executed on the release candidate.
-- **Desktop cockpit mounting is unverified in this tree.** The SSR surface contract passes; a real
-  Hermes Desktop mount was not exercised during the documentation pass.
+- **Platform coverage is narrow.** Windows 11 is the only platform whose full suite has completed
+  (CI `windows-latest` and the local host). The installer steps run on macOS and Linux in CI, but the
+  suite there has not finished.
+- **CI covers one OS end to end, not three.** `.github/workflows/ci.yml` runs a Windows/macOS/Linux
+  matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes CLI and runs
+  `hermes plugins doctor --ci` (with a deliberately broken manifest that must be rejected), and a
+  `docs` job that checks version lockstep, the documented test count, and relative links. In the
+  latest recorded run on this commit (`ab95d26`, run `48773945254`) the Windows job passed and the
+  ubuntu and macOS jobs were cancelled during the suite; the last all-green run was `072997a`. Treat
+  cross-platform claims as unverified until a three-OS run completes, and read the run ids in
+  [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
+- **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
+  repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
+  open a minimal issue asking for a private channel and put no details in it until one exists.
+- **The v25 audit is complete but not closed.** All 101 questions are answered against candidate
+  `3857258`; 16 P0/P1 blockers were open at that SHA. Fixes for GIT-02, the unmatched-route 405,
+  OS, UI, OPS and MKT findings are on this branch and are being independently reverified. The
+  authoritative status is [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md), not this summary.
+- **Live multi-agent scenarios are pending.** Deterministic P3/P5/P7 profile E2E covers seats,
+  claims, escalation, verification, close, and capacity queueing without model calls. A live
+  model-backed P3/P5/P7 run on an isolated profile has not been executed.
+- **Desktop cockpit mounting is unverified in this tree.** The SSR contract, headless Chromium
+  browser verification, and capacity/profile checks pass; a real Hermes Desktop mount was not
+  exercised during the documentation pass.
 - **The installer needs PyYAML.** Python's standard library is not enough for `install.py`.
 - **Uninstall is not a data wipe.** Swarm state and blobs survive under
   `$HERMES_HOME/plugin-data/swarm-bus/` until you delete them.
@@ -214,12 +240,15 @@ this plugin's control. Full details, retention, and deletion steps are in [PRIVA
 ## Support and security
 
 - [docs/QUICKSTART.md](docs/QUICKSTART.md) — the five-minute path from install to a first result.
+- [docs/ROLLBACK.md](docs/ROLLBACK.md) — upgrade/rollback runbook, exit codes, database probe, drill.
+- [docs/SUPPORT-BUNDLE.md](docs/SUPPORT-BUNDLE.md) — the redacted diagnostics bundle and its limits.
 - [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) — tested, best-effort, and unverified
   OS/Python/Hermes combinations.
 - [docs/MARKETPLACE-CHECKLIST.md](docs/MARKETPLACE-CHECKLIST.md) — evidence-backed readiness status;
   the checklist is the source of truth for its current PASS/UNVERIFIED totals.
 - [SECURITY.md](SECURITY.md) — supported versions, private reporting, and scope.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR expectations.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — participation rules and how to report conduct issues.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map, storage, hooks, tools, and Board API.
 - [docs/v25/plan.md](docs/v25/plan.md) — the v25 production-readiness plan and current gaps.
 
@@ -228,7 +257,7 @@ this plugin's control. Full details, retention, and deletion steps are in [PRIVA
 ```text
 packages/plugin/     Python plugin: SQLite bus, hive_* tools, hooks, policies, dashboard API, skills
 packages/desktop/    Hermes Desktop plugin: modular src/*.js -> build.mjs -> plugin.js
-scripts/             install.py, uninstall.py, check_tool_namespaces.py, audit_score.py
+scripts/             install.py, uninstall.py, rollback.py, support_bundle.py, audit/gate helpers
 docs/                architecture, Board API, v25 audit kit, support matrix, marketplace checklist
 LICENSE              MIT
 CHANGELOG.md         Versioned release notes

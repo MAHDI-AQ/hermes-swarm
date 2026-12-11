@@ -1453,7 +1453,27 @@ function SwarmSurface({ ctx }) {
     return { mountId: mountIdRef.current, mascotMotion, uiPrefs: prefs }
   }, [data])
 
-  if (!viewer || !data) return null
+  if (!viewer) return null
+
+  if (!data) {
+    // No payload yet. A resolved "no room here" answer still renders nothing (a session outside a
+    // swarm must never grow a chip), but a slow first fetch or a failing gateway now says so in the
+    // composer band with the server's own error text and a Retry — it used to render 0 bytes.
+    const resolved = query.data
+    if (isNoRoomState(resolved)) return null
+    const failed = Boolean(query.isError) || Boolean(resolved && resolved.ok === false)
+    return jsx(SwarmBandStandby, {
+      t,
+      expanded,
+      loading: !failed,
+      error: failed ? stateErrorMessage(query) : '',
+      transport: events.transport,
+      onRetry: () => {
+        if (typeof query.refetch === 'function') query.refetch()
+      },
+      onToggle
+    })
+  }
 
   return jsx(PaneContext.Provider, {
     value: paneCtxValue,

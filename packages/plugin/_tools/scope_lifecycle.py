@@ -255,6 +255,119 @@ def _all_steps_done_and_verified(conn: Any, scope_id: str) -> bool:
                 return False
     return True
 
+_CLOSE_OPEN_STATUSES = frozenset({"pending", "active", "waiting", "failed", "blocked"})
+
+
+def _close_blocking_steps(conn: Any, scope_id: str) -> list[dict[str, Any]]:
+    """Fail-safe wrapper: reporting must never break a close handler."""
+    try:
+        return _collect_close_blocking_steps(conn, scope_id)
+    except Exception as exc:
+        _t.logger.debug("close blocker collection failed for %s: %s", scope_id, exc)
+        return []
+
+
+def _collect_close_blocking_steps(conn: Any, scope_id: str) -> list[dict[str, Any]]:
+    """Name every step that keeps a close from being verified, with ids and reasons.
+
+    The bus close gates split this information across two shapes: ``scope_qa_gate`` reports
+    done/skipped writers that lack evidence or an independent PASS, while a ``failed`` or
+    still-open writer is only counted (never named) by ``scope_verification_summary``. A
+    forced close used to report a bare ``verified=false`` for the second class, so an agent
+    could not tell which step failed or why. This merges both views into one machine list.
+    """
+    blockers: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+
+    qa_fn = getattr(_t._bus, "scope_qa_gate", None)
+    if callable(qa_fn):
+        qa_kwargs: dict[str, Any] = {"include_descendants": True} if _t._BUS_CAPS.has(qa_fn, "include_descendants") else {}
+        qa_res: dict[str, Any] = {}
+        try:
+            qa_res = qa_fn(conn, scope_id, **qa_kwargs) or {}
+        except Exception as qa_exc:
+            _t.logger.debug("scope_qa_gate failed while collecting close blockers: %s", qa_exc)
+        for b in (qa_res.get("blocking_steps") if isinstance(qa_res, dict) else None) or []:
+            if not isinstance(b, dict):
+                continue
+            b_scope = str(b.get("scope_id") or scope_id)
+            b_sid = int(b.get("step_id") or 0)
+            key = (b_scope, b_sid)
+            if key in seen:
+                continue
+            seen.add(key)
+            reasons = [str(r) for r in (b.get("reasons") or []) if str(r).strip()]
+            blockers.append(
+                {
+                    "scope_id": b_scope,
+                    "step_id": b_sid,
+                    "name": str(b.get("name") or f"step-{b_sid}"),
+                    "attempt": int(b.get("attempt") or 1),
+                    "status": "skipped" if b.get("skipped_writer") else "done",
+                    "skipped_writer": bool(b.get("skipped_writer")),
+                    "reasons": reasons or ["unverified writer step"],
+                }
+            )
+
+    list_fn = getattr(_t._bus, "step_list", None)
+    rows: list[dict[str, Any]] = []
+    if callable(list_fn):
+        try:
+            rows = [dict(r) for r in (list_fn(conn, scope_id) or [])]
+        except Exception as list_exc:
+            _t.logger.debug("step_list failed while collecting close blockers: %s", list_exc)
+    for st in rows:
+        status = str(st.get("status") or "pending").strip().lower()
+        if status not in _CLOSE_OPEN_STATUSES:
+            continue
+        # Only writer lanes are verification blockers here: a coordinator/lead lane still open at
+        # close time is bookkeeping the close itself resolves, and a judge lane verifies others.
+        role_raw = str(st.get("role_profile") or "").strip().lower()
+        try:
+            prof = _t._driver.resolve_role_profile(role_raw)
+        except Exception:
+            continue
+        if _t._driver.is_coordinator_role(role_raw) or prof.can_judge or not prof.allow_write:
+            continue
+        sid_i = int(st.get("step_id") or 0)
+        key = (scope_id, sid_i)
+        if key in seen:
+            continue
+        seen.add(key)
+        attempt = max(1, int(st.get("attempt") or 1))
+        reasons: list[str] = []
+        gate_fn = getattr(_t._bus, "gate_eval", None)
+        if callable(gate_fn):
+            try:
+                ev = gate_fn(conn, scope_id, sid_i) or {}
+            except Exception:
+                ev = {}
+            if str(ev.get("reason") or "").strip():
+                reasons.append(str(ev["reason"]))
+        verdict_fn = getattr(_t._bus, "_step_latest_judge_verdict", None)
+        if callable(verdict_fn):
+            try:
+                verdict = verdict_fn(conn, scope_id, st)
+            except Exception:
+                verdict = None
+            if isinstance(verdict, tuple) and verdict and str(verdict[0]).upper() == "FAIL":
+                reasons.append(f"latest independent verdict for attempt {attempt} is FAIL")
+        if not reasons:
+            reasons.append(f"step status is {status} (non-terminal)")
+        blockers.append(
+            {
+                "scope_id": scope_id,
+                "step_id": sid_i,
+                "name": str(st.get("name") or st.get("lane_key") or f"step-{sid_i}"),
+                "attempt": attempt,
+                "status": status,
+                "skipped_writer": False,
+                "reasons": reasons,
+            }
+        )
+    return blockers
+
+
 def _settled_non_coord_targets(
     conn: Any,
     scope_id: str,
@@ -570,9 +683,10 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
                 _t.logger.warning("scope_qa_gate failed for %s: %s", scope_id, qa_exc)
             blockers = list(qa_res.get("blocking_steps") or []) if isinstance(qa_res, dict) else []
             if isinstance(qa_res, dict) and qa_res.get("ok") is False:
+                named = _close_blocking_steps(conn, scope_id) or blockers
                 labels = ", ".join(
                     f"#{b.get('step_id')} @{b.get('name')} in {b.get('scope_id')} ({'; '.join(b.get('reasons') or [])})"
-                    for b in blockers[:8]
+                    for b in named[:8]
                 )
                 return _t._fail(
                     "Independent verification required before closing: every done writer step with a delta needs "
@@ -581,7 +695,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
                     "record a PASS verdict per step before calling hive_scope(action='close').",
                     error_code="verification_gate",
                     scope_id=scope_id,
-                    blocking_steps=blockers,
+                    blocking_steps=named,
                     next="Call hive_submit(outcome='pass', target='@lane') from a verifier lane, or fix and re-run checks.",
                 )
     if not force:
@@ -600,6 +714,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
                     error_code="verification_gate",
                     scope_id=scope_id,
                     writer_steps=list(vsum.get("writer_steps") or []),
+                    blocking_steps=_close_blocking_steps(conn, scope_id),
                     next="Call hive_submit(outcome='pass', target='@lane') from a verifier lane.",
                 )
 
@@ -634,6 +749,11 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
                     and str(cs_row["status"] or "").lower() in ("pending", "active", "waiting")
                 ):
                     _t._driver._mark_step_terminal(conn, scope_id, int(cs_row["step_id"]), "done")
+
+    # Snapshot what a forced close is about to discard *before* scope_mark_closing/scope_close
+    # flip failed/open steps to 'skipped'. A forced close must name the blocking steps, not only
+    # the skipped writers that happen to carry a delta.
+    close_blockers = _close_blocking_steps(conn, scope_id)
 
     mark_fn = getattr(_t._bus, "scope_mark_closing", None)
     reopen_fn = getattr(_t._bus, "scope_reopen_from_closing", None)
@@ -957,6 +1077,12 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         out_res["skipped_writers"] = [str(w.get("name") or w.get("step_id") or "") for w in skipped_w]
         out_res["skipped_writer_steps"] = skipped_w
         out_res["verified"] = False
+    if eff_force and close_blockers:
+        # A failed (non-skipped) writer has no skipped_writers entry; without this list a forced
+        # close would answer {verified:false, forced:true} and leave the blocking step unnamed.
+        out_res["blocking_steps"] = close_blockers
+        if "blocking_step_ids" not in out_res:
+            out_res["blocking_step_ids"] = [int(b["step_id"]) for b in close_blockers if int(b.get("step_id") or 0) > 0]
     if isinstance(mark_res, dict) and mark_res.get("recovered_from_closing"):
         out_res["recovered_from_stuck_closing"] = list(mark_res.get("recovered_from_closing") or [])
     if integration:

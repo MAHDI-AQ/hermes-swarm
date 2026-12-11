@@ -89,6 +89,12 @@ config_schema:
     description: "Maximum consecutive peer-to-peer wakes before the ping-pong breaker pauses unproductive loops (0 = unlimited)."
     default: 6
     min: 0
+  profile:
+    type: string
+    label: "Team Profile"
+    description: "Default team shape and governance preset (P3 Pocket, P5 Squad, P7 Team, P9 Program, P12 Studio, P16 Crew, P24 Division, P32 Enterprise, P48 Federation, P64 Corporation, P128 Portfolio). A preset, not a role cap."
+    choices: [P3, P5, P7, P9, P12, P16, P24, P32, P48, P64, P128]
+    default: P5
   default_topology:
     type: string
     label: "Default Swarm Topology"

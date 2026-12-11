@@ -222,11 +222,45 @@ def _git_alias_entry(val: str) -> dict[str, Any] | None:
     return {"name": name, "kind": "git", "tokens": toks} if toks else None
 
 
+# A `!` alias body is a shell script the argv parser cannot follow. Only the command words
+# that are *provably* non-mutating and non-dispatching may appear in one: the git calls
+# themselves, a directory move, an environment export, and a short list of text/status
+# builtins whose only effect is stdout. Every other command word — `eval`, `exec`, a
+# subshell, `source`/`.`, a wrapper this guard does not model, or anything unknown — is
+# opaque, so it is treated as a write. Fail closed: an alias body must not become a hole.
+_ALIAS_BENIGN_BINS = frozenset(
+    {
+        "echo", "printf", "true", "false", ":", "pwd", "test", "[", "]",
+        "ls", "cat", "head", "tail", "wc", "grep", "rg", "stat", "sort", "uniq",
+        "cut", "tr", "basename", "dirname", "readlink", "realpath", "which", "whereis",
+        "date", "whoami", "id", "uname", "sleep", "exit", "set", "unset", "shift",
+        "wait", "jobs", "type", "hash", "return", "break", "continue",
+    }
+)
+# Text that runs code the tokenizer never sees — command substitution, a subshell, or
+# process substitution — is opaque even behind a benign command word (see
+# ``_alias_segment_is_opaque``).
+
+
+def _alias_segment_is_opaque(seg: str) -> bool:
+    """True when a ``!`` alias body segment can run code the static classifier cannot read."""
+    raw = str(seg or "")
+    if "<(" in raw or ">(" in raw or "$(" in raw or "`" in raw:
+        return True
+    head = raw.lstrip()
+    return head.startswith(("(", "{", "$"))
+
+
 def _alias_body_unresolved_write(body: str) -> bool:
-    """True when a ``!`` alias body writes (or runs opaque code) outside its own git calls.
+    """True when a ``!`` alias body writes, or runs anything its own git calls cannot explain.
 
     ``!git status && touch <root>/x`` hides a filesystem write next to a harmless git command;
-    only the git segments are resolvable, so any other mutating segment is unresolved.
+    only the git segments are resolvable, so any other segment is unresolved. A shell body may
+    also hide *all* of its work behind an opaque command word — ``!eval "git commit -am x"``,
+    ``!(git commit -am x)``, ``!source esc.sh`` — where no segment looks mutating on its own
+    but the body can reach any path the caller can. Those fail closed too: the only bodies
+    this returns False for are the ones built from resolved git calls plus provably inert
+    commands (see ``_ALIAS_BENIGN_BINS``).
     """
     text = str(body or "").strip()
     if not text:
@@ -263,8 +297,14 @@ def _alias_body_unresolved_write(body: str) -> bool:
             if seg_redirect:
                 return True
             continue
-        if seg_redirect or _ig._is_mutating_terminal_text(seg) or _script_dispatch_kind(seg):
-            return True
+        if base in _ALIAS_BENIGN_BINS:
+            # Inert stdout/status command: still opaque if it hides executable text.
+            if seg_redirect or _alias_segment_is_opaque(seg) or _ig._is_mutating_terminal_text(seg):
+                return True
+            continue
+        # `eval` / `exec` / `source` / `.` / a subshell / an unmodelled wrapper / any unknown
+        # command word: the body can do anything, including a commit into project_root.
+        return True
     return False
 
 
@@ -580,11 +620,20 @@ def _git_command_is_mutating(cmd: str) -> bool:
 
 
 def _git_has_unverified_sub(cmd: str) -> bool:
-    """True when *cmd* calls a git subcommand this guard does not model (a config alias)."""
+    """True when *cmd* calls a git subcommand (or shell alias body) this guard does not model.
+
+    A ``-c alias.x=!...`` body has no subcommand at all: the argv parser sees ``sub == ""``,
+    so it can neither resolve nor rule out a write hidden behind ``eval``/a subshell/an
+    unknown command word. Such a body is unverified: it stays allowed for a caller the
+    isolation guard does not block outright, but the project_root snapshot must be armed.
+    """
     if not cmd or "git" not in cmd:
         return False
     for inv in _iter_git_invocations(cmd):
         sub = str(inv.get("sub") or "").strip().lower()
+        body = str(inv.get("shell_alias") or "").strip()
+        if not sub and body and _alias_body_unresolved_write(body):
+            return True
         if sub and sub not in _GIT_KNOWN_SUBS:
             return True
     return False
@@ -937,13 +986,16 @@ def _git_isolation_violation(
     for inv in invocations:
         sub = str(inv.get("sub") or "")
         alias_body = str(inv.get("shell_alias") or "").strip()
-        if alias_body and (wt_vars or restricted) and _alias_body_unresolved_write(alias_body):
-            # A body may smuggle a direct write or opaque exec next to a harmless git call; the
-            # git parser would only see the git half.
+        if alias_body and _alias_body_unresolved_write(alias_body):
+            # A body may smuggle a direct write, an eval/subshell, or any command the argv
+            # parser cannot resolve next to a harmless git call; only the git half is visible.
+            # It cannot be checked against any path set, so it is refused for every caller —
+            # not just a worktree or path-clamped one.
+            where = f" against {project_root!r}" if str(project_root or "").strip() else ""
             return (
-                f"[swarm] `git -c alias.<name>=!{alias_body[:80]}` mixes a write or opaque command with "
-                f"its git call, which cannot be resolved against {project_root!r}. Run each command "
-                "directly, inside your assigned worktree, so it can be checked.",
+                f"[swarm] `git -c alias.<name>=!{alias_body[:80]}` runs a write or opaque command "
+                f"(eval/subshell/unknown) that cannot be resolved{where}. Run each command directly, "
+                "with literal paths, so it can be checked.",
                 claim_targets,
             )
         if not _git_sub_is_mutating(sub, list(inv.get("args") or [])):

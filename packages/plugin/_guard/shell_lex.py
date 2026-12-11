@@ -25,6 +25,78 @@ from .js_scan import (
 
 
 _SHELL_TOOLS = _rs._SHELL_TOOLS
+
+# Command-position anchors for cmd.exe built-ins and their PowerShell aliases. They are matched
+# against the quote-blanked skeleton, so a verb that only occurs as an argument is never classified:
+# `grep -rn move src`, `git log --grep copy` and `echo "rd /s /q x"` stay read-only, while
+# `rd /s /q x`, `move a b`, `sc a -v 1`, `C:/Windows/System32/attrib.exe +r x` and `cmd /c del y`
+# are classified mutating. Only the leading command word of a segment (after control operators and
+# the common launcher wrappers) counts as a verb.
+_CMD_SEG_START = r"(?:^|[;&|(){}\r\n])"
+_CMD_WRAPPER_PREFIX = (
+    r"(?:(?:sudo|doas|command|builtin|nohup|exec|env|time|nice|xargs|start|call|then|do|else)\b"
+    r"(?:\s+[A-Za-z_][A-Za-z0-9_]*=\S*)*\s+"
+    r"|(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?|bash|sh|zsh|dash|fish)\s+(?:[-/][A-Za-z][\w-]*\s+)*"
+    r")*"
+)
+_CMD_PATH_PREFIX = r"(?:[A-Za-z]:)?(?:[^\s;&|()<>]*[\\/])?"
+_CMD_VERB_SUFFIX = r"(?:\.(?:exe|com|bat|cmd))?(?![\w.-])(?=\s|$|[;&|)])"
+_WIN_CMD_MUTATING_VERB_RE = re.compile(
+    _CMD_SEG_START
+    + r"\s*"
+    + _CMD_WRAPPER_PREFIX
+    + _CMD_PATH_PREFIX
+    + r"(?:rd|ren|rename|move|copy|md|mkdir|rmdir|del|erase|rm|mv|cp|ri|mi|ci|ni|mklink|xcopy|robocopy|icacls|takeown)"
+    + _CMD_VERB_SUFFIX,
+    re.IGNORECASE,
+)
+# `attrib` alone only lists attributes; only an attribute-change flag (+/-rsh...) mutates.
+_WIN_ATTRIB_MUTATION_RE = re.compile(
+    _CMD_SEG_START
+    + r"\s*"
+    + _CMD_WRAPPER_PREFIX
+    + _CMD_PATH_PREFIX
+    + r"attrib(?:\.exe)?(?![\w.-])[^\r\n;&|]*?[+-][A-Za-z]",
+    re.IGNORECASE,
+)
+# `sc` is Set-Content in PowerShell and the service controller in cmd: read-only queries stay
+# read-only, everything else (create/config/start/stop/delete) mutates system state.
+_SC_READONLY_SUBCOMMANDS = (
+    r"(?:query|qc|qdescription|qfix|enumdepend|getdisplayname|getkeyname|describe|sdshow|showsid|interrogate)"
+)
+_WIN_SC_MUTATION_RE = re.compile(
+    _CMD_SEG_START
+    + r"\s*"
+    + _CMD_WRAPPER_PREFIX
+    + _CMD_PATH_PREFIX
+    + r"sc(?:\.exe)?(?![\w.-])\s+(?!"
+    + _SC_READONLY_SUBCOMMANDS
+    + r"(?![\w.-]))\S",
+    re.IGNORECASE,
+)
+# Inline interpreter dispatch (`bash -c '…'`, `cmd /c "…"`, `powershell -Command "…"`): the payload
+# is blanked out of the skeleton, so it is recursively classified on its own.
+_INLINE_SHELL_DISPATCH_RE = re.compile(
+    r"(?:^|[;&|()])\s*"
+    r"(?:cmd(?:\.exe)?\s+/[ck]|(?:powershell|pwsh)(?:\.exe)?\s+(?:[-/][A-Za-z][\w-]*\s+)*-(?:c|command|e|ec|encodedcommand)\b"
+    r"|(?:bash|sh|zsh|dash|fish)\s+(?:[-/][A-Za-z][\w-]*\s+)*-[ce]\b)",
+    re.IGNORECASE,
+)
+# Verbs whose non-flag operands name the paths they act on (used to extract absolute targets).
+_PATH_OPERAND_VERBS = frozenset(
+    {
+        "rm", "del", "erase", "rmdir", "rd", "mkdir", "md", "mv", "move", "cp", "copy", "ren",
+        "rename", "touch", "truncate", "chmod", "chown", "attrib", "icacls", "takeown", "mklink",
+        "xcopy", "robocopy", "tee", "ri", "mi", "ci", "ni", "sc",
+    }
+)
+# Verbs that only exist as cmd.exe/PowerShell built-ins: their `/x` tokens are flags, not POSIX paths.
+_WIN_ONLY_PATH_VERBS = frozenset(
+    {
+        "del", "erase", "rmdir", "rd", "md", "move", "copy", "ren", "rename", "attrib", "icacls",
+        "takeown", "mklink", "xcopy", "robocopy", "ri", "mi", "ci", "ni", "sc",
+    }
+)
 _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[\s;|&(])sed\s+-i(?:\b|\s|$)", re.IGNORECASE),
     re.compile(r"(?:^|[\s;|&(])(?:rm|del|erase|rmdir|mkdir|mv|cp|tee|touch|chmod|chown|truncate|dd)\b(?:\s|$)", re.IGNORECASE),
@@ -34,6 +106,9 @@ _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:Set-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Add-Content|Clear-Content)\b",
         re.IGNORECASE,
     ),
+    _WIN_CMD_MUTATING_VERB_RE,
+    _WIN_ATTRIB_MUTATION_RE,
+    _WIN_SC_MUTATION_RE,
 )
 _PS_ENCODED_CMD_RE = re.compile(
     r"(?:^|[\s;|&(/\\])(?:powershell|pwsh)(?:\.exe)?\s+(?:[^\r\n]*?\s)?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+(['\"]?)([A-Za-z0-9+/=]{8,})\1",
@@ -767,7 +842,7 @@ def _is_piped_or_heredoc_interp_mutating(cmd: str, analyzed: Mapping[str, Any]) 
     return False
 
 
-def _is_mutating_terminal_text(cmd: str) -> bool:
+def _is_mutating_terminal_text(cmd: str, *, _depth: int = 0) -> bool:
     if not cmd:
         return False
     analyzed = _analyze_shell(cmd)
@@ -778,11 +853,15 @@ def _is_mutating_terminal_text(cmd: str) -> bool:
         return True
     if any(pat.search(skel) for pat in _MUTATING_SHELL_PATTERNS):
         return True
+    inline_chunks = [*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]]
+    if _depth < 3 and inline_chunks and _INLINE_SHELL_DISPATCH_RE.search(skel):
+        # `bash -c '…'` / `cmd /c "…"` / `powershell -Command "…"` hide the payload in quotes.
+        if any(_is_mutating_terminal_text(chunk, _depth=_depth + 1) for chunk in inline_chunks if str(chunk or "").strip()):
+            return True
     if _has_mutating_measurement_flag(cmd):
         return True
     if _is_piped_or_heredoc_interp_mutating(cmd, analyzed):
         return True
-    inline_chunks = [*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]]
     inline_blob = "\n".join([*inline_chunks, skel])
     if _PYTHON_INLINE_RE.search(skel):
         if _PY_WRITE_OPEN_RE.search(inline_blob):
@@ -886,6 +965,46 @@ def _extract_shell_cd(cmd: str, *, base_cwd: str = "", project_root: str = "", s
     return str(cur) if (saw_cd and cur is not None) else ""
 
 
+def _shell_mutating_abs_operands(seg: str) -> list[str]:
+    """Absolute path operands of a mutating shell verb in *seg*.
+
+    Relative operands are governed by the cwd containment check and are deliberately not returned:
+    only a path that is absolute in the command text can name a location outside the caller's lane
+    while the command itself runs from inside it. Known launcher wrappers (``sudo``, ``cmd /c``,
+    ``powershell -Command``) are skipped so the verb is resolved, never a flag or an argument.
+    """
+    toks = _tokenize_shell_segment(str(seg or ""))
+    if not toks:
+        return []
+    idx = 0
+    while idx < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[idx]):
+        idx += 1
+    while idx < len(toks) and toks[idx].lower() in ("sudo", "doas", "command", "builtin", "nohup", "exec", "env", "time", "nice"):
+        idx += 1
+    if idx < len(toks):
+        head = re.sub(r"\.(?:exe|com|bat|cmd)$", "", toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower())
+        if head in ("cmd", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "fish"):
+            idx += 1
+            while idx < len(toks) and toks[idx][:1] in ("-", "/"):
+                idx += 1
+    if idx >= len(toks):
+        return []
+    verb = re.sub(r"\.(?:exe|com|bat|cmd)$", "", toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower())
+    if verb not in _PATH_OPERAND_VERBS:
+        return []
+    win_flags = verb in _WIN_ONLY_PATH_VERBS
+    out: list[str] = []
+    for tok in toks[idx + 1 :]:
+        if not tok or tok[:1] in ("-", "+", "%"):
+            continue
+        # `/f`, `/q`, `/s`, `/mir`, `/grant` are cmd/robocopy/icacls flags, not `/abs` paths.
+        if re.fullmatch(r"/[A-Za-z][\w-]*" if win_flags else r"/[A-Za-z]", tok):
+            continue
+        if re.match(r"^[A-Za-z]:[\\/]", tok) or tok.startswith(("/", "\\\\", "~")):
+            out.append(tok)
+    return out
+
+
 def _terminal_target_paths(args: Any, *, scratch_dir: str = "") -> list[str]:
     cmd = _terminal_command(args)
     if not cmd:
@@ -893,6 +1012,8 @@ def _terminal_target_paths(args: Any, *, scratch_dir: str = "") -> list[str]:
     analyzed = _analyze_shell(cmd)
     var_map = _extract_shell_vars(cmd)
     raw_targets = list(analyzed["targets"])
+    for seg in _split_shell_segments_outside_quotes(cmd) or ():
+        raw_targets.extend(_shell_mutating_abs_operands(seg))
     targets = [_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in raw_targets]
     if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
         for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):

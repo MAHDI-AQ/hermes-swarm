@@ -437,6 +437,140 @@ def _hermes_tools_roots(hh_vars: tuple[Path, ...]) -> tuple[Path, ...]:
     return tuple(out)
 
 
+_PRIMARY_GATES_MOD: Any = None
+
+
+def _primary_gates_module() -> Any:
+    """Lazily import ``primary_gates`` (it imports this module at load time)."""
+    global _PRIMARY_GATES_MOD
+    if _PRIMARY_GATES_MOD is None:
+        _PRIMARY_GATES_MOD = _import_plugin_module(__package__, "primary_gates")
+    return _PRIMARY_GATES_MOD
+
+
+def _reparse_resolved_paths(
+    target: str,
+    *,
+    base_cwd: str = "",
+    project_root: str = "",
+    target_cwd: str = "",
+) -> list[Path]:
+    """Reparse-resolved absolute candidates for *target* (junction/symlink ancestors followed).
+
+    Returns ``[]`` for structurally unsafe spellings (empty, wildcards, NTFS ADS/trailing junk) and
+    for any path carrying a lexical ``..`` component: parent traversal is deliberately *not*
+    relaxed here, so an escape stays an escape.
+    """
+    raw_target = str(target or "")
+    if not raw_target.strip():
+        return []
+    # Structural spellings (ADS, trailing dot/space) are rejected on the *raw* text: normalisation
+    # strips them, and the strict gate refuses them, so the reparse relaxation must not rescue them.
+    if _path_utils.has_ntfs_ads_or_trailing_junk(raw_target):
+        return []
+    clean = _from_msys_drive_path(_expand_home_and_env(_normalize_uri_or_path_str(target), _hermes_home_dir()))
+    if not clean or any(ch in clean for ch in "*?["):
+        return []
+    if _path_utils.has_ntfs_ads_or_trailing_junk(clean):
+        return []
+    p = Path(clean)
+    if ".." in p.parts:
+        return []
+    raws: list[Path] = []
+    if p.is_absolute():
+        raws.append(p)
+    else:
+        for anchor in dict.fromkeys(a for a in (target_cwd, base_cwd, project_root) if str(a or "").strip()):
+            raws.append(Path(_from_msys_drive_path(str(anchor).strip())) / p)
+    out: list[Path] = []
+    for raw in raws:
+        try:
+            real = Path(os.path.realpath(str(raw)))
+        except (OSError, ValueError):
+            continue
+        if real not in out:
+            out.append(real)
+    return out
+
+
+def _reparse_contained_in_dirs(
+    target: str,
+    dirs: list[Path] | tuple[Path, ...],
+    *,
+    base_cwd: str = "",
+    project_root: str = "",
+    target_cwd: str = "",
+) -> bool:
+    """True when *target*, with its reparse ancestors resolved, is inside one of *dirs*.
+
+    A junction/symlink ancestor is not a containment failure by itself: what matters is where the
+    resolved path actually lands. A lane worktree that is itself an NTFS junction (or lives under a
+    redirected parent) therefore resolves as inside its own worktree (OS-01), while a junction that
+    points outside the allowed dirs still resolves outside and is refused.
+    """
+    if not dirs:
+        return False
+    resolved_dirs: list[Path] = []
+    for d in dirs:
+        try:
+            real_dir = Path(os.path.realpath(str(d)))
+        except (OSError, ValueError):
+            continue
+        if real_dir not in resolved_dirs:
+            resolved_dirs.append(real_dir)
+    if not resolved_dirs:
+        return False
+    for cand in _reparse_resolved_paths(target, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd):
+        if any(_path_utils.is_within_root(cand, rd, resolve_symlinks=True) for rd in resolved_dirs):
+            return True
+    return False
+
+
+def _is_target_in_dirs(
+    target: str,
+    dirs: list[Path] | tuple[Path, ...],
+    *,
+    base_cwd: str = "",
+    project_root: str = "",
+    target_cwd: str = "",
+    allow_safe_tmp: bool = False,
+    worktree_root: str = "",
+) -> bool:
+    """Worktree/scratch containment used by the confinement gates, reparse-tolerant.
+
+    The strict pass (``primary_gates._is_target_in_dirs``) refuses every target that has a symlink
+    or NTFS reparse-point ancestor before it ever compares resolved variants; a lane worktree that
+    is genuinely junctioned is therefore uneditable (OS-01). This wrapper keeps the strict checks
+    first (ADS, wildcards, internal-store writes, safe tmp, reparse escape via ``.venv``/
+    ``node_modules`` exemptions) and only when they refuse *because of* a reparse ancestor retries
+    containment on the reparse-resolved path. ``intent_guard`` resolves this name here rather than
+    in ``primary_gates`` because ``storage_paths`` precedes it in ``GUARD_SUBMODULES``.
+    """
+    try:
+        if _primary_gates_module()._is_target_in_dirs(
+            target,
+            dirs,
+            base_cwd=base_cwd,
+            project_root=project_root,
+            target_cwd=target_cwd,
+            allow_safe_tmp=allow_safe_tmp,
+            worktree_root=worktree_root,
+        ):
+            return True
+    except Exception:
+        pass
+    try:
+        return _reparse_contained_in_dirs(
+            target,
+            dirs,
+            base_cwd=base_cwd,
+            project_root=project_root,
+            target_cwd=target_cwd,
+        )
+    except Exception:
+        return False
+
+
 def _strip_hermes_tools_subpaths(
     text: str,
     hh_vars: tuple[Path, ...],

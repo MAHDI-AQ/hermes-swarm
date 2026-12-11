@@ -90,6 +90,12 @@ const LANE_MS = 10000
 const LANE_LIVE_MS = 12000
 const SETTLED_HOLD_S = 2.5
 const FEED_LIMIT = 100
+/** Hard ceiling for merged transcript items, enforced on live merges AND older pages. */
+const TRANSCRIPT_MAX_ITEMS = 1200
+/** Bounded member window: never mount more than this many member cells at once. */
+const MEMBERS_WINDOW = 120
+/** Board API contract this bundle was built against (`state.v`, board_state.API_VERSION). */
+const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
@@ -115,6 +121,82 @@ const resolvePluginVersion = data => {
   const fromData = data && (data.plugin_version || data.version)
   if (typeof fromData === 'string' && fromData.trim()) return fromData.trim()
   return _livePluginVersion || PLUGIN_VERSION_FALLBACK
+}
+
+/**
+ * Active live channel, mirrored into a store so chrome far from `useSwarmEvents`
+ * (Band, panel Head) can label "ws" / "sse" / "poll" without prop drilling.
+ * Declared next to `$swarmStatus` (below `createMiniStore`).
+ */
+const normalizeTransport = raw => {
+  const s = String(raw || '').toLowerCase().trim()
+  return s === 'ws' || s === 'sse' ? s : 'poll'
+}
+
+/** `state.v` — the Board API contract version the gateway answered with (0 when unversioned). */
+const resolveStateApiVersion = data => {
+  if (!data || typeof data !== 'object') return 0
+  const raw = data.v !== undefined && data.v !== null ? data.v : data.api_version
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+/** Non-null when the gateway's state contract disagrees with this bundle's. */
+const stateVersionSkew = data => {
+  if (!data || typeof data !== 'object' || data.ok !== true) return null
+  const api = resolveStateApiVersion(data)
+  if (!api || api === STATE_API_VERSION) return null
+  return { api, expected: STATE_API_VERSION, newer: api > STATE_API_VERSION }
+}
+
+/** `true` for an ok payload that never announced `v` (legacy gateway) — soft, not a hard skew. */
+const isUnversionedState = data =>
+  Boolean(data && typeof data === 'object' && data.ok === true && !resolveStateApiVersion(data))
+
+/** ok:true but structurally hollow (no roster/counts/status/overview) — degraded, not empty. */
+const isSkeletalState = data => {
+  if (!data || typeof data !== 'object' || data.ok !== true) return false
+  return (
+    !Array.isArray(data.members) &&
+    !data.counts &&
+    !data.tree_counts &&
+    !data.status &&
+    !data.overview
+  )
+}
+
+/** Non-null when the gateway's plugin version disagrees with the bundled one. */
+const pluginVersionSkew = data => {
+  const announced = String((data && data.plugin_version) || '').trim()
+  const bundled = String(PLUGIN_VERSION_FALLBACK || '').trim()
+  if (!announced || !bundled || bundled === PLUGIN_VERSION_FALLBACK) return null
+  if (announced === bundled) return null
+  return { announced, bundled }
+}
+
+/** A resolved `{ok:false}` payload that means "this session has no swarm room". */
+const isNoRoomState = data => {
+  if (!data || typeof data !== 'object' || data.ok !== false) return false
+  const msg = String(data.error || data.message || '').toLowerCase()
+  if (!msg) return true
+  return /no\s+(swarm\s+)?room|room\s+not\s+found|not\s+found|no\s+active\s+swarm|not\s+in\s+a\s+swarm|no\s+swarm/.test(msg)
+}
+
+/** Human-readable failure text from a query, whatever shape the SDK/route used. */
+const stateErrorMessage = query => {
+  const q = query || {}
+  const d = q.data && typeof q.data === 'object' ? q.data : null
+  const direct = d && typeof d.error === 'string' ? d.error.trim() : ''
+  const err = q.error
+  const fromErr =
+    typeof err === 'string'
+      ? err.trim()
+      : err && typeof err.message === 'string'
+        ? err.message.trim()
+        : err && typeof err.error === 'string'
+          ? err.error.trim()
+          : ''
+  return (direct || fromErr).slice(0, 240)
 }
 
 const TABS = ['overview', 'board', 'members', 'files', 'graph']
@@ -147,6 +229,7 @@ const $liveStreams = createMiniStore({})
 const $liveActivities = createMiniStore({})
 const $swarmStatus = createMiniStore({})
 const $statusBarSummary = createMiniStore({})
+const $transport = createMiniStore('poll')
 const PaneContext = createContext({ mountId: 'default', mascotMotion: 'smooth', uiPrefs: {} })
 const _mountedPanes = new Set()
 let _lastActivePaneId = ''
@@ -1018,11 +1101,11 @@ const setLiveStreamSnapshot = (sessionId, snap, msgTs = 0) => {
   $liveStreams.set(pruneMapObj({ ...cur, [sid]: merged }, getLiveStreamCap()))
 }
 
-const mergeTranscriptData = (
+export const mergeTranscriptData = (
   prev,
   next,
   fallbackKey = '',
-  { maxItems = 1200, isOlderPage = false, isIncremental = false } = {}
+  { maxItems = TRANSCRIPT_MAX_ITEMS, isOlderPage = false, isIncremental = false } = {}
 ) => {
   if (!next || typeof next !== 'object') return prev
   if (next.ok === false) return next
@@ -1033,7 +1116,14 @@ const mergeTranscriptData = (
   for (const it of prevItems) if (it && it.id != null) byId.set(Number(it.id), it)
   for (const it of nextItems) if (it && it.id != null) byId.set(Number(it.id), it)
   const mergedItems = byId.size ? [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id)) : nextItems
-  const capped = !isOlderPage && mergedItems.length > maxItems ? mergedItems.slice(-maxItems) : mergedItems
+  // Hard ceiling for BOTH directions: live merges keep the newest window, older pages keep the
+  // oldest window the reader just paged into. Neither may grow the lane past `maxItems`.
+  const overCap = mergedItems.length > maxItems
+  const capped = overCap
+    ? isOlderPage
+      ? mergedItems.slice(0, maxItems)
+      : mergedItems.slice(-maxItems)
+    : mergedItems
   const maxItemId = capped.length ? Number(capped[capped.length - 1].id) || 0 : 0
   const minItemId = capped.length ? Number(capped[0].id) || 0 : 0
   const head = Math.max(Number((prev && prev.head) || 0), Number(next.head || 0), maxItemId)
@@ -7734,6 +7824,13 @@ const FootMetric = AbsorbMetric
 function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSessionId = '', mountId = '', rootSwarmId = '', scopeIds = null, onPushPatch = null, onLaneDelta = null, onScopeReopened = null } = {}) {
   const [live, setLive] = useState(false)
   const [transport, setTransport] = useState('poll')
+  // Every channel transition goes through here so the shared $transport store (Band/Head badges)
+  // can never drift from this hook's local state.
+  const markTransport = mode => {
+    const next = normalizeTransport(mode)
+    setTransport(next)
+    if ($transport.get() !== next) $transport.set(next)
+  }
   const onHintRef = useRef(onHint)
   const onPatchRef = useRef(onPushPatch)
   const onLaneRef = useRef(onLaneDelta)
@@ -7748,7 +7845,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
   useEffect(() => {
     if (!alive || !viewer || !ctx?.rest) {
       setLive(false)
-      setTransport('poll')
+      markTransport('poll')
       return undefined
     }
     let closed = false
@@ -7787,6 +7884,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
 
     const startHttpPollFallback = () => {
       if (closed || fallbackPollTimer || wsFrameSeen) return
+      markTransport('poll')
       if (onHintRef.current) onHintRef.current(null)
       fallbackPollTimer = setInterval(() => {
         if (!closed && !wsFrameSeen && onHintRef.current) onHintRef.current(null)
@@ -7834,13 +7932,13 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
             }
           }
           setLive(true)
-          setTransport('sse')
+          markTransport('sse')
           if (onHintRef.current) onHintRef.current(parsed)
         }
         stream.onopen = () => {
           if (!closed && !wsFrameSeen) {
             setLive(true)
-            setTransport('sse')
+            markTransport('sse')
           }
         }
         stream.onmessage = bump
@@ -7849,7 +7947,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
           closeStreamOnly()
           if (!closed && !wsFrameSeen) {
             setLive(false)
-            setTransport('poll')
+            markTransport('poll')
             startHttpPollFallback()
           }
         }
@@ -7857,7 +7955,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
         closeStreamOnly()
         if (!wsFrameSeen) {
           setLive(false)
-          setTransport('poll')
+          markTransport('poll')
           startHttpPollFallback()
         }
       }
@@ -7932,7 +8030,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
           wsOpened = true
           wsFrameSeen = true
           closeFallbackSse()
-          setTransport('ws')
+          markTransport('ws')
 
           if (msg.type === 'ready') {
             roomReady = msg.ok !== false
@@ -8135,6 +8233,9 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
 // ── the band (collapsed composer strip) ────────────────────────────────────
 
 function Band({ t, data, telemetry, expanded, onToggle, offline }) {
+  const transportMode = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
+  const channel = transportMode
+  const skew = stateVersionSkew(data)
   const counts = data.tree_counts || data.counts || {}
   const active = Number(counts.active) || 0
   const total = Number(counts.members) || 0
@@ -8172,6 +8273,16 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
           'aria-hidden': 'true'
         },
         'dot'
+      ),
+      jsx(
+        'span',
+        {
+          className: cn('hsw-band-transport', `is-${channel}`),
+          'data-transport': channel,
+          title: t(`transport.${channel}Title`),
+          children: t(`transport.${channel}`)
+        },
+        'transport'
       ),
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'title'),
       jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
@@ -8342,13 +8453,139 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
           )
         : null,
       offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }, 'offline') : null,
+      skew
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-band-skew',
+              'data-version-skew': String(skew.api),
+              title: t('notice.versionBandTitle', `v${skew.api}`, `v${skew.expected}`),
+              children: t('notice.versionPill', `v${skew.api}`, `v${skew.expected}`)
+            },
+            'skew'
+          )
+        : null,
       jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' }, 'caret')
     ]
   })
 }
 
-// ── panel chrome & scope selector ──────────────────────────────────────────
+/**
+ * Always-visible first-load surface. When `/state` has no payload yet the cockpit used to render
+ * 0 bytes: a slow gateway looked identical to a broken one and a 503 gave the user nothing to act
+ * on. This keeps a one-line chip in the composer band with the real error text and a Retry.
+ */
+function SwarmBandStandby({ t, expanded = false, loading = false, error = '', transport = 'poll', onRetry = null, onToggle = null }) {
+  // A session outside any swarm resolves /state in one round-trip; never flash a chip for that.
+  // SSR renders the loading chip straight away (no timers), the live client waits ~900ms.
+  const [delayed, setDelayed] = useState(() => typeof window === 'undefined')
+  useEffect(() => {
+    if (!loading) {
+      setDelayed(true)
+      return undefined
+    }
+    if (delayed) return undefined
+    const timer = setTimeout(() => setDelayed(true), 900)
+    return () => clearTimeout(timer)
+  }, [loading, delayed])
+  const detail = String(error || '').trim()
+  const failed = !loading
+  if (loading && !delayed) return null
+  return jsx('div', {
+    className: 'hsw-root hsw-root--standby',
+    'data-hsw-standby': failed ? 'error' : 'loading',
+    children: jsxs('div', {
+      className: cn('hsw-band-state', failed ? 'is-error' : 'is-loading'),
+      role: 'status',
+      'aria-live': 'polite',
+      children: [
+        jsx(StatusDot, { tone: failed ? 'warn' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }, 'dot'),
+        jsx(
+          'span',
+          {
+            className: cn('hsw-band-state-mode', `is-${transport}`),
+            'data-transport': transport,
+            title: t(`transport.${transport}Title`),
+            children: t(`transport.${transport}`)
+          },
+          'mode'
+        ),
+        jsx(
+          'span',
+          { className: 'hsw-band-state-title', children: failed ? t('band.loadErrorTitle') : t('band.connecting') },
+          'title'
+        ),
+        failed && detail
+          ? jsx('span', { className: 'hsw-band-state-msg hsw-mono', title: detail, children: detail }, 'msg')
+          : null,
+        !failed
+          ? jsx('span', { className: 'hsw-band-state-hint', children: t('band.connectingHint') }, 'hint')
+          : null,
+        jsx('span', { className: 'hsw-spacer' }, 'sp'),
+        failed && onRetry
+          ? jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-band-retry',
+                'data-band-retry': '1',
+                onClick: event => {
+                  if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                  onRetry()
+                },
+                children: t('band.retry')
+              },
+              'retry'
+            )
+          : null,
+        !failed && onToggle
+          ? jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-band-retry is-quiet',
+                'data-band-toggle': '1',
+                onClick: event => {
+                  if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                  onToggle()
+                },
+                children: t(expanded ? 'panel.close' : 'band.open')
+              },
+              'toggle'
+            )
+          : null
+      ]
+    })
+  })
+}
 
+/**
+ * Persistent, non-blocking contract banner: shows when the gateway's Board API version (or plugin
+ * version) disagrees with this bundle. Read-only tabs keep working underneath.
+ */
+function VersionBanner({ t, data }) {
+  const skew = stateVersionSkew(data)
+  const pSkew = pluginVersionSkew(data)
+  const partial = !skew && isUnversionedState(data) && isSkeletalState(data)
+  if (!skew && !pSkew && !partial) return null
+  const lines = []
+  if (skew) lines.push(t('notice.apiLine', `v${skew.api}`, `v${skew.expected}`))
+  if (pSkew) lines.push(t('notice.pluginLine', pSkew.announced, pSkew.bundled))
+  if (partial) lines.push(t('notice.partialLine'))
+  return jsxs('div', {
+    className: cn('hsw-version-banner', skew && 'is-newer', partial && 'is-partial'),
+    role: 'status',
+    'data-version-skew': skew ? String(skew.api) : '0',
+    'data-version-expected': String(STATE_API_VERSION),
+    children: [
+      jsx('span', { className: 'hsw-version-k', children: t('notice.versionTitle') }, 'k'),
+      jsx('span', { className: 'hsw-version-body', children: lines.join(' · ') }, 'body'),
+      jsx('span', { className: 'hsw-version-fix', children: t('notice.versionFix') }, 'fix')
+    ]
+  })
+}
+
+// ── panel chrome & scope selector ──────────────────────────────────────────
 const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null }) {
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
@@ -8361,8 +8598,10 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   const goalTitle = overview.goal_title || splitGoalFallback(overview.goal).title
   const panelHeading = goalTitle || `${t('panel.title')} ${swarmInfo.short || ''}`.trim()
   const activeMembers = Number(headerCounts.active) || 0
+  const capacity = capacityModel(data)
   const fxMode = useFxMode()
   const isLite = fxMode === 'lite'
+  const transport = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
 
   const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
   const membersCnt = Number(counts.members) || (data.members || []).length || 0
@@ -8397,6 +8636,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               ? jsx('span', { className: 'hsw-head-scope', children: activeScope.label }, 'scope')
               : null,
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            jsx(CapacityProfileBadge, { t, capacity }, 'cap'),
             jsxs(
               'span',
               {
@@ -8417,6 +8657,16 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                 ]
               },
               'live'
+            ),
+            jsx(
+              'span',
+              {
+                className: cn('hsw-transport-pill', `is-${transport}`),
+                'data-transport': transport,
+                title: t(`transport.${transport}Title`),
+                children: t(`transport.${transport}`)
+              },
+              'transport'
             ),
             onOpenPalette
               ? jsxs(
@@ -8478,6 +8728,8 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
         },
         'top'
       ),
+      jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
+      jsx(VersionBanner, { t, data }, 'version'),
       jsx(
         'div',
         {
@@ -12037,6 +12289,131 @@ const Overview = memo(function Overview({
   })
 })
 
+// ── capacity strip (host-reported capacity, plan V25.8) ────────────────────
+//
+// The board payload carries a `capacity` object owned by the host: profile
+// label, admission ceiling, decode width, context limit, latency class and
+// queue wait. The cockpit only displays it, never invents host values, and
+// renders nothing at all while capacity is unconfigured.
+
+const capacityCount = value => {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+}
+
+const capacityTokens = value => {
+  const n = capacityCount(value)
+  if (!n) return ''
+  if (n >= 1000000) return `${Math.round(n / 100000) / 10}M`
+  if (n >= 1000) return `${Math.round(n / 100) / 10}k`
+  return String(n)
+}
+
+const capacityDuration = value => {
+  if (value === null || value === undefined || value === '') return ''
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return ''
+  if (n < 1) return `${Math.round(n * 1000)}ms`
+  return `${Math.round(n * 10) / 10}s`
+}
+
+function capacityModel(data) {
+  const cap = data && typeof data === 'object' ? data.capacity : null
+  if (!cap || typeof cap !== 'object') return null
+  if (cap.configured === false || cap.configured === null || cap.configured === undefined) return null
+  const latency = String(cap.latency_class || '').trim().toLowerCase()
+  return {
+    configured: true,
+    profile: String(cap.profile || '').trim(),
+    active: capacityCount(cap.active),
+    activeSessions: capacityCount(cap.active_sessions),
+    queued: capacityCount(cap.queued),
+    parked: capacityCount(cap.parked),
+    decodeSlots: capacityCount(cap.decode_slots),
+    contextLimit: capacityCount(cap.context_limit),
+    tpsClass: String(cap.tps_class || '').trim(),
+    latency,
+    degraded: latency === 'degraded',
+    waitP95: Number(cap.wait_p95) > 0 ? Number(cap.wait_p95) : 0
+  }
+}
+
+function CapacityProfileBadge({ t, capacity }) {
+  if (!capacity || !capacity.profile) return null
+  return jsxs(
+    'span',
+    {
+      className: 'hsw-cap-profile',
+      'data-cap-profile': capacity.profile,
+      title: t('capacity.profileTitle', capacity.profile),
+      children: [
+        jsx('span', { className: 'hsw-cap-profile-k', children: t('capacity.profile') }, 'k'),
+        jsx('span', { className: 'hsw-cap-profile-v', children: capacity.profile }, 'v')
+      ]
+    },
+    'cap-profile'
+  )
+}
+
+function CapacityStrip({ t, capacity }) {
+  if (!capacity) return null
+  const item = (field, label, value, title, tone) =>
+    jsxs(
+      'span',
+      {
+        className: cn('hsw-cap-item', tone === 'warn' && 'is-degraded'),
+        'data-cap-field': field,
+        title: title || '',
+        children: [
+          jsx('span', { className: 'hsw-cap-k', children: label }, 'k'),
+          jsx('span', { className: cn('hsw-cap-v', !value && 'is-missing'), children: value || '—' }, 'v')
+        ]
+      },
+      field
+    )
+  const activeValue = capacity.activeSessions > 0 ? `${capacity.active}/${capacity.activeSessions}` : String(capacity.active)
+  return jsxs(
+    'div',
+    {
+      className: 'hsw-cap-strip',
+      'data-capacity-state': 'configured',
+      'aria-label': t('capacity.label'),
+      children: [
+        jsxs(
+          'span',
+          {
+            className: 'hsw-cap-item hsw-cap-state',
+            'data-cap-field': 'state',
+            children: [
+              jsx('span', { className: 'hsw-cap-dot', 'aria-hidden': 'true' }, 'dot'),
+              jsx('span', { className: 'hsw-cap-v', children: t('capacity.configured') }, 'v')
+            ]
+          },
+          'state'
+        ),
+        item('active', t('capacity.active'), activeValue, t('capacity.activeTitle')),
+        item('queued', t('capacity.queued'), String(capacity.queued), t('capacity.queuedTitle')),
+        item('parked', t('capacity.parked'), String(capacity.parked), t('capacity.parkedTitle')),
+        item(
+          'decode_slots',
+          t('capacity.decode'),
+          capacity.decodeSlots > 0 ? String(capacity.decodeSlots) : '',
+          t('capacity.decodeTitle')
+        ),
+        item('context_limit', t('capacity.context'), capacityTokens(capacity.contextLimit), t('capacity.contextTitle')),
+        item(
+          'latency_class',
+          t('capacity.latency'),
+          capacity.latency,
+          t('capacity.latencyTitle'),
+          capacity.degraded ? 'warn' : ''
+        ),
+        item('wait_p95', t('capacity.waitP95'), capacityDuration(capacity.waitP95), t('capacity.waitP95Title'))
+      ]
+    },
+    'capacity'
+  )
+}
 // ── board (replaces Inbox; zero native <select>, markdown, full names) ──────
 
 const KIND_FILTERS = [
@@ -15464,6 +15841,9 @@ const Members = memo(function Members({
   const [cursorSession, setCursorSession] = useState(null)
   const [retiredOpen, setRetiredOpen] = useState(null)
   const [isWide, setIsWide] = useState(false)
+  // Bounded window: a 1000-member pod used to mount 1000 cards (~31MB / ~1.1s of markup).
+  // The grid now mounts at most MEMBERS_WINDOW cells and grows only on explicit "Show more".
+  const [windowCap, setWindowCap] = useState(MEMBERS_WINDOW)
   const membersRootRef = useRef(null)
   const searchWrapRef = useRef(null)
   const membersClosed = Boolean((data.status || {}).closed)
@@ -15540,13 +15920,63 @@ const Members = memo(function Members({
     if (triageFilter !== 'all') return []
     return searchMatched.filter(m => isSettledMember(m))
   }, [searchMatched, triageFilter])
+
+  // Reset the window whenever the roster view changes, so a filter switch never hides rows silently.
+  useEffect(() => {
+    setWindowCap(MEMBERS_WINDOW)
+  }, [scopeId, query, triageFilter, workstreamFilter, densityPref])
+
+  const visibleTeam = useMemo(
+    () => (teamRows.length > windowCap ? teamRows.slice(0, windowCap) : teamRows),
+    [teamRows, windowCap]
+  )
+  const visibleRetired = useMemo(
+    () => (retiredRows.length > windowCap ? retiredRows.slice(0, windowCap) : retiredRows),
+    [retiredRows, windowCap]
+  )
+  const hiddenTeam = teamRows.length - visibleTeam.length
+  const hiddenRetired = retiredRows.length - visibleRetired.length
+  // Pod headers must keep reporting the true group size, even when the window truncates the grid.
+  const podTotals = useMemo(() => {
+    const totals = new Map()
+    for (const m of teamRows) {
+      const key = String(m.pod_label || m.workstream_id || m.parent_scope_id || '').trim() || '__default__'
+      totals.set(key, (totals.get(key) || 0) + 1)
+    }
+    return totals
+  }, [teamRows])
+  const renderWindowMore = (hidden, total, key) =>
+    hidden > 0
+      ? jsxs(
+          'div',
+          {
+            className: 'hsw-window-more',
+            'data-window-more': '1',
+            'data-window-hidden': String(hidden),
+            children: [
+              jsx('span', { className: 'hsw-dim hsw-mono', children: t('members.windowed', total - hidden, total) }, 'lbl'),
+              jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-window-more-btn',
+                  onClick: () => setWindowCap(cap => cap + MEMBERS_WINDOW),
+                  children: t('members.showMore', Math.min(MEMBERS_WINDOW, hidden))
+                },
+                'btn'
+              )
+            ]
+          },
+          key
+        )
+      : null
   const denseMode = teamRows.length > 8
   const activeDensityPref = densityPref || defaultDensity || 'auto'
   const effectiveDensity = resolveAdaptiveDensity(activeDensityPref, teamRows.length)
   const podGroups = useMemo(() => {
     if (effectiveDensity !== 'matrix') return []
     const byPod = new Map()
-    for (const m of teamRows) {
+    for (const m of visibleTeam) {
       const podKey = String(m.pod_label || m.workstream_id || m.parent_scope_id || '').trim() || '__default__'
       let entry = byPod.get(podKey)
       if (!entry) {
@@ -15563,7 +15993,7 @@ const Members = memo(function Members({
       entry.members.push(m)
     }
     return [...byPod.values()]
-  }, [effectiveDensity, teamRows, wsIndex, t])
+  }, [effectiveDensity, visibleTeam, wsIndex, t])
   const filtered = useMemo(() => [...teamRows, ...retiredRows], [teamRows, retiredRows])
   const showRetired =
     retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q) || searchMatched.length <= collapseThreshold
@@ -15803,7 +16233,13 @@ const Members = memo(function Members({
         {
           className: 'hsw-rows',
           children: !filtered.length
-            ? jsx(PanelEmpty, { icon: 'search', title: t('agents.noMatch'), description: t('agents.noMatchHint') }, 'empty')
+            ? members.length
+              ? jsx(PanelEmpty, { icon: 'search', title: t('agents.noMatch'), description: t('agents.noMatchHint') }, 'empty')
+              : jsx(
+                  'div',
+                  { className: 'hsw-members-empty', 'data-members-empty': '1', children: jsx(PanelEmpty, { icon: 'comment-discussion', title: t('members.empty'), description: t('members.emptyHint') }, 'empty') },
+                  'no-members'
+                )
             : [
                 teamRows.length
                   ? jsxs(
@@ -15856,7 +16292,7 @@ const Members = memo(function Members({
                                           children: [
                                             jsx('span', { className: 'hsw-section-label-inline', children: pod.label }, 'lbl'),
                                             pod.lead ? jsx('span', { className: 'hsw-chip hsw-mono', children: `${t('members.podLead')} @${pod.lead}` }, 'ld') : null,
-                                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${pod.members.length})` }, 'cnt'),
+                                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${podTotals.get(pod.id) || pod.members.length})` }, 'cnt'),
                                             jsx('span', { className: 'hsw-spacer' }, 'sp'),
                                             jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: isPodOpen ? '⌄' : '›' }, 'chv')
                                           ]
@@ -15896,7 +16332,8 @@ const Members = memo(function Members({
                                 {
                                   className: cn('hsw-mc-grid', `is-${effectiveDensity}`),
                                   'data-mc-mode': effectiveDensity,
-                                  children: teamRows.map(m =>
+                                  'data-mc-window': String(visibleTeam.length),
+                                  children: visibleTeam.map(m =>
                                     jsx(
                                       MemberCard,
                                       {
@@ -15916,7 +16353,8 @@ const Members = memo(function Members({
                                   )
                                 },
                                 'mc-grid'
-                              )
+                              ),
+                          renderWindowMore(hiddenTeam, teamRows.length, 'team-more')
                         ]
                       },
                       'team-sec'
@@ -15960,7 +16398,7 @@ const Members = memo(function Members({
                             'tgl'
                           ),
                           showRetired
-                            ? retiredRows.map(m =>
+                            ? visibleRetired.map(m =>
                                 jsx(
                                   MemberCard,
                                   {
@@ -15975,7 +16413,8 @@ const Members = memo(function Members({
                                   m.session
                                 )
                               )
-                            : null
+                            : null,
+                          showRetired ? renderWindowMore(hiddenRetired, retiredRows.length, 'retired-more') : null
                         ]
                       },
                       'retired-sec'
@@ -20796,7 +21235,27 @@ function SwarmSurface({ ctx }) {
     return { mountId: mountIdRef.current, mascotMotion, uiPrefs: prefs }
   }, [data])
 
-  if (!viewer || !data) return null
+  if (!viewer) return null
+
+  if (!data) {
+    // No payload yet. A resolved "no room here" answer still renders nothing (a session outside a
+    // swarm must never grow a chip), but a slow first fetch or a failing gateway now says so in the
+    // composer band with the server's own error text and a Retry — it used to render 0 bytes.
+    const resolved = query.data
+    if (isNoRoomState(resolved)) return null
+    const failed = Boolean(query.isError) || Boolean(resolved && resolved.ok === false)
+    return jsx(SwarmBandStandby, {
+      t,
+      expanded,
+      loading: !failed,
+      error: failed ? stateErrorMessage(query) : '',
+      transport: events.transport,
+      onRetry: () => {
+        if (typeof query.refetch === 'function') query.refetch()
+      },
+      onToggle
+    })
+  }
 
   return jsx(PaneContext.Provider, {
     value: paneCtxValue,
@@ -20965,6 +21424,31 @@ const CSS = `
 .hsw-band-m{font-size:.64rem;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
 .hsw-band-caret{margin-inline-start:auto;color:var(--ui-text-quaternary);font-size:.8rem}
+.hsw-band-transport,.hsw-band-state-mode,.hsw-transport-pill{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:0;height:14px;padding:0 4px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.52rem;line-height:1;letter-spacing:.04em;text-transform:uppercase;color:var(--ui-text-quaternary)}
+.hsw-band-transport.is-ws,.hsw-band-state-mode.is-ws,.hsw-transport-pill.is-ws{color:var(--ui-green,rgb(31,138,101));border-color:transparent;background:transparent}
+.hsw-band-transport.is-sse,.hsw-band-state-mode.is-sse,.hsw-transport-pill.is-sse,.hsw-band-transport.is-poll,.hsw-band-state-mode.is-poll,.hsw-transport-pill.is-poll{color:var(--ui-yellow,#d9a441)}
+.hsw-band-skew{flex:none;padding:0 5px;border-radius:999px;border:1px solid var(--ui-yellow,#d9a441);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.54rem;line-height:1.4;color:var(--ui-yellow,#d9a441);white-space:nowrap}
+.hsw-band-state{display:flex;align-items:center;gap:8px;width:100%;min-width:0;height:26px;padding:0 10px;border:1px dashed var(--ui-stroke-tertiary);border-radius:8px;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1}
+.hsw-band-state.is-error{border-color:var(--ui-yellow,#d9a441)}
+.hsw-band-state-title{font-weight:600;color:var(--ui-text-secondary);white-space:nowrap;flex:none}
+.hsw-band-state.is-error .hsw-band-state-title{color:var(--ui-yellow,#d9a441)}
+.hsw-band-state-msg{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.66rem;color:var(--ui-text-tertiary)}
+.hsw-band-state-hint{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.66rem;color:var(--ui-text-quaternary)}
+.hsw-band-state .hsw-spacer,.hsw-band-state>.hsw-spacer{flex:1 1 auto}
+.hsw-band-retry{flex:none;height:18px;padding:0 8px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.64rem;line-height:1;cursor:pointer}
+.hsw-band-retry:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-band-retry.is-quiet{border-color:transparent;background:transparent;color:var(--ui-text-tertiary)}
+.hsw-band-retry:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-version-banner{display:flex;align-items:center;flex-wrap:wrap;gap:2px 8px;margin:0 14px 4px;padding:4px 8px;border-radius:6px;border:1px solid var(--ui-yellow,#d9a441);background:var(--ui-bg-tertiary);font-size:.66rem;line-height:1.3;color:var(--ui-text-secondary)}
+.hsw-version-banner.is-partial{border-color:var(--ui-stroke-tertiary)}
+.hsw-version-k{font-weight:700;font-size:.58rem;letter-spacing:.06em;text-transform:uppercase;color:var(--ui-yellow,#d9a441);flex:none}
+.hsw-version-body{min-width:0}
+.hsw-version-fix{min-width:0;font-size:.62rem;color:var(--ui-text-quaternary)}
+.hsw-window-more{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;padding:6px 0 2px}
+.hsw-window-more-btn{height:22px;padding:0 10px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.68rem;line-height:1;cursor:pointer}
+.hsw-window-more-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-window-more-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-members-empty{display:flex;justify-content:center;padding:12px 0}
 .hsw-fx-btn,.hsw-head-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;height:18px;padding:0 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;font-weight:650;letter-spacing:.02em;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
 .hsw-fx-btn:hover,.hsw-head-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-fx-btn.is-on{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 42%,transparent);background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 12%,transparent)}
@@ -20993,6 +21477,19 @@ const CSS = `
 .hsw-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.75rem;cursor:pointer}
 .hsw-icon-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-icon-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+
+.hsw-cap-profile{display:inline-flex;align-items:center;gap:5px;flex:none;max-width:180px;min-width:0;padding:1px 7px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-size:.62rem;color:var(--ui-text-tertiary)}
+.hsw-cap-profile-k{font-size:.56rem;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--ui-text-quaternary);flex:none}
+.hsw-cap-profile-v{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-secondary);font-size:.64rem}
+.hsw-cap-strip{display:flex;align-items:center;flex-wrap:wrap;gap:2px 10px;min-width:0;padding:0 14px 5px;font-size:.64rem;line-height:1.25;color:var(--ui-text-tertiary)}
+.hsw-cap-item{display:inline-flex;align-items:baseline;gap:4px;min-width:0;white-space:nowrap}
+.hsw-cap-item+.hsw-cap-item::before{content:'·';color:var(--ui-text-quaternary);margin-inline-end:2px;align-self:center}
+.hsw-cap-k{font-size:.56rem;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--ui-text-quaternary)}
+.hsw-cap-v{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.64rem;color:var(--ui-text-secondary);font-variant-numeric:tabular-nums}
+.hsw-cap-v.is-missing{color:var(--ui-text-quaternary)}
+.hsw-cap-item.is-degraded .hsw-cap-v{color:var(--ui-yellow,#d9a441)}
+.hsw-cap-state{align-items:center}
+.hsw-cap-state .hsw-cap-dot{width:5px;height:5px;border-radius:50%;background:var(--ui-green,rgb(31,138,101));opacity:.8;flex:none}
 
 .hsw-tabs{display:flex;align-items:center;gap:14px;padding:0 14px;overflow:visible;min-width:0}
 .hsw-tab{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 2px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--ui-text-tertiary);font-size:.76rem;font-weight:550;cursor:pointer;overflow:visible;transition:color .12s ease,border-color .12s ease}
@@ -21783,6 +22280,7 @@ const CSS = `
 
 @container hsw-root (max-width: 420px){
   .hsw-band{padding:0 6px;gap:6px}
+  .hsw-band-transport{display:none}
   .hsw-band-title{white-space:nowrap;flex:none}
   .hsw-band-room{min-width:0;max-width:86px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
   .hsw-band-count{font-size:.66rem}
@@ -21881,6 +22379,9 @@ const CSS = `
 
 @container hsw-panel (max-width: 540px){
   .hsw-head{padding-block:6px 2px;padding-inline:10px 8px;gap:6px}
+  .hsw-transport-pill{display:none}
+  .hsw-version-banner{margin-inline:10px}
+  .hsw-cap-strip{padding-inline:10px;gap:2px 8px}
   .hsw-tabs{gap:10px;padding:0 10px}
   .hsw-breadcrumbs{padding:3px 10px}
   .hsw-rows{padding:22px 10px 10px;gap:8px}
@@ -21903,6 +22404,7 @@ const CSS = `
 @container hsw-panel (max-width: 380px){
   .hsw-head-title{font-size:.78rem}
   .hsw-live-label,.hsw-export-btn,.hsw-head-tool-lbl{display:none}
+  .hsw-cap-profile-k{display:none}
   .hsw-tabs{gap:8px}
   .hsw-tab{font-size:.72rem}
   .hsw-tab-n{display:none}
@@ -22063,7 +22565,31 @@ const EN = {
     closed: 'closed',
     cancelled: 'cancelled',
     unread: n => `${n} unread`,
-    offline: 'offline'
+    offline: 'offline',
+    connecting: 'Connecting to swarm…',
+    connectingHint: 'waiting for the first state payload',
+    loadErrorTitle: 'Swarm state unavailable',
+    retry: 'Retry',
+    open: 'Open'
+  },
+  transport: {
+    label: 'Live channel',
+    ws: 'ws',
+    sse: 'sse',
+    poll: 'poll',
+    wsTitle: 'Live websocket — updates stream in instantly',
+    sseTitle: 'SSE fallback — the socket is down, events still stream over HTTP',
+    pollTitle: 'Polling fallback — socket and stream are down, state refreshes every few seconds'
+  },
+  notice: {
+    versionTitle: 'Version mismatch',
+    apiLine: (got, want) => `gateway API ${got}, this cockpit expects ${want}`,
+    pluginLine: (got, want) => `plugin ${got}, cockpit ${want}`,
+    partialLine: 'the gateway answered without the v3 state contract (counts, roster, status)',
+    versionFix: 'Restart the Hermes gateway (then reopen this chat) so both halves match. Views stay read-only until then.',
+    versionPill: (got, want) => `${got}≠${want}`,
+    versionBandTitle: (got, want) =>
+      `Gateway state API ${got} does not match the cockpit's ${want}. Restart the gateway or reinstall the plugin.`
   },
   common: {
     assistant: 'assistant'
@@ -22088,6 +22614,28 @@ const EN = {
     exportHint: 'Export swarm bundle (JSON)',
     close: 'Close the swarm panel',
     resize: 'Resize the swarm panel'
+  },
+  capacity: {
+    label: 'Capacity',
+    configured: 'configured',
+    unconfigured: 'unconfigured',
+    active: 'active',
+    activeTitle: 'Active sessions out of the configured ceiling',
+    queued: 'queued',
+    queuedTitle: 'Requests waiting for an active slot',
+    parked: 'parked',
+    parkedTitle: 'Parked sessions the host can restore',
+    decode: 'decode',
+    decodeTitle: 'Parallel decode slots reported by the host',
+    context: 'context',
+    contextTitle: 'Per-agent context limit of the active profile',
+    latency: 'latency',
+    latencyTitle: 'Latency class reported by the host: nominal or degraded',
+    waitP95: 'wait p95',
+    waitP95Title: '95th percentile queue wait',
+    notReported: 'Not reported by the host',
+    profile: 'profile',
+    profileTitle: profile => `Active engine profile: ${profile}`
   },
   tab: { overview: 'Overview', board: 'Board', members: 'Members', files: 'Files', graph: 'Graph' },
   scope: {
@@ -22184,7 +22732,12 @@ const EN = {
     orphanedBadge: 'Interrupted',
     orphanedHint: reason => (reason ? `Session interrupted (${reason}) — click Recover to resume` : 'Session interrupted — click Recover to resume'),
     recover: 'Recover',
-    recoveredAck: 'Recovery queued'
+    recoveredAck: 'Recovery queued',
+    empty: 'No teammates in this room yet',
+    emptyHint: 'Members show up here the moment @coordinator spawns a teammate for this scope. If you just started the swarm, give it a second and it will appear.',
+    windowed: (shown, total) => `Showing ${shown} of ${total} members`,
+    showMore: n => `Show ${n} more`,
+    showAll: 'Show all'
   },
   attachments: {
     image: 'Image',
@@ -22522,7 +23075,31 @@ const AR = {
     closed: 'مغلق',
     cancelled: 'ملغى',
     unread: n => `${n} غير مقروء`,
-    offline: 'غير متصل'
+    offline: 'غير متصل',
+    connecting: 'جارٍ الاتصال بالسرب…',
+    connectingHint: 'بانتظار أول حزمة حالة',
+    loadErrorTitle: 'حالة السرب غير متاحة',
+    retry: 'إعادة المحاولة',
+    open: 'فتح'
+  },
+  transport: {
+    label: 'القناة الحيّة',
+    ws: 'ws',
+    sse: 'sse',
+    poll: 'poll',
+    wsTitle: 'اتصال مباشر عبر WebSocket — التحديثات تصل فوراً',
+    sseTitle: 'بديل SSE — الاتصال المباشر متوقف والأحداث تُبثّ عبر HTTP',
+    pollTitle: 'بديل الاستطلاع — تُحدَّث الحالة كل بضع ثوانٍ'
+  },
+  notice: {
+    versionTitle: 'تعارض في الإصدار',
+    apiLine: (got, want) => `واجهة البوابة ${got} واللوحة تتوقع ${want}`,
+    pluginLine: (got, want) => `الإضافة ${got} واللوحة ${want}`,
+    partialLine: 'أجابت البوابة دون عقد الحالة v3 (الأعداد وقائمة الأعضاء والحالة)',
+    versionFix: 'أعد تشغيل بوابة Hermes ثم افتح هذه المحادثة مجدداً ليتطابق الشقّان. تبقى العروض للقراءة فقط حتى ذلك الحين.',
+    versionPill: (got, want) => `${got}≠${want}`,
+    versionBandTitle: (got, want) =>
+      `واجهة الحالة ${got} لا تطابق ${want} في اللوحة. أعد تشغيل البوابة أو ثبّت الإضافة مجدداً.`
   },
   common: {
     assistant: 'المساعد'
@@ -22547,6 +23124,28 @@ const AR = {
     exportHint: 'تصدير حزمة السرب (JSON)',
     close: 'إغلاق لوحة السرب',
     resize: 'تغيير ارتفاع لوحة السرب'
+  },
+  capacity: {
+    label: 'السعة',
+    configured: 'مُهيّأة',
+    unconfigured: 'غير مُهيّأة',
+    active: 'نشط',
+    activeTitle: 'الجلسات النشطة من السقف المُهيّأ',
+    queued: 'في الانتظار',
+    queuedTitle: 'طلبات تنتظر خانة نشطة',
+    parked: 'موقوفة',
+    parkedTitle: 'جلسات موقوفة يستطيع المضيف استعادتها',
+    decode: 'فك',
+    decodeTitle: 'خانات الفك المتوازي كما يبلّغها المضيف',
+    context: 'السياق',
+    contextTitle: 'حد السياق لكل وكيل في الملف النشط',
+    latency: 'الاستجابة',
+    latencyTitle: 'فئة الاستجابة من المضيف: طبيعية أو متدهورة',
+    waitP95: 'انتظار p95',
+    waitP95Title: 'الشريحة المئوية 95 لانتظار الطابور',
+    notReported: 'غير مُبلّغ من المضيف',
+    profile: 'الملف',
+    profileTitle: profile => `ملف المحرك النشط: ${profile}`
   },
   tab: { overview: 'نظرة عامة', board: 'اللوحة', members: 'الأعضاء', files: 'الملفات', graph: 'الرسم' },
   scope: {
@@ -22643,7 +23242,12 @@ const AR = {
     orphanedBadge: 'متوقف فجأة',
     orphanedHint: reason => (reason ? `انقطعت الجلسة (${reason}) — اضغط استعادة للمتابعة` : 'انقطعت الجلسة — اضغط استعادة للمتابعة'),
     recover: 'استعادة',
-    recoveredAck: 'تم إرسال طلب الاستعادة'
+    recoveredAck: 'تم إرسال طلب الاستعادة',
+    empty: 'لا يوجد أعضاء في هذه الغرفة بعد',
+    emptyHint: 'يظهر الأعضاء هنا بمجرد أن يُنشئ @coordinator عضواً لهذا النطاق. إن كنت قد بدأت السرب للتوّ فامنحه لحظة.',
+    windowed: (shown, total) => `يُعرض ${shown} من ${total} عضواً`,
+    showMore: n => `إظهار ${n} أخرى`,
+    showAll: 'إظهار الكل'
   },
   attachments: {
     image: 'صورة',

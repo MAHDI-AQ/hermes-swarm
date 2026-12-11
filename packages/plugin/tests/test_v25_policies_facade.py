@@ -120,6 +120,7 @@ def test_config_choices_and_defaults_parity():
         "tier3_overnight_policy",
         "activation_mode",
         "claims_enforce",
+        "profile",
     }
     # Every configurable key has a default, and every default is a legal choice.
     for key, choices in policies.CONFIG_CHOICES.items():

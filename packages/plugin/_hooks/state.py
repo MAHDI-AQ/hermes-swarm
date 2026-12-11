@@ -143,9 +143,13 @@ _MASCOT_MOTIONS = frozenset(_POLICY_CHOICES.get("mascot_motion", ("smooth", "min
 _MEMBERS_DENSITIES = frozenset(_POLICY_CHOICES.get("default_members_density", ("auto", "cards", "matrix"))) | {"auto", "cards", "matrix", "compact", "expanded"}
 _ISOLATION_MODES = frozenset(_POLICY_CHOICES.get("isolation_mode", ("auto", "worktree", "shared_claims"))) | {"auto", "worktree", "shared_claims"}
 _TIER3_OVERNIGHT_POLICIES = frozenset(_POLICY_CHOICES.get("tier3_overnight_policy", ("queue", "block"))) | {"queue", "block"}
+_PROFILE_CHOICES = frozenset(
+    _POLICY_CHOICES.get("profile", ("P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"))
+) | {"P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"}
 _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "activation_mode": "dynamic",
     "claims_enforce": "auto",
+    "profile": str(_POLICY_DEFAULTS.get("profile", "P5")),
     "retention_days": int(_POLICY_DEFAULTS.get("retention_days", 14)),
     "max_concurrent_children": int(_POLICY_DEFAULTS.get("max_concurrent_children", 16)),
     "tree_cap": int(_POLICY_DEFAULTS.get("tree_cap", 0)),

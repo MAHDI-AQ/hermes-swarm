@@ -1,9 +1,15 @@
 # Support Matrix
 
-This matrix records what was actually executed against the current tree, not what is intended to
-work. The verification pass for this document was **2026-12-11** on branch
-`v25-production-readiness` at commit `1de7161`, with the release version frozen at `24.0.0`. The
-final full test run was at `05:52 +03:00`; other commands were run earlier in the same pass.
+This matrix records what was actually executed against this tree, not what is intended to work. The
+verification pass for this document was **2026-12-11** on branch `v25-production-readiness` at commit
+`ab95d26`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
+Releases for this repository is empty and the newest tag is `v21.0.0`, so there is nothing to
+download for it yet — install from a checkout.
+
+Evidence is the recorded CI run **48773945254** at `ab95d26` plus commands run locally on the
+verification host below. The working tree also contained uncommitted v25 fixes while this pass was
+written, so a local run can differ from the committed SHA; the suite counts below are the
+CI-recorded ones for `ab95d26`.
 
 ## Status definitions
 
@@ -27,13 +33,13 @@ final full test run was at `05:52 +03:00`; other commands were run earlier in th
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `24.0.0` (source tree; installed copy predates the v25 branch) |
+| Hermes Swarm | `24.0.0` (source tree; no published release or tag) |
 
 ## Support tiers
 
 | Tier | Combinations |
 |---|---|
-| **Supported** | Windows 11 x64 with Hermes Agent `1.0.0`, `PyYAML`, and a Python environment that can run the host. The test suite ran on Python `3.11`; installer and helper scripts ran on `3.14.9`. This is the only combination exercised in this tree. |
+| **Supported** | Windows 11 x64 with Hermes Agent `1.0.0`, `PyYAML`, and a Python environment that can run the host. The suite ran on Python `3.11` in CI (`windows-latest`) and locally; installer and helper scripts ran on `3.14.9`. This is the only combination exercised in this tree. |
 | **Best effort** | Windows 10; macOS (Apple silicon or Intel); Linux x86_64 with glibc; Python `3.12`–`3.13`; Hermes Agent versions `>=0.21.4` but below `1.0.0`; WSL2. These are plausible but unverified here. |
 | **Unsupported** | Hermes Agent `<0.21.4` (the manifest requires `>=0.21.4`); a Python environment without `PyYAML`; releases below `24.0.0`. |
 
@@ -45,20 +51,20 @@ interpreters from the absence of a declaration.
 
 | OS | Status | Evidence / notes |
 |---|---|---|
-| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | 364 pytest tests passed, 3 skipped, no warnings; SSR surface passed; namespace gate passed; install dry-run exited `0`. |
+| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | CI `windows-latest` on Python 3.11: run **48773945254** at `ab95d26` → `669 passed, 7 skipped` in 3m21s; desktop build, SSR surface, install + `--verify` all passed. Namespace gate passed locally; install dry-run exited `0`. |
 | Windows 10 | **Unverified** | Same installer code path is intended to work; no run in this tree. |
-| macOS (Apple silicon) | **Best effort / Unverified** | Installer and plugin have no macOS-specific branch that blocks them; no run. |
+| macOS (Apple silicon) | **Unverified** | The CI `macos-latest` job in run 48773945254 was cancelled mid-suite (`The operation was canceled.`); the desktop build, SSR check and installer did run. |
 | macOS (Intel) | **Best effort / Unverified** | No run. |
-| Linux x86_64 (glibc) | **Best effort / Unverified** | Installer and plugin have no Linux-specific branch that blocks them; no run. |
+| Linux x86_64 (glibc) | **Unverified** | The CI `ubuntu-latest` job in the same run was cancelled mid-suite (last progress marker 74%); the desktop build, SSR check and installer did run, the suite did not finish. |
 | Linux arm64 | **Unverified** | No run. |
 | WSL2 | **Unverified** | No run. The Windows installer path is not a substitute for a native Linux run. |
-| Containers / CI containers | **Unverified** | No container recipe is present; the CI workflow has not run. |
+| Containers / CI containers | **Partially verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners execute the workflow; only the Windows job's suite step has completed (see above). |
 
 ## Python versions
 
 | Python | Status | Notes |
 |---|---|---|
-| `3.11` | **Tested (test suite)** | Full Python suite: 364 passed, 3 skipped. |
+| `3.11` | **Tested (test suite)** | CI `windows-latest`: `669 passed, 7 skipped` (676 collected), run 48773945254. |
 | `3.14.9` | **Tested (scripts)** | `install.py --dry-run`, `check_tool_namespaces.py`, and `audit_score.py --selftest` ran under this interpreter. |
 | `3.13.x` | **Unverified** | No run. `uv run` resolved to `3.13.15` when invoked, but the suite was not executed there. |
 | `3.12.x` | **Unverified** | No run. |
@@ -72,7 +78,7 @@ reads; `install.py` imports it unconditionally.
 
 | Host / surface | Status | Notes |
 |---|---|---|
-| Hermes Agent `1.0.0` (Windows) | **Tested (install-time)** | Host reports `v1.0.0 (2026.9.24)`; installer dry-run resolves the host home and reports the config already enabled. |
+| Hermes Agent `1.0.0` (Windows) | **Tested (install-time)** | Host reports `v1.0.0 (2026.9.24)`; `hermes plugins doctor <path> --ci` exits `0` against the repository and against an installed copy in a throwaway `HERMES_HOME`, registering 9 tools and 18 hooks. |
 | Hermes Agent `>=0.21.4`, `<1.0.0` | **Unverified** | Manifest declares `requires_hermes: ">=0.21.4"`; no older host was run. |
 | Hermes Agent `<0.21.4` | **Unsupported** | Excluded by the manifest requirement. |
 | Hermes CLI / gateway | **Tested at process level only** | The host process runs; live Board API/SSE/WS E2E was not run in this pass. |
@@ -82,21 +88,28 @@ reads; `install.py` imports it unconditionally.
 
 ## Components
 
+Suite counts are a snapshot of one recorded run, cited next to the CI run id. This file is the only
+place in the repository that quotes them; the CI `docs` job fails if `README.md` or `CONTRIBUTING.md`
+starts quoting a count again.
+
 | Component | Status | Evidence |
 |---|---|---|
-| Python plugin test suite | **Tested** | `pytest packages/plugin/tests -q --tb=short` → `364 passed, 3 skipped` in 133.62s (exit `0`, 367 collected, no warnings). |
-| Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED`. |
-| Desktop SSR on Node 20 (CI target) | **Unverified** | The CI workflow pins Node `20`; this pass ran Node `26.4.0`. |
-| Desktop bundle build | **Unverified** | Not run during this pass; running it rewrites `packages/desktop/plugin.js`. |
+| Python plugin test suite | **Tested (CI, windows-latest)** | Run **48773945254** at `ab95d26`: `python -m pytest packages/plugin/tests -q --tb=short` → `669 passed, 7 skipped` in 3m21s (676 collected). |
+| Python plugin test suite on macOS / Linux | **Unverified** | Both jobs were cancelled mid-suite in that run; no completed pass is recorded. |
+| Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` locally (Node 26.4.0) and in CI (Node 20). |
+| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes in run 48773945254. |
+| Desktop bundle build | **Tested (CI)** | `node packages/desktop/build.mjs` ran on all three OSes in run 48773945254. |
 | Desktop headless Chromium suite | **Unverified** | Requires `npm install` in `packages/desktop/tests` and Playwright browsers; not run. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
-| Installer real install (current tree) | **Unverified** | No install was performed during the documentation pass. |
-| Installer `--verify` | **Unverified (currently fails on this host)** | Exits `1` with `53` SHA-256 mismatches and missing `_watchdog/` files because the installed copy predates the v25 branch. This is expected drift, not a clean-install result. |
-| Uninstaller | **Unverified** | Not run; it removes installed halves and disables config, not swarm data. |
+| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes in run 48773945254. |
+| Installer `--verify` | **Tested (CI, throwaway home)** | Exits `0` immediately after that install. On a long-lived host it can still fail with SHA-256 drift when the installed copy predates the checkout; that is expected drift, not a clean-install result. |
+| Uninstaller | **Tested** | Refuses while a gateway/desktop pid owns the home (`4 / LIVE_PROCESS`) or a file is held (`3 / IN_USE`) and changes nothing in either case; on success it detaches the halves into a quarantine, deletes them, and only then disables config. Proven by `test_v25_ops_recovery.py` and `test_v25_install_matrix.py`. |
+| Rollback + two-version drill | **Tested** | `scripts/rollback.py --drill --to <24.0.0> --candidate <24.1.0 copy>` runs install → upgrade → rollback → verify → bus round-trip and exits `0` (`test_rollback_drill_two_versions`). A live pid gives `4`, an unreadable database gives `5` with the install untouched. |
+| Support bundle | **Tested** | `scripts/support_bundle.py` writes a zip of versions, counters, doctor output, and a redacted log tail; a planted API key, bearer token, `sk-` key, email, and home path do not appear in any member (`test_support_bundle_redacts_secrets_and_paths`). |
 | Namespace gate | **Tested** | 9 + 7 tools, `0` collisions. |
 | Audit gate self-test | **Tested** | `python scripts/audit_score.py --selftest` → `PASS` (good=0, bad=1, empty=2). |
-| Full 101-question audit | **Unverified** | Ledger records `0/101` answered and no frozen candidate SHA. |
+| Full 101-question audit | **In progress** | `docs/v25/audit-ledger.md` is the status view (13 domains, per-domain PASS/FAIL, candidate SHA). This document does not restate its counts; read the ledger. |
 
 ## Feature scenarios
 
@@ -110,12 +123,17 @@ reads; `install.py` imports it unconditionally.
 | 50 members in one root / 200 total | **Unverified** | Not executed. |
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Unverified** | Plan says only simulated; no real held handle test in this pass. |
-| macOS/Linux install | **Unverified** | No runner. |
-| CI matrix (Windows/macOS/Linux) | **Unverified** | `.github/workflows/ci.yml` exists with `ubuntu-latest`, `macos-latest`, and `windows-latest` on Python `3.11`; no run result is recorded in this tree. |
+| macOS/Linux install | **Unverified** | Installer steps ran on hosted runners, but the suite there never completed in run 48773945254. |
+| CI matrix (Windows/macOS/Linux) | **Partially verified** | Run **48773945254** at `ab95d26`: the Windows job passed; the ubuntu and macOS jobs were cancelled mid-suite. The last all-green run was **48762693171** at `072997a` (`2026-12-11T10:20:27Z`, three jobs). |
 
 ## How to reproduce the tested rows
 
 ```bash
+# Same dependency set CI and CONTRIBUTING use.
+python -m venv .venv
+. .venv/bin/activate            # Windows: .venv\Scripts\activate
+python -m pip install pytest pyyaml fastapi httpx ruamel.yaml jsonschema
+
 pytest packages/plugin/tests -q --tb=short
 node packages/desktop/tests/surface.test.mjs
 python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml

@@ -4,11 +4,11 @@
 
 | Version | Status |
 |---|---|
-| `24.0.x` | Current release line. Security fixes are considered on a best-effort basis. |
+| Source tree `24.0.0` (unpublished) | Current development version. Security fixes are considered on a best-effort basis; no release artifact exists yet. |
 | `v25-production-readiness` branch | Development only. Not a supported release; do not deploy it as one. |
 | `< 24.0.0` | Not supported. Upgrade before reporting. |
 
-The release version remains `24.0.0` until the v25 gate passes. A fix may land on the development
+The source version remains `24.0.0` until the v25 gate passes. A fix may land on the development
 branch before it is available in a tagged release; the branch name alone is not a support promise.
 
 ## Reporting a vulnerability
@@ -17,9 +17,10 @@ Use a **GitHub Security Advisory** for this repository:
 
 <https://github.com/MAHDI-AQ/hermes-swarm/security/advisories/new>
 
-If private advisories are unavailable to you, open a minimal public issue that says only that you
-need a private security channel, with **no vulnerability details, payloads, logs, or hostnames**.
-A maintainer will move the report to a private channel.
+Private vulnerability reporting was disabled on this repository when checked on 2026-12-11. If the
+advisory form is unavailable to you, open a minimal public issue that says only that you need a
+private security channel, with **no vulnerability details, payloads, logs, or hostnames**. A
+maintainer will move the report to a private channel.
 
 Do not send credentials, tokens, private keys, or personal data in a report. Use synthetic values
 and the smallest reproduction that demonstrates the issue.

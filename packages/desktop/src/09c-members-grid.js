@@ -534,6 +534,9 @@ const Members = memo(function Members({
   const [cursorSession, setCursorSession] = useState(null)
   const [retiredOpen, setRetiredOpen] = useState(null)
   const [isWide, setIsWide] = useState(false)
+  // Bounded window: a 1000-member pod used to mount 1000 cards (~31MB / ~1.1s of markup).
+  // The grid now mounts at most MEMBERS_WINDOW cells and grows only on explicit "Show more".
+  const [windowCap, setWindowCap] = useState(MEMBERS_WINDOW)
   const membersRootRef = useRef(null)
   const searchWrapRef = useRef(null)
   const membersClosed = Boolean((data.status || {}).closed)
@@ -610,13 +613,63 @@ const Members = memo(function Members({
     if (triageFilter !== 'all') return []
     return searchMatched.filter(m => isSettledMember(m))
   }, [searchMatched, triageFilter])
+
+  // Reset the window whenever the roster view changes, so a filter switch never hides rows silently.
+  useEffect(() => {
+    setWindowCap(MEMBERS_WINDOW)
+  }, [scopeId, query, triageFilter, workstreamFilter, densityPref])
+
+  const visibleTeam = useMemo(
+    () => (teamRows.length > windowCap ? teamRows.slice(0, windowCap) : teamRows),
+    [teamRows, windowCap]
+  )
+  const visibleRetired = useMemo(
+    () => (retiredRows.length > windowCap ? retiredRows.slice(0, windowCap) : retiredRows),
+    [retiredRows, windowCap]
+  )
+  const hiddenTeam = teamRows.length - visibleTeam.length
+  const hiddenRetired = retiredRows.length - visibleRetired.length
+  // Pod headers must keep reporting the true group size, even when the window truncates the grid.
+  const podTotals = useMemo(() => {
+    const totals = new Map()
+    for (const m of teamRows) {
+      const key = String(m.pod_label || m.workstream_id || m.parent_scope_id || '').trim() || '__default__'
+      totals.set(key, (totals.get(key) || 0) + 1)
+    }
+    return totals
+  }, [teamRows])
+  const renderWindowMore = (hidden, total, key) =>
+    hidden > 0
+      ? jsxs(
+          'div',
+          {
+            className: 'hsw-window-more',
+            'data-window-more': '1',
+            'data-window-hidden': String(hidden),
+            children: [
+              jsx('span', { className: 'hsw-dim hsw-mono', children: t('members.windowed', total - hidden, total) }, 'lbl'),
+              jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-window-more-btn',
+                  onClick: () => setWindowCap(cap => cap + MEMBERS_WINDOW),
+                  children: t('members.showMore', Math.min(MEMBERS_WINDOW, hidden))
+                },
+                'btn'
+              )
+            ]
+          },
+          key
+        )
+      : null
   const denseMode = teamRows.length > 8
   const activeDensityPref = densityPref || defaultDensity || 'auto'
   const effectiveDensity = resolveAdaptiveDensity(activeDensityPref, teamRows.length)
   const podGroups = useMemo(() => {
     if (effectiveDensity !== 'matrix') return []
     const byPod = new Map()
-    for (const m of teamRows) {
+    for (const m of visibleTeam) {
       const podKey = String(m.pod_label || m.workstream_id || m.parent_scope_id || '').trim() || '__default__'
       let entry = byPod.get(podKey)
       if (!entry) {
@@ -633,7 +686,7 @@ const Members = memo(function Members({
       entry.members.push(m)
     }
     return [...byPod.values()]
-  }, [effectiveDensity, teamRows, wsIndex, t])
+  }, [effectiveDensity, visibleTeam, wsIndex, t])
   const filtered = useMemo(() => [...teamRows, ...retiredRows], [teamRows, retiredRows])
   const showRetired =
     retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q) || searchMatched.length <= collapseThreshold
@@ -873,7 +926,13 @@ const Members = memo(function Members({
         {
           className: 'hsw-rows',
           children: !filtered.length
-            ? jsx(PanelEmpty, { icon: 'search', title: t('agents.noMatch'), description: t('agents.noMatchHint') }, 'empty')
+            ? members.length
+              ? jsx(PanelEmpty, { icon: 'search', title: t('agents.noMatch'), description: t('agents.noMatchHint') }, 'empty')
+              : jsx(
+                  'div',
+                  { className: 'hsw-members-empty', 'data-members-empty': '1', children: jsx(PanelEmpty, { icon: 'comment-discussion', title: t('members.empty'), description: t('members.emptyHint') }, 'empty') },
+                  'no-members'
+                )
             : [
                 teamRows.length
                   ? jsxs(
@@ -926,7 +985,7 @@ const Members = memo(function Members({
                                           children: [
                                             jsx('span', { className: 'hsw-section-label-inline', children: pod.label }, 'lbl'),
                                             pod.lead ? jsx('span', { className: 'hsw-chip hsw-mono', children: `${t('members.podLead')} @${pod.lead}` }, 'ld') : null,
-                                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${pod.members.length})` }, 'cnt'),
+                                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${podTotals.get(pod.id) || pod.members.length})` }, 'cnt'),
                                             jsx('span', { className: 'hsw-spacer' }, 'sp'),
                                             jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: isPodOpen ? '⌄' : '›' }, 'chv')
                                           ]
@@ -966,7 +1025,8 @@ const Members = memo(function Members({
                                 {
                                   className: cn('hsw-mc-grid', `is-${effectiveDensity}`),
                                   'data-mc-mode': effectiveDensity,
-                                  children: teamRows.map(m =>
+                                  'data-mc-window': String(visibleTeam.length),
+                                  children: visibleTeam.map(m =>
                                     jsx(
                                       MemberCard,
                                       {
@@ -986,7 +1046,8 @@ const Members = memo(function Members({
                                   )
                                 },
                                 'mc-grid'
-                              )
+                              ),
+                          renderWindowMore(hiddenTeam, teamRows.length, 'team-more')
                         ]
                       },
                       'team-sec'
@@ -1030,7 +1091,7 @@ const Members = memo(function Members({
                             'tgl'
                           ),
                           showRetired
-                            ? retiredRows.map(m =>
+                            ? visibleRetired.map(m =>
                                 jsx(
                                   MemberCard,
                                   {
@@ -1045,7 +1106,8 @@ const Members = memo(function Members({
                                   m.session
                                 )
                               )
-                            : null
+                            : null,
+                          showRetired ? renderWindowMore(hiddenRetired, retiredRows.length, 'retired-more') : null
                         ]
                       },
                       'retired-sec'

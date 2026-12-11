@@ -1,0 +1,113 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "desktop-ui",
+  "commit": "3857258",
+  "domain": "UI",
+  "findings": [
+    {
+      "question_id": "UI-01",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "All five cockpit tabs hold 340px Arabic RTL with zero overflow and isolated LTR code blocks",
+      "evidence": {
+        "kind": "test",
+        "detail": "Headless Chromium mounts the real packages/desktop/plugin.js with html dir=rtl / lang=ar and checks scrollWidth <= clientWidth+1 plus child-rect containment for the Band, Overview, Board, Members, LaneDetail, Files and Graph (clusters / message flow / timeline) at 340, 760 and 1200px. The same run asserts direction:ltr isolation on code, diff and file-chip blocks inside the RTL document and that every Arabic tab label renders unclipped. 115/115 checks green with zero console or page errors.",
+        "command": "node packages/desktop/tests/browser_verify.mjs",
+        "output": "ok RTL [340px] Overview (نظرة عامة) 0 overflow & Arabic labels intact | ok RTL [340px] Board (اللوحة) 0 overflow & LTR code/seq isolation | ok RTL [340px] Files (الملفات) 0 overflow & LTR diff/file-chip isolation | ok RTL technical code/diff/file-chip blocks preserve direction:ltr isolation inside dir=\"rtl\" | ALL BROWSER VERIFICATION CHECKS PASSED (115 ok, 0 fail)",
+        "repro": "node packages/desktop/build.mjs && node packages/desktop/tests/browser_verify.mjs"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "UI-02",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "200-member cockpit renders once from a 200-member fixture with auto matrix density and zero duplicate keys",
+      "evidence": {
+        "kind": "test",
+        "detail": "Rendered the real composer.top surface with the checked-in makeState fixture grown to 200 unique members. Auto density crosses to matrix at >=25 members (packages/desktop/src/09c-members-grid.js:70-78) and produced exactly 200 matrix cells; forcing cards produced 200 member cards; neither emitted a duplicate-key or React warning, and no console errors were recorded. Server-side render cost: 433ms / 6.2MB of markup at 200 members and 240ms in cards mode. The surface harness separately proves the 28-member adaptive grid switches to Pods + 32px Matrix with a density toggle and per-pane modal keys (packages/desktop/tests/surface.test.mjs:2208), and the Chromium run proves 0px overflow for the 16-agent triage cockpit at 280px and for Members at 340px RTL, so the density switch does not collapse a pane. Residual: the grid is not windowed, so cost grows linearly (see UI-06).",
+        "command": "node packages/desktop/tests/surface.test.mjs && node $HERMES_HOME/cache/scratch/audit_ui_probe.mjs",
+        "output": "{\"label\":\"members-200-auto\",\"ms\":433,\"htmlKB\":6260,\"matrixCells\":200,\"memberCards\":200,\"dupeKeyWarnings\":0,\"errors\":[]} {\"label\":\"members-200-cards\",\"ms\":240,\"htmlKB\":6461,\"matrixCells\":0,\"memberCards\":200,\"dupeKeyWarnings\":0,\"errors\":[]}",
+        "repro": "Reuse the makeState fixture from packages/desktop/tests/surface.test.mjs, replace members with 200 unique sessions, render the composer.top surface with tab=members."
+      },
+      "confidence": "medium"
+    },
+    {
+      "question_id": "UI-03",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "WS/SSE fallback is invisible and a first-load /state failure collapses the cockpit to nothing",
+      "evidence": {
+        "kind": "test",
+        "detail": "useSwarmEvents returns { live, transport } (packages/desktop/src/06-transport.js:274) but transport has zero consumers: grep for 'transport' outside 06-transport.js returns no hits, so WS -> SSE -> poll degradation is silent and the user cannot tell a live socket from a 3.5s poll. The root bails at packages/desktop/src/11-panel.js:1456 when data is missing and data is null unless query.data.ok === true (11-panel.js:1188), so a gateway restart before the first successful /state fetch renders 0 bytes: no message, no retry, no spinner, and the server's error string is dropped. A rendered probe returns htmlBytes=0 for both an isError query and an {ok:false,error:'swarm room not found'} payload. Convergence itself is designed (id-keyed merge at packages/desktop/src/01-state.js:1032-1035, full-state replacement) but no reconnect test exists in the suite.",
+        "command": "node $HERMES_HOME/cache/scratch/audit_ui_states.mjs",
+        "output": "{\"label\":\"state-query-error-undefined\",\"htmlBytes\":0,\"hasPanel\":false,\"hasBand\":false,\"hasErrorUi\":false} {\"label\":\"state-api-error-object\",\"htmlBytes\":0,\"hasPanel\":false,\"hasBand\":false,\"hasErrorUi\":false}",
+        "repro": "1) grep -rn \"transport\" packages/desktop/src | grep -v 06-transport  -> no matches. 2) Render the composer.top surface with the state query returning {data: undefined, isError: true} or {data: {ok: false, error: 'swarm room not found'}} -> 0 bytes of markup."
+      },
+      "impact": "A gateway restart or a brief network loss during onboarding makes the swarm panel disappear with no explanation, and a slow WS-to-SSE fallback is indistinguishable from a frozen UI. The user keeps the generic composer 'Swarm' pill but loses the real error text and any recovery affordance.",
+      "fix": "Render a compact error/retry chip in the Band when isError is true and no data exists (instead of returning null), keep the last good payload visible when only the transport drops, and surface the active transport (ws / sse / poll) next to the live dot. Pass the server's error string through to that chip.",
+      "test": "Add a Playwright case that closes ctx.socket after the ready frame, asserts the transport badge reads poll/sse and the panel stays populated, reopens the socket, and asserts the state hash converges with unique message ids and no duplicate member rows; a second case asserts the retry chip on a first-load 503."
+    },
+    {
+      "question_id": "UI-04",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Markdown, artifacts and SVG previews cannot execute script or load remote content",
+      "evidence": {
+        "kind": "command",
+        "detail": "There is no HTML injection surface: dangerouslySetInnerHTML / innerHTML appear zero times in packages/desktop/src, the markdown renderer emits React text children only and never builds an <a href> (so no javascript: URL path exists), no fetch / window.open / remote URL load exists in the source, SVG and image/svg mime attachments are excluded from <img> and rendered as inert FileChips (packages/desktop/src/04-markdown.js:261-269), and raster images decode only a whitelisted MIME set into same-origin blob: URLs (04-markdown.js:259, 04-markdown.js:299). The Chromium run proves the valid PNG thumb, the inert SVG FileChip with 0 <img> nodes and the unified diff all render. Residual: the suite exercises the PNG/SVG paths, not a full XSS corpus.",
+        "command": "grep -rn 'dangerouslySetInnerHTML' packages/desktop/src; grep -rn 'innerHTML' packages/desktop/src; grep -rn 'window.open' packages/desktop/src; grep -rn 'fetch(' packages/desktop/src | grep -v refetch; grep -rn \"jsx('a'\" packages/desktop/src",
+        "output": "innerHTML: 0 matches | bare fetch(: 0 matches | window.open: 0 matches | jsx('a'): 0 matches | ok v10 Board renders InlineDiffBlock, valid 48x48 PNG blob thumb, inert SVG FileChip (0 <img>), zero overflow",
+        "repro": "Run the four greps above (all zero), then node packages/desktop/tests/browser_verify.mjs for the inert-SVG / PNG-thumb path."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "UI-05",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Focus rings, ARIA roles, keyboard paths, reduced motion and vector art cover keyboard and motion-sensitive use",
+      "evidence": {
+        "kind": "test",
+        "detail": "Every interactive class carries a :focus-visible ring (packages/desktop/src/12-styles.js:16,28,52,58,205,426,510,583), the five tabs and the filter bars are role=tablist/tab with aria-selected (07a-overview-chrome.js:351-363, 11-panel.js:103-112), the board feed exposes aria-live=polite (08-board.js:671), dialogs carry role=dialog + aria-modal + aria-label (11-panel.js:517-521, 04-markdown.js:783-787), and Members adds j/k/Enter/'/' navigation plus Ctrl+K / Escape for the palette. prefers-reduced-motion zeroes transitions and animations (12-styles.js:1109) and Chromium confirms the media query is active and the WAAPI chips still settle under reducedMotion:'reduce'. All artwork is inline SVG (no raster assets in src), so 1x/2x DPI is resolution independent. Residual: modals move focus to their input but do not trap Tab, and no automated tab-order walk exists.",
+        "command": "node packages/desktop/tests/surface.test.mjs && node packages/desktop/tests/browser_verify.mjs",
+        "output": "ok Chromium reducedMotion media query active (Electron Windows host simulation) | ok WAAPI Patch #1 spawns top-layer chip under reducedMotion:'reduce' + .01ms CSS | 109 surface checks ok / 0 FAIL; 115 browser checks ok / 0 fail",
+        "repro": "node packages/desktop/tests/browser_verify.mjs (reducedMotion block) and grep -n 'focus-visible' packages/desktop/src/12-styles.js"
+      },
+      "confidence": "medium"
+    },
+    {
+      "question_id": "UI-06",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Transcripts and member grids are unvirtualized and 'Load older' bypasses the 1200-item cap",
+      "evidence": {
+        "kind": "file_line",
+        "detail": "mergeTranscriptData caps live merges at 1200 items but explicitly skips the cap for older pages: `const capped = !isOlderPage && mergedItems.length > maxItems ? ... : mergedItems` (packages/desktop/src/01-state.js:1036), so every 'Load older' click grows the lane without bound. buildLiveTurnEntries then maps all items into full Turn cards (09a-members-transcript.js:830) and InlineDiffBlock renders every diff line with no window (04-markdown.js:136-139). Probe: a 1200-item lane with 8KB bodies renders 4.95MB of markup in 232ms server-side and commits all 1200 items at once; the Members grid renders one card/cell per member, so 200 members = 6.2MB and 1000 members = 31MB / 1.1s. Large artifacts are bounded server-side instead (2MB text / 10MB image refusals in packages/plugin/dashboard/attachments.py:219,240).",
+        "file_line": "packages/desktop/src/01-state.js:1036",
+        "command": "node $HERMES_HOME/cache/scratch/audit_ui_probe.mjs",
+        "output": "{\"label\":\"lane-1200-items\",\"ms\":232,\"htmlKB\":4953,\"turnCards\":1800} {\"label\":\"members-1000-matrix\",\"ms\":1107,\"htmlKB\":31328,\"matrixCells\":1000,\"dupeKeyWarnings\":0}",
+        "repro": "Render LaneDetail with 1200 items of 8KB each after calling loadOlder twice: merged.items keeps growing past 1200 because isOlderPage skips the cap at 01-state.js:1036; every item is committed to the DOM at once."
+      },
+      "impact": "Paging back through a long failed run accumulates DOM until the lane stutters or freezes, and a single large diff blocks the tab while thousands of rows mount. A 1000-member pod already costs ~1.1s of render and 31MB of markup with no windowing.",
+      "fix": "Enforce a hard total-item cap across older pages (trim from the newest side), render each transcript row as a clipped preview with an explicit expand, window diffs (first 500 lines plus 'show all'), and virtualize the Members grid above ~300 rows instead of rendering one card per member.",
+      "test": "Merge 20 older pages of 100 items and assert merged.items.length <= hard cap and mounted row count <= window; render a 5000-line diff and assert mount time < 100ms or that a clipped placeholder is used."
+    },
+    {
+      "question_id": "UI-07",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "No host/plugin or API-version negotiation; a mismatched gateway renders a silently degraded cockpit",
+      "evidence": {
+        "kind": "test",
+        "detail": "resolvePluginVersion() only reads data.plugin_version || data.version for display (packages/desktop/src/01-state.js:114-118, consumers 07b-overview-workstreams.js:1281 and 14-index.js:156). Nothing compares it with the bundled PLUGIN_VERSION_FALLBACK or checks the state contract version (state.v / Board API v3), so a newer host with an older payload never produces a notice. Probe with a v:99 minimal payload: the panel still renders but only 245 visible characters, a member labelled 'Unknown' and no error text; a first-load failure renders 0 bytes. Empty or partial payloads also drop content silently - a zero-member room shows a blank Members pane because no members.empty string exists in 13-i18n.js.",
+        "command": "node $HERMES_HOME/cache/scratch/audit_ui_states.mjs",
+        "output": "{\"label\":\"state-v99-unknown-shape\",\"htmlBytes\":37778,\"visibleChars\":245,\"text\":\"Swarm Live ... TEAM 1 @a Unknown No board posts yet 0/0 agents ...\",\"hasErrorUi\":false} {\"label\":\"state-empty-members\",\"htmlBytes\":9899,\"hasEmptyUi\":false}",
+        "repro": "Render the composer.top surface with {ok:true, v:99, viewer:{session:'x'}, status:{}, counts:{}, members:[{session:'a',name:'a'}]} and with a zero-member fixture; assert whether a mismatch or empty-state message appears (none does)."
+      },
+      "impact": "After a plugin upgrade with a still-running gateway (or the reverse) the cockpit shows partial or empty tab content with no indication that versions disagree, so users file bugs against the wrong half and support cannot tell a schema skew from a genuinely empty room.",
+      "fix": "Compare data.v and data.plugin_version with the bundled API/plugin constants on first render; on mismatch show a persistent non-blocking banner naming both versions plus the one-line remedy (restart the gateway / reinstall the plugin) and keep read-only tabs usable. Add a members.empty string and render it when the roster is empty.",
+      "test": "SSR cases for v:3, v:99 and a missing-counts payload that assert a visible banner containing both versions, no crash, and no blank render; a zero-member case that asserts the members empty-state text."
+    }
+  ]
+}

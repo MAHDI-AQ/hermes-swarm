@@ -63,6 +63,8 @@ def get_status() -> dict[str, Any]:
         "undelivered_nudges": int(stats.get("undelivered_nudges") or 0),
         "sweep_truncated": bool(stats.get("sweep_truncated")),
         "sweep_scopes": int(stats.get("sweep_scopes") or 0),
+        # OPS-06: recovery evidence for a two-phase close that died mid-flight.
+        "closing_recovered": int(stats.get("closing_recovered") or 0),
     }
 
 
@@ -82,6 +84,7 @@ def health() -> dict[str, Any]:
 
 
 def _watchdog_loop(local_stop: threading.Event) -> None:
+    boot_reconcile_pending = True
     while not local_stop.is_set() and not _state._STOP_EVENT.is_set():
         with _state._STATE_LOCK:
             wait_s = max(0.05, float(_state._POLL_S or _state.POLL_DEFAULT_S))
@@ -89,6 +92,13 @@ def _watchdog_loop(local_stop: threading.Event) -> None:
         # R-06: an unexpected exception (or BaseException) must never kill the daemon
         # silently. Record it, back off, and keep self-healing on the next tick.
         try:
+            if boot_reconcile_pending:
+                boot_reconcile_pending = False
+                # Boot: a partition whose only work is a two-phase close that died between
+                # phase 1 and phase 2 has no open scope, so the normal open-scope discovery
+                # never selects it. Sweep those rows before the first wait so recovery is
+                # immediate at startup instead of waiting for a close retry by hand.
+                _sweep.reconcile_stuck_closing_partitions(reason="watchdog boot reconcile")
             with _state._COND:
                 _state._COND.wait_for(
                     lambda: local_stop.is_set() or _state._STOP_EVENT.is_set() or _state._WAKE_PENDING,
@@ -98,6 +108,9 @@ def _watchdog_loop(local_stop: threading.Event) -> None:
             if local_stop.is_set() or _state._STOP_EVENT.is_set():
                 break
             _discovery._sweep_once_from_disk(local_stop)
+            # Periodic: the same closing-only partitions are still invisible to the open-scope
+            # sweep above, so reconcile them on every tick as well.
+            _sweep.reconcile_stuck_closing_partitions(reason="watchdog periodic reconcile")
             _state.loop_note_recovered()
         except BaseException as exc:  # noqa: BLE001 - the daemon must survive anything
             if local_stop.is_set() or _state._STOP_EVENT.is_set():
@@ -348,6 +361,7 @@ def reset_state_for_tests() -> None:
         for key in (
             "sweeps", "actions", "iterations", "error_count", "consecutive_errors",
             "restarts", "stale_lock_reclaims", "undelivered_nudges", "sweep_scopes",
+            "closing_recovered",
         ):
             _state._STATS[key] = 0
         for key in ("last_sweep_ts", "last_iter_mono"):

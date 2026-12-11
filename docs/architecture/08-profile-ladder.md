@@ -1,341 +1,297 @@
-# Profile ladder — 3 to 128 seats
+# Architecture 08 — Profile ladder
 
-These are **presets**, not hard role caps. A profile sets the default seats, topology, mail flow,
-verification depth and visible surface. The owner can customize roles inside a profile; the core
-invariants never change.
+> **Scope:** the seat-preset ladder in `packages/plugin/_bus/profiles.py`, its consumers
+> (`packages/plugin/commands.py`, `packages/plugin/_tools/spawn.py`) and the boundary it must not
+> cross into `packages/plugin/_bus/capacity.py`.
+>
+> Operator-facing guide: **[docs/PROFILES.md](../PROFILES.md)** — the full matrix, per-profile notes
+> and selection rules live there. This page covers the module, the invariants and the wiring.
 
-## Core invariants — always on, even at 3 seats
+---
+
+## 1. What a profile is
+
+A profile (`P3 … P128`) is a **preset**, not a role cap and not a capacity claim. One preset supplies
+seven things:
+
+| Dial | Field | Example (P7) |
+|---|---|---|
+| default seat composition | `composition` | 1 primary, 1 coordinator, 1 lead, 3 workers, 1 verifier |
+| reporting lines | `Seat.reports_to` | workers → lead → coordinator → primary |
+| mail topology | `mail` | `lead_hub`, no channels, peers may DM |
+| escalation ladder | `escalation` | lead (1) → coordinator (2) → primary (3) → human (4) |
+| verification depth | `verification` | per-step, lead review, one independent verifier |
+| worktree / campaign defaults | `worktrees`, `campaigns` | required for code lanes / optional |
+| default UI surface | `ui` | `board`; panels `board, workstream_progress, claims, needs_you` |
+
+A preset **does not**:
+
+- cap role count, member count or concurrency (`caps_roles: false` on every spec);
+- whitelist role names — an unmapped role is a custom seat and spawns normally;
+- name a model, decode width, context window, TPS class or host capability;
+- relax an invariant (see §6);
+- apply retroactively — changing the config value never retires a live member, because no code path
+  enforces seat counts.
+
+---
+
+## 2. Module shape
+
+```
+ProfilePreset
+├─ name            "P7"                     canonical token
+├─ slug            "team"                   alias accepted by normalise_profile()
+├─ display_name    "Team"
+├─ topology        "single_lead"            descriptive reporting shape
+├─ composition     (Seat, ...)              the default seats
+├─ mail            {topology, channels, digest, peer_dm, owner_wake, description}
+├─ escalation      ({level, seat, wake_human}, ...)   always ends at "human"
+├─ verification    {verifiers, mode, per_step, dual_high_risk, cross_review,
+│                   independent, self_approval}
+├─ worktrees       "optional" | "required_code" | "required"
+├─ campaigns       "off" | "optional" | "on"
+├─ ui              {surface, panels[]}
+├─ best_for        prose used by the guide
+├─ overflow_behavior  "none" | "degraded" | "queue_park"
+└─ notes           prose
+```
+
+`Seat(role, count, reports_to, label)` is one block of identical seats. Every seat derives a **slot
+class**, the vocabulary the admission layer understands:
+
+| Seat | Slot class |
+|---|---|
+| `primary`, `coordinator`, `chief_of_staff`, `division_coordinator`, `program_office` | `control` |
+| `lead` | `lead` |
+| `worker`, `builder` | `worker` |
+| `verifier` | `verify` |
+
+Derived views: `seats` / `seat_count` (sum of counts), `roles`, `reporting_lines` (child seat →
+parent seat), `seats_by_class`. `to_dict()` is the wire shape and always stamps `is_preset: true` and
+`caps_roles: false`; it also mirrors `seats` as `required_active_sessions`, so a client never has to
+assume the two fields are interchangeable.
+
+---
+
+## 3. The ladder
+
+| Profile | Preset | Seats | Control / Lead / Worker / Verify | Reporting shape |
+|---|---|---:|---|---|
+| **P3** | Pocket | 3 | 1 / 0 / 1 / 1 | flat |
+| **P5** | Squad | 5 | 2 / 0 / 2 / 1 | coordinator hub |
+| **P7** | Team | 7 | 2 / 1 / 3 / 1 | single lead |
+| **P9** | Program | 9 | 2 / 2 / 4 / 1 | two leads |
+| **P12** | Studio | 12 | 3 / 3 / 4 / 2 | three leads + chief of staff |
+| **P16** | Crew | 16 | 3 / 3 / 8 / 2 | coordinator + three leads |
+| **P24** | Division | 24 | 4 / 4 / 12 / 4 | two divisions + program office |
+| **P32** | Enterprise | 32 | 6 / 6 / 16 / 4 | three divisions + program office |
+| **P48** | Federation | 48 | 8 / 8 / 24 / 8 | four divisions + program office |
+| **P64** | Corporation | 64 | 10 / 12 / 30 / 12 | six divisions + program office |
+| **P128** | Portfolio | 128 | 13 / 20 / 72 / 23 | eight divisions + program office |
+
+Default is `P5`. `PROFILE_SEATS` is derived from the presets, never hand-maintained.
+
+### Layering rule
+
+Each rung adds a layer or widens an existing one; nothing is removed on the way up:
+
+| Rung | What it adds |
+|---|---|
+| P3 | Primary, one builder, one verifier — no coordination layer |
+| P5 | a coordinator hub between Primary and workers |
+| P7 | a lead layer under the coordinator |
+| P9 | a second lead, workstream channels, campaigns on |
+| P12 | chief of staff + two verifiers (quality and security) |
+| P16 | the same shape with a deeper worker bench |
+| P24 | division coordinators + a program office |
+| P32 | a third division, a two-seat program office |
+| P48 | a fourth division; overflow posture becomes queue/park |
+| P64 | six divisions; cross-division verification mode |
+| P128 | eight divisions, the widest bench and verifier pool |
+
+The verifier always reports to the **Primary**, never into the line it judges, so the verifier stays
+outside the coordinator/lead chain at every profile. That is what makes independent judgement
+structural rather than procedural. P3's single `builder` seat is also why a request for a role named
+`worker` is not reported as custom there (§5).
+
+---
+
+## 4. Resolution and validation
+
+| Function | Contract |
+|---|---|
+| `normalise_profile(v)` | accepts `"P5"`, `"p5"`, `" 5 "`, `5`, `"PROFILE5"`, slug (`"squad"`) and `display_name`; returns `""` for anything unknown |
+| `resolve_profile(v)` | preset object; unknown or empty falls back to `DEFAULT_PROFILE` |
+| `profile_spec(name, strict=False)` | JSON spec; unknown name → P5 spec plus `requested`, `fallback: true`, `valid: false` (or `ValueError` when `strict`) |
+| `is_valid_profile(v)` | boolean, never raises |
+| `validate_profile_config(v)` | `(ok, reason)` tuple for config loading; never raises |
+| `current_profile(config)` | resolves the `profile` config key, defaulting to P5 |
+| `profile_for_seats(n)` | smallest preset that covers `n` seats |
+
+Validation is total: no input — `None`, `True`, a dict, a malformed string — can raise out of these
+entry points. The plugin is plugin-only, so every consumer tolerates the module being absent and
+degrades to "no profile line" rather than failing a turn.
+
+### Config precedence
+
+`/swarm status` resolves the profile from three sources, in order:
+
+1. the value recorded on the swarm's board (`profile`, `swarm_profile`, `seat_profile`,
+   `profile_preset`);
+2. the plugin config (`plugins.entries.hermes-swarm.config.profile`);
+3. the module's `current_profile(config)`, which always yields a preset (P5 by default).
+
+`capacity.profile` is skipped on purpose: it names the engine's decode shape, not the team preset.
+The rendered line is `Profile    <code> <name> · <n> seats`, and it is emitted whenever a profile
+resolves, so a default install still shows P5.
+
+`_hooks/config.py` normalises the effective value when config is applied: upper-case, prefix `P` when
+the token is a bare number, then fall back to `P5` if the result is not one of the eleven choices. This
+is forgiveness, not validation — the config key should carry a `P<number>` token.
+
+### Lockstep
+
+Three copies of the ladder exist and must agree:
+
+| Copy | Role |
+|---|---|
+| `_bus/profiles.py` | source of truth (compositions and every dial) |
+| `_policies/config.py` | `PROFILE_CHOICES` tuple and the `P5` default mirrored for config validation |
+| `commands.py` → `_SEAT_LADDER` | `{code: (name, seats)}` fallback for a host without the module |
+
+`plugin.yaml` exposes the same eleven choices on the `profile` key with default `P5`, described as "a
+preset, not a role cap". `test_profile_config_key_is_in_lockstep_across_manifest_and_defaults` plus the
+ladder tests are the tripwire for drift.
+
+---
+
+## 5. Advisory checks, never gates
+
+`hive_spawn` asks `validate_seats(preset, roles)` and returns the result as a `profile` block:
+
+```json
+{"name": "P5", "display_name": "Squad", "seats": 5, "requested": 5,
+ "custom_roles": ["legal_counsel"],
+ "overage": {"worker": {"requested": 3, "preset": 2}},
+ "within_preset": false, "caps_roles": false,
+ "note": "P5 is a preset composition, not a cap: custom roles and extra lanes are allowed."}
+```
+
+- `custom_roles` — names outside the composition; allowed, reported so a client can label them.
+- `overage` — a class requested beyond its preset count; allowed, reported as a planning hint.
+- `within_preset` — convenience flag: no customs and no overage.
+- `caps_roles` — constant `false`, present so a UI cannot mistake the check for enforcement.
+- `seat` / `seat_known` — added only when a single role was requested; a mapped name such as
+  `designer` resolves to the profile's worker seat rather than being reported as custom.
+
+The role→seat map is fixed and forgiving; when a profile has no seat of that kind, the lookup falls
+back before calling a role custom:
+
+| Requested kind | Falls back to |
+|---|---|
+| worker | builder |
+| builder | worker |
+| lead | coordinator |
+| chief of staff | coordinator |
+| division coordinator | coordinator |
+| program office | chief of staff, then coordinator |
+
+Any failure inside the check is swallowed and the spawn proceeds without a `profile` block. A preset
+never refuses work.
+
+---
+
+## 6. Invariants (every profile, including P3)
 
 - append-only messages; no cross-room leakage
 - one writer per claim; claims are write ACLs
-- independent verification; no self-approval
-- human-only `needs_you`; internal escalations never wake the owner
+- independent verification; no self-approval (`verification.self_approval: "forbidden"`)
+- human-only `needs_you`; only the Primary row carries `wake_human: true`
 - audit chain; every refusal is recorded
 - restart reconciliation from the board
 - close is a gate, not a decision
-- no role-count cap; the profile is a preset, not a ceiling
+- no role-count cap; the preset is not a ceiling
 
-Lower profiles remove **layers and optional machinery**, never these invariants.
+Lower profiles remove layers and optional machinery, never these. Escalation always ends at a `human`
+rung whose `wake_human` is `false`: the human is reachable, but only the Primary opens the door.
+Rung numbers are local to a profile — P3's Primary is rung 3 with nothing below it — so they compare
+within a preset, not across presets.
 
-## The ladder
+Verification dials by preset:
 
-| Profile | Name | Seats | Topology | Verification | Worktrees | Campaigns | Mail | Best for |
-|---|---|---:|---|---|---|---|---|---|
-| **P3** | Pocket | 3 | flat | 1 independent verifier | shared/optional | off | direct | one focused task |
-| **P5** | Squad | 5 | coordinator hub | 1 independent verifier | optional | off | coordinator hub | small feature or report |
-| **P7** | Team | 7 | one lead | 1 verifier + lead review | required for code | optional | lead hub | feature team |
-| **P9** | Program | 9 | two leads | 1 verifier + cross-lead review | required | on | workstream channels | multi-workstream |
-| **P12** | Studio | 12 | three leads + chief of staff | 2 verifiers + dual high-risk | required | on | channels + secretary digest | company-lite |
-| **P16** | Crew | 16 | coordinator + 3 leads | 2 verifiers + per-step | required | on | channels + digest | release team |
-| **P24** | Division | 24 | 2 division coordinators + 4 leads | 4 verifiers + cross-review | required | on | division channels | two divisions |
-| **P32** | Enterprise | 32 | 3 division coordinators + 6 leads | 4 verifiers + cross-review | required | on | division + program | enterprise program |
-| **P48** | Federation | 48 | 4 divisions + program office | 8 verifiers + dual high-risk | required | on | federated channels | multi-division (host-capacity dependent) |
-| **P64** | Corporation | 64 | 6 divisions + program office | 12 verifiers + cross-division | required | on | federated + digest | large program (parked/queued) |
-| **P128** | Portfolio | 128 | 8 divisions + program office | 23 verifiers + dual high-risk | required | on | federated + portfolio digest | portfolio / hundreds of agents |
+| Mode | `per_step` | `dual_high_risk` | `cross_review` | Presets |
+|---|---|---|---|---|
+| `single` | no | no | `none` | P3, P5 |
+| `per_step_lead_review` | yes | no | `lead` | P7 |
+| `per_step_cross_lead` | yes | no | `cross_lead` | P9 |
+| `dual_high_risk` | yes | yes | `cross_lead` (P12) / `cross_division` (P48, P128) | P12, P48, P128 |
+| `per_step_dual` | yes | yes | `cross_lead` | P16 |
+| `cross_review` | yes | yes | `cross_division` | P24, P32 |
+| `cross_division` | yes | yes | `cross_division` | P64 |
 
-## P3 — Pocket
+---
 
-```
-Primary (vision + close)
-   ├── Builder / specialist
-   └── Verifier (independent)
-```
+## 7. Boundary to the capacity layer
 
-- **Feel:** three people and a mailbox. No coordinator, no lead, no campaign, no workstream board.
-- **Mail:** worker ↔ Primary; verifier ↔ worker/Primary; direct messages only.
-- **Escalation:** worker → Primary (level 3) → human (level 4).
-- **Verification:** verifier checks the worker; Primary closes only after PASS.
-- **Worktrees:** shared repo + claims by default; native worktree optional for code.
-- **UI:** one status line, inbox, needs-you.
-- **Use:** one bug, one page, one brief, one research question.
+Profiles describe how many **logical seats** a composition implies and how the room behaves when the
+host cannot keep them all resident. They never own capacity:
 
-## P5 — Squad
+| Concern | Owner |
+|---|---|
+| seat composition, reporting lines, governance dials | `_bus/profiles.py` |
+| active-session admission, per-class reservations, queue, leases | `_bus/capacity.py` |
+| decoders, KV cache, context window, residency, model choice | inference engine / host |
 
-```
-Primary (vision)
-   └── Coordinator
-        ├── Worker A
-        ├── Worker B
-        └── Verifier (independent)
-```
+`overflow_behavior` is the preset's declared posture, not a measurement:
 
-- **Feel:** a small squad with one coordinator and a shared inbox.
-- **Mail:** workers → coordinator; coordinator → Primary; peers may mail each other.
-- **Escalation:** worker → coordinator (2) → Primary (3) → human (4).
-- **Verification:** one independent verifier; per-task PASS.
-- **Worktrees:** optional; shared repo + claims is the default.
-- **UI:** status + inbox + simple board.
-- **Use:** small feature, report, docs set, one workstream.
+- `none` — P3, P5: a small room is expected to fit.
+- `degraded` — P7 … P32: seats above the host's reported capacity still run, at degraded latency.
+- `queue_park` — P48+: surplus seats queue or park; control and verification stay reserved.
 
-## P7 — Team
+Reservation order is control → verify → lead → worker/helper regardless of profile, so verification
+can never deadlock behind worker traffic. Nothing in the profile module asserts a host number: a host
+that reports nothing leaves capacity unconfigured and the plugin imposes no ceiling of its own.
+Details: [07 — Capacity and residency](07-capacity-and-residency.md).
 
-```
-Primary (vision)
-   └── Coordinator
-        └── Lead
-             ├── Worker A
-             ├── Worker B
-             ├── Worker C (docs/research)
-             └── Verifier (independent)
-```
+---
 
-- **Feel:** one team with a lead; the coordinator only sees the lead.
-- **Mail:** workers → lead; lead → coordinator; coordinator → Primary.
-- **Escalation:** worker → lead (1) → coordinator (2) → Primary (3) → human (4).
-- **Verification:** per-step PASS; lead reviews within the team; verifier is independent.
-- **Worktrees:** native `git worktree` required for code lanes; integration by git.
-- **UI:** board + workstream progress.
-- **Use:** a real feature, a multi-file change, a small product slice.
+## 8. Where it is consumed
 
-## P9 — Program
+| Consumer | Use |
+|---|---|
+| `commands.py` — `/swarm status` | renders `Profile    <code> <name> · <n> seats` |
+| `_tools/spawn.py` — `hive_spawn` | attaches the advisory `profile` block |
+| `_hooks/config.py` | normalises the effective `profile` value on config apply |
+| `_policies/config.py` | mirrored choices and default for config validation |
+| `plugin.yaml` | `profile` key: eleven choices, default `P5` |
+| `packages/desktop` | renders the board's capacity/profile chips; it does not import this module |
 
-```
-Primary (vision)
-   └── Coordinator
-        ├── Lead A (engineering)      ├── 2 engineers
-        ├── Lead B (product/design)   ├── 1 designer
-        │                             └── 1 docs/researcher
-        └── Verifier (independent)
-```
+The desktop half never imports `_bus.profiles`; it reads whatever the board payload carries, so a
+profile change needs no rebuild of the cockpit.
 
-- **Feel:** two workstreams with channels; the coordinator is the cross-team hub.
-- **Mail:** workstream channels; leads → coordinator; cross-lead only through coordinator.
-- **Escalation:** worker → lead (1) → coordinator (2) → Primary (3) → human (4).
-- **Verification:** per-step; cross-lead review for shared surfaces; one independent verifier.
-- **Worktrees:** required; disjoint lanes; native git integration.
-- **UI:** workstream board, claims, dependencies.
-- **Use:** two parallel workstreams, product + docs, code + research.
+---
 
-## P12 — Studio (company-lite)
+## 9. Tests
 
-```
-Primary (vision)
-   └── Coordinator
-        ├── Chief of Staff / Secretary (digest, inbox, decisions)
-        ├── Lead Engineering   → 2 engineers
-        ├── Lead Product/Design → 1 designer
-        ├── Lead Quality/Sec   → 1 docs/researcher
-        ├── Verifier QA
-        └── Verifier Security (independent)
-```
+| Test | Proves |
+|---|---|
+| `test_v25_profiles.py::test_ladder_is_complete_and_seat_counts_match` | the eleven presets exist and their sums match the token |
+| `…::test_ladder_layers_appear_in_order` | flat → coordinator → lead → chief of staff → divisions → program office |
+| `…::test_reporting_lines_resolve_to_real_seats` | every `reports_to` names a seat in the same preset |
+| `…::test_verification_and_worktree_dials_follow_the_doc` | verifier counts, worktree and campaign dials |
+| `…::test_escalation_ends_at_human_and_only_primary_wakes_the_owner` | the ladder terminates; exactly one waker |
+| `…::test_validate_seats_is_advisory_never_a_cap` | custom roles and overage never reject |
+| `…::test_profile_config_key_is_in_lockstep_across_manifest_and_defaults` | manifest, module and fallback ladder agree |
+| `test_v25_profile_e2e.py::test_p3_flat_profile_end_to_end` / `…p5…` / `…p7…` | live spawn paths at three rungs |
+| `…::test_p7_configured_capacity_queues_surplus_worker` | preset seats versus configured capacity, no deadlock |
 
-- **Feel:** a small company. The secretary keeps the digest; leads own domains; two verifiers
-  separate quality and security.
-- **Mail:** workstream channels + secretary digest; leads → coordinator; coordinator → Primary;
-  verifiers independent; only Primary reaches human.
-- **Escalation:** worker → lead (1) → coordinator (2) → Primary (3) → human (4); security/quality
-  can block at verification without becoming a manager.
-- **Verification:** per-step + dual verification for high-risk changes; cross-review between leads.
-- **Worktrees:** required; integration is a gate; no false verified close.
-- **UI:** full cockpit, capacity, health, needs-you, workstreams.
-- **Use:** a release-sized product slice, a multi-team program, a company-style build.
+Run them with `pytest packages/plugin/tests -q --tb=short`.
 
-## Large profiles
+---
 
-### P16 — Crew
+## Related
 
-```
-Primary
-Coordinator
-Chief of Staff
-3 Leads (Engineering, Product/Design, Quality/Security)
-8 Workers
-2 Verifiers (QA, Security)
-```
-
-- One release team; per-step verification; two independent verifiers.
-- Fits exactly when the host reports 16 or more active sessions; above its `decode_slots` the seats run degraded.
-- Campaigns on; worktrees required; full cockpit.
-
-### P24 — Division
-
-```
-Primary
-2 Division Coordinators
-Program/Chief
-4 Leads
-12 Workers
-4 Verifiers
-```
-
-- Two divisions, each with two leads; the program office handles cross-division dependencies.
-- 24 logical seats; capacity is host-reported. Seats above the host's `decode_slots` run degraded.
-- Four verifiers allow parallel QA/security lanes.
-
-### P32 — Enterprise
-
-```
-Primary
-3 Division Coordinators
-2 Program/Chief
-6 Leads
-16 Workers
-4 Verifiers
-```
-
-- Three divisions, six leads, sixteen workers; program office owns cross-division risk.
-- 32 logical seats; capacity is host-reported. A host with fewer active sessions queues/parks the excess, and
-  seats above `decode_slots` run degraded.
-- Four verifiers; cross-review; worktrees required; full cockpit + capacity.
-
-### P48 — Federation
-
-```
-Primary
-4 Division Coordinators
-3 Program/Chief
-8 Leads
-24 Workers
-8 Verifiers
-```
-
-- Four divisions; 48 logical seats.
-- **Exceeds many host profiles.** The capacity governor queues/parks the excess above the host-reported
-  `active_sessions` and marks the room `oversubscribed`; control/verify/lead reservations still hold.
-  Expect queueing and long wall-clock.
-- Use only when the host advertises at least 48 active sessions, or for batch work where waiting is acceptable.
-
-### P64 — Corporation
-
-```
-Primary
-6 Division Coordinators
-3 Program/Chief
-12 Leads
-30 Workers
-12 Verifiers
-```
-
-- Six divisions; 64 logical seats; cross-division review.
-- Requires a host with 64+ active capacity or a federated deployment; otherwise the extra seats are parked.
-- Twelve verifiers; dual verification for high-risk lanes; portfolio digest.
-
-### P128 — Portfolio
-
-```
-Primary
-8 Division Coordinators
-4 Program/Chief
-20 Leads
-72 Workers
-23 Verifiers
-```
-
-- Eight divisions; 128 logical seats; portfolio-level digest.
-- Requires a host advertising 128+ active sessions or multiple federated swarms. On a smaller host the surplus
-  is queued/parked; this is a batch/portfolio profile, not interactive.
-- 23 verifiers; dual high-risk; cross-division review; program office owns dependencies.
-
-**Rule for P48+:** the profile is a requested composition, not a promise of 48/64/128 simultaneously decoding.
-The host-reported capacity profile is authoritative. If the host cannot support it, the plugin queues/parks
-sessions, marks the room oversubscribed, and never deadlocks control/verification.
-
-## Governance dials
-
-| Dial | P3 | P5 | P7 | P9 | P12 |
-|---|---|---|---|---|---|
-| Layers | flat | coordinator | + lead | + second lead | + chief of staff |
-| Independent verifier | 1 | 1 | 1 | 1 | 2 |
-| Per-step verification | — | — | ✓ | ✓ | ✓ |
-| Cross-review | — | — | lead review | cross-lead | dual high-risk |
-| Campaigns/loops | off | off | optional | on | on |
-| Worktrees | optional | optional | required (code) | required | required |
-| Mail | direct | hub | lead hub | channels | channels + digest |
-| Human `needs_you` | Primary only | Primary only | Primary only | Primary only | Primary only |
-| Capacity seats | 3 | 5 | 7 | 9 | 12 |
-| UI | status | status + inbox | board | workstreams | full cockpit |
-
-### Large profile dials
-
-| Dial | P16 | P24 | P32 | P48 | P64 | P128 |
-|---|---|---|---|---|---|---|
-| Division coordinators | — | 2 | 3 | 4 | 6 | 8 |
-| Program/chief | 1 | 1 | 2 | 3 | 3 | 4 |
-| Leads | 3 | 4 | 6 | 8 | 12 | 20 |
-| Workers | 8 | 12 | 16 | 24 | 30 | 72 |
-| Verifiers | 2 | 4 | 4 | 8 | 12 | 23 |
-| Campaigns | on | on | on | on | on | on |
-| Worktrees | required | required | required | required | required | required |
-| UI | cockpit | divisions | enterprise | federated | corporation | portfolio |
-| `active_sessions` needed for full seats | 16 | 24 | 32 | 48 | 64 | 128 |
-| Behavior above host capacity | — | degraded | degraded | queue/park | queue/park | queue/park |
-
-## Capacity relationship
-
-Profile seats are **logical active agents**, not model decode slots. The engine still owns KV cache,
-decode slots and residency, and reports the capacity numbers.
-
-- P3/P5 run in any host profile that advertises at least 5 active sessions.
-- P7/P9 fit comfortably within `decode_slots` on a host that reports 9 or more decode slots.
-- P12 fits within `decode_slots` with control/verifier reservations; a batch profile may run it wider.
-- P16 fits a host advertising 16 `active_sessions` exactly; P24/P32 need `active_sessions` at least equal to
-  their seat count, so seats above `decode_slots` are degraded.
-- P48/P64/P128 usually exceed host `active_sessions`: the governor queues/parks the excess, marks the room
-  `oversubscribed`, and keeps control/verifier/lead reservations. They need a larger host or federated
-  swarms for interactive use.
-- Control, verifier and lead seats are reserved; workers/helpers queue or park.
-- No profile adds a role-count cap; it only selects a default composition.
-
-## Config shape
-
-```yaml
-plugins:
-  entries:
-    hermes-swarm:
-      config:
-        profile: 7              # 3 | 5 | 7 | 9 | 12 | 16 | 24 | 32 | 48 | 64 | 128
-        profile_customize: true # allow role names/personas to vary
-        capacity:
-          active_sessions: <host-reported>
-          profile: <host profile name>   # e.g. a wide-context or batch shape
-```
-
-A profile preset supplies:
-
-- seat list and reporting lines
-- mail topology and escalation ladder
-- verification depth
-- worktree/campaign defaults
-- default UI surface
-
-It does **not** override core invariants.
-
-## Selection rules
-
-- **P3:** one task, one specialist, one verifier.
-- **P5:** one small workstream, coordinator needed.
-- **P7:** one team, one lead, multiple files.
-- **P9:** two workstreams, cross-team dependencies.
-- **P12:** release-sized, multiple domains, security/quality separation.
-- **P16:** release team with two verifiers and a chief of staff.
-- **P24:** two divisions with cross-division program office.
-- **P32:** enterprise program on a host advertising 32 or more active sessions.
-- **P48/P64/P128:** batch/portfolio or a larger host; queue/park above host capacity.
-
-Default: **P5**. Escalate to P7/P9/P12/P16/P24/P32 when the work has multiple owners or a real integration gate.
-Use P48+ only for batch/portfolio or a host that advertises the capacity; they are not interactive on a
-smaller host. Do not use P12+ for a one-file change; it is overhead.
-
-## Implementation phases
-
-1. **Presets and validation** — profile table, seat composition, config schema, docs.
-2. **Spawn topology** — enforce reporting lines and seat classes; profile is a preset, not a cap.
-3. **Mail and escalation** — authority ladder per profile; no worker/lead direct owner wake.
-4. **Verification** — per-task/per-step/dual modes; independent verifier required at every profile.
-5. **Worktrees and campaigns** — optional at P3/P5, required at P7+, campaigns at P9+.
-6. **UI** — status-only at P3, inbox at P5, board at P7, workstreams at P9, cockpit at P12+.
-7. **Federation** — division coordinators and program office at P24+; queue/park semantics above engine capacity.
-8. **Live runs** — one task at P3, one feature at P5/P7, two workstreams at P9, release team at P16, divisions at P24/P32, batch at P48+.
-9. **Marketplace** — document the ladder; keep P3/P5 as the simple front door.
-
-## Acceptance
-
-- P3: worker cannot self-verify; verifier PASS; Primary close; no owner wake from worker.
-- P5: coordinator routes; worker → coordinator → Primary; needs_you only human.
-- P7: lead layer; per-step PASS; worktree isolation; close gate.
-- P9: two leads; cross-lead mail through coordinator; no cross-team claim collision.
-- P12: secretary digest; two verifiers; dual high-risk; capacity board; no false verified close.
-- P16: 16 seats; fits a host reporting 16+ active sessions; two verifiers; chief of staff digest; no false close.
-- P24/P32: division coordinators; program office; seats above `decode_slots` degraded; control/verifier reserved.
-- P48/P64/P128: queue/park above host capacity; oversubscribed marker; no deadlock; no false verified close.
-- All profiles: no role-count cap, no arbitrary governance layer, no worker/lead human wake.
+- [PROFILES.md](../PROFILES.md) — choosing a profile, full matrix, per-profile notes.
+- [07 — Capacity and residency](07-capacity-and-residency.md) — the host-owned numbers.
+- [03 — Execution, worktrees, watchdog](03-execution-runner-worktrees-watchdog.md) — how lanes, claims
+  and worktrees carry a preset's defaults.

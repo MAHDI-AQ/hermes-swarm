@@ -200,4 +200,6 @@ Every Python runtime module is now `<=1,100` L. The net +848 runtime LOC is faca
   5. [`04-tools-schemas-and-skills.md`](architecture/04-tools-schemas-and-skills.md) — `9` `hive_*` tools, deferred schemas (`3,570.25` tok), `B5` attachment confinement, `C1`/`B4`/`E1–E3`/`D1–D2`, `2` skills + `6` references.
   6. [`05-board-api-transport-telemetry.md`](architecture/05-board-api-transport-telemetry.md) — `board_state.py`, `plugin_api.py`, WS/SSE/Desktop bridge push architecture, `LIVE_TELEMETRY` ⋈ `state.db`, `/flamegraph`, `/replay`/`/fork`.
   7. [`06-desktop-cockpit-packaging-tests.md`](architecture/06-desktop-cockpit-packaging-tests.md) — `packages/desktop` (`22` modules -> `plugin.js`), `64x64` mascots, EN/AR i18n, `scripts/install.py`, live gateway E2E.
-  > Dossiers `01`–`06` are v23 behavioral baselines; their `file:line` pointers resolve through `00-v24-decomposition-map.md`.
+  8. [`07-capacity-and-residency.md`](architecture/07-capacity-and-residency.md) — host-reported capacity governor, queue/park/residency, control/verify reservations, deadlock avoidance.
+  9. [`08-profile-ladder.md`](architecture/08-profile-ladder.md) — P3–P128 profile presets, seat composition, reporting lines, verification and escalation defaults.
+  > Dossiers `01`–`06` are v23 behavioral baselines; their `file:line` pointers resolve through `00-v24-decomposition-map.md`. Dossiers `07`–`08` are v25 work-in-progress baselines.

@@ -1,0 +1,383 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "core: governance, API envelopes, UX status, reliability",
+  "title": "Reverify 3 (core) - governance residuals, typed 405/404, API-06, WS scope, needs_you, README status, cross-process liveness, nudges, supervisor, cancellation, submit fence",
+  "candidate": {
+    "commit": "3857258",
+    "commit_full": "38572584eb047febad36d4bc3cd1bf987fbe87dd",
+    "branch": "v25-production-readiness",
+    "version": "24.0.0",
+    "date_utc": "2026-12-11T11:44:00Z"
+  },
+  "verifier": {
+    "role": "independent read-only verifier (reverify-3)",
+    "constraints": [
+      "no code edits",
+      "no installs",
+      "no git writes",
+      "no swarm tools",
+      "no live model calls"
+    ],
+    "only_write": "docs/v25/findings/reverify3-core.json",
+    "probe_source": "$TMPDIR/reverify3-core/{rv3,gov,api,ux,rel,extra,extra2}.py (plus a frozen-3857258 export)"
+  },
+  "method": "Read-only probes, not the fix agent's tests. Because the shared worktree moved off the frozen candidate during the session (HEAD advanced to ab95d26, a docs-only commit, and a concurrent worker left uncommitted code edits in 16 files), every probe was re-run against a read-only `git archive 3857258` export and modules were loaded from that export (verified: the bus and tools modules resolve under frozen-3857258). Each probe used a throwaway HERMES_HOME with its own plugin bus DB; the repository's own DB was never opened. Governance/UX/reliability scenarios were seeded with the bus helpers (scope_open, roster_upsert, step_create, step_claim_cas, artifact_add, evidence_record, step_submit, pending_action_enqueue, escalation_open) and driven through the real agent tools (hive_scope, hive_spawn, hive_task, hive_submit) with a minimal PluginContext stub. API probes mounted the plugin router in FastAPI and drove it with a TestClient (raise_server_exceptions=False) plus real WS handshakes with Origin http://localhost:8787. Reliability probes used real child processes (python sleeper) for the peer-owner and cancel paths. The repository's own four v25 suites were also run on the same frozen export as secondary evidence (71 passed).",
+  "environment": {
+    "python": "C:/tmp/venv-swarm/Scripts/python.exe (3.11.15)",
+    "plugin_version": "24.0.0",
+    "probe_programs": 6,
+    "probe_cases": 57,
+    "probe_pass": 57,
+    "probe_fail": 0,
+    "repo_suites_on_frozen_export": "tests/test_v25_governance_residuals.py, test_v25_reliability_fixes.py, test_v25_ux_commands.py, test_v25_api_residuals.py -> 71 passed",
+    "worktree_note": "Started clean at 3857258; HEAD later advanced to ab95d26 (docs/v25/plan.md only) and 16 tracked files plus 8 untracked files appeared from a concurrent worker. None of those edits are part of 3857258 and none were used as evidence.",
+    "repo_worktree_at_end": "untouched by this verifier; only docs/v25/findings/reverify3-core.json added"
+  },
+  "status": "PASS_WITH_RESIDUALS",
+  "results": [
+    {
+      "question_id": "GOV-01 (force-close payload)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "A forced close names the skipped writers and stays verified=false; a verified close never claims a skip; a non-owner cannot force close.",
+      "cases": [
+        "G1_force_close_payload",
+        "G1b_verified_close_clean",
+        "G1c_force_close_no_skip_claim",
+        "X3_force_close_owner_only",
+        "Y1_forced_failed_writer_reporting"
+      ],
+      "observed": {
+        "skip_live_writer_then_close": "hive_task(skip) -> status=skipped; close(force=false) -> ok=false, error_code=verification_gate",
+        "close_force_true": "ok=true, closed=true, verified=false, forced=true, skipped_writers=['api'], skipped_writer_steps[0]={step_id:1, skipped:true, reason='...skipped after producing a delta; an independent PASS verdict for attempt 1 is required...'}; closed_by absent from the payload",
+        "db_row_after_force": "state=closed, closed_by='forced'",
+        "verified_close": "ok=true, verified=true, no skipped_writers, no forced flag",
+        "force_close_without_skips": "open pending step -> refused verification_gate; force -> ok=true, forced=true, verified=false, no skipped_writers (never invents one)",
+        "force_close_by_worker": "ok=false, error_code=rejected ('Only the swarm owner or coordinator may close'); scope stayed open",
+        "force_close_over_failed_writer": "verified=false, forced=true, skipped_writers absent, next absent (see residual R2)"
+      },
+      "residual": "A forced close whose only blocker is a failed (not skipped) writer reports verified=false with forced=true and no skipped_writers/next, and the preceding verification_gate refusal carries no blocking_steps: the machine marker is honest but the payload does not name the failed step."
+    },
+    {
+      "question_id": "GOV-02 (skip honesty)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Skipping an already-done step is reported as a no-op (status=done, changed=false, already_terminal=true) and cannot launder an unverified writer past the close gate; a live step still skips.",
+      "cases": [
+        "G2_skip_honesty"
+      ],
+      "observed": {
+        "skip_done_step": "status=done, skipped=false, changed=false, already_terminal=true, next explains nothing was changed",
+        "step_row": "status stayed done",
+        "close_after_noop": "ok=false, error_code=verification_gate (no laundering)",
+        "skip_live_step": "status=skipped, skipped=true, changed=true; row status=skipped"
+      },
+      "residual": "None observed."
+    },
+    {
+      "question_id": "GOV-03 (children_max semantics)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "children_max is advertised as a concurrent-child-turn cap, not a sibling ceiling: 20 siblings still spawn, count cap is 0, and the runner's leaf semaphore uses the same host knob.",
+      "cases": [
+        "G3_children_max_semantics",
+        "X1_children_max_is_turn_concurrency"
+      ],
+      "observed": {
+        "limits": {
+          "children_max": 16,
+          "children_concurrency_max": 16,
+          "children_max_semantics": "concurrent_child_turns",
+          "children_count_cap": 0,
+          "workers_max": 15,
+          "spawn_depth": 4,
+          "tree_cap": 0,
+          "member_cap": 0
+        },
+        "fanout": "hive_spawn with 20 workers -> ok=true, spawned=20",
+        "enforcement": "_effective_leaf_concurrency_cap(ctx max_concurrent_children=3)=3, (=0)=0; the child-turn path acquires its leaf semaphore with that value"
+      },
+      "residual": "Two sources feed the number (the set_limits global and the ctx 'max_concurrent_children' config); _hooks/config.py pushes the same resolved host knob into both, but a bare set_limits() call alone changes only the advertised value."
+    },
+    {
+      "question_id": "GOV-04 (stuck-closing recovery)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A scope stranded in 'closing' by a crashed two-phase close is recovered by the close retry and by reopen; a genuinely in-flight close is refused with a typed scope_close_in_progress, and recovery never fabricates verification.",
+      "cases": [
+        "G4a_close_retry_recovers_stuck",
+        "G4b_reopen_and_inflight_guard",
+        "G4c_sweep_preserves_work",
+        "X4_reconciler_wiring"
+      ],
+      "observed": {
+        "crash_then_close_retry": "state forced to 'closing' with no live mark -> hive_scope(close) ok=true, closed=true, verified=true, recovered_from_stuck_closing=['sw-rv3-g4a']",
+        "crash_then_reopen": "reopen -> ok=true, state open",
+        "in_flight_close": "a live phase-1 mark -> close ok=false, error_code=scope_close_in_progress; reopen ok=false, scope_close_in_progress + operator_action; reconciler recovers [] and reports skipped/operator_action=wait_for_inflight_close; scope stays closing",
+        "sweep": "scope_reconcile_stuck_closing(conn) reopened every orphaned closing scope; step count 2->2, verdict count 1->1, scope_verification_summary.has_judge_pass=true, scope_qa_gate.ok=true",
+        "wiring": "one definition (_bus/scopes.py:426) and one production reference (reopen getattr); no boot/sweep caller"
+      },
+      "residual": "Recovery is on-demand only: the sweep entry point exists but is never called at boot or from the watchdog, so a scope orphaned in 'closing' stays wedged until an agent retries close or reopen."
+    },
+    {
+      "question_id": "API-06 (typed 404/400/413 + 405 envelope)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Artifact/attachment/replay/transcript never answer an untyped or 200-with-error failure, and wrong-method/unknown-route requests now use the plugin envelope instead of FastAPI {detail}.",
+      "cases": [
+        "G5_typed_405_404",
+        "A1_artifact_unknown_404",
+        "A2_artifact_missing_id_400",
+        "A3_artifact_valid_200",
+        "A4_artifact_oversized_413",
+        "A5_attachment_unknown_404",
+        "A6_attachment_malformed_400",
+        "A7_attachment_foreign_scope_404",
+        "A8_replay_huge_seq_400",
+        "A9_replay_valid_seq_200",
+        "A10_replay_negative_400",
+        "A11_transcript_huge_after_400",
+        "A12_transcript_huge_before_400",
+        "A13_transcript_valid_200",
+        "X5_head_options_typed"
+      ],
+      "observed": {
+        "405": "DELETE /state -> 405 {ok:false, error_code:method_not_allowed, http_status:405, allowed_methods:['GET']} + Allow: GET; GET /say -> 405 allowed_methods ['POST']; PUT /artifact -> 405; no 'detail' key anywhere",
+        "404": "GET /<unknown> -> 404 {ok:false, error_code:not_found, http_status:404}",
+        "artifact": "unknown id -> 404 not_found; missing id -> 400 invalid_request; valid -> 200; 2.2MB body -> 413 too_large 'attachment exceeds 2MB text limit'",
+        "attachment": "unknown sha -> 404 not_found; malformed sha -> 400 invalid_request; foreign sub-scope -> 404 scope_not_found; no stack/SQL/db-path markers",
+        "replay": "seq=10^30 -> 400 invalid_query_parameter 'seq must be <= 4611686018427387904'; seq=1e9 -> 200 ok; seq=-1 -> 400",
+        "transcript": "after=10^30 -> 400; before=10^30 -> 400; valid member -> 200 ok:true",
+        "head_options": "HEAD /state and OPTIONS /state -> typed 405 (Allow: GET) (see residual R4)"
+      },
+      "residual": "HEAD and OPTIONS on read routes answer the typed 405: the envelope is consistent, but an HTTP client that probes with HEAD sees a failure where GET succeeds."
+    },
+    {
+      "question_id": "API-02 (WS scope guard)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "An unknown or foreign scope id on the WS answers a typed error frame (scope_not_found/404) and closes 1008 without a state object; own sub-scope, root and 'all' still stream, and a mid-socket subscribe behaves identically.",
+      "cases": [
+        "A14_ws_unknown_scope_typed",
+        "A15_ws_foreign_root_typed",
+        "A16_ws_foreign_sub_typed",
+        "A17_ws_own_sub_streams",
+        "A18_ws_root_streams",
+        "A19_ws_all_aggregate",
+        "A20_ws_mid_socket_subscribe_typed"
+      ],
+      "observed": {
+        "unknown": "{type:error, error_code:scope_not_found, http_status:404} then WebSocketDisconnect 1008; no 'state' key",
+        "foreign_root": "same typed error + 1008; no room-B sentinel in any frame",
+        "foreign_sub": "same typed error + 1008",
+        "own_sub": "hello, state.ok=true, active_scope.scope_id='rv3-room-a:sub'",
+        "root": "hello, active_scope.scope_id='rv3-room-a'",
+        "all": "hello, active_scope.scope_id='all'",
+        "mid_socket_subscribe": "hello then {type:error, error_code:scope_not_found, http_status:404} then 1008"
+      },
+      "residual": "Unchanged from reverify2 and out of this pass's scope: the identity-error frame (no viewer) and the foreign swarm-ref frame are still untyped; only scope-id failures got the typed contract."
+    },
+    {
+      "question_id": "UX-01 (board needs_you)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Board needs_you is human-only: internal escalation rungs and non-Primary 'human' escalations do not raise it, a Primary-authored level-4 decision or a pending Tier-3 approval does, and a closed room never alerts.",
+      "cases": [
+        "U1_internal_escalation_no_needs_you",
+        "U2_non_owner_human_audience_reclassified",
+        "U3_primary_human_need_raises",
+        "U4_pending_approval_raises",
+        "U5_closed_room_no_alert"
+      ],
+      "observed": {
+        "worker_to_lead_decision": "needs_you=false, total=0, internal_escalations=1, human_escalations=0",
+        "coordinator_with_audience_human": "reclassified to 'primary'; needs_you=false, human=0",
+        "primary_human_need": "needs_you=true, total=1, level=4, summary surfaced",
+        "pending_approval": "needs_you=true, total=1, args_preview={tool:terminal, command:'git push origin feat/rv3', branch:'feat/rv3'}",
+        "closed_room": "before=true, after=false, total=0"
+      },
+      "residual": "None observed."
+    },
+    {
+      "question_id": "UX-02 (/swarm status needs_you)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "The /swarm status digest now reads the board's authoritative awaiting block: it names a pending approval or a human decision instead of 'nothing right now', stays quiet for internal escalations, and keeps the digest free of scope ids/role profiles/tool jargon.",
+      "cases": [
+        "U6_digest_names_pending_approval",
+        "U7_digest_names_human_decision",
+        "U8_digest_internal_only_is_quiet",
+        "U9_digest_paused_human_next_step"
+      ],
+      "observed": {
+        "pending_approval": "'Needs you  1 approval - terminal: git push origin feat/digest' / Next: open the Swarm panel; zero leak markers (no scope id, no tool jargon, no role_profile)",
+        "human_decision": "'Needs you  1 decision - Ship the migration now?'",
+        "internal_only": "'Needs you  nothing right now'",
+        "paused_plus_human": "'Phase paused' + Next 'answer it in the Swarm panel (Desktop), then /swarm resume'"
+      },
+      "residual": "The digest shows the scrubbed approval command summary; that is the intended 'name what needs you' behaviour, not a leak."
+    },
+    {
+      "question_id": "UX-03 (README status)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The README's audit-status prose now matches the ledger counts (9 of 13 domains, 72/101 answered, 55 passed) and the stale 0/101, 'audit has not run' and 19 PASS/17 UNVERIFIED claims are gone.",
+      "cases": [
+        "U10_readme_status_counts_match_ledger"
+      ],
+      "observed": {
+        "stale_markers": [],
+        "readme_phrase": "Nine of the 13 domains are answered",
+        "ledger": "total 101 / answered 72 / passed 55; answered domains ARCH INS COLD LIFE SCALE DATA SEC GIT API; unstarted UI OS MKT OPS",
+        "ledger_candidate_sha": "UNSET",
+        "readme_claims_exact_sha": true,
+        "readme_405_example": true
+      },
+      "residual": "README says the ledger carries 'the exact candidate SHA' but the ledger header still reads UNSET, and it still lists the unmatched-route 405 envelope as a blocker 'being fixed' although it is implemented and proven here; ledger rows API-06, REV-API-405, REV-UX-STATUS, REV-GOV-SKIP and REV-RELIABILITY are stale at 3857258 (all understate, none overstate)."
+    },
+    {
+      "question_id": "REL-01 (cross-process liveness)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A member owned by another live process is never reclaimed on the 45s roster stamp: the sharded sidecar union and the 300s long-tool window protect it, and only real silence reclaims it as peer_silent; a dead owner is reclaimed at once as restart_orphan.",
+      "cases": [
+        "RL1_cross_process_liveness",
+        "RL1b_dead_owner_reclaimed"
+      ],
+      "observed": {
+        "live_peer_with_shard": "no zombie_active_member, roster active, claim lease kept, step attempt 1",
+        "live_peer_no_shard_60s": "no zombie; lease kept (60 < 300s foreign window)",
+        "live_peer_400s_silent": "zombie_active_member with zombie_reason=peer_silent; roster waiting; claims released",
+        "dead_owner": "zombie_reason=restart_orphan; roster waiting"
+      },
+      "residual": "Liveness of a peer depends on that peer writing a sharded sidecar; a live process that writes none is reclaimed after the documented 300s window (peer_silent), which is the intended trade-off, not a regression."
+    },
+    {
+      "question_id": "REL-02 (nudge delivery)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A refused or unbound wake is not a nudge: it consumes no ladder budget, never advances a tier, never latches watchdog_muted and never opens a human escalation; the first delivered nudge is still nudge #1.",
+      "cases": [
+        "RL2_undelivered_not_a_nudge",
+        "X2_delivery_classifier"
+      ],
+      "observed": {
+        "four_ticks_refused": "each tick -> rule *_undelivered, nudge=0, budget count 0, escalated=false, muted=false, no open human escalation; transport_degraded flips true at the 3rd consecutive failure",
+        "transport_heals": "next sweep -> parked_active_step with nudge=1 (budget was untouched)",
+        "classifier": "ok+woke -> delivered; ok+not-woke -> undelivered; ok=false -> undelivered; deduped/queued -> delivered; skipped -> undelivered; non-dict -> undelivered"
+      },
+      "residual": "None observed."
+    },
+    {
+      "question_id": "REL-03 (watchdog supervisor)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "The daemon survives a raising sweep and keeps iterating; the supervisor restarts a silently dead loop, abandons and replaces a wedged one, and the start/stop boundary never joins an unstarted thread.",
+      "cases": [
+        "RL3a_daemon_survives_sweep_error",
+        "RL3b_supervisor_restarts_dead_and_wedged",
+        "RL3c_concurrent_start_stop_safe"
+      ],
+      "observed": {
+        "raising_sweep": "error_count=1, last_error='RuntimeError: rv3 synthetic sweep failure', iterations=5, consecutive_errors=0, thread_alive/running true",
+        "dead_loop": "ensure_started -> thread_alive true, restarts=1, published thread ident not None",
+        "wedged_loop": "sweep_age > stall window -> degraded=true; _supervise_once reason=thread_wedged, thread replaced, restarts=2, healthy again",
+        "churn": "0.5s of concurrent ensure_started/stop -> zero exceptions, no hung threads, final thread_alive=false, supervisor_alive=false"
+      },
+      "residual": "None observed."
+    },
+    {
+      "question_id": "REL-04 (cancellation)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Scope cancel kills the registered lane's real process tree, reports enforced/cancelled_while_running, releases path leases and keeps worktree deletion blocked while a runner is still registered; self/protected pids are refused.",
+      "cases": [
+        "RL4a_cancel_kills_tree",
+        "RL4b_self_kill_refused",
+        "RL4c_dead_lane_cancel_safe"
+      ],
+      "observed": {
+        "kill": "cancelled>=1, child exited, report {enforced:true, cancelled_while_running:true, kill:{attempted:1, killed:1, survivors:[]}}",
+        "post_cancel_state": "active_runners=['rv3r_proc'], lane_pids={}, safe_to_delete=false; after unregister -> safe_to_delete=true; open claims 0",
+        "self_protection": "registering the verifier's own pid returns false; killing it returns ok=false 'refused: protected pid'; process alive",
+        "dead_lane": "cancel returns 0, lane_pids cleared, no exception"
+      },
+      "residual": "Cosmetic: a successful taskkill can still carry a non-empty per-PID error string about a child PID while killed=1 and survivors=[]."
+    },
+    {
+      "question_id": "REL-05 (submit generation fence)",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A submit from a reclaimed run generation is refused with stale_owner before any write, audited, and leaves the step untouched; the current generation wins; a cross-process unmanaged caller is fenced; a verifier can still judge another lane.",
+      "cases": [
+        "RL5_submit_generation_fence",
+        "RL5b_foreign_process_submit_fenced",
+        "RL5c_verifier_judge_still_allowed"
+      ],
+      "observed": {
+        "reclaimed_step": "ok=false, error_code=stale_owner, reason=unowned_step; step stays pending with no owner; 0 delta artifacts; 1 audit-chain row submit_stale_owner/deny",
+        "superseded_generation": "old token -> stale_owner, reason=generation_mismatch; step stays active; current token -> ok=true, step done",
+        "foreign_process": "a stamp whose owner_run_pid is another live process, caller token 0 -> stale_owner, reason=generation_other_process",
+        "verifier": "verifier token 77 judging another lane -> ok=true, verdict=PASS"
+      },
+      "residual": "None observed."
+    }
+  ],
+  "residual_risks": [
+    {
+      "id": "R1",
+      "severity": "P3",
+      "area": "governance/recovery",
+      "statement": "Stuck-closing recovery is on-demand only (close retry + reopen). scope_reconcile_stuck_closing(conn) has no boot or watchdog caller, so a scope orphaned in 'closing' by a crash stays wedged until an agent retries close/reopen."
+    },
+    {
+      "id": "R2",
+      "severity": "P3",
+      "area": "governance/reporting",
+      "statement": "A forced close blocked only by a failed (non-skipped) writer returns {closed:true, verified:false, forced:true} with no skipped_writers and no next action; the preceding verification_gate refusal carries no blocking_steps, so the failed step is never named."
+    },
+    {
+      "id": "R3",
+      "severity": "P3",
+      "area": "docs/status",
+      "statement": "README points at the ledger for 'the exact candidate SHA' while the ledger's candidate SHA is UNSET, and README still cites the unmatched-route 405 envelope as a blocker 'still being fixed' although it is implemented and proven at 3857258; ledger rows API-06, REV-API-405, REV-UX-STATUS, REV-GOV-SKIP and REV-RELIABILITY are stale (they understate, never overstate)."
+    },
+    {
+      "id": "R4",
+      "severity": "P3",
+      "area": "api/http",
+      "statement": "HEAD and OPTIONS on read routes answer a typed 405 (Allow: GET) because this FastAPI's GET routes do not advertise HEAD; the envelope is consistent but a HEAD health probe fails where GET succeeds."
+    },
+    {
+      "id": "R5",
+      "severity": "info",
+      "area": "governance/limits",
+      "statement": "children_max is fed from two sources (the set_limits global and the ctx 'max_concurrent_children' config). _hooks/config.py pushes the same resolved host knob into both, but calling set_limits alone changes only the advertised number, not the enforced leaf-turn cap."
+    },
+    {
+      "id": "R6",
+      "severity": "info",
+      "area": "reliability/liveness",
+      "statement": "A peer process is treated as live only while its sharded sidecar proves it; a live process that writes no shard and stays silent past the 300s long-tool window is reclaimed as peer_silent (documented window)."
+    },
+    {
+      "id": "R7",
+      "severity": "info",
+      "area": "reliability/cancel",
+      "statement": "A successful taskkill can record a non-empty error string about a child PID in the kill details while killed=1 and survivors=[] - cosmetic noise in the cancel report."
+    },
+    {
+      "id": "R8",
+      "severity": "P3",
+      "area": "api/ws",
+      "statement": "Out of scope for this pass and unchanged: the WS identity-error frame (no viewer) and the foreign swarm-ref 'ready ok:false' frame remain untyped; only scope-id failures answer the typed 404/1008 contract."
+    }
+  ],
+  "not_run": [
+    "Tier-3 approval surface (governance/auth code unchanged since 35620dd where reverify2 PASSed it)",
+    "capacity governor / profile ladder (separate lens; reverify3-capacity-scrub.json)",
+    "git worktree escape (separate lens; reverify3-git-escalation.json)",
+    "installed-host behaviour (no install, no gateway restart; all probes are in-process against the frozen export)"
+  ],
+  "summary": "At 3857258 all 14 core clauses pass across 57 independent probe cases (0 failures) plus 71 repository tests on a frozen export. Governance: a forced close names skipped_writers and stays verified=false while a verified close never claims a skip and a worker cannot force close; skip on a done step is an honest no-op that cannot launder an unverified writer past verification_gate; children_max is advertised and enforced as concurrent child turns (20 siblings still spawn, count cap 0); a crashed two-phase close is healed by the close retry and by reopen, a live in-flight close is refused with scope_close_in_progress, and recovery leaves steps/verdicts untouched and the gate honest. API: 405 is now a typed method_not_allowed envelope with Allow/allowed_methods, unknown routes are a typed 404, artifact/attachment/replay/transcript answer typed 404/400/413 (no 200-with-error) and the WS answers scope_not_found/404 + close 1008 for unknown/foreign scopes (including mid-socket subscribe) while own sub-scope, root and 'all' still stream. UX: board needs_you is human-only (internal rungs and non-Primary 'human' audience do not raise it; a Primary level-4 decision or pending Tier-3 approval does; a closed room never alerts) and /swarm status reads the same awaiting block instead of printing 'nothing right now' over a real decision; README audit counts now match the ledger (9/13 domains, 72/101 answered, 55 passed) with no 0/101 or 19-PASS leftovers. Reliability: cross-process liveness honours the sharded sidecar and the 300s foreign window (dead owner -> restart_orphan, silence -> peer_silent), an undelivered wake consumes no budget and never mutes, the watchdog survives a raising sweep while the supervisor restarts dead and wedged loops and the start/stop boundary never joins an unstarted thread, cancel kills the lane's real process tree and keeps worktree deletion blocked while a runner is registered, and a submit from a reclaimed generation is refused as stale_owner (unowned_step / generation_mismatch / generation_other_process) with no delta written, an audit row and the step untouched. Residuals are P3/informational: stuck-closing recovery has no boot/sweep caller; a forced close over a failed (non-skipped) writer does not name the step; README still points at a ledger whose candidate SHA is UNSET and still cites the now-fixed 405 as open; HEAD/OPTIONS answer a typed 405; children_max has two input sources; peer liveness depends on sidecar writes."
+}

@@ -11,15 +11,29 @@ Exit codes:
     1 — verification or fatal error
     3 — PARTIAL_LOCKED: one or more target files were locked on Windows (existing sibling files left intact)
 
+Fatal errors are printed as a typed, actionable envelope on stderr — never a raw
+traceback::
+
+    install: FAILED [HOME_NOT_WRITABLE]
+      what: cannot create the Hermes home …
+      path: …
+      cause: PermissionError: [Errno 13] … (EACCES)
+      fix: grant write access (chmod u+w) …
+
 The config edit is line-based on purpose: config.yaml carries comments and a
-round-trip through a YAML dumper would destroy them. Every write is backed up
-to config.yaml.bak-hermes-swarm and validated with yaml.safe_load afterwards —
-if the result does not parse, the backup is restored and the script exits 1.
+round-trip through a YAML dumper would destroy them. The file is read as UTF-8
+with an optional BOM (``utf-8-sig``) and written back with the same BOM, so a
+BOM before the first ``plugins:`` key can never append a duplicate block. Every
+write is backed up to config.yaml.bak-hermes-swarm and validated with
+yaml.safe_load afterwards — if the result does not parse (or would contain a
+duplicate top-level key), the backup is restored and the script exits 1.
 """
 
 from __future__ import annotations
 
 import argparse
+import codecs
+import errno
 import hashlib
 import json
 import os
@@ -43,6 +57,146 @@ MANIFEST_FILENAME = ".install-manifest.json"
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_PARTIAL_LOCKED = 3
+
+UTF8_BOM = codecs.BOM_UTF8
+
+
+class InstallFailure(SystemExit):
+    """A typed, actionable install failure.
+
+    Subclasses ``SystemExit`` so existing callers that expect ``SystemExit`` keep
+    working, while ``main()`` catches it and prints a stable envelope instead of
+    a raw traceback::
+
+        install: FAILED [ERROR_CODE]
+          what: <human sentence>
+          path: <path involved>
+          cause: <underlying error, if any>
+          fix: <what the user can do>
+
+    ``error_code`` is the typed identifier (``HOME_NOT_WRITABLE``,
+    ``CONFIG_READ_ONLY``, …); ``rc`` is the process exit status.
+    """
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        path: str | Path | None = None,
+        cause: str = "",
+        fix: str = "",
+        rc: int = EXIT_ERROR,
+    ) -> None:
+        super().__init__(rc)
+        self.error_code = error_code
+        self.message = message
+        self.path = str(path) if path is not None else ""
+        self.cause = cause
+        self.fix = fix
+        self.rc = rc
+
+    def __str__(self) -> str:  # pragma: no cover - defensive
+        return f"[{self.error_code}] {self.message}"
+
+
+def _oserror_detail(exc: BaseException) -> str:
+    """One-line cause text: ``PermissionError: [Errno 13] … (EACCES)``."""
+    symbol = ""
+    if isinstance(exc, OSError) and exc.errno:
+        symbol = f" ({errno.errorcode.get(exc.errno, exc.errno)})"
+    return f"{type(exc).__name__}: {exc}{symbol}"
+
+
+def _report_failure(exc: InstallFailure) -> int:
+    """Print the stable failure envelope to stderr and return its exit code."""
+    print(f"install: FAILED [{exc.error_code}]", file=sys.stderr)
+    print(f"  what: {exc.message}", file=sys.stderr)
+    if exc.path:
+        print(f"  path: {exc.path}", file=sys.stderr)
+    if exc.cause:
+        print(f"  cause: {exc.cause}", file=sys.stderr)
+    if exc.fix:
+        print(f"  fix: {exc.fix}", file=sys.stderr)
+    return exc.rc
+
+
+def _failure_from_oserror(exc: OSError, home: Path) -> InstallFailure:
+    """Convert a stray filesystem error into a typed failure with a remedy."""
+    path = exc.filename or home
+    if isinstance(exc, PermissionError):
+        return InstallFailure(
+            "HOME_NOT_WRITABLE",
+            f"permission denied while installing into {home}",
+            path=path,
+            cause=_oserror_detail(exc),
+            fix=(
+                "make the Hermes home writable (chmod u+w / clear the read-only flag), "
+                "remount it read-write, or pass a writable --hermes-home / set $HERMES_HOME"
+            ),
+        )
+    return InstallFailure(
+        "FILESYSTEM_ERROR",
+        f"filesystem error while installing into {home}",
+        path=path,
+        cause=_oserror_detail(exc),
+        fix="check free space, permissions and open handles, then re-run scripts/install.py",
+    )
+
+
+def _permission_detail(path: Path) -> str:
+    try:
+        return f"mode {stat.S_IMODE(path.stat().st_mode):04o}"
+    except OSError:
+        return "mode unavailable"
+
+
+def preflight_home(home: Path) -> None:
+    """Fail fast with a typed error when *home* cannot possibly be installed into.
+
+    Runs before any copy so a read-only or non-directory home never leaves a
+    half-written install behind. Non-destructive: only ``stat``/``access`` calls.
+    """
+    anchor = home
+    while not anchor.exists():
+        parent = anchor.parent
+        if parent == anchor:
+            break
+        anchor = parent
+
+    if anchor.exists() and not anchor.is_dir():
+        raise InstallFailure(
+            "HOME_NOT_A_DIRECTORY",
+            f"cannot create the Hermes home {home}",
+            path=anchor,
+            cause="a file exists where a directory is required",
+            fix="remove or rename that file, or pass another --hermes-home / $HERMES_HOME",
+        )
+    if anchor.exists() and not os.access(str(anchor), os.W_OK):
+        raise InstallFailure(
+            "HOME_NOT_WRITABLE",
+            f"cannot create the Hermes home {home}: {anchor} is not writable",
+            path=anchor,
+            cause=f"write access denied ({_permission_detail(anchor)})",
+            fix=(
+                "grant write access (chmod u+w), remount the filesystem read-write, "
+                "or pass a writable --hermes-home / set $HERMES_HOME"
+            ),
+        )
+
+    cfg = home / "config.yaml"
+    if cfg.exists() and not os.access(str(cfg), os.W_OK):
+        raise InstallFailure(
+            "CONFIG_READ_ONLY",
+            f"cannot update {cfg}: the file is read-only",
+            path=cfg,
+            cause=f"write access denied ({_permission_detail(cfg)})",
+            fix="clear the read-only flag (chmod u+w config.yaml) or choose another --hermes-home",
+        )
+    if cfg.exists():
+        # Fail before any copy when the edit could only make corruption worse.
+        text, _had_bom, _raw = _read_config(cfg)
+        _assert_no_duplicate_top_level_keys(text, cfg)
 
 IGNORE = shutil.ignore_patterns(
     "__pycache__",
@@ -363,7 +517,83 @@ def _ensure_allow_gateway_injection(text: str) -> str:
     return "".join(lines)
 
 
+def _strip_bom(text: str) -> str:
+    """Drop one leading U+FEFF so block matching sees ``plugins:`` on line 1."""
+    return text[1:] if text.startswith("\ufeff") else text
+
+
+def _apply_dominant_eol(updated: str, original: str) -> str:
+    """Keep the file's line endings: inserted lines must not mix LF into CRLF text."""
+    crlf = original.count("\r\n")
+    lf_only = original.count("\n") - crlf
+    if crlf > lf_only:
+        return re.sub(r"(?<!\r)\n", "\r\n", updated)
+    return updated
+
+
+def _duplicate_top_level_keys(text: str) -> list[str]:
+    """Top-level mapping keys that appear more than once (YAML last-wins trap)."""
+    try:
+        node = yaml.compose(text)
+    except yaml.YAMLError:
+        return []
+    if not isinstance(node, yaml.MappingNode):
+        return []
+    counts: dict[str, int] = {}
+    for key_node, _value_node in node.value:
+        if isinstance(key_node, yaml.ScalarNode):
+            key = str(key_node.value)
+            counts[key] = counts.get(key, 0) + 1
+    return sorted(key for key, count in counts.items() if count > 1)
+
+
+def _assert_no_duplicate_top_level_keys(text: str, cfg: Path) -> None:
+    """Refuse to write a config with duplicate top-level mappings (silent data loss)."""
+    duplicates = _duplicate_top_level_keys(text)
+    if duplicates:
+        raise InstallFailure(
+            "DUPLICATE_YAML_KEY",
+            f"refusing to write {cfg}: duplicate top-level key(s): {', '.join(duplicates)}",
+            path=cfg,
+            cause=(
+                "YAML loaders keep only the last duplicate mapping, silently dropping "
+                "the earlier one (e.g. a second `plugins:` block)"
+            ),
+            fix=(
+                "merge the duplicate block(s) into one and re-run; if this came from a "
+                "previous BOM install, restore config.yaml.bak-hermes-swarm first"
+            ),
+        )
+
+
+def _read_config(cfg: Path) -> tuple[str, bool, bytes]:
+    """Return ``(text_without_bom, had_bom, raw_bytes)`` for an existing config."""
+    try:
+        raw = cfg.read_bytes()
+    except OSError as exc:
+        raise InstallFailure(
+            "CONFIG_UNREADABLE",
+            f"cannot read {cfg}",
+            path=cfg,
+            cause=_oserror_detail(exc),
+            fix="check file permissions on config.yaml, or choose another --hermes-home",
+        ) from None
+    had_bom = raw.startswith(UTF8_BOM)
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise InstallFailure(
+            "CONFIG_NOT_UTF8",
+            f"{cfg} is not valid UTF-8 (invalid byte at offset {exc.start})",
+            path=cfg,
+            cause=_oserror_detail(exc),
+            fix="re-save config.yaml as UTF-8, then re-run scripts/install.py",
+        ) from None
+    return text, had_bom, raw
+
+
 def enable_plugin(text: str) -> str:
+    text = _strip_bom(text)
     text = _ensure_plugins_structure(text)
     lines = text.splitlines(keepends=True)
     en = _list_bounds(lines, "enabled")
@@ -380,6 +610,7 @@ def enable_plugin(text: str) -> str:
 
 
 def disable_plugin(text: str) -> str:
+    text = _strip_bom(text)
     lines = text.splitlines(keepends=True)
     if _blocks(lines) is None:
         return text
@@ -396,42 +627,101 @@ def disable_plugin(text: str) -> str:
 
 
 def patch_config(home: Path, enable: bool, dry: bool) -> None:
+    """Enable/disable ``hermes-swarm`` in ``config.yaml`` without losing other plugins.
+
+    The file is read as UTF-8 with an optional BOM (``utf-8-sig``) and written
+    back with the same BOM, so a BOM before the first ``plugins:`` key can never
+    masquerade as a missing block and append a duplicate one. Duplicate
+    top-level keys are refused before writing, because a YAML loader would
+    silently keep only the last one.
+    """
     cfg = home / "config.yaml"
     if not cfg.exists():
         if not enable:
             print(f"config: {cfg} not present (nothing to disable)")
             return
         original = ""
+        had_bom = False
+        original_bytes = b""
     else:
-        original = cfg.read_text(encoding="utf-8")
+        original, had_bom, original_bytes = _read_config(cfg)
     updated = enable_plugin(original) if enable else disable_plugin(original)
     if updated == original:
         print("config: already in the requested state")
         return
+    updated = _apply_dominant_eol(updated, original)
+    _assert_no_duplicate_top_level_keys(updated, cfg)
     try:
         parsed = yaml.safe_load(updated)
         if not isinstance(parsed, dict):
             raise ValueError("top-level YAML must be a mapping")
     except Exception as exc:  # noqa: BLE001
-        raise SystemExit(f"refusing to write: edited YAML does not parse ({exc})")
+        raise InstallFailure(
+            "CONFIG_INVALID_YAML",
+            f"refusing to write {cfg}: the edited YAML does not parse",
+            path=cfg,
+            cause=_oserror_detail(exc) if isinstance(exc, OSError) else f"{type(exc).__name__}: {exc}",
+            fix="fix the YAML by hand (or restore config.yaml.bak-hermes-swarm), then re-run",
+        ) from None
     if dry:
         print(f"config: would {'enable' if enable else 'disable'} {ID} in {cfg}")
         return
-    cfg.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise InstallFailure(
+            "HOME_NOT_WRITABLE",
+            f"cannot create {cfg.parent}",
+            path=cfg.parent,
+            cause=_oserror_detail(exc),
+            fix="grant write access to the Hermes home (chmod u+w) or choose another --hermes-home",
+        ) from None
+
     backup: Path | None = None
     had_original = cfg.exists()
     if had_original:
         backup = cfg.with_suffix(".yaml.bak-hermes-swarm")
-        backup.write_text(original, encoding="utf-8")
+        try:
+            backup.write_bytes(original_bytes)
+        except OSError as exc:
+            raise InstallFailure(
+                "CONFIG_BACKUP_FAILED",
+                f"cannot write the config backup {backup}",
+                path=backup,
+                cause=_oserror_detail(exc),
+                fix="clear the read-only flag on the backup path or remove the old backup, then re-run",
+            ) from None
+
+    payload = (UTF8_BOM if had_bom else b"") + updated.encode("utf-8")
     try:
-        cfg.write_text(updated, encoding="utf-8")
-        reparsed = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        cfg.write_bytes(payload)
+        written_text = cfg.read_bytes().decode("utf-8-sig")
+        reparsed = yaml.safe_load(written_text)
         if not isinstance(reparsed, dict):
             raise ValueError("written YAML did not re-parse as a mapping")
     except Exception as exc:  # noqa: BLE001
+        restored = False
         if had_original and backup is not None and backup.exists():
-            cfg.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
-        raise SystemExit(f"config write validation failed ({exc}); restored backup")
+            try:
+                cfg.write_bytes(backup.read_bytes())
+                restored = True
+            except OSError:
+                restored = False
+        else:
+            try:
+                cfg.unlink(missing_ok=True)
+                restored = True
+            except OSError:
+                restored = False
+        remedy = "restored the backup" if restored else "could not restore the backup — restore it by hand"
+        raise InstallFailure(
+            "CONFIG_WRITE_VALIDATION_FAILED",
+            f"config write validation failed ({remedy})",
+            path=cfg,
+            cause=_oserror_detail(exc) if isinstance(exc, OSError) else f"{type(exc).__name__}: {exc}",
+            fix="inspect config.yaml and config.yaml.bak-hermes-swarm, fix permissions/YAML, then re-run",
+        ) from None
     if had_original and backup is not None:
         print(f"config: {ID} {'enabled' if enable else 'disabled'} (backup {backup.name})")
     else:
@@ -636,11 +926,21 @@ def _write_manifest_atomic(dst: Path, payload: dict[str, Any], pid: int) -> None
             if manifest_path.exists():
                 os.chmod(manifest_path, stat.S_IRWXU)
             os.replace(tmp_path, manifest_path)
-    except OSError:
+    except OSError as exc:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+        raise InstallFailure(
+            "MANIFEST_WRITE_FAILED",
+            f"cannot write the install receipt {manifest_path}",
+            path=manifest_path,
+            cause=_oserror_detail(exc),
+            fix=(
+                "clear the read-only flag on the receipt, close Hermes Desktop / gateway "
+                "if it holds the file, then re-run scripts/install.py"
+            ),
+        ) from None
 
 
 # ---------------------------------------------------------------- atomic stage-and-swap copy
@@ -665,13 +965,30 @@ def copy_tree(src: Path, dst: Path, dry: bool, *, version: str = "") -> list[str
     Returns a list of relative paths that remained locked (empty on complete install).
     """
     if not src.is_dir():
-        raise SystemExit(f"missing source tree {src}")
+        raise InstallFailure(
+            "SOURCE_TREE_MISSING",
+            f"missing source tree {src}",
+            path=src,
+            fix="run scripts/install.py from a complete hermes-swarm checkout",
+        )
     if dry:
         print(f"files: would copy {src} -> {dst}")
         return []
 
     pid = os.getpid()
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise InstallFailure(
+            "HOME_NOT_WRITABLE",
+            f"cannot create {dst.parent}",
+            path=dst.parent,
+            cause=_oserror_detail(exc),
+            fix=(
+                "grant write access to the Hermes home (chmod u+w), remount it read-write, "
+                "or pass a writable --hermes-home / set $HERMES_HOME"
+            ),
+        ) from None
     staging = dst.parent / f".{dst.name}.staging-{pid}"
     backup_old = dst.parent / f"{dst.name}.old-{pid}"
 
@@ -696,6 +1013,21 @@ def copy_tree(src: Path, dst: Path, dry: bool, *, version: str = "") -> list[str
             json.dumps(manifest_payload, indent=2, sort_keys=False) + "\n",
             encoding="utf-8",
         )
+    except InstallFailure:
+        _rmtree_safe(staging)
+        raise
+    except OSError as exc:
+        _rmtree_safe(staging)
+        raise InstallFailure(
+            "HOME_NOT_WRITABLE" if isinstance(exc, PermissionError) else "INSTALL_COPY_FAILED",
+            f"could not copy {src} into {dst}",
+            path=getattr(exc, "filename", None) or dst,
+            cause=_oserror_detail(exc),
+            fix=(
+                "check write permissions, free space and open handles under the Hermes home, "
+                "then re-run scripts/install.py"
+            ),
+        ) from None
     except Exception:
         _rmtree_safe(staging)
         raise
@@ -918,8 +1250,11 @@ def verify_install(home: Path) -> int:
         py_yaml_ver = str(pdata.get("version") or "").strip()
     pkg_ver = ""
     if (desktop_dst / ".hermes-package.json").is_file():
-        pkg_data = json.loads((desktop_dst / ".hermes-package.json").read_text(encoding="utf-8"))
-        pkg_ver = str(pkg_data.get("version") or "").strip()
+        try:
+            pkg_data = json.loads((desktop_dst / ".hermes-package.json").read_text(encoding="utf-8"))
+            pkg_ver = str(pkg_data.get("version") or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            issues.append(f"corrupt desktop manifest: {desktop_dst / '.hermes-package.json'} ({exc})")
     if py_yaml_ver and pkg_ver and py_yaml_ver != pkg_ver:
         issues.append(f"version mismatch: plugin.yaml={py_yaml_ver} vs .hermes-package.json={pkg_ver}")
     for sdir in skills:
@@ -936,7 +1271,7 @@ def verify_install(home: Path) -> int:
     if not cfg.is_file():
         issues.append(f"missing config.yaml: {cfg}")
     else:
-        cdata = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+        cdata = yaml.safe_load(cfg.read_text(encoding="utf-8-sig")) or {}
         plugins_cfg = cdata.get("plugins") if isinstance(cdata, dict) else None
         enabled = (plugins_cfg.get("enabled") or []) if isinstance(plugins_cfg, dict) else []
         if ID not in enabled:
@@ -1017,26 +1352,14 @@ def verify_install(home: Path) -> int:
     return EXIT_OK
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Install, verify, or uninstall Hermes Swarm.")
-    ap.add_argument(
-        "--uninstall",
-        action="store_true",
-        help="Remove installed plugin, desktop half, skills, and disable in config.yaml",
-    )
-    ap.add_argument("--dry-run", action="store_true", help="Print actions without modifying files")
-    ap.add_argument(
-        "--verify",
-        action="store_true",
-        help="Verify installed SHA-256 parity, manifests, config enablement, versions, namespaces, and imports",
-    )
-    ap.add_argument("--hermes-home", default="", help="Override target $HERMES_HOME directory")
-    args = ap.parse_args(argv)
-
-    home = hermes_home(args.hermes_home)
+def _run(args: argparse.Namespace, home: Path) -> int:
     plugin_dst = home / "plugins" / ID
     desktop_dst = home / "desktop-plugins" / ID
     skill_dirs = discover_skill_dirs()
+
+    verify_only = args.verify and not args.uninstall and plugin_dst.exists()
+    if not args.dry_run and not verify_only:
+        preflight_home(home)
 
     if args.uninstall:
         targets = [plugin_dst, desktop_dst, *(home / "skills" / s.name for s in skill_dirs)]
@@ -1117,6 +1440,51 @@ def main(argv: list[str] | None = None) -> int:
     print("  Reload the Hermes Desktop app to mount the Swarm cockpit above the composer.")
     print("  Five-minute walkthrough: docs/QUICKSTART.md")
     return EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Install, verify, or uninstall Hermes Swarm.")
+    ap.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove installed plugin, desktop half, skills, and disable in config.yaml",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="Print actions without modifying files")
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify installed SHA-256 parity, manifests, config enablement, versions, namespaces, and imports",
+    )
+    ap.add_argument("--hermes-home", default="", help="Override target $HERMES_HOME directory")
+    args = ap.parse_args(argv)
+
+    home = hermes_home(args.hermes_home)
+    try:
+        return _run(args, home)
+    except InstallFailure as exc:
+        return _report_failure(exc)
+    except UnicodeDecodeError as exc:
+        return _report_failure(
+            InstallFailure(
+                "CONFIG_NOT_UTF8",
+                f"a config or manifest file under {home} is not valid UTF-8",
+                path=home,
+                cause=_oserror_detail(exc),
+                fix="re-save the file as UTF-8, then re-run scripts/install.py",
+            )
+        )
+    except yaml.YAMLError as exc:
+        return _report_failure(
+            InstallFailure(
+                "CONFIG_INVALID_YAML",
+                f"could not parse YAML under {home}",
+                path=home / "config.yaml",
+                cause=f"{type(exc).__name__}: {exc}".replace("\n", " "),
+                fix="fix config.yaml (or restore config.yaml.bak-hermes-swarm), then re-run",
+            )
+        )
+    except OSError as exc:
+        return _report_failure(_failure_from_oserror(exc, home))
 
 
 if __name__ == "__main__":

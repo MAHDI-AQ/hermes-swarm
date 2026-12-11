@@ -6,6 +6,39 @@ from typing import Any
 
 from ._ref import tools_ref as _t
 
+
+def _reconcile_children_max(ctx: Any = None) -> dict[str, Any]:
+    """Make the advertised child-turn cap equal the one the runner semaphore enforces.
+
+    ``bus.limits()['children_max']`` is only a mirror. The leaf semaphore acquires
+    ``_max_concurrent_children_cap(ctx)`` = the plugin config knob
+    (``max_concurrent_children`` / ``delegation.max_concurrent_children``). Calling
+    ``bus.set_limits(children_max=N)`` on its own used to change the advertised number while the
+    semaphore kept a different one. Config is the single source of truth: every spawn re-publishes
+    the runner's resolved value, so ``limits()`` and ``_effective_leaf_concurrency_cap(ctx)`` agree.
+    Fail-safe: never raises, returns {} when the runner helper is unavailable.
+    """
+    cap_fn = getattr(_t._driver, "_max_concurrent_children_cap", None)
+    if not callable(cap_fn):
+        return {}
+    try:
+        cap = max(0, int(cap_fn(ctx) or 0))
+    except Exception:
+        return {}
+    try:
+        current = int(_t._bus.limits().get("children_max") or 0)
+    except Exception:
+        current = None
+    if current == cap:
+        return {"children_max": cap, "children_max_source": "config", "updated": False}
+    try:
+        _t._bus.set_limits(children_max=cap, source="config")
+    except Exception as exc:
+        _t.logger.debug("children_max reconcile skipped: %s", exc)
+        return {"children_max": cap, "children_max_source": "config", "updated": False}
+    return {"children_max": cap, "children_max_source": "config", "updated": True}
+
+
 def _agent_depth(conn: Any, root_swarm_id: str, session_id: str, *, cap: int = 64) -> int:
     """Number of agent levels below the primary/root owner (root owner = 0, coordinator = 1, ...)."""
     sid = str(session_id or "").strip()
@@ -111,6 +144,7 @@ _COORDINATOR_FIRST_MSG = (
 
 _CAPACITY_SENTINEL = object()
 _capacity_module_cache: Any = _CAPACITY_SENTINEL
+_profiles_module_cache: Any = _CAPACITY_SENTINEL
 
 
 def _capacity_module() -> Any:
@@ -126,6 +160,60 @@ def _capacity_module() -> Any:
         except Exception:
             _capacity_module_cache = None
     return _capacity_module_cache
+
+
+def _profiles_module() -> Any:
+    """Import ``_bus.profiles`` in package or bare import mode (fail-safe)."""
+    global _profiles_module_cache
+    if _profiles_module_cache is _CAPACITY_SENTINEL:
+        try:
+            if __package__:
+                parent = __package__.rsplit(".", 1)[0]
+                _profiles_module_cache = importlib.import_module(f"{parent}._bus.profiles")
+            else:  # pragma: no cover - bare import mode
+                _profiles_module_cache = importlib.import_module("_bus.profiles")
+        except Exception:
+            _profiles_module_cache = None
+    return _profiles_module_cache
+
+
+def _profile_check(role_names: Any) -> dict[str, Any]:
+    """Advisory check of the requested role(s) against the configured profile preset.
+
+    The profile is a preset, never a cap: an unmapped role is reported as a custom
+    seat and a wave larger than the preset composition is reported as an overage.
+    Neither is ever an error and no role count is enforced here.
+    """
+    mod = _profiles_module()
+    if mod is None:
+        return {}
+    try:
+        roles = [role_names] if isinstance(role_names, str) else list(role_names or [])
+        preset = mod.current_profile(_t._runtime_cfg() or {})
+        check = mod.validate_seats(preset, roles)
+        spec = mod.profile_spec(preset.name)
+    except Exception:
+        return {}
+    out: dict[str, Any] = {
+        "name": spec.get("name"),
+        "display_name": spec.get("display_name"),
+        "seats": spec.get("seats"),
+        "requested": check.get("requested"),
+        "custom_roles": check.get("custom_roles"),
+        "overage": check.get("overage"),
+        "within_preset": check.get("within_preset"),
+        "caps_roles": False,
+        "note": check.get("note"),
+    }
+    if len(roles) == 1:
+        try:
+            seat = mod.seat_for_role(preset, roles[0])
+        except Exception:
+            seat = None
+        out["seat_known"] = seat is not None
+        if seat is not None:
+            out["seat"] = seat.to_dict()
+    return out
 
 
 def _capacity_brief(root_id: str) -> dict[str, Any]:
@@ -320,8 +408,10 @@ def _hive_spawn_batch(
                 }
             )
     ok = bool(spawned or skipped)
+    profile_check = _profile_check([p.name for _, _, p in entries]) if entries else {}
     payload: dict[str, Any] = {
         "ok": ok,
+        **({"profile": profile_check} if profile_check else {}),
         **({"scope_id": batch_scope} if batch_scope else {}),
         "spawned": spawned,
         "skipped_existing": skipped,
@@ -344,6 +434,9 @@ def _hive_spawn_batch(
 
 def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _t._unwrap_args(args)
+    # Single source of truth for the child-turn concurrency cap: publish the runner semaphore's
+    # value before any spawn so the advertised limits can never drift from what is enforced.
+    _reconcile_children_max(kwargs.get("ctx") or _t.get_ctx())
     raw_workers = args.get("workers") if args.get("workers") is not None else args.get("team")
     if isinstance(raw_workers, str) and raw_workers.strip().startswith("["):
         with contextlib.suppress(Exception):
@@ -1176,6 +1269,9 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             "launched": bool(res.get("launched")),
             "next": "End your turn cleanly to let teammates work; you will wake when updates arrive.",
         }
+        profile_check = _profile_check(profile.name)
+        if profile_check:
+            slim["profile"] = profile_check
         if is_queued:
             slim["queued"] = True
             if res.get("waiting_on"):

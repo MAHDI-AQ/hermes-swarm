@@ -476,7 +476,8 @@ def test_uninstall_removes_readonly_files_preserves_comments_and_reports_locks(t
     assert "keep-me" in (after_cfg["plugins"].get("enabled") or [])
     assert "hermes-swarm" in (after_cfg["plugins"].get("disabled") or [])
 
-    # Simulated locked file during uninstall returns exit 3 cleanly (never crashes with PermissionError)
+    # Simulated locked file during uninstall reports exit 3 and never crashes, and the
+    # plugin stays ENABLED while any installed file survives (OPS-07).
     if os.name != "nt":
         return
     inst = _load_script_module("install_mod_un_lock", INSTALL_SCRIPT)
@@ -485,11 +486,15 @@ def test_uninstall_removes_readonly_files_preserves_comments_and_reports_locks(t
     assert inst.main(["--hermes-home", str(home_locked)]) == 0
     locked_js = home_locked / "desktop-plugins" / "hermes-swarm" / "plugin.js"
 
-    # Directly exercise _rmtree_safe's onerror/onexc recovery callback under a real PermissionError
+    # Directly exercise the lock-tolerant removal path with a real PermissionError: the
+    # targets detach into a quarantine, the delete leaves the held file there, and the
+    # run reports exit 3 without leaving a half-removed live tree.
     orig_shutil_unlink = inst.shutil.os.unlink
 
     def _fail_unlink_locked(p, *a, **kw):
-        if Path(p).resolve() == locked_js.resolve():
+        # Match by name so the held file stays held after the tree is detached into
+        # the quarantine (the live path no longer exists at delete time).
+        if Path(p).name == "plugin.js":
             raise PermissionError(13, "WinError 32: file locked by Hermes Desktop")
         return orig_shutil_unlink(p, *a, **kw)
 
@@ -499,9 +504,18 @@ def test_uninstall_removes_readonly_files_preserves_comments_and_reports_locks(t
     rc_un = uninst.main(["--hermes-home", str(home_locked)])
     assert rc_un == inst.EXIT_PARTIAL_LOCKED == 3
     assert not (home_locked / "plugins" / "hermes-swarm").exists()
-    assert locked_js.is_file()
-    # Other unlocked files inside desktop-plugins were still removed cleanly
-    assert not (home_locked / "desktop-plugins" / "hermes-swarm" / ".hermes-package.json").exists()
+    assert not (home_locked / "desktop-plugins" / "hermes-swarm").exists()
+    # The held file survives inside the quarantine, not in the live path.
+    residue = list((home_locked / uninst.QUARANTINE_NAME).rglob("plugin.js"))
+    assert len(residue) == 1, f"expected one quarantined plugin.js, got {residue}"
+    assert (home_locked / uninst.JOURNAL_NAME).is_file()
+
+    # Once the handle is released, a plain re-run finishes the removal.
+    monkeypatch.setattr(inst.shutil.os, "unlink", orig_shutil_unlink)
+    rc_retry = uninst.main(["--hermes-home", str(home_locked)])
+    assert rc_retry == 0
+    assert not (home_locked / uninst.QUARANTINE_NAME).exists()
+    assert not (home_locked / uninst.JOURNAL_NAME).exists()
 
 
 # ---------------------------------------------------------------------------

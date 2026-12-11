@@ -110,21 +110,25 @@ for _src_mod, _names in _EXPORTS.items():
         globals()[_sym] = getattr(_src_mod, _sym)
 
 router = _auth.APIRouter()
-router.get("/telemetry")(_routes_read.telemetry)
-router.get("/state")(_routes_read.state)
+# Safe read routes answer HEAD as well as GET: FastAPI does not add HEAD to a GET APIRoute, so a
+# client health-probing with HEAD used to see the typed 405 while GET succeeded. Streaming
+# (/events) and blob (/artifact, /attachment) routes stay GET-only; OPTIONS stays a typed 405.
+_READ_METHODS = ["GET", "HEAD"]
+router.api_route("/telemetry", methods=_READ_METHODS)(_routes_read.telemetry)
+router.api_route("/state", methods=_READ_METHODS)(_routes_read.state)
 router.get("/events")(_sse_shim.events)
 router.websocket("/ws")(_ws_transport.ws_events)
 router.get("/artifact")(_attachments.artifact)
 router.get("/attachment")(_attachments.attachment)
 router.post("/say")(_routes_write.say)
-router.get("/brief")(_routes_read.brief)
+router.api_route("/brief", methods=_READ_METHODS)(_routes_read.brief)
 router.post("/campaign/control")(_routes_write.campaign_control)
-router.get("/audit/verify")(_routes_read.audit_verify_endpoint)
+router.api_route("/audit/verify", methods=_READ_METHODS)(_routes_read.audit_verify_endpoint)
 router.post("/approvals/resolve")(_routes_write.approvals_resolve)
-router.get("/replay")(_routes_read.replay_endpoint)
+router.api_route("/replay", methods=_READ_METHODS)(_routes_read.replay_endpoint)
 router.post("/fork")(_routes_write.fork_endpoint)
-router.get("/flamegraph")(_routes_read.flamegraph_endpoint)
-router.get("/transcript")(_routes_read.transcript)
+router.api_route("/flamegraph", methods=_READ_METHODS)(_routes_read.flamegraph_endpoint)
+router.api_route("/transcript", methods=_READ_METHODS)(_routes_read.transcript)
 
 # --- unmatched-route envelope -------------------------------------------------------------
 # FastAPI/Starlette answer a wrong method with 405 {"detail": "Method Not Allowed"} and an

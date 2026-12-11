@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
 from . import discovery as _discovery
@@ -215,7 +216,7 @@ def _run_scope(
 
     # S1: Zombie active/spawning member recovery (distinguishing restart_orphan from runtime_crash).
     cur_boot_epoch = str(getattr(b, "BOOT_EPOCH_ID", "") or (getattr(ld, "BOOT_EPOCH_ID", "") if ld is not None else "") or "").strip()
-    zombies: list[tuple[dict[str, Any], str, bool]] = []
+    zombies: list[tuple[dict[str, Any], str, bool, Any]] = []
     for m in roster_rows:
         m_state = str(m.get("state") or "").lower()
         if m_state not in ("active", "spawning"):
@@ -241,26 +242,32 @@ def _run_scope(
         stale_threshold = foreign_zombie_stale_s if peer_alive else zombie_stale_s
         if pid_dead or boot_mismatch or seen_age > stale_threshold:
             z_reason = "restart_orphan" if is_restart_orphan else ("peer_silent" if peer_alive else "stale_active")
-            zombies.append((m, z_reason, is_restart_orphan))
+            zombies.append((m, z_reason, is_restart_orphan, seen_stamp))
 
     if zombies:
-        zombie_sids = {str(m["child_session"]) for m, _, _ in zombies}
-        for m, z_reason, is_restart_orphan in zombies:
+        zombie_sids = {str(m["child_session"]) for m, *_ in zombies}
+        for m, z_reason, is_restart_orphan, observed_seen in zombies:
             cs = str(m["child_session"])
             tip = str(m.get("tip_session_id") or "")
             role_label = str(m.get("role_name") or cs[-8:])
+            # CAS on the observation: the pass read roster_rows before this transaction, so a
+            # wake or reopen may have committed since. A fenced recovery leaves a live row
+            # (fresh last_seen_ts, state active) untouched instead of parking it with a
+            # resurrected stopped_ts, and only then do we touch its claims and steps.
+            recovered = b.roster_apply_stale_recovery(
+                conn,
+                scope_id,
+                cs,
+                observed_last_seen_ts=observed_seen,
+                from_states=("active", "spawning"),
+                target_state="waiting",
+                pending_wake=0,
+                stamp_stopped=True,
+                now=now_ts,
+            )
+            if not recovered:
+                continue
             b.claim_release_all_for_session(conn, scope_id, cs)
-
-            def _recover_roster_tx(_cs: str = cs) -> bool:
-                cur = conn.execute(
-                    "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=?"
-                    " WHERE scope_id=? AND child_session=? AND state IN ('active', 'spawning')",
-                    (now_ts, now_ts, scope_id, _cs),
-                )
-                return bool(cur.rowcount)
-
-            b._run_immediate(conn, _recover_roster_tx)
-
             recovered_steps: list[dict[str, Any]] = []
             all_froze_already_notified = True
             any_froze = False
@@ -691,6 +698,146 @@ def _sweep_db_key(conn: sqlite3.Connection) -> str:
     return os.path.normcase(os.path.abspath(path)) if path else ""
 
 
+#: Reason recorded on every scope the watchdog reopens (never fabricates verification).
+CLOSING_RECONCILE_REASON = "watchdog recovered a scope stranded in closing"
+
+
+def reconcile_closing_conn(conn: sqlite3.Connection, *, reason: str = CLOSING_RECONCILE_REASON) -> list[str]:
+    """Reopen scopes stranded in ``state='closing'`` on one already-open connection.
+
+    The bus reconciler only restores ``scopes.state`` (and clears the in-process mark), so
+    steps, verdicts, evidence and artifacts are never rewritten: a retried close still has
+    to pass every verification gate from scratch. A close that is genuinely in flight in
+    this process (live closing mark) is reported as skipped and never stolen. Never raises.
+    """
+    b = _state._bus()
+    fn = getattr(b, "scope_reconcile_stuck_closing", None) if b is not None else None
+    if not callable(fn):
+        return []
+    try:
+        res = fn(conn, reason=reason)
+    except Exception as exc:  # noqa: BLE001 - recovery must never kill the sweep pass
+        _state._log.debug("watchdog stuck-closing reconcile skipped: %s", exc)
+        return []
+    recovered = [str(x) for x in (res.get("recovered") or []) if x] if isinstance(res, dict) else []
+    if recovered:
+        _state._log.info(
+            "watchdog reopened %d scope(s) stranded in closing: %s",
+            len(recovered),
+            ", ".join(recovered[:8]),
+        )
+        with _state._STATE_LOCK:
+            _state._STATS["closing_recovered"] = int(_state._STATS.get("closing_recovered") or 0) + len(recovered)
+    return recovered
+
+
+def _closing_partition_paths() -> list[str]:
+    """Every live partition DB a sweep may own, in the same order discovery would try them.
+
+    Mirrors ``discovery._sweep_once_from_disk``: lineage partitions (any state) plus an
+    explicit ``HERMES_SWARM_DB_PATH`` override. The legacy default bus DB stays excluded for
+    the same reason discovery excludes it - it is not a live partition.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        p = str(raw or "").strip()
+        if not p or not os.path.isfile(p):
+            return
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm in seen:
+            return
+        seen.add(norm)
+        out.append(p)
+
+    env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    if env_ov:
+        _add(env_ov)
+    b = _state._bus()
+    lineage_fn = getattr(b, "lineage_active_roots", None) if b is not None else None
+    if callable(lineage_fn):
+        try:
+            for entry in lineage_fn(state=""):
+                _add((entry or {}).get("db_path"))
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            _state._log.debug("watchdog closing-partition lookup failed: %s", exc)
+    return out
+
+
+def _db_has_closing_scope(path: str) -> bool:
+    """Read-only probe: does this partition still hold a row in ``state='closing'``?"""
+    if not path or not os.path.isfile(path):
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            "SELECT 1 FROM scopes WHERE state='closing' AND closed_ts IS NULL LIMIT 1"
+        ).fetchone() is not None
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def reconcile_stuck_closing_partitions(*, reason: str = CLOSING_RECONCILE_REASON) -> dict[str, Any]:
+    """Boot/periodic pass: reopen scopes stranded in 'closing' in every visible partition.
+
+    ``discovery._sweep_once_from_disk`` only selects partitions that hold an **open** scope,
+    so a partition whose only work is a two-phase close that died between phase 1 and phase 2
+    was never swept and needed an explicit close/reopen. This pass closes that gap: it probes
+    each partition read-only, then reopens the orphaned rows through the bus reconciler.
+    Bounded by the shared sweep lock, so it can never race a concurrent sweep. Never raises.
+    """
+    out: dict[str, Any] = {"recovered": [], "partitions": [], "skipped": ""}
+    try:
+        b = _state._bus()
+        if b is None:
+            out["skipped"] = "no_bus"
+            return out
+        if _state._STOP_EVENT.is_set():
+            out["skipped"] = "stopping"
+            return out
+        targets = [p for p in _closing_partition_paths() if _db_has_closing_scope(p)]
+        out["partitions"] = list(targets)
+        if not targets:
+            return out
+        token = _state.sweep_lock_acquire(
+            stale_after_s=max(30.0, float(_state.sweep_budget_s()) * 6.0)
+        )
+        if not token:
+            # Another sweep owns the bus right now; the next tick retries.
+            out["skipped"] = "sweep_lock_held"
+            return out
+        try:
+            for target_db in targets:
+                if _state._STOP_EVENT.is_set():
+                    break
+                conn: sqlite3.Connection | None = None
+                dir_token = _state.sidecar_dir_set(os.path.dirname(os.path.abspath(str(target_db))))
+                try:
+                    conn = b.connect(target_db, pooled=False)
+                    out["recovered"].extend(reconcile_closing_conn(conn, reason=reason))
+                except Exception as exc:  # noqa: BLE001 - one bad partition never stops the pass
+                    _state._log.debug("watchdog closing reconcile failed (%s): %s", target_db, exc)
+                finally:
+                    _state.sidecar_dir_reset(dir_token)
+                    if conn is not None:
+                        with contextlib.suppress(Exception):
+                            conn.close()
+        finally:
+            _state.sweep_lock_release(token)
+    except Exception as exc:  # noqa: BLE001 - a boot/periodic sweep must never raise
+        _state._log.debug("watchdog closing-partition sweep skipped: %s", exc)
+        out["skipped"] = f"error:{exc}"
+    return out
+
+
 def run_once(
     conn: sqlite3.Connection,
     *,
@@ -742,6 +889,11 @@ def run_once(
         _state._log.debug("watchdog passive WAL maintenance skipped: %s", exc)
 
     _retention._maybe_retention_pass(conn)
+
+    # A scope stranded in 'closing' by a crashed two-phase close is invisible to the open-scope
+    # query below. Reopen it first so this same pass can heal it and it never sits wedged until
+    # someone retries a close by hand. Steps/verdicts/evidence are untouched by design.
+    reconcile_closing_conn(conn)
 
     open_scopes = [
         dict(r)

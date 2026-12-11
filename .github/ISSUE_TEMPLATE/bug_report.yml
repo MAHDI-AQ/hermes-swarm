@@ -1,0 +1,113 @@
+name: Bug report
+description: Something in the plugin, installer, skills, or desktop cockpit did not behave as documented.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not report a vulnerability here.** Public issue text is permanent and searchable.
+        Follow [the security policy](https://github.com/MAHDI-AQ/hermes-swarm/security/policy) and use a
+        private advisory if GitHub offers you that form. Private vulnerability reporting was **not
+        enabled** on this repository when this template was written (checked 2026-12-11), so if the
+        form is missing, post nothing but a request for a private channel — no details, payloads,
+        logs, or hostnames — and a maintainer will arrange one.
+
+        This project treats unverified claims as unverified. Fill in what you actually ran; write
+        `unknown` where you did not check. "It does not work" without a command and an output cannot
+        be reproduced and will be closed asking for evidence.
+
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Hermes Swarm version
+      description: From `packages/plugin/plugin.yaml`, the installed `.install-manifest.json`, or the manifest line plugin doctor prints.
+      placeholder: "24.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Python, and Hermes Agent version
+      description: Paste real values, for example `Windows 11 10.0.26200`, `Python 3.11.15`, `hermes --version` → `v1.0.0 (2026.9.24)`.
+      placeholder: "Windows 11 10.0.26200 · Python 3.11.15 · Hermes Agent v1.0.0 (2026.9.24)"
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Plugin commit
+      description: Output of `git rev-parse --short HEAD` in your checkout, or `unknown` if you installed from a package.
+      placeholder: "ab95d26"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did it fail?
+      options:
+        - Installer (scripts/install.py or uninstall.py)
+        - Hermes CLI / gateway (tools, hooks, /swarm commands)
+        - Desktop cockpit (packages/desktop)
+        - Bundled skill (swarm / swarm-cooperation)
+        - Docs or support matrix
+        - Something else
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened instead
+      description: One sentence each. Quote the exact error text rather than paraphrasing it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Exact commands to reproduce
+      description: |
+        Copy-paste from your shell, including the working directory. Redact secrets and home paths.
+        If it needs a live swarm, say which `/swarm` goal and how many specialists were running.
+      render: shell
+      placeholder: |
+        python scripts/install.py --dry-run
+        hermes plugins doctor packages/plugin --ci
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: |
+        Paste the output you got. For plugin registration problems, `hermes plugins doctor <path> --ci`
+        output is the most useful thing you can attach. Screenshots are acceptable for the desktop
+        cockpit; truncate anything that contains credentials, tokens, or personal paths.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you already ruled out
+      description: For example a clean `$HERMES_HOME`, a new chat session (plugins load once per session), a gateway restart, or a rebuild of `plugin.js`.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: This is not a security vulnerability, and it contains no credentials, tokens, or private paths.
+          required: true
+        - label: I searched existing issues and the support matrix for this behavior.
+          required: true
+        - label: I am willing to answer follow-up questions with commands and output rather than descriptions.
+          required: true

@@ -90,6 +90,12 @@ const LANE_MS = 10000
 const LANE_LIVE_MS = 12000
 const SETTLED_HOLD_S = 2.5
 const FEED_LIMIT = 100
+/** Hard ceiling for merged transcript items, enforced on live merges AND older pages. */
+const TRANSCRIPT_MAX_ITEMS = 1200
+/** Bounded member window: never mount more than this many member cells at once. */
+const MEMBERS_WINDOW = 120
+/** Board API contract this bundle was built against (`state.v`, board_state.API_VERSION). */
+const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
@@ -115,6 +121,82 @@ const resolvePluginVersion = data => {
   const fromData = data && (data.plugin_version || data.version)
   if (typeof fromData === 'string' && fromData.trim()) return fromData.trim()
   return _livePluginVersion || PLUGIN_VERSION_FALLBACK
+}
+
+/**
+ * Active live channel, mirrored into a store so chrome far from `useSwarmEvents`
+ * (Band, panel Head) can label "ws" / "sse" / "poll" without prop drilling.
+ * Declared next to `$swarmStatus` (below `createMiniStore`).
+ */
+const normalizeTransport = raw => {
+  const s = String(raw || '').toLowerCase().trim()
+  return s === 'ws' || s === 'sse' ? s : 'poll'
+}
+
+/** `state.v` — the Board API contract version the gateway answered with (0 when unversioned). */
+const resolveStateApiVersion = data => {
+  if (!data || typeof data !== 'object') return 0
+  const raw = data.v !== undefined && data.v !== null ? data.v : data.api_version
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+/** Non-null when the gateway's state contract disagrees with this bundle's. */
+const stateVersionSkew = data => {
+  if (!data || typeof data !== 'object' || data.ok !== true) return null
+  const api = resolveStateApiVersion(data)
+  if (!api || api === STATE_API_VERSION) return null
+  return { api, expected: STATE_API_VERSION, newer: api > STATE_API_VERSION }
+}
+
+/** `true` for an ok payload that never announced `v` (legacy gateway) — soft, not a hard skew. */
+const isUnversionedState = data =>
+  Boolean(data && typeof data === 'object' && data.ok === true && !resolveStateApiVersion(data))
+
+/** ok:true but structurally hollow (no roster/counts/status/overview) — degraded, not empty. */
+const isSkeletalState = data => {
+  if (!data || typeof data !== 'object' || data.ok !== true) return false
+  return (
+    !Array.isArray(data.members) &&
+    !data.counts &&
+    !data.tree_counts &&
+    !data.status &&
+    !data.overview
+  )
+}
+
+/** Non-null when the gateway's plugin version disagrees with the bundled one. */
+const pluginVersionSkew = data => {
+  const announced = String((data && data.plugin_version) || '').trim()
+  const bundled = String(PLUGIN_VERSION_FALLBACK || '').trim()
+  if (!announced || !bundled || bundled === PLUGIN_VERSION_FALLBACK) return null
+  if (announced === bundled) return null
+  return { announced, bundled }
+}
+
+/** A resolved `{ok:false}` payload that means "this session has no swarm room". */
+const isNoRoomState = data => {
+  if (!data || typeof data !== 'object' || data.ok !== false) return false
+  const msg = String(data.error || data.message || '').toLowerCase()
+  if (!msg) return true
+  return /no\s+(swarm\s+)?room|room\s+not\s+found|not\s+found|no\s+active\s+swarm|not\s+in\s+a\s+swarm|no\s+swarm/.test(msg)
+}
+
+/** Human-readable failure text from a query, whatever shape the SDK/route used. */
+const stateErrorMessage = query => {
+  const q = query || {}
+  const d = q.data && typeof q.data === 'object' ? q.data : null
+  const direct = d && typeof d.error === 'string' ? d.error.trim() : ''
+  const err = q.error
+  const fromErr =
+    typeof err === 'string'
+      ? err.trim()
+      : err && typeof err.message === 'string'
+        ? err.message.trim()
+        : err && typeof err.error === 'string'
+          ? err.error.trim()
+          : ''
+  return (direct || fromErr).slice(0, 240)
 }
 
 const TABS = ['overview', 'board', 'members', 'files', 'graph']
@@ -147,6 +229,7 @@ const $liveStreams = createMiniStore({})
 const $liveActivities = createMiniStore({})
 const $swarmStatus = createMiniStore({})
 const $statusBarSummary = createMiniStore({})
+const $transport = createMiniStore('poll')
 const PaneContext = createContext({ mountId: 'default', mascotMotion: 'smooth', uiPrefs: {} })
 const _mountedPanes = new Set()
 let _lastActivePaneId = ''
@@ -1018,11 +1101,11 @@ const setLiveStreamSnapshot = (sessionId, snap, msgTs = 0) => {
   $liveStreams.set(pruneMapObj({ ...cur, [sid]: merged }, getLiveStreamCap()))
 }
 
-const mergeTranscriptData = (
+export const mergeTranscriptData = (
   prev,
   next,
   fallbackKey = '',
-  { maxItems = 1200, isOlderPage = false, isIncremental = false } = {}
+  { maxItems = TRANSCRIPT_MAX_ITEMS, isOlderPage = false, isIncremental = false } = {}
 ) => {
   if (!next || typeof next !== 'object') return prev
   if (next.ok === false) return next
@@ -1033,7 +1116,14 @@ const mergeTranscriptData = (
   for (const it of prevItems) if (it && it.id != null) byId.set(Number(it.id), it)
   for (const it of nextItems) if (it && it.id != null) byId.set(Number(it.id), it)
   const mergedItems = byId.size ? [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id)) : nextItems
-  const capped = !isOlderPage && mergedItems.length > maxItems ? mergedItems.slice(-maxItems) : mergedItems
+  // Hard ceiling for BOTH directions: live merges keep the newest window, older pages keep the
+  // oldest window the reader just paged into. Neither may grow the lane past `maxItems`.
+  const overCap = mergedItems.length > maxItems
+  const capped = overCap
+    ? isOlderPage
+      ? mergedItems.slice(0, maxItems)
+      : mergedItems.slice(-maxItems)
+    : mergedItems
   const maxItemId = capped.length ? Number(capped[capped.length - 1].id) || 0 : 0
   const minItemId = capped.length ? Number(capped[0].id) || 0 : 0
   const head = Math.max(Number((prev && prev.head) || 0), Number(next.head || 0), maxItemId)

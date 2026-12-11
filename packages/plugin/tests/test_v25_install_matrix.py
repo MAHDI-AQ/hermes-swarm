@@ -22,8 +22,11 @@ installed file while the installer runs as a separate process:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -581,6 +584,7 @@ def test_real_windows_locked_file_uninstall_exits_3_then_completes(tmp_path):
     locked = plugin_dst / "board_state.py"
     desktop_dst = home / "desktop-plugins" / ID
     locked_sha = _sha256(locked)
+    tree_before = _tree_hashes(home / "plugins")
 
     handle = open(locked, "rb")
     try:
@@ -589,16 +593,18 @@ def test_real_windows_locked_file_uninstall_exits_3_then_completes(tmp_path):
             f"expected exit {EXIT_PARTIAL_LOCKED}, got {proc.returncode}\n"
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         )
-        assert "locked" in proc.stdout.lower()
+        assert "locked" in (proc.stdout + proc.stderr).lower()
         assert "board_state.py" in (proc.stdout + proc.stderr)
-        # The locked file survives; the rest of that tree and every other half is gone.
-        assert locked.is_file() and _sha256(locked) == locked_sha
-        remaining = [p.name for p in plugin_dst.rglob("*") if p.is_file()]
-        assert remaining == ["board_state.py"], f"uninstall removed unlocked siblings: {remaining}"
-        assert not desktop_dst.exists()
-        assert not (home / "skills" / "swarm").exists()
+        # OPS-07: a held file refuses the whole removal — no half-removed tree, and the
+        # plugin is still enabled because its files are still installed.
+        assert _sha256(locked) == locked_sha
+        assert _tree_hashes(home / "plugins") == tree_before, "a refused uninstall removed files"
+        assert desktop_dst.exists()
+        assert (home / "skills" / "swarm").exists()
         cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
-        assert ID not in (cfg["plugins"].get("enabled") or [])
+        assert ID in (cfg["plugins"].get("enabled") or []), "uninstall disabled a still-present install"
+        assert not (home / ".hermes-swarm-quarantine").exists()
+        assert not (home / ".hermes-swarm-uninstall.json").exists()
     finally:
         handle.close()
 
@@ -629,3 +635,243 @@ def test_posix_open_handle_does_not_block_upgrade(tmp_path):
 
     assert _sha256(locked) == repo_sha
     assert _verify_only(home).returncode == 0
+
+
+# --------------------------------------------------------------------------- 8. BOM merge (OS-04)
+
+BOM = b"\xef\xbb\xbf"
+BOM_CONFIG = (
+    "# hand-written config: comments and order must survive\r\n"
+    "model: gpt-5 # keep this\r\n"
+    "plugins:\r\n"
+    "  enabled:\r\n"
+    "    - other-plugin\r\n"
+    "  disabled: []\r\n"
+    "\r\n"
+    "gateway:\r\n"
+    "  port: 8080\r\n"
+)
+
+
+def _load_install_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, INSTALL)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _plugins_blocks(raw: bytes) -> int:
+    """Count top-level ``plugins:`` mapping lines in a config's bytes."""
+    text = raw.decode("utf-8-sig")
+    return sum(1 for line in text.splitlines() if re.match(r"^plugins:\s*(?:\{\s*\})?\s*(?:#.*)?$", line))
+
+
+def _bare_lf(raw: bytes) -> int:
+    """LF bytes not preceded by CR — proof no LF leaked into a CRLF file."""
+    return raw.count(b"\n") - raw.count(b"\r\n")
+
+
+def _freeze_repo(inst, tmp_path: Path) -> None:
+    """Point the installer at a stable snapshot of the repo source trees.
+
+    Other tests in this suite tolerate live repo edits by retrying; this test
+    must also assert a clean ``--verify``, which compares the install against
+    the source tree. A snapshot makes that comparison deterministic while other
+    agents/worktrees may be editing the checkout.
+    """
+    snap = tmp_path / "repo-snapshot"
+    plugin = snap / "plugin"
+    desktop = snap / "desktop"
+    shutil.copytree(PLUGIN_SRC, plugin, ignore=inst.IGNORE)
+    shutil.copytree(DESKTOP_SRC, desktop, ignore=inst.IGNORE)
+    inst.PLUGIN_SRC = plugin
+    inst.DESKTOP_SRC = desktop
+    inst.SKILLS_SRC = plugin / "skills"
+
+
+def test_bom_config_merges_into_one_plugins_block_and_preserves_other_plugins(tmp_path, capsys):
+    """OS-04: a UTF-8 BOM must not hide the existing ``plugins:`` block.
+
+    Previously the BOM defeated the first-line match, install appended a second
+    block, and yaml last-wins silently dropped ``other-plugin`` while reporting
+    success. Now install must keep exactly one block, the other plugin, the BOM
+    and the file's CRLF endings — and be idempotent on reinstall.
+    """
+    inst = _load_install_module("install_v25_bom_install")
+    _freeze_repo(inst, tmp_path)
+    home = _home(tmp_path, "bom")
+    home.mkdir(parents=True)
+    cfg = home / "config.yaml"
+    original = BOM + BOM_CONFIG.encode("utf-8")
+    cfg.write_bytes(original)
+
+    rc = inst.main(["--hermes-home", str(home)])
+    first = capsys.readouterr()
+    assert rc == 0, f"BOM install failed:\n{first.out}\n{first.err}"
+
+    raw = cfg.read_bytes()
+    assert raw.startswith(BOM), "the file's UTF-8 BOM was dropped"
+    assert BOM not in raw[len(BOM) :], "a second BOM was written"
+    assert _plugins_blocks(raw) == 1, (
+        f"installer wrote {_plugins_blocks(raw)} top-level plugins blocks:\n{raw.decode('utf-8-sig')}"
+    )
+    assert _bare_lf(raw) == 0, "installer mixed bare LF into a CRLF config"
+
+    text = raw.decode("utf-8-sig")
+    parsed = yaml.safe_load(text)
+    assert parsed["plugins"]["enabled"] == ["other-plugin", ID]
+    assert parsed["plugins"]["entries"][ID]["allow_gateway_injection"] is True
+    assert parsed["gateway"]["port"] == 8080
+    assert "# hand-written config: comments and order must survive" in text
+    assert "# keep this" in text
+
+    backup = home / "config.yaml.bak-hermes-swarm"
+    assert backup.is_file(), "no backup was taken before editing the config"
+    assert backup.read_bytes() == original, "the backup is not byte-identical to the original"
+
+    assert inst.verify_install(home) == 0, "BOM install does not verify"
+
+    # Idempotent reinstall: no second block, no config drift, no rewrite.
+    rc_again = inst.main(["--hermes-home", str(home)])
+    second = capsys.readouterr()
+    assert rc_again == 0, f"reinstall failed:\n{second.out}\n{second.err}"
+    assert "already in the requested state" in second.out
+    assert cfg.read_bytes() == raw, "config drifted on an idempotent reinstall"
+
+
+def test_bom_config_uninstall_disables_us_without_dropping_other_plugins(tmp_path):
+    """The BOM fix applies to the disable path too (uninstall must not no-op)."""
+    home = _home(tmp_path, "bom-uninstall")
+    home.mkdir(parents=True)
+    cfg = home / "config.yaml"
+    cfg.write_bytes(BOM + BOM_CONFIG.encode("utf-8"))
+
+    assert _install(home).returncode == 0
+    proc = _uninstall(home)
+    assert proc.returncode == 0, f"BOM uninstall failed:\n{proc.stdout}\n{proc.stderr}"
+
+    raw = cfg.read_bytes()
+    assert raw.startswith(BOM), "uninstall dropped the BOM"
+    assert _plugins_blocks(raw) == 1
+    assert _bare_lf(raw) == 0
+    parsed = yaml.safe_load(raw.decode("utf-8-sig"))
+    assert parsed["plugins"]["enabled"] == ["other-plugin"]
+    assert ID in (parsed["plugins"]["disabled"] or [])
+    assert parsed["gateway"]["port"] == 8080
+
+
+def test_duplicate_top_level_plugins_blocks_are_refused_not_written(tmp_path):
+    """Defense in depth: never write a config that already holds two blocks."""
+    inst = _load_install_module("install_v25_duplicate_guard")
+    home = _home(tmp_path, "duplicate")
+    home.mkdir(parents=True)
+    cfg = home / "config.yaml"
+    original = "plugins:\n  enabled: []\nplugins:\n  enabled: []\n"
+    cfg.write_text(original, encoding="utf-8")
+
+    with pytest.raises(SystemExit) as excinfo:
+        inst.patch_config(home, enable=True, dry=False)
+
+    failure = excinfo.value
+    assert failure.code == 1
+    assert getattr(failure, "error_code", "") == "DUPLICATE_YAML_KEY"
+    assert "duplicate top-level key(s): plugins" in failure.message
+    assert cfg.read_text(encoding="utf-8") == original, "a refused write still modified the config"
+    assert not (home / "config.yaml.bak-hermes-swarm").exists()
+
+
+def test_bom_lf_config_matches_the_reported_repro(tmp_path):
+    """The exact OS-04 repro: BOM + LF + a second enabled plugin."""
+    inst = _load_install_module("install_v25_bom_lf")
+    home = _home(tmp_path, "bom-lf")
+    home.mkdir(parents=True)
+    cfg = home / "config.yaml"
+    cfg.write_bytes(BOM + b"plugins:\n  enabled:\n    - other-plugin\n")
+
+    inst.patch_config(home, enable=True, dry=False)
+
+    raw = cfg.read_bytes()
+    assert raw.startswith(BOM)
+    assert _plugins_blocks(raw) == 1, raw.decode("utf-8-sig")
+    assert _bare_lf(raw) == raw.count(b"\n"), "an LF config was rewritten with CRLF"
+    parsed = yaml.safe_load(raw.decode("utf-8-sig"))
+    assert parsed["plugins"]["enabled"] == ["other-plugin", ID]
+
+    # The public helper is BOM-tolerant on its own, not only through patch_config.
+    out = inst.enable_plugin("\ufeffplugins:\n  enabled:\n    - a\n")
+    assert out.count("plugins:") == 1
+    assert yaml.safe_load(out)["plugins"]["enabled"] == ["a", ID]
+
+
+# --------------------------------------------------------------------------- 9. read-only home (OS-03)
+
+_IS_ROOT = bool(hasattr(os, "geteuid") and os.geteuid() == 0)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ignores directory mode bits when creating entries")
+@pytest.mark.skipif(_IS_ROOT, reason="root bypasses POSIX mode bits")
+def test_readonly_home_fails_typed_before_copying_anything(tmp_path):
+    home_parent = _home(tmp_path, "readonly-parent")
+    home_parent.mkdir(parents=True)
+    home = home_parent / "home"
+    os.chmod(home_parent, 0o555)
+    try:
+        proc = _install(home)
+    finally:
+        os.chmod(home_parent, 0o755)
+
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, f"expected rc 1 for a read-only home, got {proc.returncode}\n{output}"
+    assert "install: FAILED [HOME_NOT_WRITABLE]" in proc.stderr
+    assert str(home_parent) in proc.stderr
+    assert "fix:" in proc.stderr
+    assert "Traceback (most recent call last)" not in output, output
+    assert not home.exists(), "a read-only home must not be partially created"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="chmod maps to FILE_ATTRIBUTE_READONLY on Windows")
+def test_windows_readonly_config_fails_typed_before_copying(tmp_path):
+    home = _home(tmp_path, "readonly-config")
+    home.mkdir(parents=True)
+    cfg = home / "config.yaml"
+    original = "plugins:\n  enabled: []\n"
+    cfg.write_text(original, encoding="utf-8")
+    os.chmod(cfg, stat.S_IREAD)
+    try:
+        proc = _install(home)
+    finally:
+        os.chmod(cfg, stat.S_IWRITE | stat.S_IREAD)
+
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, f"expected rc 1 for a read-only config, got {proc.returncode}\n{output}"
+    assert "install: FAILED [CONFIG_READ_ONLY]" in proc.stderr
+    assert "Traceback (most recent call last)" not in output, output
+    assert cfg.read_text(encoding="utf-8") == original
+    assert not (home / "plugins").exists(), "preflight must run before any tree copy"
+
+
+def test_permission_error_during_copy_is_a_typed_error_not_a_traceback(tmp_path, monkeypatch, capsys):
+    """Any permission error mid-copy must surface as the envelope, never a traceback."""
+    inst = _load_install_module("install_v25_copy_permission")
+    home = _home(tmp_path, "copy-permission")
+    real_copytree = inst.shutil.copytree
+
+    def _deny_plugin_tree(src, dst, *args, **kwargs):
+        if Path(src).resolve() == PLUGIN_SRC.resolve():
+            raise PermissionError(13, "Permission denied", str(dst))
+        return real_copytree(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(inst.shutil, "copytree", _deny_plugin_tree)
+    rc = inst.main(["--hermes-home", str(home)])
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+
+    assert rc == inst.EXIT_ERROR == 1
+    assert "install: FAILED [HOME_NOT_WRITABLE]" in captured.err
+    assert "PermissionError" in captured.err and "EACCES" in captured.err
+    assert "fix:" in captured.err
+    assert "Traceback (most recent call last)" not in output, output
+    staging_root = home / "plugins"
+    if staging_root.is_dir():
+        assert not list(staging_root.glob(".*.staging-*")), "staging dir survived a failed copy"
