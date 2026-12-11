@@ -2,15 +2,14 @@
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
 verification pass for this document was **2026-12-11** on branch `v25-production-readiness` at commit
-`a73f05a`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
+`a73f05a`/`6217c3c`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
 Releases for this repository is empty and the newest tag is `v21.0.0`, so there is nothing to
 download for it yet — install from a checkout.
 
-Evidence is the local Windows run plus CI run **48796165255** at `a73f05a`; the run was still in
-progress when this row was written. A local full-suite run at that commit was `807 passed, 4 skipped`
-(`811 collected`) on Windows 11 with Python 3.11.17. The working tree also contained uncommitted v25
-fixes while earlier passes were written, so a local run can differ from the committed SHA; the suite
-counts below are the local `a73f05a` counts until CI completes.
+Evidence is CI run **48803865663** at `6217c3c` (green on Windows, macOS, Linux, host-doctor and docs)
+plus a local Windows run. At `6217c3c` CI recorded `803 passed, 8 skipped` on Windows and
+`795 passed, 16 skipped` on macOS/Linux; the local Windows suite was `807 passed, 4 skipped`
+(`811 collected`). The local/CI difference is expected platform skips.
 
 ## Status definitions
 
@@ -52,20 +51,20 @@ interpreters from the absence of a declaration.
 
 | OS | Status | Evidence / notes |
 |---|---|---|
-| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `a73f05a` on Python 3.11: `807 passed, 4 skipped` (`811 collected`); desktop build, SSR surface, Chromium verification, install + `--verify` all passed. CI run 48796165255 is the current-sha confirmation. |
+| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `6217c3c`: `807 passed, 4 skipped` (`811 collected`); CI Windows `803 passed, 8 skipped`; desktop build, SSR, Chromium, install + `--verify` all passed. |
 | Windows 10 | **Unverified** | Same installer code path is intended to work; no run in this tree. |
-| macOS (Apple silicon) | **Best effort / Unverified** | CI `macos-latest` on `a73f05a` is pending. The prior run exposed three POSIX process-tree defects; the portable `ps` tree walk and own-group kill guard are the fixes under test. |
+| macOS (Apple silicon) | **Tested (CI)** | CI `macos-latest` at `6217c3c`: `795 passed, 16 skipped`; desktop build/SSR and install passed. |
 | macOS (Intel) | **Best effort / Unverified** | No run. |
-| Linux x86_64 (glibc) | **Best effort / Unverified** | CI `ubuntu-latest` on `a73f05a` is pending. The prior run exposed the same POSIX process-tree defects now fixed. |
+| Linux x86_64 (glibc) | **Tested (CI)** | CI `ubuntu-latest` at `6217c3c`: `795 passed, 16 skipped`; desktop build/SSR and install passed. |
 | Linux arm64 | **Unverified** | No run. |
 | WSL2 | **Unverified** | No run. The Windows installer path is not a substitute for a native Linux run. |
-| Containers / CI containers | **Partially verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners execute the workflow; only the Windows job's suite step has completed (see above). |
+| Containers / CI containers | **Verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners all completed the suite at `6217c3c`. |
 
 ## Python versions
 
 | Python | Status | Notes |
 |---|---|---|
-| `3.11` | **Tested (test suite)** | Local Windows 11 at `a73f05a`: `807 passed, 4 skipped` (`811 collected`); CI `macos-latest`/`ubuntu-latest` pending. |
+| `3.11` | **Tested (test suite)** | CI at `6217c3c`: Windows `803 passed, 8 skipped`; macOS and Linux `795 passed, 16 skipped`. Local Windows `807 passed, 4 skipped`. |
 | `3.14.9` | **Tested (scripts)** | `install.py --dry-run`, `check_tool_namespaces.py`, and `audit_score.py --selftest` ran under this interpreter. |
 | `3.13.x` | **Unverified** | No run. `uv run` resolved to `3.13.15` when invoked, but the suite was not executed there. |
 | `3.12.x` | **Unverified** | No run. |
@@ -124,8 +123,8 @@ starts quoting a count again.
 | 50 members in one root / 200 total | **Unverified** | Not executed. |
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Unverified** | Plan says only simulated; no real held handle test in this pass. |
-| macOS/Linux install | **Verified installer; suite pending** | The installer and doctor paths run on hosted runners; the `a73f05a`/`de3d54f` suite is pending after the POSIX process-tree fixes. |
-| CI matrix (Windows/macOS/Linux) | **Partially verified** | Current run `48801770676` at `de3d54f` is pending. The prior run exposed POSIX process-tree defects; the fixes are in this candidate. The last all-green run predates the audit fixes. |
+| macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `6217c3c`. |
+| CI matrix (Windows/macOS/Linux) | **Verified** | Run **48803865663** at `6217c3c`: all five jobs green (Windows, macOS, Linux, host-doctor, docs). |
 
 ## How to reproduce the tested rows
 

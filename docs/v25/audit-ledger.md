@@ -20,7 +20,7 @@
 |---|---|
 | Release | `25.0.0` (not started) |
 | Audit candidate SHA | `3857258` (`38572584eb047febad36d4bc3cd1bf987fbe87dd`) on `v25-production-readiness` |
-| Fix candidate SHA | `a73f05a` (current branch head; fixes for the open blockers, reverify in progress) |
+| Fix candidate SHA | `6217c3c` (current branch head; fixes for the open blockers, CI run `48803865663` green on all five jobs) |
 | Installed version | `24.0.0` (current) |
 | Audit start | `2026-12-11` |
 | Audit owner | `@verifier` (cannot be the finder of a P0/P1) |
@@ -135,7 +135,9 @@ Non-blocking findings: INS-03 (P3 comment/null), INS-06 (P2 PyYAML traceback), I
 
 ## CI evidence
 
-`5e931e8` pushed to `v25-production-readiness`; GitHub Actions run [48718007883](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48718007883) is **green on windows-latest, ubuntu-latest and macos-latest** (Python 3.11). Local proof: Windows 433 passed / 3 skipped; Linux 426 passed / 10 skipped; desktop SSR all checks passed.
+**Current:** `6217c3c` pushed to `v25-production-readiness`; GitHub Actions run [48803865663](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48803865663) is **green on all five jobs** — windows-latest (`803 passed, 8 skipped`), ubuntu-latest (`795 passed, 16 skipped`), macos-latest (`795 passed, 16 skipped`), host-doctor, and docs consistency.
+
+Earlier: `5e931e8` pushed to `v25-production-readiness`; run [48718007883](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48718007883) was green on all three OSes (Python 3.11). Local proof: Windows 433 passed / 3 skipped; Linux 426 passed / 10 skipped; desktop SSR all checks passed.
 
 CI fixes were real cross-platform defects, not only workflow ordering:
 - pre-LLM hooks opened write connections and ran schema migration; now read-only.
