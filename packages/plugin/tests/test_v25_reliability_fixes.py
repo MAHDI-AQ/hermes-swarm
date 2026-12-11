@@ -437,7 +437,7 @@ def _kill_loop_thread(*, require_absent: bool = True) -> threading.Thread:
     return th
 
 
-def test_r06_supervisor_restarts_dead_and_wedged_loop(rel_env):
+def test_r06_supervisor_restarts_dead_and_wedged_loop(rel_env, monkeypatch):
     ctx = rel_env["ctx"]
     _open_scope(rel_env["conn"], "sw-v25r-sup2", "prim_sup2")
     assert watchdog.start(ctx, poll_s=0.05) is True
@@ -463,13 +463,17 @@ def test_r06_supervisor_restarts_dead_and_wedged_loop(rel_env):
         _stop_supervisor()
         old_th = watchdog._THREAD
         watchdog._STATS["last_iter_mono"] = time.monotonic() - 120.0
-        deg = watchdog.get_status()
-        assert deg["sweep_age_s"] > deg["sweep_stall_after_s"], deg
-        assert deg["degraded"] is True, deg
-        assert watchdog.health()["healthy"] is False
-        before = watchdog.get_status()["restarts"]
-        res = watchdog._supervise_once(restart_after_s=1.0)
-        assert res["reason"] == "thread_wedged", res
+        # The live loop can complete a tick between the assignment and the read; freeze
+        # the age projection so the assertion tests the supervisor's decision, not scheduler luck.
+        with monkeypatch.context() as m:
+            m.setattr(watchdog, "_sweep_age_s", lambda: 120.0)
+            deg = watchdog.get_status()
+            assert deg["sweep_age_s"] > deg["sweep_stall_after_s"], deg
+            assert deg["degraded"] is True, deg
+            assert watchdog.health()["healthy"] is False
+            before = watchdog.get_status()["restarts"]
+            res = watchdog._supervise_once(restart_after_s=1.0)
+            assert res["reason"] == "thread_wedged", res
         after = watchdog.get_status()
         assert watchdog._THREAD is not old_th, "a wedged loop must be abandoned, not reused"
         assert after["restarts"] > before, (before, after)
