@@ -12,9 +12,9 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > **Status:** `24.0.0` is the version frozen in the source tree. It is **not published** —
 > there is no tag or GitHub Release for it yet (the newest tag is `v21.0.0`), so install from a
 > checkout. The `v25-production-readiness` branch contains unreleased work; the version remains
-> `24.0.0` until the v25 release gate passes. Windows is the only platform whose suite has completed
-> in CI. See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified
-> rows, including the CI run ids they come from.
+> `24.0.0` until the v25 release gate passes. CI run `48803865663` at `6217c3c` is green on
+> Windows, macOS and Linux. See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact
+> tested and unverified rows.
 
 ---
 
@@ -200,16 +200,14 @@ pretend otherwise.
 ## Known limitations
 
 - **v25 is unreleased.** The branch contains v25 work behind a version freeze at `24.0.0`.
-- **Platform coverage is narrow.** Windows 11 is the only platform whose full suite has completed
-  (CI `windows-latest` and the local host). The installer steps run on macOS and Linux in CI, but the
-  suite there has not finished.
-- **CI covers one OS end to end, not three.** `.github/workflows/ci.yml` runs a Windows/macOS/Linux
-  matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes CLI and runs
-  `hermes plugins doctor --ci` (with a deliberately broken manifest that must be rejected), and a
-  `docs` job that checks version lockstep, the documented test count, and relative links. The
-  current candidate is `a73f05a`; CI run `48796165255` is pending on that SHA. The previous run
-  exposed POSIX process-tree defects, which are fixed on this candidate. Read the run ids in
-  [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
+- **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
+  `macos-latest` and `ubuntu-latest` all pass the suite at `6217c3c`; Windows 10, macOS Intel,
+  Linux arm64 and WSL2 remain unverified. Live model-backed multi-agent scenarios are still pending.
+- **CI coverage is green on all three OSes as of `6217c3c`.** `.github/workflows/ci.yml` runs a
+  Windows/macOS/Linux matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes
+  CLI, runs `hermes plugins doctor --ci`, and proves a broken manifest is rejected, and a `docs`
+  job for lockstep, counts and links. Run `48803865663` is green on all five jobs. Read the run ids
+  in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
 - **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
   open a minimal issue asking for a private channel and put no details in it until one exists.
