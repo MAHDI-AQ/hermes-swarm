@@ -1,4 +1,4 @@
-# Profile ladder — 3 / 5 / 7 / 9 / 12 seats
+# Profile ladder — 3 to 128 seats
 
 These are **presets**, not hard role caps. A profile sets the default seats, topology, mail flow,
 verification depth and visible surface. The owner can customize roles inside a profile; the core
@@ -26,6 +26,12 @@ Lower profiles remove **layers and optional machinery**, never these invariants.
 | **P7** | Team | 7 | one lead | 1 verifier + lead review | required for code | optional | lead hub | feature team |
 | **P9** | Program | 9 | two leads | 1 verifier + cross-lead review | required | on | workstream channels | multi-workstream |
 | **P12** | Studio | 12 | three leads + chief of staff | 2 verifiers + dual high-risk | required | on | channels + secretary digest | company-lite |
+| **P16** | Crew | 16 | coordinator + 3 leads | 2 verifiers + per-step | required | on | channels + digest | release team |
+| **P24** | Division | 24 | 2 division coordinators + 4 leads | 4 verifiers + cross-review | required | on | division channels | two divisions |
+| **P32** | Enterprise | 32 | 3 division coordinators + 6 leads | 4 verifiers + cross-review | required | on | division + program | enterprise program |
+| **P48** | Federation | 48 | 4 divisions + program office | 8 verifiers + dual high-risk | required | on | federated channels | multi-division (oversubscribed on 32-slot engine) |
+| **P64** | Corporation | 64 | 6 divisions + program office | 12 verifiers + cross-division | required | on | federated + digest | large program (parked/queued) |
+| **P128** | Portfolio | 128 | 8 divisions + program office | 23 verifiers + dual high-risk | required | on | federated + portfolio digest | portfolio / hundreds of agents |
 
 ## P3 — Pocket
 
@@ -124,6 +130,104 @@ Primary (vision)
 - **UI:** full cockpit, capacity, health, needs-you, workstreams.
 - **Use:** a release-sized product slice, a multi-team program, a company-style build.
 
+## Large profiles
+
+### P16 — Crew
+
+```
+Primary
+Coordinator
+Chief of Staff
+3 Leads (Engineering, Product/Design, Quality/Security)
+8 Workers
+2 Verifiers (QA, Security)
+```
+
+- One release team; per-step verification; two independent verifiers.
+- Fits the 16-slot Depth engine exactly: 1 Primary + 1 coordinator + 1 chief + 3 leads + 8 workers + 2 verifiers.
+- Campaigns on; worktrees required; full cockpit.
+
+### P24 — Division
+
+```
+Primary
+2 Division Coordinators
+Program/Chief
+4 Leads
+12 Workers
+4 Verifiers
+```
+
+- Two divisions, each with two leads; the program office handles cross-division dependencies.
+- 24 logical seats; fits a 32-active engine, but only 16 decode in Depth — 17–24 runs degraded.
+- Four verifiers allow parallel QA/security lanes.
+
+### P32 — Enterprise
+
+```
+Primary
+3 Division Coordinators
+2 Program/Chief
+6 Leads
+16 Workers
+4 Verifiers
+```
+
+- Three divisions, six leads, sixteen workers; program office owns cross-division risk.
+- 32 logical seats = the current engine's active ceiling; 16 decode in Depth, so 17–32 is degraded.
+- Four verifiers; cross-review; worktrees required; full cockpit + capacity.
+
+### P48 — Federation
+
+```
+Primary
+4 Division Coordinators
+3 Program/Chief
+8 Leads
+24 Workers
+8 Verifiers
+```
+
+- Four divisions; 48 logical seats.
+- **Exceeds the current 32-active engine.** The capacity governor queues/park the excess and marks the
+  room `oversubscribed`; control/verify/lead reservations still hold. Expect queueing and long wall-clock.
+- Use only when the host advertises at least 48 active sessions, or for batch work where waiting is acceptable.
+
+### P64 — Corporation
+
+```
+Primary
+6 Division Coordinators
+3 Program/Chief
+12 Leads
+30 Workers
+12 Verifiers
+```
+
+- Six divisions; 64 logical seats; cross-division review.
+- Requires a host with 64+ active capacity or a federated deployment; otherwise the extra seats are parked.
+- Twelve verifiers; dual verification for high-risk lanes; portfolio digest.
+
+### P128 — Portfolio
+
+```
+Primary
+8 Division Coordinators
+4 Program/Chief
+20 Leads
+72 Workers
+23 Verifiers
+```
+
+- Eight divisions; 128 logical seats; portfolio-level digest.
+- Requires a host with 128+ active capacity or multiple federated swarms. On the current 32-active engine,
+  only 32 are active and 96 are queued/parked; this is a batch/portfolio profile, not interactive.
+- 23 verifiers; dual high-risk; cross-division review; program office owns dependencies.
+
+**Rule for P48+:** the profile is a requested composition, not a promise of 48/64/128 active decoders.
+The engine capacity profile is authoritative. If the host cannot support it, the plugin queues/park
+sessions, marks the room oversubscribed, and never deadlocks control/verification.
+
 ## Governance dials
 
 | Dial | P3 | P5 | P7 | P9 | P12 |
@@ -139,6 +243,21 @@ Primary (vision)
 | Capacity seats | 3 | 5 | 7 | 9 | 12 |
 | UI | status | status + inbox | board | workstreams | full cockpit |
 
+### Large profile dials
+
+| Dial | P16 | P24 | P32 | P48 | P64 | P128 |
+|---|---|---|---|---|---|---|
+| Division coordinators | — | 2 | 3 | 4 | 6 | 8 |
+| Program/chief | 1 | 1 | 2 | 3 | 3 | 4 |
+| Leads | 3 | 4 | 6 | 8 | 12 | 20 |
+| Workers | 8 | 12 | 16 | 24 | 30 | 72 |
+| Verifiers | 2 | 4 | 4 | 8 | 12 | 23 |
+| Campaigns | on | on | on | on | on | on |
+| Worktrees | required | required | required | required | required | required |
+| UI | cockpit | divisions | enterprise | federated | corporation | portfolio |
+| Fits current 32-active engine | yes (16) | yes (24) | at ceiling | no | no | no |
+| Behavior above engine | — | degraded | degraded | queue/park | queue/park | queue/park |
+
 ## Capacity relationship
 
 Profile seats are **logical active agents**, not model decode slots. The engine still owns KV cache,
@@ -147,6 +266,10 @@ decode slots and residency.
 - P3/P5 can run on Depth (16 × 512k) or Breadth (32 × 200k) without contention.
 - P7/P9 fit comfortably in 16 Depth slots.
 - P12 fits in 16 Depth slots with control/verifier reservations; 32 Breadth is possible for batch work.
+- P16 fits 16 Depth exactly; P24/P32 fit 32 active but 17–32 decode in Depth is degraded.
+- P48/P64/P128 exceed the current 32-active engine: the governor queues/parks the excess, marks the room
+  `oversubscribed`, and keeps control/verifier/lead reservations. They require a larger host or federated
+  swarms for interactive use.
 - Control, verifier and lead seats are reserved; workers/helpers queue or park.
 - No profile adds a role-count cap; it only selects a default composition.
 
@@ -157,7 +280,7 @@ plugins:
   entries:
     hermes-swarm:
       config:
-        profile: 7              # 3 | 5 | 7 | 9 | 12
+        profile: 7              # 3 | 5 | 7 | 9 | 12 | 16 | 24 | 32 | 48 | 64 | 128
         profile_customize: true # allow role names/personas to vary
         capacity:
           active_sessions: 16
@@ -181,9 +304,14 @@ It does **not** override core invariants.
 - **P7:** one team, one lead, multiple files.
 - **P9:** two workstreams, cross-team dependencies.
 - **P12:** release-sized, multiple domains, security/quality separation.
+- **P16:** release team with two verifiers and a chief of staff.
+- **P24:** two divisions with cross-division program office.
+- **P32:** enterprise program at the current 32-active ceiling.
+- **P48/P64/P128:** batch/portfolio or a larger host; queue/park above engine capacity.
 
-Default: **P5**. Escalate to P7/P9/P12 when the work has multiple owners or a real integration gate.
-Do not use P12 for a one-file change; it is overhead.
+Default: **P5**. Escalate to P7/P9/P12/P16/P24/P32 when the work has multiple owners or a real integration gate.
+Use P48+ only for batch/portfolio or a host that advertises the capacity; they are not interactive on the
+current 32-active engine. Do not use P12+ for a one-file change; it is overhead.
 
 ## Implementation phases
 
@@ -192,9 +320,10 @@ Do not use P12 for a one-file change; it is overhead.
 3. **Mail and escalation** — authority ladder per profile; no worker/lead direct owner wake.
 4. **Verification** — per-task/per-step/dual modes; independent verifier required at every profile.
 5. **Worktrees and campaigns** — optional at P3/P5, required at P7+, campaigns at P9+.
-6. **UI** — status-only at P3, inbox at P5, board at P7, workstreams at P9, cockpit at P12.
-7. **Live runs** — one task at P3, one feature at P5/P7, two workstreams at P9, release slice at P12.
-8. **Marketplace** — document the ladder; keep P3/P5 as the simple front door.
+6. **UI** — status-only at P3, inbox at P5, board at P7, workstreams at P9, cockpit at P12+.
+7. **Federation** — division coordinators and program office at P24+; queue/park semantics above engine capacity.
+8. **Live runs** — one task at P3, one feature at P5/P7, two workstreams at P9, release team at P16, divisions at P24/P32, batch at P48+.
+9. **Marketplace** — document the ladder; keep P3/P5 as the simple front door.
 
 ## Acceptance
 
@@ -203,4 +332,7 @@ Do not use P12 for a one-file change; it is overhead.
 - P7: lead layer; per-step PASS; worktree isolation; close gate.
 - P9: two leads; cross-lead mail through coordinator; no cross-team claim collision.
 - P12: secretary digest; two verifiers; dual high-risk; capacity board; no false verified close.
+- P16: 16 seats fit Depth; two verifiers; chief of staff digest; no false close.
+- P24/P32: division coordinators; program office; 17–32 degraded; control/verifier reserved.
+- P48/P64/P128: queue/park above engine capacity; oversubscribed marker; no deadlock; no false verified close.
 - All profiles: no role-count cap, no arbitrary governance layer, no worker/lead human wake.
