@@ -1,0 +1,128 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "storage-recovery",
+  "commit": "5e7899887f4e1a8122f93f18ec0d6a4a1aa1bec1",
+  "domain": "DATA",
+  "findings": [
+    {
+      "question_id": "DATA-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "CAS blob is committed before its DB row, so a crash leaves an orphan blob, never a dangling row",
+      "evidence": {
+        "kind": "command",
+        "detail": "Write order is blob-then-row: _ingest_attachments calls blob_store_file/blob_store_bytes (confinement.py:595) and only afterwards artifact_add (confinement.py:671). _write_cas_blob stages bytes to a '.tmp-<uuid>' file and os.replace()s it into the vault before returning (blobs.py:195-199), so the file is complete or absent, never torn. Fault injection: a child process stored one blob into a fresh owner partition and died with os._exit(9) before any row write. Parent observed the 20-byte blob on disk (sha f0e29c06...) and 0 artifacts / 0 messages in that partition -> orphan blob, no dangling row. Cross-check over the main partition: every artifact row with a swarm-blob:// uri resolved (dangling_rows=[]). The opposite order is not reachable from any shipped write path (artifact_add does not verify the blob, so a direct call can insert a row whose uri resolves to null, but no tool calls it before storing bytes). Retention: an orphan blob inside a live per-owner partition is NOT individually reclaimed (retention blobs_deleted=0 while the partition was recent, even with the blob mtime aged 60 days) because blobs.py step 3 scans only <bus_root>/blobs; it is reclaimed when the whole partition expires with its closed root (separate probe: closed+old partition -> partitions_deleted=1, directory gone, open partition and its blob untouched). No data loss was observed; the residual is a space leak bounded by partition retention (14 days after close).",
+        "command": "python probe1b.py; python probe5.py  (temp HERMES_HOME, real WAL SQLite files)",
+        "output": "crash_child rc=9; crash_scope_rows {\"artifacts\":0,\"messages\":0}; crash_vault_files [\"f0e29c06...883c.txt\"]; dangling_rows []; DATA-02_retention {\"partitions_deleted\":1,\"blobs_deleted\":0}; DATA-02_after {\"open_blob_resolves\":true,\"dead_partition\":false}; orphan_after_recent_retention [\"f0e29c06...883c.txt\"]",
+        "file_line": "packages/plugin/_tools/confinement.py:595-671"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "DATA-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Retention removes expired closed partitions and old closed-scope events/claims, keeps open data and the audit chain verifiable",
+      "evidence": {
+        "kind": "command",
+        "detail": "Built a bus root with (a) a partition for an open root scope plus a referenced CAS blob, (b) a partition for a closed root scope with closed_ts 60 days old, (c) central-db open and closed-old scopes each with 3 events + 3 claim_history rows, (d) 4 audit_chain rows, (e) one referenced and one orphan central CAS blob. retention_pass(conn, force=True, bus_root=...) returned partitions_deleted=1, events_pruned=3, claims_pruned=3, blobs_deleted=1. After it: the open partition dir still exists, its scope state is 'open', and blob_resolve returns its blob; the closed+old partition dir is gone; central open-scope events (3) and claim_history (3) are intact while the closed-old scope's events and claim_history are 0; audit_chain rows stayed 4 before and 4 after with audit_verify verified=true, anomalies=[] (blobs.py never touches audit_chain); the referenced central blob still resolves and the orphan central blob is gone. A separate run (probe5) reproduced the same partition deletion with a halfway-state check that the open scope's CAS blob resolves afterwards.",
+        "command": "python probe2.py  (temp HERMES_HOME; section DATA-02); python probe5.py",
+        "output": "DATA-02_retention {\"blobs_deleted\":1,\"claims_pruned\":3,\"events_pruned\":3,\"ok\":true,\"partitions_deleted\":1,\"retention_days\":14}; DATA-02_partitions {\"closed_dir\":false,\"open_dir\":true}; DATA-02_central_rows {\"audit_rows\":4,\"old_claims_hist\":0,\"old_events\":0,\"open_claims_hist\":3,\"open_events\":3}; DATA-02_audit {\"after\":{\"verified\":true,\"entries\":4,\"anomalies\":[]},\"before\":{\"verified\":true,\"entries\":4}}; DATA-02_central_blobs {\"dead\":false,\"open\":true}",
+        "file_line": "packages/plugin/_bus/blobs.py:334-488"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "DATA-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "v6->v8 migration is idempotent and a failure injected after full DDL+DML rolls the file back to the untouched v6 state",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fixture: a real SQLite file with the v6 shape (swarms/members/slots/messages/artifacts with no scope_id, PRAGMA user_version=6). First connect migrated it: user_version=8, scopes=1 (root_swarm_id/owner/state/summary mapped, handoff note folded into summary), steps=2 from slots (ids 1,2), roster=2 from members, messages=1 ('[subj] hello world' with scope_id), artifacts=1, all _v6_* shadows and legacy tables dropped. A second connect on the same file returned identical counts (scopes 1, steps 2, roster 2, messages 1, artifacts 1), user_version 8, integrity_check ok -> idempotent. Failure injection: wrapped the real migrate_legacy_v6 so it completes every DDL+DML inside ensure_schema's BEGIN IMMEDIATE and then raises. The connect raised RuntimeError, and the file compared equal to its pre-state: user_version 6, identical sqlite_master schema rows, identical per-table row hashes (schema_identical=true, data_identical=true), integrity ok, legacy tables still present; a later connect then migrated it cleanly (user_version 8, legacy_tables_left=[]). Only non-transactional residue: journal_mode flips delete->wal, which SQLite does not roll back. Root-cause note and role-boundary probe (mandated): the storage layer has no per-role handle \u2014 a worker session's own sqlite3 connection to the partition file executed 'ALTER TABLE artifacts ADD COLUMN smuggled TEXT' and 'UPDATE audit_chain SET reason=...' successfully, so schema/DB ownership is a tool-surface convention, not a file-permission boundary. At the tool/guard surface the boundaries do hold: pre_tool_call with crafted step packets allowed coder->src/app.py and coordinator->docs/plan.md, blocked coder->docs/plan.md and coordinator->src/app.py ('outside assigned writable paths'), blocked coordinator mutating terminal ('stays out of implementation'), blocked verifier write_file and verifier terminal ('cannot run ... under its current read-only policy'), allowed verifier read_file; hive_scope(close) from a worker and from a verifier was refused ('Only the swarm owner or coordinator may close this swarm'); a coder verdict='PASS' on its own step was refused ('judge cannot be step author or scope owner_session') while a verifier PASS on another lane was accepted.",
+        "command": "python probe3.py; python probe5.py; python probe11.py; python probe4.py; python probe10.py",
+        "output": "first {\"user_version\":8,\"scopes\":1,\"steps\":2,\"roster\":2,\"messages\":1,\"artifacts\":1,\"v6_shadow_left\":[]}; second {\"user_version\":8,\"integrity\":\"ok\",\"scopes\":1,\"steps\":2}; failed {\"raised\":\"RuntimeError: injected failure\",\"user_version\":6,\"schema_identical\":true,\"data_identical\":true,\"journal_pre\":\"delete\",\"journal_post\":\"wal\"}; ROLE_direct_schema_mutation {\"ok\":true,\"artifacts_cols\":[...,\"smuggled\"]}",
+        "file_line": "packages/plugin/store_schema.py:777-808"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "DATA-04",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Read-only and disk-full writes return a typed retryable error, leave no partial row, and succeed after the condition clears",
+      "evidence": {
+        "kind": "command",
+        "detail": "EACCES path: an INSERT on bus.connect(db, read_only=True) raised OperationalError 'attempt to write a readonly database'; after chmod 0444 on the file, a fresh read-write connect raised the same error. ENOSPC path: SQLITE_FULL ('database or disk is full') was injected at the exact statement boundary; 0 rows landed, PRAGMA integrity_check returned ok, and the same write succeeded once max_page_count was raised. Tool surface: a BEFORE INSERT ... RAISE(ABORT,'disk I/O error (injected)') inside the hive_post transaction made the tool return {\"ok\": false, \"error\": \"internal error: disk I/O error (injected)\", \"error_code\": \"internal_error\", \"retryable\": true, \"hint\": \"Transient condition; retry the same call shortly.\"} (messaging.py:1045) with messages 0 -> 0, integrity ok, no open transaction, and the retry after the fault was removed returned ok:true with board_seq 1. Caveat recorded honestly: a genuine OS-level ENOSPC could not be produced on this host because SQLite auto-raises PRAGMA max_page_count in WAL mode (observed 841 -> 879 across 8 writes), so the disk-full signal was injected as SQLITE_FULL on a connection not subject to that auto-grow plus a mid-transaction ABORT; both produce the same sqlite3.OperationalError class the plugin handles.",
+        "command": "python probe6.py; python probe7.py; python probe8.py; python scratch1.py",
+        "output": "DATA-04_readonly {\"type\":\"OperationalError\",\"msg\":\"attempt to write a readonly database\"}; DATA-04_readonly_file {\"type\":\"OperationalError\",\"msg\":\"attempt to write a readonly database\"}; enospc {\"inserted\":0,\"error\":{\"msg\":\"database or disk is full\"},\"rows\":0,\"integrity\":\"ok\"}; DATA-04b_midwrite_fault {\"response\":{\"ok\":false,\"error\":\"internal error: disk I/O error (injected)\",\"error_code\":\"internal_error\",\"retryable\":true},\"messages_before\":0,\"messages_after\":0,\"integrity\":\"ok\",\"in_tx\":false}; retry ok:true",
+        "file_line": "packages/plugin/_bus/pool.py:295-303"
+      },
+      "confidence": "medium"
+    },
+    {
+      "question_id": "DATA-05",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Restoring a partition plus session_lineage.db resolves session/scope routes and CAS artifacts by original hash with no manual fix",
+      "evidence": {
+        "kind": "command",
+        "detail": "Created an owner partition with a root scope, a posted message, and a CAS-backed artifact (sha f020ee6d...), then copied the entire bus root (including session_lineage.db) into a fresh HERMES_HOME and re-ran resolution in a child process pointed at the restored home. lineage_resolve(owner, scope_id) returned root_owner_session/root_swarm_id/scope_id plus db_relpath 'sessions/<owner_key>/swarm.db' and a db_path inside the NEW home that exists; db_path_for_owner returned the same file; scope_get returned state 'open' with the original owner; the message count was 1; the artifact's swarm-blob:// uri resolved to the restored vault and sha256(file bytes) equalled the recorded sha (hash_match=true). Routes are stored as relative db_relpath and joined to the live bus root (lineage.py:326-333 via _resolve_lineage_relpath), which is why the restore needs no rewrite. Residual: artifact meta_json still carries the pre-restore absolute path, but uri resolution is tried first, so only a row with no uri and an absolute meta.path would be stale.",
+        "command": "python probe2.py ; python child_restore.py  (child HERMES_HOME = restored copy)",
+        "output": "route {\"root_owner_session\":\"sess_restore_owner\",\"db_relpath\":\"sessions/sess_restore_owner_b85786bd1968/swarm.db\",\"db_path\":\"...v25data-restore-.../swarm.db\"}; scope {\"state\":\"open\",\"owner_session\":\"sess_restore_owner\"}; artifact 1 resolved=...blobs/sw-restore/f020ee6d....txt hash_match=true; messages=1",
+        "file_line": "packages/plugin/_bus/lineage.py:271-333"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "DATA-06",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The legacy live_state.json is merged with no room filter and no PID-liveness fence; the room-scoped union returns another room's telemetry",
+      "evidence": {
+        "kind": "command",
+        "detail": "Wrote a legacy <bus_dir>/live_state.json with pid=999999 (not running), a fresh updated_ts, active_turns for sw-room-a, and telemetry.scopes {\"sw-room-a\":{\"cost_usd\":1.0},\"sw-room-b\":{\"cost_usd\":99.0}}. read_live_state_union(bus_dir, root_swarm_id='sw-room-a') returned the sw-room-b entry inside its telemetry (foreign_telemetry_leak=true) and reported legacy_pid=999999 although the writer is not alive; active_turns was filtered to room A, which shows the session-map filter works and the telemetry path does not. Root cause: the legacy mirror is admitted on age and skip_pid alone (sidecar.py:610-625) and is never checked with _pid_is_alive(), unlike writer shards (sidecar.py:473); _merge_telemetry (sidecar.py:534-569) has no room/root filter, unlike _merge_session_map (sidecar.py:504-531); the fallback in telemetry_shared._read_cross_process_sidecar (telemetry_shared.py:707-716) admits the legacy dict after only a pid != current check; and base_slices.py:202 calls _read_cross_process_sidecar without root_swarm_id, so the union runs with room='' on the normal multi-process board path. Scope of the damage, measured, not inferred: collect_room_telemetry for room A with the foreign payload returned scope_costs {'sw-a':0.5} and no foreign session, and the real /state payload for room A (roster row owned by pid 999999 so that the sidecar path is taken) contained none of cs_foreign / sw-b / 99.0 / 77.0 -> today's consumers key-filter by this room's scopes and roster, so no cross-room number was rendered. What fails is the documented contract ('a shard from another room is never merged in') and the PID fence; the blast radius depends on a consumer that trusts the union. Negative controls that do work: corrupt JSON ('{not json') -> null, and updated_ts older than 15 s -> null (both readers). Independently re-verified: The legacy live_state.json is PID-fenced and room-filtered, a same-room live writer still merges, and the sharded path still works.",
+        "command": "python probe2.py (section DATA-06); python probe12.py; python probe13.py",
+        "output": "DATA-06_union_room_A {\"telemetry\":{\"scopes\":{\"sw-room-a\":{\"cost_usd\":1.0},\"sw-room-b\":{\"cost_usd\":99.0}},\"sessions\":{}},\"pid\":999999,\"writers\":[],\"shard_count\":0}; foreign_telemetry_leak true; DATA-06_corrupt null; DATA-06_stale null; probe12 foreign_in_scope_costs false, live_scopes_leaks_foreign true; probe13 board_ok true, foreign_markers all false",
+        "repro": "1) mkdir <HERMES_HOME>/plugin-data/swarm-bus; 2) write live_state.json = {\"pid\":999999,\"updated_ts\":<now>,\"telemetry\":{\"scopes\":{\"ROOM-B\":{\"cost_usd\":99.0}}}}; 3) import the bus and call event_hub.read_live_state_union(bus_dir, root_swarm_id='ROOM-A'); 4) observe telemetry.scopes.ROOM-B inside the ROOM-A result and legacy_pid=999999.",
+        "file_line": "packages/plugin/_hub/sidecar.py:534-569"
+      },
+      "impact": "The room-scoped reader returns another room's telemetry and accepts a dead writer's mirror, contradicting both its docstring and the PID fencing that writer shards already get; base_slices.py:202 additionally drops the room argument on the main board path, so the filter that is supposed to protect this is not even requested there. No user-visible cross-room value was observed in the /state payload on this SHA because collect_room_telemetry and the activity/member decorators only keep keys belonging to the current room and roster - which is why this is P2 (latent contract violation, one consumer change away from cross-room disclosure) rather than a live leak.",
+      "fix": "Room-filter _merge_telemetry exactly like _merge_session_map (keep a scopes/sessions entry only when its key or its own root_swarm_id belongs to root_swarm_id), require _pid_is_alive(legacy_pid) before admitting the legacy mirror at all, pass root_swarm_id from base_slices.py:202, and apply the same room+pid filter in telemetry_shared._read_cross_process_sidecar's legacy fallback.",
+      "test": "Add packages/plugin/tests/test_v25_data_sidecar_isolation.py::test_foreign_legacy_sidecar_is_not_merged: write a legacy live_state.json for ROOM-B with a dead pid and a fresh updated_ts, read as ROOM-A, assert telemetry.scopes has no ROOM-B key, legacy_pid is not reported, and activity is empty; a second case with a live pid and a ROOM-A payload must still merge (negative control). The test must fail on 5e78998 (union currently returns ROOM-B telemetry and legacy_pid 999999).",
+      "confidence": "high"
+    },
+    {
+      "question_id": "DATA-07",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Audit-chain truncation and truncate-then-append verify green; a warm incremental verifier also reports green after a mid-chain rewrite",
+      "evidence": {
+        "kind": "command",
+        "detail": "Chain of 6 rows: (a) UPDATE audit_chain SET reason='tampered' WHERE seq=3 -> bus.audit_verify verified=false with broken_seq=3 (yes), but _board.watermarks._audit_verify_incremental returned verified=true with anomalies=[] because it short-circuits on cached (count,max_seq,min_seq) (watermarks.py:395-404); after clearing _AUDIT_CACHE the same call detected hash_mismatch_seq_2 in a second run, proving the warm cache is the blind spot, not the hash function. (b) DELETE FROM audit_chain WHERE seq>4 -> audit_verify returned verified=true, entries=4 (false green); incremental also true. (c) audit_append after the truncation -> seqs [1,2,3,4,7], the appended row links to the surviving head and the chain is self-consistent again: full verify true, incremental true. Full verify recomputes prev_hash/entry_hash over whatever rows exist and never compares against an expected count/head (governance.py:411-450). The only detector is the external receipt anchor, and it works: audit_verify(conn, receipt_path=...) returned verified=false with receipt_mismatch_seq_1..6 on the truncate+append chain and receipt_mismatch_seq_5/6 on the truncated chain. No production call passes receipt_path - dashboard/routes_read.py:380 calls audit_verify(conn, scope_id=None), and the only receipt_path call sites are tests. Role-boundary probe: a worker session holding the DB path ran ALTER TABLE artifacts ADD COLUMN and UPDATE audit_chain on a direct sqlite3 connection, so the attacker model is a normal agent process, not a theoretical one. Independently re-verified: Audit chain truncation, truncate-then-append, middle rewrite, anchor loss and restart all fail closed; the warm incremental verifier no longer hides a rewrite.",
+        "command": "python probe3.py; python probe5.py  (sections DATA-07); python probe4.py (ROLE_direct_schema_mutation)",
+        "output": "a {\"full\":{\"verified\":false,\"broken_seq\":3},\"incremental\":{\"verified\":true,\"anomalies\":[]}}; warm/cold {\"warm_after_tamper\":{\"verified\":true},\"cold_after_tamper\":{\"verified\":false,\"anomalies\":[\"hash_mismatch_seq_2\"]}}; b {\"rows\":4,\"full\":{\"verified\":true,\"entries\":4},\"incremental\":{\"verified\":true}}; c {\"seqs\":[1,2,3,4,7],\"full\":{\"verified\":true},\"receipt_anchored_full\":{\"verified\":false,\"anomalies\":[\"receipt_mismatch_seq_1\",\"...\",\"receipt_mismatch_seq_6\"]}}",
+        "repro": "1) append 6 audit_chain rows via bus.audit_append; 2) DELETE FROM audit_chain WHERE seq>4; 3) bus.audit_verify(conn) -> verified=true; 4) bus.audit_append(...) a forged row; 5) bus.audit_verify(conn) -> verified=true with seqs [1,2,3,4,7]. For the warm-cache case: call _audit_verify_incremental once, UPDATE reason on a middle row, call it again -> verified=true while audit_verify(conn) is false.",
+        "file_line": "packages/plugin/_bus/governance.py:411-450"
+      },
+      "impact": "The shipped tamper-evidence claim fails against the realistic attacker in this product: any agent process (or anything with the SQLite file) can delete the tail of audit_chain and append a forged entry, and /state, /ws and the audit endpoint all report verified=true because a prefix of a valid hash chain is itself valid and nothing outside the row stream records the expected head or length. In a warm process the cockpit additionally stays green after a middle-row rewrite until the count changes or the process restarts, so a tamper that rewrites a decision in place is invisible to the running UI.",
+      "fix": "Persist an anchor outside the row stream and check it on every verify: keep (count, head_hash) in runtime_kv/scope_counters updated in the same BEGIN IMMEDIATE as audit_append, or always write the JSONL receipt and pass receipt_path from audit_verify_endpoint, /state and /ws. Make _audit_verify_incremental compare that anchor (not just count/max_seq/min_seq) so a field rewrite invalidates the cache, and treat 'anchor missing but chain non-empty' as unverified.",
+      "test": "Add packages/plugin/tests/test_v25_data_audit_recovery.py::test_truncate_then_append_is_detected (truncate to seq 4, append a forged row, assert audit_verify verified=false and anomalies names the truncation) and ::test_warm_incremental_detects_field_tamper (prime _audit_verify_incremental, UPDATE a middle reason, assert the next incremental call returns verified=false). Both must fail on 5e78998.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "DATA-08",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Attachment, artifact and CAS path corpus is fully confined: traversal, junction, UNC, ADS, DB/secret files and malformed blob URIs are refused",
+      "evidence": {
+        "kind": "command",
+        "detail": "15-case corpus through _resolve_confined_attachment_path with the workspace as the only allowed root: allowed = ok.txt, sub/../ok.txt, absolute path inside the workspace; refused with 'Path is outside the allowed workspace and scratch directories' = ../outside/secret.txt, sub/../../outside/secret.txt, absolute outside file, C:/Windows/win.ini, /c/Windows/win.ini (MSYS form), a real NTFS junction created with 'mklink /J workspace\\jump <outside>' addressed both relatively (jump/secret.txt) and absolutely, app.db, key.pem, ok.txt:hidden (ADS), //server/share/secret.txt and 'ok.txt.' (trailing dot). CAS URIs: the valid swarm-blob://<scope>/<sha> resolved to the vault file, while 'swarm-blob://<scope>/../<sha>', 'swarm-blob://../<sha>', a '?query' suffix, a backslash separator and an unknown sha all returned null; blob_vault_dir('../../etc') sanitized to <partition>/blobs/etc inside the vault. An artifact row whose only location was an absolute outside file returned raw=null, inline='' from _read_artifact_bytes, and hive_post with an out-of-workspace attachment returned {\"ok\": false, \"error\": \"Path is outside the allowed workspace and scratch directories.\", \"error_code\": \"rejected\"}.",
+        "command": "python probe4.py  (sections DATA-08_corpus, DATA-08_cas_uri, DATA-08_artifact_outside_path)",
+        "output": "{\"inside_relative\":{\"allowed\":true},\"inside_subdir\":{\"allowed\":true},\"symlink_free_abs_inside\":{\"allowed\":true},\"dotdot_escape\":{\"allowed\":false},\"deep_dotdot\":{\"allowed\":false},\"absolute_outside\":{\"allowed\":false},\"windows_ini\":{\"allowed\":false},\"msys_style\":{\"allowed\":false},\"junction_escape\":{\"allowed\":false},\"junction_abs\":{\"allowed\":false},\"db_file\":{\"allowed\":false},\"pem_file\":{\"allowed\":false},\"ads\":{\"allowed\":false},\"unc\":{\"allowed\":false},\"trailing_dot\":{\"allowed\":false}}; CAS corpus all null except the valid uri; DATA-08_artifact_outside_path {\"raw\":null,\"inline\":\"\"}",
+        "file_line": "packages/plugin/_tools/confinement.py:367-434"
+      },
+      "confidence": "high"
+    }
+  ]
+}

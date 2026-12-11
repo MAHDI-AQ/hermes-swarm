@@ -1,0 +1,114 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "operations",
+  "commit": "6217c3c",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "OPS-01",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Install and every failed hive_* call return a typed, actionable error with no traceback",
+      "evidence": {
+        "kind": "command",
+        "command": "python -S scripts/install.py --dry-run --hermes-home <tmp>/home ; python -S scripts/install.py --verify --hermes-home <tmp>/home ; nine bad hive_* calls against a fresh home and an opened scope",
+        "output": "rc=2 | ERROR: missing dependency (exit 2 / DEPENDENCY_MISSING) |   - PyYAML is required (python cannot import 'yaml'). |     install it: python -m pip install pyyaml |   - Nothing was changed: no installed file or config was touched. | target home absent; 'Traceback' count 0 | tools: 9 failure calls, all 9 JSON with ok=false, 0 raised, 0 tracebacks, 0 home-path leaks; 3 carry an explicit hint/next, the action errors enumerate accepted values, and coder-before-coordinator names the exact spawn to run",
+        "detail": "scripts/install.py guards the module-scope yaml import (install.py:49-52) and calls _prereq.missing_requirements() at the top of main() before argparse or any copy (install.py:1450-1454). The same typed envelope came back for --dry-run and --verify, and neither created the target directory. In-swarm failures: empty message -> missing_param + 'Pass message text to post on the board.'; missing artifact -> not_found + 'Call hive_artifact(action=list) ...'; unknown role -> 'expected one of: analyst, architect, ...'; coder-before-coordinator -> names the exact spawn to run; unknown action -> the accepted action list. Residual: a nonexistent or foreign scope returns 'Not authorized to access the requested scope.' (error_code=unauthorized) with no hint - deliberate non-disclosure for SEC-05, not a crash or stack trace.",
+        "repro": "python -S scripts/install.py --dry-run --hermes-home <tmp>/home  # rc=2, no traceback, no target directory"
+      },
+      "test": "packages/plugin/tests/test_v25_ops_recovery.py::test_install_missing_pyyaml_is_typed_and_changes_nothing; full OPS files 19 passed",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-02",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Log records carry exactly one scope/session correlation and never guess; rotation and redaction stay host-owned",
+      "evidence": {
+        "kind": "test",
+        "detail": "With _hooks.logs.install_correlation_filter() and bind_scope(), records through hermes_swarm and the child hermes_swarm.bus rendered 'sw-A|sess-A|root-A' and 'sw-B|sess-B|root-B' with no bleed; after unbind the same loggers rendered empty fields; a thread holding no context var while two process-wide bindings were live produced empty fields instead of picking one. Records are emitted through standard leveled module loggers (162 debug/info/warning/error call sites outside tests). install_correlation_filter() added zero handlers (root handlers 0 -> 0), so the plugin owns no log file and cannot grow one; it only adds attributes. The host sink the records reach is bounded and redacting: the Hermes logging module uses _ManagedRotatingFileHandler(maxBytes, backupCount) and RedactingFormatter on its gateway log handlers (hermes_logging.py:420-437, 648-655). Residual: rotation and redaction were confirmed from the host's logging configuration and the zero-handler measurement, not by exercising a live gateway; payload scrubbing is the host formatter's contract, not plugin code.",
+        "file_line": "packages/plugin/_hooks/logs.py:184-199",
+        "command": "python <probe>  # bind scope A, bind scope B, unbind, then log from a thread with two live bindings",
+        "output": "sw-A|sess-A|root-A|alpha | sw-B|sess-B|root-B|beta | |||unbound | |||threaded | handlers 0 -> 0",
+        "repro": "Import _hooks.logs, attach a test StreamHandler with '%(swarm_scope)s|%(swarm_session)s|%(swarm_swarm)s|%(message)s', bind/unbind and log; the tag follows the binding and is empty when unbound."
+      },
+      "test": "packages/plugin/tests/test_v25_ops_recovery.py::test_log_correlation_tags_records_with_exactly_one_scope and ::test_pre_llm_binds_the_session_for_correlation",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Verify names a mutated byte, a stale file and a changed config key, and doctor proves live import and registration",
+      "evidence": {
+        "kind": "command",
+        "command": "python scripts/install.py --hermes-home <tmp>/home ; python scripts/install.py --verify --hermes-home <tmp>/home ; append a byte to installed board_state.py ; add board_state.py.orig ; set allow_gateway_injection:false ; verify after each and restore ; HERMES_HOME=<tmp>/home hermes plugins doctor hermes-swarm --ci",
+        "output": "verify: OK (version=24.0.0, files=153, skills=['swarm', 'swarm-cooperation']) rc=0 | byte mutation -> rc=1 'SHA-256 mismatch vs manifest (plugin): board_state.py' and 'SHA-256 mismatch vs repo (plugin): board_state.py' | stale file -> rc=1 'unexpected stale file in install (plugin): board_state.py.orig' | config key -> rc=1 'plugins.entries.hermes-swarm.allow_gateway_injection is not true' | restore -> rc=0 | doctor -> 'OK: runtime discovery, manifest parsing, import, and registration passed; registrations: 9 tool(s), 18 hook(s)' rc=0",
+        "detail": "verify_install hashes every installed file against both the install manifest and the repo source, rejects files not in the source, checks version lockstep (plugin.yaml / .hermes-package.json / both SKILL.md), plugins.enabled plus allow_gateway_injection, hive_* namespace disjointness, and imports board_state.API_VERSION (install.py:1154-1346). Three independent negative controls all failed with the exact file or key named, and each restore returned to green with the byte-identical baseline. Doctor ran against the isolated home and proved runtime discovery, import and 9 tool / 18 hook registrations - not file existence. Residual: doctor does not call a gateway route; transport behaviour belongs to the API audit.",
+        "repro": "Run the install/verify pair, then mutate one installed file, add one stale file, and flip allow_gateway_injection; each verify exits 1 naming the artifact, and restoring returns 0."
+      },
+      "test": "mutate/verify probe on an isolated home; packages/plugin/tests/test_v25_ops_recovery.py and test_v25_install_matrix.py",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Rollback env fallback, local drill and schema refusal pass; published pre-v24 tags still cannot finish the verify step",
+      "evidence": {
+        "kind": "command",
+        "command": "python scripts/rollback.py --drill --to . --candidate <tmp>/candidate_tree --hermes-home <tmp>/drill --keep ; python scripts/rollback.py --to . --dry-run --hermes-home <tmp>/home ; corrupt the bus DB then python scripts/rollback.py --to . --hermes-home <tmp>/home ; python scripts/rollback.py --to v21.0.0 --hermes-home <tmp>/home",
+        "output": "drill: OK (24.0.0 -> 24.99.0 -> 24.0.0) | db: target code round-tripped scope on a copy of the current database | db: downgraded build round-tripped the same scope (open) | backup <stamp>-24.99.0 | verify: OK before and after rollback | schema refusal rc=5 'ERROR: rollback blocked (exit 5 / SCHEMA_INCOMPATIBLE)' + 'DatabaseError: file is not a database'; tree/config sha256 and DB bytes unchanged; 0 backup dirs | v21.0.0: files installed into the target home, then 'install.py: error: unrecognized arguments: --verify' -> rc=1, snapshot restored byte-identical, installed version 24.0.0 | dry-run rc=0, unchanged",
+        "detail": "The env fallback is real in code and in the probe: _installer_supports_home_flag() probes the target's --help and _install() passes HERMES_HOME when --hermes-home is absent (rollback.py:381-409); the v21.0.0 installer wrote its files into the requested home. The independent two-version drill used a copied 24.99.0 candidate tree, seeded a real scope, upgraded, rolled back, and round-tripped that scope through the bus before and after. Schema refusal is pre-mutation: full sha256 of plugin, desktop, both skills and config plus the DB bytes were unchanged, and no backup directory was created. Residual: every published tag (newest v21.0.0) predates --verify, so `--to v21.0.0` always installs, fails verify, restores and exits 1; ROLLBACK.md discloses this and instructs tagging the release being left (v24.0.0) before upgrading, and same-generation trees complete the path.",
+        "repro": "python scripts/rollback.py --to v21.0.0 --hermes-home <tmp>/home  # installs v21, verify unsupported, restores 24.0.0, rc=1"
+      },
+      "test": "packages/plugin/tests/test_v25_ops_recovery.py::test_rollback_drill_two_versions, ::test_rollback_falls_back_to_env_for_older_installer, ::test_rollback_blocks_incompatible_database_without_touching_install",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-05",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Support bundle keeps versions, bus counters and a correlated log tail while redacting every seeded secret and path",
+      "evidence": {
+        "kind": "command",
+        "command": "python scripts/support_bundle.py --hermes-home <tmp>/home --out <tmp>/bundle.zip --no-doctor --log-lines 50",
+        "output": "rc=0, 1792 bytes, members [README.txt, meta.json, health.json, doctor.txt, logs/gateway-tail.log] | zero occurrences of the seeded API-key value, bearer token, generic token, OpenAI-style key, GitHub token, email address, password, user name, or absolute home path in any member | log tail kept 'swarm_scope=sw_ops swarm_session=sess-ops board tick ok' | redactions render as api_key=<redacted>, Authorization: <redacted> <redacted>, user email <email>, home=$HERMES_HOME | meta: hermes_home=$HERMES_HOME, installed_version=24.0.0, checkout_version=24.0.0 | health: db_present=true, db_bytes=278528, counts scopes=1 cursors=1 steps=0 messages=0, integrity_check present",
+        "detail": "Every text member was inspected after seeding each secret class into logs/gateway.log. The bundle carries the facts a stall diagnosis needs - installed vs checkout version, dependency state, plugin/desktop presence, per-table counters, DB size, integrity check, and the correlated gateway tail - while omitting message bodies, goals, member names and artifact contents. README.txt states what is collected and what is deliberately excluded. Residual: doctor.txt is 'skipped (--no-doctor)' in this probe; doctor itself was proven separately on an isolated home under OPS-03.",
+        "repro": "Seed a key-value, bearer header, generic token, OpenAI-style key, GitHub token, email, password, user-name and home-path line into logs/gateway.log, build the bundle, grep every member for them; zero hits and the correlation line remains."
+      },
+      "test": "packages/plugin/tests/test_v25_ops_recovery.py::test_support_bundle_redacts_secrets_and_paths",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Watchdog reopens closing-only scopes without touching work, and a dead supervisor is reported with a manual step",
+      "evidence": {
+        "kind": "test",
+        "detail": "On a real partition DB with one done step, four artifacts, a parked roster row and a PASS verdict, the scope was left in state='closing' exactly as a crash between mark_closing and scope_close would. watchdog.run_once() reopened it to 'open' with closing_recovered=1 while step, artifact and roster counts were unchanged and the QA gate still evaluated true. A live in-process closing mark was not stolen: the state stayed 'closing' and reconcile returned []; after clearing the mark the same call reopened it. health() on a daemon that had run and then died returned healthy=false, reason=thread_dead, thread_alive=false; commands._watchdog_health()/status renders 'Watchdog stopped - no further progress checks or nudges - restart the gateway if this persists' (asserted by the status test). Residual: the closing-scope reopen is intentionally silent in the UI; only a dead or stalled watchdog is surfaced, which is the condition that needs a human.",
+        "command": "python <probe>  # strand a scope in closing on a partition DB, run watchdog.run_once, test an in-flight mark, read health()",
+        "output": "state closing -> open | closing_recovered=1 | steps 1 (done 1), artifacts 4, roster waiting 1 unchanged | qa_gate ok=true | in-flight mark -> state 'closing', reconcile [] | after clear -> reopened | health {healthy:false, reason:thread_dead, thread_alive:false}",
+        "repro": "Create a scope, mark it closing with no in-process mark, call _watchdog.sweep.run_once(conn); it reopens the scope and leaves steps/artifacts untouched."
+      },
+      "test": "packages/plugin/tests/test_v25_ops_watchdog.py (5 tests, all passed): status consumer, run_once recovery, in-flight close, closing-only partition, boot sweep",
+      "confidence": "high"
+    },
+    {
+      "question_id": "OPS-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Uninstall refuses a live pid and a held file with zero mutations, then converges and preserves the live bus",
+      "evidence": {
+        "kind": "command",
+        "command": "python scripts/uninstall.py --hermes-home <tmp>/home  (live gateway.pid) ; same with an open handle on board_state.py ; same after releasing ; reinstall and read the bus",
+        "output": "live pid rc=4 'ERROR: uninstall refused (exit 4 / LIVE_PROCESS).' naming the pid; plugin tree sha256 unchanged, config still enabled, no journal, no quarantine | held file rc=3 'ERROR: uninstall blocked by locked files (exit 3 / IN_USE).' naming board_state.py; tree and config unchanged | after release rc=0 detaches plugin, desktop half and both skills and disables the plugin | bus file sha256 unchanged with scope sw_ops_live still state=open | reinstall rc=0 and the same scope still resolves | no .hermes-swarm-uninstall.json or quarantine left",
+        "detail": "Both refusals happen before any mutation: the full plugin/desktop/skills tree hash and the config enabled flag were captured before and compared after, and neither refusal created a journal or quarantine. The bus lives under plugin-data, outside the removed trees, and was byte-identical with its live scope still open; reinstalling the plugin brought the same scope back. That is the 'disable/uninstall while a scope is live' case: installed code is removed, data is not, and reopening works. Residual: a file held by an external process keeps the plugin installed until released (by design, exit 3 tells the user what to close); --force was not exercised in this run.",
+        "repro": "Hold board_state.py open in a separate process and run uninstall: rc=3, tree unchanged, config still enabled; close the handle and re-run: rc=0."
+      },
+      "test": "packages/plugin/tests/test_v25_ops_recovery.py::test_uninstall_refuses_live_gateway_and_resumes_after_stop and ::test_uninstall_held_file_keeps_tree_and_config_then_resumes",
+      "confidence": "high"
+    }
+  ]
+}

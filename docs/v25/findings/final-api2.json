@@ -1,0 +1,133 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "board-api",
+  "commit": "8a6cfd2",
+  "domain": "API",
+  "reaudit": {
+    "trigger": "API-06 P1 claimed fixed in 8a6cfd2 (sse_shim typed envelopes + real Request; approvals http_status)",
+    "prior": "docs/v25/findings/final-api.json @6217c3c",
+    "method": "Fresh process per probe batch, throwaway HERMES_HOME under TMPDIR, plugin loaded through the package loader, router mounted on a real FastAPI app and driven with Starlette TestClient through an ASGI seam that only stamps a host-attested session from a private test header. No repo writes, installs, model calls or swarm tools."
+  },
+  "findings": [
+    {
+      "question_id": "API-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "All nine GET routes open the bus and state DBs read-only and no read mutates a row; every mutation is root-owner gated and appends exactly one audit record",
+      "evidence": {
+        "kind": "command",
+        "detail": "sqlite3.connect was instrumented while each of the nine GET routes ran. Every connection was a file: URI carrying mode=ro, covering session_lineage.db, the per-owner sessions/<owner>/swarm.db and state.db (/state 4, /telemetry 3, /brief 3, /audit/verify 2, /replay 2, /flamegraph 3, /transcript 3, /artifact 2, /attachment 2 connections; all_readonly true on every route). A direct INSERT on the same opener returned sqlite3.OperationalError 'attempt to write a readonly database' while PRAGMA query_only read 0, so mode=ro is the enforcing guard. Twelve GET calls left messages 2, scopes 5, audit_chain 0 and facts 0 unchanged and audit.log at 0 lines. Owner-authenticated /say, /campaign/control pause, /fork at_seq 0 and /approvals/resolve approve each returned 200 and appended exactly one JSONL line (actions say, campaign_pause, fork_scope, approval_approve); audit_chain gained exactly one row. An unauthenticated /say (403 unauthenticated) and a host-attested non-owner worker on the mutation matrix (4 x 403 forbidden) appended no audit line and left messages at 3. The streaming /events route also opened only mode=ro handles during a live frame.",
+        "command": "python batch1_api01_api02.py; python batch7_lastmile.py (isolated HERMES_HOME; instrumented sqlite3.connect; 9 GET routes + 4 owner mutations + 6 refused mutations)",
+        "output": "GET routes 9/9 all connects mode=ro; direct write refused; counts unchanged (messages 2->2, scopes 5->5, audit_chain 0->0); owner mutations 4x200 with 4 JSONL lines + 1 audit_chain row; refused 6x403 with 0 audit lines and 0 message rows; SSE connects 4/4 mode=ro",
+        "repro": "Seed one open root, a sub-scope, a closed sub-scope and a foreign room; drive each GET with a viewer; assert every sqlite3.connect DSN contains mode=ro and a write on the same opener raises; then POST the four mutations with a host-attested owner and compare audit.log lines and audit_chain rows before/after."
+      },
+      "impact": "Residual note: the per-mutation audit sink for /say, /fork and /campaign/control is the JSONL audit.log written by _audit(), while /audit/verify verifies only the hash-chained audit_chain table (populated by /approvals/resolve). That split is documented in docs/BOARD-API.md:39, but dashboard mutations are therefore not covered by the tamper-evident chain.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "API-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Unknown, foreign and traversal scope ids are typed 404 scope_not_found on the five JSON projectors and /attachment; '' and 'all' normalize, closed scopes stay readable, and no cross-room bytes appear",
+      "evidence": {
+        "kind": "command",
+        "detail": "An 11-value scope corpus (empty, all, ALL, root, open sub-scope, closed sub-scope, unknown, foreign root, foreign sub-scope, ../foreign, 600-char id) was sent to /state, /telemetry, /brief, /replay and /flamegraph (55 calls). On every projector the unknown, foreign-root, foreign-sub and traversal ids returned HTTP 404 {ok:false,error_code:scope_not_found,http_status:404}; the root, open sub-scope and closed sub-scope returned 200 with the requested scope echoed; '' and 'all'/'ALL' normalized. /attachment with a valid-format sha and a foreign sub-scope returned 404 scope_not_found; GET /artifact with a room-B artifact id returned 404 not_found. A room-B sentinel never appeared in any of the 55 projector bodies or in the artifact/attachment bodies. A foreign swarm ref returned 403 forbidden on /state,/telemetry,/brief,/replay,/flamegraph,/audit/verify and 404 member_not_found on /transcript. An unknown or '../'-prefixed ?swarm= returned the same 403 forbidden on all five projectors and on /events.",
+        "command": "python batch1_api01_api02.py; python batch10_api06.py; python batch12_unknown_swarm.py (scope corpus x 5 projectors; foreign swarm refs; cross-room artifact id; sentinel scan)",
+        "output": "5 projectors x 11 scopes: unknown/foreign/traversal 404 scope_not_found, root/sub/closed 200, ''/'all' normalize; attachment foreign scope 404 scope_not_found; cross-room artifact 404; foreign/unknown/traversal swarm 403 forbidden; sentinel present in 0 responses",
+        "repro": "Open room A and room B in one bus DB; for each scope in the corpus GET /state?viewer=ownerA&swarm=roomA&scope_id=<scope> and assert 404 scope_not_found for unknown/foreign values, 200 for in-room scopes, and zero room-B markers."
+      },
+      "impact": "Residual note: the scope contract is not uniform off the JSON projectors. GET /audit/verify ignores scope_id entirely (unknown and foreign sub-scope both returned 200 verified:true), GET /events echoes any requested scope_id into its frame (documented at docs/BOARD-API.md, 'scope_id filtering') and serves only the viewer's own room counts, and /transcript answers member_not_found rather than scope_not_found for an unknown scope. None of these returned foreign rows.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "API-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Opaque and foreign WS origins close 1008 without host attestation, forged identity headers bind nothing, and mid-socket viewer/root/scope switches are refused",
+      "evidence": {
+        "kind": "command",
+        "detail": "Real TestClient WebSocket handshakes to /ws?viewer=<ownerA>&swarm=<roomA>. Without host attestation, 12 opaque or foreign origins failed with close 1008 and no hello: 'null', 'NULL', ' null ', file://, file://evil.example/x, app://tauri.localhost, app://x, tauri://localhost, capacitor://localhost, blob:null, https://evil.example and https://localhost.evil.example. Five loopback origins received hello for room A (http://localhost:8787, https://localhost, http://127.0.0.1:8787, http://[::1]:8787, plus the lenient-suffix case noted below); a request with no Origin header was admitted as the documented local cockpit. Four forged identity headers (x-hermes-session-id, x-session-id, x-hermes-authenticated-session, and x-hermes-session-id for the other owner) all closed 1008 and never bound a room; with no ?viewer= the forged-header-only socket also closed 1008. With a host-attested session on scope.state, Origin null was admitted and bound the host session (with and without ?viewer=<host>). A claimed viewer that disagreed with the host session returned error 'viewer mismatch with authenticated session' then closed 1008. Mid-socket subscribe viewer=ownerB returned error 'cannot switch viewer on bound websocket'; subscribe root=roomB returned ready {ok:false} and never leaked room-B data; subscribe scope_id=<foreign sub> and scope_id=<unknown> returned error_code=scope_not_found; a valid sub-scope returned a fresh hello with that active_scope. ?scope_id=<unknown|foreign root|foreign sub> answered a typed error frame (error_code scope_not_found) then close 1008.",
+        "command": "python batch2_api03_api04.py (18 origin cases, 4 forged headers, 5 attestation cases, 5 mid-socket frames, 6 scope cases)",
+        "output": "12/12 opaque-or-foreign origins close 1008; 4/4 forged headers bind nothing; host-attested null origin hello room A; mismatch error+1008; mid-socket viewer/root/scope switches refused; WS scope unknown/foreign = typed 404 frame + 1008; valid sub-scope hello",
+        "repro": "With no host session on scope.state, connect with Origin: null and a claimed viewer: expect close 1008. Repeat with x-hermes-session-id set: still 1008. Then stamp a host session and connect with Origin: null: hello binds that session; connect again claiming a different viewer: error frame then 1008."
+      },
+      "impact": "Residual note: the loopback test is hostname-only, so Origin http://localhost:8787.evil.example is accepted (urlsplit().hostname is 'localhost' and the port suffix is not validated). Browsers cannot serialize that value as an Origin, so it is not cross-site reachable, but the parser is lenient. A no-Origin local process can still bind any claimed viewer (the documented local-cockpit read model), and mid-socket refusals return an error frame while leaving the socket open rather than closing it.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "API-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SSE reconnect after a drop returns a newer complete snapshot (head_seq 1 to 2) and in-stream frames advance monotonically (2 to 3) with stable keys and no duplicate or reordered state",
+      "evidence": {
+        "kind": "command",
+        "detail": "GET /events returned 200 text/event-stream; charset=utf-8 with Cache-Control no-store and X-Accel-Buffering no, framing retry: 3000 then event: state with a full snapshot (ok, v, plugin_version, generated_at, swarm, head, head_seq, live_rev, rev, active, members, counts). First connect at head_seq 1/counts.messages 1; the client disconnected, one message was appended, and a fresh connect returned head_seq 2/messages 2 with the same 12-key shape. On a single held connection, writing a message mid-stream produced a second frame at head_seq 3/messages 3; the key list was identical and head_seq strictly increased (2 then 3), so no state was duplicated or replayed out of order. Because every frame is a full invalidation document, a reconnect cannot miss current state.",
+        "command": "python batch2_api03_api04.py (drop at head 1, write, reconnect; mid-stream write on a held connection; frame key comparison)",
+        "output": "connect1 head_seq=1 messages=1; after drop reconnect head_seq=2 messages=2; held stream frames head_seq 2->3 messages 2->3; identical key lists; 0 duplicate frames",
+        "repro": "Open the stream, read the first state frame, close the response; append one message; reconnect and compare head_seq/counts. Then hold a stream open, append a message, signal the board event, and read the next two frames."
+      },
+      "impact": "Residual note: the stream emits no id: line and ignores Last-Event-ID, so there is no per-event replay or resume cursor; intermediate transitions coalesce into the next full snapshot (by design for an invalidation channel, with head_seq in the body as the watermark). Unchanged by 8a6cfd2.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "API-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "/state holds ~13 ms p50/p95 with a ~1.05 MB default document at 200 members, 10k messages and 50 x 100 KB artifacts, paginating the board at 100 messages and clamping board_limit at 500",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fixture: 200 roster members across the root and its sub-scope, 10,000 messages on the root board clock, 50 artifacts of 100 KB each, plus the base room. 25 sequential GET /state calls: first (cold) 103.2 ms, p50 13.2 ms, p95 13.8 ms, max 103.2 ms, payload 1,051,825 bytes on every call. The default document carried 100 messages, 50 artifact summaries with no bodies, 101 members and 0 steps. board_limit=500 returned 1,335,539 bytes with 500 messages; passing full=true is ignored (no full mode exists). GET /brief at the same fixture: 1,469 bytes in 13.5 ms; GET /telemetry: 37,565 bytes in 6.3 ms.",
+        "command": "python batch3_api05_api06.py (200 members / 10k messages / 50 x 100 KB artifacts; 25 timed /state calls + board_limit=500 + brief + telemetry)",
+        "output": "first=103.2ms p50=13.2ms p95=13.8ms bytes=1051825 messages=100 artifacts=50 members=101; board_limit=500 -> bytes=1335539 messages=500; full=true ignored; brief=1469B/13.5ms; telemetry=37565B/6.3ms",
+        "repro": "Seed 200 roster rows, 10,000 messages with monotonic board_seq and 50 artifacts with 100 KB bodies in one root; issue 25 GET /state requests and record elapsed time and len(content); repeat with board_limit=500."
+      },
+      "impact": "Residual note: the default document is ~1.05 MB at this fixture because member telemetry and the artifact list are not byte-capped or paginated, so a 10x member/artifact increase would grow the payload linearly; /replay has no row cap (10k messages produced a multi-MB body) and is bounded only by the client's seq.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "API-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Every JSON and SSE failure is a typed, status-matched, leak-free envelope; /events now receives the real Request and honors host attestation, the viewer token and HMAC auth, and both approval failures carry http_status",
+      "evidence": {
+        "kind": "command",
+        "detail": "The 8a6cfd2 signature is events(request: Request, viewer='', swarm='', scope_id='', stored_session='') and FastAPI injects the Request. On /events: no viewer -> HTTP 400 application/json {ok:false,error_code:viewer_required,http_status:400}; no viewer and no swarm -> 400 viewer_required; generic viewer -> 400 invalid_viewer; host/viewer mismatch (x-test-host-session=ownerB, viewer=ownerA) -> 403 viewer_mismatch; foreign swarm, foreign swarm with host attestation, unknown swarm and '../' traversal swarm -> 403 forbidden; all bodies are JSON with ok false, error_code and http_status equal to the transport status, never a 200 body. A member viewer still gets 200 text/event-stream; charset=utf-8 with retry: 3000 and a 12-key state frame (sentinel absent). With HERMES_SWARM_VIEWER_TOKEN set, /state with the correct X-Swarm-Viewer-Token is 200 and /events with the same header is 200 text/event-stream plus a state frame (the prior P1 failure); a missing or wrong token is 403 viewer_mismatch with http_status; a token in the query string does not authenticate (403); with HERMES_SWARM_VIEWER_SECRET configured, viewer:sig is 200 text/event-stream, wrong/missing signatures are 403 typed. Approvals: self_approval is 403 with http_status 403 and already_resolved is 409 with http_status 409. The wider corpus of 27 JSON failures (400 viewer_required/invalid_viewer/invalid_query_parameter/invalid_request, 403 unauthenticated, 404 not_found/scope_not_found, 405 method_not_allowed with Allow GET on DELETE/POST/PUT/OPTIONS, 409 scope_closed) were all typed with a matching status. Total 44/44 failure probes typed; the leak scan (Traceback, sqlite3., SELECT, INSERT, OperationalError, Windows user paths, /home/) found 0 hits, and a caller-supplied absolute path was rewritten to '<home>\\\\...'. HEAD matched GET status on /state,/telemetry,/brief,/replay,/flamegraph,/transcript (200 empty body, and 400 viewer_required without a viewer); POST/PUT /events answer a typed 405 method_not_allowed with Allow GET.",
+        "command": "python batch10_api06.py; python batch11_sse_token.py; python batch7_lastmile.py; python batch3_api05_api06.py (44 failure probes, /events no-viewer/mismatch/foreign-swarm/token/HMAC matrix, approvals 403/409, HEAD parity, leak scan)",
+        "output": "events: 400 viewer_required (no viewer), 403 viewer_mismatch (host mismatch), 403 forbidden (foreign/unknown/traversal swarm), 200 text/event-stream (member + correct token + valid HMAC); token missing/wrong 403 viewer_mismatch; approvals 403/409 both carry http_status; 44/44 failures typed, 0 leak markers",
+        "repro": "Set HERMES_SWARM_VIEWER_TOKEN=tok; GET /state with header x-swarm-viewer-token: tok -> 200; GET /events with the same header -> 200 text/event-stream (previously 403). GET /events?swarm=<room> with no viewer -> 400 viewer_required; with x-test-host-session=ownerB and viewer=ownerA -> 403 viewer_mismatch; with viewer=ownerB&swarm=roomA -> 403 forbidden. POST /approvals/resolve self-approval -> 403 + http_status 403; replay -> 409 + http_status 409."
+      },
+      "impact": "Fix verified at 8a6cfd2; the prior P1 (untyped 200/403 on /events, request never injected so the correct token was refused, two approval bodies missing http_status) is closed, and packages/plugin/tests/test_v25_api_residuals.py now carries the SSE token/refusal and approval-status regressions (25 tests pass). Residual note (P3): the bundled Desktop transport opens SSE with a bare EventSource (packages/desktop/src/06-transport.js:102), which cannot attach X-Swarm-Viewer-Token, so a token-protected deployment still degrades the SSE fallback to 3.5 s /state polling; the WS transport forwards the token and keeps working. /events also echoes a caller-supplied scope_id into its frame without scope validation (documented), serving only the viewer's own room rows.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "API-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Mutations and expensive reads are rate-limited per identity/peer (60 then 429 on /say, 120 on /state, 60 on /replay); rotating the claimed viewer keeps the bucket",
+      "evidence": {
+        "kind": "command",
+        "detail": "Host-attested owner: 62 POST /say -> 60 x 200 then 429 rate_limited at index 60; /campaign/control shared the mutation bucket and returned 429. 125 GET /state -> 120 x 200 then 429 at index 120; /telemetry shared the read bucket and returned 429 immediately afterwards; 61 GET /replay -> 60 x 200 then 429, and /flamegraph shares the replay bucket. Direct handler calls with an explicit peer: 60 replay reads then 429 at index 60; rotating the claimed viewer to a fresh session id from the same peer still 429, while a different peer received 200, proving the key is host identity/peer and not ?viewer=. A WebSocket handshake after the HTTP burst still received hello. The 429 body is {ok:false,error_code:rate_limited,http_status:429}.",
+        "command": "python batch4_api07_api08.py (62 /say, 125 /state, 61 /replay, peer-rotated direct calls, WS after burst)",
+        "output": "/say 60x200 then 429 at 60; /state 120x200 then 429 at 120; /replay 60 then 429 at 60; rotated viewer same peer 429; other peer 200; WS hello=true; 429 body typed",
+        "repro": "With a host-attested session, POST /say 62 times and record statuses; then GET /state 125 times with auth._rate_reset between phases; finally call replay_endpoint with viewer A and peer P 61 times, then viewer B with the same peer P."
+      },
+      "impact": "Residual note: GET /artifact and GET /attachment are not metered (40 consecutive ~1 MiB artifact reads all returned 200 at 12-14 ms, and 300 attachment lookups all returned 404 without a 429), which docs/BOARD-API.md documents as viewer+room only rather than rate-limited. WS and SSE remain exempt transports by design.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "API-08",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Reparented DAG with list/all/quorum deps: /flamegraph parents and critical path are correct, /replay cuts on board_seq, and /fork copies the facts at the cut",
+      "evidence": {
+        "kind": "command",
+        "detail": "Fixture: 7-step DAG seeded on the room clock (ingest 1000 ms, branch-short 500 ms, branch-long 2000 ms reparented from step 2 to step 1, merge 100 ms depending on step 3, ship 300 ms with {'all':[4]}, audit-gate 200 ms with {'quorum':{'k':1,'of':[5]}}, side 100 ms with {'any':[2],'on_fail':[4]}), span events with step_id/duration_ms and one with an unknown step_id, plus board_seq messages, timestamped facts and a git_tree_sha artifact. /flamegraph returned parent step:1 for branch-long (not step:2), step:3 for merge, step:4 for ship, step:5 for audit-gate and step:4 for side; the critical set was ingest->branch-long->merge->ship->audit-gate (4150 ms of the 5150 ms total) and branch-short/side were non-critical. Span events attached to step:1/step:3 with their durations. /replay at seq 0/1/2/3/4/99 returned exactly 0/1/2/3/4/4 messages with cutoff_ts 0/t0+10/t0+20/t0+30/t0+40/t0+40 and facts fact1..factN by cutoff. POST /fork at seq 2 and seq 3 returned 200 with copied_facts 2 and 3, git_base_sha, and a fork scope recording forked_from/at_seq; a cycle pair did not hang the endpoint and all spans were returned.",
+        "command": "python batch6_flamegraph.py; python batch4_api07_api08.py (reparented DAG + {'all'}/{'quorum'}/{'any'} deps + span events; replay seq 0..99; fork at 2 and 3)",
+        "output": "parents 1<-3<-4<-5<-6 and side under 4; critical=[ingest,branch-long,merge,ship,audit-gate] 4150/5150 ms; replay messages 0/1/2/3/4/4; fork copied_facts=2@seq2, 3@seq3; cycle returned 200 with all spans",
+        "repro": "Seed steps with started_ts after the scope's created_ts, reparent step 3 from [2] to [1], give step 5 {'all':[4]} and step 6 {'quorum':{'k':1,'of':[5]}}; GET /flamegraph and assert parent_id/critical path; GET /replay at each seq and compare messages/cutoff_ts; POST /fork at 2 and 3 and compare copied_facts to facts with created_ts <= cutoff."
+      },
+      "impact": "Residual note: replay admits events by 'room_seq <= seq OR ts <= cutoff', so a back-dated event inserted after a snapshot appears in that earlier cut; event_boundary_seq is the DB-global events.seq of the last included event while event frames also expose room_seq; room_event_rows scans the whole room history with no LIMIT and /replay has no row cap; an unknown-step span is attached to the nearest step by actor/time, {'any'} edges are flattened with {'on_fail'}, and a cyclic depends_on pair produces a cyclic parent chain (step:8 -> step:9 -> step:8) that a recursive renderer must not follow.",
+      "confidence": "high"
+    }
+  ]
+}

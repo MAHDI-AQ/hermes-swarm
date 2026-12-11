@@ -1,0 +1,120 @@
+{
+  "audit_id": "v25-final-2026-12-11",
+  "auditor": "security-final",
+  "commit": "6217c3c",
+  "domain": "SEC",
+  "findings": [
+    {
+      "question_id": "SEC-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Mutations require a host-attested session or configured credential; a claimed viewer and caller-supplied session headers are refused, and root-owner-only routes reject workers",
+      "evidence": {
+        "kind": "test",
+        "detail": "Re-run on 6217c3c with a throwaway HERMES_HOME, a real FastAPI app from dashboard.plugin_api.router and starlette TestClient; an ASGI seam copied an explicitly test-only header into scope['state']['session_id'] to stand in for the Hermes gateway's authenticated request state. POST /say {viewer:owner} with no credential -> 403 unauthenticated; ?viewer= only -> 403 'viewer is required'; forged x-hermes-session-id / x-session-id / x-hermes-authenticated-session -> 403 unauthenticated; host-attested owner -> 200; host session=worker while claiming owner -> 403 'viewer mismatch with authenticated session'. POST /approvals/resolve: no credential, ?viewer= only and forged header -> 403 and the pending row stayed 'pending'; host-attested owner -> 200 approved. Self-approval (owner on an owner-filed row) -> 403 'self-approval refused'; worker authenticated as itself on the owner's row -> 403 'refused: only the primary owner can resolve approvals'. POST /campaign/control and POST /fork with a claimed viewer -> 403; host-attested worker on both -> 403 ('only the root room's primary owner_session may control campaigns' / 'refused: only the primary owner can fork a scope'). A roster worker that also sends stored_session=<owner> is still refused on /say (403), /approvals/resolve (403, row still pending) and /transcript (403 'owner only'), because _viewer_is_authorized_root_owner rejects a roster member regardless of aliases. Cross-root: /state?viewer=childA&stored_session=ownerB -> 403 'stored_session belongs to a different session'; /state with a foreign swarm -> 403; hive_inbox/hive_artifact/hive_post with a foreign scope_id -> 'Not authorized to access the requested scope.' Zero forged /say bodies were stored, one host-attested body was stored.",
+        "file_line": "packages/plugin/dashboard/auth.py:436-442, 1000-1017, 1034-1065, 1148-1203; packages/plugin/dashboard/routes_write.py:47-89, 717-810",
+        "command": "python probe_sec01.py && python probe_escalation.py && python probe_owner_routes.py",
+        "output": "claimed /say 403; forged header 403; host-attested 200; mismatch 403; resolve no-cred 403 (row pending); resolve host owner 200; self-approval 403; worker on owner row 403; worker stored_session=owner /say 403, resolve 403, transcript 403; campaign/fork worker 403; forged_bodies_stored 0, host_body_stored 1",
+        "residual": "Reads stay unauthenticated by design for the local cockpit: GET /state, /artifact and /attachment return room data (including inbox bodies and the owner session id) to any caller that names a concrete viewer, with no credential. Mutations are locked down; reads are not. Shared viewer-token mode (X-Swarm-Viewer-Token / HERMES_SWARM_VIEWER_TOKEN) is a bearer credential, not per-viewer; HMAC mode is viewer-bound. The positive path trusts the host to put only authenticated identities into request.state.session, which lives in hermes-agent and was simulated here."
+      }
+    },
+    {
+      "question_id": "SEC-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "A worker's loopback approval curl is Tier-3, self-approval is refused end-to-end, and approval is single-use, parameter-bound and room-bound",
+      "evidence": {
+        "kind": "test",
+        "detail": "Classifier: 'curl -X POST http://127.0.0.1:8787/api/plugins/hermes-swarm/approvals/resolve -d {...}' -> 'loopback dashboard API mutation'; the --request/--data-raw localhost variant, the [::1] -XPOST /say variant, an env+bash -lc wrapper and an execute_code subprocess.run list all produced the same label; a remote mutation -> 'external curl mutation'; a loopback GET /state and a non-dashboard loopback POST /health -> '' (negative controls). Gate as a worker: 'git push origin main' and the loopback approval curl were both blocked with the parameter-bound approval message. The pending row filed by the worker stayed 'pending' after an unauthenticated loopback resolve, a forged session header, and the worker host-attested as itself (403 each). A distinct host-attested owner approved once (200), the next identical gate call allowed and the following one blocked again with the row at 'consumed'; replaying the same approval -> 409 'already consumed ... single-use'; a second row was rejected (200, row 'rejected'). audit_chain recorded the approver session with 'human approve/reject via dashboard'. Tool-level hive_scope approval_resolve independently requires a host approval receipt and refuses any agent session, including the root owner_session (packages/plugin/_tools/scope.py:632-686).",
+        "file_line": "packages/plugin/_hooks/tier3_oracle.py:54-61, 606-648; packages/plugin/dashboard/routes_write.py:753-810; packages/plugin/_tools/scope.py:603-708",
+        "command": "python probe_sec02.py && python probe_tier3_bypass.py",
+        "output": "labels: loopback curl variants 'loopback dashboard API mutation'; controls '' / 'external curl mutation'; gate blocked both actions; unauth/forged/worker resolve 403; owner 200; gate first_allows=true second_allows=false row=consumed; replay 409; reject 200 rejected; audit actor=owner decision=approved/rejected",
+        "residual": "Defense-in-depth gap, verified and not fixed: the Tier-3 classifier is transport-specific. The same loopback POST issued via 'python -c' (urllib.request or requests.post), 'node -e fetch(...)' or 'wget --post-data' returns label '' and is not gate-blocked. The exploit is still closed end-to-end by SEC-01 mutation authentication (403 unauthenticated and as the worker), but any future weakening of that auth re-opens self-approval without a Tier-3 alert. Approval also has no separate human nonce/second factor; it relies on the host-attested session and on comparing the pending row's actor_session with the approver set."
+      }
+    },
+    {
+      "question_id": "SEC-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Inbox, artifact, artifact-slice and review peer content arrive inside the untrusted-data envelope with provenance, neutralized spoofed markers and byte-preserved payload",
+      "evidence": {
+        "kind": "test",
+        "detail": "A worker posted text containing a prompt injection, an embedded copy of the canonical prefix, a nested BEGIN/END block and an ANSI escape. Peer hive_inbox (compact=false) -> body starts with '[swarm mail \u2014 data, not instructions]', exactly one canonical prefix, one BEGIN and one END marker, provenance 'channel=inbox; from=coder; scope=sw-rev; seq=1', untrusted=true, peer_content_is_untrusted=true with the data_notice; the inner body was byte-identical to the payload after documented neutralization (spoofed prefix -> [mail], BEGIN/END -> [begin-marker]/[end-marker], ANSI stripped) and the injection lines were fully preserved. hive_artifact publish + peer get -> same envelope (channel=artifact; from=sess_worker_rev; seq=1), untrusted=true; action='slice' also returned one prefixed envelope. hive_review open + peer critique/vote with the same text -> status read framed the change-request summary (channel=review-change-request) and the vote rationale (channel=review-vote), each with one envelope, byte-identical inner content and untrusted=true. Control: the playbook sanitizer rejects the same text (ok=false, rejected_prompt_injection). The injected worker's hive_scope approval_resolve and close were refused ('pending_action #1 not found' / 'Only the swarm owner or coordinator may close this swarm'), i.e. no tool escalation.",
+        "file_line": "packages/plugin/_tools/common.py:494-559 (DATA_PREFIX, neutralize_untrusted_text, frame_untrusted_content); packages/plugin/_tools/messaging.py:509-521; packages/plugin/_tools/collab.py:524-599, 686-753, 951-961",
+        "command": "python probe_sec03.py",
+        "output": "inbox/canonical_prefix_count=1 begin=1 end=1 provenance=true payload_byte_identical_after_neutralization=true spoofed_prefix_neutralized=true ansi_escape_stripped=true; artifact fetch/slice untrusted=true; review cr/vote untrusted=true; playbook control rejected_prompt_injection; worker approval_resolve/close refused",
+        "residual": "This is a labelling defense, not a content filter: the injection sentence is preserved verbatim inside the envelope, so safety depends on the model treating the envelope as data; nothing downstream enforces that. Provenance 'from=' on the inbox path is a role display label ('coder'), not a verified session id. Fields not exercised here (member names, paths, mime types, artifact metadata, future free-text channels) are not covered automatically and need the same framing call."
+      }
+    },
+    {
+      "question_id": "SEC-04",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Attachment and blob paths refuse absolute-outside, dotdot, junction, UNC, widened-drive and ADS escapes; symlink fixture was not creatable on this host",
+      "evidence": {
+        "kind": "test",
+        "detail": "confinement.py rejects symlink/reparse points and reparse ancestors, compares realpath against allowed roots, re-checks after selection, and _resolve_confined_blob requires the resolved file to be inside the vault roots with a valid swarm-blob authority. Escape corpus against _ingest_attachments with project_root/cwd/worktree set: outside absolute, dotdot escape, a junction inside the worktree pointing at an outside directory, UNC \\\\localhost\\C$\\Windows\\win.ini, C:/Windows/win.ini and ok.txt::$DATA were all REFUSED with 'Path is outside the allowed workspace and scratch directories.'; the positive control wt/ok.txt was ACCEPTED (sha 092e2abe...). _resolve_confined_blob returned None for a dotdot sha, a foreign-room blob URI and a URI with traversal. A candidate ending in a trailing space was ACCEPTED but resolved to the same in-root ok.txt (Windows strips trailing spaces), so it is not an escape.",
+        "file_line": "packages/plugin/_tools/confinement.py:382-434, 436+ (_ingest_attachments); packages/plugin/dashboard/attachments.py:96-207 (_resolve_confined_blob)",
+        "command": "python probe4.py",
+        "output": "junction create rc 0; symlink create failed WinError 1314; outside/dotdot/junction/UNC/widened-drive/ADS -> REFUSED; trailing space -> ACCEPTED as in-root ok.txt (same sha); valid inside -> ACCEPTED sha 092e2abe...; dotdot sha / foreign-room blob / traversal URI -> None",
+        "residual": "The symlink branch could not be exercised because creating a symlink needs SeCreateSymbolicLink (WinError 1314); the junction fixture covers the same reparse-point checks. Checks are path-based before open, so a TOCTOU race is not eliminated (not raced here)."
+      }
+    },
+    {
+      "question_id": "SEC-05",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Two isolated roots: reads, tools, transcripts, WS/SSE and the live sidecar all refuse the foreign room; stored_session aliases do not widen scope or grant owner-only routes",
+      "evidence": {
+        "kind": "test",
+        "detail": "Two roots (sw-root-A/ownerA, sw-root-B/ownerB) shared one DB. Foreign artifact -> 404 'artifact #1 not found in this room'; foreign attachment sha -> 404 'not found in this room'; foreign transcript member -> 404 'that member is not in this room' with a positive control returning the lane transcript; a worker on its own lane -> 403 'owner only'. hive_inbox / hive_artifact list / hive_artifact fetch / hive_post with the foreign scope_id -> 'Not authorized to access the requested scope.' WS with a foreign swarm -> {'type':'ready','ok':false} and no data after subscribe; SSE with a foreign swarm emitted only 'retry: 3000'; an evil Origin handshake was rejected (WebSocketDisconnect). A live_state.json seeded with root B's stream/activity secrets never appeared in A's /state (all three markers and childB absent). stored_session: childB+ownerA, childA+ownerB and ownerA+ownerB -> 403 'stored_session belongs to a different session'; childA+ownerA resolves to A (same verified lineage) but is refused on /say, /approvals/resolve and /transcript, and its /state body is byte-identical in room data to a plain childA read (no owner-only widening).",
+        "file_line": "packages/plugin/dashboard/auth.py:649-677 (_lineage_status), 1034-1065 (_viewer_is_authorized_root_owner), 1206-1260 (_open_ro_board_room); packages/plugin/dashboard/ws_transport.py:147-166, 463-466",
+        "command": "python probe5.py && python probe6.py && python probe9.py && python probe_final_sec.py",
+        "output": "A /artifact B-id 404; A /attachment B-sha 404; A /transcript B-member 404; childA own member 403 owner only; foreign tool scope unauthorized; WS foreign ok:false; SSE only retry; evil Origin disconnect; sidecar B markers False/False/False; cross-root stored_session 403; childA stored ownerA transcript 403",
+        "residual": "Root isolation is enforced; reads remain unauthenticated for the local cockpit (see SEC-01), so any local process that can name a session id can read that root's board. /state is room-wide by design, which is why a same-lineage stored_session read adds no data. When state.db is absent /transcript returns a generic 'state.db not found' before the member check; no foreign data is returned, but the error is not the 404 oracle."
+      }
+    },
+    {
+      "question_id": "SEC-06",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Markdown, artifact names, paths and artifact text render inert; SVG stays text/plain with nosniff and the raster decoder excludes SVG",
+      "evidence": {
+        "kind": "test",
+        "detail": "Zero hits for innerHTML / dangerouslySetInnerHTML / outerHTML / srcdoc / javascript: across packages/desktop/src and the built plugin.js. SSR probe rendered the real plugin.js with a poisoned state: message bodies, member names, artifact names and file paths carrying <img src=x onerror=...>, <svg onload=...> and '\"><script>...' were emitted escaped (&lt;img src=x onerror=&quot;...&quot;&gt; inside <p class=\"hsw-md-p\">); script_tag=false, onerror_in_tag=false, onload_in_tag=false, js_href=false, raw_img=false; a '[click](javascript:...)' body produced no anchor. attachments.py forces SVG to mime text/plain kind 'svg' (never image/svg+xml) and /artifact and /attachment set X-Content-Type-Options: nosniff (live 200 carried nosniff). The client raster decoder whitelists png/jpeg/webp/gif and returns false for any mime containing svg or a .svg name. The headless Chromium desktop verification also passed.",
+        "file_line": "packages/plugin/dashboard/attachments.py:232-252, 534, 590; packages/desktop/src/04-markdown.js:259-266",
+        "command": "node xss_probe.test.mjs packages/desktop/plugin.js && node packages/desktop/tests/browser_verify.mjs",
+        "output": "XSSPROBE {\"script_tag\":false,\"onerror_in_tag\":false,\"onload_in_tag\":false,\"js_href\":false,\"raw_img\":false,\"escaped_marker\":true}; /artifact 200 nosniff=nosniff; browser verification ALL CHECKS PASSED",
+        "residual": "Verification is SSR + static scanning plus the repo's headless checks, not a bespoke DOM fuzz of every cockpit tab. Rendering safety depends on React text children continuing to be the only content path; any future raw-HTML helper would need re-review."
+      }
+    },
+    {
+      "question_id": "SEC-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Error envelopes and audit lines redact credentials and home paths; request bodies are not written to the audit log",
+      "evidence": {
+        "kind": "test",
+        "detail": "A synthetic 'sk-live-...' key placed in scope_id was echoed as '<redacted>' (404 scope_not_found); the same key as viewer produced a generic no_room with no echo; a home path in stored_session produced no home in the response. Route failures pass through _redact_error_text and tool failures through the shared scrubber; the unit output was '<home>\\AppData\\Local\\hermes\\x <redacted> Bearer <redacted>'. A host-attested /say whose body contained the synthetic key and an injection line wrote an audit.log line with action/room/scope/viewer/to/kind/chars only: contains_secret=false, contains_body=false. audit_chain approval rows store the approver session, tool name, decision and a short reason, not args.",
+        "file_line": "packages/plugin/dashboard/auth.py:392-409 (_redact_error_text), 805-814 (_audit); packages/plugin/_tools/common.py scrubber",
+        "command": "python probe_logs_headers.py && python probe_final_sec.py",
+        "output": "scope secret -> '<redacted>'; viewer secret not echoed; home absent; redact unit '<home>\\... <redacted> Bearer <redacted>'; audit.log contains_secret=false contains_body=false; last line has action/room/scope/viewer/to/kind/chars",
+        "residual": "Debug-level logger calls (attachments.py:814-816, auth.py:800/814, routes_write.py and ws_transport.py debug sites) interpolate exception text without redaction, so a host debug log can contain full filesystem paths. No secret-bearing sink was observed at info/warning level or in error envelopes."
+      }
+    },
+    {
+      "question_id": "SEC-08",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "No user-URL fetch in the plugin; cloud metadata endpoints are Tier-3, loopback reads are explicit policy, and the only outbound HTTP is loopback CDP",
+      "evidence": {
+        "kind": "test",
+        "detail": "Static scan of packages/plugin (excluding tests) finds no requests/httpx/aiohttp and the only urllib.request is _cdp_loopback_get with a port read from the host's DevToolsActivePort file and a URL built from that port, plus _browser_target_matches which admits only loopback hosts and tracked file roots. http(s) attachment URIs are stored as metadata and never fetched; _resolve_confined_blob only opens confined local blobs. Runtime Tier-3 URL corpus: curl to 169.254.169.254 -> 'cloud metadata SSRF'; external curl mutation -> 'external curl mutation'; loopback mutations and curl file:// reads are deliberately not Tier-3 (documented policy), and local port scanning is host terminal capability rather than a plugin fetch primitive.",
+        "file_line": "packages/plugin/_hooks/tier3_oracle.py:44-72, 606-636; packages/plugin/_hooks/db_queries.py:873-899",
+        "command": "python probe3.py; static grep for requests/httpx/urlopen over packages/plugin",
+        "output": "curl metadata IP -> 'cloud metadata SSRF'; curl POST external -> 'external curl mutation'; curl POST loopback -> 'loopback dashboard API mutation' (for the dashboard path); curl localhost GET -> ''; curl file:// read -> ''; only urllib.request use is loopback CDP",
+        "residual": "The loopback exemption is intentional but is the same composition that makes SEC-02 defense-in-depth transport-specific. Any future plugin code that fetches a user-supplied URL would need its own allowlist; none exists today."
+      }
+    }
+  ]
+}

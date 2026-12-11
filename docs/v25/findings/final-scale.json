@@ -1,0 +1,123 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "concurrency",
+  "commit": "6217c3c",
+  "domain": "SCALE",
+  "findings": [
+    {
+      "question_id": "SCALE-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "50 and 200 concurrent members complete post/claim/audit/step with zero SQLITE_BUSY escapes and a gapless per-root board_seq",
+      "evidence": {
+        "kind": "command",
+        "command": "isolated temp HERMES_HOME per size; python p01_scale01.py 50 ; python p01_scale01.py 200 ; python p01b_xproc.py (4 OS processes x 100 posts on one family DB); instrumented pool._backoff_sleep and store_schema._begin_immediate",
+        "output": "N=50: ops=300 wall=0.36s 843.6 ops/s p50=42.6ms p95=46.7ms p99=48.7ms max=83.6ms errors=0 busy=0 outer_backoff=0 begin>8ms=0/406 board_seq 1..100 unique+contiguous roster=50 claims=50 audit=50 steps=50 dup=0 tree_live=50 tree_cap=0; N=200: ops=1200 wall=1.78s 673.9 ops/s p50=220.3ms p95=337.6ms p99=351.1ms max=608.4ms errors=0 busy=0 outer_backoff=0 begin>8ms=0/1606 board_seq 1..400 unique+contiguous roster=200 claims=200 audit=200 steps=200 dup=0 tree_live=200 tree_cap=0 unlimited=true; cross-process: 4 procs x 100 posts -> 400 messages in 0.47s, zero errors, board_seq unique+contiguous 1..400",
+        "detail": "Each worker has its own pooled connection and drives roster_upsert, post_msg, claim_upsert, audit_append and step_claim_cas under one root partition DB. No sqlite3.OperationalError escaped at either size and the inner retry path was never needed (0 outer backoff sleeps, 0 of 2,012 BEGIN IMMEDIATE calls over 8ms). board_seq is allocated inside the same BEGIN IMMEDIATE as the INSERT (_bus/messaging.py:462-498 -> 600), so the per-root sequence stays gapless across sibling scopes; the cross-process run proves the same property when four writers contend without the process-local admission lock. Residual: tail latency at 200 is queueing, not a busy lottery -- p50 220ms and p95 338ms for ~0.4ms of service each, i.e. 200 threads arriving at one write gate; the 100-writer p95 budget of 120ms was not re-measured at this commit.",
+        "repro": "Fresh HERMES_HOME, one open root scope, N roster members and N steps, then N threads each doing roster/post x2/claim/audit/step in one barrier; assert zero exceptions, seq == range(1..N_messages) and one step claim per thread."
+      },
+      "test": "packages/plugin/tests/test_v25_scale_clock_and_fairness.py and test_v24_wave1_scale_bus.py (18 passed); full suite 807 passed, 4 skipped",
+      "confidence": "high"
+    },
+    {
+      "question_id": "SCALE-02",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Sibling-pod overlapping claims are refused before a write, release permits retry, and a 32-way same-path race leaves exactly one holder",
+      "evidence": {
+        "kind": "command",
+        "command": "isolated temp HERMES_HOME; two sibling scopes under one root; python p02_scale02.py : claim A in pod1, overlapping glob in pod2, disjoint path, directory prefix, release+retry, 32-thread same-path race, deterministic second-holder attempt",
+        "output": "claim_a ok=true holder=pod1_lane1; claim_overlap ok=false held_by=pod1_lane1 conflict_item=src/api/core.py conflict_scope_id=pod1; disjoint ok=true; dir_claim src/db ok=true -> src/db/schema.sql ok=false conflict_item=src/db; release ok=true; retry_after_release ok=true holder=pod2_lane1 lease_gen=1; race: 16 ok / 16 refused, errors=[], holders=['h1'] (16 oks are the winner plus its own renewals); deterministic h2 -> ok=false held_by=h1, h1 renew -> ok=true lease_gen=1",
+        "detail": "claim_upsert runs the conflict scan and the insert/update in one BEGIN IMMEDIATE (_bus/claims.py:588-700), and the write path is additionally blocked at pre_tool by claims_enforce=refuse, so the overlap is refused before either side writes. Cross-scope detection is scoped to open scopes sharing root_swarm_id, which is why the pod2 glob saw pod1's file. Residual: there is no per-holder cap in this path -- a single worker can hold an unbounded number of distinct paths until the 1800s TTL; fairness rests on the claim fair-share quota (_bus/claims.py:560-585) and on coordination, not on a hard lease count, and the quota itself was not exercised here.",
+        "repro": "Open root R with sibling scopes p1/p2; claim src/api/core.py as p1, then claim src/api/**.py as p2: refused with held_by=p1 and conflict_item naming the file; release p1 and the same claim succeeds."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "SCALE-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Lock inventory is 39 module-level locks with one lexical nesting edge (conn_lock -> _TX_LOCK) and no cycle; 18,736 randomized mixed operations across 5 lock families deadlock-free",
+      "evidence": {
+        "kind": "command",
+        "command": "AST scan of packages/plugin for module-level *_LOCK assignments and for lexically nested 'with <lock>' pairs (p03c_lockgraph.py); 15s stress (p03_scale03.py): 12 bus threads with random 0-2ms delays, 1 thread running watchdog.run_once, 1 hub publisher with a live sync subscriber, 1 thread cycling the real git repo lock on an initialized repo, 1 thread cycling _STATE_LOCK; join with a 30s timeout per thread",
+        "output": "static: 39 module-level *_LOCK objects; lexical nesting edges = [conn_lock -> _TX_LOCK]; cycles = []; stress: wall=15.2s total=18,736 ops (bus 6,241 / hub 3,684 / git 570 / state 8,121 / 120 sweeps) errors=0 git_max_concurrent=1 threads_still_alive=[]",
+        "detail": "Acquisition order where locks actually nest: (1) per-database admission RLock -> per-connection RLock -> _TX_LOCK, with _TX_LOCK only guarding the depth map (_bus/pool.py:595,604-605,655-660) -- the AST scan confirms this is the only lexical lock-in-lock pair and it is a straight line; (2) per-repo RLock -> cross-process O_EXCL lockfile with dead-PID/stale reaping (_runner/worktrees_git.py:202-275); (3) _SWEEP_LOCK acquired non-blocking -> one partition connection at a time, released before the next (_watchdog/discovery.py:348-373); (4) hub _lock -> bridge queue, with the blocking Gateway broadcast executed outside the lock (_hub/core.py:542-638); (5) _SIDECAR_LOCK is a leaf and live_stream.clear drops the stream lock before writing the sidecar (_hub/live_stream.py:714-729); (6) watchdog _STATE_LOCK is a leaf. scripts/install.py takes no runtime lock at all (it detects Windows file locks and exits 3). No module under _bus imports _watchdog, so the sweep->conn order cannot invert. Residual: there is no single documented global lock order in docs, and the 12 _runner/state.py locks (executor, runners, cooldowns, pair-bounce) were not driven in this stress, so their acyclicity rests on inspection and the suite rather than on this run.",
+        "repro": "Run the AST scanner (39 locks, one nesting edge, zero cycles) and the 15s mixed stress; a deadlock shows as a thread still alive at join or an exception in the error list."
+      },
+      "test": "packages/plugin/tests/test_v25_scale_clock_and_fairness.py (watchdog wedge/lock expectations); full suite 807 passed",
+      "confidence": "high"
+    },
+    {
+      "question_id": "SCALE-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A wall-clock step no longer mass-expires leases, steals a path, or silences zombie recovery, and the WAL throttle no longer treats a backward step as 'checked recently'",
+      "evidence": {
+        "kind": "command",
+        "command": "isolated temp HERMES_HOME; process-local patches of time.time (wall) and time.monotonic (elapsed) so the real claim/sweep/watchdog/checkpoint code ran unmodified (p04b.py): +1801s step on a live 1800s lease, -3600s step, absurd future expires_ts, ttl=1 expiry, future-stamped alive member, then maybe_passive_wal_checkpoint with a forced start and a sequence of backward/forward/elapsed/repeat calls",
+        "output": "+1801s: sweep released=0, holder='a', lease_gen=1, competing claim ok=false held_by='a'; -3600s: released=0, holder='a', lease_gen=1, competing ok=false (expires_in 5399); future stamp (MAX_TTL+300+600): released=1, holder='', lease_gen=2; ttl=1: released=1 after 1.3s, re-claim by b ok=true lease_gen=2; watchdog: future last_seen=now+600 with a live pid/current boot recovered active->waiting (zombie_reason=stale_active) while the fresh peer (now-5) stayed active; WAL: forced->checkpointed, now=900->clock_backward checkpointed, now=800->clock_backward checkpointed, now=9999->clock_forward checkpointed, 5th jump->throttled, mono+61s->elapsed checkpointed, immediate repeat->throttled",
+        "detail": "Lease liveness is decided by a monotonic projection with a bounded wall-trust window (_bus/claims.py:22,46-80,286-357): a step larger than CLOCK_SKEW_MAX_S (300s) makes the wall untrusted, the projection decides, and a live deadline is republished in the current epoch. Future stamps beyond MAX_CLAIM_TTL+skew are treated as stale, so a +600s heartbeat no longer silences S1. The WAL throttle now uses monotonic elapsed plus a bounded clock-jump budget (_watchdog/retention.py:84-125, WAL_CLOCK_JUMP_BUDGET=4): backward steps un-throttle (the prior audit's FAIL case), forward jumps are capped at 4 per interval, and true elapsed time always wins. Residual: steps smaller than 300s are still trusted (a +250s step can expire leases with <250s left), and a backward step extends lease retention by exactly the step size (measured 5399s remaining after -3600s); both are bounded by design rather than eliminated.",
+        "repro": "Grant an 1800s lease, step time.time +1801s, call sweep_expired_claims: released 0, holder unchanged, competing claim refused; then maybe_passive_wal_checkpoint(now=1000,force) followed by now=900 returns checkpointed with throttle_kind=clock_backward, not 'throttled'."
+      },
+      "test": "packages/plugin/tests/test_v25_scale_clock_and_fairness.py (11 tests); full suite 807 passed",
+      "confidence": "high"
+    },
+    {
+      "question_id": "SCALE-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Ephemeral resources stay flat after a 10x burst (threads 2->10->2, handles +9, RSS 32MB) while durable rows grow and are trimmed only by close/retention",
+      "evidence": {
+        "kind": "command",
+        "command": "isolated temp HERMES_HOME; 8 threads x mixed post/claim/release/audit for 8s with counter samples before/mid/after settle (p05_soak.py); 20,000 sequential posts then scope_close + one post; CAS lifecycle probe with 5 blobs aged 40 days on a just-closed partition and then an expired one (p05d_cas.py)",
+        "output": "6,983 ops in 8.1s = 858 ops/s, errors=0; threads 2->10->2; handles 190->242->199; RSS 31.9->36.0->32.8MB; WAL 0->4.16MB->0 after checkpoint; 20k posts in 17.0s -> messages=21,757, db=4.05MB, wal=4.18MB; after close + 1 post -> messages=5000 exactly, claims=0, claim_history/audit_chain retained; CAS: 5 blobs (40 days old) on a freshly closed partition -> blobs_deleted=0, partition kept; after aging closed_ts 40 days -> partitions_deleted=1 and the vault directory is gone",
+        "detail": "Nothing in the leak-shaped set grows after settle: worker threads return to 2, handles settle at +9 over baseline (pooled connections only), RSS is flat, and the -wal file is capped by SQLite's 1000-page autocheckpoint (~4.2MB under this burst) and drops to 0 on close. Durable tables are append-only by design while a scope is open: messages are trimmed to RETAIN_MESSAGES=5000 only when a post lands on a non-open scope (_bus/messaging.py:316-321), claim_history is pruned by age, audit_chain is never pruned, and CAS blobs are reclaimed with the closed partition when it expires past retention_days (14 default, measured 1 partition deleted + vault removed). Residual: a busy open scope can accumulate 14 days of payloads before any reclaim (measured ~186 bytes per small message and 4.05MB for 21.7k messages), and audit_chain has no retention path at all -- bounded only by traffic, not by a cap.",
+        "repro": "Sample process handles/RSS/threads/WAL before, during and 1s after an 8-thread mixed burst (all settle to baseline) and post 20k messages then close the scope (messages drop to 5000 exactly)."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "SCALE-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "A stalled SSE/WS consumer holds at most its queue bound (8 in this probe) with coalescing and newest-rev retention; the Desktop bridge sheds at 1024 entries",
+      "evidence": {
+        "kind": "command",
+        "command": "isolated temp HERMES_HOME; in a running asyncio loop subscribe with queue_maxsize=8 and publish 5,000 board.post frames without draining, then 2,000 step.settled frames; separately disable the bridge worker and publish 4,000 frames to observe the bridge queue cap (p06b.py)",
+        "output": "slow consumer: maxsize=8 qsize_after_5000=8 coalesced_last=624; critical: qsize=8 revs=[6993..7000] ascending=true coalesced_last=249; bridge: cap=1024 size=1024 after 4,000 publishes with the worker disabled",
+        "detail": "EventHub.subscribe always builds asyncio.Queue(maxsize=max(4, size)) (_hub/core.py:301) and _enqueue_coalesced drops the lowest-priority frame and increments an in-band 'coalesced' counter on overflow (core.py:68-99), so a stalled consumer holds a constant number of frames and every surviving frame carries the newest rev; SSE re-reads a full snapshot and WS re-runs its bundle on the catch-up check, so convergence is by resync rather than replay. The Desktop bridge has its own 1024-entry priority queue that evicts lower-priority entries when saturated (core.py:25,439-444). Residual: the WS inbound command queue is still an unbounded asyncio.Queue (_board/../dashboard/ws_transport.py:493), so a client that floods commands faster than the loop drains them can grow memory per connection -- a flood risk, not slow-consumer buffering, and not exercised here.",
+        "repro": "Inside an event loop, subscribe(queue_maxsize=8), publish 5,000 frames without reading, then sleep 0.3s: queue length is 8, not 5,000, and the last frame's rev is the newest."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "SCALE-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Eight concurrent worktree merges serialize on the repository lock (max concurrent 1), only the conflicting lane aborts, and the conflict is surfaced with the file list",
+      "evidence": {
+        "kind": "command",
+        "command": "fresh real git repo with 8 worktree lanes (two editing common.txt, six adding distinct files); 8 threads call enqueue_and_rebase_worktree on one barrier with _runner.worktrees_git._run_git instrumented for merge concurrency and aborts (p07_merge.py)",
+        "output": "wall=1.89s alive=[] results: lane0 conflict(conflict_files=['common.txt']), lanes1-7 merged; merge_stats={merges:9, aborts:1, max_concurrent:1, abort_while_other_merge:0}; merge_queue: 7 rows state=merged with 'Integrated laneN ... native git merge', 1 row state=conflict with '... refinery required' and ['common.txt']; repo_dirty=''",
+        "detail": "enqueue_and_rebase_worktree holds the per-repo lock for the whole integrate phase -- create/adopt swarm/<scope>/integrate, stage/commit the lane, git merge, conflict scan and git merge --abort -- so siblings cannot enter a merge or an abort while another merge is in flight (_runner/worktrees_git.py:586-655 on top of the RLock+lockfile at 202-275). Exactly one abort was observed and it was the conflicting lane's own merge; no sibling merge was interrupted, the project root was left clean, and the conflict is persisted as state='conflict' with conflict_files for the refinery. Residual: the critical section is the whole integrate, so eight lanes are serialized end to end (measured 1.89s here); throughput, not correctness, is the cost at higher lane counts.",
+        "repro": "Create 8 worktrees from one base, have two change the same file, then call enqueue_and_rebase_worktree from 8 threads: max concurrent merges is 1, abort_while_other_merge is 0, and exactly one lane returns state=conflict with its conflict_files."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "SCALE-08",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The sweep visits 50 lineage partitions in one pass at linear cost, recovers every hung member, and skips the legacy base DB unless explicitly targeted",
+      "evidence": {
+        "kind": "command",
+        "command": "isolated temp HERMES_HOME; 50 owner partitions each with one open scope and one provably-dead zombie member, plus a legacy base DB with its own open scope and zombie; watchdog._sweep_once_from_disk() cold and warm, then with HERMES_SWARM_DB_PATH set, then with an explicit db_path argument (p08_sweep.py)",
+        "output": "50 partitions: cold 0.700s / 50 actions; warm 0.226s / 0 actions; partitions_recovered=50; legacy base with env unset -> base member still state='active' (not swept); HERMES_SWARM_DB_PATH=<base> -> 0.221s, actions=2, state='waiting'; explicit db_path=<base> -> 0.009s, actions=1, state='waiting'; sweep_budget_s=6.0",
+        "detail": "_sweep_once_from_disk enumerates lineage_active_roots(state='open'), filters to files with open scopes, skips the default DB path by normcase comparison whenever HERMES_SWARM_DB_PATH is unset, and appends the env override only when it is set (_watchdog/discovery.py:293-374); a pass takes the sweep lock non-blocking and sweeps one partition connection at a time, so a long pass skips a tick instead of overlapping. Cost is linear at ~14ms per partition cold and ~4.5ms warm, i.e. ~0.7s for 50 partitions against the 10s poll. Residual: the 6.0s budget is applied per partition inside run_once, not as a global deadline for the pass, so a host with thousands of partitions can still exceed one poll interval even though each individual sweep is bounded.",
+        "repro": "Create N partition DBs with open scopes and dead-pid members plus a legacy base DB with an open scope; one _sweep_once_from_disk() call recovers all N partition members, leaves the base member untouched, and sweeps it only when HERMES_SWARM_DB_PATH or db_path names it."
+      },
+      "confidence": "high"
+    }
+  ]
+}

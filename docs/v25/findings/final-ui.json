@@ -1,0 +1,100 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "desktop-ui",
+  "commit": "6217c3c",
+  "domain": "UI",
+  "findings": [
+    {
+      "question_id": "UI-01",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "All five cockpit tabs hold 340px Arabic RTL with zero horizontal overflow and isolated LTR code/diff/file blocks",
+      "evidence": {
+        "kind": "test",
+        "detail": "Rebuilt the bundle from packages/desktop/src and ran the headless Chromium matrix in an RTL/ar document. At 340px the Band, Overview, Board, Members, LaneDetail, Files and Graph (clusters, message flow, timeline) all report scrollWidth <= clientWidth+1 with Arabic labels intact; the same holds at 480/760/1200px. The direction:ltr isolation check over .hsw-md-code, .hsw-md-pre, .hsw-diff-wrap, .hsw-file-chip, .hsw-tool-pre and the seq/scrubber blocks reports violations=0. Zero console and zero uncaught page errors. Provenance: git diff 6217c3c..HEAD -- packages is empty and the desktop bundle blob is f2922c1 at both trees, so the result applies to the audited code commit.",
+        "command": "node packages/desktop/build.mjs && node packages/desktop/tests/browser_verify.mjs",
+        "output": "Built plugin.js v24.0.0 (sha256 3dc7da5..., git blob f2922c1); browser_verify: 123 ok / 0 fail; ALL BROWSER VERIFICATION CHECKS PASSED; RTL [340px] Band/Overview/Board/Members/LaneDetail/Files/Graph each '0 overflow'; LTR isolation violations=(none)."
+      },
+      "confidence": "high",
+      "confirmed_by": "independent Chromium matrix at 340/480/760/1200px"
+    },
+    {
+      "question_id": "UI-02",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "200-member cockpit renders once in 329 ms with the matrix/cards switch, 120-cell window and zero duplicate-key or console errors",
+      "evidence": {
+        "kind": "test",
+        "detail": "SSR of the real composer.top surface over a 200-member fixture mounts the members tab in 328.6 ms with 120 hsw-member-card and 120 hsw-matrix-cell nodes, zero console.error/warn output and zero duplicate-key warnings. Auto density is correct at the boundary: 24 members render 24 cards with no matrix mode, 25 members switch to matrix (25 cells). The browser probe mounts the same 200-member RTL fixture at 340/480/760/1200px with cards=120 and issues=0. Residual (P3): the 200-member mount is windowed to 120 cells by design, so full 200-card paint cost is not separately measured in-browser; SSR timing and the 120-cell window are the measured bounds.",
+        "command": "node $TMPDIR/rv5-ui/ui2.mjs && node $TMPDIR/rv4-ui/browser-probe.mjs",
+        "output": "ui2.mjs 6/6: UI02-RENDER-200 ms=328.6 cards=120 cells=120 errors=0; UI02-NO-DUPKEY-200 dupKey=0 errors=0; UI02-DENSITY-24 cards=24 matrix=false; UI02-DENSITY-25 cells=25. browser-probe: 7/7; UI-06.w340/480/760/1200 cards=120 issues=0."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "UI-03",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "First-load failure, loading, no-room and post-success transport failure all degrade visibly without blank panes or duplicate transcript rows",
+      "evidence": {
+        "kind": "test",
+        "detail": "Independent SSR over the built bundle (23/23) proves: first-load /state failure renders data-hsw-standby=error, 'Swarm state unavailable', the gateway text 'gateway unreachable (503)' and a Retry (never 0 bytes); in-flight loads render a connecting chip; a resolved no-room session renders exactly zero bytes; and a transport error after success keeps the last payload (panel + 2/2 counts) and adds hsw-band-offline instead of a standby chip. Chromium confirms the 503 reason + Retry and that Retry recovers into the live band, and that the band labels ws/sse/poll. Replaying the same transcript page three times through the id-keyed merge keeps exactly 100 unique rows (100 -> 100 -> 100), so reconnect/replay cannot duplicate messages. Residual (P3): a live WS close on an established socket followed by real reconnect is not exercised end-to-end; the code path falls back to 3.5 s poll/SSE and query refetch, and the band's transport badge can read 'ws' for the first close frames before fallback engages.",
+        "command": "node $TMPDIR/rv5-ui/probe.mjs && node packages/desktop/tests/browser_verify.mjs",
+        "output": "SSR probe 23/23 PASS incl. UI03-ERROR, UI03-LOADING, UI03-NOROOM (bytes=0), UI03-OFFLINE; browser: 'UI-03 first-load 503 ... Retry' ok, 'Retry recovers into the live band' ok, 'band labels the active transport (ws/sse/poll)' ok; UI03-REPLAY-DEDUPE once=100 after3=100 unique=100."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "UI-04",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Board markdown, artifact previews and SVG/file chips render inert with no script execution, javascript: URL or remote load",
+      "evidence": {
+        "kind": "test",
+        "detail": "A five-payload XSS corpus (img/onerror, script tag, markdown javascript: link, svg/onload and iframe) injected through board message bodies renders inert: the output contains no <img onerror>, <script, href=\"javascript:\", <iframe or <svg onload>, and the payloads appear HTML-escaped. Static sweep over packages/desktop/src finds zero dangerouslySetInnerHTML, innerHTML, document.write or window.open sinks; the repo suite additionally asserts that SVG attachments become inert FileChips, never <img>, and that the markdown renderer emits React text children only. No remote-content fetch exists in the rendered surface. Residual (P3): inertness is structural (React text + SVG exclusion, no CSP in the desktop shell); the corpus covers board markdown plus the shipped attachment/SVG assertions rather than every historical fixture.",
+        "command": "node $TMPDIR/rv5-ui/xss.mjs; grep -rn 'dangerouslySetInnerHTML|innerHTML|document.write|window.open' packages/desktop/src",
+        "output": "xss.mjs: bytes=166556 inert=true escaped=true violations=[]; sink grep: no matches; surface.test.mjs: 'v10 Board renders ... inert SVG FileChip (never <img>)' ok."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "UI-05",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Keyboard paths, focus-visible rings, ARIA tab/dialog semantics and reduced-motion support let keyboard-only and motion-sensitive users operate the cockpit",
+      "evidence": {
+        "kind": "test",
+        "detail": "Four independent tablists expose role=tablist with aria-selected (overview chrome, workstreams, lane detail, panel filters); 14 source modules carry aria-label on icon-only controls; dialogs set role=dialog + aria-modal in the lightbox, HUD and panel; every interactive class has a :focus-visible outline in 12-styles.js (band, tabs, chips, inputs, buttons). The reduced-motion media query is active in Chromium and animation/transition rules are disabled under it; the board feed and graph expose aria-live=polite. The browser suite drives keyboard paths (Escape for lightbox/drawer, j/k and Control+K palettes, Enter) with zero console/page errors. Residual (P3): full tab-order traversal and roving-tabindex/focus-trap behaviour are not exhaustively asserted; the evidence is ARIA/focus CSS plus the exercised keyboard shortcuts.",
+        "command": "node packages/desktop/tests/browser_verify.mjs; grep -rn 'tablist|aria-modal|focus-visible|prefers-reduced-motion' packages/desktop/src",
+        "output": "browser_verify 123 ok / 0 fail; 'Chromium reducedMotion media query active' ok; keyboard Escape/j/k/Control+K checks ok; 4 role=tablist sites; 3 aria-modal dialogs; focus-visible rings on all interactive classes."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "UI-06",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Transcripts cap at 1200 items, member grids window at 120 cells with Show more, and large diffs/attachments are clipped with truncation markers",
+      "evidence": {
+        "kind": "test",
+        "detail": "mergeTranscriptData holds the 1200-item hard cap in both directions: 30 older pages of 100 converge to 1200 with the oldest window kept (first=2001, last=3200) and head pinned at 5000; 20 live pages converge to the newest 1200 (last=2000). A 200- and 1000-member roster mounts exactly 120 cards and 120 matrix cells with 'Showing 120 of N members', data-window-hidden=N-120 and a +120 Show more; a 40-member roster mounts all 40 with no control. The Chromium 200-member fixture at 340/480/760/1200px has cards=120 and issues=0, and Show more expands to 200. Diff blocks stop at a 160-line budget with '@@ truncated @@', write previews clip at 6 lines/420 chars, and attachment previews surface a 'partial inline preview' warning when att.truncated is set. Residual (P3): a real 25 MiB artifact's peak memory is not measured; the bound is enforced by capped/clipped previews plus the truncated flag, not by virtualization.",
+        "command": "node $TMPDIR/rv5-ui/probe.mjs && node $TMPDIR/rv4-ui/browser-probe.mjs",
+        "output": "UI06-CAP-OLDER len=1200 head=5000 first=2001 last=3200; UI06-CAP-LIVE len=1200 last=2000; UI06-WINDOW-200/1000 cards=120 cells=120 label=true btn=true; UI06-WINDOW-SMALL cards=40; browser 200-member grid 340/480/760/1200 cards=120 issues=0; UI-06.more cards=200."
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "UI-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Host/plugin and API version mismatch render a persistent, non-modal banner naming both versions while the cockpit stays usable",
+      "evidence": {
+        "kind": "test",
+        "detail": "On the built bundle, plugin_version 23.9.9 and 25.0.0 each render 'Version mismatch - plugin X, cockpit 24.0.0' with data-version-skew=0, while 24.0.0 and v24.0.0 render zero banners. v:99 renders data-version-skew=99 / expected=3 with 'gateway API v99, this cockpit expects v3'; a v:3 skeletal payload renders the is-partial 'answered without the v3 state contract' notice; the banner persists across Overview/Board/Members with no dismiss control and combines API + plugin skew in one line. Provenance is real: STATE_API_VERSION=3 matches gateway API_VERSION=3 and _board/projection.py emits plugin_version in /state and stream frames; the built bundle pins PLUGIN_VERSION_FALLBACK=24.0.0 and its skew guard is runtime-reachable. Residual (P3): plugin-version skew is only shown inside the expanded panel; a collapsed band shows the API-skew pill but no plugin indicator, so a user who never expands must open the cockpit once to see it.",
+        "command": "node $TMPDIR/rv5-ui/probe.mjs && node packages/desktop/tests/surface.test.mjs",
+        "output": "SSR 23/23 PASS incl. UI07-STALE/NEWER/MATCH/VPREFIX/V99/SKELETAL/SKELETAL+PLUGIN/PERSISTENT/COMBINED/APIPARITY/STATIC/BACKEND; surface.test 121 ok / 0 FAIL; browser v:99 banner ok."
+      },
+      "confidence": "high"
+    }
+  ]
+}
