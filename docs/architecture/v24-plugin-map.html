@@ -104,16 +104,14 @@
 
 <header class="top">
   <div class="eyebrow">Whole-plugin architecture · delivery receipt</div>
-  <h1>hermes-swarm <span style="color:var(--accent)">v24.0.0</span></h1>
-  <div class="sub">100% plugin-only orchestration and Agentic Development Environment for Hermes. This page is generated from the shipped <code>v24-production-hardening</code> tree (commit <code>5fdd854</code>): what was built, what changed, what is verified, and what is still debt. Every number below is measured from source, not estimated.</div>
+  <h1>hermes-swarm <span style="color:var(--accent)">v24.0.0 → v25 WIP</span></h1>
+  <div class="sub">100% plugin-only orchestration and Agentic Development Environment for Hermes. <b>v25 branch update:</b> the three amber modules are now split — <code>watchdog</code> 24 L facade + <code>_watchdog/</code> (max 709), <code>event_hub</code> 25 L + <code>_hub/</code> (max 974), <code>policies</code> 22 L + <code>_policies/</code> (max 631); runtime is 68,425 L / 127 modules, largest module 974 L, every module ≤1,100 L. The v24 KPIs below are retained as the release baseline; the v25 numbers are the WIP truth.</div>
   <div class="receipt">
-    <span class="pill"><b>code</b> 5fdd854 · <b>docs</b> branch head</span>
-    <span class="pill"><b>branch</b> v24-production-hardening</span>
-    <span class="pill good"><b>origin/master</b> pushed</span>
-    <span class="pill good"><b>origin/v24</b> pushed</span>
-    <span class="pill"><b>pytest</b> 315 passed · 2 skipped · 0 failed</span>
-    <span class="pill"><b>installed</b> 24.0.0 · 129 files</span>
-    <span class="pill warn"><b>core SDK</b> 2 files modified (uncommitted)</span>
+    <span class="pill"><b>v24 code</b> 5fdd854 · <b>v25 branch</b> f6cfe75</span>
+    <span class="pill"><b>branch</b> v25-production-readiness</span>
+    <span class="pill good"><b>origin/v25</b> pushed</span>
+    <span class="pill good"><b>pytest</b> 346 passed · 2 skipped · 0 failed</span>
+    <span class="pill warn"><b>v25 gate</b> audit not yet run</span>
   </div>
 </header>
 
@@ -130,10 +128,10 @@
 <!-- ================= MAP ================= -->
 <section class="view on" id="v-map">
   <div class="grid g4" style="margin-bottom:14px">
-    <div class="kpi"><div class="v">109</div><div class="l">Python modules</div><div class="d">19 top-level + 90 subpackage</div></div>
-    <div class="kpi"><div class="v">67,755</div><div class="l">runtime Python LOC</div><div class="d">+10,267 vs v23 (measured)</div></div>
+    <div class="kpi"><div class="v">127</div><div class="l">Python modules (v25)</div><div class="d">19 top-level + 108 subpackage</div></div>
+    <div class="kpi"><div class="v">68,425</div><div class="l">runtime Python LOC (v25)</div><div class="d">+670 for the three splits</div></div>
     <div class="kpi"><div class="v">23,067</div><div class="l">Desktop LOC · 22 modules</div><div class="d">plugin.js 984,860 B</div></div>
-    <div class="kpi"><div class="v">1,816</div><div class="l">largest module LOC</div><div class="d">was 9,103 (tools.py)</div></div>
+    <div class="kpi"><div class="v">974</div><div class="l">largest module LOC (v25)</div><div class="d">every module ≤1,100</div></div>
   </div>
 
   <div class="card" style="margin-bottom:14px">
@@ -171,7 +169,7 @@
       <span class="mod" data-info="Cold-session Gate 2b-lite, envelope unwrap, tier-3, claims, Vision-Only Primary gates.">_hooks/pre_tool · 922</span>
       <span class="mod" data-info="Tier-3 approval matching, oracle custody, per-segment shell/PS/execute_code inspection.">_hooks/tier3_oracle · 880</span>
       <span class="mod" data-info="Cross-OS tokenizer, Python AST, JS bracket/stdin mutation, storage confinement, primary gates.">_guard/* · 4,517</span>
-      <span class="mod" data-info="25 role profiles, 104 aliases, capability policy. Still 1,446 L.">policies · 1,446</span>
+      <span class="mod facade" data-info="v25: 22 L facade over _policies/{profiles 601, aliases 171, config 101, capability 631, facade 113}. 25 role profiles, 111 aliases. No file >631 L.">policies · 22 facade</span>
     </div>
   </div>
 
@@ -205,7 +203,8 @@
       <span class="mod" data-info="on_step_completed, cyclic edges, freeze/escalate, rollups, coordinator notifications.">_runner/outer_loop · 1,013</span>
       <span class="mod" data-info="Per-repo git lock, junction unlink, provision, filtered staging, checked commit.">_runner/worktrees_git · 681</span>
       <span class="mod" data-info="CAS-only handback; no raw shutil.copy2 onto project_root.">_runner/worktrees_handback · 487</span>
-      <span class="mod hot" data-info="Anti-stall watchdog, partitioned-root sweep, hourly retention, passive WAL.">watchdog · 1,792</span>
+      <span class="mod facade" data-info="v25: 24 L facade over _watchdog/{state 348, discovery 255, sweep 709, nudges 323, retention 110, service 121}. Behavior unchanged.">watchdog · 24 facade</span>
+      <span class="mod facade" data-info="v25: 25 L facade over _hub/{core 682, live_stream 974, sidecar 116, telemetry 79}. EVENT_HUB and LIVE_MEMBER_STREAM preserved.">event_hub · 25 facade</span>
       <span class="mod" data-info="11+ DomainPacks and verification oracles.">domain_packs · 575</span>
     </div>
   </div>
@@ -463,11 +462,11 @@
     <div class="card">
       <h3 class="good">What is measurably better</h3>
       <table>
-        <tr><th>Metric</th><th>v23</th><th>v24</th></tr>
-        <tr><td>Largest Python module</td><td>9,103 L</td><td class="good">1,816 L (−80%)</td></tr>
-        <tr><td>Modules over 1,800 L</td><td>4</td><td class="good">1 (1,816)</td></tr>
+        <tr><th>Metric</th><th>v23</th><th>v25 branch</th></tr>
+        <tr><td>Largest Python module</td><td>9,103 L</td><td class="good">974 L (−89%)</td></tr>
+        <tr><td>Modules over 1,800 L</td><td>4</td><td class="good">0</td></tr>
         <tr><td>Facade size</td><td>monoliths</td><td class="good">20–155 L</td></tr>
-        <tr><td>Collected tests</td><td>240</td><td class="good">317</td></tr>
+        <tr><td>Collected tests</td><td>240</td><td class="good">348</td></tr>
         <tr><td>Desktop modules</td><td>14</td><td>22 (all ≤1,800)</td></tr>
         <tr><td>RTL coverage</td><td>none</td><td class="good">5 tabs × 3 widths</td></tr>
         <tr><td>Installer parity</td><td>line-based</td><td class="good">SHA-256 per file</td></tr>
@@ -479,11 +478,11 @@
     <div class="card">
       <h3 class="warn">What is not better / still debt</h3>
       <ul class="tight">
-        <li><b>Raw LOC rose +10,267 (+17.9%).</b> The consultation projected −8,500. Facade and re-export scaffolding cost more than the deleted boilerplate. Reported, not hidden.</li>
-        <li><b>Three modules remain above 1,100 L:</b> <code>event_hub.py</code> 1,816, <code>watchdog.py</code> 1,792, <code>policies.py</code> 1,446. A W3.4 split is optional and not done.</li>
+        <li><b>Raw LOC rose +10,937 vs v23 (+19%).</b> The consultation projected −8,500. Facade and re-export scaffolding cost more than the deleted boilerplate. The v25 splits added +670; reported, not hidden.</li>
+        <li><b>V25.2 splits complete:</b> <code>watchdog</code> 24 L + <code>_watchdog/</code> (7 modules, max 709), <code>event_hub</code> 25 L + <code>_hub/</code> (5, max 974), <code>policies</code> 22 L + <code>_policies/</code> (6, max 631). Every runtime module is ≤1,100 L.</li>
         <li><b>Docs dossiers 01–06 are v23 behavioral baselines.</b> They carry addenda and resolve through the new facade map; their line numbers were not rewritten line-by-line.</li>
-        <li><b>Core SDK patch is uncommitted.</b> 84 insertions in two <code>hermes-agent</code> files. It survives today, but a core update can overwrite it. No upstreaming or patch file is in place.</li>
-        <li><b>No live multi-agent swarm run this session.</b> The user explicitly said “no swarm”. Runtime correctness is covered by 317 tests, the live gateway E2E, and the installer gate — not by an actual multi-agent build.</li>
+        <li><b>Core SDK patch is still installed.</b> 84 insertions in two <code>hermes-agent</code> files. V25.1 no longer depends on it (stock-host fallback + frozen-prompt delivery are tested), but the patch itself must be removed at the v25 gate.</li>
+        <li><b>No live multi-agent swarm run this session.</b> The user explicitly said “no swarm”. Runtime correctness is covered by 348 tests, the live gateway E2E, and the installer gate — not by an actual multi-agent build.</li>
         <li><b>Windows lock path is simulated.</b> The installer's <code>PermissionError</code> fallback is tested with monkeypatched rename/replace; it was not exercised against a real locked Electron handle.</li>
         <li><b>No human visual review of the cockpit.</b> Headless Chromium proves layout/overflow/console behavior, not aesthetic judgment.</li>
       </ul>
@@ -491,9 +490,9 @@
   </div>
 
   <div class="grid g3">
-    <div class="kpi"><div class="v">−80%</div><div class="l">largest module</div><div class="d">9,103 → 1,816 L</div></div>
-    <div class="kpi"><div class="v">+10,267</div><div class="l">net Python LOC</div><div class="d">the honest miss</div></div>
-    <div class="kpi"><div class="v">+77</div><div class="l">tests collected</div><div class="d">240 → 317</div></div>
+    <div class="kpi"><div class="v">−89%</div><div class="l">largest module</div><div class="d">9,103 → 974 L</div></div>
+    <div class="kpi"><div class="v">+10,937</div><div class="l">net Python LOC vs v23</div><div class="d">+670 from the v25 splits</div></div>
+    <div class="kpi"><div class="v">+108</div><div class="l">tests collected</div><div class="d">240 → 348</div></div>
   </div>
 </section>
 
@@ -505,7 +504,8 @@
   </div>
   <table>
     <tr><th>Row</th><th>State</th><th>Evidence</th></tr>
-    <tr><td>Source complete</td><td class="good">YES</td><td>branch <code>v24-production-hardening</code>, commit <code>5fdd854</code>, clean tree, 167 files, +85,704/−66,040</td></tr>
+    <tr><td>v25 branch gate (WIP)</td><td class="warn">IN PROGRESS</td><td>branch <code>v25-production-readiness</code>, commit <code>f6cfe75</code>; <code>pytest</code> 346 passed, 2 skipped (348 collected); doctor 9 tools / 18 hooks; 0 namespace collisions; full v25 audit not yet run</td></tr>
+    <tr><td>Source complete (v24)</td><td class="good">YES</td><td>branch <code>v24-production-hardening</code>, commit <code>5fdd854</code>, clean tree, 167 files, +85,704/−66,040</td></tr>
     <tr><td>Gate complete</td><td class="good">YES</td><td><code>pytest packages/plugin/tests -q</code> → 315 passed, 2 skipped, 0 failed (317 collected), 86.76 s</td></tr>
     <tr><td>Built</td><td class="good">YES</td><td><code>node build.mjs</code> → v24.0.0, 22 modules, 23,067 L, 984,860 B, <code>node --check OK</code></td></tr>
     <tr><td>Desktop contract</td><td class="good">YES</td><td><code>surface.test.mjs</code> ALL CHECKS PASSED; <code>browser_verify.mjs</code> EN + AR RTL all tabs, 0 overflow/console/page errors</td></tr>
@@ -524,7 +524,8 @@
       <h3>Git receipt</h3>
       <table>
         <tr><th>Ref</th><th>SHA</th><th>State</th></tr>
-        <tr><td class="mono">master</td><td class="mono">5fdd854</td><td class="good">pushed</td></tr>
+        <tr><td class="mono">v25-production-readiness</td><td class="mono">f6cfe75</td><td class="good">pushed (WIP)</td></tr>
+        <tr><td class="mono">master</td><td class="mono">5fdd854</td><td class="good">pushed (v24)</td></tr>
         <tr><td class="mono">v24-production-hardening</td><td class="mono">5fdd854</td><td class="good">pushed</td></tr>
         <tr><td class="mono">v23-production-hardening</td><td class="mono">87df413</td><td>deleted locally; contained in master</td></tr>
         <tr><td class="mono">v22-hardening</td><td class="mono">d9143f6</td><td>deleted locally; contained in master</td></tr>
@@ -534,18 +535,16 @@
     <div class="card">
       <h3>What to do next</h3>
       <ul class="tight">
-        <li><b>Load the new plugin:</b> open a new chat (Python tools/hooks) and reload Hermes Desktop from the tray (plugin.js).</li>
-        <li><b>Run one real swarm</b> on a small task to turn the last UNVERIFIED row green.</li>
-        <li><b>Decide the core patch's home:</b> commit it in a hermes-agent fork, upstream it, or carry a patch file so an update cannot erase it.</li>
-        <li><b>Optional W3.4:</b> split <code>event_hub</code>, <code>watchdog</code>, <code>policies</code> to meet the 1,100-L guide.</li>
-        <li><b>Optional docs pass:</b> regenerate dossiers 01–06 instead of addenda.</li>
+        <li><b>Run the v25 audit</b> (<code>docs/v25/</code>) on a frozen SHA; the bank is 101 questions / 13 domains.</li>
+        <li><b>V25.3 platform matrix:</b> fresh/upgrade/uninstall on Windows, macOS, Linux; real locked-file test.</li>
+        <li><b>V25.4 security red team</b> and <b>V25.5 live scenarios</b>; then remove the core patch and gate 25.0.0.</li>
       </ul>
     </div>
   </div>
 </section>
 
 <footer>
-  <span>hermes-swarm v24.0.0 · commit 5fdd854 · generated 2026-12-11</span>
+  <span>hermes-swarm v24.0.0 (master 5fdd854) · v25 WIP (branch f6cfe75) · generated 2026-12-11</span>
   <span>source: packages/plugin + packages/desktop · measured, not estimated</span>
 </footer>
 </div>
