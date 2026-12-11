@@ -39,8 +39,8 @@ plus a local Windows run. At `a51475f` CI recorded `949 passed, 8 skipped` on Wi
 
 | Tier | Combinations |
 |---|---|
-| **Supported** | Windows 11 x64 with Hermes Agent `1.0.0`, `PyYAML`, and a Python environment that can run the host. The suite ran on Python `3.11` in CI (`windows-latest`) and locally; installer and helper scripts ran on `3.14.9`. This is the only combination exercised in this tree. |
-| **Best effort** | Windows 10; macOS (Apple silicon or Intel); Linux x86_64 with glibc; Python `3.12`–`3.13`; Hermes Agent versions `>=0.21.4` but below `1.0.0`; WSL2. These are plausible but unverified here. |
+| **Supported** | Windows 11 x64 with Hermes Agent `1.0.0`, `PyYAML`, and a Python environment that can run the host; macOS and Linux x86_64 with the same Python/dependency set; WSL2 with its own `$HERMES_HOME`. The suite ran on Python `3.11` in CI on all three OSes; installer and helper scripts ran on `3.14.9`; the WSL2 live lab ran install, `--verify`, `doctor` and one model-backed swarm. |
+| **Best effort** | Windows 10; macOS Intel; Linux arm64; Python `3.12`–`3.13`; Hermes Agent versions `>=0.21.4` but below `1.0.0`. These are plausible but unverified here. |
 | **Unsupported** | Hermes Agent `<0.21.4` (the manifest requires `>=0.21.4`); a Python environment without `PyYAML`; releases below `24.0.0`. |
 
 No minimum Python version is declared in `plugin.yaml`. Python `3.11` (test suite) and `3.14.9`
@@ -114,13 +114,13 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Scenario | Status | Notes |
 |---|---|---|
 | Single-step chat stays dormant | **Unit-tested / live unverified** | Covered by the Python suite; no live session measurement in this pass. |
-| `/swarm <goal>` opens a scope | **Unit-tested / live unverified** | No live multi-agent run. |
-| Software task with parallel workers, QA, and merge | **Unverified** | Listed as V25.5; not executed. |
+| `/swarm <goal>` opens a scope | **Verified (live lab)** | Isolated WSL2 run opened a scope and planned/spawned a team; see `docs/v25/live-lab-report.md`. |
+| Software task with parallel workers, QA, and merge | **Verified (one live scenario)** | One self-contained Snake game: coder + documenter + verifier, coder worktree, merge commit, QA 18/19. Not a general software-task proof. |
 | Knowledge-work task (research → notes → review) | **Unverified** | Listed as V25.5; not executed. |
 | Crash/restart recovery at four points | **Unverified** | Not executed. |
 | 50 members in one root / 200 total | **Unverified** | Not executed. |
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
-| Windows locked-file upgrade | **Unverified** | Plan says only simulated; no real held handle test in this pass. |
+| Windows locked-file upgrade | **Verified** | `test_v25_install_matrix.py` holds a real open handle and asserts exit 3 (`PARTIAL_LOCKED`) with siblings preserved; re-run at `a51475f`. |
 | macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `a51475f`. |
 | CI matrix (Windows/macOS/Linux) | **Verified** | Run **48878797674** at `a51475f`: all five jobs green (Windows, macOS, Linux, host-doctor, docs). |
 
