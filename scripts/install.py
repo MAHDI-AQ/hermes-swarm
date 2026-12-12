@@ -12,6 +12,21 @@ Exit codes:
     2 — DEPENDENCY_MISSING: PyYAML cannot be imported (nothing was changed)
     3 — PARTIAL_LOCKED: one or more target files were locked on Windows (existing sibling files left intact)
 
+Leftovers from a crashed run (INS-08)
+------------------------------------
+A run killed inside its swap window leaves ``hermes-swarm.old-<pid>`` (or
+``.hermes-swarm.staging-<pid>``) next to the target. That is a *second* manifest with
+key ``hermes-swarm``, and plugin discovery can resolve the stale copy as the winner —
+a silent downgrade to the previous release. Install, ``--verify`` and ``--uninstall``
+therefore sweep those siblings at startup: a tree whose owner pid is gone is
+quarantined into ``$HERMES_HOME/.hermes-swarm-quarantine`` and deleted (a typed
+``warn: [STALE_SWAP_TREE_REAPED]`` line names it), while a tree owned by a *running*
+process is never touched (``warn: [STALE_SWAP_TREE_LIVE]``). ``--verify`` fails — with
+both manifest paths and versions named — whenever more than one ``hermes-swarm``
+manifest resolves under ``<home>/plugins``; a run that repairs the tree still exits 1
+and asks for a confirming re-run. A real install that cannot reach a single manifest
+exits 3 rather than reporting success next to a stale copy.
+
 Fatal errors are printed as a typed, actionable envelope on stderr — never a raw
 traceback::
 
@@ -54,7 +69,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     import yaml  # type: ignore[import-not-found]
@@ -239,6 +254,7 @@ IGNORE = shutil.ignore_patterns(
 )
 PRUNE_ON_INSTALL = frozenset({".pytest_cache", "tests", ".plugin-under-test.mjs", ".sdk-stub.mjs", ".DS_Store"})
 BRIDGE_DIRS = ("hermes-swarm-bridge", "antigravity-hermes-bridge")
+QUARANTINE_DIRNAME = ".hermes-swarm-quarantine"
 
 
 def hermes_home(override: str = "") -> Path:
@@ -963,6 +979,261 @@ def _prune_empty_dirs(root: Path) -> None:
             pass
 
 
+# ---------------------------------------------------------------- stale swap leftovers (INS-08)
+
+# A crashed run can leave ``<ID>.old-<pid>`` / ``.<ID>.staging-<pid>`` next to a swap
+# target, or ``<file>.new-<pid>`` inside one. Two manifests with key ``hermes-swarm``
+# then coexist under ``<home>/plugins`` and plugin discovery resolves the stale copy
+# as the winner — a silent downgrade that a green ``--verify`` used to hide.
+_LEFTOVER_RE = re.compile(r"^(?P<dot>\.)?(?P<base>.+?)\.(?P<kind>old|staging|new)-(?P<pid>\d+)$")
+
+
+class SwapLeftover(NamedTuple):
+    """A file or directory a crashed (or concurrent) installer left beside its target."""
+
+    path: Path
+    kind: str
+    pid: int
+    live: bool
+
+    def rel(self, home: Path) -> str:
+        try:
+            return self.path.relative_to(home).as_posix()
+        except ValueError:
+            return str(self.path)
+
+
+def _pid_alive(pid: int) -> bool | None:
+    """True/False when knowable, ``None`` when the probe itself is inconclusive.
+
+    Mirrors ``scripts/uninstall.py:_pid_alive`` so both halves agree on what "live"
+    means. Callers treat ``None`` as alive: a tree is never deleted on an
+    inconclusive probe.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                # 5 = access denied: the process exists but belongs to another user.
+                return True if ctypes.get_last_error() == 5 else False
+            try:
+                code = wintypes.DWORD(0)
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return None
+                return int(code.value) == STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - a probe that cannot run is inconclusive
+            return None
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
+def _windows_image_name(pid: int) -> str:
+    """Basename of the process image, or ``""`` when it cannot be read."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return ""
+            return os.path.basename(buf.value)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - an unreadable image name is just "unknown"
+        return ""
+
+
+def _owner_alive(pid: int) -> bool:
+    """True when *pid* is a running process that could still own a swap tree.
+
+    A live pid whose image is not Python/Hermes is a *reused* pid number, so the tree
+    is stale: otherwise a recycled pid would hide a duplicate manifest forever. An
+    inconclusive probe counts as alive — a tree is never deleted on a guess.
+    """
+    alive = _pid_alive(pid)
+    if alive is None:
+        return True
+    if alive is False:
+        return False
+    if os.name == "nt":
+        image = _windows_image_name(pid).lower()
+        if image and not any(token in image for token in ("python", "hermes")):
+            return False  # the pid number now belongs to an unrelated process
+    return True
+
+
+def _swap_target_names() -> set[str]:
+    """Base names whose ``.old-<pid>`` / ``.staging-<pid>`` siblings belong to us."""
+    return {ID, *(d.name for d in discover_skill_dirs())}
+
+
+def _installed_targets(home: Path) -> list[Path]:
+    return [
+        home / "plugins" / ID,
+        home / "desktop-plugins" / ID,
+        *(home / "skills" / d.name for d in discover_skill_dirs()),
+    ]
+
+
+def find_swap_leftovers(home: Path) -> list[SwapLeftover]:
+    """Every crashed-run artifact beside (or inside) a target, annotated with liveness."""
+    names = _swap_target_names()
+    found: list[SwapLeftover] = []
+    for root in (home / "plugins", home / "desktop-plugins", home / "skills"):
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            match = _LEFTOVER_RE.match(entry.name)
+            if not match or match.group("base") not in names:
+                continue
+            pid = int(match.group("pid"))
+            found.append(SwapLeftover(entry, match.group("kind"), pid, _owner_alive(pid)))
+    # A crashed in-place install leaves ``<name>.new-<pid>`` temp files inside a tree.
+    for target in _installed_targets(home):
+        if not target.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(target):
+            for fname in sorted(filenames):
+                match = _LEFTOVER_RE.match(fname)
+                if not match or match.group("kind") != "new":
+                    continue
+                pid = int(match.group("pid"))
+                found.append(SwapLeftover(Path(dirpath) / fname, "new", pid, _owner_alive(pid)))
+    return found
+
+
+def _quarantine_and_remove(home: Path, path: Path) -> list[str]:
+    """Detach *path* into the home quarantine, then delete it there.
+
+    Detaching first means a half-deleted tree never sits at a path plugin discovery
+    scans; anything still held stays under the quarantine and is named, never at the
+    live path.
+    """
+    qroot = home / QUARANTINE_DIRNAME
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    qdst = qroot / f"sweep-{stamp}-{os.getpid()}-{path.name}"
+    victim = path
+    try:
+        qroot.mkdir(parents=True, exist_ok=True)
+        os.replace(path, qdst)
+        victim = qdst
+    except OSError:
+        victim = path  # rename refused (open handle / cross-device): remove in place
+    locked = _rmtree_safe(victim)
+    if victim != path and not locked:
+        try:
+            qroot.rmdir()  # only succeeds when the quarantine is empty again
+        except OSError:
+            pass
+    return locked
+
+
+def reap_swap_leftovers(home: Path, *, dry: bool = False) -> tuple[list[SwapLeftover], list[str]]:
+    """Reap crashed-run swap debris; never touch a tree a live pid owns.
+
+    Returns ``(reaped, locked)`` — the leftovers that were removed and any path that
+    could not be deleted (named in the warning). A live owner's tree is reported with
+    a typed warning and left byte-for-byte alone: another installer may be inside its
+    own rename window and reaps it itself.
+    """
+    reaped: list[SwapLeftover] = []
+    locked: list[str] = []
+    for leftover in find_swap_leftovers(home):
+        rel = leftover.rel(home)
+        if leftover.live:
+            print(
+                f"warn: [STALE_SWAP_TREE_LIVE] leaving {rel} in place: owner pid {leftover.pid} is running",
+                file=sys.stderr,
+            )
+            continue
+        if dry:
+            print(f"files: would reap stale {leftover.kind} leftover {rel} (owner pid {leftover.pid} is gone)")
+            continue
+        residue = _quarantine_and_remove(home, leftover.path)
+        if residue:
+            locked.extend(residue)
+            print(
+                f"warn: [STALE_SWAP_TREE_LOCKED] could not fully remove {rel}: {', '.join(residue)}",
+                file=sys.stderr,
+            )
+        else:
+            reaped.append(leftover)
+            print(
+                f"warn: [STALE_SWAP_TREE_REAPED] removed {rel} (owner pid {leftover.pid} is not running)",
+                file=sys.stderr,
+            )
+    for root in (home / "plugins", home / "desktop-plugins", home / "skills"):
+        if not dry and root.is_dir():
+            _prune_empty_dirs(root)
+    return reaped, locked
+
+
+def plugin_manifests_for_key(home: Path, key: str = ID) -> list[tuple[Path, str]]:
+    """``(directory, version)`` for every ``<home>/plugins/*/plugin.yaml`` naming *key*.
+
+    Mirrors what plugin discovery collects: any directory whose manifest name is
+    ``hermes-swarm`` — including a stale ``hermes-swarm.old-<pid>`` sibling.
+    """
+    root = home / "plugins"
+    out: list[tuple[Path, str]] = []
+    if not root.is_dir() or yaml is None:
+        return out
+    for manifest in sorted(root.glob("*/plugin.yaml")):
+        try:
+            data = yaml.safe_load(manifest.read_text(encoding="utf-8-sig")) or {}
+        except Exception:  # noqa: BLE001 - a corrupt manifest is reported by other checks
+            continue
+        if not isinstance(data, dict):
+            continue
+        name = str(data.get("name") or data.get("id") or "").strip()
+        if name == key:
+            out.append((manifest.parent, str(data.get("version") or "").strip()))
+    return out
+
+
 def _extract_frontmatter_version(path: Path) -> str:
     text = path.read_text(encoding="utf-8")
     m = re.match(r"^---\x0d?\n(.*?)\x0d?\n---", text, re.DOTALL)
@@ -1338,6 +1609,27 @@ def verify_install(home: Path) -> int:
     skills = discover_skill_dirs()
     issues: list[str] = []
 
+    # INS-08: a crashed run's ``hermes-swarm.old-<pid>`` sibling is a second
+    # ``hermes-swarm`` manifest, and plugin discovery can resolve it as the winner —
+    # a silent downgrade to the previous release. Snapshot it BEFORE reaping so the
+    # run that repairs the tree can never say OK, and never touch a live pid's tree.
+    duplicates = plugin_manifests_for_key(home)
+    for leftover in find_swap_leftovers(home):
+        if leftover.live:
+            issues.append(
+                f"live process pid {leftover.pid} still owns a stale tree ({leftover.rel(home)}); "
+                f"close it and re-run scripts/install.py"
+            )
+    if len(duplicates) > 1:
+        listing = ", ".join(f"{d / 'plugin.yaml'} (version {v or 'unknown'})" for d, v in duplicates)
+        issues.append(
+            f"duplicate plugin key '{ID}' under {home / 'plugins'}: {listing} — plugin discovery "
+            f"can load the stale copy instead of the installed one; re-run scripts/install.py to reap it"
+        )
+    reaped, reap_locked = reap_swap_leftovers(home)
+    for locked_path in reap_locked:
+        issues.append(f"stale leftover could not be removed (locked): {locked_path}")
+
     for req in (
         plugin_dst / "plugin.yaml",
         plugin_dst / "__init__.py",
@@ -1475,6 +1767,11 @@ def verify_install(home: Path) -> int:
         print("verify: FAILED")
         for item in issues:
             print(f"  - {item}")
+        if reaped:
+            print(
+                f"verify: reaped {len(reaped)} stale leftover(s); "
+                f"re-run scripts/install.py --verify to confirm"
+            )
         return EXIT_ERROR
     print(
         f"verify: OK (home={home}, version={py_yaml_ver or 'unknown'}, "
@@ -1493,6 +1790,8 @@ def _run(args: argparse.Namespace, home: Path) -> int:
         preflight_home(home)
 
     if args.uninstall:
+        # INS-08: a crashed run's swapped-out duplicate must not survive the removal.
+        reap_swap_leftovers(home, dry=args.dry_run)
         targets = [plugin_dst, desktop_dst, *(home / "skills" / s.name for s in skill_dirs)]
         locked_uninstall: list[str] = []
         for d in targets:
@@ -1524,6 +1823,9 @@ def _run(args: argparse.Namespace, home: Path) -> int:
         return verify_install(home)
 
     canonical_ver = _detect_tree_version(PLUGIN_SRC)
+    # INS-08: reap a crashed run's duplicate trees BEFORE staging, so staging can
+    # never sit next to a second hermes-swarm manifest discovery could win with.
+    _, stale_locked = reap_swap_leftovers(home, dry=args.dry_run)
     all_locked: list[str] = []
     for label, src, dst in [
         ("plugin", PLUGIN_SRC, plugin_dst),
@@ -1556,6 +1858,35 @@ def _run(args: argparse.Namespace, home: Path) -> int:
             rc = verify_install(home)
             if rc != EXIT_OK:
                 return rc
+
+    # INS-08: after a real install exactly one `hermes-swarm` manifest may resolve.
+    # A live process's tree is never deleted, so say so loudly instead of reporting
+    # a green install next to a stale copy discovery could pick.
+    if not args.dry_run:
+        remaining = plugin_manifests_for_key(home)
+        if len(remaining) > 1:
+            print(
+                "\nERROR: install incomplete (exit 3 / STALE_SWAP_TREE) — more than one "
+                f"'{ID}' manifest resolves under {home / 'plugins'}:",
+                file=sys.stderr,
+            )
+            for dup_dir, dup_ver in remaining:
+                print(f"  - {dup_dir / 'plugin.yaml'} (version {dup_ver or 'unknown'})", file=sys.stderr)
+            for leftover in find_swap_leftovers(home):
+                if leftover.live:
+                    print(
+                        f"  - live process pid {leftover.pid} owns {leftover.rel(home)}; "
+                        f"close it, then re-run scripts/install.py",
+                        file=sys.stderr,
+                    )
+            for locked_path in stale_locked:
+                print(f"  - locked residue: {locked_path}", file=sys.stderr)
+            print(
+                "Plugin discovery can load the stale copy instead of this install. "
+                "Close Hermes Desktop / gateway and re-run scripts/install.py.",
+                file=sys.stderr,
+            )
+            return EXIT_PARTIAL_LOCKED
 
     if args.dry_run:
         print("\nDry run — nothing was written. On a real run, next:")

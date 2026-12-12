@@ -23,16 +23,28 @@ This script instead:
 
 1. refuses up front while a live pid serves this home, or while a file in a target
    tree is held (exit 4 / exit 3, zero mutations);
-2. detaches every target directory atomically with a same-volume rename into
+2. reaps a crashed install's ``hermes-swarm.old-<pid>`` / ``.hermes-swarm.staging-<pid>``
+   siblings (INS-08) so no stale duplicate manifest survives the removal;
+3. detaches every target directory atomically with a same-volume rename into
    ``$HERMES_HOME/.hermes-swarm-quarantine/<stamp>/`` — either all targets leave
    their live path or none do;
-3. deletes the quarantine, and only then
-4. disables ``hermes-swarm`` in ``config.yaml``.
+4. deletes the quarantine, and only then
+5. disables ``hermes-swarm`` in ``config.yaml``.
 
 A journal at ``$HERMES_HOME/.hermes-swarm-uninstall.json`` records the phase, so a
 crash between detach and disable converges on the next run, and quarantine residue
 left by a late-released handle is deleted by a second run. Re-running is always safe:
 the script is idempotent and a plain re-run finishes an interrupted removal.
+
+Stale duplicate trees (INS-08)
+------------------------------
+A crashed install can leave ``plugins/hermes-swarm.old-<pid>`` next to the target —
+a second ``hermes-swarm`` manifest plugin discovery may resolve as the winner. After
+the live-pid / held-file preflights (so a refusal still changes nothing) the removal
+reaps those siblings through ``scripts/install.py``'s sweep: dead-pid trees are
+quarantined and deleted with a typed ``[STALE_SWAP_TREE_REAPED]`` warning, a live
+pid's tree is reported and left untouched, and the sweep never rewrites the targets
+being removed.
 """
 
 from __future__ import annotations
@@ -463,11 +475,36 @@ def _print_in_use_block(blockers: dict[str, list[str]]) -> None:
     )
 
 
+def _reap_stale_swap_trees(inst, home: Path) -> list:
+    """INS-08: reap crashed-install swap siblings before anything is removed.
+
+    Dead-pid trees are quarantined and deleted by ``scripts/install.py``'s sweep (it
+    prints the typed ``[STALE_SWAP_TREE_REAPED]`` / ``[STALE_SWAP_TREE_LIVE]`` lines).
+    A tree a running process owns is never touched; the surviving leftovers are
+    returned so the run can say so instead of reporting a silent green removal.
+    """
+    try:
+        inst.reap_swap_leftovers(home)
+        return [leftover for leftover in inst.find_swap_leftovers(home) if leftover.live]
+    except Exception as exc:  # noqa: BLE001 - a sweep must never break the removal
+        print(
+            f"warn: [STALE_SWAP_TREE_FAILED] could not sweep stale swap trees "
+            f"({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        return []
+
+
 def _dry_run(home: Path, targets: list[Path]) -> int:
     print(f"uninstall plan for {home}")
     live = live_processes(home)
     for item in live:
         print(f"preflight: live {item['kind']} pid={item['pid']} — a real run would refuse (exit {EXIT_LIVE})")
+    try:
+        # A dry run must stay readable without PyYAML; the sweep only prints here.
+        _load_install().reap_swap_leftovers(home, dry=True)
+    except Exception:  # noqa: BLE001 - nothing in the plan may depend on install.py loading
+        pass
     for target in targets:
         if target.exists():
             print(f"files: would remove {target}")
@@ -542,6 +579,11 @@ def main(argv: list[str] | None = None) -> int:
         if blockers:
             _print_in_use_block(blockers)
             return EXIT_IN_USE
+
+    # INS-08: a crashed install's swapped-out duplicate would otherwise survive this
+    # removal and keep winning plugin discovery. Runs only after the preflights above,
+    # so a refusal still changes nothing.
+    stale_owned = _reap_stale_swap_trees(inst, home)
 
     started_at = _utc()
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -663,6 +705,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_IN_USE
     _clear_journal(home)
+    if stale_owned:
+        print(
+            "note: a running process still owns a stale duplicate tree "
+            f"({', '.join(leftover.rel(home) for leftover in stale_owned)}); it was left "
+            f"untouched. Close that process, then re-run scripts/install.py to reap it.",
+            file=sys.stderr,
+        )
     print("\nOpen a new chat (tools/hooks) and reload the app (desktop half) for the removal to take effect.")
     return EXIT_OK
 
