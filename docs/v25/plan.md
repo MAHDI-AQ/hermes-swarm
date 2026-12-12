@@ -458,3 +458,25 @@ limit; an index page is allowed but is not a fourth report.
 
 The bank grows by incident, not by opinion. A question that has never failed anything is reviewed for
 deletion; a question that failed once stays forever.
+
+---
+
+## 14. After v25.0.0
+
+`v25.0.0` is the last release in this plan, not the last release. The next horizon is written down so
+that this sprint can finish without anyone designing it mid-gate:
+
+- **[`docs/ROADMAP.md`](../ROADMAP.md)** — the durable horizon index: `v25.0.0` (current, gate-red),
+  `v25.1`, `v25.2`, `v26.0`, and SwarmBench. Its one rule is that **no v26 code exists before the
+  `v25.0.0` tag**, so everything in §10 above still lands first.
+- **[`docs/v26/AUTONOMIC-SWARM-PLAN.md`](../v26/AUTONOMIC-SWARM-PLAN.md)** — the full plan for the
+  waves after this one: invisible plumbing, cross-session memory and host resilience, elastic
+  auto-sizing with reversible landing, and the SwarmBench end-to-end suite. It carries the same hard
+  invariants this plan enforces — nine public tools, zero core edits, zero coupling to the bridge
+  package, additive schema migrations, no module over 1,100 lines — plus the quantitative targets each
+  wave must move.
+- **[`docs/v26/README.md`](../v26/README.md)** — short index into the above.
+
+Nothing in those documents changes this sprint's scope or gate. If a v26 idea would simplify a v25 fix,
+record it there and fix v25 on its own terms; do not pre-build it behind a flag.
+
