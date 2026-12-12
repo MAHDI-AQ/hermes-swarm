@@ -215,6 +215,43 @@ def test_evidence_spoof_rejection_write_invalidation_and_pre_verify(env):
     assert init._on_pre_verify(session_id="coder_1", coding=True, final_response="Submitted", changed_paths=["a.py"]) is None
 
 
+def test_piped_evidence_cannot_mask_a_failing_producer(env):
+    """`pytest -q | tail` exits 0 even when pytest failed; it must not satisfy evidence."""
+    _, conn = env
+    root = "sw_ev_pipe"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="pipe", scope_id=root)
+    bus.roster_upsert(conn, root, "coder_pipe", role_name="coder-pipe", role_profile="coder", parent_session="coord")
+    st = bus.step_create(conn, root, name="feat", role_profile="coder", requires_verdict=1, evidence_cmd="pytest -q")
+    bus.step_claim_cas(conn, root, "coder_pipe", role_name="coder-pipe")
+
+    init._on_transform_terminal_output(
+        command="pytest -q | tail -n 5", output="1 failed", returncode=0, tool_call_id="tc_pipe"
+    )
+    init._on_post_tool_call(
+        tool_name="terminal",
+        args={"command": "pytest -q | tail -n 5"},
+        result="1 failed",
+        session_id="coder_pipe",
+        tool_call_id="tc_pipe",
+        status="ok",
+    )
+    assert bus.gate_eval(conn, root, st)["evidence_ok"] is False
+
+    # The same producer with an explicit pipefail is accepted only when it exits 0.
+    init._on_transform_terminal_output(
+        command="set -o pipefail; pytest -q | tail -n 5", output="3 passed", returncode=0, tool_call_id="tc_pipe_ok"
+    )
+    init._on_post_tool_call(
+        tool_name="terminal",
+        args={"command": "set -o pipefail; pytest -q | tail -n 5"},
+        result="3 passed",
+        session_id="coder_pipe",
+        tool_call_id="tc_pipe_ok",
+        status="ok",
+    )
+    assert bus.gate_eval(conn, root, st)["evidence_ok"] is True
+
+
 def test_pre_llm_call_kv_cache_safety_no_db_write_and_no_transform_tool_result(env):
     db, conn = env
     assert not hasattr(init, "_on_transform_tool_result")
