@@ -28,12 +28,12 @@ PLUGIN_NAME = "hermes-swarm"
 _PLUGIN_PKG_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _read_plugin_yaml_version(fallback: str = "24.0.0") -> str:
+def _read_plugin_yaml_version(fallback: str = "25.0.0") -> str:
     """Read canonical plugin version from plugin.yaml (one shared parser)."""
     return _policies.read_manifest_version(_PLUGIN_PKG_ROOT / "plugin.yaml", fallback)
 
 
-VERSION = _read_plugin_yaml_version("24.0.0")
+VERSION = _read_plugin_yaml_version("25.0.0")
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
 TOOLSET_MANAGE = getattr(_schemas, "TOOLSET_MANAGE", "swarm-manage")

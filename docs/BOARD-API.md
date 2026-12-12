@@ -1,4 +1,4 @@
-# BOARD API — v24.0.0 Reference
+# BOARD API — v25.0.0 Reference
 
 The gateway is the socket; the board owns the pixels. Four files define the read/transport surface:
 
@@ -85,7 +85,7 @@ Query parameters:
 {
   "ok": true,
   "v": 3,
-  "plugin_version": "24.0.0",
+  "plugin_version": "25.0.0",
   "generated_at": "2026-12-10T12:00:00+03:00",
   "rev": "12:4:12:abcd1234ef56",
   "live_rev": 4,
@@ -228,7 +228,7 @@ Query parameters: `viewer`, `swarm`, `scope_id`, `stored_session`.
 {
   "ok": true,
   "v": 3,
-  "plugin_version": "24.0.0",
+  "plugin_version": "25.0.0",
   "generated_at": "2026-12-10T12:00:00+03:00",
   "swarm": { "id": "sw-root", "short": "sw-root" },
   "head": "12:abcd1234ef56",

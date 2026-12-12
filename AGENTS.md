@@ -17,7 +17,7 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 
 | path | what |
 |---|---|
-| `packages/plugin/plugin.yaml` | Canonical plugin manifest (`version: "24.0.0"`), tools, hooks, commands, and `config_schema` |
+| `packages/plugin/plugin.yaml` | Canonical plugin manifest (`version: "25.0.0"`), tools, hooks, commands, and `config_schema` |
 | `packages/plugin/bus.py` | SQLite store (`swarm_bus.db`): scopes, members, steps, messages, notes, claims, verdicts, artifacts |
 | `packages/plugin/board_state.py` | Board API v3 state builder (`API_VERSION = 3`): workstreams, `runtime_liveness`/orphans, `needs_you`, `claim_history`, `verdicts` |
 | `packages/plugin/tools.py` | The 9 `hive_*` tool handlers; every handler returns a JSON string |

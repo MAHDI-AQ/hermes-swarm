@@ -19,11 +19,11 @@
 
 | Field | Value |
 |---|---|
-| Release | `25.0.0` (not started) |
+| Release | `25.0.0` (tag pending) |
 | Audit candidate SHA | `3857258` (`38572584eb047febad36d4bc3cd1bf987fbe87dd`) on `v25-production-readiness` |
 | Fix candidate SHA | code `a51475f`, docs head `25d931e`, severity-floor fix `cf2d47e`; current head `66c2e70` (docs on top of that fix) |
 | CI evidence | `48940243523` at `66c2e70` — five jobs green (Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`; host-doctor; docs). Local Windows on the same tree: `1057 passed, 11 skipped` (`1068 collected`). Earlier runs `48878797674` (`a51475f`) and `48882721600` (`25d931e`) were green on the same five jobs and are superseded. |
-| Installed version | `24.0.0` (current) |
+| Installed version | `25.0.0` (source tree) |
 | Audit start | `2026-12-11` |
 | Audit owner | `@verifier` (cannot be the finder of a P0/P1) |
 | Evidence root | `docs/v25/findings/` — 13 per-domain packages (the release gate's input) plus 25 `reverify*.json` verification artifacts, of which the scorer skips 23 |

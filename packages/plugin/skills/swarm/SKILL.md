@@ -1,7 +1,7 @@
 ---
 name: swarm
 description: Vision-Only Primary + @coordinator multi-agent build teams
-version: "24.0.0"
+version: "25.0.0"
 ---
 # Multi-Agent Swarm Orchestration
 

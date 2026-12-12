@@ -1,7 +1,7 @@
 ---
 name: swarm-cooperation
 description: "@coordinator, helper roles, disjoint claims & verified QA"
-version: "24.0.0"
+version: "25.0.0"
 ---
 # Swarm Cooperation Protocol
 

@@ -266,7 +266,7 @@ def _resolve_plugin_version() -> str:
                     return parsed.strip()
             except Exception:
                 pass
-    return str(_policy_config_value("MANIFEST_VERSION_FALLBACK", "24.0.0"))
+    return str(_policy_config_value("MANIFEST_VERSION_FALLBACK", "25.0.0"))
 
 
 

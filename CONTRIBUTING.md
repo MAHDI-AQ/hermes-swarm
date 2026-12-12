@@ -110,8 +110,8 @@ close Hermes Desktop and the gateway before a real install or uninstall; a locke
 2. **Add a regression test.** Every behavior fix or new behavior needs a test in
    `packages/plugin/tests/` (or the desktop harness for UI behavior). A PR without a test needs a
    stated reason in the description.
-3. **Keep the version frozen.** `packages/plugin/plugin.yaml` remains `24.0.0` until the v25 release
-   gate. Do not bump versions or rewrite the changelog for an unreleased branch.
+3. **Keep the version frozen.** `packages/plugin/plugin.yaml` is `25.0.0` at the v25 release lockstep.
+   Do not bump versions or rewrite the changelog for an unrelated change.
 4. **Keep generated artifacts in sync.** If you change `packages/desktop/src/`, rebuild
    `plugin.js`. If you change a schema, tool name, or hook list, update `plugin.yaml`.
 5. **Do not weaken verification.** Do not delete, skip, or loosen assertions to make a change pass.
@@ -136,7 +136,7 @@ Reviewers should be able to answer yes to all of these:
 - The relevant tests pass locally; new behavior has a new test.
 - `plugin.yaml`, tool schemas, and handlers agree.
 - `plugin.js` matches `packages/desktop/src/` after a rebuild.
-- Version strings remain in lockstep at `24.0.0`.
+- Version strings remain in lockstep at `25.0.0`.
 - The PR description separates verified results from unverified claims.
 
 ## Plugin reload behavior

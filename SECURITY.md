@@ -4,11 +4,11 @@
 
 | Version | Status |
 |---|---|
-| Source tree `24.0.0` (unpublished) | Current development version. Security fixes are considered on a best-effort basis; no release artifact exists yet. |
+| Source tree `25.0.0` (unpublished) | Current development version. Security fixes are considered on a best-effort basis; no release artifact exists yet. |
 | `v25-production-readiness` branch | Development only. Not a supported release; do not deploy it as one. |
-| `< 24.0.0` | Not supported. Upgrade before reporting. |
+| `< 25.0.0` | Not supported. Upgrade before reporting. |
 
-The source version remains `24.0.0` until the v25 gate passes. A fix may land on the development
+The source version is `25.0.0`; the v25 gate passes with one signed P1 exception (OS-02). A fix may land on the development
 branch before it is available in a tagged release; the branch name alone is not a support promise.
 
 ## Reporting a vulnerability

@@ -2204,7 +2204,7 @@ const v17MatrixHtml = renderToStaticMarkup(h(surface, { ctx }))
 queryHandler = prevQh17
 const canonicalPluginYamlVer =
   (readFileSync(join(HERE, '..', '..', 'plugin', 'plugin.yaml'), 'utf8').match(/^version:\s*["']?([^"'\r\n#]+)["']?/m) || [])[1]?.trim() ||
-  '24.0.0'
+  '25.0.0'
 check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, density toggle, per-pane modal keys, dynamic version)',
   v17MatrixHtml.includes('data-density-toggle="1"') &&
   v17MatrixHtml.includes('Core Pod') &&
@@ -2424,7 +2424,7 @@ const pluginSkewHtml = renderToStaticMarkup(h(surface, { ctx }))
 check(
   'UI-07 a stale gateway plugin version renders the plugin-skew banner',
   pluginSkewHtml.includes('hsw-version-banner') &&
-    pluginSkewHtml.includes('plugin 23.9.9, cockpit 24.0.0') &&
+    pluginSkewHtml.includes(`plugin 23.9.9, cockpit ${canonicalPluginYamlVer}`) &&
     pluginSkewHtml.includes('hsw-panel'),
   `bytes=${pluginSkewHtml.length}`
 )

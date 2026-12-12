@@ -762,7 +762,11 @@ def test_readme_status_claims_point_at_the_live_ledger():
     assert "full v25 audit has not yet been run" not in text
     assert "`19` PASS" not in text and "17 UNVERIFIED" not in text, "quote the checklist, do not fork its totals"
     assert "docs/v25/audit-ledger.md" in text
-    assert "in progress" in text.lower() or "incomplete" in text.lower(), text
+    # The gate only passes with a signed P1 exception; a README that claims a clean pass
+    # without naming that exception, or that calls the release published, is overclaiming.
+    assert "exception" in text.lower(), text
+    assert "docs/v25/exceptions.yaml" in text, "name the signed-exception register, not just the word"
+    assert "not published" in text.lower(), "no tag or GitHub Release exists yet"
 
 
 def test_quickstart_campaign_commands_are_not_called_aliases():

@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "24.0.0"
+version: "25.0.0"
 description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (time-travel replay & counterfactual fork, flamegraph, pod steering, Artifact Studio, Contract-Net affinity, and opt-in playbooks) across 9 static hive_* tools."
 author: Hermes Swarm Contributors
 license: MIT
