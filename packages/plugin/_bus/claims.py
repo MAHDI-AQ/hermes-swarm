@@ -1034,11 +1034,19 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
     return _b._run_immediate(conn, _op)
 
 def claim_acquire(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL, *, project_root: str = "") -> dict[str, Any]:
-    """Acquire or refresh a path lease with optional project_root-relative normalization."""
+    """Acquire or refresh a path lease with optional project_root-relative normalization.
+
+    Public ``bus`` facade API (``_bus.PUBLIC_COMPAT_API``): no in-tree caller, kept for
+    external consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     return claim_upsert(conn, scope_id, item, holder_session, ttl=ttl, project_root=project_root)
 
 def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL, *, project_root: str = "") -> dict[str, Any]:
-    """Renew an active lease already held by holder_session; fails with held_claims when not held."""
+    """Renew an active lease already held by holder_session; fails with held_claims when not held.
+
+    Public ``bus`` facade API (``_bus.PUBLIC_COMPAT_API``): kept for external consumers and
+    behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     disp_item = claim_normalize_path(item, project_root) if (project_root or item) else ""
     cmp_key = _claim_match_key(item, project_root)
     if not cmp_key or not holder_session:

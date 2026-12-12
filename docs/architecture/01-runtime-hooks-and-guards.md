@@ -20,7 +20,7 @@ The runtime/guardrails layer sits between the Hermes Agent host loop and the `he
 
 | Module | LOC | Bytes | Primary Responsibility | Key Exports / Entrypoints |
 |---|---:|---:|---|---|
-| `packages/plugin/__init__.py` | 769 | 23,465 | Slim facade, `register(ctx)`, skill frontmatter parser, compatibility re-exports | `register`, `_parse_skill_frontmatter`, `_register_optional_middleware`, `import *` + 300+ explicit private re-bindings |
+| `packages/plugin/__init__.py` | 769 | 23,465 | Slim facade, `register(ctx)`, skill frontmatter parser, compatibility re-exports | `register`, `_parse_skill_frontmatter`, `_supported_kwargs`, `import *` + 300+ explicit private re-bindings |
 | `packages/plugin/runtime_state.py` | 3,321 | 118,154 | Shared RAM locks/caches, `VERSION` & `_apply_config`, DB routing, telemetry, activity & settled-stream timers | `VERSION`, `get_runtime_config`, `_apply_config`, `mark_swarm_opt_in`, `mark_swarm_opt_out`, `mark_swarm_discovery`, `is_swarm_opt_in_allowed`, `set_scope_suspended`, `touch_live_activity`, `get_live_telemetry`, `_resolve_swarm_coords`, `_shutdown_runtime` |
 | `packages/plugin/hooks.py` | 4,629 | 226,263 | All 18 host hooks, `B1-SEC` role-as-tool repair, Tier-3 & oracle gates, `pre_verify`, prompt section, `DelegationProvider` | `_on_pre_tool_call`, `_on_post_tool_call`, `_on_pre_llm_call`, `_on_pre_verify`, `_on_subagent_start`, `_on_subagent_stop`, `classify_tool_activity`, `_system_prompt_section`, `_register_delegation_provider` |
 | `packages/plugin/intent_guard.py` | 3,632 | 142,851 | Tokenized shell/AST inspection, storage isolation (`CS-1`), scratch/worktree confinement, skill/memory protection | `_analyze_shell`, `_is_measurement_shell`, `_is_mutating_terminal_text`, `_inspect_execute_code_detail`, `_swarm_storage_access_block_reason`, `_entry_is_scratch_confined`, `_has_unsafe_target_path`, `_is_primary_disallowed_action` |
@@ -84,7 +84,7 @@ The runtime/guardrails layer sits between the Hermes Agent host loop and the `he
 8. **18 Hooks:** Registers `subagent_start`, `subagent_stop`, `pre_tool_call`, `transform_terminal_output`, `post_tool_call`, `pre_verify`, `pre_llm_call`, `post_llm_call`, `pre_api_request`, `post_api_request`, `api_request_error`, `post_compaction`, `on_session_end`, `agent_loop_stopped`, `on_interim_message`, `on_session_reset`, `pre_approval_request`, `post_approval_response`.
 9. **6 Slash Commands:** `swarm` (`text`), `swarm-status` (`text`), `swarm-goal` (`text`), `swarm-pause` (`none`), `swarm-resume` (`none`), `swarm-replay` (`text`).
 10. **2 Bundled Skills:** `swarm` and `swarm-cooperation` from `packages/plugin/skills/<name>/SKILL.md`. Inspects `ctx.register_skill` signature; if `description`/`frontmatter` kwargs (or `**kwargs`) are accepted, parses YAML frontmatter without PyYAML via `_parse_skill_frontmatter()`.
-11. **Middleware Note (`CS-2`):** `_register_optional_middleware(ctx)` is a no-op compatibility stub; budget checks and flamegraph span timing were folded directly into `pre_api_request`, `pre_tool_call`, `post_tool_call`, and `post_api_request` so cold sessions incur zero middleware wrapper overhead.
+11. **Middleware Note (`CS-2`):** there is no middleware registration step; budget checks and flamegraph span timing live directly in `pre_api_request`, `pre_tool_call`, `post_tool_call`, and `post_api_request`, so cold sessions incur zero middleware wrapper overhead. The old no-op `_register_optional_middleware` stub was deleted in `ARCH-08` (zero call sites, zero tests).
 
 ### 2.2 `VERSION` Resolution & `_apply_config` Flow
 

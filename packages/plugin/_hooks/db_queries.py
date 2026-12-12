@@ -547,16 +547,6 @@ def _resolve_swarm_coords(session_id: str) -> tuple[str, str] | None:
         _db_conn._close_conn(conn, force_close=must_close)
 
 
-def _latest_owned_closed_root_scope_locked(conn: Any, session_id: str) -> bool:
-    """Post-Close Primary Unlock: closed/cancelled/suspended root scopes restore Primary tools immediately."""
-    return False
-
-
-def _has_non_cancelled_closed_root_scope_ro(session_id: str = "") -> bool:
-    """Zero-cost on cold sessions; closed/cancelled/suspended scopes leave Primary unlocked."""
-    return False
-
-
 def _has_open_or_recent_swarm_ro(session_id: str = "") -> bool:
     """True if THIS session owns/joined an open or recently closed explicit swarm scope (strictly session-bound)."""
     sid = str(session_id or "").strip()

@@ -356,10 +356,6 @@ def register_facade(facade_mod: types.ModuleType) -> None:
         _FACADE_MODS.append(facade_mod)
 
 
-def get_facade() -> types.ModuleType | None:
-    return _FACADE_MODS[-1] if _FACADE_MODS else None
-
-
 def sync_facade_setattr(name: str, value: Any) -> None:
     """Mirror facade ``setattr`` updates onto ``STATE``."""
     field = _STATE_ATTR_MAP.get(name)

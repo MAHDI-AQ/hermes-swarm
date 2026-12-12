@@ -84,11 +84,6 @@ def _resolve_telemetry_target(session_id: str) -> tuple[str, str, int, str]:
         _db_conn._close_conn(conn, force_close=must_close)
 
 
-def _resolve_telemetry_coords(session_id: str) -> tuple[str, str, int]:
-    root_id, scope_id, step_id, _ = _resolve_telemetry_target(session_id)
-    return root_id, scope_id, step_id
-
-
 def _telemetry_entry(
     root_swarm_id: str,
     scope_id: str,

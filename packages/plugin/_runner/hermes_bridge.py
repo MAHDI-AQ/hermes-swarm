@@ -175,11 +175,6 @@ def _is_quota_or_rate_error(exc: Any) -> bool:
     return any(tok in low for tok in ("429", "quota", "rate_limit", "rate limit", "insufficient_quota", "capacity"))
 
 
-def _resolve_model_tier(ctx: Any, tier_name: str) -> tuple[str | None, str | None]:
-    spec = _resolve_model_tier_spec(ctx, tier_name)
-    return spec["model"], spec["provider"]
-
-
 def _resolve_reasoning_effort(
     ctx: Any,
     profile: RoleProfile,

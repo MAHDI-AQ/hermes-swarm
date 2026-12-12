@@ -161,11 +161,6 @@ def classify_tool_activity(tool_name: str, args: Any = None, *, role_profile: st
     return ("reviewing" if is_qa else "running"), f"Running {tname}"[:48], tname, "tool"
 
 
-def _classify_tool_activity(tool_name: str, args: Any) -> tuple[str, str, str]:
-    _ak, label, detail, legacy_kind = classify_tool_activity(tool_name, args)
-    return legacy_kind, label, detail
-
-
 def _args_hash(args: Any) -> str:
     try:
         raw = json.dumps(args, sort_keys=True, default=str)

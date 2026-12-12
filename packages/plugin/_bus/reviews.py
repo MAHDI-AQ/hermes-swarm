@@ -464,5 +464,9 @@ def review_status(
     return {"ok": True, "scope_id": scope_id, "reviews": items, "count": len(items)}
 
 def review_list(conn: sqlite3.Connection, scope_id: str, *, viewer_session: str = "") -> list[dict[str, Any]]:
-    """Return all peer reviews in scope_id (respecting sealed-bid visibility for viewer_session)."""
+    """Return all peer reviews in scope_id (respecting sealed-bid visibility for viewer_session).
+
+    Public ``bus`` facade API (``_bus.PUBLIC_COMPAT_API``): no in-tree caller, kept for
+    external consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     return list(review_status(conn, scope_id, viewer_session=viewer_session).get("reviews") or [])
