@@ -519,7 +519,7 @@ a desktop tool, not a multi-tenant service, and the documents do not pretend oth
 | `OS-03` fail-open hook | P1 → PASS_WITH_RESIDUALS | Typed install/read-only/ACL errors; hook fail-open remains P2 (`:97`) |
 | `OS-05` process attribution | P1 → PASS_WITH_RESIDUALS | Lease registers and kills the tree; P3 attribution residual (`:99`) |
 | Review residuals R1–R5 | P3 | Stuck-closing recovery has no caller; forced close names no step; README/ledger SHA prose; HEAD/OPTIONS answer 405; `children_max` has two input sources (`:116-128`) |
-| `INS-08` stale `.old-*` tree | P2 | No automatic sweep after a crash mid-swap (`:134`) |
+| `INS-08` stale `.old-*` tree | P2 → PASS | Reaped by install/verify/uninstall (`final-ins.json` at `8c2d2df`); no automatic sweep residual remains |
 | Dossiers 01–06 not regenerated | checklist 30 | `file:line` pointers are v24-era |
 | No published release or listing | checklist 33 | Newest tag `v21.0.0`; install from checkout |
 | Supply-chain statement overreaches | checklist 29 | "Zero runtime dependencies" is not true as written |
@@ -565,8 +565,9 @@ Sources: `docs/v25/release-gate.md`, `docs/v25/README.md:14-31`,
 | `2` | Measured nothing | Fix the invocation — an empty run is not a pass |
 
 The current `1` is expected and correct: the explicit final set returns
-`records=101 questions=101 passed=96 unresolved=5 blockers=1`; the only blocker is **OS-02**
-(`UNVERIFIED`, APFS/TCC), and the four FAILs are P2/P3 (`ARCH-08`, `INS-03`, `INS-06`, `INS-08`).
+`records=101 questions=101 passed=99 unresolved=2 blockers=1`; the only blocker is **OS-02**
+(`UNVERIFIED`, APFS/TCC), and `ARCH-08` is the one non-blocking P2 FAIL. INS-03, INS-06 and INS-08
+were re-issued PASS in `final-ins.json` at `8c2d2df`.
 The earlier directory-wide invocation returned `records=113 ... blockers=35` because it scored
 historical artifacts; `docs/v25/release-gate.md` is the authoritative command. The ledger's per-domain
 view is the other half of the same gate (`docs/v25/audit-ledger.md:57-60`); release needs both, plus
