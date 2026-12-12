@@ -14,6 +14,7 @@ Exit-code convention used by ``uninstall.py`` and ``rollback.py``:
 from __future__ import annotations
 
 import importlib
+import sys
 from typing import Iterable
 
 EXIT_DEPENDENCY = 2
@@ -61,3 +62,39 @@ def format_missing(missing: list[dict[str, str]], *, exit_code: int = EXIT_DEPEN
 
 def exit_code_for(missing: list[dict[str, str]]) -> int:
     return EXIT_DEPENDENCY if missing else 0
+
+
+def require(
+    *,
+    stream=None,
+    required: Iterable[tuple[str, str, str]] = REQUIRED,
+) -> int:
+    """Typed preflight for an entry point: print the block, return the exit code.
+
+    Callers start ``main()`` with::
+
+        rc = _prereq.require()
+        if rc:
+            return rc
+
+    so every script reports a missing dependency the same way (``0`` when nothing
+    is missing, ``EXIT_DEPENDENCY`` after printing the actionable block). This
+    exists so a new entry point cannot forget the check and leak a raw
+    ``ModuleNotFoundError`` traceback instead.
+    """
+    missing = missing_requirements(required)
+    if not missing:
+        return 0
+    print(format_missing(missing), file=stream or sys.stderr)
+    return EXIT_DEPENDENCY
+
+
+def is_dependency_traceback(text: str) -> bool:
+    """True when *text* shows a child process dying on a missing module.
+
+    Used to convert a subprocess gate's traceback into the typed envelope instead
+    of echoing ``ModuleNotFoundError`` at the user.
+    """
+    return any(
+        marker in text for marker in ("DEPENDENCY_MISSING", "ModuleNotFoundError", "No module named")
+    )

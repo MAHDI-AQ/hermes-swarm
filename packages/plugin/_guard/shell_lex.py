@@ -135,6 +135,16 @@ _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     _WIN_ATTRIB_MUTATION_RE,
     _WIN_SC_MUTATION_RE,
 )
+# PowerShell's `-EncodedCommand` parameter: the script arrives as base64 of UTF-16LE text, so the
+# command line carries no argv a clamp can read. Every prefix PowerShell accepts for the parameter
+# is listed, because `-e`/`-en`/`-enc` bind the same thing and must be decoded, never skipped.
+_PS_ENCODED_FLAGS: frozenset[str] = frozenset(
+    {
+        "e", "ec", "en", "enc", "enco", "encod", "encode", "encoded", "encodedc", "encodedco",
+        "encodedcom", "encodedcomma", "encodedcomman", "encodedcommand",
+    }
+)
+_PS_ENCODED_FLAG_TOKEN_RE = re.compile(r"^[-/]{1,2}([A-Za-z][\w-]*)(?::(.*))?$")
 _PS_ENCODED_CMD_RE = re.compile(
     r"(?:^|[\s;|&(/\\])(?:powershell|pwsh)(?:\.exe)?\s+(?:[^\r\n]*?\s)?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+(['\"]?)([A-Za-z0-9+/=]{8,})\1",
     re.IGNORECASE,
@@ -519,6 +529,68 @@ def _decode_ps_encoded_commands(cmd: str) -> list[str]:
         if decoded:
             out.append(decoded[:16384])
     return out
+
+
+def _ps_b64_script(tok: str) -> str:
+    """Decode one ``-EncodedCommand`` payload (base64 of UTF-16LE text); ``""`` when undecodable.
+
+    PowerShell spends the whole script in a base64 blob, so the only way to judge it is to decode
+    it. The blob is validated strictly (a junk string is *not* silently decoded into noise) and the
+    result must be printable text; anything else returns ``""`` so the caller can fail closed.
+    """
+    raw = str(tok or "").strip().strip("'\"")
+    if not raw:
+        return ""
+    compact = re.sub(r"\s+", "", raw)
+    if not compact or len(compact) % 4 == 1:
+        return ""
+    try:
+        data = base64.b64decode(compact + "=" * ((-len(compact)) % 4), validate=True)
+    except Exception:
+        return ""
+    if not data:
+        return ""
+    for enc in ("utf-16-le", "utf-8"):
+        try:
+            text = data.decode(enc)
+        except Exception:
+            continue
+        text = text.replace("\x00", "").strip()
+        if not text or any(ord(ch) < 9 for ch in text):
+            continue
+        # UTF-16LE/UTF-8 mis-decoding of a non-base64 blob lands on wide code points; a real
+        # PowerShell script is overwhelmingly ASCII, so a mostly-non-ASCII "script" is junk.
+        narrow = sum(1 for ch in text if ord(ch) < 128)
+        if narrow * 2 < len(text):
+            continue
+        return text
+    return ""
+
+
+def _ps_encoded_scripts(args: list[str]) -> tuple[bool, list[str]]:
+    """``(saw -EncodedCommand, decoded scripts)`` for the tokens after a PowerShell head.
+
+    An undecodable payload is reported as an empty string so the caller can refuse it: a script
+    the guard cannot read must never be treated as a harmless command line.
+    """
+    saw = False
+    scripts: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = str(args[i] or "")
+        m = _PS_ENCODED_FLAG_TOKEN_RE.match(tok)
+        if m is None or m.group(1).lower() not in _PS_ENCODED_FLAGS:
+            i += 1
+            continue
+        saw = True
+        val = str(m.group(2) or "").strip()
+        if not val and i + 1 < n:
+            val = str(args[i + 1]).strip()
+            i += 1
+        scripts.append(_ps_b64_script(val))
+        i += 1
+    return saw, scripts
 
 
 def _expand_shell_inline_vars(text: str) -> str:
@@ -1846,6 +1918,8 @@ _OPAQUE_CONTROL_KEYWORDS = frozenset(
 _OPAQUE_SHELL_HEADS = frozenset(
     {"sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "ash", "powershell", "pwsh", "cmd"}
 )
+# PowerShell engines whose encoded (`-EncodedCommand`/`-e`/`-enc`) payloads are decoded and read.
+_OPAQUE_PS_HEADS = frozenset({"powershell", "pwsh"})
 _OPAQUE_INLINE_FLAGS: dict[str, tuple[str, ...]] = {
     "node": ("-e", "--eval", "-p", "--print"),
     "nodejs": ("-e", "--eval", "-p", "--print"),
@@ -2000,8 +2074,8 @@ def _opaque_wrapped_verb(toks: list[str], start: int) -> str:
     return ""
 
 
-def _opaque_inline_code(base: str, args: list[str]) -> str:
-    """Label a ``-c``/``-e`` inline program for a known interpreter, or ``""``."""
+def _opaque_inline_code(base: str, args: list[str], *, _depth: int = 0) -> str:
+    """Label a ``-c``/``-e``/``-EncodedCommand`` inline program for a known interpreter, or ``""``."""
     if _OPAQUE_PY_HEAD_RE.match(base):
         for a in args:
             if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
@@ -2014,6 +2088,22 @@ def _opaque_inline_code(base: str, args: list[str]) -> str:
         # program, not an operand. Recursively classify it so wrapping an opaque
         # form in a shell does not launder it, while a simple read-only payload
         # (`bash -c 'git status'`) still passes.
+        if base in _OPAQUE_PS_HEADS:
+            # `powershell -EncodedCommand <base64>`: the script itself is the payload, so decode it
+            # (UTF-16LE) and classify the decoded program. A blob the guard cannot decode is refused
+            # outright — an unreadable program can never be verified against the clamp.
+            saw_encoded, scripts = _ps_encoded_scripts(args)
+            if saw_encoded:
+                label = "inline 'powershell -EncodedCommand' payload"
+                if _depth >= 3:
+                    return f"{label}: nesting too deep to classify"
+                for script in scripts:
+                    if not script:
+                        return f"{label}: undecodable base64"
+                    inner = _opaque_shell_reason(script, _depth=_depth + 1)
+                    if inner:
+                        return f"{label}: {inner}"
+                return ""
         payload = ""
         for idx, a in enumerate(args):
             is_c = (
@@ -2025,7 +2115,7 @@ def _opaque_inline_code(base: str, args: list[str]) -> str:
                 payload = str(args[idx + 1] or "").strip()
                 break
         if payload:
-            inner = _opaque_shell_reason(payload)
+            inner = _opaque_shell_reason(payload, _depth=_depth + 1)
             if inner:
                 return f"inline '{base} -c' payload: {inner}"
         return ""
@@ -2106,7 +2196,9 @@ def _split_shell_commands_with_seps(cmd: str) -> list[tuple[str, str]] | None:
     return [s for s in segs if s[1]]
 
 
-def _opaque_segment_reason(seg: str, sep_before: str, *, has_heredoc: bool = False) -> str:
+def _opaque_segment_reason(
+    seg: str, sep_before: str, *, has_heredoc: bool = False, _depth: int = 0
+) -> str:
     raw = str(seg or "").strip()
     if not raw:
         return ""
@@ -2142,7 +2234,7 @@ def _opaque_segment_reason(seg: str, sep_before: str, *, has_heredoc: bool = Fal
         else [str(t) for t in toks[head_idx + 1 :]]
     )
     if inline_base:
-        code = _opaque_inline_code(inline_base, inline_args)
+        code = _opaque_inline_code(inline_base, inline_args, _depth=_depth)
         if code:
             return code
     if shell_idx >= 0 and _opaque_shell_reads_stdin(toks, shell_idx):
@@ -2153,12 +2245,16 @@ def _opaque_segment_reason(seg: str, sep_before: str, *, has_heredoc: bool = Fal
     return ""
 
 
-def _opaque_shell_reason(cmd: str) -> str:
+def _opaque_shell_reason(cmd: str, *, _depth: int = 0) -> str:
     """Reason a clamped caller's command executes unparsed code, or ``""`` when fully parsed.
 
     This is intentionally a *policy* classifier, not a mutation classifier: a simple,
     fully parsed command (including read-only git and an in-worktree commit) returns ``""``
     no matter what it does. Only the opaque execution forms listed above are labelled.
+
+    A PowerShell ``-EncodedCommand`` blob is decoded and its script classified by this same
+    policy, so an encoded ``iex``/``& { … }``/subshell cannot be laundered through base64;
+    a blob that does not decode is labelled outright (fail closed).
     """
     text = str(cmd or "")
     if not text.strip():
@@ -2174,7 +2270,7 @@ def _opaque_shell_reason(cmd: str) -> str:
     heredoc_bodies = _analyze_shell(text).get("heredoc_bodies") or []
     has_heredoc = bool(heredoc_bodies) or "<<<" in stripped
     for sep, seg in segs:
-        reason = _opaque_segment_reason(seg, sep, has_heredoc=has_heredoc)
+        reason = _opaque_segment_reason(seg, sep, has_heredoc=has_heredoc, _depth=_depth)
         if reason:
             return reason
     return ""

@@ -301,7 +301,10 @@ def _run_scope(
                         r_res = retry_fn(conn, scope_id, sid_i, f"@{role_label} exited before submitting")
                         recovered_steps.append({"step_id": sid_i, "restart_orphan": is_restart_orphan, "retry": r_res})
                         r_act = str((r_res or {}).get("action") or "").lower() if isinstance(r_res, dict) else ""
-                        if r_act == "frozen":
+                        # ``step_retry_or_freeze`` reports ``action="freeze"`` (older buses said
+                        # "frozen"); comparing against the wrong token meant the freeze-notify
+                        # de-dup was never armed and S5 re-nudged the same frozen ask forever.
+                        if r_act in ("freeze", "frozen"):
                             any_froze = True
                             f_att = int((r_res or {}).get("attempt") or cur_att)
                             if not _state._is_freeze_notified(conn, scope_id, sid_i, f_att):

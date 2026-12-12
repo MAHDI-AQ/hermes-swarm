@@ -435,12 +435,19 @@ def _session_race_ro_map(conn: sqlite3.Connection, scope_id: str) -> dict[str, t
     return out
 
 def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: str, paths: list[str]) -> list[dict[str, Any]]:
-    """Read-only prefix/containment conflict check across active claims (zero WAL write locks)."""
+    """Read-only prefix/containment conflict check across active claims (zero WAL write locks).
+
+    The caller's own aliases are never conflicts: a claim may be held under the member's
+    canonical child session, its tip session, or a ``step:<id>`` pre-holder that has not
+    been transferred yet, and all of those are the same worker.
+    """
     wanted = [_b.normalize_claim_item(p) for p in (paths or []) if _b.normalize_claim_item(p)]
     if not wanted or not session_id:
         return []
     now = _lease_ref()
+    own_ids = set(_claim_fence_holder_ids(conn, scope_id, session_id))
     rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?", (scope_id, now, session_id)).fetchall()
+    rows = [r for r in rows if str(r["holder_session"]) not in own_ids]
     if not rows:
         return []
     labels = {m["child_session"]: (m.get("role_name") or m["child_session"][-8:]) for m in _b.roster_list(conn, scope_id)}
@@ -460,6 +467,331 @@ def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: 
                 conflicts.append({"item": r["item"], "requested": req, "holder": holder_sess, "holder_session": holder_sess,
                                   "holder_label": labels.get(holder_sess, ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))})
     return conflicts
+
+# --------------------------------------------------------------------------- #
+# Shared-repo write fence (ABA / lost update)
+#
+# ``claim_conflicts_prefix`` only answers "is somebody else holding this path right
+# now?".  A worker whose lease expired while it ran a long build, whose peer then
+# edited *and released* the same path, sees zero live conflicts on its delayed
+# write and used to clobber the peer's work -- the classic ABA lost update.  The
+# fence answers the affirmative question instead: does the caller still hold this
+# path (or a covering parent lease) under a live lease?  When it does not, the
+# append-only ``claim_history`` decides: a newer ownership record inside the
+# caller's attempt window means the caller's view is stale and must be refused;
+# with no newer record the caller may simply re-acquire.
+# --------------------------------------------------------------------------- #
+CLAIM_FENCE_HISTORY_LIMIT = 400
+CLAIM_HEARTBEAT_FRACTION = 0.5
+
+
+def _claim_item_forms(item: str, project_root: str = "") -> tuple[str, ...]:
+    """Return the comparison forms of one claim item: as written, project-relative, absolute.
+
+    Lanes are pre-bound with a mix of absolute (``D:/repo/src``) and relative
+    (``src``) prefixes, and a tool target may arrive in either form, so ownership
+    has to be decided on the forms rather than on the literal string.
+    """
+    raw = str(item or "").strip()
+    if not raw:
+        return ()
+    forms: list[str] = []
+    norm = _b.normalize_claim_item(raw)
+    if norm:
+        forms.append(norm)
+    root = str(project_root or "").strip()
+    if root:
+        try:
+            root_abs = os.path.abspath(os.path.expanduser(root))
+            path = raw
+            if not (os.path.isabs(path) or re.match(r"^[A-Za-z]:[\\/]", path)):
+                path = os.path.join(root_abs, path.replace("/", os.sep))
+            path = os.path.normpath(path)
+            abs_norm = _b.normalize_claim_item(path)
+            if abs_norm:
+                forms.append(abs_norm)
+            rel = os.path.relpath(path, root_abs)
+            if rel and rel != "." and not rel.startswith("..") and not os.path.isabs(rel):
+                rel_norm = _b.normalize_claim_item(rel.replace("\\", "/"))
+                if rel_norm:
+                    forms.append(rel_norm)
+        except (OSError, ValueError):
+            pass
+    return tuple(dict.fromkeys(f for f in forms if f))
+
+
+def _claim_items_overlap(a: str, b: str, project_root: str = "") -> bool:
+    """True when two claim items name the same path, a parent, or an overlapping glob."""
+    if not (a and b):
+        return False
+    for form_a in _claim_item_forms(a, project_root):
+        for form_b in _claim_item_forms(b, project_root):
+            if _paths_overlap(form_a, form_b):
+                return True
+    return False
+
+
+def _claim_step_holders(conn: sqlite3.Connection, scope_id: str, holder_session: str) -> tuple[str, ...]:
+    """Return ``step:<id>`` pre-holders owned by this session's own steps.
+
+    A lane's claims are pre-bound under ``step:<id>`` before the child session exists
+    and transferred on launch; if a transfer is retried or skipped, the caller still
+    legitimately owns them, so the fence must not mistake them for a rival.
+    """
+    if not (scope_id and holder_session):
+        return ()
+    try:
+        rows = conn.execute(
+            "SELECT step_id FROM steps WHERE scope_id=? AND child_session=?",
+            (scope_id, holder_session),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return ()
+    return tuple(f"step:{int(r['step_id'])}" for r in rows if r["step_id"] is not None)
+
+
+def _claim_fence_holder_ids(conn: sqlite3.Connection, scope_id: str, holder_session: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(
+        (*_claim_holder_ids(conn, scope_id, holder_session), *_claim_step_holders(conn, scope_id, holder_session))
+    ))
+
+
+def claim_heartbeat(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    holder_session: str,
+    *,
+    ttl: int = DEFAULT_CLAIM_TTL,
+    items: list[str] | tuple[str, ...] | None = None,
+    project_root: str = "",
+) -> dict[str, Any]:
+    """Renew a holder's live leases while its turn is active (never resurrects a dead one).
+
+    Called from ``pre_tool_call`` before every tool of a shared-repo writer, so a
+    healthy long build keeps renewing its claim instead of silently losing it to
+    TTL.  Renewal only happens when the remaining life has fallen below
+    ``CLAIM_HEARTBEAT_FRACTION`` of ``ttl``, so a tool-heavy turn does not write to
+    the store on every call.  An already-expired lease is swept, never revived: the
+    caller must pass the fence below to write again.
+    """
+    out: dict[str, Any] = {"ok": True, "held": [], "renewed": [], "skipped": 0}
+    if not (scope_id and holder_session):
+        return out
+    ttl_clamped = max(1, min(int(ttl or DEFAULT_CLAIM_TTL), int(_b.MAX_CLAIM_TTL)))
+    h_ids = _claim_fence_holder_ids(conn, scope_id, holder_session)
+    if not h_ids:
+        return out
+    ids_set = set(h_ids)
+    wanted = [str(i or "").strip() for i in (items or []) if str(i or "").strip()]
+    now = _b._now()
+    ref = _lease_ref(now)
+    ph = ",".join("?" * len(h_ids))
+    try:
+        rows = conn.execute(
+            f"SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session IN ({ph})",
+            (scope_id, ref, *h_ids),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return out
+    held: list[str] = []
+    due: list[tuple[str, str, int]] = []
+    threshold = max(1.0, ttl_clamped * CLAIM_HEARTBEAT_FRACTION)
+    for r in rows:
+        item = str(r["item"] or "")
+        if not item:
+            continue
+        if wanted and not any(_claim_items_overlap(item, w, project_root) for w in wanted):
+            continue
+        held.append(item)
+        if float(r["expires_ts"] or 0.0) - ref <= threshold:
+            due.append((item, str(r["holder_session"] or ""), int(r["lease_gen"] or 1)))
+    out["held"] = held
+    if not due:
+        out["skipped"] = len(held)
+        return out
+
+    def _op() -> list[str]:
+        ts = _b._now()
+        expires = ts + ttl_clamped
+        renewed: list[str] = []
+        for item, holder, gen in due:
+            cur = conn.execute(
+                "SELECT holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?",
+                (scope_id, item),
+            ).fetchone()
+            if cur is None or str(cur["holder_session"] or "") not in ids_set or int(cur["lease_gen"] or 1) != gen:
+                continue
+            if float(cur["expires_ts"] or 0.0) <= _lease_ref(ts):
+                continue
+            conn.execute(
+                "UPDATE claims SET expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=? AND holder_session=? AND lease_gen=?",
+                (expires, ts, ts, scope_id, item, holder, gen),
+            )
+            _mono_lease_mark(scope_id, item, ttl_clamped, gen)
+            _log_claim_history(
+                conn, scope_id, item, holder_session=holder, action="renew",
+                actor_session=holder_session, lease_gen=gen, ts=ts, expires_ts=expires,
+            )
+            renewed.append(item)
+        return renewed
+
+    try:
+        out["renewed"] = _b._run_immediate(conn, _op)
+    except sqlite3.OperationalError:
+        out["ok"] = False
+    return out
+
+
+def claim_fence_check(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    holder_session: str,
+    items: list[str] | tuple[str, ...],
+    *,
+    attempt_ts: float = 0.0,
+    project_root: str = "",
+    ttl: int = DEFAULT_CLAIM_TTL,
+    auto_acquire: bool = True,
+) -> dict[str, Any]:
+    """Affirmative ownership check for a shared-repo writer (ABA / lost-update fence).
+
+    ``ok`` is True when the caller holds every item (directly or through a covering
+    parent lease) or legitimately acquired the missing ones.  A refusal carries a
+    typed ``error_code``:
+
+    * ``stale_lease_gen`` -- the caller did hold the path, but a newer ownership
+      record (another holder, a transfer, or a sweep that reaped it) exists inside
+      the attempt window: its write would overwrite work it never saw.
+    * ``claim_not_held`` -- the caller never held the path in this attempt while a
+      newer ownership record for it exists; it must claim before writing.
+    * ``claim_conflict`` -- somebody holds the path live (auto-acquire raced).
+
+    A fair-share quota refusal is *not* a stale claim: the path is unowned, so the
+    write is allowed and only the booking is skipped (``degraded``).
+    """
+    out: dict[str, Any] = {
+        "ok": True, "held": [], "acquired": [], "failures": [],
+        "error_code": "", "item": "", "degraded": [],
+    }
+    wanted = list(dict.fromkeys(str(i or "").strip() for i in (items or []) if str(i or "").strip()))
+    if not (scope_id and holder_session and wanted):
+        return out
+    h_ids = _claim_fence_holder_ids(conn, scope_id, holder_session)
+    if not h_ids:
+        return out
+    ids_set = set(h_ids)
+    now = _b._now()
+    ref = _lease_ref(now)
+    ph = ",".join("?" * len(h_ids))
+    live_rows = conn.execute(
+        f"SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session IN ({ph})",
+        (scope_id, ref, *h_ids),
+    ).fetchall()
+    live_all_rows = conn.execute(
+        "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!=''",
+        (scope_id, ref),
+    ).fetchall()
+    since = float(attempt_ts or 0.0)
+    if since <= 0.0:
+        since = now - float(DEFAULT_CLAIM_TTL)
+    try:
+        hist_rows = conn.execute(
+            "SELECT id, item, holder_session, holder_name, action, actor_session, lease_gen, ts"
+            " FROM claim_history WHERE scope_id=? AND ts>=? ORDER BY id DESC LIMIT ?",
+            (scope_id, since, CLAIM_FENCE_HISTORY_LIMIT),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        hist_rows = []
+    labels = {
+        str(m["child_session"]): (m.get("role_name") or str(m["child_session"])[-8:])
+        for m in _b.roster_list(conn, scope_id)
+        if m.get("child_session")
+    }
+
+    def _label(sess: str) -> str:
+        key = str(sess or "")
+        if not key:
+            return ""
+        if key in labels:
+            return labels[key]
+        if key.startswith("step:"):
+            return key
+        return key[-8:]
+
+    for item in wanted:
+        if any(_claim_items_overlap(str(r["item"] or ""), item, project_root) for r in live_rows):
+            out["held"].append(item)
+            continue
+        rows = [h for h in hist_rows if _claim_items_overlap(str(h["item"] or ""), item, project_root)]
+        own = [h for h in rows if str(h["holder_session"] or "") in ids_set or str(h["actor_session"] or "") in ids_set]
+        own_top = max((int(h["id"]) for h in own), default=0)
+        rival = [h for h in rows if int(h["id"]) > own_top
+                 and str(h["holder_session"] or "") not in ids_set
+                 and str(h["actor_session"] or "") not in ids_set]
+        if rival:
+            caller_gen = max((int(h["lease_gen"] or 1) for h in own
+                              if str(h["action"] or "") in ("acquire", "renew", "transfer")), default=0)
+            newer = rival[0]
+            live_rival = next(
+                (r for r in live_all_rows
+                 if str(r["holder_session"] or "") not in ids_set
+                 and _claim_items_overlap(str(r["item"] or ""), item, project_root)),
+                None,
+            )
+            out["failures"].append({
+                "ok": False,
+                "item": item,
+                "error_code": "claim_conflict" if live_rival is not None else (
+                    "stale_lease_gen" if caller_gen else "claim_not_held"
+                ),
+                "caller_lease_gen": caller_gen,
+                "observed_lease_gen": max(
+                    int(h["lease_gen"] or 1) for h in (([live_rival] if live_rival is not None else rival))
+                ),
+                "holder": str((live_rival if live_rival is not None else newer)["holder_session"] or ""),
+                "holder_label": _label(str((live_rival if live_rival is not None else newer)["holder_session"] or "")),
+                "action": "acquire" if live_rival is not None else str(newer["action"] or ""),
+                "newer_records": len(rival),
+                "since_ts": since,
+                "expires_in": max(0, int(float((live_rival if live_rival is not None else newer)["expires_ts"] or 0.0) - ref))
+                if live_rival is not None else 0,
+            })
+            continue
+        if not auto_acquire:
+            out["failures"].append({
+                "ok": False, "item": item, "error_code": "claim_not_held",
+                "caller_lease_gen": 0, "observed_lease_gen": 0,
+                "holder": "", "holder_label": "", "action": "", "newer_records": 0, "since_ts": since,
+            })
+            continue
+        res = claim_upsert(conn, scope_id, item, holder_session, ttl=ttl)
+        if res.get("ok", True):
+            out["acquired"].append(str(res.get("item") or item))
+            continue
+        if str(res.get("error_code") or "") == "claim_quota":
+            # Unrelated to staleness: the path is unowned, so the write may proceed
+            # and only the lease booking is skipped.
+            out["degraded"].append(item)
+            continue
+        out["failures"].append({
+            "ok": False,
+            "item": item,
+            "error_code": "claim_conflict",
+            "caller_lease_gen": 0,
+            "observed_lease_gen": int(res.get("lease_gen") or 0),
+            "holder": str(res.get("held_by") or res.get("holder_session") or ""),
+            "holder_label": _label(str(res.get("held_by") or "")),
+            "action": "acquire",
+            "newer_records": 1,
+            "since_ts": since,
+        })
+    if out["failures"]:
+        first = out["failures"][0]
+        out["ok"] = False
+        out["error_code"] = str(first.get("error_code") or "")
+        out["item"] = str(first.get("item") or "")
+    return out
+
 
 def claim_normalize_path(path: str, project_root: str = "") -> str:
     """Normalize Windows/POSIX claim paths, strip trailing /* or /**, and relativize inside project_root."""

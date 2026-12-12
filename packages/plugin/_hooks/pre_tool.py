@@ -2358,6 +2358,163 @@ def _repair_role_as_spawn_calls(
     return out if changed else None
 
 
+# ── Shared-repo claim fence (ABA / lost update) ──────────────────────────────
+# The conflict check next to it only asks "is somebody holding this path now?".
+# A worker whose lease expired during a long build, whose peer then edited and
+# released the same path, would see no live conflict and clobber the peer.  The
+# fence asks the affirmative question ("do I still own it?") and, when the answer
+# is no, uses the append-only claim history to tell a safe re-acquire apart from a
+# stale write.  Worktree-isolated and read-only lanes are never fenced here.
+
+def _claim_attempt_start(step: Mapping[str, Any] | None, member: Mapping[str, Any] | None) -> float:
+    """Wall-clock start of the caller's current attempt/wake (0.0 when unknown)."""
+    for row in (member, step):
+        if not row:
+            continue
+        with contextlib.suppress(Exception):
+            ts = float(row.get("started_ts") or 0.0)
+            if ts > 0.0:
+                return ts
+    return 0.0
+
+
+def _shared_repo_claim_targets(
+    items: Iterable[str],
+    project_root: str,
+    scratch_dirs: Iterable[Any] = (),
+) -> list[str]:
+    """Absolute in-repo write targets that participate in shared-repo fencing.
+
+    Items outside the project root (temp files, other checkouts) and items inside
+    the caller's own scratch are left alone: they cannot race a peer's lane.
+    """
+    root_raw = str(project_root or "").strip()
+    if not root_raw:
+        return []
+    root_vars = _ig._realpath_variants(Path(_ig._from_msys_drive_path(root_raw)))
+    scratch_vars: list[Path] = []
+    for d in scratch_dirs or ():
+        raw_d = str(d or "").strip()
+        if not raw_d:
+            continue
+        with contextlib.suppress(Exception):
+            scratch_vars.extend(_ig._realpath_variants(Path(_ig._from_msys_drive_path(raw_d))))
+    out: list[str] = []
+    for item in items or ():
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        cand = _ig._from_msys_drive_path(raw)
+        if not (os.path.isabs(cand) or re.match(r"^[A-Za-z]:[\\/]", cand)):
+            cand = os.path.join(_ig._from_msys_drive_path(root_raw), cand.replace("/", os.sep))
+        with contextlib.suppress(OSError):
+            cand = os.path.normpath(cand)
+        variants = _ig._realpath_variants(Path(cand))
+        in_root = any(v == r or v.is_relative_to(r) for v in variants for r in root_vars)
+        in_scratch = any(v == s or v.is_relative_to(s) for v in variants for s in scratch_vars)
+        if in_root and not in_scratch:
+            out.append(cand)
+    return list(dict.fromkeys(out))
+
+
+def _claim_display_item(item: str, project_root: str = "") -> str:
+    raw = str(item or "")
+    root = str(project_root or "").strip()
+    if raw and root:
+        with contextlib.suppress(Exception):
+            rel = os.path.relpath(raw, root)
+            if rel and rel != "." and not rel.startswith("..") and not os.path.isabs(rel):
+                return rel.replace("\\", "/")
+    return raw.replace("\\", "/")
+
+
+def _claim_fence_block_message(failure: Mapping[str, Any], *, project_root: str = "") -> str:
+    item = _claim_display_item(str(failure.get("item") or ""), project_root)
+    code = str(failure.get("error_code") or "claim_not_held")
+    holder = str(failure.get("holder_label") or failure.get("holder") or "")
+    action = str(failure.get("action") or "")
+    reclaim = f"hive_task(action='lease', op='renew', paths=[{item!r}])"
+    if code == "stale_lease_gen":
+        return (
+            f"[swarm] Stale claim lease (stale_lease_gen) on {item!r}: your lease was generation "
+            f"{int(failure.get('caller_lease_gen') or 0)} but the path is now at generation "
+            f"{int(failure.get('observed_lease_gen') or 0)} ({action or 'claim'} by {holder or 'another teammate'}). "
+            "Your delayed write would overwrite work you never saw. Re-read the current file, re-claim it with "
+            f"`{reclaim}`, and retry the edit against the current tree."
+        )
+    if code == "claim_conflict":
+        left = int(failure.get("expires_in") or 0)
+        suffix = f" ({left}s left)" if left else ""
+        return (
+            f"[swarm] Claim conflict on {item!r}: held by {holder or 'another teammate'}{suffix}. "
+            "Coordinate via hive_post or wait for release before editing."
+        )
+    return (
+        f"[swarm] No live claim (claim_not_held) on {item!r}: {int(failure.get('newer_records') or 0)} claim "
+        f"record(s) for this path (latest {action or 'claim'} by {holder or 'another teammate'}) landed after your "
+        "attempt started and you hold no lease on it. Re-read the file, claim it with "
+        f"`{reclaim}`, then retry the edit."
+    )
+
+
+def _enforce_shared_repo_claim_fence(
+    conn: Any,
+    *,
+    scope_id: str,
+    canon_sid: str,
+    session_id: str,
+    coords: tuple[str, str] | None,
+    tool_name: str,
+    items: Iterable[str],
+    step: Mapping[str, Any] | None,
+    member: Mapping[str, Any] | None,
+    project_root: str,
+    scratch_dirs: Iterable[Any] = (),
+    mode: str = "refuse",
+) -> dict[str, Any] | None:
+    """Heartbeat the caller's live leases, then refuse a shared-repo write it no longer owns.
+
+    Returns a block envelope on a typed refusal, else ``None``.  Never raises: a
+    ``pre_tool_call`` hook that raised would fail the whole call.
+    """
+    if not (scope_id and canon_sid):
+        return None
+    bus_m = _rs._bus_mod()
+    hb_fn = getattr(bus_m, "claim_heartbeat", None)
+    fence_fn = getattr(bus_m, "claim_fence_check", None)
+    if not callable(hb_fn) and not callable(fence_fn):
+        return None
+    ttl = int(getattr(bus_m, "DEFAULT_CLAIM_TTL", 1800) or 1800)
+    if callable(hb_fn):
+        with contextlib.suppress(Exception):
+            hb_fn(conn, scope_id, canon_sid, ttl=ttl)
+    if str(mode or "") != "refuse" or not callable(fence_fn):
+        return None
+    targets = _shared_repo_claim_targets(items, project_root, scratch_dirs)
+    if not targets:
+        return None
+    verdict = fence_fn(
+        conn,
+        scope_id,
+        canon_sid,
+        targets,
+        attempt_ts=_claim_attempt_start(step, member),
+        project_root=project_root,
+        ttl=ttl,
+    )
+    if not isinstance(verdict, Mapping) or verdict.get("ok", True):
+        return None
+    failures = verdict.get("failures") or []
+    first = failures[0] if failures and isinstance(failures[0], Mapping) else {}
+    return _block_pre_tool_call(
+        session_id,
+        coords,
+        tool_name,
+        _claim_fence_block_message(first, project_root=project_root),
+        role=str((member or {}).get("role_profile") or ""),
+    )
+
+
 def _on_pre_tool_call(
     *,
     tool_name: str = "",
@@ -3110,6 +3267,39 @@ def _on_pre_tool_call(
                     f"[swarm] Claim conflict on {first.get('item')!r}: held by {holder} ({expires_in}s left). "
                     "Coordinate via hive_post or wait for release before editing.",
                 )
+            # 5b. Shared-repo writers must still *own* what they write.  The conflict
+            # check above cannot see a lease that expired and was re-issued while this
+            # attempt was in flight (ABA): the peer already released, so there is no
+            # live holder, yet this caller's view of the file is stale.  Heartbeat the
+            # caller's live leases and refuse the write unless it holds every target.
+            # Worktree-isolated lanes are safe by construction and read-only lanes never
+            # write, so both stay on the unchanged path above.
+            gate_eff = locals().get("eff")
+            gate_wt = str(locals().get("wt_raw") or "")
+            gate_proj = str(locals().get("project_root") or "")
+            gate_scratch = tuple(locals().get("own_scratch_dirs") or ())
+            if (
+                gate_eff is not None
+                and bool(getattr(gate_eff, "can_write", False))
+                and not bool(getattr(gate_eff, "read_only", False))
+                and not gate_wt
+            ):
+                fence_block = _enforce_shared_repo_claim_fence(
+                    conn,
+                    scope_id=scope_id,
+                    canon_sid=canon_sid,
+                    session_id=session_id,
+                    coords=coords,
+                    tool_name=eff_tool,
+                    items=items,
+                    step=step,
+                    member=member,
+                    project_root=gate_proj,
+                    scratch_dirs=(*gate_scratch, items_scratch) if items_scratch else gate_scratch,
+                    mode=mode,
+                )
+                if fence_block is not None:
+                    return fence_block
             return _allow_or_modify()
         finally:
             _ACTIVE_HOOK_TLS.conn = prev_tls_conn
