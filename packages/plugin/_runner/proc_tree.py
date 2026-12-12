@@ -16,8 +16,10 @@ stop the OS processes such a tool started. This module supplies the enforcing ha
   ``setsid`` away from its launcher, so a tree kill can no longer find it. Every lane spawn is
   therefore stamped with ``HERMES_SWARM_LANE_ID=<scope_id>:<session_id>`` (and the lane scratch
   dir), and a stop/retire/cancel sweeps processes of our own uid whose environment or cmdline
-  carries that lane id - read from ``/proc/<pid>/environ`` on Linux and from ``ps`` on macOS/BSD,
-  which has no procfs. On Windows the same containment is a per-lane Job Object with
+  carries that lane id - read from ``/proc/<pid>/environ`` on Linux and, on macOS/BSD (which
+  have no procfs), from a *single* whole-table ``ps`` read that prints every process's
+  environment, matched in Python. One fork per sweep, never one per process. On Windows the same
+  containment is a per-lane Job Object with
   ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``, with a tracked-pid tree kill as the documented fallback
   when a process cannot be assigned (it is already inside a job that forbids breakaway).
 
@@ -28,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -819,6 +822,7 @@ def reset_process_registry_for_tests() -> None:
         _LANE_SCRATCH.clear()
         _SCOPE_SCRATCH.clear()
         _WIN_LANE_PIDS.clear()
+        _SELECTION_CACHE.clear()
         for handle in list(_WIN_JOBS.values()):
             with contextlib.suppress(Exception):
                 _win_close_job(handle)
@@ -837,8 +841,9 @@ def reset_process_registry_for_tests() -> None:
 #     HERMES_SWARM_LANE_SCRATCH=<lane scratch dir>   (when the lane has one)
 #
 # which every ``exec`` in the chain inherits. A stop/retire/cancel then scans processes of our
-# own uid for that marker (``/proc/<pid>/environ`` on Linux, ``ps -A -o pid=,uid=`` plus a
-# ``ps -eww -p <pid>`` environment read on macOS/BSD, which has no procfs) or for the lane
+# own uid for that marker (``/proc/<pid>/environ`` on Linux; a *single* whole-table
+# ``ps axeww -o pid=,uid=,stat=,command=`` read on macOS/BSD, which prints every process's
+# environment and is matched in Python, never one ``ps`` fork per process) or for the lane
 # scratch dir in the process's command line / cwd, and kills them. Only the lane's own marker
 # matches, so an ordinary process started by the same user, or another lane in the same scope,
 # is untouched. A pid whose environment cannot be read yields no evidence and is never killed.
@@ -1263,11 +1268,28 @@ _PS_ENV_FORMS: tuple[tuple[str, ...], ...] = (
     # Last resort: the stock column layout, where the environment is always appended.
     ("eww", "-p", "{pid}"),
 )
+#: Whole-table forms: **one** ``ps`` fork yields every process's pid, owner, state and
+#: command-plus-environment, which is everything a no-``/proc`` marker sweep needs. The BSD
+#: spelling (``axeww``) comes first because it is also the only one GNU ``ps`` honours - GNU
+#: reads ``-e`` as "select every process" and appends no environment to an explicit
+#: ``-o command=`` list. A form whose rows carry no ``NAME=value`` token is a last resort: the
+#: command line still lets a lane scratch dir match, and the marker simply yields no evidence
+#: (no evidence means no kill).
+_PS_BULK_FORMS: tuple[tuple[str, ...], ...] = (
+    ("axeww", "-o", "pid=,uid=,stat=,command="),
+    ("-A", "-eww", "-o", "pid=,uid=,stat=,command="),
+    ("-A", "-ww", "-o", "pid=,uid=,stat=,command="),
+)
+#: ``NAME=value`` at a token boundary - proof that this ``ps`` printed environments.
+_PS_ENV_TOKEN_RE = re.compile(r"(?:^|[\s\0])[A-Za-z_][A-Za-z0-9_]{2,}=")
 _PROBE_TIMEOUT_S = 5.0
-#: One probe is a fork, so a marker sweep on a host without ``/proc`` is time-boxed: a pid that
-#: is never probed keeps "no evidence", which the sweep treats as "leave it running".
-_PS_SWEEP_BUDGET_S = 12.0
 _LANE_MARKER_BYTES = (LANE_ID_ENV + "=").encode()
+#: A repeated stop/poll call inside this window reuses one selection instead of rescanning the
+#: table (a ``lane_cancel_status`` poll loop otherwise pays a process-table read per poll).
+_PS_SELECTION_CACHE_TTL_S = 1.0
+_MAX_SELECTION_CACHE = 32
+#: (exact lane ids, scope prefix, scratch dirs) -> (monotonic ts, selected pids)
+_SELECTION_CACHE: dict[tuple[frozenset[str], str, frozenset[str]], tuple[float, list[int]]] = {}
 
 
 def _ps_env_text(pid: int) -> str:
@@ -1286,18 +1308,15 @@ def _ps_env_text(pid: int) -> str:
     return ""
 
 
-def _ps_environ_bytes(pid: int) -> bytes:
-    """Environment of ``pid`` from ``ps``, re-encoded as NUL-separated ``NAME=value``.
+def _env_from_ps_text(text: str) -> bytes:
+    """NUL-separated ``NAME=value`` bytes out of a ``ps`` command-plus-environment line.
 
     ``ps`` appends the environment to the command line as plain ``NAME=value`` words. A value
     holding whitespace survives only to its first space, which is harmless here: the lane
     marker is ``<scope>:<session>`` and never contains one.
     """
-    text = _ps_env_text(pid)
-    if not text:
-        return b""
     out = bytearray()
-    for token in text.split():
+    for token in (text or "").split():
         if "=" not in token:
             continue
         out.extend(token.encode("utf-8", "replace"))
@@ -1305,6 +1324,11 @@ def _ps_environ_bytes(pid: int) -> bytes:
         if len(out) >= _ENVIRON_READ_LIMIT:
             break
     return bytes(out)
+
+
+def _ps_environ_bytes(pid: int) -> bytes:
+    """Environment of ``pid`` from ``ps``, re-encoded as NUL-separated ``NAME=value``."""
+    return _env_from_ps_text(_ps_env_text(pid))
 
 
 def _posix_environ_bytes(pid: int) -> bytes:
@@ -1424,23 +1448,114 @@ def _posix_uid_pids() -> list[int]:
     return _ps_uid_pids(uid)
 
 
-def _posix_select_lane_pids(lane_ids: set[str], prefix: str, scratch: set[str]) -> list[int]:
-    """Pids of our uid carrying a swept lane marker (or working inside its scratch dir).
+def _posix_effective_uid() -> int:
+    """This process's effective uid (``-1`` when the host cannot report one)."""
+    for attr in ("geteuid", "getuid"):
+        getter = getattr(os, attr, None)
+        if callable(getter):
+            try:
+                return int(getter())
+            except Exception:
+                continue
+    return -1
 
-    One-directional by design: a pid whose environment cannot be read (permission denied, a
-    racing exit, or a ``ps`` that silently omits the environment) produces no evidence and is
-    left alone. The sweep kills only on a positive marker match, never on a guess.
+
+def _parse_ps_bulk(text: str) -> list[tuple[int, int, str, str]]:
+    """``(pid, uid, state, command+environment)`` rows out of one bulk ``ps`` answer.
+
+    The format is ``pid=,uid=,stat=,command=``: three single-token columns then one free-text
+    column, so ``split(None, 3)`` is exact and a row whose pid/uid does not parse is dropped
+    (an unparsed row is never a target).
     """
-    protected = _protected_pids()
-    budgeted = not _proc_available()
-    deadline = time.monotonic() + _PS_SWEEP_BUDGET_S if budgeted else 0.0
+    rows: list[tuple[int, int, str, str]] = []
+    for line in (text or "").splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            uid = int(parts[1])
+        except ValueError:
+            continue
+        if pid <= 0:
+            continue
+        rows.append((pid, uid, parts[2], parts[3] if len(parts) > 3 else ""))
+    return rows
+
+
+def _ps_rows_carry_env(rows: list[tuple[int, int, str, str]]) -> bool:
+    """True when ``ps`` printed environments (``NAME=value`` tokens) beside the commands."""
+    return any(_PS_ENV_TOKEN_RE.search(text or "") for _pid, _uid, _state, text in rows)
+
+
+def _ps_bulk_table() -> list[tuple[int, int, str, str]]:
+    """The whole process table - pid, owner, state, command+environment - from ONE ``ps``.
+
+    This is the no-``/proc`` (macOS/BSD) substitute for reading ``/proc``: one fork per sweep
+    instead of up to three per process. A form whose answer does not contain our own pid is not
+    this host's process table (a refused probe prints nothing; a rejected option prints a
+    header), so it is skipped; when no form answers the result is empty, and an empty table is
+    "no evidence" - never "no processes to protect".
+    """
+    me = os.getpid()
+    fallback: list[tuple[int, int, str, str]] = []
+    for form in _PS_BULK_FORMS:
+        rows = _parse_ps_bulk(_run_probe(["ps", *form]))
+        if not any(pid == me for pid, _uid, _state, _text in rows):
+            continue
+        if _ps_rows_carry_env(rows):
+            return rows
+        # A table without environments is still useful for scratch/cmdline evidence, but only
+        # when nothing better parses: it can never produce a lane-marker match.
+        fallback = fallback or rows
+    return fallback
+
+
+def _ps_text_matches_lane(
+    text: str, lane_ids: set[str], prefix: str, scratch: set[str]
+) -> bool:
+    """Marker/scratch match against one bulk ``ps`` row (``ps`` space-joins the environment)."""
+    if not text:
+        return False
+    if LANE_ID_ENV in text and _lane_marker_match(_env_from_ps_text(text), lane_ids, prefix):
+        return True
+    return bool(scratch) and any(d in text for d in scratch)
+
+
+def _select_from_ps_bulk(
+    lane_ids: set[str], prefix: str, scratch: set[str], protected: set[int]
+) -> list[int]:
+    """Selection over one bulk ``ps`` snapshot, matched in Python (no per-pid probes)."""
+    uid = _posix_effective_uid()
+    if uid < 0:
+        # Without a readable uid no row is provably ours, so nothing is selected.
+        return []
+    out: list[int] = []
+    for pid, row_uid, state, text in _ps_bulk_table():
+        if pid <= 0 or pid in protected:
+            continue
+        if len(out) >= _MAX_SWEEP_PIDS:
+            break
+        if int(row_uid) != uid:
+            continue
+        # The state column is free here, and a zombie has already exited: it holds no files.
+        if (state or "")[:1] == "Z":
+            continue
+        if not _ps_text_matches_lane(text, lane_ids, prefix, scratch):
+            continue
+        out.append(pid)
+    return out
+
+
+def _select_from_proc(
+    lane_ids: set[str], prefix: str, scratch: set[str], protected: set[int]
+) -> list[int]:
+    """``/proc`` fast path: a directory listing plus one ``environ`` read per pid."""
     out: list[int] = []
     for pid in _posix_uid_pids():
         if pid <= 0 or pid in protected:
             continue
         if len(out) >= _MAX_SWEEP_PIDS:
-            break
-        if deadline and time.monotonic() > deadline:
             break
         if not _posix_pid_matches_lane(pid, lane_ids, prefix, scratch):
             continue
@@ -1451,11 +1566,73 @@ def _posix_select_lane_pids(lane_ids: set[str], prefix: str, scratch: set[str]) 
     return out
 
 
-def _posix_lane_pids(lane_ids: set[str], prefix: str, scratch: set[str]) -> list[int]:
+def clear_selection_cache() -> None:
+    """Drop cached sweep selections (tests, and callers that just changed what a lane owns)."""
+    with _SWEEP_LOCK:
+        _SELECTION_CACHE.clear()
+
+
+def _posix_select_lane_pids(
+    lane_ids: set[str],
+    prefix: str,
+    scratch: set[str],
+    *,
+    max_age_s: float | None = None,
+) -> list[int]:
+    """Pids of our uid carrying a swept lane marker (or working inside its scratch dir).
+
+    Two data paths, both one-directional:
+
+    * ``/proc`` (Linux): a directory listing plus one ``environ`` read per pid - already cheap.
+    * no ``/proc`` (macOS/BSD): **one** whole-table ``ps`` read (``_PS_BULK_FORMS``) yields
+      every process's pid, owner, state and command-plus-environment, and matching happens in
+      Python. The per-pid ``ps`` probe this replaces forked up to three times per process plus
+      ``lsof``, which cost ~12s per sweep on a busy host and made a suite with many lifecycle
+      stops never finish on macOS.
+
+    A pid whose environment cannot be read (permission denied, a racing exit, a ``ps`` that
+    omits the environment, a refused or unparseable answer) produces no evidence and is left
+    alone: the sweep kills only on a positive marker (or lane-scratch) match. A selection is
+    cached for ``_PS_SELECTION_CACHE_TTL_S`` so a repeated stop, or a ``lane_cancel_status``
+    poll loop, does not rescan; ``max_age_s=0.0`` forces a fresh read.
+    """
+    ids = {str(x) for x in (lane_ids or ()) if str(x or "")}
+    pfx = str(prefix or "")
+    dirs = {str(d) for d in (scratch or ()) if str(d or "")}
+    if not ids and not pfx:
+        return []
+    ttl = _PS_SELECTION_CACHE_TTL_S if max_age_s is None else max(0.0, float(max_age_s))
+    key = (frozenset(ids), pfx, frozenset(dirs))
+    if ttl > 0.0:
+        with _SWEEP_LOCK:
+            hit = _SELECTION_CACHE.get(key)
+        if hit is not None and (time.monotonic() - hit[0]) <= ttl:
+            return list(hit[1])
+    protected = _protected_pids()
+    if _proc_available():
+        out = _select_from_proc(ids, pfx, dirs, protected)
+    else:
+        out = _select_from_ps_bulk(ids, pfx, dirs, protected)
+    if ttl > 0.0:
+        with _SWEEP_LOCK:
+            _SELECTION_CACHE[key] = (time.monotonic(), list(out))
+            while len(_SELECTION_CACHE) > _MAX_SELECTION_CACHE:
+                oldest = min(_SELECTION_CACHE, key=lambda k: _SELECTION_CACHE[k][0])
+                _SELECTION_CACHE.pop(oldest, None)
+    return out
+
+
+def _posix_lane_pids(
+    lane_ids: set[str],
+    prefix: str,
+    scratch: set[str],
+    *,
+    max_age_s: float | None = None,
+) -> list[int]:
     """Processes of our uid carrying a swept lane marker (or working inside its scratch dir)."""
     if os.name == "nt":
         return []
-    return _posix_select_lane_pids(lane_ids, prefix, scratch)
+    return _posix_select_lane_pids(lane_ids, prefix, scratch, max_age_s=max_age_s)
 
 
 def lane_known_scopes() -> list[str]:
@@ -1489,7 +1666,13 @@ def lane_orphan_pids(scope_id: str, sessions: Any = ()) -> list[int]:
         candidates = tracked | set(_win_lane_pids(lane_ids, prefix))
         return sorted(p for p in candidates if pid_alive(p) and p not in registered)
     scratch = _sweep_scratch(sid, sessions)
-    return [p for p in _posix_lane_pids(lane_ids, prefix, scratch) if p not in registered]
+    # Freshness matters most here: this scan decides ``safe_to_delete`` for a worktree, so it
+    # never reuses a cached selection (a process that detached a moment ago must be seen).
+    return [
+        p
+        for p in _posix_lane_pids(lane_ids, prefix, scratch, max_age_s=0.0)
+        if p not in registered
+    ]
 
 
 def sweep_lane_processes(
@@ -1588,10 +1771,14 @@ def sweep_lane_processes(
     else:
         scratch = _sweep_scratch(sid, sessions)
         # Two passes: killing a launcher can leave a grandchild that only now became reachable.
-        for _ in range(2):
+        # The first pass may reuse a fresh cached selection (repeated stop calls); the second
+        # always re-reads the table so a newly reachable grandchild is not missed.
+        for pass_no in range(2):
             candidates = [
                 p
-                for p in _posix_lane_pids(lane_ids, prefix, scratch)
+                for p in _posix_lane_pids(
+                    lane_ids, prefix, scratch, max_age_s=None if pass_no == 0 else 0.0
+                )
                 if p not in keep_set and p not in protected and p not in {int(d["pid"]) for d in details}
             ]
             if not candidates:

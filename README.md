@@ -190,8 +190,8 @@ python scripts/audit_score.py --selftest
 The v25 audit kit (101 questions, runbook, schema, and score gate) lives in
 [docs/v25/](docs/v25/README.md). `scripts/audit_score.py` exits `1` on an open P0/P1 or a coverage
 gap and `2` when it measured nothing. All 101 questions are answered against the frozen candidate;
-the gate over the 13 final packages still exits `1` on **three** rows — INS-03 (bank P0), INS-06
-(P1) and OS-02 (P1, unmeasured APFS/TCC probe) — so the per-SHA evidence in
+the gate over the 13 final packages still exits `1` on **one** row — OS-02 (P1, unmeasured
+APFS/TCC probe) — so the per-SHA evidence in
 [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) is the authoritative status. A passing run is
 not yet a release claim.
 
@@ -218,10 +218,9 @@ pretend otherwise.
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
   open a minimal issue asking for a private channel and put no details in it until one exists.
 - **The v25 audit is complete but not closed.** All 101 questions are answered against candidate
-  `3857258`. After the fixes on this branch the release gate is down to **three** blocking rows —
-  INS-03 (bank P0, recorded P3), INS-06 (P1, recorded P2) and OS-02 (P1, UNVERIFIED: no APFS
-  case-collision or TCC probe) — and still exits `1`. The authoritative status is
-  [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) and
+  `3857258`. After the fixes on this branch the release gate is down to **one** blocking row —
+  OS-02 (P1, UNVERIFIED: no APFS case-collision or TCC probe) — and still exits `1`. The
+  authoritative status is [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) and
   [docs/v25/release-gate.md](docs/v25/release-gate.md), not this summary.
 - **Live multi-agent scenarios are partially verified.** Deterministic P3/P5/P7 profile E2E covers
   seats, claims, escalation, verification, close, and capacity queueing without model calls. The

@@ -114,7 +114,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Support bundle | **Tested** | `scripts/support_bundle.py` writes a zip of versions, counters, doctor output, and a redacted log tail; a planted API key, bearer token, `sk-` key, email, and home path do not appear in any member (`test_support_bundle_redacts_secrets_and_paths`). |
 | Namespace gate | **Tested** | 9 + 7 tools, `0` collisions. |
 | Audit gate self-test | **Tested** | `python scripts/audit_score.py --selftest` → `PASS` (good=0, bad=1, empty=2). |
-| Full 101-question audit | **Complete; gate still red** | 101/101 answered across 13 domains against `3857258`. The release gate (`scripts/audit_score.py` over the 13 `final-*.json` packages, run at `cf2d47e`) reports `records=101 passed=96 unresolved=5 blockers=3`, exit `1`: **INS-03 (bank P0, recorded P3)**, **INS-06 (P1, recorded P2)**, **OS-02 (P1, UNVERIFIED)**. Read `docs/v25/audit-ledger.md` and `docs/v25/release-gate.md` for the authoritative per-domain status. |
+| Full 101-question audit | **Complete; gate still red** | 101/101 answered across 13 domains against `3857258`. The release gate (`scripts/audit_score.py` over the 13 `final-*.json` packages) reports `records=101 passed=100 unresolved=1 blockers=1`, exit `1`: **OS-02 (P1, UNVERIFIED)** only. INS-03/INS-06/INS-08 are PASS in `final-ins.json`. Read `docs/v25/audit-ledger.md` and `docs/v25/release-gate.md` for the authoritative per-domain status. |
 
 ## Feature scenarios
 

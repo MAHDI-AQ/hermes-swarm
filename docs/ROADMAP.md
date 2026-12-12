@@ -15,8 +15,9 @@ the only roadmap; sprint detail lives in the per-release plans it links to.
 
 **No v26 code before the `v25.0.0` tag.**
 
-- The release gate at [`docs/v25/release-gate.md`](v25/release-gate.md) currently exits `1` on three
-  rows (`INS-03` P0, `INS-06` P1, `OS-02` P1 unverified). While it is red, `v25.0.0` does not exist and
+- The release gate at [`docs/v25/release-gate.md`](v25/release-gate.md) currently exits `1` on one
+  row: `OS-02` P1 unverified (macOS APFS case-collision/TCC). `INS-03` P0, `INS-06` P1 and `INS-08`
+  P1 are now PASS in the final INS package. While the gate is red, `v25.0.0` does not exist and
   neither does any branch for the work below.
 - Wave 1 lands on `v25.1-invisible-plumbing`, Wave 2 on `v25.2-dual-store`, Wave 3 on
   `v26-autonomic-lifecycle`. Each branch is cut from the tagged release, never from an untagged trunk.

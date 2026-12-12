@@ -570,16 +570,17 @@ def test_sweep_spares_unmarked_processes_and_sibling_lanes(rel_env):
                 proc.kill()
 
 
-# macOS/BSD have no procfs, so the marker sweep reads the environment out of `ps` instead of
-# `/proc/<pid>/environ`. These tests pin that path: one drives a real `ps`, one drives the exact
-# selection rules against a simulated BSD `ps` (runs everywhere).
+# macOS/BSD have no procfs, so the marker sweep reads the whole process table and every
+# environment out of a *single* ``ps`` invocation instead of ``/proc/<pid>/environ``. These
+# tests pin that path: one drives a real ``ps``, one drives the exact selection rules against a
+# simulated BSD ``ps`` (runs everywhere), and two pin the bounded cost and the safety rule.
 @pytest.mark.skipif(os.name == "nt", reason="POSIX `ps` environment sweep")
 def test_ps_fallback_finds_the_lane_marker_without_proc(rel_env, monkeypatch):
-    """With no ``/proc``, a marked (detached) process is still found through ``ps``."""
+    """With no ``/proc``, a marked (detached) process is still found - by ONE bulk ``ps``."""
     runner = load("_runner")
     proc_tree = runner._proc_tree_mod
-    if "PATH=" not in proc_tree._ps_env_text(os.getpid()):
-        pytest.skip("this host's ps cannot print a process environment")
+    if not proc_tree._ps_rows_carry_env(proc_tree._ps_bulk_table()):
+        pytest.skip("this host's ps cannot print a process environment in bulk")
     tmp = rel_env["tmp"]
     sid, sess = "sw-os05c-ps", "w_ps"
     lid = f"{sid}:{sess}"
@@ -588,22 +589,39 @@ def test_ps_fallback_finds_the_lane_marker_without_proc(rel_env, monkeypatch):
     mine = _spawn_marked(script, env={**base, _LANE_ID_ENV: lid})
     sibling = _spawn_marked(script, env={**base, _LANE_ID_ENV: f"{sid}:w_other"})
     plain = _spawn_marked(script, env=base)
+    real_probe = proc_tree._run_probe
+    probes: list[list[str]] = []
     try:
         assert _wait(lambda: proc_tree.pid_alive(mine.pid)), "the marked process never started"
         # The marker is in the child's environment from exec on; wait for the ps read, not the pid.
         assert _wait(
-            lambda: lid in proc_tree._ps_env_text(mine.pid), timeout=30.0
-        ), "ps never exposed the lane marker"
-        assert _wait(
-            lambda: lid not in proc_tree._ps_env_text(plain.pid), timeout=5.0
-        ), "the unmarked process carries a marker it was not given"
+            lambda: any(
+                pid == mine.pid and lid in text for pid, _u, _s, text in proc_tree._ps_bulk_table()
+            ),
+            timeout=30.0,
+        ), "the bulk ps table never exposed the lane marker"
         monkeypatch.setattr(proc_tree, "_proc_available", lambda: False)
 
+        def _counting_probe(argv):
+            probes.append(list(argv))
+            return real_probe(argv)
+
+        monkeypatch.setattr(proc_tree, "_run_probe", _counting_probe)
+        proc_tree.clear_selection_cache()
+
+        started = time.monotonic()
         hits = proc_tree._posix_lane_pids({lid}, "", set())
+        elapsed = time.monotonic() - started
         assert mine.pid in hits, f"ps marker scan missed the marked process: {hits}"
         assert sibling.pid not in hits, f"a sibling lane was selected: {hits}"
         assert plain.pid not in hits, f"an unmarked process was selected: {hits}"
         assert os.getpid() not in hits, f"the runner selected itself: {hits}"
+
+        # The whole sweep cost one table read: no per-pid ``ps -p`` fork may appear.
+        assert 1 <= len(probes) <= len(proc_tree._PS_BULK_FORMS), probes
+        assert all("pid=,uid=,stat=,command=" in " ".join(argv) for argv in probes), probes
+        assert all("-p" not in argv for argv in probes), probes
+        assert elapsed < 5.0, f"a no-proc sweep took {elapsed:.2f}s"
 
         # The same scan under a scope prefix (scope-wide stop) takes both lanes in the scope.
         scoped = proc_tree._posix_lane_pids(set(), f"{sid}:", set())
@@ -613,6 +631,32 @@ def test_ps_fallback_finds_the_lane_marker_without_proc(rel_env, monkeypatch):
         for proc in (mine, sibling, plain):
             if proc.poll() is None:
                 proc.kill()
+
+
+def _simulated_bulk_ps(proc_tree, records, uid, monkeypatch, extra_rows=""):
+    """Serve a simulated BSD ``ps`` whole-table answer and record every probe."""
+    calls: list[list[str]] = []
+
+    def _fake_probe(argv):
+        if argv[0] != "ps":
+            return ""  # lsof and anything else: no cwd evidence
+        calls.append(list(argv))
+        if "pid=,uid=,stat=,command=" not in " ".join(argv):
+            return ""
+        rows = []
+        for pid, text in records.items():
+            # ``text`` may carry a state prefix; a row with no command models a process
+            # whose environment ps could not print at all.
+            rows.append(f"{pid} {uid} {text}" if text else f"{pid} {uid} S")
+        if extra_rows:
+            rows.extend(extra_rows.splitlines())
+        return "\n".join(rows) + "\n"
+
+    monkeypatch.setattr(proc_tree, "_run_probe", _fake_probe)
+    monkeypatch.setattr(proc_tree, "_proc_available", lambda: False)
+    monkeypatch.setattr(proc_tree, "_posix_effective_uid", lambda: uid)
+    proc_tree.clear_selection_cache()
+    return calls
 
 
 def test_ps_fallback_selection_is_marker_exact_and_never_ambiguous(monkeypatch):
@@ -631,31 +675,39 @@ def test_ps_fallback_selection_is_marker_exact_and_never_ambiguous(monkeypatch):
         910006,
     )
     other_uid = 910007
+    zombie = 910008
     records = {
-        mine: f"python inner.py {_LANE_ID_ENV}={lane}",
-        sibling: f"python inner.py {_LANE_ID_ENV}=sw-os05c-sim:w_b",
-        unmarked: "python inner.py PATH=/usr/bin:/bin",
-        denied: "",  # permission denied / raced away: ps prints nothing
-        scratch_only: f"sh {scratch}/run.sh",
-        unrelated: "python /tmp/other.py",
+        mine: f"S python inner.py {_LANE_ID_ENV}={lane}",
+        sibling: f"S python inner.py {_LANE_ID_ENV}=sw-os05c-sim:w_b",
+        unmarked: "S python inner.py PATH=/usr/bin:/bin",
+        denied: "",  # permission denied / raced away: ps prints no command or environment
+        scratch_only: f"S sh {scratch}/run.sh",
+        unrelated: "S python /tmp/other.py",
     }
+    # A busy host: the old per-pid probe cost one fork *per* row, so the table is deliberately
+    # long enough that a regression to per-pid probes would show up as a slow, many-fork sweep.
+    filler = "\n".join(f"{920000 + i} {uid} S python worker{i} PATH=/usr/bin:/bin" for i in range(400))
+    extra = "\n".join(
+        [
+            f"{other_uid} {uid + 1} S python inner.py {_LANE_ID_ENV}={lane}",  # another uid
+            # A zombie carrying the marker: it must never be selected (nothing to kill).
+            f"{zombie} {uid} Z python inner.py {_LANE_ID_ENV}={lane}",
+            filler,
+        ]
+    )
+    # The table must contain our own pid (that is how a real table is told apart from a
+    # refused/misparsed answer), so the simulated host adds it.
+    records[os.getpid()] = "S python -m pytest PATH=/usr/bin:/bin"
+    calls = _simulated_bulk_ps(proc_tree, records, uid, monkeypatch, extra_rows=extra)
 
-    def _fake_probe(argv):
-        if argv[0] == "ps" and "pid=,uid=" in argv:
-            rows = [f"{pid} {uid}" for pid in records]
-            rows.append(f"{other_uid} {uid + 1}")
-            return "\n".join(rows) + "\n"
-        if argv[0] == "ps" and "-p" in argv:
-            pid = int(argv[argv.index("-p") + 1])
-            text = records.get(pid, "")
-            return f"{text}\n" if text else ""
-        return ""  # lsof and anything else: no cwd evidence
-
-    monkeypatch.setattr(proc_tree, "_proc_available", lambda: False)
-    monkeypatch.setattr(proc_tree, "_run_probe", _fake_probe)
-    monkeypatch.setattr(proc_tree, "is_zombie", lambda pid: False)
-
+    started = time.monotonic()
     assert proc_tree._posix_select_lane_pids({lane}, "", set()) == [mine]
+    elapsed = time.monotonic() - started
+    # One fork for ~410 processes, and it is not a per-pid probe.
+    assert len(calls) == 1, calls
+    assert all("-p" not in argv for argv in calls), calls
+    assert elapsed < 1.0, f"a 400-process sweep took {elapsed:.2f}s"
+
     # Lane scratch in the command line is the second, independent signal.
     assert sorted(proc_tree._posix_select_lane_pids({lane}, "", {scratch})) == [mine, scratch_only]
     # Scope-wide (prefix) selection takes both lanes of the scope and nothing else.
@@ -666,6 +718,124 @@ def test_ps_fallback_selection_is_marker_exact_and_never_ambiguous(monkeypatch):
         hits = proc_tree._posix_select_lane_pids({lane}, "", scratch_set)
         assert denied not in hits and unrelated not in hits and unmarked not in hits, hits
         assert other_uid not in hits, f"a pid of another uid was scanned: {hits}"
+        assert zombie not in hits, f"a zombie was selected: {hits}"
+
+
+def test_ps_selection_is_cached_so_a_poll_loop_does_not_rescan(monkeypatch):
+    """Repeated stop/poll calls reuse one table read; an explicit refresh re-reads it."""
+    runner = load("_runner")
+    proc_tree = runner._proc_tree_mod
+    lane = "sw-os05c-cache:w_a"
+    uid = os.geteuid() if hasattr(os, "geteuid") else 5150
+    records = {
+        os.getpid(): "S python -m pytest PATH=/usr/bin:/bin",
+        930001: f"S python inner.py {_LANE_ID_ENV}={lane}",
+    }
+    calls = _simulated_bulk_ps(proc_tree, records, uid, monkeypatch)
+
+    assert proc_tree._posix_select_lane_pids({lane}, "", set()) == [930001]
+    assert len(calls) == 1, calls
+    # A poll loop inside the TTL window costs no fork at all.
+    started = time.monotonic()
+    for _ in range(50):
+        assert proc_tree._posix_select_lane_pids({lane}, "", set()) == [930001]
+    assert time.monotonic() - started < 0.5
+    assert len(calls) == 1, f"a cached selection rescanned the table: {calls}"
+
+    # ``max_age_s=0`` (the worktree-deletion guard) is always a fresh read.
+    assert proc_tree._posix_select_lane_pids({lane}, "", set(), max_age_s=0.0) == [930001]
+    assert len(calls) == 2, calls
+    # ... and so is any call after an explicit invalidation.
+    proc_tree.clear_selection_cache()
+    assert proc_tree._posix_select_lane_pids({lane}, "", set()) == [930001]
+    assert len(calls) == 3, calls
+    # A different selection is a different cache key, never a stale hit.
+    proc_tree._posix_select_lane_pids({f"{lane}-other"}, "", set())
+    assert len(calls) == 4, calls
+
+
+def test_ps_sweep_without_a_readable_table_selects_and_kills_nothing(monkeypatch):
+    """"No marker, no kill": a refused, unparseable, or environment-less table yields no target."""
+    runner = load("_runner")
+    proc_tree = runner._proc_tree_mod
+    lane = "sw-os05c-none:w_a"
+    uid = os.geteuid() if hasattr(os, "geteuid") else 5150
+    monkeypatch.setattr(proc_tree, "_proc_available", lambda: False)
+    monkeypatch.setattr(proc_tree, "_posix_effective_uid", lambda: uid)
+
+    # 1) ps prints nothing at all (permission denied, no such process, missing binary).
+    monkeypatch.setattr(proc_tree, "_run_probe", lambda argv: "")
+    proc_tree.clear_selection_cache()
+    assert proc_tree._posix_select_lane_pids({lane}, "", set(), max_age_s=0.0) == []
+
+    # 2) ps prints a header / garbage that never becomes a pid row.
+    monkeypatch.setattr(
+        proc_tree, "_run_probe", lambda argv: "  PID   UID STAT COMMAND\npython [defunct]\n"
+    )
+    assert proc_tree._posix_select_lane_pids({lane}, "", set(), max_age_s=0.0) == []
+
+    # 3) A table without our own pid is not this host's table: not trusted, nothing selected.
+    monkeypatch.setattr(
+        proc_tree,
+        "_run_probe",
+        lambda argv: f"999999 {uid} S python x {_LANE_ID_ENV}={lane}\n",
+    )
+    assert proc_tree._posix_select_lane_pids({lane}, "", set(), max_age_s=0.0) == []
+
+    # 4) A parseable table that simply carries no environment names no lane and kills nobody.
+    monkeypatch.setattr(
+        proc_tree,
+        "_run_probe",
+        lambda argv: (
+            f"{os.getpid()} {uid} S python -m pytest\n"
+            f"940001 {uid} S python inner.py {_LANE_ID_ENV}={lane}\n"
+        ),
+    )
+    hits = proc_tree._posix_select_lane_pids({lane}, "", set(), max_age_s=0.0)
+    # A marker in the *command line* is still the lane's own evidence (the process says so about
+    # itself); a row with no environment at all is what must never be invented.
+    assert 940001 in hits, hits
+    assert os.getpid() not in hits, hits
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX marker sweep")
+def test_sweep_with_an_unreadable_process_table_never_kills(rel_env, monkeypatch):
+    """The one-directional rule, end to end: no readable evidence means a live lane process stays."""
+    runner = load("_runner")
+    proc_tree = runner._proc_tree_mod
+    tmp = rel_env["tmp"]
+    sid, sess = "sw-os05c-blind", "w_blind"
+    script = _write_script(tmp / "blind_sleeper.py", "import time; time.sleep(180)\n")
+    base = {k: v for k, v in os.environ.items() if k != _LANE_ID_ENV}
+    marked = _spawn_marked(script, env={**base, _LANE_ID_ENV: f"{sid}:{sess}"})
+    real_probe = proc_tree._run_probe
+    try:
+        assert _wait(lambda: proc_tree.pid_alive(marked.pid)), "the marked process never started"
+        monkeypatch.setattr(proc_tree, "_proc_available", lambda: False)
+        monkeypatch.setattr(proc_tree, "_run_probe", lambda argv: "")
+        proc_tree.clear_selection_cache()
+
+        res = proc_tree.sweep_lane_processes(sid, (sess,), reason="scope_closed")
+        assert res["attempted"] == 0, res
+        assert res["killed"] == 0, res
+        assert marked.poll() is None, "a process was killed on no evidence"
+
+        # A table whose columns parse but whose environments are missing is also no evidence:
+        # only the environment-less form answers, so the marker can never be seen.
+        monkeypatch.setattr(proc_tree, "_run_probe", real_probe)
+        monkeypatch.setattr(
+            proc_tree, "_PS_BULK_FORMS", (("-A", "-ww", "-o", "pid=,uid=,stat=,command="),)
+        )
+        proc_tree.clear_selection_cache()
+        assert proc_tree._posix_select_lane_pids(
+            {f"{sid}:{sess}"}, "", set(), max_age_s=0.0
+        ) == [], "an environment-less table produced a marker match"
+        res_blind = proc_tree.sweep_lane_processes(sid, (sess,), reason="scope_closed")
+        assert res_blind["killed"] == 0, res_blind
+        assert marked.poll() is None, "a process was killed without marker evidence"
+    finally:
+        if marked.poll() is None:
+            marked.kill()
 
 
 def test_ps_env_reading_skips_a_whole_table_and_a_column_header(monkeypatch):
