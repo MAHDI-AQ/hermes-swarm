@@ -570,6 +570,129 @@ def test_sweep_spares_unmarked_processes_and_sibling_lanes(rel_env):
                 proc.kill()
 
 
+# macOS/BSD have no procfs, so the marker sweep reads the environment out of `ps` instead of
+# `/proc/<pid>/environ`. These tests pin that path: one drives a real `ps`, one drives the exact
+# selection rules against a simulated BSD `ps` (runs everywhere).
+@pytest.mark.skipif(os.name == "nt", reason="POSIX `ps` environment sweep")
+def test_ps_fallback_finds_the_lane_marker_without_proc(rel_env, monkeypatch):
+    """With no ``/proc``, a marked (detached) process is still found through ``ps``."""
+    runner = load("_runner")
+    proc_tree = runner._proc_tree_mod
+    if "PATH=" not in proc_tree._ps_env_text(os.getpid()):
+        pytest.skip("this host's ps cannot print a process environment")
+    tmp = rel_env["tmp"]
+    sid, sess = "sw-os05c-ps", "w_ps"
+    lid = f"{sid}:{sess}"
+    script = _write_script(tmp / "ps_sleeper.py", "import time; time.sleep(180)\n")
+    base = {k: v for k, v in os.environ.items() if k != _LANE_ID_ENV}
+    mine = _spawn_marked(script, env={**base, _LANE_ID_ENV: lid})
+    sibling = _spawn_marked(script, env={**base, _LANE_ID_ENV: f"{sid}:w_other"})
+    plain = _spawn_marked(script, env=base)
+    try:
+        assert _wait(lambda: proc_tree.pid_alive(mine.pid)), "the marked process never started"
+        # The marker is in the child's environment from exec on; wait for the ps read, not the pid.
+        assert _wait(
+            lambda: lid in proc_tree._ps_env_text(mine.pid), timeout=30.0
+        ), "ps never exposed the lane marker"
+        assert _wait(
+            lambda: lid not in proc_tree._ps_env_text(plain.pid), timeout=5.0
+        ), "the unmarked process carries a marker it was not given"
+        monkeypatch.setattr(proc_tree, "_proc_available", lambda: False)
+
+        hits = proc_tree._posix_lane_pids({lid}, "", set())
+        assert mine.pid in hits, f"ps marker scan missed the marked process: {hits}"
+        assert sibling.pid not in hits, f"a sibling lane was selected: {hits}"
+        assert plain.pid not in hits, f"an unmarked process was selected: {hits}"
+        assert os.getpid() not in hits, f"the runner selected itself: {hits}"
+
+        # The same scan under a scope prefix (scope-wide stop) takes both lanes in the scope.
+        scoped = proc_tree._posix_lane_pids(set(), f"{sid}:", set())
+        assert {mine.pid, sibling.pid} <= set(scoped), scoped
+        assert plain.pid not in scoped, scoped
+    finally:
+        for proc in (mine, sibling, plain):
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_ps_fallback_selection_is_marker_exact_and_never_ambiguous(monkeypatch):
+    """Simulated BSD ``ps``: only an exact marker (or lane scratch) selects a pid, never a guess."""
+    runner = load("_runner")
+    proc_tree = runner._proc_tree_mod
+    lane = "sw-os05c-sim:w_a"
+    scratch = "/tmp/hermes-swarm-lane-sw-os05c-sim"
+    uid = os.geteuid() if hasattr(os, "geteuid") else 5150
+    mine, sibling, unmarked, denied, scratch_only, unrelated = (
+        910001,
+        910002,
+        910003,
+        910004,
+        910005,
+        910006,
+    )
+    other_uid = 910007
+    records = {
+        mine: f"python inner.py {_LANE_ID_ENV}={lane}",
+        sibling: f"python inner.py {_LANE_ID_ENV}=sw-os05c-sim:w_b",
+        unmarked: "python inner.py PATH=/usr/bin:/bin",
+        denied: "",  # permission denied / raced away: ps prints nothing
+        scratch_only: f"sh {scratch}/run.sh",
+        unrelated: "python /tmp/other.py",
+    }
+
+    def _fake_probe(argv):
+        if argv[0] == "ps" and "pid=,uid=" in argv:
+            rows = [f"{pid} {uid}" for pid in records]
+            rows.append(f"{other_uid} {uid + 1}")
+            return "\n".join(rows) + "\n"
+        if argv[0] == "ps" and "-p" in argv:
+            pid = int(argv[argv.index("-p") + 1])
+            text = records.get(pid, "")
+            return f"{text}\n" if text else ""
+        return ""  # lsof and anything else: no cwd evidence
+
+    monkeypatch.setattr(proc_tree, "_proc_available", lambda: False)
+    monkeypatch.setattr(proc_tree, "_run_probe", _fake_probe)
+    monkeypatch.setattr(proc_tree, "is_zombie", lambda pid: False)
+
+    assert proc_tree._posix_select_lane_pids({lane}, "", set()) == [mine]
+    # Lane scratch in the command line is the second, independent signal.
+    assert sorted(proc_tree._posix_select_lane_pids({lane}, "", {scratch})) == [mine, scratch_only]
+    # Scope-wide (prefix) selection takes both lanes of the scope and nothing else.
+    assert sorted(proc_tree._posix_select_lane_pids(set(), "sw-os05c-sim:", set())) == [mine, sibling]
+
+    # Unreadable and unmarked pids are never selected, so they can never be killed.
+    for scratch_set in (set(), {scratch}):
+        hits = proc_tree._posix_select_lane_pids({lane}, "", scratch_set)
+        assert denied not in hits and unrelated not in hits and unmarked not in hits, hits
+        assert other_uid not in hits, f"a pid of another uid was scanned: {hits}"
+
+
+def test_ps_env_reading_skips_a_whole_table_and_a_column_header(monkeypatch):
+    """A GNU "all processes" answer is not one pid's record, and a header is not environment."""
+    runner = load("_runner")
+    proc_tree = runner._proc_tree_mod
+    lane = "sw-os05c-hdr:w_a"
+    row = f"python inner.py {_LANE_ID_ENV}={lane}"
+    calls: list[list[str]] = []
+
+    def _fake_probe(argv):
+        calls.append(argv)
+        if "-o" in argv:
+            # GNU `-e` selects every process: one line each, so never this pid's record.
+            return "".join(f"python dummy{i} PATH=/usr/bin:/bin\n" for i in range(40))
+        return f"  PID TTY      STAT TIME COMMAND\n  777 ?        S    0:01 {row}\n"
+
+    monkeypatch.setattr(proc_tree, "_run_probe", _fake_probe)
+    text = proc_tree._ps_env_text(777)
+    assert lane in text, text
+    assert "dummy" not in text, f"a whole-table answer was taken as one pid's record: {text}"
+    env = proc_tree._ps_environ_bytes(777)
+    assert proc_tree._lane_marker_match(env, {lane}, "") is True, env
+    assert len(calls) % len(proc_tree._PS_ENV_FORMS) == 0, calls
+    assert any(argv[-1] == "777" for argv in calls), f"the stock-layout form was never tried: {calls}"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Object containment")
 def test_windows_lane_job_reaps_a_detached_grandchild_on_stop(rel_env):
     """Windows containment: the lane Job Object kills a grandchild that detached itself."""

@@ -15,8 +15,9 @@ stop the OS processes such a tool started. This module supplies the enforcing ha
 * ``sweep_lane_processes`` - the PPID/killpg escape hatch. A headless browser may double-fork /
   ``setsid`` away from its launcher, so a tree kill can no longer find it. Every lane spawn is
   therefore stamped with ``HERMES_SWARM_LANE_ID=<scope_id>:<session_id>`` (and the lane scratch
-  dir), and a stop/retire/cancel sweeps processes of our own uid whose ``/proc/<pid>/environ``
-  or cmdline carries that lane id. On Windows the same containment is a per-lane Job Object with
+  dir), and a stop/retire/cancel sweeps processes of our own uid whose environment or cmdline
+  carries that lane id - read from ``/proc/<pid>/environ`` on Linux and from ``ps`` on macOS/BSD,
+  which has no procfs. On Windows the same containment is a per-lane Job Object with
   ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``, with a tracked-pid tree kill as the documented fallback
   when a process cannot be assigned (it is already inside a job that forbids breakaway).
 
@@ -836,9 +837,11 @@ def reset_process_registry_for_tests() -> None:
 #     HERMES_SWARM_LANE_SCRATCH=<lane scratch dir>   (when the lane has one)
 #
 # which every ``exec`` in the chain inherits. A stop/retire/cancel then scans processes of our
-# own uid for that marker (``/proc/<pid>/environ``) or for the lane scratch dir in
-# ``/proc/<pid>/cmdline`` / cwd, and kills them. Only the lane's own marker matches, so an
-# ordinary process started by the same user, or another lane in the same scope, is untouched.
+# own uid for that marker (``/proc/<pid>/environ`` on Linux, ``ps -A -o pid=,uid=`` plus a
+# ``ps -eww -p <pid>`` environment read on macOS/BSD, which has no procfs) or for the lane
+# scratch dir in the process's command line / cwd, and kills them. Only the lane's own marker
+# matches, so an ordinary process started by the same user, or another lane in the same scope,
+# is untouched. A pid whose environment cannot be read yields no evidence and is never killed.
 # Windows has no ``/proc``: the same marker is read out of the target's PEB (see
 # ``_win_lane_env_blocks``), and a per-lane Job Object with KILL_ON_JOB_CLOSE is the fast path
 # that also contains anything a POSIX-looking tree kill would miss.
@@ -1221,69 +1224,238 @@ def _sweep_scratch(scope_id: str, sessions: Any) -> set[str]:
     return {p for p in out if len(p) >= _MIN_SCRATCH_MATCH_LEN}
 
 
-def _posix_pid_matches_lane(pid: int, lane_ids: set[str], prefix: str, scratch: set[str]) -> bool:
-    """True when ``pid``'s environment or command line names one of the swept lanes."""
-    marker = (LANE_ID_ENV + "=").encode()
+def _proc_available() -> bool:
+    """True when this host exposes Linux ``/proc`` - the fast path for every marker read."""
     try:
-        with open(f"/proc/{int(pid)}/environ", "rb") as fh:
-            raw = fh.read(_ENVIRON_READ_LIMIT)
+        return os.path.isdir("/proc")
     except OSError:
-        raw = b""
-    for chunk in raw.split(b"\0"):
-        if not chunk.startswith(marker):
+        return False
+
+
+def _run_probe(argv: list[str]) -> str:
+    """Run one ``ps``/``lsof`` probe and return its stdout (``""`` on any failure).
+
+    Probes are wrapped in ``_capture_suppressed`` so they are never registered as lane spawns,
+    and a refused probe (permission denied, no such process, missing binary) yields no stdout:
+    no evidence means no kill.
+    """
+    try:
+        with _capture_suppressed():
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=_PROBE_TIMEOUT_S,
+                check=False,
+            )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return (proc.stdout or "") if proc.returncode == 0 else ""
+
+
+#: ``ps`` forms that print a single process's command line *and* its environment. BSD/macOS
+#: spells the environment flag ``-e``; GNU ``ps`` reads ``-e`` as "select every process" and
+#: only takes the bare ``e`` switch, so both words are tried. A GNU answer to the first form is
+#: every process's command line (one line per process), which is rejected as "not this pid".
+_PS_ENV_FORMS: tuple[tuple[str, ...], ...] = (
+    ("-eww", "-p", "{pid}", "-o", "command="),
+    ("eww", "-p", "{pid}", "-o", "command="),
+    # Last resort: the stock column layout, where the environment is always appended.
+    ("eww", "-p", "{pid}"),
+)
+_PROBE_TIMEOUT_S = 5.0
+#: One probe is a fork, so a marker sweep on a host without ``/proc`` is time-boxed: a pid that
+#: is never probed keeps "no evidence", which the sweep treats as "leave it running".
+_PS_SWEEP_BUDGET_S = 12.0
+_LANE_MARKER_BYTES = (LANE_ID_ENV + "=").encode()
+
+
+def _ps_env_text(pid: int) -> str:
+    """``ps`` command+environment record for one ``pid`` (``""`` when unreadable).
+
+    A form that answers with the whole process table (GNU ``ps`` reads ``-e`` as "select every
+    process") is not this pid's record and is skipped; a stock-layout answer carries a column
+    header above the row, so only the last line is kept.
+    """
+    for form in _PS_ENV_FORMS:
+        argv = ["ps", *(part.format(pid=int(pid)) for part in form)]
+        lines = [line.strip() for line in _run_probe(argv).splitlines() if line.strip()]
+        if not lines or len(lines) > 2:
             continue
-        value = chunk[len(marker) :].decode("utf-8", "replace").strip()
+        return lines[-1]
+    return ""
+
+
+def _ps_environ_bytes(pid: int) -> bytes:
+    """Environment of ``pid`` from ``ps``, re-encoded as NUL-separated ``NAME=value``.
+
+    ``ps`` appends the environment to the command line as plain ``NAME=value`` words. A value
+    holding whitespace survives only to its first space, which is harmless here: the lane
+    marker is ``<scope>:<session>`` and never contains one.
+    """
+    text = _ps_env_text(pid)
+    if not text:
+        return b""
+    out = bytearray()
+    for token in text.split():
+        if "=" not in token:
+            continue
+        out.extend(token.encode("utf-8", "replace"))
+        out.append(0)
+        if len(out) >= _ENVIRON_READ_LIMIT:
+            break
+    return bytes(out)
+
+
+def _posix_environ_bytes(pid: int) -> bytes:
+    """Environment of one process: ``/proc`` fast path, ``ps`` fallback on macOS/BSD."""
+    if _proc_available():
+        try:
+            with open(f"/proc/{int(pid)}/environ", "rb") as fh:
+                raw = fh.read(_ENVIRON_READ_LIMIT)
+        except OSError:
+            raw = b""
+        if raw:
+            return raw
+    return _ps_environ_bytes(pid)
+
+
+def _ps_cwd(pid: int) -> str:
+    """Working directory of ``pid`` via ``lsof`` (there is no ``/proc/<pid>/cwd`` off Linux)."""
+    for line in _run_probe(["lsof", "-a", "-p", str(int(pid)), "-d", "cwd", "-Fn"]).splitlines():
+        if line.startswith("n") and len(line) > 1:
+            return line[1:].strip()
+    return ""
+
+
+def _posix_cmdline_text(pid: int) -> str:
+    """Command line (plus cwd where it can be read) used for lane-scratch matching."""
+    if _proc_available():
+        text = ""
+        try:
+            with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+                text = fh.read(65536).replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        try:
+            text = f"{text} {os.readlink(f'/proc/{int(pid)}/cwd')}"
+        except OSError:
+            pass
+        if text.strip():
+            return text
+    # No procfs: the command line comes from `ps`, the cwd from `lsof` (absent -> no cwd).
+    cmd = _run_probe(["ps", "-ww", "-p", str(int(pid)), "-o", "command="])
+    return f"{cmd} {_ps_cwd(int(pid))}"
+
+
+def _lane_marker_match(environ: bytes, lane_ids: set[str], prefix: str) -> bool:
+    """True when a NUL-separated environment carries a lane id this sweep selected."""
+    for chunk in environ.split(b"\0"):
+        if not chunk.startswith(_LANE_MARKER_BYTES):
+            continue
+        value = chunk[len(_LANE_MARKER_BYTES) :].decode("utf-8", "replace").strip()
         if not value:
             continue
         if value in lane_ids:
             return True
         if prefix and value.startswith(prefix):
             return True
+    return False
+
+
+def _posix_pid_matches_lane(pid: int, lane_ids: set[str], prefix: str, scratch: set[str]) -> bool:
+    """True when ``pid``'s environment or command line names one of the swept lanes."""
+    if _lane_marker_match(_posix_environ_bytes(pid), lane_ids, prefix):
+        return True
     if not scratch:
         return False
-    text = ""
-    try:
-        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
-            text = fh.read(65536).replace(b"\0", b" ").decode("utf-8", "replace")
-    except OSError:
-        text = ""
-    try:
-        text = f"{text} {os.readlink(f'/proc/{int(pid)}/cwd')}"
-    except OSError:
-        pass
+    text = _posix_cmdline_text(pid)
     return any(d in text for d in scratch)
+
+
+def _ps_uid_pids(uid: int) -> list[int]:
+    """Pids owned by ``uid`` from ``ps`` (a host without ``/proc``)."""
+    want_user = ""
+    if uid >= 0:
+        with contextlib.suppress(Exception):
+            import pwd
+
+            want_user = pwd.getpwuid(uid).pw_name
+    out: list[int] = []
+    for line in _run_probe(["ps", "-A", "-o", "pid=,uid="]).splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        who = parts[1]
+        if who.isdigit():
+            if uid >= 0 and int(who) != uid:
+                continue
+        elif not (want_user and who == want_user):
+            # An owner this probe cannot parse is not provably ours, so it is never a target.
+            continue
+        out.append(int(parts[0]))
+    return out
+
+
+def _posix_uid_pids() -> list[int]:
+    """Pids of our effective uid: the ``/proc`` listing when present, ``ps`` otherwise."""
+    try:
+        uid = os.geteuid()
+    except Exception:
+        try:
+            uid = os.getuid()
+        except Exception:
+            uid = -1
+    if _proc_available():
+        out: list[int] = []
+        with contextlib.suppress(OSError):
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                try:
+                    if uid >= 0 and os.stat(f"/proc/{pid}").st_uid != uid:
+                        continue
+                except OSError:
+                    continue
+                out.append(pid)
+        if out:
+            return out
+    return _ps_uid_pids(uid)
+
+
+def _posix_select_lane_pids(lane_ids: set[str], prefix: str, scratch: set[str]) -> list[int]:
+    """Pids of our uid carrying a swept lane marker (or working inside its scratch dir).
+
+    One-directional by design: a pid whose environment cannot be read (permission denied, a
+    racing exit, or a ``ps`` that silently omits the environment) produces no evidence and is
+    left alone. The sweep kills only on a positive marker match, never on a guess.
+    """
+    protected = _protected_pids()
+    budgeted = not _proc_available()
+    deadline = time.monotonic() + _PS_SWEEP_BUDGET_S if budgeted else 0.0
+    out: list[int] = []
+    for pid in _posix_uid_pids():
+        if pid <= 0 or pid in protected:
+            continue
+        if len(out) >= _MAX_SWEEP_PIDS:
+            break
+        if deadline and time.monotonic() > deadline:
+            break
+        if not _posix_pid_matches_lane(pid, lane_ids, prefix, scratch):
+            continue
+        # Only a matched pid is worth the extra probe, and a zombie holds nothing to kill.
+        if is_zombie(pid):
+            continue
+        out.append(pid)
+    return out
 
 
 def _posix_lane_pids(lane_ids: set[str], prefix: str, scratch: set[str]) -> list[int]:
     """Processes of our uid carrying a swept lane marker (or working inside its scratch dir)."""
-    if os.name == "nt" or not os.path.isdir("/proc"):
+    if os.name == "nt":
         return []
-    try:
-        uid = os.geteuid()
-    except Exception:
-        uid = -1
-    protected = _protected_pids()
-    out: list[int] = []
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return []
-    for name in names:
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        if pid <= 0 or pid in protected or len(out) >= _MAX_SWEEP_PIDS:
-            continue
-        try:
-            if uid >= 0 and os.stat(f"/proc/{pid}").st_uid != uid:
-                continue
-        except OSError:
-            continue
-        if is_zombie(pid):
-            continue
-        if _posix_pid_matches_lane(pid, lane_ids, prefix, scratch):
-            out.append(pid)
-    return out
+    return _posix_select_lane_pids(lane_ids, prefix, scratch)
 
 
 def lane_known_scopes() -> list[str]:
