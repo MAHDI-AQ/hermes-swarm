@@ -65,7 +65,20 @@ LIVE_SCALARS: frozenset[str] = frozenset({
     "_TREE_CAP_CONFIGURED",
 })
 
-_SKIP_EXPORTS = frozenset({"annotations", "_b", "Path", "Any", "_import_parent_sibling"})
+_SKIP_EXPORTS = frozenset({"annotations", "_b", "Path", "Any", "_import_parent_sibling", "PUBLIC_COMPAT_API"})
+
+# ARCH-08: names that are part of the ``bus`` facade's public contract but have no
+# in-tree caller. They stay exported for external consumers; tests/test_v25_arch08_dead_code.py
+# pins their behaviour so they cannot drift from the schema silently.
+PUBLIC_COMPAT_API: frozenset[str] = frozenset({
+    "worktree_register",
+    "worktree_mark_cleaned",
+    "worktree_list",
+    "claim_acquire",
+    "claim_renew",
+    "review_list",
+})
+
 _KEEP_MODULES = frozenset({"_path_utils", "_schema", "_policies", "_hub"})
 
 SYMBOL_OWNERS: dict[str, types.ModuleType] = {}

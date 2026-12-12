@@ -120,26 +120,6 @@ def _read_yaml_plugin_overrides() -> dict[str, Any]:
     return {}
 
 
-def _coerce_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
-    try:
-        if isinstance(val, bool) or val is None:
-            return default
-        parsed = int(str(val).strip()) if isinstance(val, str) else int(val)
-    except Exception:
-        return default
-    return max(lo, min(hi, parsed))
-
-
-def _coerce_float_clamped(val: Any, default: float, lo: float, hi: float) -> float:
-    try:
-        if isinstance(val, bool) or val is None:
-            return default
-        parsed = float(str(val).strip()) if isinstance(val, str) else float(val)
-    except Exception:
-        return default
-    return max(lo, min(hi, parsed))
-
-
 def _coerce_bool(val: Any, default: bool) -> bool:
     if isinstance(val, bool):
         return val

@@ -49,7 +49,11 @@ def worktree_register(
     base_sha: str = "",
     status: str = "active",
 ) -> dict[str, Any]:
-    """Register or update a worktree lifecycle row in the worktrees tracking table."""
+    """Insert a worktree lifecycle row in the worktrees tracking table.
+
+    Public ``bus`` facade API (``_bus.PUBLIC_COMPAT_API``): no in-tree caller, kept for
+    external consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     if not (scope_id and wt_path):
         raise ValueError("scope_id and wt_path are required")
     def _op() -> dict[str, Any]:
@@ -57,14 +61,18 @@ def worktree_register(
         cur = conn.execute(
             "INSERT INTO worktrees(scope_id, step_id, lane_key, wt_path, branch_name, base_sha, status, created_ts)"
             " VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            (scope_id, int(step_id) if step_id else None, str(lane_key or "")[:128], str(wt_path), str(branch_name or "")[:200], str(base_sha or "")[:128], str(status or "active")[:32], now),
+            (scope_id, int(step_id or 0), str(lane_key or "")[:128], str(wt_path), str(branch_name or "")[:200], str(base_sha or "")[:128], str(status or "active")[:32], now),
         )
         row = conn.execute("SELECT * FROM worktrees WHERE id=?", (int(cur.lastrowid or 0),)).fetchone()
         return dict(row) if row else {}
     return _b._run_immediate(conn, _op)
 
 def worktree_mark_cleaned(conn: sqlite3.Connection, scope_id: str, wt_path: str = "", *, wt_id: int = 0, status: str = "cleaned") -> int:
-    """Mark tracked worktree row(s) as cleaned/removed."""
+    """Mark tracked worktree row(s) as cleaned/removed.
+
+    Public ``bus`` facade API (``_bus.PUBLIC_COMPAT_API``): no in-tree caller, kept for
+    external consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     if not scope_id:
         return 0
     def _op() -> int:
@@ -77,7 +85,11 @@ def worktree_mark_cleaned(conn: sqlite3.Connection, scope_id: str, wt_path: str 
     return int(_b._run_immediate(conn, _op))
 
 def worktree_list(conn: sqlite3.Connection, scope_id: str, *, status: str = "") -> list[dict[str, Any]]:
-    """List worktree tracking rows for scope_id."""
+    """List worktree tracking rows for scope_id.
+
+    Public ``bus`` facade API (``_bus.PUBLIC_COMPAT_API``): no in-tree caller, kept for
+    external consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     if not scope_id:
         return []
     if status:

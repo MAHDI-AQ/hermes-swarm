@@ -492,10 +492,6 @@ def _analyze_shell(cmd: str) -> dict[str, Any]:
     }
 
 
-def _scrub_shell_for_redirects(cmd: str) -> str:
-    return _analyze_shell(cmd)["skeleton"]
-
-
 def _decode_ps_encoded_commands(cmd: str) -> list[str]:
     out: list[str] = []
     if not cmd or ("powershell" not in cmd.lower() and "pwsh" not in cmd.lower()):
@@ -1690,11 +1686,6 @@ def _shell_mutating_operands(
     if not toks:
         return [], []
     return _shell_operand_tokens(toks, prev_seg=prev_seg, depth=_depth)
-
-
-def _shell_mutating_abs_operands(seg: str) -> list[str]:
-    """Absolute path operands of a mutating shell verb in *seg* (relative operands excluded)."""
-    return _shell_mutating_operands(seg)[0]
 
 
 # Verbs that legitimately name no path (they read stdin and only write stdout when operand-free).

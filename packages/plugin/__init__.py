@@ -93,11 +93,6 @@ def _parse_skill_frontmatter(skill_path: Path) -> tuple[str, dict[str, Any]]:
     return str(fm.get("description") or "").strip(), fm
 
 
-def _register_optional_middleware(ctx: Any) -> None:
-    """No-op compatibility stub: budget/span checks live in pre_api_request, pre_tool_call, and post_tool_call (CS-2)."""
-    return None
-
-
 def _supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
     """Return only the kwargs ``fn`` can accept (``**kwargs`` means all of them).
 

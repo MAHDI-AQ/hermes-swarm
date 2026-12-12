@@ -227,9 +227,6 @@ def _db_path() -> str:
         home = str(Path.home() / ".hermes")
     return str(Path(home) / "plugin-data" / "swarm-bus" / "swarm_bus.db")
 
-def _connect() -> Any:
-    return _bus.connect(_db_path())
-
 _DEFAULT_DB_PATH_FN = _db_path
 
 def _is_explicit_db_override() -> tuple[bool, str]:

@@ -536,12 +536,21 @@ def classify_workstream(
     return tax["default_bucket"]
 
 
+# ARCH-08: public DomainPack helpers with no in-tree caller, kept for external board/UI
+# consumers and behaviour-pinned by tests/test_v25_arch08_dead_code.py.
+PUBLIC_COMPAT_API: frozenset[str] = frozenset({"workstream_labels_for_domain", "infer_workstream"})
+
+
 def workstream_labels_for_domain(
     domain_or_pack: str = "software",
     *,
     packs_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
-    """Return {workstream_id: human_label} mapping for the given DomainPack."""
+    """Return {workstream_id: human_label} mapping for the given DomainPack.
+
+    Public API (``domain_packs.PUBLIC_COMPAT_API``): no in-tree caller, kept for external
+    board/UI consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     tax = get_workstream_taxonomy(domain_or_pack, packs_dir=packs_dir)
     out = {str(b["id"]): str(b["label"]) for b in (tax.get("buckets") or ()) if isinstance(b, dict) and b.get("id")}
     def_id, def_lbl = tax.get("default_bucket") or ("general", "General")
@@ -558,7 +567,11 @@ def infer_workstream(
     explicit_tag: str = "",
     packs_dir: str | os.PathLike[str] | None = None,
 ) -> tuple[str, str]:
-    """Convenience taxonomy lookup for board/UI callers without hardcoded SWE regexes."""
+    """Convenience taxonomy lookup for board/UI callers without hardcoded SWE regexes.
+
+    Public API (``domain_packs.PUBLIC_COMPAT_API``): no in-tree caller, kept for external
+    board/UI consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
+    """
     if isinstance(step_or_name, dict):
         step_dict = dict(step_or_name)
     else:
