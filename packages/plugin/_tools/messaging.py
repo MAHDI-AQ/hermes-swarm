@@ -6,6 +6,40 @@ from typing import Any
 
 from ._ref import tools_ref as _t
 
+def _authority_error_payload(
+    exc: BaseException,
+    *,
+    scope_id: str = "",
+    message_id: int = 0,
+    step_id: int = 0,
+) -> dict[str, Any] | None:
+    """Translate an escalation authority mismatch into typed JSON (never ``internal error``).
+
+    Returns ``None`` for unrelated failures so the caller keeps its own error handling.
+    """
+    builder = getattr(exc, "payload", None)
+    payload: dict[str, Any] = {}
+    if callable(builder):
+        with contextlib.suppress(Exception):
+            built = builder()
+            if isinstance(built, dict):
+                payload = dict(built)
+    if payload.get("code") != "insufficient_authority" and not isinstance(exc, PermissionError):
+        return None
+    payload.setdefault("ok", False)
+    payload.setdefault("error", str(exc) or "insufficient authority")
+    payload.setdefault("error_code", "insufficient_authority")
+    payload.setdefault("code", "insufficient_authority")
+    payload.setdefault("retryable", False)
+    payload.setdefault("required_audience", "")
+    if scope_id and not payload.get("scope_id"):
+        payload["scope_id"] = scope_id
+    if message_id and not payload.get("message_id"):
+        payload["message_id"] = int(message_id)
+    if step_id and not payload.get("step_id"):
+        payload["step_id"] = int(step_id)
+    return payload
+
 def _retired_addressee_hint(conn: Any, scope_id: str, target_ref: str) -> str:
     """Return active same-role and live teammate suggestions when addressing a retired teammate."""
     if conn is None or not scope_id:
@@ -202,7 +236,14 @@ def _resolve_escalation_msg_impl(
     asked_sid = str(mrow["sender_session"] or "") if mrow is not None else ""
     canon_resolver = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
     resolver_actor = canon_resolver or session_id or "owner"
-    res = _t._bus.escalation_resolve_msg(conn, scope_id, raw_msg_id, resolver_actor, answer)
+    try:
+        res = _t._bus.escalation_resolve_msg(conn, scope_id, raw_msg_id, resolver_actor, answer)
+    except Exception as exc:
+        typed = _authority_error_payload(exc, scope_id=scope_id, message_id=raw_msg_id)
+        if typed is None:
+            raise
+        _t._driver.signal_board_event()
+        return json.dumps(typed)
     if isinstance(res, dict) and res.get("ok") is False:
         return json.dumps({**res, "scope_id": scope_id, "message_id": raw_msg_id})
     resolver_ids = {s for s in (canon_resolver, session_id) if s}
@@ -380,7 +421,13 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 if step_id:
                     step_before = _t._driver._step_fetch(conn, scope_id, step_id) or {}
                     esc_before = _t._driver._json_loads(step_before.get("escalation_json"), {})
-                    res = _t._bus.escalation_resolve(conn, scope_id, step_id, session_id or "owner", answer)
+                    try:
+                        res = _t._bus.escalation_resolve(conn, scope_id, step_id, session_id or "owner", answer)
+                    except Exception as exc:
+                        typed = _authority_error_payload(exc, scope_id=scope_id, step_id=step_id)
+                        if typed is None:
+                            raise
+                        return json.dumps(typed)
                     if isinstance(res, dict) and res.get("ok") is False:
                         return json.dumps({**res, "scope_id": scope_id, "step_id": step_id})
                     blocked_sid = str(esc_before.get("asked_by") or step_before.get("child_session") or "")

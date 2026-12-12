@@ -63,6 +63,78 @@ AUTHORITY_ALIASES = frozenset({"owner", "primary", "human", "lead", "coordinator
 HUMAN_LEVEL = 4
 
 
+class EscalationAuthorityError(PermissionError):
+    """Typed authority mismatch: the caller may not resolve the escalation it targeted.
+
+    A bare ``PermissionError`` surfaced at the tool layer as ``internal error: …`` and told
+    nobody who *could* answer. This subclass carries the required rung so ``hive_post`` and
+    ``hive_escalate`` can return ``insufficient_authority`` JSON instead.
+    """
+
+    code = "insufficient_authority"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        scope_id: str = "",
+        message_id: int = 0,
+        step_id: int = 0,
+        required_audience: str = "",
+        required_level: int = 0,
+        required_session: str = "",
+    ) -> None:
+        super().__init__(str(message))
+        self.scope_id = str(scope_id or "")
+        self.message_id = int(message_id or 0)
+        self.step_id = int(step_id or 0)
+        self.required_audience = str(required_audience or "")
+        self.required_level = int(required_level or 0)
+        self.required_session = str(required_session or "")
+
+    def payload(self) -> dict[str, Any]:
+        """JSON body for the tool layer: what was refused and which rung may resolve it."""
+        out: dict[str, Any] = {
+            "ok": False,
+            "error": str(self),
+            "error_code": self.code,
+            "code": self.code,
+            "retryable": False,
+            "required_audience": self.required_audience,
+            "required_level": int(self.required_level),
+        }
+        if self.scope_id:
+            out["scope_id"] = self.scope_id
+        if self.message_id:
+            out["message_id"] = int(self.message_id)
+        if self.step_id:
+            out["step_id"] = int(self.step_id)
+        if self.required_session:
+            out["required_session"] = self.required_session
+        who = self.required_audience or "the holding authority"
+        out["hint"] = (
+            f"Only {who} can resolve this ask. Escalate it one rung with "
+            f"hive_escalate(action='up') or let {who} answer it."
+        )
+        return out
+
+
+def _required_rung(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    holder: str,
+    audience: str,
+) -> tuple[str, int]:
+    """Best-effort (audience, level) of the authority that actually holds an escalation."""
+    aud = str(audience or "").strip().lower()
+    if aud in AUTHORITY_RANKS:
+        return aud, int(AUTHORITY_RANKS[aud])
+    rank = AUTHORITY_RANKS.get(sender_authority(conn, scope_id, holder), 0) if holder else 0
+    if rank <= 0:
+        return "primary", 3
+    return AUDIENCE_BY_LEVEL.get(rank, "coordinator") or "coordinator", rank
+
+
 def _canon_session(conn: sqlite3.Connection, scope_id: str, session_id: str) -> str:
     """Canonical (roster child_session) form of a live session, else the raw value."""
     sid = str(session_id or "").strip()
@@ -1045,11 +1117,25 @@ def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by
             raise ValueError(f"no open escalation on step {step_id}")
         root = _b.scope_get(conn, str(scope["root_swarm_id"])) or scope
         root_owner, holder = str(root.get("owner_session") or ""), str(esc.get("holder") or "")
+        aud = str(esc.get("audience") or "").strip().lower()
+        level = escalation_level(esc)
         if holder == _b.OWNER:
             if not by_session or by_session != root_owner:
-                raise PermissionError("escalation is held by owner: only root_scope.owner_session may resolve it")
+                req_aud, req_level = ("human", HUMAN_LEVEL) if (aud == "human" or level >= HUMAN_LEVEL) else ("primary", 3)
+                raise EscalationAuthorityError(
+                    f"escalation on step {step_id} is held by the {req_aud}: only root_scope.owner_session may resolve it",
+                    scope_id=scope_id, step_id=int(step_id),
+                    required_audience=req_aud, required_level=req_level,
+                )
         elif not by_session or by_session not in {x for x in (holder, str(scope.get("owner_session") or ""), root_owner) if x}:
-            raise PermissionError(f"escalation on step {step_id} is held by {holder!r}")
+            req_aud, req_level = _required_rung(conn, scope_id, holder, aud)
+            raise EscalationAuthorityError(
+                f"escalation on step {step_id} is held by {holder!r} ({req_aud} authority); "
+                f"{by_session!r} may not resolve it",
+                scope_id=scope_id, step_id=int(step_id),
+                required_audience=req_aud, required_level=req_level,
+                required_session=holder if holder != root_owner else "",
+            )
         now = _b._now()
         esc.update({"state": "resolved", "answer": ans[:8000], "resolved_by": by_session, "resolved_ts": now, "updated_ts": now})
         conn.execute("UPDATE steps SET escalation_json=?, status=CASE WHEN status IN ('waiting', 'blocked') THEN 'active' ELSE status END, ended_ts=CASE WHEN status IN ('waiting', 'blocked') THEN NULL ELSE ended_ts END WHERE scope_id=? AND step_id=?",
@@ -1084,9 +1170,20 @@ def escalation_resolve_msg(conn: sqlite3.Connection, scope_id: str, msg_id: int,
         holder = str(row["to_session"] or "")
         if aud == "human":
             if not by_session or by_session != root_owner:
-                raise PermissionError("human-audience escalation may only be resolved by root_scope.owner_session")
+                raise EscalationAuthorityError(
+                    f"human-audience escalation #{int(msg_id)} may only be resolved by root_scope.owner_session",
+                    scope_id=scope_id, message_id=int(msg_id),
+                    required_audience="human", required_level=HUMAN_LEVEL,
+                )
         elif not by_session or by_session not in {x for x in (holder, str(scope.get("owner_session") or ""), root_owner) if x}:
-            raise PermissionError(f"escalation #{msg_id} cannot be resolved by {by_session!r}")
+            req_aud, req_level = _required_rung(conn, scope_id, holder, aud)
+            raise EscalationAuthorityError(
+                f"escalation #{int(msg_id)} cannot be resolved by {by_session!r}: "
+                f"it is held by {holder or req_aud} ({req_aud} authority)",
+                scope_id=scope_id, message_id=int(msg_id),
+                required_audience=req_aud, required_level=req_level,
+                required_session=holder if holder != root_owner else "",
+            )
         now = _b._now()
         conn.execute("UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN ? ELSE resolved_by END WHERE scope_id=? AND id=?",
                      (now, by_session, scope_id, int(msg_id)))

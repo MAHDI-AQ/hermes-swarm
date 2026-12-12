@@ -388,6 +388,180 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             _t.logger.warning("hive_scope failed: %s", exc)
             return _t._fail(f"internal error: {exc}")
 
+def _pre_tool_hook_module() -> Any:
+    """Return the live ``_hooks.pre_tool`` module (it owns the in-process escape latch store)."""
+    pkg = _t._plugin_module()
+    for attr in ("_hooks", "hooks"):
+        facade = getattr(pkg, attr, None) if pkg is not None else None
+        pre = getattr(facade, "_pre_tool", None) if facade is not None else None
+        if pre is not None and callable(getattr(pre, "project_root_escape_latches", None)):
+            return pre
+    import sys as _sys
+
+    for name, mod in list(_sys.modules.items()):
+        if mod is not None and name.endswith("pre_tool") and callable(getattr(mod, "project_root_escape_latches", None)):
+            return mod
+    return None
+
+
+def _ack_root_changes_audit(
+    conn: Any, scope_id: str, actor: str, role: str, decision: str, reason: str,
+) -> None:
+    """Record the acknowledgement attempt on the hash-chained audit trail (fail-open)."""
+    with contextlib.suppress(Exception):
+        _t._bus.audit_append(
+            conn,
+            scope_id,
+            actor_session=str(actor or "")[:128],
+            role=str(role or "worker")[:64],
+            event_type="scope.ack_root_changes",
+            tool_name="hive_scope",
+            decision=str(decision or "allow"),
+            reason=str(reason or "")[:400],
+            ts=time.time(),
+        )
+
+
+def _scope_action_ack_root_changes(
+    tctx: Any, action: str, scope_id: str, *, session_id: str = "", **kwargs: Any,
+) -> str:
+    """Clear a lane's ``project_root_escape`` latch by explicit owner/@coordinator acknowledgement.
+
+    The pre-tool gate no longer clears a latch on any hive_* call, so this is the only path out
+    of a latched lane. It is deliberately narrow: owner/@coordinator only, one named lane at a
+    time, inside this scope's roster, and every call is audited.
+    """
+    conn, args = tctx.conn, tctx.args
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+    is_priv, caller_member = (
+        _t._is_task_owner_or_coord(conn, scope_id, scope, canon_caller) if canon_caller else (False, None)
+    )
+    caller_role = str((caller_member or {}).get("role_profile") or ("primary" if is_priv else "worker"))
+    if not is_priv:
+        _ack_root_changes_audit(
+            conn, scope_id, canon_caller or session_id, caller_role, "deny",
+            "ack_root_changes refused: caller is neither the swarm owner nor @coordinator",
+        )
+        return _t._fail(
+            "Only the swarm owner or @coordinator may acknowledge a project_root_escape latch; a lane "
+            "cannot clear its own latch. Escalate with hive_post(to='@coordinator', message=..., decision=True) "
+            "so the integration path can land the work.",
+            error_code="unauthorized", scope_id=scope_id,
+        )
+
+    raw_targets = _t._str_list(args.get("targets"))
+    for key in ("target", "lane"):
+        one = _t._text(args.get(key), key, limit=128).strip()
+        if one:
+            raw_targets.append(one)
+    if not raw_targets:
+        return _t._fail(
+            "targets is required: name the latched lane(s) to acknowledge, e.g. targets=['coder-1']",
+            scope_id=scope_id,
+        )
+
+    # Resolve every named lane strictly inside THIS scope's roster; a target never reaches
+    # another swarm or an arbitrary session id.
+    lanes: dict[str, str] = {}
+    session_to_lane: dict[str, str] = {}
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    owner_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
+    owner_ids = {
+        str((owner_scope or {}).get("owner_session") or "").strip(),
+        str(scope.get("owner_session") or "").strip(),
+    }
+    owner_ids.discard("")
+    for r in conn.execute("SELECT role_name, child_session FROM roster WHERE scope_id = ?", (scope_id,)).fetchall():
+        rn = str(r["role_name"] or "").strip()
+        cs = str(r["child_session"] or "").strip()
+        if rn:
+            lanes[rn.lstrip("@").lower()] = cs or rn
+        if cs:
+            session_to_lane[cs] = rn or cs
+            lanes.setdefault(cs.lower(), cs)
+    for oid in sorted(owner_ids):
+        lanes[oid.lower()] = oid
+    for alias in ("owner", "primary", "self"):
+        if scope.get("owner_session"):
+            lanes.setdefault(alias, str(scope.get("owner_session")))
+
+    wanted: dict[str, str] = {}
+    unknown: list[str] = []
+    for raw_t in raw_targets:
+        key = str(raw_t or "").strip().lstrip("@").lower()
+        if not key:
+            continue
+        sid = lanes.get(key)
+        if not sid:
+            unknown.append(str(raw_t))
+            continue
+        wanted[sid] = key
+    if not wanted:
+        return _t._fail(
+            f"no lane in scope {scope_id!r} matches targets {sorted(unknown)}; use a roster role name "
+            "or the lane session id",
+            error_code="not_found", scope_id=scope_id,
+        )
+
+    pre_mod = _pre_tool_hook_module()
+    latches_fn = getattr(pre_mod, "project_root_escape_latches", None)
+    ack_fn = getattr(pre_mod, "acknowledge_root_escape", None)
+    if not callable(latches_fn) or not callable(ack_fn):
+        return _t._fail(
+            "project_root_escape latch store is unavailable in this process", error_code="unsupported",
+            scope_id=scope_id,
+        )
+    latches = latches_fn() or {}
+    clear_ids: list[str] = []
+    for latch_sid in list(latches):
+        canon_latch = _t._canonical_session(conn, scope_id, latch_sid) if latch_sid else latch_sid
+        if latch_sid in wanted or canon_latch in wanted:
+            clear_ids.append(latch_sid)
+    cleared_sids = ack_fn(clear_ids) if clear_ids else []
+    cleared: list[dict[str, str]] = []
+    for sid in cleared_sids:
+        label = (
+            wanted.get(sid)
+            or wanted.get(_t._canonical_session(conn, scope_id, sid))
+            or session_to_lane.get(sid)
+            or str(sid)
+        )
+        cleared.append({"lane": str(label), "session_id": str(sid)})
+    cleared_set = set(cleared_sids)
+    not_latched = [lbl for sid, lbl in wanted.items() if sid not in cleared_set and sid not in clear_ids]
+
+    note = _t._text(args.get("reason") or args.get("summary"), "reason", limit=1000).strip()
+    _ack_root_changes_audit(
+        conn, scope_id, canon_caller, caller_role, "allow",
+        f"ack_root_changes targets={sorted(wanted.values())} cleared={sorted(cleared_set)}"
+        + (f" reason={note}" if note else ""),
+    )
+    with contextlib.suppress(Exception):
+        _t._bus._publish_scope_event(
+            conn, "scope.ack_root_changes", scope_id=scope_id, session_id=str(canon_caller or ""),
+            payload={
+                "cleared": [c["session_id"] for c in cleared],
+                "targets": sorted(wanted.values()),
+                "unknown_targets": unknown,
+            },
+        )
+    with contextlib.suppress(Exception):
+        _t._driver.signal_board_event()
+    return _t._ok(
+        action="ack_root_changes",
+        scope_id=scope_id,
+        cleared=cleared,
+        count=len(cleared),
+        not_latched=not_latched,
+        unknown_targets=unknown,
+        next=(
+            "Mutations are unblocked for the acknowledged lane(s). Land their work through the "
+            "integration path; do not widen the ack to other lanes."
+        ),
+    )
+
+
 def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args, conn, db_file, ctx = tctx.args, tctx.conn, tctx.db_file, tctx.ctx
     if action == "open":
@@ -1012,10 +1186,15 @@ def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_
                     payload["next_action"] = str(cp_sum.get("next_action") or "hive_scope(action='campaign_next_epoch')")
         return _t._ok(**payload)
 
+    if action == "ack_root_changes":
+        return _scope_action_ack_root_changes(tctx, action, scope_id, session_id=session_id, **kwargs)
+
     if action == "close":
         return _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
 
     if action == "reopen":
         return _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
 
-    return _t._fail("action must be one of: open, status, suspend, resume, retire, cancel, close, reopen")
+    return _t._fail(
+        "action must be one of: open, status, suspend, resume, retire, cancel, close, reopen, ack_root_changes"
+    )

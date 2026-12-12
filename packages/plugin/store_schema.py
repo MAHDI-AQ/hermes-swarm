@@ -7,6 +7,7 @@ import random
 import sqlite3
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -328,11 +329,17 @@ def _strip_claim_trailing_wildcards(raw: str) -> str:
 
 
 def normalize_claim_item(item: str) -> str:
-    """Canonicalize a claim path/glob so dir, dir/, dir/*, and dir/** produce identical keys."""
+    """Canonicalize a claim path/glob so dir, dir/, dir/*, and dir/** produce identical keys.
+
+    Canonical Unicode (NFC) is applied so an NFD spelling typed on macOS and an NFC
+    spelling captured elsewhere compare equal.  Casing is deliberately *preserved* here:
+    the stored claim row keeps the holder's display spelling, and case folding happens
+    only in the comparison keys (``path_utils.path_compare_key``).
+    """
     cleaned = _strip_claim_trailing_wildcards(item)
     if not cleaned:
         return ""
-    return os.path.normcase(os.path.normpath(cleaned))
+    return os.path.normcase(os.path.normpath(unicodedata.normalize("NFC", cleaned)))
 
 
 def _cols(conn: sqlite3.Connection, table: str) -> set[str]:

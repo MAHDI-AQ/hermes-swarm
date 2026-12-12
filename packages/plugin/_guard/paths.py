@@ -191,6 +191,17 @@ _HYDRATED_NODE_PKG_INSTALL_RE = re.compile(
 )
 
 
+def _fold(raw: str) -> str:
+    """NFC + casefold a path string for comparison (APFS/NFC-safe, Windows-equivalent)."""
+    fn = getattr(_path_utils, "fold_path_case", None)
+    if callable(fn):
+        try:
+            return str(fn(raw))
+        except Exception:
+            pass
+    return str(raw or "").casefold()
+
+
 def _hermes_home_dir() -> Path:
     return _path_utils.hermes_home()
 
@@ -303,11 +314,11 @@ def _norm_path_for_prefix(raw: str, *, hermes_home: Path | None = None) -> tuple
     variants: list[str] = []
     for cand in (cleaned, expanded):
         if cand:
-            variants.append(cand.replace("\\", "/").lower().rstrip("/"))
+            variants.append(_fold(cand.replace("\\", "/")).rstrip("/"))
     if expanded:
         try:
             for rv in _realpath_variants(Path(expanded)):
-                variants.append(str(rv).replace("\\", "/").lower().rstrip("/"))
+                variants.append(_fold(str(rv).replace("\\", "/")).rstrip("/"))
         except Exception:
             pass
     return tuple(dict.fromkeys(v for v in variants if v))
@@ -317,16 +328,16 @@ def _installed_hermes_protected_roots(rel_subpaths: tuple[str, ...]) -> tuple[st
     roots: list[str] = []
     hh = _hermes_home_dir()
     bases = [hh, Path.home() / ".hermes"]
-    pkg_norms = {str(v).replace("\\", "/").lower().rstrip("/") for v in _realpath_variants(_PLUGIN_PKG_ROOT)}
+    pkg_norms = {_fold(str(v).replace("\\", "/")).rstrip("/") for v in _realpath_variants(_PLUGIN_PKG_ROOT)}
     for base in bases:
         for rel in rel_subpaths:
             sub = base / rel
-            raw_norm = str(sub).replace("\\", "/").lower().rstrip("/")
+            raw_norm = _fold(str(sub).replace("\\", "/")).rstrip("/")
             if raw_norm:
                 roots.append(raw_norm)
             try:
                 for rv in _realpath_variants(sub):
-                    rn = str(rv).replace("\\", "/").lower().rstrip("/")
+                    rn = _fold(str(rv).replace("\\", "/")).rstrip("/")
                     if not rn:
                         continue
                     if any(_is_same_or_subpath(rn, pn) for pn in pkg_norms):
@@ -424,8 +435,8 @@ def _norm_posix(path: str, cwd: str = "") -> str:
 
 
 def _matches_pattern(target: str, pattern: str, cwd: str = "") -> bool:
-    t = _norm_posix(target, cwd).lower()
-    p = _norm_posix(pattern, cwd).lower()
+    t = _fold(_norm_posix(target, cwd))
+    p = _fold(_norm_posix(pattern, cwd))
     if not t or not p:
         return False
     if any(ch in p for ch in "*?["):
@@ -532,9 +543,9 @@ def _matches_allowed_target(
             if _matches_pattern(raw_t, abs_p, ""):
                 return True
     if not project_root and not t_cwd and is_abs_target and not is_abs_pat:
-        p_norm = _norm_posix(raw_p, "").lower().rstrip("/")
+        p_norm = _fold(_norm_posix(raw_p, "")).rstrip("/")
         if p_norm and p_norm not in (".", "..") and ".." not in p_norm.split("/"):
-            t_norm = _norm_posix(raw_t, "").lower()
+            t_norm = _fold(_norm_posix(raw_t, ""))
             if any(ch in p_norm for ch in "*?["):
                 if "/" in p_norm and fnmatch.fnmatch(t_norm, f"*/{p_norm}"):
                     return True

@@ -10,7 +10,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1885,8 +1885,11 @@ def _note_project_root_escape(session_id: str, detail: Mapping[str, Any]) -> Non
     sid = str(session_id or "").strip()
     if not sid:
         return
+    rec = dict(detail)
+    # The lane id is the ack target the owner/coordinator must name to clear exactly this latch.
+    rec.setdefault("lane", sid)
     with _GIT_INTEGRITY_LOCK:
-        _GIT_INTEGRITY_ESCAPES[sid] = {"ts": time.monotonic(), "detail": dict(detail)}
+        _GIT_INTEGRITY_ESCAPES[sid] = {"ts": time.monotonic(), "detail": rec}
 
 
 def _project_root_escape_for(session_id: str) -> dict[str, Any] | None:
@@ -1903,11 +1906,40 @@ def _project_root_escape_for(session_id: str) -> dict[str, Any] | None:
 
 
 def _clear_project_root_escape(session_id: str) -> None:
-    sid = str(session_id or "").strip()
-    if not sid:
-        return
+    """Single pop path for a latch (kept narrow so nothing clears on the side)."""
+    acknowledge_root_escape([session_id])
+
+
+def project_root_escape_latches() -> dict[str, dict[str, Any]]:
+    """Snapshot the live ``project_root_escape`` latches: ``{session_id: detail}``.
+
+    Expired entries are pruned first so a caller never acknowledges a dead latch. Read-only:
+    the caller decides which lanes are in scope and then clears them by name.
+    """
+    now = time.monotonic()
     with _GIT_INTEGRITY_LOCK:
-        _GIT_INTEGRITY_ESCAPES.pop(sid, None)
+        for k in [
+            k for k, v in _GIT_INTEGRITY_ESCAPES.items()
+            if now - float(v.get("ts") or 0.0) > _GIT_INTEGRITY_ESCAPE_TTL_S
+        ]:
+            _GIT_INTEGRITY_ESCAPES.pop(k, None)
+        return {k: dict(v.get("detail") or {}) for k, v in _GIT_INTEGRITY_ESCAPES.items()}
+
+
+def acknowledge_root_escape(session_ids: Iterable[str]) -> list[str]:
+    """Clear the latch for exactly these session ids; return the ids actually cleared.
+
+    This is the only clear path other than TTL expiry. Hive tool calls — including
+    read-only ones such as ``hive_inbox`` — never clear a latch on their own, otherwise a
+    lane could launder an escape by making one cheap swarm call and mutate again.
+    """
+    out: list[str] = []
+    with _GIT_INTEGRITY_LOCK:
+        for raw in session_ids or ():
+            sid = str(raw or "").strip()
+            if sid and _GIT_INTEGRITY_ESCAPES.pop(sid, None) is not None:
+                out.append(sid)
+    return out
 
 
 def _project_root_escape_message(detail: Mapping[str, Any]) -> str:
@@ -1917,11 +1949,19 @@ def _project_root_escape_message(detail: Mapping[str, Any]) -> str:
     head = ""
     if detail.get("head_changed"):
         head = f" HEAD {str(detail.get('head_before') or '?')[:12]} -> {str(detail.get('head_after') or '?')[:12]}."
+    lane = str(detail.get("lane") or "").strip()
+    ack_cmd = (
+        f"hive_scope(action='ack_root_changes', targets=['{lane}'])"
+        if lane
+        else "hive_scope(action='ack_root_changes', targets=['<your lane>'])"
+    )
     return (
         f"[swarm] {_PROJECT_ROOT_ESCAPE_REASON}: the project root {root!r} changed outside your claimed "
-        f"paths after your last tool call{changed}.{head} Mutating tools are blocked until you escalate — "
-        "call hive_post(to='@coordinator', message=..., decision=True) and let the integration path land "
-        "your work; a lane never writes the project root directly."
+        f"paths after your last tool call{changed}.{head} Mutating tools are blocked until this lane is "
+        "acknowledged — escalate with hive_post(to='@coordinator', message=..., decision=True) and let the "
+        "integration path land your work; a lane never writes the project root directly. Your swarm owner "
+        f"or @coordinator clears exactly this latch with: {ack_cmd}. Read-only hive_* calls (hive_inbox) "
+        "do not clear it."
     )
 
 
@@ -2512,9 +2552,10 @@ def _on_pre_tool_call(
             )
 
         if all(wn.startswith("hive_") for wn, _ in wrapped_calls):
-            # Escalating/landing through the swarm tools is the remediation path for a
-            # project_root_escape latch; it must never itself be blocked.
-            _clear_project_root_escape(session_id)
+            # hive_* must stay callable while a lane is latched (escalation, inbox, status), but a
+            # swarm call never clears the latch by itself: a read-only hive_inbox would otherwise
+            # launder an escape and let the next mutation snapshot the escaped root.
+            # Only hive_scope(action='ack_root_changes') clears it, for the owner/@coordinator.
             return _allow_or_modify()
 
         if tool_name == "tool_call" and eff_tool == "tool_call" and len(wrapped_calls) == 1:

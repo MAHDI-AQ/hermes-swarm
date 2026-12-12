@@ -63,6 +63,7 @@ from .work_packet import (
 from .worktrees_git import _remove_single_worktree, provision_worker_worktree
 from .cancel_steer import _ensure_watchdog_started
 from .child_turn import _submit_persistent_child_turn
+from . import proc_tree as _proc_tree
 
 
 def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: Any) -> dict:
@@ -287,6 +288,16 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if ctx is not None and scratch_dir:
         with contextlib.suppress(Exception):
             os.makedirs(scratch_dir, exist_ok=True)
+    # OS-05b: remember the lane's scratch dir so a stop/retire/cancel sweep can also match a
+    # process by where it works (a browser re-exec'd with a cleaned environment still shows
+    # its lane's scratch path in cmdline/cwd), not only by the inherited lane marker.
+    if scratch_dir:
+        with contextlib.suppress(Exception):
+            _proc_tree.register_lane_scratch(
+                scope_id,
+                str(step.get("child_session") or prev_cs or ""),
+                scratch_dir,
+            )
     if lane_key and packet.get("lane_key") != lane_key:
         pkt_updates["lane_key"] = lane_key
         packet["lane_key"] = lane_key

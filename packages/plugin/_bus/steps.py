@@ -630,6 +630,57 @@ def _has_coordinator_ancestor(conn: sqlite3.Connection, scope_id: str, scope: di
         walk_pid = psc.get("parent_scope_id")
     return False
 
+def _frozen_step_belongs_to_coordinator(conn: sqlite3.Connection, scope_id: str, child_session: str) -> bool:
+    """True when the frozen step is the lead/coordinator's own work (its ask goes to the Primary)."""
+    sid = str(child_session or "").strip()
+    if not sid:
+        return False
+    row = conn.execute(
+        "SELECT role_profile FROM roster WHERE scope_id=? AND child_session=? AND state!='retired' LIMIT 1",
+        (scope_id, sid),
+    ).fetchone()
+    if row is None:
+        return False
+    return str(row["role_profile"] or "").strip().lower() in ("coordinator", "lead")
+
+
+def _live_scope_coordinator(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    exclude: tuple[str, ...] = (),
+    owners: tuple[str, ...] = (),
+) -> tuple[str, str]:
+    """Return ``(session, audience)`` of a live lead/coordinator in ``scope_id``, else ``("", "")``.
+
+    A root scope has no ``parent_scope_id``, so the parent lookup in the freeze path finds
+    nobody even though P5 keeps ``@coordinator`` and its workers *in the root scope*. Routing
+    such a freeze to the Primary strands it (Primary is asleep and cannot be woken into a
+    worker's decision); the coordinator present in the scope is the rank-2 authority that can
+    answer, so it must receive the ask.
+    """
+    if not scope_id:
+        return "", ""
+    excl = {str(x).strip() for x in exclude if str(x or "").strip()}
+    own = {str(x).strip() for x in owners if str(x or "").strip()}
+    rows = conn.execute(
+        "SELECT child_session, role_profile, state FROM roster "
+        "WHERE scope_id=? AND state NOT IN ('retired','dormant') "
+        "AND lower(COALESCE(role_profile,'')) IN ('coordinator','lead') "
+        "ORDER BY (state IN ('active','waiting')) DESC, "
+        "CASE lower(COALESCE(role_profile,'')) WHEN 'coordinator' THEN 0 ELSE 1 END, "
+        "started_ts DESC, rowid DESC LIMIT 8",
+        (scope_id,),
+    ).fetchall()
+    for row in rows:
+        sid = str(row["child_session"] or "").strip()
+        if not sid or sid in excl or sid in own:
+            continue
+        prof = str(row["role_profile"] or "").strip().lower()
+        return sid, ("coordinator" if prof == "coordinator" else "lead")
+    return "", ""
+
+
 def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, reason: str = "") -> dict[str, Any]:
     """Retry if attempt < max_attempts; otherwise 2-Fail Freeze (waiting + internal escalation)."""
     scope = _b.scope_get(conn, scope_id)
@@ -658,12 +709,31 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
             if parent and parent.get("owner_session"):
                 holder = str(parent["owner_session"])
         has_coord_anc = _has_coordinator_ancestor(conn, scope_id, scope)
-        if scope.get("parent_scope_id") or (int(scope.get("depth") or 0) >= 2 and (has_coord_anc or (holder and holder not in (_b.OWNER, root_owner)))):
+        depth = int(scope.get("depth") or 0)
+        frozen_by = str(step.get("child_session") or "")
+        if scope.get("parent_scope_id") or (depth >= 2 and (has_coord_anc or (holder and holder not in (_b.OWNER, root_owner)))):
             aud = "coordinator"
-        elif holder in (_b.OWNER, root_owner):
+        elif holder not in (_b.OWNER, root_owner):
+            # A scope-owner coordinator/lead already holds the ask; nothing to reroute.
+            aud = "coordinator"
+        elif _frozen_step_belongs_to_coordinator(conn, scope_id, frozen_by):
+            # The coordinator's own step froze: one rung up is the Primary.
             aud = "primary"
         else:
-            aud = "coordinator"
+            coord_sid, coord_aud = _live_scope_coordinator(
+                conn,
+                scope_id,
+                exclude=(frozen_by,),
+                owners=(root_owner, str(scope.get("owner_session") or "")),
+            )
+            if coord_sid:
+                # Root-scope P5 shape: @coordinator and its workers share the root, so the
+                # freeze belongs to the live coordinator (rank 2). The Primary only receives
+                # it when the frozen step *is* the coordinator or no coordinator is left.
+                holder, aud = coord_sid, (coord_aud or "coordinator")
+            else:
+                aud = "primary"
+        aud_level = {"lead": 1, "coordinator": 2, "primary": 3, "human": int(getattr(_b, "HUMAN_LEVEL", 4))}.get(aud, 0)
         now = _b._now()
         msg_id, bseq = 0, 0
         try:
@@ -681,7 +751,7 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
         except Exception as exc:
             _log.debug("step_retry_or_freeze post_msg skipped: %s", exc)
         esc: dict[str, Any] = {
-            "state": "open", "frozen": True, "holder": holder, "audience": aud,
+            "state": "open", "frozen": True, "holder": holder, "audience": aud, "level": aud_level,
             "asked_by": step.get("child_session") or scope.get("owner_session") or "",
             "question": f"Step {step.get('name') or step_id} frozen after {attempt}/{max_att} attempts: {reason}"[:4000],
             "tried": reason[:4000], "created_ts": now, "updated_ts": now,
@@ -689,7 +759,7 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
         if msg_id > 0:
             esc.update({"msg_id": msg_id, "board_seq": bseq})
         conn.execute("UPDATE steps SET status='waiting', escalation_json=? WHERE scope_id=? AND step_id=?", (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)))
-        out = {"ok": True, "action": "freeze", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": "waiting", "holder": holder, "audience": aud, "reason": reason, "escalated": True}
+        out = {"ok": True, "action": "freeze", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": "waiting", "holder": holder, "audience": aud, "level": aud_level, "reason": reason, "escalated": True}
         if msg_id > 0:
             out.update({"message_id": msg_id, "board_seq": bseq})
         return out

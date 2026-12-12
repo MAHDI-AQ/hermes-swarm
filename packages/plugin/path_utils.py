@@ -11,6 +11,8 @@ import re
 import stat
 import sys
 import tempfile
+import threading
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,16 @@ _POSIX_SYSTEM_PREFIXES = (
     "/system/",
 )
 _READONLY_DEP_DIRS = frozenset({".venv", "node_modules"})
+
+# OS-02: case sensitivity belongs to the volume, not the interpreter. Verdicts are cached per
+# directory (two os.stat calls once per volume) and can be forced by tests/CI fixtures.
+_CASE_PROBE_CACHE: dict[str, bool] = {}
+_CASE_PROBE_CACHE_MAX = 512
+_CASE_PROBE_LOCK = threading.Lock()
+_CASE_PROBE_OVERRIDE: bool | None = None
+# Platform the probe runs for; equal to ``os.name`` in production. Tests patch it to exercise
+# the POSIX probe on a Windows dev box without making ``pathlib`` build PosixPath objects.
+_CASE_PROBE_PLATFORM = os.name
 
 
 def hermes_home() -> Path:
@@ -124,13 +136,164 @@ def norm_abs_path(p: str | os.PathLike[str], *, resolve_symlinks: bool = False) 
     return Path(os.path.abspath(expanded))
 
 
+def _toggle_ascii_case(name: str) -> str:
+    """Return *name* with its ASCII letter case swapped, or ``""`` when nothing can be toggled."""
+    if not name:
+        return ""
+    swapped = "".join(ch.swapcase() if ("a" <= ch <= "z" or "A" <= ch <= "Z") else ch for ch in name)
+    return swapped if swapped != name else ""
+
+
+def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
+    """True when two ``os.stat`` results name the same inode (0/0 inode means "unknown")."""
+    try:
+        ino_a, ino_b = int(getattr(a, "st_ino", 0) or 0), int(getattr(b, "st_ino", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if not ino_a or not ino_b:
+        return False
+    return int(getattr(a, "st_dev", 0) or 0) == int(getattr(b, "st_dev", 0) or 0) and ino_a == ino_b
+
+
+def _stat_for_probe(p: str | os.PathLike[str]) -> os.stat_result:
+    """Indirection over ``os.stat`` so a test can simulate a volume without touching ``os``."""
+    return os.stat(p)
+
+
+def _probe_case_insensitive(directory: str | os.PathLike[str]) -> bool | None:
+    """Decide case sensitivity by stat-ing a case-toggled spelling of an existing ancestor.
+
+    No file is created and nothing is written: the probe compares ``st_dev``/``st_ino`` of
+    the real path with the same path whose deepest ASCII-lettered component has its case
+    swapped.  Same inode means the volume folds case (APFS/HFS+ default, NTFS, ExFAT);
+    ``FileNotFoundError`` for the toggled spelling means it does not (ext4, case-sensitive
+    APFS).  ``None`` means the probe could not decide on this host.
+    """
+    try:
+        base = norm_abs_path(directory)
+    except Exception:
+        return None
+    cur = base
+    real_stat: os.stat_result | None = None
+    while True:
+        try:
+            real_stat = _stat_for_probe(cur)
+            break
+        except FileNotFoundError:
+            parent = cur.parent
+            if parent == cur:
+                return None
+            cur = parent
+        except OSError:
+            return None
+    if real_stat is None:
+        return None
+    parts = cur.parts
+    for idx in range(len(parts) - 1, 0, -1):
+        toggled = _toggle_ascii_case(parts[idx])
+        if not toggled:
+            continue
+        try:
+            alt_stat = _stat_for_probe(Path(*parts[:idx] + (toggled,) + parts[idx + 1 :]))
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        return _same_inode(real_stat, alt_stat)
+    return None
+
+
+def _probe_cache_key(raw: str) -> str:
+    """Return the stable cache key for a probed root without resolving symlinks."""
+    cleaned = from_msys_drive_path(strip_win32_verbatim_prefix(str(raw or "").strip()))
+    expanded = os.path.expanduser(cleaned) if cleaned else cleaned
+    return os.path.normpath(os.path.abspath(expanded)) if expanded else ""
+
+
+def is_case_insensitive_dir(root: str | os.PathLike[str] | None = None) -> bool:
+    """Return True when *root*'s filesystem treats differently-cased spellings as one file.
+
+    Cached per directory: the probe costs a couple of ``os.stat`` calls the first time a
+    directory is seen and nothing afterwards.  Windows short-circuits to True to mirror
+    ``os.path.normcase``.  An undecidable probe answers False (case-sensitive), which is the
+    historical behaviour.
+    """
+    override = _CASE_PROBE_OVERRIDE
+    if override is not None:
+        return bool(override)
+    if _CASE_PROBE_PLATFORM == "nt":
+        return True
+    raw = str(root or "").strip()
+    if not raw:
+        try:
+            raw = os.getcwd()
+        except OSError:
+            return False
+    try:
+        key = _probe_cache_key(raw)
+    except (OSError, ValueError):
+        return False
+    if not key:
+        return False
+    with _CASE_PROBE_LOCK:
+        cached = _CASE_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    verdict = _probe_case_insensitive(key)
+    result = bool(verdict)
+    with _CASE_PROBE_LOCK:
+        if len(_CASE_PROBE_CACHE) >= _CASE_PROBE_CACHE_MAX:
+            _CASE_PROBE_CACHE.clear()
+        _CASE_PROBE_CACHE[key] = result
+    return result
+
+
+def clear_case_insensitivity_cache() -> None:
+    """Drop every cached case-sensitivity verdict (tests and volume remounts)."""
+    with _CASE_PROBE_LOCK:
+        _CASE_PROBE_CACHE.clear()
+
+
+def set_case_insensitivity_override(value: bool | None) -> None:
+    """Force the case-sensitivity verdict (``None`` restores probing); for tests and CI fixtures."""
+    global _CASE_PROBE_OVERRIDE
+    _CASE_PROBE_LOCK.acquire()
+    try:
+        _CASE_PROBE_OVERRIDE = None if value is None else bool(value)
+    finally:
+        _CASE_PROBE_LOCK.release()
+
+
+def fold_path_case(text: str) -> str:
+    """Return *text* in NFC with Unicode case folding applied (APFS/NFC-safe comparison form)."""
+    return unicodedata.normalize("NFC", str(text or "")).casefold()
+
+
+def path_compare_key(
+    raw: str | os.PathLike[str],
+    *,
+    root: str | os.PathLike[str] | None = None,
+    fold: bool | None = None,
+) -> str:
+    """Return a comparison key for *raw*: always NFC, casefolded when the filesystem folds case.
+
+    ``fold=None`` probes *root* (or *raw*'s own directory) through :func:`is_case_insensitive_dir`;
+    pass an explicit ``True``/``False`` when the caller already knows.  Display casing is never
+    lost because only the key is folded, never the stored string.
+    """
+    text = unicodedata.normalize("NFC", str(raw or ""))
+    if fold is None:
+        fold = True if _CASE_PROBE_PLATFORM == "nt" else is_case_insensitive_dir(root if root is not None else text)
+    return text.casefold() if fold else text
+
+
 def norm_case_key(p: str | os.PathLike[str], *, resolve_symlinks: bool = False) -> str:
     """Return a canonical case-normalized forward-slash string key for path comparisons."""
     ap = norm_abs_path(p, resolve_symlinks=resolve_symlinks)
     norm = os.path.normcase(str(ap)).replace("\\", "/")
     if len(norm) > 1 and not (len(norm) == 3 and norm[1:3] == ":/"):
         norm = norm.rstrip("/")
-    return norm
+    return fold_path_case(norm) if is_case_insensitive_dir(ap) else norm
 
 
 def is_within_root(path: str | os.PathLike[str], root: str | os.PathLike[str], *, resolve_symlinks: bool = False) -> bool:
@@ -140,11 +303,16 @@ def is_within_root(path: str | os.PathLike[str], root: str | os.PathLike[str], *
     if not raw_p.strip() or not raw_r.strip() or "\x00" in raw_p or "\x00" in raw_r:
         return False
     try:
-        t_norm = os.path.normcase(str(norm_abs_path(path, resolve_symlinks=resolve_symlinks)))
-        r_norm = os.path.normcase(str(norm_abs_path(root, resolve_symlinks=resolve_symlinks)))
-        return os.path.commonpath([t_norm, r_norm]) == r_norm
+        k_path = norm_case_key(path, resolve_symlinks=resolve_symlinks)
+        k_root = norm_case_key(root, resolve_symlinks=resolve_symlinks)
     except (ValueError, TypeError, OSError):
         return False
+    if not k_path or not k_root:
+        return False
+    if k_path == k_root:
+        return True
+    root_prefix = k_root if k_root.endswith("/") else k_root + "/"
+    return k_path.startswith(root_prefix)
 
 
 def is_symlink_or_reparse(p: str | os.PathLike[str]) -> bool:
@@ -170,7 +338,7 @@ def is_symlink_or_reparse(p: str | os.PathLike[str]) -> bool:
 def _is_dangerous_symlink_target(resolved: Path) -> bool:
     """Reject exempted dep junctions that point to system directories or HERMES_HOME internals."""
     try:
-        norm = str(resolved).replace("\\", "/").lower().rstrip("/") + "/"
+        norm = fold_path_case(str(resolved).replace("\\", "/").rstrip("/")) + "/"
         if any(norm.startswith(sp) for sp in _POSIX_SYSTEM_PREFIXES):
             return True
         if any(norm.startswith(wp) for wp in _WIN_SYSTEM_PREFIXES):
