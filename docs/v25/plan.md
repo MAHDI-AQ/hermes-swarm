@@ -467,8 +467,8 @@ deletion; a question that failed once stays forever.
 that this sprint can finish without anyone designing it mid-gate:
 
 - **[`docs/ROADMAP.md`](../ROADMAP.md)** — the durable horizon index: `v25.0.0` (current, gate-red),
-  `v25.1`, `v25.2`, `v26.0`, and SwarmBench. Its one rule is that **no v26 code exists before the
-  `v25.0.0` tag**, so everything in §10 above still lands first.
+  `v25.1`, `v25.2`, `v26.0`, v27 discovery, and SwarmBench. Its one rule is that **no v26 code exists
+  before the `v25.0.0` tag**, so everything in §10 above still lands first.
 - **[`docs/v26/AUTONOMIC-SWARM-PLAN.md`](../v26/AUTONOMIC-SWARM-PLAN.md)** — the full plan for the
   waves after this one: invisible plumbing, cross-session memory and host resilience, elastic
   auto-sizing with reversible landing, and the SwarmBench end-to-end suite. It carries the same hard
@@ -476,6 +476,9 @@ that this sprint can finish without anyone designing it mid-gate:
   package, additive schema migrations, no module over 1,100 lines — plus the quantitative targets each
   wave must move.
 - **[`docs/v26/README.md`](../v26/README.md)** — short index into the above.
+- **[`docs/v27-discovery/README.md`](../v27-discovery/README.md)** — the read-only 120-question
+  discovery that begins only after `v26.0` is closed; its reports and scorecard feed the external
+  consultant's v27 master plan.
 
 Nothing in those documents changes this sprint's scope or gate. If a v26 idea would simplify a v25 fix,
 record it there and fix v25 on its own terms; do not pre-build it behind a flag.

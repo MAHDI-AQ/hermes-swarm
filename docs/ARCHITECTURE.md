@@ -24,7 +24,7 @@
 
 ### 2.1 Current inventory at `cf2d47e` (authoritative)
 
-**Runtime baseline:** `85,876` L of backend Python across `133` modules, `23,748` L of Desktop ES source across `23` modules (`plugin.js` is the same `23,748` L bundled), `3,692` L of packaging scripts across `7` files, and `44,434` L across `83` pytest files (`78` `test_*.py` modules) plus `3` Node/Playwright harnesses (`surface.test.mjs` `2,472`, `browser_verify.mjs` `4,733`, `live_e2e.mjs` `895`). Counts are `git archive cf2d47e` measurements, not working-tree estimates.
+**Runtime baseline:** `85,876` L of backend Python across `133` modules, `23,748` L of Desktop ES source across `23` modules (`plugin.js` is the same `23,748` L bundled), `3,692` L of packaging scripts across `7` files, and `44,434` L across `83` pytest files (`78` `test_*.py` modules) plus `3` Node/Playwright harnesses (`surface.test.mjs` `2,472`, `browser_verify.mjs` `4,733`, `live_e2e.mjs` `895`). Counts are `git archive cf2d47e` measurements, not working-tree estimates (test counts name their own run SHA in the table below).
 
 > **Measured LOC trade-off:** the v23 monoliths totalled `57,488` L. Wave 3 cut the largest module from `9,103` L to `1,816` L and removed the import cycles, but facades, re-export tables, and module scaffolding added **+10,267 L net (+17.9%)**. The consultation's `-8,500` LOC projection was **not** met; coupling and blast radius fell, raw LOC did not. Recorded as a deliberate, measured trade-off rather than claimed as a reduction.
 >
@@ -54,14 +54,14 @@
 | `event_hub.py` | 1,816 L monolith | 25 L facade + `_hub/` 2,694 L over 5 modules | 1,009 (`live_stream.py`) |
 | `policies.py` | 1,446 L monolith | 22 L facade + `_policies/` 1,713 L over 6 modules | 643 (`capability.py`) |
 | Runtime Python | 67,755 L / 109 modules | 85,876 L / 133 modules | 3,078 (`_hooks/pre_tool.py`) |
-| Tests | 317 collected | 960 collected at `cf2d47e`; last recorded run 953 passed / 4 skipped at `a51475f` (957 collected) | — |
+| Tests | 317 collected | 1,068 collected at `66c2e70`; last recorded run `1,057 passed, 11 skipped` locally on Windows and CI `1,055 passed, 13 skipped` (Windows), `1,050 / 18` (macOS), `1,049 / 19` (Linux) in run `48940243523` | — |
 | Role aliases | documented 104 | **111** (measured; docs corrected) | — |
 
 The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L ceiling: `_hooks/pre_tool.py` (`3,078`), `_bus/capacity.py` (`2,814`) and `_guard/shell_lex.py` (`2,240`) are the v25 gate, capacity-governor and shell-lexer surfaces (see `docs/v25/audit-ledger.md` OS-07/GIT-02/REV-CAPACITY), not facade scaffolding. Behaviour and wire contracts are unchanged.
 
 **Desktop cockpit (`23` modules, `23,748` L):** `01-state` 1,473; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 411; overview `07a/07b/07c` 1,003/1,677/1,379; capacity `07d` 125; board `08` 675; members `09a/09b/09c` 1,299/917/1,166; graph `10a/10b` 1,764/1,545; `11-panel` 1,620; `12-styles` 1,154; `13-i18n` 1,022; `14-index` 170 (sums to `23,748`). `plugin.js` is `23,748` L / `1,017,171` characters (`wc -m`) / `1,025,775` bytes on disk, with the `24.0.0` version injected from `.hermes-package.json`.
 
-**Skills, packaging & tests:** `161` L across `8` skill files; `3,692` L across `7` scripts (`install.py` 1,500, `rollback.py` 674, `uninstall.py` 671, `support_bundle.py` 356, `audit_score.py` 337, `check_tool_namespaces.py` 91, `_prereq.py` 63); `960` collected tests at `cf2d47e` (last recorded run `953 passed, 4 skipped` at `a51475f`), `surface.test.mjs` 2,472, `browser_verify.mjs` 4,733, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
+**Skills, packaging & tests:** `161` L across `8` skill files; `3,692` L across `7` scripts (`install.py` 1,500, `rollback.py` 674, `uninstall.py` 671, `support_bundle.py` 356, `audit_score.py` 337, `check_tool_namespaces.py` 91, `_prereq.py` 63); `1,068` collected tests at `66c2e70` (last recorded run `1,057 passed, 11 skipped` locally on Windows; CI `1,055 passed, 13 skipped` on Windows, `1,050 / 18` on macOS and `1,049 / 19` on Linux in run `48940243523`), `surface.test.mjs` 2,472, `browser_verify.mjs` 4,733, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
 
 ### 2.2 v23 baseline inventory (historical, pre-decomposition)
 

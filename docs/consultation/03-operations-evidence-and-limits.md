@@ -17,11 +17,14 @@ goes wrong.
 | Identity | Value | Evidence for |
 |---|---|---|
 | Audit candidate | `3857258` | The tree the 101 questions were answered against; **no CI run exists for it** |
-| Fix candidate (code) | `a51475f` | The fixes and the current green CI run |
+| Fix candidate (code) | `a51475f` | The fixes; green run `48878797674` (superseded) |
 | Docs head | `f7f8d4a` | Ledger, live-lab and citation alignment on `a51475f` |
+| Current code (CI evidence) | `66c2e70` | Run `48940243523` green on all five jobs; the counts in §9 and §12 belong to this SHA |
 | Canonical version | `24.0.0` (`packages/plugin/plugin.yaml:2`) | Frozen; **not published** |
 
-Sources: `docs/v25/audit-ledger.md:21-27`, `docs/SUPPORT-MATRIX.md:3-12`. The evidence root
+Sources: `docs/v25/audit-ledger.md:21-27`, `docs/SUPPORT-MATRIX.md:3-12`. The audit-chain rows above are
+history: current evidence — run `48940243523` and every suite count quoted in §9, §12 and §16 — belongs to
+code `66c2e70`, not to `a51475f`. The evidence root
 `docs/v25/findings/` holds 13 auditor packages plus verification artifacts — 38 tracked JSON files at
 `f7f8d4a`, of which 25 are `reverify*.json`.
 
@@ -286,13 +289,16 @@ receipt, pytest output, positive and negative doctor transcripts — are retaine
 
 | Run | SHA | Result |
 |---|---|---|
-| `48878797674` | `a51475f` | Green on all five jobs: Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`; host-doctor; docs |
+| `48940243523` | `66c2e70` | **Current** — green on all five jobs: Windows `1,055 passed, 13 skipped`; macOS `1,050 passed, 18 skipped`; Linux `1,049 passed, 19 skipped`; host-doctor; docs |
+| `48878797674` | `a51475f` | Green on all five jobs (superseded): Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`; host-doctor; docs |
 | `48718007883` | `5e931e8` | Green on three OSes (earlier wave) |
 | `48803865663` | `6217c3c` | Green; evidence for `OS-05` and `MKT-04` |
 | — | `3857258` | **No run** |
 
-Sources: `docs/v25/audit-ledger.md:136-152`, `docs/SUPPORT-MATRIX.md:9-12`. Local Windows at `a51475f`
-was `953 passed, 4 skipped` of `957 collected`; the delta is platform skips (`:11-12`).
+Sources: `docs/v25/audit-ledger.md:157-172`, `docs/SUPPORT-MATRIX.md:9-18`. Local Windows at `66c2e70`
+was `1,057 passed, 11 skipped` of `1,068 collected`; the delta is platform skips (`:11-12`). The earlier
+`a51475f` run recorded `949 passed, 8 skipped` on Windows and `941 passed, 16 skipped` on macOS and Linux,
+of `957` collected — those counts describe that tree, not this one.
 
 What CI cannot prove, and a receipt must not blur: no live gateway E2E (`docs/SUPPORT-MATRIX.md:101`;
 process-level only at `:84`); no real Desktop mount (`:85`); no live multi-agent behaviour (`:117`);
@@ -447,8 +453,8 @@ install path is a checkout (`:5-7`).
 | Best effort | Windows 10; macOS Intel; Linux arm64; Python 3.12–3.13; Hermes `>=0.21.4 <1.0.0` |
 | Unsupported | Hermes `<0.21.4` (manifest floor, `plugin.yaml:7`); a Python without PyYAML; releases below `24.0.0` |
 
-Per-OS: Windows 11 **Tested** (`953/4` local, `949/8` CI); macOS **Tested (CI)** `941/16`; Linux x86_64
-**Tested (CI)** `941/16`; WSL2 **Tested (live lab)**, "one scenario only"; macOS Intel, Linux arm64,
+Per-OS: Windows 11 **Tested** (`1,057/11` local, `1,055/13` CI); macOS **Tested (CI)** `1,050/18`; Linux
+x86_64 **Tested (CI)** `1,049/19`; WSL2 **Tested (live lab)**, "one scenario only"; macOS Intel, Linux arm64,
 Windows 10 **Unverified** (`:50-61`). Python: `3.11` tested for the suite, `3.14.9` for the scripts,
 everything else **Unverified**, with an explicit warning not to infer support from the absence of a
 declared minimum (`:63-72`). Counts are a snapshot of one recorded run and live only here (`:93-95`) —
@@ -580,8 +586,8 @@ and **archive the receipts**, because CI artifacts expire after 30 days (`ci.yml
 What must not be called green: a score from a dirty tree (§10); a run at a different SHA (`3857258` has
 none); a cancelled or superseded run (`ci.yml:12-14`); `--verify` on a host whose install predates the
 checkout; or "all tests pass" from an earlier wave — the count moved 240 → 364 → 433 → 464 → 500 → 594
-→ 957 collected across this branch (`docs/v25/audit-ledger.md:162-182`), and each number belongs to a
-SHA.
+→ 957 → 1,068 collected across this branch (`docs/v25/audit-ledger.md:117,157-158,186-202`), and each
+number belongs to a SHA: `1,068` is `66c2e70`.
 
 ## 16. Proven versus unverified
 
@@ -590,7 +596,7 @@ SHA.
 | Install, `--verify`, uninstall, rollback refuse correctly | **Proven** | `test_v25_install_matrix.py`, `test_v25_ops_recovery.py`, CI install on three OSes |
 | Rollback is data-safe (probe on a copy) | **Proven** | drill receipt + `test_rollback_drill_two_versions` |
 | Version lockstep across five carriers | **Proven** | registration smoke + docs job |
-| Suite passes on Windows/macOS/Linux | **Proven** | run `48878797674` at `a51475f` |
+| Suite passes on Windows/macOS/Linux | **Proven** | run `48940243523` at `66c2e70` (Windows `1,055/13`, macOS `1,050/18`, Linux `1,049/19`) |
 | Doctor accepts the tree, rejects a broken manifest | **Proven** | `host-doctor` incl. negative fixture |
 | Desktop build, SSR, headless Chromium | **Proven** | 23 modules; 121 SSR checks; 123 browser checks |
 | One live model-backed software scenario | **Proven (n=1)** | WSL2 lab; QA 18/19 |
