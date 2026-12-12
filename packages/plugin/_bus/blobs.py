@@ -1,7 +1,7 @@
 """Swarm bus submodule: blobs."""
 from __future__ import annotations
 
-import hashlib, json, mimetypes, os, re, shutil, sqlite3, stat, tempfile, threading, time, uuid
+import hashlib, json, mimetypes, os, re, shutil, sqlite3, stat, subprocess, tempfile, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -331,6 +331,668 @@ def _rmtree_best_effort(target: Path) -> bool:
         return False
 
 
+# ── v9.0 parent-coupled two-tier retention ───────────────────────────────────
+# Wave 2.2 splits retention into two clocks so day 14 is never a surprise:
+#   * Tier 1 (``TIER1_SCRATCH_HOURS`` after close): scratch directories and already-merged
+#     worktree directories go; branch refs always stay.
+#   * Tier 2 (``retention_days``): unreferenced intermediate blobs and VACUUM, but a swarm
+#     database (and therefore its close capsule) is only removed when the host session store is
+#     readable AND its owner/tip sessions are actually gone. When they are gone the same sweep
+#     purges the partition completely — the privacy tombstone ("Delete chat" must not leave prompt
+#     data on disk). An unreadable host store falls back to the pre-v9 age rule.
+TIER1_SCRATCH_HOURS = 24.0
+_WORKTREE_MERGED_STATES = ("merged", "landed", "cleaned", "removed", "abandoned")
+_GIT_TIMEOUT_S = 20.0
+
+
+def _state_db_candidates(bus_root: Path) -> list[Path]:
+    """Host ``state.db`` locations relative to the bus root and ``HERMES_HOME``."""
+    out: list[Path] = []
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        out.append(Path(env_home) / "state.db")
+    try:
+        root = Path(bus_root).resolve()
+        out.extend((root.parent.parent / "state.db", root / "state.db"))
+    except OSError:
+        pass
+    return out
+
+
+def _host_state_db(bus_root: Path) -> Path | None:
+    for cand in _state_db_candidates(bus_root):
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _host_session_presence(state_db: Path | None, sessions: list[str]) -> tuple[bool, set[str]]:
+    """Return ``(readable, present)``: which of ``sessions`` still exist in the host store.
+
+    ``readable`` is False when the store is absent or has no recognisable session table, in which
+    case the caller must not conclude that a session was deleted.
+    """
+    wanted = [str(s).strip() for s in (sessions or []) if str(s or "").strip()]
+    if not wanted:
+        return False, set()
+    if state_db is None or not Path(state_db).is_file():
+        return False, set()
+    host: sqlite3.Connection | None = None
+    try:
+        host = sqlite3.connect(f"file:{Path(state_db).as_posix()}?mode=ro", uri=True, timeout=2.0)
+        host.execute("PRAGMA busy_timeout=2000")
+        tables = {str(r[0]) for r in host.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "sessions" not in tables and "messages" not in tables:
+            return False, set()
+        marks = ",".join("?" * len(wanted))
+        present: set[str] = set()
+        readable = False
+        if "sessions" in tables:
+            readable = True
+            for row in host.execute(f"SELECT id FROM sessions WHERE id IN ({marks})", wanted).fetchall():
+                present.add(str(row[0]))
+        if "messages" in tables:
+            readable = True
+            for row in host.execute(
+                f"SELECT DISTINCT session_id FROM messages WHERE session_id IN ({marks})", wanted
+            ).fetchall():
+                if row[0]:
+                    present.add(str(row[0]))
+        return readable, present
+    except Exception:
+        return False, set()
+    finally:
+        if host is not None:
+            try:
+                host.close()
+            except Exception:
+                pass
+
+
+def _catalog_pinned(base_db: Path, root_ids: list[str]) -> bool:
+    """True when any of ``root_ids`` is pinned in the cross-session catalog (best-effort)."""
+    ids = [str(r).strip() for r in (root_ids or []) if str(r or "").strip()]
+    if not ids:
+        return False
+    for path in (Path(base_db), Path(base_db).parent / "session_lineage.db"):
+        if not path.is_file():
+            continue
+        try:
+            c = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        except Exception:
+            continue
+        try:
+            marks = ",".join("?" * len(ids))
+            rows = c.execute(
+                f"SELECT pinned FROM swarm_catalog WHERE root_swarm_id IN ({marks})", ids
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+        if any(int(r[0] or 0) for r in rows):
+            return True
+    return False
+
+
+def _partition_lifecycle(part_db: Path) -> dict[str, Any]:
+    """Read a partition's root scopes, member sessions and project root (read-only)."""
+    out: dict[str, Any] = {"roots": [], "sessions": [], "project_root": ""}
+    ro: sqlite3.Connection | None = None
+    try:
+        ro = _b.connect(part_db, read_only=True, pooled=False)
+        cols = {str(r[1]) for r in ro.execute("PRAGMA table_info(scopes)").fetchall()}
+        capsule_col = "close_capsule_json" if "close_capsule_json" in cols else "'' AS close_capsule_json"
+        rows = ro.execute(
+            f"SELECT scope_id, state, closed_ts, owner_session, loop_spec_json, plan_json, {capsule_col}"
+            " FROM scopes WHERE depth=0 AND parent_scope_id IS NULL"
+        ).fetchall()
+        for r in rows:
+            lp = {}
+            for raw in (r["loop_spec_json"], r["plan_json"]):
+                try:
+                    parsed = json.loads(str(raw or "{}"))
+                except Exception:
+                    parsed = {}
+                if isinstance(parsed, dict):
+                    lp.update({k: v for k, v in parsed.items() if v not in (None, "")})
+            out["roots"].append({
+                "scope_id": str(r["scope_id"] or ""),
+                "state": str(r["state"] or "").lower(),
+                "closed_ts": (float(r["closed_ts"]) if r["closed_ts"] is not None else None),
+                "owner_session": str(r["owner_session"] or ""),
+                "has_capsule": bool(str(r["close_capsule_json"] or "").strip() not in ("", "{}")),
+            })
+            if not out["project_root"]:
+                out["project_root"] = str(lp.get("project_root") or lp.get("cwd") or "")
+    except (sqlite3.Error, OSError):
+        return out
+    finally:
+        if ro is not None:
+            try:
+                ro.close()
+            except Exception:
+                pass
+    sessions: list[str] = []
+    # Every root's owner session is the identity that must still exist in the host store.
+    for root in out["roots"]:
+        own = str(root.get("owner_session") or "").strip()
+        if own and own not in sessions:
+            sessions.append(own)
+    try:
+        ro2 = _b.connect(part_db, read_only=True, pooled=False)
+    except (sqlite3.Error, OSError):
+        ro2 = None
+    if ro2 is not None:
+        try:
+            for r in ro2.execute("SELECT child_session, tip_session_id FROM roster").fetchall():
+                for val in (r["child_session"], r["tip_session_id"]):
+                    s = str(val or "").strip()
+                    if s and s not in sessions:
+                        sessions.append(s)
+        except sqlite3.Error:
+            pass
+        finally:
+            try:
+                ro2.close()
+            except Exception:
+                pass
+    out["sessions"] = sessions
+    return out
+
+
+def _prune_scratch_dirs(part_dir: Path, cutoff: float) -> int:
+    """Tier 1: remove expired scratch entries under a closed partition (``scratch/`` only)."""
+    scratch = part_dir / "scratch"
+    if not scratch.is_dir() or _is_symlink_or_reparse(scratch):
+        return 0
+    removed = 0
+    try:
+        entries = sorted(scratch.iterdir(), reverse=True)
+    except OSError:
+        return 0
+    for entry in entries:
+        if _is_symlink_or_reparse(entry):
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if mtime >= cutoff:
+            continue
+        if entry.is_dir():
+            if _rmtree_best_effort(entry):
+                removed += 1
+        else:
+            try:
+                entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def _worktree_is_confined(wt_path: Path, bus_root: Path) -> bool:
+    try:
+        return Path(wt_path).resolve().is_relative_to((Path(bus_root) / "wt").resolve())
+    except OSError:
+        return False
+
+
+def _branch_merged(repo: str, branch: str, base: str) -> bool:
+    """True only when git positively reports ``branch`` merged into ``base``/HEAD."""
+    if not (repo and branch):
+        return False
+    try:
+        tests = [["git", "-C", repo, "merge-base", "--is-ancestor", branch, base]] if base else []
+        tests.append(["git", "-C", repo, "merge-base", "--is-ancestor", branch, "HEAD"])
+    except Exception:
+        return False
+    for argv in tests:
+        try:
+            proc = subprocess.run(argv, capture_output=True, timeout=_GIT_TIMEOUT_S, check=False)
+        except Exception:
+            continue
+        if proc.returncode == 0:
+            return True
+    return False
+
+
+def _prune_partition_worktrees(
+    part_db: Path,
+    part_dir: Path,
+    bus_root: Path,
+    *,
+    cutoff: float,
+    project_root: str = "",
+) -> tuple[int, int]:
+    """Tier 1: drop already-merged worktree directories, never their branch refs.
+
+    A worktree row is only removed when the checkout lives under ``<bus_root>/wt/``, the owning
+    scope closed before ``cutoff``, and either the row is already recorded as merged/cleaned or git
+    positively reports the branch an ancestor of the base/HEAD. Anything ambiguous is kept.
+    """
+    ro: sqlite3.Connection | None = None
+    rows: list[Any] = []
+    try:
+        ro = _b.connect(part_db, read_only=True, pooled=False)
+        rows = ro.execute(
+            "SELECT id, scope_id, wt_path, branch_name, base_sha, status FROM worktrees"
+        ).fetchall()
+    except (sqlite3.Error, OSError):
+        rows = []
+    finally:
+        if ro is not None:
+            try:
+                ro.close()
+            except Exception:
+                pass
+    if not rows:
+        return 0, 0
+    removed = 0
+    kept = 0
+    cleaned_ids: list[int] = []
+    for r in rows:
+        wt_path = str(r["wt_path"] or "").strip()
+        if not wt_path:
+            continue
+        path = Path(wt_path)
+        if not _worktree_is_confined(path, bus_root):
+            kept += 1
+            continue
+        if path.exists():
+            try:
+                if path.stat().st_mtime >= cutoff:
+                    kept += 1
+                    continue
+            except OSError:
+                kept += 1
+                continue
+        status = str(r["status"] or "").strip().lower()
+        merged = status in _WORKTREE_MERGED_STATES
+        if not merged and path.exists():
+            merged = _branch_merged(
+                str(project_root or ""), str(r["branch_name"] or ""), str(r["base_sha"] or "")
+            )
+        if not merged:
+            kept += 1
+            continue
+        if path.exists() and not _rmtree_best_effort(path):
+            kept += 1
+            continue
+        removed += 1
+        cleaned_ids.append(int(r["id"] or 0))
+    if cleaned_ids:
+        # Record the removal so a later fsck does not mistake an intentional tier-1 prune for damage.
+        rw: sqlite3.Connection | None = None
+        try:
+            rw = sqlite3.connect(str(part_db), timeout=5.0)
+            rw.executemany(
+                "UPDATE worktrees SET status='cleaned', cleaned_ts=COALESCE(cleaned_ts, ?) WHERE id=?",
+                [(time.time(), wid) for wid in cleaned_ids if wid > 0],
+            )
+            rw.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            if rw is not None:
+                try:
+                    rw.close()
+                except Exception:
+                    pass
+    return removed, kept
+
+
+def _referenced_blob_shas(part_db: Path) -> set[str]:
+    refs: set[str] = set()
+    ro: sqlite3.Connection | None = None
+    try:
+        ro = _b.connect(part_db, read_only=True, pooled=False)
+        refs, _roots = _collect_blob_refs_from_conn(ro)
+    except (sqlite3.Error, OSError):
+        refs = set()
+    finally:
+        if ro is not None:
+            try:
+                ro.close()
+            except Exception:
+                pass
+    return refs
+
+
+def _prune_partition_blobs(part_db: Path, part_dir: Path, cutoff: float) -> int:
+    """Tier 2 (non-destructive half): delete unreferenced intermediate blobs in a kept partition."""
+    blobs_root = part_dir / "blobs"
+    if not blobs_root.is_dir() or _is_symlink_or_reparse(blobs_root):
+        return 0
+    refs = _referenced_blob_shas(part_db)
+    deleted = 0
+    try:
+        root_dirs = sorted(blobs_root.iterdir())
+    except OSError:
+        return 0
+    for rdir in root_dirs:
+        if not rdir.is_dir() or _is_symlink_or_reparse(rdir):
+            continue
+        try:
+            entries = sorted(rdir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if _is_symlink_or_reparse(entry) or not entry.is_file():
+                continue
+            sha_head = entry.name.split(".", 1)[0].strip().lower()
+            if sha_head in refs:
+                continue
+            try:
+                if float(entry.stat().st_mtime) >= cutoff:
+                    continue
+                entry.unlink(missing_ok=True)
+                deleted += 1
+            except OSError:
+                continue
+    return deleted
+
+
+def _vacuum_db(path: Path) -> bool:
+    """Compact a partition database we are not otherwise holding open."""
+    if not Path(path).is_file():
+        return False
+    try:
+        _b._close_pooled_everywhere(path)
+    except Exception:
+        pass
+    c: sqlite3.Connection | None = None
+    try:
+        c = sqlite3.connect(str(path), timeout=5.0)
+        freelist = int(c.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+        if freelist <= 0:
+            return False
+        c.execute("VACUUM")
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def _partition_is_pinned(base_db: Path, roots: list[dict[str, Any]]) -> bool:
+    return _catalog_pinned(base_db, [str(r.get("scope_id") or "") for r in roots])
+
+
+def _purge_partition(part_dir: Path, part_db: Path, base_db: Path, roots: list[dict[str, Any]], exclude: sqlite3.Connection | None) -> bool:
+    """Delete one closed partition (database, CAS blobs, scratch, worktrees) and its catalog rows."""
+    try:
+        _b._close_pooled_everywhere(part_db, exclude=exclude)
+    except Exception:
+        pass
+    if not _rmtree_best_effort(part_dir):
+        return False
+    for root in roots:
+        rid = str(root.get("scope_id") or "").strip()
+        if rid:
+            try:
+                _b.catalog_delete(rid, base_db_path=base_db)
+            except Exception:
+                pass
+    try:
+        _b._lineage_prune_partition(part_dir.name, base_db_path=base_db)
+    except Exception:
+        pass
+    return True
+
+
+def storage_fsck(
+    conn: sqlite3.Connection,
+    *,
+    root_id: str = "",
+    bus_root: str | os.PathLike[str] | None = None,
+    repair: bool = False,
+    limit: int = 400,
+) -> dict[str, Any]:
+    """Audit (and optionally repair) artifacts whose CAS blob is gone and worktrees that vanished.
+
+    A missing blob is not an error: the artifact row keeps its name, type, SHA, summary and verdict,
+    so ``/artifact``/``/attachment`` answer a metadata tombstone instead of a 500. ``repair=True``
+    stamps ``blob_missing`` into the artifact metadata and re-materializes tracked worktree
+    directories from ``swarm/<scope>/<lane>`` when git can do so.
+    """
+    db_path = _conn_db_path(conn) or ""
+    base_dir = Path(os.fspath(bus_root)).resolve() if bus_root is not None else _b.swarm_bus_root(db_path or None).resolve()
+    room = str(root_id or "").strip()
+    scope_filter = " AND s.root_swarm_id=?" if room else ""
+    params: tuple[Any, ...] = (room,) if room else ()
+    report: dict[str, Any] = {
+        "ok": True,
+        "swarm_id": room,
+        "bus_root": str(base_dir),
+        "checked_artifacts": 0,
+        "checked_worktrees": 0,
+        "missing_blobs": [],
+        "missing_worktrees": [],
+        "repaired": 0,
+        "rematerialized": 0,
+        "repaired_worktrees": 0,
+        "repair": bool(repair),
+    }
+    try:
+        art_rows = conn.execute(
+            "SELECT a.id, a.scope_id, a.step_id, a.name, a.type, a.sha256, a.uri, a.meta_json, a.body,"
+            " a.byte_size, a.git_tree_sha, s.owner_session, s.root_swarm_id"
+            " FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+            f" WHERE 1=1{scope_filter} ORDER BY a.id DESC LIMIT ?",
+            (*params, max(1, int(limit or 400))),
+        ).fetchall()
+    except sqlite3.Error:
+        art_rows = []
+    for r in art_rows:
+        report["checked_artifacts"] += 1
+        meta_raw = str(r["meta_json"] or "{}")
+        try:
+            meta = json.loads(meta_raw) if meta_raw.strip() else {}
+        except Exception:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        sha_val = str(r["sha256"] or meta.get("sha256") or "").strip().lower()
+        uri_val = str(r["uri"] or meta.get("uri") or "").strip()
+        meta_path = str(meta.get("path") or meta.get("file_path") or "").strip()
+        if not (sha_val or uri_val or meta_path):
+            continue
+        owner = str(r["owner_session"] or "").strip()
+        found: Path | None = None
+        # Try the partitioned vault first, then the legacy/central layout: an artifact written
+        # before per-owner partitioning (or by a session outside it) must still resolve.
+        for own_hint in ((owner, "") if owner else ("",)):
+            if sha_val and _HEX64_RE.match(sha_val):
+                found = blob_resolve(str(r["scope_id"]), sha_val, db_path=db_path or None, owner_session=own_hint)
+                if found is not None:
+                    break
+            if uri_val:
+                found = blob_path_for_uri(uri_val, db_path=db_path or None, owner_session=own_hint)
+                if found is not None:
+                    break
+        if found is None and meta_path:
+            try:
+                cand = Path(meta_path)
+                if cand.is_file():
+                    found = cand
+            except OSError:
+                found = None
+        if found is not None:
+            if bool(meta.get("blob_missing")):
+                meta.pop("blob_missing", None)
+                meta.pop("tombstone_ts", None)
+                if repair:
+                    try:
+                        conn.execute("UPDATE artifacts SET meta_json=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), int(r["id"])))
+                    except sqlite3.Error:
+                        pass
+            continue
+        body_text = str(r["body"] or "")
+        tombstone = {
+            "artifact_id": int(r["id"] or 0),
+            "scope_id": str(r["scope_id"] or ""),
+            "root_swarm_id": str(r["root_swarm_id"] or ""),
+            "step_id": int(r["step_id"] or 0),
+            "name": str(r["name"] or ""),
+            "type": str(r["type"] or ""),
+            "sha256": sha_val,
+            "uri": uri_val,
+            "git_tree_sha": str(r["git_tree_sha"] or ""),
+            "summary": str(meta.get("summary") or meta.get("caption") or "")[:400],
+            "verdict": str(meta.get("verdict") or "")[:32],
+            "blob_missing": True,
+            "body_present": bool(body_text.strip()),
+        }
+        report["missing_blobs"].append(tombstone)
+        if repair and not bool(meta.get("blob_missing")):
+            meta["blob_missing"] = True
+            meta["tombstone_ts"] = time.time()
+            meta["tombstone_sha256"] = sha_val
+            try:
+                conn.execute(
+                    "UPDATE artifacts SET meta_json=? WHERE id=?",
+                    (json.dumps(meta, ensure_ascii=False), int(r["id"])),
+                )
+                report["repaired"] += 1
+            except sqlite3.Error:
+                pass
+    wt_rows: list[Any] = []
+    wt_filter = " AND s.root_swarm_id=?" if room else ""
+    try:
+        wt_rows = conn.execute(
+            "SELECT w.id, w.scope_id, w.step_id, w.wt_path, w.branch_name, w.base_sha, w.status,"
+            " s.owner_session, s.root_swarm_id FROM worktrees w JOIN scopes s ON w.scope_id=s.scope_id"
+            f" WHERE w.status='active' AND s.state!='closed' AND s.closed_ts IS NULL{wt_filter} LIMIT ?",
+            (*params, max(1, int(limit or 400))),
+        ).fetchall()
+    except sqlite3.Error:
+        wt_rows = []
+    for r in wt_rows:
+        report["checked_worktrees"] += 1
+        wt_path = str(r["wt_path"] or "").strip()
+        if wt_path and Path(wt_path).exists():
+            continue
+        report["missing_worktrees"].append({
+            "worktree_id": int(r["id"] or 0),
+            "scope_id": str(r["scope_id"] or ""),
+            "step_id": int(r["step_id"] or 0),
+            "wt_path": wt_path,
+            "branch_name": str(r["branch_name"] or ""),
+            "base_sha": str(r["base_sha"] or ""),
+            "status": str(r["status"] or ""),
+        })
+        if repair:
+            res = rematerialize_worktree(conn, int(r["id"] or 0), bus_root=base_dir)
+            if res.get("rematerialized"):
+                report["rematerialized"] += 1
+                report["repaired_worktrees"] += 1
+    return report
+
+
+def rematerialize_worktree(
+    conn: sqlite3.Connection,
+    worktree_id: int,
+    *,
+    bus_root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Re-create a tracked worktree directory from ``swarm/<scope>/<lane>`` (bounded, best-effort).
+
+    Only paths inside ``<bus_root>/wt/`` are eligible, so a stale row can never make the plugin run
+    git against a user's arbitrary directory.
+    """
+    base_dir = Path(os.fspath(bus_root)).resolve() if bus_root is not None else _b.swarm_bus_root(_conn_db_path(conn) or None).resolve()
+    try:
+        row = conn.execute(
+            "SELECT w.id, w.scope_id, w.wt_path, w.branch_name, w.base_sha, s.loop_spec_json, s.plan_json"
+            " FROM worktrees w JOIN scopes s ON w.scope_id=s.scope_id WHERE w.id=?",
+            (int(worktree_id),),
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is None:
+        return {"ok": False, "rematerialized": False, "error": "worktree row not found"}
+    wt_path = str(row["wt_path"] or "").strip()
+    if not wt_path:
+        return {"ok": False, "rematerialized": False, "error": "worktree row has no path"}
+    path = Path(wt_path)
+    if not _worktree_is_confined(path, base_dir):
+        return {"ok": False, "rematerialized": False, "error": "worktree path is outside <bus_root>/wt"}
+    if path.exists():
+        return {"ok": True, "rematerialized": False, "reason": "already_present", "wt_path": str(path)}
+    project_root = ""
+    for raw in (row["loop_spec_json"], row["plan_json"]):
+        try:
+            parsed = json.loads(str(raw or "{}"))
+        except Exception:
+            parsed = {}
+        if isinstance(parsed, dict) and not project_root:
+            project_root = str(parsed.get("project_root") or parsed.get("cwd") or "")
+    if not project_root:
+        return {"ok": False, "rematerialized": False, "error": "scope records no project_root"}
+    ref = str(row["branch_name"] or "").strip() or str(row["base_sha"] or "").strip()
+    if not ref:
+        return {"ok": False, "rematerialized": False, "error": "no branch or base sha to restore from"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            ["git", "-C", project_root, "worktree", "add", str(path), ref],
+            capture_output=True,
+            timeout=_GIT_TIMEOUT_S,
+            check=False,
+        )
+    except Exception as exc:
+        return {"ok": False, "rematerialized": False, "error": f"git worktree add failed: {exc}"}
+    if proc.returncode != 0:
+        stderr = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:240]
+        return {"ok": False, "rematerialized": False, "error": stderr or "git worktree add failed"}
+    return {"ok": True, "rematerialized": True, "wt_path": str(path), "ref": ref}
+
+
+def repair_open_worktrees(
+    conn: sqlite3.Connection,
+    *,
+    bus_root: str | os.PathLike[str] | None = None,
+    limit: int = 32,
+) -> dict[str, Any]:
+    """Re-materialize missing worktrees belonging to *open* scopes (wake-time self-healing)."""
+    out: dict[str, Any] = {"ok": True, "checked": 0, "rematerialized": 0, "errors": []}
+    try:
+        rows = conn.execute(
+            "SELECT w.id FROM worktrees w JOIN scopes s ON w.scope_id=s.scope_id"
+            " WHERE w.status='active' AND s.state!='closed' AND s.closed_ts IS NULL ORDER BY w.id ASC LIMIT ?",
+            (max(1, int(limit or 32)),),
+        ).fetchall()
+    except sqlite3.Error:
+        return out
+    base_dir = Path(os.fspath(bus_root)).resolve() if bus_root is not None else _b.swarm_bus_root(_conn_db_path(conn) or None).resolve()
+    for r in rows:
+        out["checked"] += 1
+        try:
+            wt_path = conn.execute("SELECT wt_path FROM worktrees WHERE id=?", (int(r["id"]),)).fetchone()
+        except sqlite3.Error:
+            continue
+        if wt_path is not None and str(wt_path[0] or "").strip() and Path(str(wt_path[0])).exists():
+            continue
+        res = rematerialize_worktree(conn, int(r["id"]), bus_root=base_dir)
+        if res.get("rematerialized"):
+            out["rematerialized"] += 1
+        elif res.get("error"):
+            out["errors"].append({"worktree_id": int(r["id"]), "error": str(res["error"])[:200]})
+    return out
+
+
 def retention_pass(
     conn: sqlite3.Connection | None,
     *,
@@ -338,9 +1000,13 @@ def retention_pass(
     bus_root: str | os.PathLike[str] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Time-bounded, hourly-throttled GC for expired closed partitions, old closed events/claim_history, and orphan CAS blobs.
+    """Time-bounded, hourly-throttled two-tier GC for closed partitions, blobs and old ledger rows.
 
-    Never deletes open scopes, recent closed scopes, referenced blobs, or audit_chain rows on live/central DBs.
+    Tier 1 (24 h after close): scratch and already-merged worktree directories.
+    Tier 2 (``retention_days``): unreferenced intermediate blobs + VACUUM, and the partition itself
+    only when the host session store is readable and every owner/tip session is gone (privacy
+    tombstone). A live session — or an unreadable host store — always keeps the database and its
+    close capsule. Never deletes open scopes, pinned swarms, referenced blobs, or audit_chain rows.
     """
     days = _b.set_retention_days(_b._RETENTION_DAYS)
     if days <= 0:
@@ -356,14 +1022,27 @@ def retention_pass(
         _LAST_RETENTION_TS[throttle_key] = now_mono
 
     deadline = time.monotonic() + max(0.01, float(max_budget_ms or 50.0) / 1000.0)
-    cutoff = _b._now() - (float(days) * 86400.0)
+    now = _b._now()
+    cutoff = now - (float(days) * 86400.0)
+    tier1_cutoff = now - (TIER1_SCRATCH_HOURS * 3600.0)
     partitions_deleted = 0
     events_pruned = 0
     claims_pruned = 0
     blobs_deleted = 0
+    scratch_pruned = 0
+    worktrees_pruned = 0
+    worktrees_kept = 0
+    vacuumed = 0
+    kept_alive = 0
+    pinned_kept = 0
+    tombstoned = 0
+    host_store = "absent"
     base_db = base_dir / "swarm_bus.db"
+    state_db = _host_state_db(base_dir)
+    if state_db is not None:
+        host_store = "readable"
 
-    # 1. Expired closed per-owner partitions under <bus_root>/sessions/<owner_key>/
+    # 1. Closed per-owner partitions under <bus_root>/sessions/<owner_key>/
     sessions_dir = base_dir / "sessions"
     if sessions_dir.is_dir() and not _is_symlink_or_reparse(sessions_dir):
         try:
@@ -378,36 +1057,57 @@ def retention_pass(
             part_db = part_dir / "swarm.db"
             if not part_db.is_file():
                 continue
-            expired = False
-            ro_c: sqlite3.Connection | None = None
-            try:
-                ro_c = _b.connect(part_db, read_only=True, pooled=False)
-                roots = ro_c.execute(
-                    "SELECT state, closed_ts, created_ts FROM scopes WHERE depth=0 AND parent_scope_id IS NULL"
-                ).fetchall()
-                if roots and all(
-                    str(r["state"] or "").lower() == "closed"
-                    and r["closed_ts"] is not None
-                    and float(r["closed_ts"]) < cutoff
-                    for r in roots
-                ):
-                    expired = True
-            except (sqlite3.Error, OSError):
-                expired = False
-            finally:
-                if ro_c is not None:
-                    try:
-                        ro_c.close()
-                    except Exception:
-                        pass
-            if expired:
-                _b._close_pooled_everywhere(part_db, exclude=conn)
-                if _rmtree_best_effort(part_dir):
+            lifecycle = _partition_lifecycle(part_db)
+            roots = lifecycle.get("roots") or []
+            if not roots:
+                continue
+            closed_ts_all = [r.get("closed_ts") for r in roots]
+            fully_closed = all(
+                r.get("state") == "closed" and r.get("closed_ts") is not None for r in roots
+            )
+            if not fully_closed:
+                # An open root keeps its scratch and worktrees: the swarm may still be running.
+                continue
+            oldest_close = min(float(t or 0.0) for t in closed_ts_all)
+            pinned = _partition_is_pinned(base_db, roots)
+
+            # Tier 1: 24 h after close.
+            if oldest_close < tier1_cutoff:
+                scratch_pruned += _prune_scratch_dirs(part_dir, tier1_cutoff)
+                wt_removed, wt_kept = _prune_partition_worktrees(
+                    part_db,
+                    part_dir,
+                    base_dir,
+                    cutoff=tier1_cutoff,
+                    project_root=str(lifecycle.get("project_root") or ""),
+                )
+                worktrees_pruned += wt_removed
+                worktrees_kept += wt_kept
+
+            if oldest_close >= cutoff:
+                continue  # still inside the retention window: nothing else to do
+            if pinned:
+                pinned_kept += 1
+                continue
+
+            # Tier 2: the database (and its capsule) may only go when the host says the sessions are gone.
+            readable, present = _host_session_presence(state_db, lifecycle.get("sessions") or [])
+            if readable:
+                if present:
+                    kept_alive += 1
+                    blobs_deleted += _prune_partition_blobs(part_db, part_dir, cutoff)
+                    if time.monotonic() < deadline and _vacuum_db(part_db):
+                        vacuumed += 1
+                    continue
+                # Privacy tombstone: every owner/tip session the swarm belonged to is deleted.
+                if _purge_partition(part_dir, part_db, base_db, roots, conn):
                     partitions_deleted += 1
-                    try:
-                        _b._lineage_prune_partition(part_dir.name, base_db_path=base_db)
-                    except Exception:
-                        pass
+                    tombstoned += 1
+                continue
+            # Host store absent/unreadable: keep the pre-v9 age rule so an isolated profile or a
+            # machine without a state.db still reclaims space (nothing to prove a session exists).
+            if _purge_partition(part_dir, part_db, base_db, roots, conn):
+                partitions_deleted += 1
 
     # 2. Prune closed-scope events & claim_history older than cutoff in the live/central DB (NEVER touch audit_chain!)
     ref_shas: set[str] = set()
@@ -481,8 +1181,17 @@ def retention_pass(
     return {
         "ok": True,
         "retention_days": days,
+        "tier1_hours": TIER1_SCRATCH_HOURS,
         "partitions_deleted": partitions_deleted,
         "events_pruned": events_pruned,
         "claims_pruned": claims_pruned,
         "blobs_deleted": blobs_deleted,
+        "scratch_pruned": scratch_pruned,
+        "worktrees_pruned": worktrees_pruned,
+        "worktrees_kept": worktrees_kept,
+        "vacuumed": vacuumed,
+        "kept_alive": kept_alive,
+        "pinned_kept": pinned_kept,
+        "tombstoned": tombstoned,
+        "host_store": host_store,
     }

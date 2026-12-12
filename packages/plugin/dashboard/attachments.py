@@ -400,12 +400,39 @@ def _artifact_by_id_for_conn(
         )
     else:
         body_text = str(row["body"] or "")
-        payload = _format_attachment_payload(
-            body_text.encode("utf-8"),
-            name=name,
-            raw_type=raw_type,
-            claimed_mime=claimed_mime,
-        )
+        # v9 self-healing: an external cleaner may delete files under blobs/. The artifact row still
+        # knows its name, type, SHA, summary and verdict, so answer a metadata tombstone (never an
+        # empty 200 and never a 500) instead of pretending the evidence is intact.
+        if not body_text.strip():
+            summary_text = str(meta.get("summary") or meta.get("caption") or "").strip()[:400]
+            verdict_text = str(meta.get("verdict") or "").strip()[:32]
+            tomb_text = f"[blob missing] {name} ({raw_type or 'file'})"
+            if sha_val:
+                tomb_text += f" sha256={sha_val[:12]}"
+            if summary_text:
+                tomb_text += f"\n{summary_text}"
+            payload = {
+                "ok": True,
+                "name": name,
+                "mime": str(claimed_mime or "text/plain"),
+                "bytes": 0,
+                "kind": raw_type or "file",
+                "text": tomb_text,
+                "blob_missing": True,
+                "summary": summary_text,
+                "verdict": verdict_text,
+                "tombstone": True,
+            }
+        else:
+            payload = _format_attachment_payload(
+                body_text.encode("utf-8"),
+                name=name,
+                raw_type=raw_type,
+                claimed_mime=claimed_mime,
+            )
+            if bool(meta.get("blob_missing")):
+                payload["blob_missing"] = True
+                payload["tombstone"] = True
     if not payload.get("ok"):
         return _payload_failure(payload, response)
     art_scope_id = str(row["scope_id"])
@@ -463,6 +490,7 @@ def _artifact_by_id_for_conn(
         "meta": meta,
         "annotations": annotations,
         "annotations_count": len(annotations),
+        "blob_missing": bool(payload.get("blob_missing")),
     }
 
 

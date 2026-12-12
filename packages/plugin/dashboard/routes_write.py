@@ -976,3 +976,124 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
         return _auth._error_payload("internal", f"fork failed: {_auth._redact_error_text(exc)}", response=response)
     finally:
         _auth._close_quietly(conn)
+
+
+def _coerce_pin_flag(raw: Any) -> bool | None:
+    """Strict ``pinned`` body flag: bools, 0/1 and the usual words; anything else is ``None``."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    token = str(raw if raw is not None else "").strip().lower()
+    if token in {"1", "true", "yes", "on", "pin", "pinned"}:
+        return True
+    if token in {"0", "false", "no", "off", "unpin", "unpinned"}:
+        return False
+    return None
+
+
+async def swarms_pin(request: Request, response: Response = None) -> dict[str, Any]:
+    """``POST /swarms/pin`` — pin or unpin one archived swarm (Primary only, audited).
+
+    The Past Swarms drawer's only mutation. Pinning is metadata on the catalog row, so it never
+    opens the archived database and never creates one. Fenced like the history read: a routed
+    worker's request is refused before the catalog is touched.
+    """
+    board = _auth._board_state()
+    body_in = await _auth._read_json_body(request)
+    viewer = str(body_in.get("viewer") or "").strip()
+    stored_session = str(body_in.get("stored_session") or "").strip()
+    swarm_id = str(
+        body_in.get("swarm_id") or body_in.get("swarm") or body_in.get("root_swarm_id") or ""
+    ).strip()
+    pinned = _coerce_pin_flag(body_in.get("pinned"))
+    if not swarm_id:
+        return _auth._error_payload("invalid_request", "swarm_id is required", response=response)
+    if pinned is None:
+        return _auth._error_payload(
+            "invalid_request", "pinned must be a boolean (true to pin, false to unpin)", response=response
+        )
+
+    eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    if not _auth._rate_ok_request(
+        request,
+        eff_viewer,
+        limit=_auth.MUTATION_PER_MINUTE,
+        bucket="mutation",
+        peer_limit=_auth.MUTATION_PEER_PER_MINUTE,
+    ):
+        return _auth._error_payload("rate_limited", "rate limit exceeded; slow down", response=response)
+
+    bus_mod = None
+    try:
+        bus_mod = _auth._bus_module()
+    except Exception:
+        bus_mod = None
+    gate_fn = getattr(bus_mod, "archive_owner_check", None)
+    get_fn = getattr(bus_mod, "catalog_get", None)
+    set_fn = getattr(bus_mod, "catalog_set_pinned", None)
+    open_fn = getattr(bus_mod, "archive_identity_conn", None)
+    if not callable(gate_fn) or not callable(get_fn) or not callable(set_fn):
+        return _auth._error_payload(
+            "unavailable", "history unavailable: swarm bus archive module not loaded", response=response
+        )
+    identity_conn = None
+    if callable(open_fn):
+        try:
+            identity_conn = open_fn(eff_viewer, base_db_path=_auth._bus_db())
+        except Exception:
+            identity_conn = None
+    try:
+        gate = gate_fn(eff_viewer, conn=identity_conn, base_db_path=_auth._bus_db()) or {}
+    finally:
+        _auth._close_quietly(identity_conn)
+    if not gate.get("allowed"):
+        return _auth._refused_payload(
+            "forbidden",
+            str(gate.get("reason") or "history is owner-only"),
+            response=response,
+            board=board,
+        )
+    try:
+        row = get_fn(swarm_id, base_db_path=_auth._bus_db())
+    except Exception as exc:
+        return _auth._error_payload(
+            "internal", f"pin failed: {_auth._redact_error_text(exc)}", response=response
+        )
+    if not isinstance(row, dict):
+        return _auth._error_payload(
+            "not_found",
+            f"no archived swarm {swarm_id!r} in this profile's catalog",
+            response=response,
+            swarm_id=swarm_id,
+        )
+    try:
+        updated = set_fn(swarm_id, bool(pinned), base_db_path=_auth._bus_db())
+    except Exception as exc:
+        return _auth._error_payload(
+            "internal", f"pin failed: {_auth._redact_error_text(exc)}", response=response
+        )
+    if not isinstance(updated, dict):
+        return _auth._error_payload("internal", "pin failed: catalog row vanished", response=response)
+    _auth._signal_board_event()
+    _auth._audit(
+        {
+            "action": "swarm_pin" if pinned else "swarm_unpin",
+            "room": swarm_id,
+            "viewer": eff_viewer,
+            "pinned": bool(pinned),
+        }
+    )
+    return {
+        "ok": True,
+        "v": getattr(board, "API_VERSION", 3),
+        "generated_at": board.now_iso(),
+        "swarm_id": swarm_id,
+        "pinned": bool(updated.get("pinned")),
+        "role": str(gate.get("role") or "unknown"),
+        "swarm": updated,
+    }

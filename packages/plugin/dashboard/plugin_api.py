@@ -89,6 +89,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
         "_state_table_columns", "_empty_totals", "_add_totals", "_telemetry_for_conn",
         "telemetry", "state", "brief", "audit_verify_endpoint", "replay_endpoint",
         "flamegraph_endpoint", "_TRANSCRIPT_FIELDS", "_transcript_for_conn", "transcript", "swarms",
+        "swarms_detail",
     ),
     _ws_transport: (
         "_LANE_STREAM_EVENTS", "_WS_IGNORED_HUB_EVENTS",
@@ -102,6 +103,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
     ),
     _routes_write: (
         "_write_say", "say", "campaign_control", "approvals_resolve", "fork_endpoint",
+        "swarms_pin",
     ),
 }
 
@@ -134,6 +136,9 @@ router.api_route("/flamegraph", methods=_READ_METHODS)(_routes_read.flamegraph_e
 router.api_route("/transcript", methods=_READ_METHODS)(_routes_read.transcript)
 # Wave 2.1: cross-session history (Past Swarms). Read-only, owner-scoped; additive to API v3.
 router.api_route("/swarms", methods=_READ_METHODS)(_routes_read.swarms)
+router.api_route("/swarms/detail", methods=_READ_METHODS)(_routes_read.swarms_detail)
+# Pin/unpin is catalog metadata only: owner-scoped, audited, never touches an archived board.
+router.post("/swarms/pin")(_routes_write.swarms_pin)
 
 # --- unmatched-route envelope -------------------------------------------------------------
 # FastAPI/Starlette answer a wrong method with 405 {"detail": "Method Not Allowed"} and an

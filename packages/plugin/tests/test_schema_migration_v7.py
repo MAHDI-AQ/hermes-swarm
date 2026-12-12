@@ -153,11 +153,11 @@ def test_v7_schema_has_exactly_seven_tables_and_no_triggers_or_views(tmp_path, m
         assert tables == set(store_schema.ALL_TABLES)
         assert set(store_schema.V18_TABLES) <= tables
         assert set(store_schema.V19_TABLES) <= tables
-        assert {"claim_history", "worktrees", "scope_counters", "runtime_kv"} <= tables
-        assert len(tables) == len(store_schema.ALL_TABLES) == 21
+        assert {"claim_history", "worktrees", "scope_counters", "runtime_kv", "member_snapshots"} <= tables
+        assert len(tables) == len(store_schema.ALL_TABLES) == 22
         assert triggers == []
         assert views == []
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION
     finally:
         bus.close_pooled(db)
 
@@ -207,7 +207,7 @@ def test_v6_to_v7_migration_is_lossless_and_idempotent(tmp_path):
         }
         assert tables == set(store_schema.ALL_TABLES)
         assert conn.execute("SELECT name FROM sqlite_master WHERE type IN ('trigger','view')").fetchall() == []
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION
 
         # Scopes preserved
         sc = bus.scope_get(conn, "sw_v6")
@@ -293,7 +293,7 @@ def test_hybrid_v7_tables_plus_recreated_v6_swarms_migrates_cleanly(tmp_path):
         }
         assert tables == set(store_schema.ALL_TABLES)
         assert "swarms" not in tables
-        assert conn2.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION == 8
+        assert conn2.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION
         assert conn2.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
         # Existing v7 rows intact
@@ -311,7 +311,7 @@ def test_hybrid_v7_tables_plus_recreated_v6_swarms_migrates_cleanly(tmp_path):
         conn2.execute("PRAGMA user_version = 0")
         conn2.commit()
         store_schema.migrate_v6_to_v7(conn2)
-        assert conn2.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION == 8
+        assert conn2.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION
         assert conn2.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='swarms'").fetchone() is None
         assert conn2.execute("SELECT COUNT(*) FROM messages WHERE scope_id='sw_live'").fetchone()[0] == 1
     finally:

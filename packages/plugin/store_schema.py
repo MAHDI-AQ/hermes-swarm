@@ -1,4 +1,4 @@
-"""Swarm bus SQLite schema (v8 + v24 scale tables: 21 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
+"""Swarm bus SQLite schema (v9 + v24 scale tables: 22 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 #: Additive lineage revision. v1 = zero-payload routing; v2 adds ``swarm_catalog`` and
 #: ``workspace_locks`` for cross-session history and the same-repo collision guard. The v2 DDL lives
 #: in ``_bus/lineage.py`` (``ensure_lineage_v2``) so it has exactly one owner; this module keeps the
@@ -67,7 +67,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         budget_json TEXT NOT NULL DEFAULT '{}',
         domain_pack TEXT NOT NULL DEFAULT '',
         oracle_manifest_json TEXT NOT NULL DEFAULT '{}',
-        paused_pods_json TEXT NOT NULL DEFAULT '[]'
+        paused_pods_json TEXT NOT NULL DEFAULT '[]',
+        close_capsule_json TEXT NOT NULL DEFAULT '{}'
     )""",
     "CREATE INDEX IF NOT EXISTS idx_scopes_root ON scopes(root_swarm_id, parent_scope_id)",
     "CREATE INDEX IF NOT EXISTS idx_scopes_owner ON scopes(owner_session, created_ts)",
@@ -206,16 +207,45 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_ts REAL NOT NULL DEFAULT 0,
         PRIMARY KEY(scope_id, key)
     )""",
+    """CREATE TABLE IF NOT EXISTS member_snapshots (
+        scope_id TEXT NOT NULL,
+        child_session TEXT NOT NULL,
+        root_swarm_id TEXT NOT NULL DEFAULT '',
+        tip_session_id TEXT NOT NULL DEFAULT '',
+        role_name TEXT NOT NULL DEFAULT '',
+        role_profile TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        calls INTEGER NOT NULL DEFAULT 0,
+        tool_calls INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0.0,
+        turns INTEGER NOT NULL DEFAULT 0,
+        deliverables_json TEXT NOT NULL DEFAULT '[]',
+        digest_json TEXT NOT NULL DEFAULT '{}',
+        source TEXT NOT NULL DEFAULT '',
+        started_ts REAL NOT NULL DEFAULT 0.0,
+        stopped_ts REAL,
+        captured_ts REAL NOT NULL,
+        PRIMARY KEY (scope_id, child_session)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_member_snapshots_root ON member_snapshots(root_swarm_id, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_member_snapshots_session ON member_snapshots(child_session)",
 )
-SCHEMA_V8 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
-SCHEMA_V7 = SCHEMA_V8
+SCHEMA_V9 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
+SCHEMA_V8 = SCHEMA_V9
+SCHEMA_V7 = SCHEMA_V9
 V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "artifacts")
 V12_TABLES = ("facts", "artifact_annotations", "reviews")
 V18_TABLES = ("campaigns", "epochs", "backlog_items", "events")
 V19_TABLES = ("merge_queue", "pending_external_actions", "audit_chain")
 V8_TABLES = ("claim_history", "worktrees")
 V24_TABLES = ("scope_counters", "runtime_kv")
-ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES
+V9_TABLES = ("member_snapshots",)
+ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES + V9_TABLES
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts", "events")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "threads", "notes", "escalations", "slots", "swarms", "members")
 _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -305,6 +335,14 @@ _V8_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "steps": (
         ("orphaned", "INTEGER DEFAULT 0"),
         ("wave_num", "INTEGER DEFAULT 1"),
+    ),
+}
+#: v9.0 dual-database lifecycle sync: the close capsule lives beside the scope row, and the
+#: per-member telemetry snapshot is a child table (``member_snapshots``). Both are additive: a v8
+#: reader that never selects the column keeps working against an upgraded database.
+_V9_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "scopes": (
+        ("close_capsule_json", "TEXT NOT NULL DEFAULT '{}'"),
     ),
 }
 
@@ -777,6 +815,41 @@ def ensure_v24_schema(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+def ensure_v9_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure the v9.0 dual-database lifecycle tables (``member_snapshots``, capsule column)."""
+    for stmt in (
+        """CREATE TABLE IF NOT EXISTS member_snapshots (
+            scope_id TEXT NOT NULL,
+            child_session TEXT NOT NULL,
+            root_swarm_id TEXT NOT NULL DEFAULT '',
+            tip_session_id TEXT NOT NULL DEFAULT '',
+            role_name TEXT NOT NULL DEFAULT '',
+            role_profile TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+            calls INTEGER NOT NULL DEFAULT 0,
+            tool_calls INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            turns INTEGER NOT NULL DEFAULT 0,
+            deliverables_json TEXT NOT NULL DEFAULT '[]',
+            digest_json TEXT NOT NULL DEFAULT '{}',
+            source TEXT NOT NULL DEFAULT '',
+            started_ts REAL NOT NULL DEFAULT 0.0,
+            stopped_ts REAL,
+            captured_ts REAL NOT NULL,
+            PRIMARY KEY (scope_id, child_session)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_member_snapshots_root ON member_snapshots(root_swarm_id, scope_id)",
+        "CREATE INDEX IF NOT EXISTS idx_member_snapshots_session ON member_snapshots(child_session)",
+    ):
+        conn.execute(stmt)
+    _apply_additive_columns(conn, _V9_COLUMNS)
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     _apply_additive_columns(conn, _V71_COLUMNS)
@@ -797,6 +870,7 @@ def _ensure_all_v8(conn: sqlite3.Connection) -> None:
     ensure_v20_schema(conn)
     ensure_v8_schema(conn)
     ensure_v24_schema(conn)
+    ensure_v9_schema(conn)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> bool:

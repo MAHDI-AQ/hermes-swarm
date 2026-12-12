@@ -623,12 +623,14 @@ const Panel = memo(function Panel({
   onOpenSession,
   onMutate,
   onLoadOlderBoard,
-  telemetry
+  telemetry,
+  storedSession = ''
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
   const [highlightSeq, setHighlightSeq] = useState(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [pastOpen, setPastOpen] = useState(false)
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
   const { mountId } = useContext(PaneContext)
@@ -656,6 +658,7 @@ const Panel = memo(function Panel({
     setWorkstreamFilter('all')
     setHighlightSeq(null)
     setPaletteOpen(false)
+    setPastOpen(false)
     closeMascotInspector(mountId)
     closeLightbox(mountId)
   }, [viewer, mountId])
@@ -699,6 +702,11 @@ const Panel = memo(function Panel({
   useEffect(() => {
     const onKey = event => {
       if (event.key !== 'Escape') return
+      if (pastOpen) {
+        event.stopPropagation()
+        setPastOpen(false)
+        return
+      }
       if (paletteOpen) {
         event.stopPropagation()
         setPaletteOpen(false)
@@ -730,7 +738,7 @@ const Panel = memo(function Panel({
     if (!node) return undefined
     node.addEventListener('keydown', onKey)
     return () => node.removeEventListener('keydown', onKey)
-  }, [paletteOpen, selectedMember, activeWorkstreamId, onClose, onSelectMember, mountId])
+  }, [pastOpen, paletteOpen, selectedMember, activeWorkstreamId, onClose, onSelectMember, mountId])
 
   const onPointerDown = useCallback(
     event => {
@@ -866,7 +874,17 @@ const Panel = memo(function Panel({
                 onOpenBoardSeq: openBoardSeq,
                 onSelectScope
               })
-            : jsx(GraphTab, {
+            : tab === 'past'
+              ? jsx(PastSwarmsPanel, {
+                  t,
+                  ctx,
+                  viewer,
+                  storedSession,
+                  onMutate,
+                  selectedId: uiAt(ui, uiKey, 'pastSwarm') || '',
+                  onSelect: id => setPastSwarm(uiKey, id)
+                })
+              : jsx(GraphTab, {
                 state: data,
                 onSelectMember: openMemberDrawer,
                 onOpenBoardSeq: openBoardSeq,
@@ -918,7 +936,8 @@ const Panel = memo(function Panel({
           onTab,
           onClose,
           onOpenPalette: () => setPaletteOpen(true),
-          onExportBundle: handleExportBundle
+          onExportBundle: handleExportBundle,
+          onOpenPast: () => setPastOpen(true)
         },
         'head'
       ),
@@ -942,7 +961,21 @@ const Panel = memo(function Panel({
           onExportBundle: handleExportBundle
         },
         'palette'
-      )
+      ),
+      pastOpen
+        ? jsx(
+            PastSwarmsDrawer,
+            {
+              t,
+              ctx,
+              viewer,
+              storedSession,
+              onMutate,
+              onClose: () => setPastOpen(false)
+            },
+            'past'
+          )
+        : null
     ]
   })
 })
@@ -1506,7 +1539,8 @@ function SwarmSurface({ ctx }) {
                 onOpenSession,
                 onMutate,
                 onLoadOlderBoard: loadOlderBoard,
-                telemetry: tele
+                telemetry: tele,
+                storedSession: effStoredSession
               },
               'panel'
             )

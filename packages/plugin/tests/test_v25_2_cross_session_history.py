@@ -349,7 +349,9 @@ def test_closed_swarm_survives_a_fresh_session_after_routing_is_pruned(env):
     assert inspected["members"] == 0
     assert [v["verdict"] for v in inspected["verdicts"]] == ["pass"]
     assert any(a["type"] == "verdict" for a in inspected["artifacts"])
-    assert inspected["capsule"] == {"present": False}  # v8 store: no close capsule yet
+    # v9 (Wave 2.2): close now writes a real capsule, so the archive links it instead of {present: False}.
+    assert inspected["capsule"]["present"] is True
+    assert len(inspected["capsule"]["digest"]) == 64
 
 
 def test_inspect_archive_links_a_close_capsule_when_one_exists(env):
@@ -358,8 +360,7 @@ def test_inspect_archive_links_a_close_capsule_when_one_exists(env):
     opened = _open(repo, "sess_owner")
     swarm = opened["scope_id"]
     _close("sess_owner")
-    # Additive column the v8->v9 migration will own; the archive must read it without depending on it.
-    env.conn.execute("ALTER TABLE scopes ADD COLUMN close_capsule_json TEXT NOT NULL DEFAULT ''")
+    # The v9 schema owns this column now; the archive must still read whatever an older store holds.
     capsule = {
         "totals": {"cost_usd": 1.25, "total_tokens": 4096, "calls": 12},
         "members": [{"name": "coder", "total_tokens": 4096}],
