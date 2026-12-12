@@ -45,7 +45,7 @@ the `66c2e70` numbers as `66c2e70` numbers.
 
 | Tier | Combinations |
 |---|---|
-| **Supported** | Windows 11 x64 with Hermes Agent `1.0.0`, `PyYAML`, and a Python environment that can run the host; macOS and Linux x86_64 with the same Python/dependency set; WSL2 with its own `$HERMES_HOME`. The suite ran on Python `3.11` in CI on all three OSes; installer and helper scripts ran on `3.14.9`; the WSL2 live lab ran install, `--verify`, `doctor` and one model-backed swarm. |
+| **Supported** | Windows 11 x64 with Hermes Agent `1.0.0`, `PyYAML`, and a Python environment that can run the host; macOS and Linux x86_64 with the same Python/dependency set; WSL2 with its own `$HERMES_HOME`. The suite ran on Python `3.11` in CI on all three OSes; installer and helper scripts ran on `3.14.9`; the WSL2 live lab ran install, `--verify`, `doctor` and one model-backed swarm. macOS is supported with one known limitation: TCC-protected paths (`~/Documents`, `~/Library/...`, the TCC store) are **best effort**, because a hosted runner pre-grants Full Disk Access ([v25/os02-tcc-exception.md](v25/os02-tcc-exception.md)). |
 | **Best effort** | Windows 10; macOS Intel; Linux arm64; Python `3.12`–`3.13`; Hermes Agent versions `>=0.21.4` but below `1.0.0`. These are plausible but unverified here. |
 | **Unsupported** | Hermes Agent `<0.21.4` (the manifest requires `>=0.21.4`); a Python environment without `PyYAML`; releases below `24.0.0`. |
 
@@ -59,7 +59,7 @@ interpreters from the absence of a declaration.
 |---|---|---|
 | Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `66c2e70`: `1057 passed, 11 skipped` (`1068 collected`); CI Windows `1055 passed, 13 skipped`; desktop build, SSR, Chromium, install + `--verify` all passed. |
 | Windows 10 | **Unverified** | Same installer code path is intended to work; no run in this tree. |
-| macOS (Apple silicon) | **Tested (CI)** | CI `macos-latest` at `66c2e70`: `1050 passed, 18 skipped`; desktop build/SSR and install passed. |
+| macOS (Apple silicon) | **Tested (CI); TCC best effort** | CI `macos-latest` at `66c2e70`: `1050 passed, 18 skipped`; desktop build/SSR and install passed. TCC-protected paths are a known limitation: the image pre-grants Full Disk Access, so the darwin-only TCC oracle skips with a per-candidate classification; OS-02 is a signed P1 exception until a non-FDA Mac run ([v25/os02-tcc-exception.md](v25/os02-tcc-exception.md)). |
 | macOS (Intel) | **Best effort / Unverified** | No run. |
 | Linux x86_64 (glibc) | **Tested (CI)** | CI `ubuntu-latest` at `66c2e70`: `1049 passed, 19 skipped`; desktop build/SSR and install passed. |
 | Linux arm64 | **Unverified** | No run. |
@@ -112,8 +112,8 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Rollback + two-version drill | **Tested** | `scripts/rollback.py --drill --to <24.0.0> --candidate <24.1.0 copy>` runs install → upgrade → rollback → verify → bus round-trip and exits `0` (`test_rollback_drill_two_versions`). A live pid gives `4`, an unreadable database gives `5` with the install untouched. |
 | Support bundle | **Tested** | `scripts/support_bundle.py` writes a zip of versions, counters, doctor output, and a redacted log tail; a planted API key, bearer token, `sk-` key, email, and home path do not appear in any member (`test_support_bundle_redacts_secrets_and_paths`). |
 | Namespace gate | **Tested** | 9 + 7 tools, `0` collisions. |
-| Audit gate self-test | **Tested** | `python scripts/audit_score.py --selftest` → `PASS` (good=0, bad=1, empty=2). |
-| Full 101-question audit | **Complete; gate still red** | 101/101 answered across 13 domains against `3857258`. The release gate (`scripts/audit_score.py` over the 13 `final-*.json` packages) reports `records=101 passed=99 unresolved=2 blockers=1`, exit `1`: **OS-02 (P1, UNVERIFIED)** only; `ARCH-08` is the one non-blocking P2 FAIL. INS-03/INS-06/INS-08 are PASS in `final-ins.json`. Read `docs/v25/audit-ledger.md` and `docs/v25/release-gate.md` for the authoritative per-domain status. |
+| Audit gate self-test | **Tested** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0, bad=1, empty=2, accepted=0, expired=1, p0_exception=1, p0_row=1`): the gate proves it can pass, fail, refuse an empty audit, accept a live P1, refuse an expired one and refuse a P0. |
+| Full 101-question audit | **Complete; gate passes with 1 signed P1 exception** | 101/101 answered across 13 domains against `3857258`. The release gate (`scripts/audit_score.py` over the 13 `final-*.json` packages plus `docs/v25/exceptions.yaml`) reports `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`, exit `0`. The one open P1 is **OS-02** (`UNVERIFIED`, macOS TCC-protected paths), covered by a signed exception (owner `repository owner`, expires `2027-03-12`); `ARCH-08` is the one non-blocking P2 FAIL. INS-03/INS-06/INS-08 are PASS in `final-ins.json`. The exception is not a PASS: read `docs/v25/audit-ledger.md`, `docs/v25/release-gate.md` and `docs/v25/os02-tcc-exception.md`. |
 
 ## Feature scenarios
 

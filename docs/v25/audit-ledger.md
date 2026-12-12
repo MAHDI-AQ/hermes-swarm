@@ -13,6 +13,7 @@
 | `FAIL` | reproduced defect; fix + test required |
 | `BLOCKED` | a dependency prevented the test; owner named |
 | `FIXED` | fix landed, but the auditor has not re-run; not PASS yet |
+| `ACCEPTED EXCEPTION` | a non-PASS P1 covered by an unexpired signed exception in `exceptions.yaml`; non-blocking, but never a `PASS`, and blocking again after its expiry |
 
 ## Candidate
 
@@ -41,18 +42,20 @@
 | GIT | 8 | 4 | 3 | 1 | 8 | 8 | 0 | worktree-git |
 | API | 8 | 3 | 5 | 0 | 8 | 8 | 0 | board-api |
 | UI | 7 | 1 | 4 | 2 | 7 | 7 | 0 | desktop-ui |
-| OS | 8 | 1 | 6 | 1 | 8 | 7 | 1 | cross-platform |
+| OS | 8 | 1 | 6 | 1 | 8 | 7 | 0 | cross-platform |
 | MKT | 7 | 3 | 3 | 1 | 7 | 7 | 0 | marketplace |
 | OPS | 7 | 2 | 4 | 1 | 7 | 7 | 0 | operations |
-| **Total** | **101** | **51** | **41** | **9** | **101** | **99** | **1** | — |
+| **Total** | **101** | **51** | **41** | **9** | **101** | **99** | **0** | — |
 
 `Passed` and `Open P0/P1` are the **release-gate view**, recomputed from the 13 final packages
 exactly as `docs/v25/release-gate.md` runs them
-(`records=101 passed=99 unresolved=2 blockers=1`, `verdicts: FAIL=1, PASS=99, UNVERIFIED=1`, exit `1`).
+(`records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`, exit `0`). OS-02 is not
+passed and is not closed: it is an **accepted P1 exception** (see “Signed exceptions” below), which
+is why the OS domain shows 7/8 passed and 0 open P0/P1 in the same row.
 **Answered** = a package or verifier observation exists. A question counts as passed only when every
 scored record for it is `PASS`. **Open P0/P1** is the unresolved set at the severity the gate applies,
-`max(bank.severity, finding.severity)`. The single blocking row is OS-02 (P1, `UNVERIFIED`);
-`ARCH-08` remains a P2 non-blocking FAIL, and INS-03/INS-06/INS-08 were re-issued PASS in
+`max(bank.severity, finding.severity)`, *after* a valid signed exception moves a row out of the
+blocker set. `ARCH-08` remains a P2 non-blocking FAIL, and INS-03/INS-06/INS-08 were re-issued PASS in
 `final-ins.json`. The `P0/P1/P2` columns are the
 question bank's planned severities and sum to `101` (`51/41/9`).
 
@@ -60,20 +63,23 @@ Scoring the **whole** `docs/v25/findings/` directory instead — which still hol
 packages plus every `reverify*.json` — reports `records=213 passed=53 unresolved=53 blockers=46`,
 exit `1`: it scores audit packages that were never rewritten after their fix, and it skips 23 of the
 25 verification artifacts (the other two, `reverify4-ops.json` and `reverify5-ops.json`, load as
-ordinary packages). That number is deliberately not the release number. Both gates stay red until the
-one row below is closed, which means re-issuing the auditor package for that question, not only
-re-running the probes.
+ordinary packages). That number is deliberately not the release number.
 
 ## Blocker register
 
-`scripts/audit_score.py` over the 13 final packages exits `1` on exactly **one** row: OS-02
-(**P1**, `UNVERIFIED`). INS-03, INS-06 and INS-08 are PASS in `final-ins.json` at `8c2d2df`. Every
-other row below is kept as history: its "Re-audit" column is the last verifier verdict, and a
-`PASS`/`PASS_WITH_RESIDUALS` row no longer blocks the gate. The one blocking row:
+`scripts/audit_score.py` over the 13 final packages exits **`0`** on
+`records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`: there is **no blocking row**.
+The one row that would block on evidence alone is OS-02 (**P1**, `UNVERIFIED`), covered by the signed
+P1 exception below; `ARCH-08` is a P2 FAIL and is non-blocking by severity. INS-03, INS-06 and INS-08
+are PASS in `final-ins.json` at `8c2d2df`. Every other row in the table further down is kept as
+history: its "Re-audit" column is the last verifier verdict, and a `PASS`/`PASS_WITH_RESIDUALS` row no
+longer blocks the gate.
 
-| Question | Effective severity | Finding |
-|---|---|---|
-| OS-02 | **P1** `UNVERIFIED` | APFS case-collision and TCC-protected path probes remain unmeasured |
+| Question | Effective severity | Finding | Gate status |
+|---|---|---|---|
+| OS-02 | **P1** `UNVERIFIED` / **ACCEPTED EXCEPTION** | APFS case-collision and TCC-protected path probes: APFS measured in CI, TCC unmeasurable on a hosted runner | Non-blocking under `docs/v25/exceptions.yaml`, expires `2027-03-12` |
+| ARCH-08 | P2 `FAIL` | dead helpers and a no-op compatibility stub | Non-blocking (P2) |
+
 
 | ID | Severity | Finding | Owner | Fix wave | Re-audit |
 |---|---|---|---|---|---|
@@ -107,7 +113,7 @@ other row below is kept as history: its "Re-audit" column is the last verifier v
 | UI-06 | P2 | transcripts and member grids are unvirtualized; “Load older” bypasses the 1200-item cap | desktop-ui | fixed in `a73f05a` | **PASS** `reverify4-ui.json` @`68b43b7` — 1200-item cap on older/live merges; 120-cell member window with Show more |
 | UI-07 | P1 | no host/plugin or API-version negotiation; a mismatched gateway renders a silently degraded cockpit | desktop-ui | fixed in `a73f05a` | **PASS** `reverify5-ui.json` @`6217c3c` — plugin_version 23.9.9/25.0.0 banner, silent matching 24.0.0, v:3 skeletal partial, v:99, persistence; built bundle probe 23/23 |
 | OS-01 | P2 | junctioned worktree root turns every Windows lane write into a false “worktree-isolated” block (spellings normalise) | cross-platform | fixed in `a73f05a` | **PASS** `reverify4-git-os.json` @`68b43b7` — junction-in worktree allows, escape/plain/`..` block |
-| OS-02 | P1 | macOS case-insensitive APFS and TCC-protected paths unmeasured; claim/glob keys case-sensitive on every POSIX host | cross-platform | open | **UNVERIFIED** `final-os7.json` @`a569ae3` — macOS CI suite green, but the APFS case-collision/TCC probe itself is still unmeasured; this is the only row the release gate still fails |
+| OS-02 | P1 | macOS case-insensitive APFS and TCC-protected paths unmeasured; claim/glob keys case-sensitive on every POSIX host | cross-platform | accepted exception `ab49424` (no code wave) | **UNVERIFIED / ACCEPTED EXCEPTION** `final-os7.json` @`a569ae3` + `docs/v25/exceptions.yaml` @`ab49424` — APFS case-collision measured in CI on the real boot volume, TCC refusal unmeasurable on a hosted runner; signed P1 (owner `repository owner`, accepted `2026-12-12`, expires `2027-03-12`), non-blocking, returns to a blocker on expiry |
 | OS-03 | P1 | read-only home raises a raw traceback with a fail-open hook; a symlinked worktree root blocks every write on Linux | cross-platform | fixed in `a73f05a` | **PASS_WITH_RESIDUALS** `reverify4-os-install.json` @`68b43b7` — typed install/read-only/ACL errors; hook fail-open residual remains P2 |
 | OS-04 | P1 | UTF-8 BOM before the first `plugins:` key appends a second plugins block and drops other enabled plugins | cross-platform | fixed in `a73f05a` | **PASS** `reverify4-os-install.json` @`68b43b7` — one block, BOM/EOL/comments preserved, duplicate refused |
 | OS-05 | P1 | lane processes are never registered, so cancel/shutdown kill nothing and detached children survive as “success” | cross-platform | fixed in `6217c3c` | **PASS_WITH_RESIDUALS** `reverify4-os-install.json` + CI `48803865663` @`6217c3c` — production lease registers/kills tree, macOS/Linux suite green after ps/zombie/own-group fixes; P3 attribution residual |
@@ -145,10 +151,13 @@ other row below is kept as history: its "Re-audit" column is the last verifier v
 
 **Re-verified at `68b43b7` / `6217c3c`:** `reverify4-git-os.json` — PASS (16/16: eval/subshell alias bodies block both roles; cmd/PowerShell verbs block outside lane; junction containment). `reverify4-os-install.json` — OS-05/04/03 PASS_WITH_RESIDUALS. `reverify5-ui.json` — all UI-07/03/06 clauses PASS on the built bundle (plugin skew 23.9.9/25.0.0, silent 24.0.0, v:3 skeletal, 1200-item cap, 120-cell window). `reverify5-ops.json` — OPS-01/02/05/06/07 PASS; OPS-04 PASS_WITH_RESIDUALS (pre-v24 tags lack `--verify`/pre-seeded config; documented). `final-mkt7.json` — all MKT-01..07 PASS at `f3ce174`; support matrix, checklist and ledger agree. CI run `48882721600` at `25d931e` is green on Windows, macOS, Linux, host-doctor and docs. Earlier: ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 PASS on `b20c185`; COLD-03/05/08 on `5e78998`; GIT-04/07/08, DATA-06/07, API-02/03/07/08 on `9b23b4e`.
 
-Blocking findings: **OS-02 (P1, UNVERIFIED)** is the only gate blocker. INS-03 (bank P0), INS-06
+Blocking findings: **none**. OS-02 (P1, `UNVERIFIED`) is the only row that would block on evidence
+alone, and it is covered by the signed P1 exception below — non-blocking while the exception is
+unexpired, blocking again the day after `2027-03-12`. INS-03 (bank P0), INS-06
 (bank P1) and INS-08 (bank P1) were re-issued PASS in `final-ins.json` at `8c2d2df`; the scorer uses
-`max(bank.severity, finding.severity)` (`scripts/audit_score.py:142-156`), so a future downgrade cannot
-hide. Non-blocking finding still recorded as `FAIL`: ARCH-08 (P2 dead helpers). Resolved with residuals,
+`max(bank.severity, finding.severity)` (`scripts/audit_score.py`), so a future downgrade cannot
+hide and a P1 exception can never cover a P0. Non-blocking finding still recorded as `FAIL`: ARCH-08
+(P2 dead helpers). Resolved with residuals,
 not blockers: UI-06,
 OS-01, OS-03, OS-05, OPS-02, OPS-04, OPS-05, SCALE-04, DATA-07, MKT-07. LIFE-05 was fixed and
 re-verified PASS; its residual is signature-based idempotency (edited summary/files can append).
@@ -173,11 +182,18 @@ the workflow matrix was defined but never ran for that SHA. The current green ru
 
 ## Signed exceptions (P1 only)
 
-| Question | Reason | Owner | Expiry | Compensating control |
-|---|---|---|---|---|
-| — | — | — | — | — |
+The machine-readable register is [`exceptions.yaml`](exceptions.yaml); `scripts/audit_score.py` reads
+it by default (`--exceptions PATH`) and prints `accepted_exceptions=N`. This table is the human copy —
+keep the two in step.
+
+| Question | Reason | Owner | Accepted | Expiry | Compensating control |
+|---|---|---|---|---|---|
+| OS-02 | GitHub-hosted macOS pre-grants Full Disk Access to `/bin/bash` and the runner agent chain (`actions/runner-images` `configure-tccdb-macos.sh`), so no protected path can refuse a job: run `48946794085` reports all six candidates `readable` and the darwin oracle skips with its per-candidate classification. A real TCC denial needs a Mac whose process was never granted FDA, and none was reachable before the release date. The APFS half is measured in CI and is not excepted. | `repository owner` | `2026-12-12` | `2027-03-12` | (1) APFS CI probe on the real case-insensitive boot volume (`test_v25_claim_case_folding.py::test_real_macos_volume_is_probed`) plus the case-sensitive override contract test; (2) typed TCC fail-closed tests (`test_v25_macos_tcc_paths.py`: classifier, `EPERM`/`EACCES`/absent/readable envelope, installer `HOME_NOT_WRITABLE`) pinned on every OS; (3) manual run of `packages/plugin/tests/test_v25_macos_tcc_paths.py` on a non-FDA Mac before the next release, per [`os02-tcc-exception.md`](os02-tcc-exception.md); (4) support matrix marks macOS supported with TCC best-effort/known limitation. |
 
 No P0 exception is allowed. A P1 exception without an expiry is not an exception; it is a release lie.
+An exception never turns a non-PASS row into a PASS: the row keeps its verdict, stays in
+`unresolved`, and only leaves `blockers`. The gate refuses (exit `2`) a file whose policy or entry
+claims P0.
 
 ## Change log
 
@@ -200,3 +216,5 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | 2026-12-11 | `3857258` | UI/OS/MKT/OPS audited: 29 answers, 10 PASS / 18 FAIL / 1 UNVERIFIED. UI 4/7, OS 2/8, MKT 3/7, OPS 1/7. Coverage now 101/101; unresolved P0/P1 = 16 (1 P0 GIT-02, 15 P1), P2/P3 = 9 |
 | 2026-12-11 | `3857258` | Reverify3: core 14/14 PASS across 57 probes (governance/API/UX/reliability), capacity PASS (3 P3 residuals), GIT-02 FAIL narrowed to `eval`/subshell `-c` alias bodies (GIT-02c/02d/02f). API-06, REV-GOV-SKIP, REV-UX-STATUS, REV-API-405, REV-RELIABILITY and REV-CAPACITY close |
 | 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed at that SHA (101 answered, 76 passed, 16 open P0/P1 — the audit-package view; the gate view recorded then was 96 passed / 3 blocking, and is now `passed=99 blockers=1`), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |
+| 2026-12-12 | `ab49424` | OS-02 accepted as a signed P1 exception (owner `repository owner`, accepted `2026-12-12`, expires `2027-03-12`): `docs/v25/exceptions.yaml` added and `scripts/audit_score.py` gained `--exceptions` (default that file), `accepted_exceptions=N`, P0 refusal and expiry enforcement. Gate is `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`, exit `0`; `tests/test_v25_release_exceptions.py` pins accepted/expired/P0/exit-0. macOS stays supported; TCC is best-effort and re-opens as a blocker on expiry |
+
