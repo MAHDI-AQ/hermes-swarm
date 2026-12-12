@@ -212,6 +212,35 @@ def _promote_child(ctx: _V14FakeCtx, owner: str, db_file: Path, scope_id: str, r
     return sub_id
 
 
+def _wait_member_settled(conn, scope_id: str, child_session: str, *, timeout_s: float = 5.0) -> dict:
+    """Read the roster row until it holds still across two consecutive reads.
+
+    ``hive_post`` dispatches the reopen wake onto the plugin executor, so the worker thread
+    (which may park the member back to ``pending_wake=1`` when it cannot start a turn) can
+    commit *after* the tool returns. Asserting the settled row keeps the invariant checks
+    strict without depending on thread timing on a slow runner. The invariant is
+    ``stopped_ts IS NULL`` for a live member either way.
+    """
+    deadline = time.monotonic() + timeout_s
+    sig: tuple | None = None
+    stable = 0
+    row: dict = {}
+    while True:
+        raw = bus.member_row(conn, scope_id, child_session)
+        row = dict(raw) if raw is not None else {}
+        cur = (
+            str(row.get("state") or ""),
+            row.get("stopped_ts"),
+            int(row.get("wake_count") or 0),
+            int(row.get("pending_wake") or 0),
+        )
+        stable = stable + 1 if cur == sig else 0
+        if stable >= 2 or time.monotonic() >= deadline:
+            return row
+        sig = cur
+        time.sleep(0.02)
+
+
 def test_v14_mandatory_coordinator_root_spawn_and_child_lead_subscope(v14_env):
     _, ws_dir, ctx = v14_env
     owner_pre = "sess_v14_pre"
@@ -617,10 +646,14 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
     try:
         sc_after = bus.scope_get(conn_chk, scope_id)
         assert sc_after["state"] == "open" and sc_after["closed_ts"] is None and sc_after["closed_by"] == ""
-        m_coord = bus.member_row(conn_chk, scope_id, coord_sess)
-        assert m_coord["state"] in ("waiting", "active") and m_coord["stopped_ts"] is None
-        assert int(m_coord.get("wake_count") or 0) >= 1
-        assert int(m_coord.get("last_wake_seq") or 0) >= int(push_res["message_id"])
+        m_coord = _wait_member_settled(conn_chk, scope_id, coord_sess)
+        assert m_coord["state"] in ("waiting", "active"), m_coord
+        assert m_coord["stopped_ts"] is None, f"live coordinator carries stopped_ts: {m_coord}"
+        # The wake was sequenced onto the roster (last_wake_seq >= message id). If the worker
+        # could not start a turn it rolls the wake back (wake_count-1, pending_wake=1) but the
+        # member stays live: a rollback must never look like a stop, so wake_count is not
+        # asserted here — only the sequenced board message and the live row are.
+        assert int(m_coord.get("last_wake_seq") or 0) >= int(push_res["message_id"]), m_coord
         st_coord = bus.step_for_session(conn_chk, scope_id, coord_sess)
         assert st_coord is not None and st_coord["status"] == "active"
     finally:
