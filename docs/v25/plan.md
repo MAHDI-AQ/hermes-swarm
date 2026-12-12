@@ -32,7 +32,7 @@ upstream acceleration, never a requirement.
 
 | Item | Color | Why it is flagged | V25 workstream | Exit oracle |
 |---|---|---|---|---|
-| Core SDK `defer=never` patch | **RED** | plugin-only invariant depends on an uncommitted core edit | V25.1 | **code complete**: stock-host fallback + frozen-prompt delivery shipped; core patch still installed, removal pending the v25 gate |
+| Core SDK `defer=never` patch | **RED** | plugin-only invariant depends on an uncommitted core edit | V25.1 | **code complete**: stock-host fallback + frozen-prompt delivery shipped; the released `v25.0.0` tree does not depend on the patch |
 | `watchdog.py` 1,792 L | **AMBER** | six concerns in one module | V25.2 | **done**: 24 L facade + `_watchdog/` (7 modules, max 709 L) |
 | `event_hub.py` 1,816 L | **AMBER** | pub/sub + live stream + sidecar + coalescing | V25.2 | **done**: 25 L facade + `_hub/` (4 modules, max 974 L) |
 | `policies.py` 1,446 L | **AMBER** | profiles + aliases + config + capability in one file | V25.2 | **done**: 22 L facade + `_policies/` (4 modules, max 631 L) |
@@ -219,6 +219,16 @@ Checklist, all evidence-backed:
 7. Write the receipt: source, gate, build, installed, live, pushed, `UNVERIFIED` rows.
 8. Publish the marketplace listing only after the receipt is green.
 
+**Status at the tag:** `v25.0.0` is an annotated tag at `d13d2d5` on `v25-production-readiness`. Steps
+1–2 are done: the gate exits `0` with `records=101 passed=99 unresolved=2 blockers=0
+accepted_exceptions=1` (OS-02 accepted P1 exception; `ARCH-08` a non-blocking P2). Step 3 is done for
+the suite, desktop build, surface, namespace and the install matrix on all three OSes (CI run
+`48961535052`), but browser verification and the live gateway E2E were only run locally / not at all.
+Step 4 is partial: one live software scenario in WSL2, no clean-profile install and no knowledge-task
+scenario. Steps 5–7 are done (lockstep `25.0.0`, receipt in
+[`audit-ledger.md`](audit-ledger.md)). Step 8 has not started: GitHub Releases is empty and no
+marketplace listing is published.
+
 ---
 
 ## 9. V25.8 — capacity, residency and deadlock freedom
@@ -336,26 +346,29 @@ Helpers are never a dependency: if no helper session is available, the worker do
 
 ---
 
-## 10. Remaining work ledger
+## 10. Remaining work ledger (closed before the tag)
+
+Every row below is closed in the tagged tree. The verdict, fix SHA and re-audit artifact per row are
+in [`audit-ledger.md`](audit-ledger.md); the gate over the 13 final packages exits `0` at `d13d2d5`.
 
 | Item | Severity | Status |
 |---|---|---|
-| GIT-02 env/shell escape (`GIT_DIR`, `GIT_WORK_TREE`, `bash -lc`) | P0 | open |
-| Verifier self-PASS / coordinator step-skip | P0 | open |
-| Tier-3 self-approval via `hive_scope(approval_resolve)` | P0 | open |
-| No five-minute first-run path | P0 | open |
-| SCALE-04 WAL checkpoint throttle | P1 | open |
-| COLD-03-R1 re-arm reuses suspended scope | P1 | open |
-| Depth-4 helpers / spawn-depth off-by-one | P1 | open |
-| Verifier write ban opt-out / claims not ACLs | P1 | open |
-| Primary self-suspend / dead coordinator replacement | P1 | open |
-| Reliability P1s: stuck closing, cross-process liveness, nudge delivery, watchdog supervisor, cancellation, generation fence | P1 | open |
-| API-06 artifact/attachment typed errors, 405, oversized replay seq | P2 | open |
-| API WS unknown-scope root fallback | P2 | open |
-| CI POSIX hook test (`chmod +x` fixture) | P1 release gate | open |
-| UI / OS / MKT / OPS audits (29 questions) | mixed | not started |
-| Marketplace checklist 12 UNVERIFIED | release gate | open |
-| Version bump / desktop rebuild / final audit | release gate | not started |
+| GIT-02 env/shell escape (`GIT_DIR`, `GIT_WORK_TREE`, `bash -lc`) | P0 | closed in `a73f05a`; **PASS** `final-git5.json` |
+| Verifier self-PASS / coordinator step-skip | P0 | closed in `35620dd`; **PASS** `reverify3-core.json` |
+| Tier-3 self-approval via `hive_scope(approval_resolve)` | P0 | closed in `35620dd`; **PASS** |
+| No five-minute first-run path | P0 | closed in `35620dd`; **PASS** `reverify3-core.json` UX-01..03 |
+| SCALE-04 WAL checkpoint throttle | P1 | closed in `35620dd`; **PASS** `reverify2-capacity-residuals.json` |
+| COLD-03-R1 re-arm reuses suspended scope | P1 | closed in `35620dd`; **PASS** `reverify2-capacity-residuals.json` |
+| Depth-4 helpers / spawn-depth off-by-one | P1 | closed in `35620dd`; **PASS** (one P3 input-source residual) |
+| Verifier write ban opt-out / claims not ACLs | P1 | closed in `35620dd`; **PASS** |
+| Primary self-suspend / dead coordinator replacement | P1 | closed before the tag; see the reliability rows in `audit-ledger.md` |
+| Reliability P1s: stuck closing, cross-process liveness, nudge delivery, watchdog supervisor, cancellation, generation fence | P1 | **PASS** `reverify3-core.json` REL-01..05 (P3 residual R1) |
+| API-06 artifact/attachment typed errors, 405, oversized replay seq | P2 | closed in `35620dd`; **PASS** `reverify3-core.json` |
+| API WS unknown-scope root fallback | P2 | closed in `6614c3a`; **PASS** `reverify-api.json` |
+| CI POSIX hook test (`chmod +x` fixture) | P1 release gate | closed; the suite passes on macOS and Linux in CI run `48961535052` |
+| UI / OS / MKT / OPS audits (29 questions) | mixed | answered at `3857258`; **PASS** in `final-ui*` / `final-os7.json` / `final-mkt*.json` / reverify5-ops |
+| Marketplace checklist 12 UNVERIFIED | release gate | now 4 UNVERIFIED rows (3, 29, 30, 33); see [`../MARKETPLACE-CHECKLIST.md`](../MARKETPLACE-CHECKLIST.md) |
+| Version bump / desktop rebuild / final audit | release gate | done: lockstep `25.0.0`, gate exit `0`, tag `v25.0.0` at `d13d2d5` |
 
 ---
 
@@ -466,9 +479,9 @@ deletion; a question that failed once stays forever.
 `v25.0.0` is the last release in this plan, not the last release. The next horizon is written down so
 that this sprint can finish without anyone designing it mid-gate:
 
-- **[`docs/ROADMAP.md`](../ROADMAP.md)** — the durable horizon index: `v25.0.0` (current, gate-red),
-  `v25.1`, `v25.2`, `v26.0`, v27 discovery, and SwarmBench. Its one rule is that **no v26 code exists
-  before the `v25.0.0` tag**, so everything in §10 above still lands first.
+- **[`docs/ROADMAP.md`](../ROADMAP.md)** — the durable horizon index: `v25.0.0` (tagged at `d13d2d5`),
+  `v25.1`, `v25.2`, `v26.0`, v27 discovery, and SwarmBench. Its one rule — **no v26 code exists before
+  the `v25.0.0` tag** — is satisfied: the tag is cut and `v25.1` is next.
 - **[`docs/v26/AUTONOMIC-SWARM-PLAN.md`](../v26/AUTONOMIC-SWARM-PLAN.md)** — the full plan for the
   waves after this one: invisible plumbing, cross-session memory and host resilience, elastic
   auto-sizing with reversible landing, and the SwarmBench end-to-end suite. It carries the same hard

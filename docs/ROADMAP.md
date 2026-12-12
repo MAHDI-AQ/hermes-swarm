@@ -5,22 +5,28 @@ the only roadmap; sprint detail lives in the per-release plans it links to.
 
 | Horizon | Scope | Status | Gate to cross | Plan |
 |---|---|---|---|---|
-| **v25.0.0** | Production-readiness: 100% plugin-only core, separation-of-concerns splits, real 3-OS install matrix, security red team, scenario E2E, marketplace packaging | **current — gate-red, untagged** | `python scripts/audit_score.py` exits `0` over the 13 final domain packages | [`docs/v25/plan.md`](v25/plan.md), [`docs/v25/release-gate.md`](v25/release-gate.md) |
-| **v25.1** | Invisible plumbing: path virtualization, implicit human claims, event-driven claim waits, auto-oracles and in-submit verification | planned, **blocked on the v25.0.0 tag** | Wave 1 exit targets in SwarmBench | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-1-v251-invisible-plumbing-and-workspace-virtualization) |
+| **v25.0.0** | Production-readiness: 100% plugin-only core, separation-of-concerns splits, real 3-OS install matrix, security red team, scenario E2E, marketplace packaging | **tagged `v25.0.0` at `d13d2d5`**; gate PASS with one accepted P1 exception (OS-02); no GitHub Release | `python scripts/audit_score.py` exits `0` over the 13 final domain packages | [`docs/v25/plan.md`](v25/plan.md), [`docs/v25/release-gate.md`](v25/release-gate.md) |
+| **v25.1** | Invisible plumbing: path virtualization, implicit human claims, event-driven claim waits, auto-oracles and in-submit verification | **next** — branch `v25.1-invisible-plumbing` cut from the tag | Wave 1 exit targets in SwarmBench | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-1-v251-invisible-plumbing-and-workspace-virtualization) |
 | **v25.2** | Cross-session memory, dual-database lifecycle sync, host/environment resilience (updates, MCP tools, provider outages, sleep, non-git folders) | planned, **blocked on v25.1** | Wave 2 exit targets in SwarmBench | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-2-v252-cross-session-memory-dual-database-sync-and-host-resilience) |
-| **v26.0** | Elastic auto-sizing, autonomic failure reshaping, reversible landing, proof capsules, repo flywheel | planned, **blocked on v25.2** | Wave 3 exit targets + a green `v25.0.0` tag in history | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-3-v260-elastic-auto-sizing-autonomic-self-healing-and-reversibility) |
+| **v26.0** | Elastic auto-sizing, autonomic failure reshaping, reversible landing, proof capsules, repo flywheel | planned, **blocked on v25.2** | Wave 3 exit targets; `v25.0.0` is tagged in history | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-3-v260-elastic-auto-sizing-autonomic-self-healing-and-reversibility) |
 | **v27 discovery** | Read-only 120-question universal-harness discovery: 12 domains across tools, topologies, projects, context, models, silent bugs, friction, lifecycle, verification, UX, observability and simplification | planned, **blocked on v25.0.0 and v26.0** | 120/120 answered with `file:line` evidence; 3 reports + scorecard returned to the external consultant | [`docs/v27-discovery/README.md`](v27-discovery/README.md), [`QUESTION-BANK.md`](v27-discovery/QUESTION-BANK.md) |
 | **SwarmBench** | Continuous end-to-end verification suite: 10 scripted scenarios, deterministic mock model in CI, real models in release labs | planned, **grows with every wave** | 10/10 scenarios green on the release candidate | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-4-swarmbench-continuous-verification-suite) |
 
 ## The one rule
 
-**No v26 code before the `v25.0.0` tag.**
+**No v26 code before the `v25.0.0` tag.** The tag now exists: `v25.0.0` is an annotated tag at
+`d13d2d5` on `v25-production-readiness`, cut from a green gate.
 
 - The release gate at [`docs/v25/release-gate.md`](v25/release-gate.md) scores 99 of 101 questions PASS
-  and still exits `1` on one blocking row: `OS-02` P1 unverified (macOS APFS case-collision/TCC);
-  `ARCH-08` (P2) is the one non-blocking FAIL. `INS-03` P0, `INS-06` P1 and `INS-08` P1 are now PASS
-  in the final INS package. While the gate is red, `v25.0.0` does not exist and neither does any
-  branch for the work below.
+  and exits `0`: `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`. `OS-02`
+  (P1, macOS APFS case-collision/TCC) is the one accepted exception — signed, non-blocking until
+  `2027-03-12`, blocking again the day after — and its manual non-FDA Mac checklist is still owed
+  before the next release ([`docs/v25/os02-tcc-exception.md`](v25/os02-tcc-exception.md)).
+  `ARCH-08` (P2) is the one non-blocking FAIL. `INS-03` P0, `INS-06` P1 and `INS-08` P1 are PASS
+  in the final INS package.
+- Tag evidence: CI run `48961535052` at `d13d2d5` is green on all five jobs (Windows, macOS, Linux,
+  host-doctor, docs). GitHub Releases is still empty and no marketplace listing is published, so the
+  tag is the artifact: install from `git checkout v25.0.0`.
 - Wave 1 lands on `v25.1-invisible-plumbing`, Wave 2 on `v25.2-dual-store`, Wave 3 on
   `v26-autonomic-lifecycle`. Each branch is cut from the tagged release, never from an untagged trunk.
 - **v27 discovery starts only after `v26.0` is closed and tagged.** It is a read-only 120-question
@@ -47,8 +53,8 @@ the only roadmap; sprint detail lives in the per-release plans it links to.
 
 | Doc | What it answers |
 |---|---|
-| [`docs/v25/plan.md`](v25/plan.md) | How `v25.0.0` gets to green: plugin-only core, module splits, install matrix, red team, E2E, packaging |
-| [`docs/v25/release-gate.md`](v25/release-gate.md) | The exact command and the exact rows that still block the tag |
+| [`docs/v25/plan.md`](v25/plan.md) | How `v25.0.0` got to green: plugin-only core, module splits, install matrix, red team, E2E, packaging |
+| [`docs/v25/release-gate.md`](v25/release-gate.md) | The exact command and the exact rows the gate scores, including the one accepted exception |
 | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md) | Waves 1–4: mechanics, module map, targets, stop conditions, acceptance evidence |
 | [`docs/v26/README.md`](v26/README.md) | Short index into the v26 plan |
 | [`docs/v27-discovery/README.md`](v27-discovery/README.md) | The v27 discovery plan: entry/exit gates, domains, deliverables, read-only rules |

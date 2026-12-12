@@ -1,9 +1,10 @@
 # Marketplace Readiness Checklist
 
-Candidate: `hermes-swarm` `25.0.0` on branch `v25-production-readiness` at the v25.0.0 release commit
-(current branch head). This checklist was updated after the V25.3/V25.4/V25.6 workstreams and
-re-verified against CI run `48940243523`; version bumps and releases remain out of scope until the
-v25 gate.
+Candidate: `hermes-swarm` `25.0.0`, tagged **`v25.0.0` at `d13d2d5`** on branch
+`v25-production-readiness`. This checklist was updated after the V25.3/V25.4/V25.6 workstreams and the
+v25 release gate, and re-verified against CI run `48961535052` at that commit. The tag exists; no
+GitHub Release and no marketplace listing is published, so the publish rows below stay `UNVERIFIED`
+until they are actually done.
 
 Legend:
 
@@ -24,15 +25,15 @@ supports it.
 | 4 | Installer dry-run | **PASS** | `python scripts/install.py --dry-run` printed the plugin, desktop, and both skill targets; config was already enabled; exit `0`. |
 | 5 | Installer `--verify` after install | **PASS** | `test_v25_install_matrix.py` installs into a temp `--hermes-home`, then `--verify` exits `0` with matching SHA-256 manifest; the live user home remains older than this branch (expected drift). |
 | 6 | Uninstaller | **PASS** | `test_v25_install_matrix.py` uninstalls from a temp home (including read-only files) and re-runs idempotently; it does not delete `$HERMES_HOME/plugin-data/swarm-bus/`. |
-| 7 | Python test suite | **PASS** | CI run `48940243523` at `66c2e70`: Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`. Local Windows `1057 passed, 11 skipped` (`1068 collected`). |
-| 8 | Test suite warnings | **PASS (one third-party warning)** | The final run has one third-party `StarletteDeprecationWarning` from `fastapi.testclient`/`httpx`; no project warning. |
+| 7 | Python test suite | **PASS** | CI run `48961535052` at `d13d2d5`: Windows `1093 passed, 19 skipped`; macOS `1088 passed, 24 skipped`; Linux `1087 passed, 25 skipped`. Local Windows on the previous `66c2e70` tree: `1057 passed, 11 skipped` (`1068 collected`). |
+| 8 | Test suite warnings | **PASS (third-party + one OS-02 probe notice)** | At `d13d2d5` the suite reports one third-party `StarletteDeprecationWarning` (`fastapi.testclient`/`httpx`) on Windows and Linux, plus on macOS only the darwin OS-02 probe's `UserWarning` that no TCC candidate refused the process. No project warning. |
 | 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks, exit `0`). |
 | 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v25.0.0`, 23 modules, 23,748 L, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK` (exit `0`). |
 | 11 | Desktop headless Chromium suite | **PASS** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including capacity/profile strip and windowed member grid. A real Desktop app mount remains unverified. |
 | 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
 | 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`, `accepted=0`, `expired=1`, `p0_exception=1`, `p0_row=1`). |
 | 14 | Full 101-question audit | **PASS (complete; 1 signed P1 exception)** | `101/101` answered across 13 domains at `3857258`. The gate over the 13 `final-*.json` packages plus `docs/v25/exceptions.yaml` is `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`, exit `0`: OS-02 (P1, `UNVERIFIED`) is covered by a signed exception (owner `repository owner`, expires `2027-03-12`); `ARCH-08` is the one non-blocking P2 FAIL. INS-03/INS-06/INS-08 are PASS in `final-ins.json`. Completion is PASS; OS-02 is not measured. |
-| 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48940243523` at `66c2e70`: all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
+| 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48961535052` at `d13d2d5` (the tagged commit): all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
 | 16 | Security policy | **PASS** | `SECURITY.md` states supported versions, private reporting, scope, exclusions, and handling. |
 | 17 | Private advisory channel reachable | **PASS (disabled, documented)** | `GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting` returns `{"enabled":false}`; `SECURITY.md` and `README.md` document the fallback public-issue channel. |
 | 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
@@ -49,8 +50,8 @@ supports it.
 | 29 | Dependency and supply-chain policy | **UNVERIFIED** | No vendored Python packages; desktop `plugin.js` is zero-dependency. But `PyYAML` is required by the installer and custom packs, and FastAPI/Starlette/Uvicorn are host-provided. The plan's "zero runtime dependencies" claim does not hold as written. |
 | 30 | Architecture dossiers regenerated for v25 | **UNVERIFIED** | `docs/architecture/01`–`06` are v23 behavioral dossiers with v24 addenda; `file:line` pointers were not regenerated against this branch. |
 | 31 | No core files or bridge coupling | **PASS** | `git ls-files` has `0` files under `hermes-agent/` and `0` tracked `antigravity*` files; no static `import`/`from` of `antigravity*` exists under `packages/`. Host internals are accessed through the host API, not modified. |
-| 32 | Version frozen at `25.0.0` | **PASS** | All version-bearing files report `25.0.0`; the bump is the release lockstep. |
-| 33 | Marketplace listing | **UNVERIFIED** | No listing, store metadata, or published release exists. Do not publish until the rows above are resolved. |
+| 32 | Version frozen at `25.0.0` and tagged | **PASS** | All version-bearing files report `25.0.0`; `v25.0.0` is an annotated tag at `d13d2d5`. |
+| 33 | Marketplace listing | **UNVERIFIED** | The tag exists at `d13d2d5`; no GitHub Release, listing, or store metadata exists. Do not publish until the rows above are resolved and OS-02's manual Mac checklist is run. |
 | 34 | V25.3 platform/install matrix | **PASS (CI + live lab)** | Windows real-handle lock/upgrade/uninstall passes; CI installs, verifies and runs the suite on macOS/Linux; the isolated WSL2 lab installs, verifies and runs a model-backed swarm. A non-admin clean-profile run is still unverified. |
 | 35 | V25.4 security red team | **PASS** | `test_v25_security_redteam.py` covers SEC-01..08 with negative controls; fixed Tier-3 PowerShell/execute_code bypasses, metadata SSRF, and dashboard error redaction. Residual: `Origin: null` is accepted for Desktop compatibility (defense-in-depth, documented). |
 | 36 | V25.5 scenario E2E | **PASS (one live software scenario)** | Isolated WSL2 `/swarm` run built and verified a self-contained Snake game: 18,229-byte `index.html`, real coder/documenter/verifier team, QA 18/19, Chromium loop/score/pause/restart/game-over checks. Knowledge task, crash/restart, 50-member scale and 24→25 upgrade remain unverified; four P1 usability defects are recorded in `docs/v25/live-lab-report.md`. |
@@ -63,13 +64,16 @@ supports it.
 | UNVERIFIED | 4 |
 | **Total** | **36** |
 
-The repository is **release-candidate ready on the tested evidence**: documentation, license,
-namespace separation, version lockstep, full unit/SSR/Chromium checks, install/uninstall/rollback,
-the 101-question audit, the 3-OS CI matrix, host-doctor, templates, and one live model-backed
-software scenario pass. Remaining UNVERIFIED rows are 4 (clean-profile cold install), 29
-(dependency/supply-chain policy), 30 (v25 dossier regeneration), and 33 (marketplace listing); the
-release gate is separately red on one blocking audit row (OS-02 P1, UNVERIFIED), with `ARCH-08` (P2)
-the one non-blocking FAIL, so "ready" here means ready to keep testing, not ready to publish. The
+The repository is **release-ready on the tested evidence, and `v25.0.0` is tagged at `d13d2d5`**:
+documentation, license, namespace separation, version lockstep, full unit/SSR/Chromium checks,
+install/uninstall/rollback, the 101-question audit, the 3-OS CI matrix, host-doctor, templates, and one
+live model-backed software scenario pass. Remaining UNVERIFIED rows are 4 (clean-profile cold install),
+29 (dependency/supply-chain policy), 30 (v25 dossier regeneration), and 33 (marketplace listing). The
+release gate is **PASS** — `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`,
+exit `0` — with OS-02 (P1, `UNVERIFIED`) carried by a signed exception until `2027-03-12` and
+`ARCH-08` (P2) the one non-blocking FAIL. "Ready" here means the code is tagged and installable from
+the tag; it does not mean OS-02 is measured or that anything is published: the manual non-FDA Mac
+checklist in [v25/os02-tcc-exception.md](v25/os02-tcc-exception.md) is still owed. The
 live lab found four P1 usability defects
 (worktree path confusion, submit-without-verification, escape-latch recovery, orphan browser on
 stop); they are recorded in [v25/live-lab-report.md](v25/live-lab-report.md) and are not claimed as
