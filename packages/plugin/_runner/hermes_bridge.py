@@ -175,6 +175,173 @@ def _is_quota_or_rate_error(exc: Any) -> bool:
     return any(tok in low for tok in ("429", "quota", "rate_limit", "rate limit", "insufficient_quota", "capacity"))
 
 
+# ── Wave 2.3: host internals canary ───────────────────────────────────────────
+#
+# The persistent runner reaches into *private* hermes-agent modules (``_build_child_*``,
+# ``_run_child_lifecycle``, ``open_persistence``). A future host release may rename one,
+# and a rename must degrade to public subagent delegation — not crash a spawn halfway.
+
+_HOST_INTERNALS_TTL_S = 300.0
+_HOST_INTERNALS_LOCK = threading.Lock()
+_HOST_INTERNALS_CACHE: dict[str, Any] = {}
+
+#: (module, attr, required, why) — ``required`` probes gate the persistent runner.
+_HOST_INTERNALS_PROBES: tuple[tuple[str, str, bool, str], ...] = (
+    ("agent.subagents.results", "_build_child_preserving_parent_tools", True, "persistent child build"),
+    ("agent.subagents.results", "_run_child_lifecycle", True, "child turn lifecycle"),
+    ("persistence_assembly", "open_persistence", True, "transcript resume"),
+    ("persistence_assembly", "profile_scope", True, "transcript resume"),
+    ("persistence.conversation.messages", "ConversationRequest", True, "transcript resume"),
+    ("agent.subagent_lifecycle", "get_active_subagent_parent", False, "root-owner capture"),
+    ("agent.subagent_lifecycle", "bind_subagent_parent", False, "root-owner capture"),
+    ("tools.calls", "suppress_post_tool_call_hook", False, "hook suppression"),
+    ("agent.subagents.spawn", "_build_child_agent", False, "kwargs signature filter"),
+    ("agent.subagents.sessions", "stored_child_session", False, "tip session resume"),
+    ("agent.subagents.config", "_load_config", False, "child iteration budget"),
+)
+
+
+def verify_host_internals(*, force: bool = False) -> dict[str, Any]:
+    """Probe the private host hooks the persistent runner depends on (cached, fail-safe).
+
+    Returns ``{"ok", "compat", "missing", "optional_missing", "checked", "ts"}``.
+    ``compat`` is ``"ok"`` or ``"host_internals_drift"`` so callers (``/swarm doctor``,
+    registration, the persistent runner) can surface a non-fatal compatibility flag
+    instead of failing a spawn.
+    """
+    now = time.time()
+    if not force:
+        with _HOST_INTERNALS_LOCK:
+            cached = dict(_HOST_INTERNALS_CACHE) if _HOST_INTERNALS_CACHE else {}
+        if cached and (now - float(cached.get("ts") or 0.0)) <= _HOST_INTERNALS_TTL_S:
+            return {**cached, "cached": True}
+    missing: list[str] = []
+    optional_missing: list[str] = []
+    checked: list[str] = []
+    for module_path, attr, required, why in _HOST_INTERNALS_PROBES:
+        label = f"{module_path}.{attr}"
+        checked.append(label)
+        try:
+            resolved = _resolve_dynamic_attr(module_path, attr)
+        except Exception:
+            resolved = None
+        if resolved is None:
+            (missing if required else optional_missing).append(f"{label} ({why})")
+            continue
+        if attr.startswith("_build") or attr.endswith("_lifecycle") or attr.startswith("open_"):
+            if not callable(resolved):
+                (missing if required else optional_missing).append(f"{label} (not callable)")
+    out = {
+        "ok": not missing,
+        "compat": "ok" if not missing else "host_internals_drift",
+        "missing": missing,
+        "optional_missing": optional_missing,
+        "checked": checked,
+        "ts": now,
+        "cached": False,
+    }
+    with _HOST_INTERNALS_LOCK:
+        _HOST_INTERNALS_CACHE.clear()
+        _HOST_INTERNALS_CACHE.update(out)
+    return out
+
+
+def host_internals_ok(*, force: bool = False) -> bool:
+    """True when every *required* private host hook still resolves."""
+    return bool(verify_host_internals(force=force).get("ok"))
+
+
+def host_bridge_posture(*, force: bool = False) -> str:
+    """``"persistent"`` when private host hooks are intact, else ``"delegation"``."""
+    return "persistent" if host_internals_ok(force=force) else "delegation"
+
+
+def reset_host_internals_cache_for_tests() -> None:
+    with _HOST_INTERNALS_LOCK:
+        _HOST_INTERNALS_CACHE.clear()
+
+
+# ── Wave 2.3: provider outage classification ─────────────────────────────────
+#
+# A 401, a 402, an exhausted quota or a refused local endpoint is *not* the task
+# failing. Burning ``step.attempt`` on one converts an infrastructure pause into a
+# permanent freeze, so outages are classified separately and never counted.
+
+_PROVIDER_AUTH_RE = re.compile(
+    r"\b401\b|unauthori[sz]ed|invalid[_ ]api[_ ]key|authentication[_ ]error|invalid[_ ]token|no api key",
+    re.IGNORECASE,
+)
+_PROVIDER_PAYMENT_RE = re.compile(
+    r"\b402\b|payment[_ ]required|insufficient[_ ](?:credit|funds|balance)|billing|out of credits",
+    re.IGNORECASE,
+)
+_PROVIDER_QUOTA_RE = re.compile(
+    r"\b429\b|quota|rate[_ ]?limit|insufficient_quota|too many requests|capacity",
+    re.IGNORECASE,
+)
+_PROVIDER_UNREACHABLE_RE = re.compile(
+    r"connectionrefused|connection refused|errno 111|\[winerror 10061\]|newconnectionerror"
+    r"|maxretryerror|failed to establish a new connection|name or service not known",
+    re.IGNORECASE,
+)
+_PROVIDER_UNAVAILABLE_RE = re.compile(
+    r"\b50[234]\b|service unavailable|overloaded|temporarily unavailable|bad gateway|gateway timeout",
+    re.IGNORECASE,
+)
+
+
+def classify_provider_outage(exc: Any) -> dict[str, Any] | None:
+    """Classify *exc* as a provider/infrastructure outage, else ``None``.
+
+    Returns ``{"kind", "status", "reason", "burns_attempt": False, "park", "resume"}``.
+    ``park`` is the roster/watchdog reason to record; ``resume`` names how the lane
+    comes back (``resume_on_command`` for interactive pauses).
+    """
+    if exc is None:
+        return None
+    try:
+        text = str(exc)
+    except Exception:
+        text = repr(exc)
+    type_name = type(exc).__name__ if not isinstance(exc, str) else ""
+    blob = f"{type_name} {text}"
+    status = 0
+    with contextlib.suppress(Exception):
+        raw_status = getattr(exc, "status_code", None) or getattr(exc, "status", None) or getattr(exc, "code", None)
+        status = int(raw_status or 0)
+    kind = ""
+    if _PROVIDER_UNREACHABLE_RE.search(blob) or (status == 0 and "ConnectionRefusedError" in blob):
+        kind = "provider_unreachable"
+    elif status == 401 or _PROVIDER_AUTH_RE.search(blob):
+        kind = "provider_auth"
+    elif status == 402 or _PROVIDER_PAYMENT_RE.search(blob):
+        kind = "provider_payment"
+    elif status == 429 or _PROVIDER_QUOTA_RE.search(blob):
+        kind = "provider_quota"
+    elif status in (500, 502, 503, 504) or _PROVIDER_UNAVAILABLE_RE.search(blob):
+        kind = "provider_unavailable"
+    if not kind:
+        return None
+    if not status:
+        for tok in ("401", "402", "429", "500", "502", "503", "504"):
+            if re.search(rf"\b{tok}\b", blob):
+                status = int(tok)
+                break
+    return {
+        "kind": kind,
+        "status": status,
+        "reason": text.strip()[:240] or kind,
+        "burns_attempt": False,
+        "park": "paused_provider",
+        "resume": "resume_on_command",
+    }
+
+
+def is_provider_outage(exc: Any) -> bool:
+    """True when *exc* is a provider/infrastructure outage rather than a task failure."""
+    return classify_provider_outage(exc) is not None
+
+
 def _resolve_reasoning_effort(
     ctx: Any,
     profile: RoleProfile,

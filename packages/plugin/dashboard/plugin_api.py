@@ -88,7 +88,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
     _routes_read: (
         "_state_table_columns", "_empty_totals", "_add_totals", "_telemetry_for_conn",
         "telemetry", "state", "brief", "audit_verify_endpoint", "replay_endpoint",
-        "flamegraph_endpoint", "_TRANSCRIPT_FIELDS", "_transcript_for_conn", "transcript",
+        "flamegraph_endpoint", "_TRANSCRIPT_FIELDS", "_transcript_for_conn", "transcript", "swarms",
     ),
     _ws_transport: (
         "_LANE_STREAM_EVENTS", "_WS_IGNORED_HUB_EVENTS",
@@ -132,6 +132,8 @@ router.api_route("/replay", methods=_READ_METHODS)(_routes_read.replay_endpoint)
 router.post("/fork")(_routes_write.fork_endpoint)
 router.api_route("/flamegraph", methods=_READ_METHODS)(_routes_read.flamegraph_endpoint)
 router.api_route("/transcript", methods=_READ_METHODS)(_routes_read.transcript)
+# Wave 2.1: cross-session history (Past Swarms). Read-only, owner-scoped; additive to API v3.
+router.api_route("/swarms", methods=_READ_METHODS)(_routes_read.swarms)
 
 # --- unmatched-route envelope -------------------------------------------------------------
 # FastAPI/Starlette answer a wrong method with 405 {"detail": "Method Not Allowed"} and an

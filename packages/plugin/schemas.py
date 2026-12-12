@@ -312,12 +312,29 @@ HIVE_SCOPE = {
                     "campaign_open", "campaign_status", "campaign_next_epoch",
                     "campaign_pause", "campaign_resume", "backlog_add", "backlog_list",
                     "audit_verify", "approvals_list", "approval_resolve",
-                    "ack_root_changes",
+                    "ack_root_changes", "history", "inspect_archive",
                 ],
             },
             "target": {
                 "type": ["string", "null"],
                 "description": "Single lane/role selector (alias of targets[0]).",
+            },
+            "repo": {
+                "type": "string",
+                "enum": ["current", "all"],
+                "description": "Scope of action='history': this repository (default) or every repository.",
+            },
+            "query": {"type": "string", "description": "Substring filter on goal, repo label or swarm id for action='history'."},
+            "mine_only": {"type": "boolean", "description": "Only swarms opened by this session on action='history'."},
+            "pinned": {"type": "boolean", "description": "Filter (history) or set the pin flag of an archived swarm."},
+            "target_swarm_id": {"type": "string", "description": "Archived root swarm to read on action='inspect_archive'."},
+            "repo_mode": {
+                "type": "string",
+                "enum": ["attach", "queue", "isolated_branch"],
+                "description": (
+                    "Answer to a repo_collision: 'attach' shares the live swarm's repository, 'queue' waits, "
+                    "'isolated_branch' opens on its own branch. Omit to receive the typed choice."
+                ),
             },
             "from_seq": {"type": "integer", "minimum": 0},
             "steer_note": {"type": "string"},

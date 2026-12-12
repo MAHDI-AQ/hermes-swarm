@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -30,6 +31,87 @@ from .telemetry_budget import (
     _args_hash, _check_budget_and_record_span, _consec_err_get, _failure_streak_get,
     classify_tool_activity,
 )
+
+#: Extra tool metadata (``{tool_name: {"readOnlyHint": bool}}``) registered by the host or
+#: tests, so an MCP tool's own annotations can lift the unknown-tool default.
+_TOOL_METADATA: dict[str, Any] = {}
+_SHADOW_GIT_MOD: Any = None
+
+
+def register_tool_metadata(names_meta: Mapping[str, Any] | None) -> None:
+    """Register per-tool metadata (e.g. MCP ``readOnlyHint``) for the unknown-tool gate."""
+    if not isinstance(names_meta, Mapping):
+        return
+    for raw_name, meta in names_meta.items():
+        name = str(raw_name or "").strip()
+        if name:
+            _TOOL_METADATA[name] = meta
+
+
+def reset_tool_metadata_for_tests() -> None:
+    _TOOL_METADATA.clear()
+
+
+def _load_shadow_git() -> Any:
+    """Load the dependency-free ``_runner/shadow_git`` module without importing ``_runner``.
+
+    ``shadow_git`` imports nothing from the plugin, so loading it straight from its file
+    keeps the pre-tool hot path from pulling in the whole runner package.
+    """
+    global _SHADOW_GIT_MOD
+    if _SHADOW_GIT_MOD is not None:
+        return _SHADOW_GIT_MOD
+    mod: Any = sys.modules.get("hermes_swarm_shadow_git")
+    if mod is None:
+        with contextlib.suppress(Exception):
+            import importlib.util
+
+            path = Path(__file__).resolve().parent.parent / "_runner" / "shadow_git.py"
+            spec = importlib.util.spec_from_file_location("hermes_swarm_shadow_git", str(path))
+            if spec is not None and spec.loader is not None:
+                loaded = importlib.util.module_from_spec(spec)
+                sys.modules["hermes_swarm_shadow_git"] = loaded
+                spec.loader.exec_module(loaded)
+                mod = loaded
+    if mod is None:
+        with contextlib.suppress(Exception):
+            from .._runner import shadow_git as _sg  # type: ignore[import-not-found]
+
+            mod = _sg
+    _SHADOW_GIT_MOD = mod
+    return mod
+
+
+def _shadow_bus_roots() -> tuple[str, ...]:
+    """Candidate ``<swarm-bus>`` roots a shadow repository may live under."""
+    roots: list[str] = []
+    env_root = str(os.environ.get("HERMES_SWARM_SHADOW_BUS_ROOT") or "").strip()
+    if env_root:
+        roots.append(env_root)
+    db_env = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    if db_env:
+        roots.append(os.path.dirname(os.path.abspath(db_env)))
+    with contextlib.suppress(Exception):
+        db_fn = getattr(_rs._bus_mod(), "db_path", None)
+        if callable(db_fn):
+            db_path = str(db_fn() or "").strip()
+            if db_path:
+                roots.append(os.path.dirname(os.path.abspath(db_path)))
+    return tuple(dict.fromkeys(r for r in roots if r))
+
+
+def _shadow_git_probe(root: str) -> dict[str, Any] | None:
+    """Probe a non-git project root through its registered shadow repo (Wave 2.3)."""
+    mod = _load_shadow_git()
+    if mod is None:
+        return None
+    with contextlib.suppress(Exception):
+        probe = mod.probe(root, bus_roots=_shadow_bus_roots())
+        if isinstance(probe, Mapping) and probe.get("ok"):
+            out = dict(probe)
+            out.pop("git_dir", None)
+            return out
+    return None
 
 
 _WAKE_ACTIONS = frozenset({"wake", "steer", "wait"})
@@ -1795,6 +1877,12 @@ def _project_root_probe(root: str) -> dict[str, Any]:
     try:
         head_res = subprocess.run([*cmd, "-C", base, "rev-parse", "HEAD"], **kw)
         if head_res.returncode != 0 or not str(head_res.stdout or "").strip():
+            # Wave 2.3: a non-git project root has no HEAD of its own. If the scope opened a
+            # separated shadow repository, probe through it so diff previews, tree-sha
+            # evidence and undo exist without a `.git` directory in the user's folder.
+            shadow = _shadow_git_probe(base)
+            if shadow is not None:
+                return shadow
             return {**empty, "error": "rev-parse HEAD failed"}
         st_res = subprocess.run([*cmd, "-C", base, "status", "--porcelain=v1", "-z"], **kw)
         if st_res.returncode != 0:
@@ -2907,12 +2995,172 @@ def _enforce_shared_repo_claim_fence(
     )
 
 
+def _tool_metadata_for(tool_name: str, call_metadata: Any = None) -> Any:
+    """Resolve a tool's declared metadata: this call's mapping first, then the registry."""
+    name = str(tool_name or "").strip()
+    if isinstance(call_metadata, Mapping):
+        for key in (name, name.lower()):
+            if key in call_metadata:
+                return call_metadata[key]
+        if any(k in call_metadata for k in ("readOnlyHint", "read_only_hint", "annotations", "metadata")):
+            return call_metadata
+    return _TOOL_METADATA.get(name)
+
+
+def _host_advertised_tool_names() -> set[str]:
+    """Names the live host currently exposes (its tool registry), when importable.
+
+    The static ``HOST_BUILTIN_TOOL_NAMES`` set is a floor, not a ceiling: a host release
+    that adds ``notes_v2`` must not start failing closed on a tool it itself advertises.
+    """
+    names: set[str] = set()
+    with contextlib.suppress(Exception):
+        import importlib
+
+        mod = sys.modules.get("tools.registry")
+        if mod is None:
+            mod = importlib.import_module("tools.registry")
+        registry = getattr(mod, "registry", None)
+        getter = getattr(registry, "get_all_entries", None)
+        if callable(getter):
+            names = {
+                str(getattr(entry, "name", "") or "").strip()
+                for entry in (getter() or [])
+                if str(getattr(entry, "name", "") or "").strip()
+            }
+    return names
+
+
+def _classify_entry_posture(entry: dict[str, Any], *, call_metadata: Any = None, known: Any = None) -> Any:
+    """Attach the unknown-tool posture to one entry and return it."""
+    name = str(entry.get("name") or "")
+    known_names: set[str] = set(known or ())
+    known_names.update(str(n) for n in getattr(_rs, "PUBLIC_HIVE_TOOL_NAMES", ()))
+    known_names.update(str(n) for n in getattr(_rs, "_HIVE_TOOL_NAMES", ()))
+    known_names.update(_host_advertised_tool_names())
+    posture = _policies.classify_tool_posture(
+        name,
+        metadata=_tool_metadata_for(name, call_metadata),
+        known_names=known_names,
+    )
+    entry["posture"] = posture
+    if posture.mutating:
+        entry["unknown_mutating"] = True
+    return posture
+
+
+def _unknown_tool_block_message(entry: Mapping[str, Any], role_profile: str, *, why: str) -> str:
+    """Denial text that names the rule and the tool, not just the role."""
+    posture = entry.get("posture")
+    rule = getattr(posture, "rule", "swarm:unknown-tool:mutating")
+    reason = getattr(posture, "reason", "")
+    name = str(entry.get("name") or "tool")
+    return (
+        f"[swarm] `{name}` is not a host built-in or hive_* tool and declares no readOnlyHint, "
+        f"so it defaults to mutating (rule {rule}). {why}"
+        + (f" ({reason})" if reason else "")
+        + " Publish the read-only annotation for it, or run it from a mutating-capable role."
+    )
+
+
+def _unknown_tool_approval_gate(
+    conn: Any,
+    session_id: str,
+    coords: tuple[str, str] | None,
+    scope_id: str,
+    entries: list[dict[str, Any]],
+    *,
+    role_profile: str = "",
+) -> dict[str, Any] | None:
+    """Require a parameter-bound Tier-3 approval for an unknown mutating tool.
+
+    An unknown tool on a mutating-capable lane is not blocked outright (the lane may
+    legitimately need that MCP server) but it is never *silently* run: the call needs a
+    sha256-bound approval, exactly like ``git push``. ``approval_has_valid`` consumes
+    the approval on the retry, so a stale approval cannot authorize a different payload.
+    """
+    if not entries or not scope_id:
+        return None
+    bus_m = _rs._bus_mod()
+    approve_fn = getattr(bus_m, "approval_has_valid", None)
+    for entry in entries:
+        name = str(entry.get("name") or "")
+        args_obj = entry.get("args_dict") if isinstance(entry.get("args_dict"), Mapping) else {}
+        blob = json.dumps(args_obj, sort_keys=True, default=str)
+        a_hash = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+        if callable(approve_fn):
+            try:
+                if approve_fn(conn, scope_id, tool_name=name, args_sha256=a_hash, consume=True):
+                    continue
+            except Exception:
+                pass
+        posture = entry.get("posture")
+        reason = getattr(posture, "reason", "") or "unknown tool"
+        return {
+            "action": "approve",
+            "message": (
+                f"[swarm] Unknown/third-party tool `{name}` ({reason}) is treated as mutating "
+                f"(rule swarm:unknown-tool:mutating) and needs a parameter-bound approval "
+                f"(sha256={a_hash[:12]}). Approve once to run exactly this payload, or have the "
+                "tool declare readOnlyHint=True for read-only lanes."
+            ),
+            "rule_key": f"swarm:unknown-tool:{a_hash[:16]}",
+        }
+    return None
+
+
+def _workspace_missing_message(root: str) -> str:
+    return (
+        f"[swarm] Project root {root!r} is gone (moved or deleted mid-run): this scope is "
+        "paused_workspace_missing, so no mutation can be verified or landed. Restore the folder "
+        "and run `/swarm resume`, or `hive_scope(action='close')` to retire the scope quietly."
+    )
+
+
+def _note_workspace_pause(conn: Any, scope_id: str, root: str, *, missing: bool) -> None:
+    """Record/clear ``paused_workspace_missing`` on the scope's watchdog state (best effort)."""
+    bus_m = _rs._bus_mod()
+    st_get = getattr(bus_m, "scope_watchdog_state_get", None)
+    st_set = getattr(bus_m, "scope_watchdog_state_set", None)
+    if not (callable(st_get) and callable(st_set)) or not scope_id:
+        return
+    with contextlib.suppress(Exception):
+        st = dict(st_get(conn, scope_id) or {})
+        if missing:
+            if not st.get("workspace_missing"):
+                st["workspace_missing"] = {"root": str(root or ""), "ts": time.time()}
+                st_set(conn, scope_id, st)
+        elif st.pop("workspace_missing", None) is not None:
+            st_set(conn, scope_id, st)
+
+
+def _resume_provider_pause_for_owner(conn: Any, scope_id: str, root_swarm_id: str) -> None:
+    """A Primary tool call proves the provider is answering again: lift ``paused_provider``.
+
+    The outage path parks lanes and mutes the watchdog until someone resumes. The owner's
+    own model having produced a tool call *is* that resume signal, so the pause is cleared
+    and the parked lanes are re-woken instead of waiting for a manual command.
+    """
+    bus_m = _rs._bus_mod()
+    st_get = getattr(bus_m, "scope_watchdog_state_get", None)
+    if not callable(st_get):
+        return
+    with contextlib.suppress(Exception):
+        st = st_get(conn, scope_id) or {}
+        if not isinstance(st, Mapping) or not st.get("provider_pause"):
+            return
+        from .._runner import child_turn as _child_turn  # local import: hooks must stay cheap
+
+        _child_turn.resume_after_provider_outage(conn, root_swarm_id or scope_id, scope_id)
+
+
 def _on_pre_tool_call(
     *,
     tool_name: str = "",
     args: Any = None,
     session_id: str = "",
     tool_call_id: Any = "",
+    tool_metadata: Any = None,
     **_: Any,
 ) -> dict[str, Any] | None:
     """Repair malformed tool_call envelopes, enforce circuit breaker, budget, Primary guard, write policy, and claims."""
@@ -3169,6 +3417,17 @@ def _on_pre_tool_call(
         any_browser = any(e["is_browser"] for e in entry_checks)
         any_primary_qa_shell = any(e["is_primary_qa_shell"] for e in entry_checks)
         any_exec = any(e["is_exec"] for e in entry_checks)
+        # Wave 2.3: any tool the plugin does not model is classified before the gates run.
+        # Unknown tools default to mutating, so an unannotated MCP server cannot slip past a
+        # vision-only Primary or a read-only judge just because its name is new.
+        unknown_mutating: list[dict[str, Any]] = []
+        known_tool_names = _host_advertised_tool_names()
+        for e in entry_checks:
+            if not e.get("name") or str(e["name"]).startswith("hive_") or e.get("name") == "tool_call":
+                continue
+            posture = _classify_entry_posture(e, call_metadata=tool_metadata, known=known_tool_names)
+            if bool(getattr(posture, "mutating", False)) and not e.get("is_delegate"):
+                unknown_mutating.append(e)
         # `git -C <root> commit` is a mutation the plain `git <sub>` regex never sees; keep the
         # envelope-moving paths below reachable so the git isolation guard can judge it.
         any_git_mut = any(e["git_mut"] for e in entry_checks)
@@ -3190,7 +3449,7 @@ def _on_pre_tool_call(
         if not (
             saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser
             or any_primary_qa_shell or any_exec or any_tier3 or any_git_mut or any_script or any_git_unknown
-            or any_opaque or any_virtual_read
+            or any_opaque or any_virtual_read or unknown_mutating
         ):
             return _allow_or_modify()
 
@@ -3289,9 +3548,25 @@ def _on_pre_tool_call(
 
             # 3c. Active explicit root swarm: Vision-Only Primary
             if is_owner:
+                # A tool call from the owner's own turn proves the provider answered: lift any
+                # paused_provider pause and re-wake the lanes it parked (Wave 2.3).
+                _resume_provider_pause_for_owner(conn, scope_id, root_id)
                 if _rs._is_explicit_swarm_scope(conn, scope) and (
-                    saw_primary_disallowed or any_write or any_exec or any_mut_shell or any_browser or any_primary_qa_shell
+                    saw_primary_disallowed or any_write or any_exec or any_mut_shell or any_browser
+                    or any_primary_qa_shell or unknown_mutating
                 ):
+                    if unknown_mutating:
+                        return _block_pre_tool_call(
+                            session_id, coords, eff_tool,
+                            _unknown_tool_block_message(
+                                unknown_mutating[0],
+                                role_profile or "primary",
+                                why=(
+                                    "A Vision-Only Primary never runs an unmodelled tool itself: "
+                                    "route it to @coordinator via `hive_spawn` / `hive_post`."
+                                ),
+                            ),
+                        )
                     has_coord = (
                         conn.execute(
                             "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' AND LOWER(role_profile) IN ('coordinator','lead') LIMIT 1",
@@ -3359,6 +3634,31 @@ def _on_pre_tool_call(
                     not eff.can_write and getattr(profile, "can_judge", False) and (scratch_dir or own_scratch_dirs)
                 )
                 virtual_rewrites: dict[int, dict[str, Any]] = {}
+                # Wave 2.3 (f): a project root that moved or vanished mid-run cannot be
+                # verified or landed, so mutations pause (paused_workspace_missing) instead of
+                # failing deep inside a git call with an opaque error.
+                will_mutate = any(
+                    e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["git_mut"] or bool(e.get("unknown_mutating"))
+                    for e in entry_checks
+                )
+                if project_root and will_mutate:
+                    if not os.path.isdir(project_root):
+                        _note_workspace_pause(conn, scope_id, project_root, missing=True)
+                        return _block_pre_tool_call(
+                            session_id, coords, eff_tool, _workspace_missing_message(project_root)
+                        )
+                    _note_workspace_pause(conn, scope_id, project_root, missing=False)
+                # Wave 2.3 (b): an unmodelled tool never reaches a read-only judge, even when the
+                # judge's own role would otherwise allow it to write its report into scratch.
+                if unknown_mutating and bool(getattr(eff, "read_only", False)):
+                    return _block_pre_tool_call(
+                        session_id, coords, eff_tool,
+                        _unknown_tool_block_message(
+                            unknown_mutating[0],
+                            role_profile,
+                            why=f"Role '{canon_role}' is read-only, so it cannot run it.",
+                        ),
+                    )
                 for e in entry_checks:
                     wn = e["name"]
                     if wn in _VIRTUAL_STRUCTURED_TOOLS and not e["is_shell"] and not e["is_exec"]:
@@ -3685,6 +3985,15 @@ def _on_pre_tool_call(
                             "Issue one file call per tool call and name the in-lane path directly.",
                         )
                     pending_modify = _v_top
+
+            # 4b. Wave 2.3: an unknown/third-party mutating tool needs a parameter-bound
+            # approval on a mutating-capable lane (never a silent run, never a hard block).
+            if unknown_mutating and not is_owner:
+                gate_res = _unknown_tool_approval_gate(
+                    conn, session_id, coords, scope_id, unknown_mutating, role_profile=role_profile
+                )
+                if gate_res is not None:
+                    return gate_res
 
             # 5. Claims gate
             mode = "warn" if (not _rs._CLAIMS_ENFORCE_OVERRIDE and str((scope or {}).get("tier") or "B").upper() == "A") else (_rs._CLAIMS_ENFORCE_OVERRIDE or "refuse")

@@ -592,8 +592,8 @@ def test_scenario_l_boot_reconcile_legacy_ro_migration_and_say_wake_retire_graph
     assert bus.member_row(conn, "sw_l", "stale_a")["state"] == "waiting"
     assert bus.open_claims(conn, "sw_l") == []
 
-    # 2. Exact 15-route surface preserved (/artifact & /attachment for v10 media; /brief & /campaign/control for v18; /audit/verify & /approvals/resolve for v19; /replay, /fork, /flamegraph for v20); POST /say handles wake + reply_to_seq resolve + retire
-    assert {r.path for r in plugin_api.router.routes} - {"/{unmatched_path:path}"} == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript", "/artifact", "/attachment", "/brief", "/campaign/control", "/audit/verify", "/approvals/resolve", "/replay", "/fork", "/flamegraph"}  # typed 405/404 fallback excluded
+    # 2. Exact 16-route surface preserved (/artifact & /attachment for v10 media; /brief & /campaign/control for v18; /audit/verify & /approvals/resolve for v19; /replay, /fork, /flamegraph for v20; /swarms for v25.2 history); POST /say handles wake + reply_to_seq resolve + retire
+    assert {r.path for r in plugin_api.router.routes} - {"/{unmatched_path:path}"} == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript", "/artifact", "/attachment", "/brief", "/campaign/control", "/audit/verify", "/approvals/resolve", "/replay", "/fork", "/flamegraph", "/swarms"}  # typed 405/404 fallback excluded
     esc = bus.escalation_open(conn, "sw_l", asked_by="stale_a", question="Use JSONL?")
     wake_say = plugin_api.say(
         {

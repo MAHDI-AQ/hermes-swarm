@@ -590,6 +590,7 @@ def test_v24_readonly_get_and_15_routes(tmp_path: Path, monkeypatch: pytest.Monk
         "/replay",
         "/fork",
         "/flamegraph",
+        "/swarms",
     }
     assert routes == expected
 

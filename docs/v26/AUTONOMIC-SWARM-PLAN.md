@@ -1,8 +1,10 @@
 # Autonomic swarms and full lifecycle resilience — `v25.1 → v26.0`
 
-> **Status: Planned, gated.** Nothing in this document is implemented. Every wave below is blocked on
-> the `v25.0.0` release tag; see [`docs/ROADMAP.md`](../ROADMAP.md) for the horizon order and
-> [`docs/v25/release-gate.md`](../v25/release-gate.md) for the rows that still hold the tag back.
+> **Status: Wave 1 implemented, not released.** Wave 1 (`v25.1`, invisible plumbing) is implemented on
+> branch `v25.1-invisible-plumbing` at `a7df413`; see the Wave 1 section for its CI evidence. It is
+> **not tagged and not published**. Waves 2–4 below are still planned and unstarted, each gated on the
+> wave before it; see [`docs/ROADMAP.md`](../ROADMAP.md) for the horizon order and
+> [`docs/v25/release-gate.md`](../v25/release-gate.md) for the rows behind the `v25.0.0` tag.
 > This is a handoff plan: it specifies mechanics, module placement, numeric targets, stop conditions
 > and the evidence each wave must produce.
 
@@ -86,6 +88,12 @@ slot wait at close.
 
 *Goal: agents never waste turns fighting worktree paths, missing test commands, read-only report paths,
 or a human co-editing the same repository.*
+
+> **Implemented, unreleased.** Wave 1 is implemented on `v25.1-invisible-plumbing` at `a7df413`, and CI
+> run `48985019000` is green on all five jobs (Windows, macOS, Linux, host-doctor, docs) with pytest
+> totals Windows 1149/19, macOS 1144/24, Linux 1143/25; the local run is 1151/17. No `v25.1` tag, no
+> GitHub Release and no marketplace listing exists — the branch is the artifact. SwarmBench scenarios
+> 1–3 and 9 (the Wave 1 exit targets) are still owed, so the wave is implemented, not exited.
 
 ### 1.1 Chroot-style path virtualization
 
@@ -475,3 +483,4 @@ proof, and a live proof is not a reason to leave an environment running.
 | Date | Change |
 |---|---|
 | 2026-12-12 | Plan filed from the engineering handoff draft. Status set to **Planned, gated** on `v25.0.0`; waves, module map, targets, stop conditions and acceptance evidence written down. No code, test or config touched. |
+| 2026-12-12 | Status moved to **Wave 1 implemented, not released**: Wave 1 landed on `v25.1-invisible-plumbing` at `a7df413`, CI run `48985019000` green on all five jobs (Windows 1149/19, macOS 1144/24, Linux 1143/25; local 1151/17). No tag, no release, no marketplace listing. Waves 2–4 remain planned and unstarted. |
