@@ -12,8 +12,18 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 8
-LINEAGE_SCHEMA_VERSION = 1
-LINEAGE_TABLES = ("session_routes", "active_roots", "scope_routes")
+#: Additive lineage revision. v1 = zero-payload routing; v2 adds ``swarm_catalog`` and
+#: ``workspace_locks`` for cross-session history and the same-repo collision guard. The v2 DDL lives
+#: in ``_bus/lineage.py`` (``ensure_lineage_v2``) so it has exactly one owner; this module keeps the
+#: base routing statements and the version every reader must agree on.
+LINEAGE_SCHEMA_VERSION = 2
+LINEAGE_TABLES = (
+    "session_routes",
+    "active_roots",
+    "scope_routes",
+    "swarm_catalog",
+    "workspace_locks",
+)
 LINEAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS session_routes (
         session_id TEXT PRIMARY KEY,
@@ -487,6 +497,14 @@ def ensure_lineage_schema(conn: sqlite3.Connection) -> None:
     try:
         for stmt in LINEAGE_SCHEMA_STATEMENTS:
             conn.execute(stmt)
+        # v2 (catalog + workspace locks) has one owner: ``_bus/lineage.ensure_lineage_v2``. Imported
+        # lazily so this module stays importable on its own (tests, tooling) without the bus package.
+        try:
+            from ._bus.lineage import ensure_lineage_v2 as _ensure_lineage_v2
+
+            _ensure_lineage_v2(conn)
+        except Exception:
+            pass
         conn.execute(f"PRAGMA user_version = {LINEAGE_SCHEMA_VERSION}")
         if need_tx:
             conn.commit()

@@ -359,12 +359,370 @@ def generate_morning_digest(store: Any, campaign_id: str, *, conn: Any = None, c
             with contextlib.suppress(Exception):
                 c.close()
 
+_REPO_MODES = ("attach", "queue", "isolated_branch")
+
+
+def _scope_repo_root_from_args(args: dict[str, Any]) -> str:
+    """Best-effort explicit project root for this scope open (args keys, goal text, or paths)."""
+    try:
+        return _t._extract_explicit_workspace_root(
+            args,
+            texts=(
+                _t._text(args.get("goal"), "goal", limit=65536),
+                _t._text(args.get("brief"), "brief", limit=65536),
+                _t._text(args.get("constraints"), "constraints", limit=65536),
+                _t._text(args.get("acceptance"), "acceptance", limit=65536),
+            ),
+            paths=_t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")),
+        )
+    except Exception:
+        return ""
+
+
+def _scope_repo_tag_key(mode: str) -> str:
+    return {"attach": "attached_root_swarm_id", "isolated_branch": "isolated_from_root_swarm_id"}.get(mode, "")
+
+
+def _scope_repo_guard_strict() -> bool:
+    """Is the same-repo guard blocking (``strict``) or advisory (default ``shared``)?
+
+    Default is advisory on purpose: a second tab in the same repository must never dead-end the
+    operator. It opens shared, is told exactly which live swarm owns the repo, and gets the typed
+    ``attach`` / ``queue`` / ``isolated_branch`` choice. Set ``HERMES_SWARM_REPO_GUARD=strict`` (or the
+    ``repo_collision_guard: strict`` config key) to refuse instead and require an explicit ``repo_mode``.
+    """
+    raw = ""
+    with contextlib.suppress(Exception):
+        raw = str(_t._runtime_cfg().get("repo_collision_guard") or "").strip().lower()
+    if not raw:
+        raw = str(os.environ.get("HERMES_SWARM_REPO_GUARD") or "").strip().lower()
+    return raw in ("strict", "block", "enforce", "on", "1", "true")
+
+
+def _scope_repo_collision_gate(
+    args: dict[str, Any], session_id: str
+) -> tuple[str | None, dict[str, Any]]:
+    """Same-repo collision guard for a root ``hive_scope(open)``.
+
+    Returns ``(failure_json_or_None, decision)``. A repository already held by *another live* root
+    swarm never opens silently: the caller gets the typed ``attach`` / ``queue`` / ``isolated_branch``
+    choice, and only an explicit ``repo_mode`` proceeds. Attach and isolated_branch deliberately do
+    not take the workspace lock — they share the repo without becoming its lander.
+    """
+    sess = str(session_id or "").strip()
+    decision: dict[str, Any] = {"repo": "", "mode": "", "holder_root": "", "acquired": False}
+    mode = _t._text(args.get("repo_mode"), "repo_mode", limit=32).strip().lower()
+    if mode and mode not in _REPO_MODES:
+        return (
+            _t._fail(
+                "repo_mode must be one of: attach, queue, isolated_branch",
+                error_code="invalid_param",
+                choices=[str(m) for m in _REPO_MODES],
+            ),
+            decision,
+        )
+    repo = _scope_repo_root_from_args(args)
+    decision["repo"] = repo
+    decision["mode"] = mode
+    if not repo:
+        return None, decision
+    probe_fn = getattr(_t._bus, "workspace_lock_probe", None)
+    if not callable(probe_fn):
+        return None, decision
+    probe: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        probe = dict(probe_fn(repo, base_db_path=_t._db_path()) or {})
+    if not (probe.get("held") and probe.get("live")):
+        return None, decision
+    holder = dict(probe.get("holder") or {})
+    decision["holder_root"] = str(holder.get("root_swarm_id") or "")
+    if sess and str(holder.get("owner_session") or "") == sess:
+        return None, decision
+    if mode in ("attach", "isolated_branch"):
+        return None, decision
+    choices = [dict(c) for c in getattr(_t._bus, "REPO_COLLISION_CHOICES", ()) or ()]
+    if not choices:
+        choices = [
+            {"id": "attach", "label": "Share this repository with the live swarm."},
+            {"id": "queue", "label": "Wait for the live swarm to close."},
+            {"id": "isolated_branch", "label": "Open now on an isolated branch."},
+        ]
+    holder_view = {
+        "root_swarm_id": str(holder.get("root_swarm_id") or ""),
+        "owner_tag": str(holder.get("owner_tag") or ""),
+        "age_s": int(holder.get("age_s") or 0),
+        "repo_label": "",
+    }
+    with contextlib.suppress(Exception):
+        holder_view["repo_label"] = Path(repo.rstrip("\\/")).name
+    if mode == "queue":
+        return (
+            _t._fail(
+                "this repository is already open in another session; nothing was opened",
+                error_code="repo_busy",
+                retryable=True,
+                queued=True,
+                wait_on=holder_view["root_swarm_id"],
+                retry_after_s=60,
+                holder=holder_view,
+                choices=choices,
+                next="retry hive_scope(action='open') once the live swarm closes",
+            ),
+            decision,
+        )
+    if not _scope_repo_guard_strict():
+        # Advisory (default): open shared, name the holder, and hand back the typed choice. The repo
+        # is never silently double-mutated *and* the operator is never dead-ended mid-sentence.
+        decision["mode"] = "attach"
+        decision["advisory"] = True
+        decision["collision"] = {"holder": holder_view, "choices": choices}
+        return None, decision
+    return (
+        _t._fail(
+            "this repository is already being mutated by a live swarm in another session",
+            error_code="repo_collision",
+            collision=True,
+            holder=holder_view,
+            choices=choices,
+            next=(
+                "Re-call with repo_mode='attach' to share it, repo_mode='queue' to wait, "
+                "or repo_mode='isolated_branch' to work on an isolated branch."
+            ),
+        ),
+        decision,
+    )
+
+
+def _scope_record_repo(
+    conn: Any,
+    scope: dict[str, Any],
+    *,
+    session_id: str,
+    decision: dict[str, Any],
+) -> dict[str, Any]:
+    """Tag the root scope with its repo mode and take the workspace lock when it is the lander."""
+    sc_id = str(scope.get("scope_id") or "").strip()
+    repo = str(decision.get("repo") or "").strip()
+    mode = str(decision.get("mode") or "").strip().lower()
+    out: dict[str, Any] = {}
+    if not sc_id or not repo:
+        return out
+    try:
+        key = _t._bus.workspace_repo_key(repo)
+    except Exception:
+        key = ""
+    tag_key = _scope_repo_tag_key(mode)
+    if tag_key or key:
+        with contextlib.suppress(Exception):
+            lp = _t._driver._json_loads((_t._bus.scope_get(conn, sc_id) or {}).get("loop_spec_json"), {})
+            if not isinstance(lp, dict):
+                lp = {}
+            changed = False
+            if key and lp.get("project_root") != repo:
+                lp["project_root"] = repo
+                lp["cwd"] = repo
+                changed = True
+            if mode:
+                lp["repo_mode"] = mode
+                changed = True
+            if tag_key and decision.get("holder_root"):
+                lp[tag_key] = str(decision["holder_root"])
+                changed = True
+            if changed:
+                _t._driver._db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                        (json.dumps(lp, ensure_ascii=False), sc_id),
+                    ),
+                )
+    collision = decision.get("collision")
+    if isinstance(collision, dict):
+        out["repo_collision"] = True
+        out["repo_collision_advisory"] = bool(decision.get("advisory"))
+        out["holder"] = collision.get("holder") or {}
+        out["choices"] = collision.get("choices") or []
+    if mode in ("attach", "isolated_branch"):
+        return out
+    acquire_fn = getattr(_t._bus, "workspace_lock_acquire", None)
+    if callable(acquire_fn):
+        with contextlib.suppress(Exception):
+            res = dict(acquire_fn(repo, sc_id, str(session_id or "").strip(), base_db_path=_t._db_path()) or {})
+            if res.get("acquired"):
+                out["repo_locked"] = True
+            elif res.get("collision"):
+                # Lost a millisecond race with another session: record it on the scope instead of
+                # silently pretending this swarm owns the repo.
+                out["repo_collision"] = str((res.get("holder") or {}).get("root_swarm_id") or "")
+    return out
+
+
+def _scope_sync_catalog_verified(conn: Any, res_raw: Any) -> None:
+    """Mirror the close gate's own verdict onto the catalog row (one meaning of ``verified``)."""
+    with contextlib.suppress(Exception):
+        res = json.loads(res_raw) if isinstance(res_raw, str) else dict(res_raw or {})
+        if not isinstance(res, dict) or not res.get("closed"):
+            return
+        root_id = str(res.get("root_swarm_id") or res.get("scope_id") or "").strip()
+        upsert_fn = getattr(_t._bus, "catalog_upsert", None)
+        if root_id and callable(upsert_fn):
+            upsert_fn(
+                root_id,
+                state="closed",
+                verified=bool(res.get("verified")),
+                base_db_path=_t._db_path(),
+            )
+
+
+def _scope_sync_catalog_reopen(conn: Any, res_raw: Any, *, session_id: str = "") -> None:
+    """A reopened swarm is live again: reopen its catalog row and re-take the repository lock."""
+    with contextlib.suppress(Exception):
+        res = json.loads(res_raw) if isinstance(res_raw, str) else dict(res_raw or {})
+        if not isinstance(res, dict) or not res.get("ok") or str(res.get("state") or "").lower() != "open":
+            return
+        sc_id = str(res.get("scope_id") or "").strip()
+        if not sc_id:
+            return
+        sc = _t._bus.scope_get(conn, sc_id) or {}
+        root_id = str(sc.get("root_swarm_id") or sc_id).strip()
+        mark_fn = getattr(_t._bus, "catalog_mark_open", None)
+        if root_id and callable(mark_fn):
+            mark_fn(root_id, base_db_path=_t._db_path())
+        get_fn = getattr(_t._bus, "catalog_get", None)
+        row = get_fn(root_id, base_db_path=_t._db_path()) if callable(get_fn) and root_id else None
+        repo = str((row or {}).get("project_root_realpath") or "").strip()
+        acquire_fn = getattr(_t._bus, "workspace_lock_acquire", None)
+        if repo and root_id and callable(acquire_fn):
+            acquire_fn(repo, root_id, str(session_id or "").strip(), base_db_path=_t._db_path())
+
+
+def _scope_archive_gate(session_id: str) -> tuple[bool, dict[str, Any]]:
+    """Owner-only fence for the cross-session history surface (never a leaf worker)."""
+    sess = str(session_id or "").strip()
+    gate_fn = getattr(_t._bus, "archive_owner_check", None)
+    if not callable(gate_fn):
+        return False, {"allowed": False, "role": "unknown", "reason": "cross-session history is unavailable in this bus build"}
+    conn = None
+    close_conn = False
+    with contextlib.suppress(Exception):
+        # Read-only identity context only: never create a partition just to answer a history call.
+        open_fn = getattr(_t._bus, "archive_identity_conn", None)
+        if callable(open_fn):
+            conn = open_fn(sess, base_db_path=_t._db_path())
+            close_conn = conn is not None
+    gate: dict[str, Any] = {}
+    try:
+        with contextlib.suppress(Exception):
+            gate = dict(
+                gate_fn(sess, session_key=_current_session_key(), conn=conn, base_db_path=_t._db_path()) or {}
+            )
+    finally:
+        if conn is not None and close_conn:
+            with contextlib.suppress(Exception):
+                conn.close()
+    return bool(gate.get("allowed")), gate
+
+
+def _scope_action_history(args: dict[str, Any], session_id: str) -> str:
+    """``hive_scope(action='history')``: browse archived root swarms for this repo or all repos."""
+    allowed, gate = _scope_archive_gate(session_id)
+    if not allowed:
+        return _t._fail(
+            str(gate.get("reason") or "cross-session history is owner-only"),
+            error_code="unauthorized",
+            role=str(gate.get("role") or "unknown"),
+        )
+    hist_fn = getattr(_t._bus, "archive_history", None)
+    if not callable(hist_fn):
+        return _t._fail("cross-session history is unavailable in this bus build", error_code="unsupported")
+    repo = _t._text(args.get("repo"), "repo", limit=16).strip().lower() or "current"
+    query = _t._text(args.get("query"), "query", limit=200).strip()
+    limit = _t._int(args.get("limit"), 20, low=1, high=100)
+    mine = bool(_t._parse_bool(args.get("mine_only"), False))
+    pinned_raw = args.get("pinned")
+    pinned = _t._parse_bool(pinned_raw, None) if pinned_raw is not None else None
+    project_root = _t._text(
+        args.get("repo_root") or args.get("project_root") or args.get("cwd"), "repo_root", limit=4096
+    ).strip()
+    res: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        res = dict(
+            hist_fn(
+                repo=repo,
+                project_root=project_root,
+                query=query,
+                limit=limit,
+                owner_session=str(session_id or "").strip(),
+                mine_only=mine,
+                pinned=pinned,
+                base_db_path=_t._db_path(),
+            )
+            or {}
+        )
+    if not res:
+        return _t._fail("cross-session history read failed", error_code="internal_error")
+    if not res.get("ok"):
+        return _t._fail(str(res.get("error") or "cross-session history read failed"), error_code=str(res.get("error_code") or "rejected"))
+    payload = {k: v for k, v in res.items() if k != "ok"}
+    return _t._ok(action="history", role=str(gate.get("role") or "unknown"), **payload)
+
+
+def _scope_action_inspect_archive(args: dict[str, Any], session_id: str) -> str:
+    """``hive_scope(action='inspect_archive')``: read one archived swarm without touching it."""
+    allowed, gate = _scope_archive_gate(session_id)
+    if not allowed:
+        return _t._fail(
+            str(gate.get("reason") or "cross-session history is owner-only"),
+            error_code="unauthorized",
+            role=str(gate.get("role") or "unknown"),
+        )
+    inspect_fn = getattr(_t._bus, "archive_inspect", None)
+    if not callable(inspect_fn):
+        return _t._fail("archive inspection is unavailable in this bus build", error_code="unsupported")
+    target = _t._text(
+        args.get("target_swarm_id") or args.get("swarm_id") or args.get("scope_id"), "target_swarm_id", limit=128
+    ).strip()
+    if not target:
+        return _t._fail("target_swarm_id is required for action='inspect_archive'", error_code="missing_param")
+    limit = _t._int(args.get("limit"), 20, low=1, high=100)
+    res: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        res = dict(
+            inspect_fn(
+                target,
+                owner_session=str(session_id or "").strip(),
+                limit=limit,
+                base_db_path=_t._db_path(),
+            )
+            or {}
+        )
+    if not res:
+        return _t._fail("archive inspection failed", error_code="internal_error", target_swarm_id=target)
+    if not res.get("ok"):
+        return _t._fail(
+            str(res.get("error") or "archive not found"),
+            error_code=str(res.get("error_code") or "not_found"),
+            target_swarm_id=target,
+        )
+    payload = {k: v for k, v in res.items() if k != "ok"}
+    return _t._ok(action="inspect_archive", role=str(gate.get("role") or "unknown"), **payload)
+
+
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args_u = _t._unwrap_args(args)
     action = _t._text(args_u.get("action"), "action").strip().lower()
     if action == "list":
         action = "status"
+    if action in ("history", "inspect_archive"):
+        # Owner-only, session-independent: a fresh Primary in a later session has no open scope, so
+        # these actions resolve the catalog directly instead of going through scope resolution.
+        if not str(session_id or "").strip():
+            return _t._fail("Not authorized: cross-session history needs a session identity.", error_code="unauthorized")
+        if action == "history":
+            return _scope_action_history(args_u, session_id)
+        return _scope_action_inspect_archive(args_u, session_id)
     is_root_open = action in ("open", "campaign_open") and not _t._text(args_u.get("parent_scope_id"), "parent_scope_id").strip()
+    repo_decision: dict[str, Any] = {"repo": "", "mode": "", "holder_root": ""}
     if action == "open" and is_root_open:
         try:
             _t._check_opt_in_before_open(session_id, args_u)
@@ -376,6 +734,9 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 return _t._fail(conflict, error_code="scope_id_conflict")
         except ValueError as exc:
             return _t._fail(str(exc))
+        gate_failure, repo_decision = _scope_repo_collision_gate(args_u, session_id)
+        if gate_failure is not None:
+            return gate_failure
     missing_msg = (
         "Not authorized to access the requested scope."
         if action == "open"
@@ -392,7 +753,9 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if tctx.error:
             return tctx.error
         try:
-            return _hive_scope_body(tctx, action, session_id=session_id, task_id=task_id, **kwargs)
+            return _hive_scope_body(
+                tctx, action, session_id=session_id, task_id=task_id, repo_decision=repo_decision, **kwargs
+            )
         except ValueError as exc:
             msg_e = str(exc)
             if "nested sub-swarms" in msg_e.lower():
@@ -576,7 +939,15 @@ def _scope_action_ack_root_changes(
     )
 
 
-def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+def _hive_scope_body(
+    tctx: _ToolCtx,
+    action: str,
+    *,
+    session_id: str = "",
+    task_id: str = "",
+    repo_decision: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> str:
     args, conn, db_file, ctx = tctx.args, tctx.conn, tctx.db_file, tctx.ctx
     if action == "open":
         ctx = kwargs.get("ctx") or _t.get_ctx()
@@ -587,6 +958,10 @@ def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_
             ctx=ctx,
             auto_reuse_existing=not bool(_t._parse_bool(args.get("force_new"), False)),
         )
+        # Wave 2.1: tag the repo mode (attach/isolated_branch) and take the workspace lock when this
+        # root is the repository's lander. Purely additive to the open payload.
+        repo_info = _scope_record_repo(conn, scope, session_id=session_id, decision=dict(repo_decision or {}))
+        repo_mode = str((repo_decision or {}).get("mode") or "").strip().lower()
         va = _t._driver._json_loads(scope.get("vision_anchor_json"), {})
         lp = _t._driver._json_loads(scope.get("loop_spec_json"), {})
         goal_str = str((va.get("goal") if isinstance(va, dict) else "") or "")
@@ -600,10 +975,12 @@ def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_
             scope_id=scope.get("scope_id"),
             state=scope.get("state") or "open",
             domain=scope.get("domain_profile") or lp.get("domain_profile") or "auto",
-            **({"domain_pack": scope["domain_pack"]} if scope.get("domain_pack") else {}),
+            **( {"domain_pack": scope["domain_pack"]} if scope.get("domain_pack") else {}),
             goal=goal_str,
-            **({"parent_scope_id": scope["parent_scope_id"]} if scope.get("parent_scope_id") else {}),
-            **({"reused_existing": True} if scope.get("reused_existing") else {"orchestration_guidance": _DYNAMIC_ORCHESTRATION_GUIDANCE}),
+            **( {"parent_scope_id": scope["parent_scope_id"]} if scope.get("parent_scope_id") else {}),
+            **( {"reused_existing": True} if scope.get("reused_existing") else {"orchestration_guidance": _DYNAMIC_ORCHESTRATION_GUIDANCE}),
+            **( {"repo_mode": repo_mode} if repo_mode else {}),
+            **repo_info,
             next=open_next,
         )
 
@@ -1204,11 +1581,16 @@ def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_
         return _scope_action_ack_root_changes(tctx, action, scope_id, session_id=session_id, **kwargs)
 
     if action == "close":
-        return _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
+        res_raw = _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
+        _scope_sync_catalog_verified(conn, res_raw)
+        return res_raw
 
     if action == "reopen":
-        return _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
+        res_raw = _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
+        _scope_sync_catalog_reopen(conn, res_raw, session_id=session_id)
+        return res_raw
 
     return _t._fail(
-        "action must be one of: open, status, suspend, resume, retire, cancel, close, reopen, ack_root_changes"
+        "action must be one of: open, status, suspend, resume, retire, cancel, close, reopen, ack_root_changes, "
+        "history, inspect_archive"
     )

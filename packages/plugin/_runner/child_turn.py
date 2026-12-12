@@ -34,6 +34,7 @@ from .state import (
     _max_wakes_per_member_cap,
     _publish_lifecycle_event,
     _scope_semaphore,
+    _policies,
     disallowed_parent_mcp_toolsets,
     get_role_profile,
     is_coordinator_role,
@@ -67,6 +68,8 @@ from .hermes_bridge import (
     _suppress_post_tool_call_hook,
     _with_parent_disabled_toolsets,
     bind_scope_owner,
+    classify_provider_outage,
+    verify_host_internals,
 )
 from .work_packet import _clip, _steps_in_scope, compile_work_packet
 from . import proc_tree as _proc_tree
@@ -141,6 +144,220 @@ def _escalate_runner_failure(
                 ticket=msg_id,
                 by_session=canon_sid,
             )
+
+
+_PROVIDER_PAUSE_KEY = "provider_pause"
+_PROVIDER_PAUSE_REALERT_S = 600.0
+
+
+def provider_pause_state(conn: Any, scope_id: str) -> dict[str, Any]:
+    """Return the scope's ``paused_provider`` record, or ``{}`` when the scope is live."""
+    if conn is None or not scope_id:
+        return {}
+    bus_m = _bus
+    getter = getattr(bus_m, "scope_watchdog_state_get", None)
+    if not callable(getter):
+        return {}
+    try:
+        st = getter(conn, scope_id) or {}
+    except Exception:
+        return {}
+    rec = st.get(_PROVIDER_PAUSE_KEY) if isinstance(st, dict) else None
+    return dict(rec) if isinstance(rec, dict) else {}
+
+
+def _pause_for_provider_outage(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    canon_sid: str,
+    member: dict | None,
+    scope: dict | None,
+    outage: dict[str, Any],
+    *,
+    ctx: Any = None,
+) -> bool:
+    """Park one lane in ``paused_provider`` and quiet the watchdog. Returns True when applied.
+
+    A provider outage is infrastructure, not task failure: the lane is parked in
+    ``waiting`` with ``pending_wake=1`` so a resume is a pure wake, claims are released
+    so peers are not blocked by a lane that cannot run, the scope's watchdog is muted
+    (no false stall/escalation storm while the provider is down) and the pause is
+    recorded once per outage window. ``step.attempt`` is never touched here.
+    """
+    if conn is None or not scope_id or not canon_sid:
+        return False
+    kind = str(outage.get("kind") or "provider_outage")
+    status = int(outage.get("status") or 0)
+    reason = str(outage.get("reason") or kind)[:240]
+    now_wall = time.time()
+    prev = provider_pause_state(conn, scope_id)
+    bus_m = _bus
+    fresh = bool(prev) and (now_wall - float(prev.get("ts") or 0.0)) < _PROVIDER_PAUSE_REALERT_S
+    # 1. Park the lane without burning an attempt, keeping "wants a wake" intent.
+    park_fn = getattr(bus_m, "roster_park", None)
+    if callable(park_fn):
+        with contextlib.suppress(Exception):
+            park_fn(
+                conn,
+                scope_id,
+                canon_sid,
+                release_claims=True,
+                next_state="waiting",
+                summary=f"{kind}: {reason}"[:300],
+            )
+    with contextlib.suppress(Exception):
+        _db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE roster SET pending_wake=1, stopped_ts=NULL "
+                "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (scope_id, canon_sid),
+            ),
+        )
+    # 2. Record the pause on the scope and silence the watchdog for its duration.
+    st_get = getattr(bus_m, "scope_watchdog_state_get", None)
+    st_set = getattr(bus_m, "scope_watchdog_state_set", None)
+    if callable(st_get) and callable(st_set):
+        with contextlib.suppress(Exception):
+            st = dict(st_get(conn, scope_id) or {})
+            rec = {
+                "kind": kind,
+                "status": status,
+                "reason": reason,
+                "ts": now_wall,
+                "asked_by": canon_sid,
+                "resume": "swarm_resume",
+                "lanes": sorted({*(prev.get("lanes") or []), canon_sid}),
+            }
+            st[_PROVIDER_PAUSE_KEY] = rec
+            st_set(conn, scope_id, st)
+    mute_fn = getattr(bus_m, "scope_set_watchdog_muted", None)
+    if callable(mute_fn):
+        with contextlib.suppress(Exception):
+            mute_fn(conn, scope_id, True)
+    with contextlib.suppress(Exception):
+        _publish_lifecycle_event(
+            "lifecycle.provider_paused",
+            root_swarm_id,
+            scope_id,
+            canon_sid,
+            {"kind": kind, "status": status, "reason": reason[:200]},
+        )
+    # 3. One human-readable alert per outage window — never a storm of escalations.
+    if not fresh:
+        sc = scope or (getattr(bus_m, "scope_get", lambda *_: None)(conn, scope_id) or {})
+        question = (
+            f"Provider outage ({kind}{f' {status}' if status else ''}): parked this lane in "
+            "paused_provider and paused the watchdog. No task attempt was burned. "
+            "Fix credentials/credits/endpoint, then `/swarm resume` re-wakes the lanes."
+        )
+        esc_fn = getattr(bus_m, "escalation_open", None)
+        if callable(esc_fn):
+            with contextlib.suppress(Exception):
+                esc_fn(
+                    conn,
+                    scope_id,
+                    step_id=0,
+                    asked_by=canon_sid,
+                    question=question,
+                    tried=reason,
+                    audience="primary",
+                )
+        else:  # pragma: no cover - older bus
+            holder = str((sc or {}).get("owner_session") or "")
+            if holder:
+                with contextlib.suppress(Exception):
+                    from . import wake_steer as _ws
+                    _ws.notify_owner_or_wake(
+                        conn, root_swarm_id, scope_id, holder, question, ctx=ctx, audience="primary"
+                    )
+    return True
+
+
+def resume_after_provider_outage(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    *,
+    ctx: Any = None,
+    wake: bool = True,
+) -> dict[str, Any]:
+    """Clear a ``paused_provider`` pause: unmute the watchdog and re-wake parked lanes.
+
+    This is the ``/swarm resume`` half of the outage contract. It is idempotent: on a
+    scope with no pause it reports ``{"ok": True, "resumed": False}`` and changes
+    nothing.
+    """
+    rec = provider_pause_state(conn, scope_id)
+    if not rec:
+        return {"ok": True, "resumed": False, "reason": "no provider pause"}
+    bus_m = _bus
+    st_get = getattr(bus_m, "scope_watchdog_state_get", None)
+    st_set = getattr(bus_m, "scope_watchdog_state_set", None)
+    if callable(st_get) and callable(st_set):
+        with contextlib.suppress(Exception):
+            st = dict(st_get(conn, scope_id) or {})
+            st.pop(_PROVIDER_PAUSE_KEY, None)
+            st_set(conn, scope_id, st)
+    mute_fn = getattr(bus_m, "scope_set_watchdog_muted", None)
+    if callable(mute_fn):
+        with contextlib.suppress(Exception):
+            mute_fn(conn, scope_id, False)
+    lanes = [str(s) for s in (rec.get("lanes") or []) if str(s).strip()]
+    woken: list[str] = []
+    if wake and lanes:
+        from . import wake_steer as _ws
+        for lane in lanes:
+            with contextlib.suppress(Exception):
+                res = _ws.wake_teammate(
+                    root_swarm_id,
+                    scope_id,
+                    lane,
+                    "The provider is back; resume your task from where you stopped.",
+                    ctx=ctx,
+                    conn=conn,
+                    by_session="system",
+                    reason="provider_resume",
+                    bypass_breaker=True,
+                )
+                if isinstance(res, dict) and res.get("ok", True):
+                    woken.append(lane)
+    with contextlib.suppress(Exception):
+        _publish_lifecycle_event(
+            "lifecycle.provider_resumed",
+            root_swarm_id,
+            scope_id,
+            "",
+            {"woken": woken, "kind": str(rec.get("kind") or "")},
+        )
+    return {"ok": True, "resumed": True, "kind": str(rec.get("kind") or ""), "woken": woken}
+
+
+def host_drift_blocks_persistent(
+    build_fn: Any,
+    open_pers: Any,
+    prof_scope: Any,
+    conv_req_cls: Any,
+) -> dict[str, Any] | None:
+    """Return the host canary report when a *drifted* host hook explains a missing builder.
+
+    The persistent runner is only usable when all four private entry points resolve. When
+    one is missing, the question is *why*: a host release that renamed it is a compatibility
+    drift (degrade to public subagent delegation and keep the lane alive), while a missing
+    builder on an intact host is a plain runtime fault. This distinguishes the two so the
+    wake is parked as ``waiting`` with a drift note instead of being marked ``error``.
+    """
+    ready = (
+        callable(build_fn)
+        and callable(open_pers)
+        and callable(prof_scope)
+        and conv_req_cls is not None
+    )
+    if ready:
+        return None
+    report = verify_host_internals()
+    return report if report.get("missing") else None
 
 
 def _scope_progress_fingerprint(conn: Any, scope_id: str) -> tuple[int, int, str] | None:
@@ -500,6 +717,34 @@ def _submit_persistent_child_turn(
                 conv_req_cls = _lazy_hermes_attr("persistence.conversation.messages", "ConversationRequest")
                 stored_fn = _lazy_hermes_attr("agent.subagents.sessions", "stored_child_session")
                 build_fn = _lazy_hermes_attr("agent.subagents.results", "_build_child_preserving_parent_tools")
+                drift = host_drift_blocks_persistent(build_fn, open_pers, prof_scope, conv_req_cls)
+                if drift is not None:
+                    # Wave 2.3 host canary: a host release that renamed a private hook must
+                    # degrade to public subagent delegation, never crash this wake. Park the
+                    # lane as waiting-with-pending-wake so the next turn can retry via the
+                    # delegation path, and record why (non-fatal compat flag).
+                    rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                    if callable(rollback_fn):
+                        rollback_fn(conn, scope_id, canon_sid, next_state="waiting", summary="host internals drift")
+                    _persist_pending_wake_payload(
+                        conn,
+                        scope_id,
+                        canon_sid,
+                        wakeup_text=effective_wake_text,
+                        kind="host_internals_drift",
+                        reason=str((drift.get("missing") or ["unknown"])[0])[:200],
+                    )
+                    _escalate_runner_failure(
+                        conn,
+                        root_swarm_id,
+                        scope_id,
+                        canon_sid,
+                        m_now,
+                        sc_now,
+                        "host internals drifted (persistent runner disabled; falling back to subagent delegation)",
+                        ctx=ctx,
+                    )
+                    return
                 if not (callable(open_pers) and callable(prof_scope) and conv_req_cls is not None and callable(build_fn)):
                     rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                     if callable(rollback_fn):
@@ -539,6 +784,13 @@ def _submit_persistent_child_turn(
                     if st_rec is not None:
                         with contextlib.suppress(Exception):
                             rebuilt_pkt = compile_work_packet(conn, scope_id, dict(st_rec))
+                            # Wave 2.3: a cold relaunch packet is scaled to the model that
+                            # will actually read it, so a small-context local model gets a
+                            # trimmed file index instead of a mid-section truncation.
+                            rebuilt_pkt = _policies.fit_packet(
+                                rebuilt_pkt,
+                                _policies.packet_context_budget(str(m_now.get("model") or "")),
+                            )
                     scope_dig = ""
                     with contextlib.suppress(Exception):
                         from . import outer_loop as _ol
@@ -684,6 +936,16 @@ def _submit_persistent_child_turn(
                         )
                         return
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                # Wave 2.3 provider freeze: an auth/payment/unreachable/unavailable outage
+                # is infrastructure, not the task failing — park in paused_provider, quiet
+                # the watchdog and never burn step.attempt. Quota keeps its model-fallback
+                # path above; if that path is unavailable the pause catches it here.
+                outage = classify_provider_outage(exc)
+                if outage is not None:
+                    if _pause_for_provider_outage(
+                        err_conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, outage, ctx=ctx
+                    ):
+                        return
                 if not lifecycle_started and callable(rollback_fn):
                     rollback_fn(err_conn, scope_id, canon_sid, next_state="error", summary=str(exc)[:300])
                 else:

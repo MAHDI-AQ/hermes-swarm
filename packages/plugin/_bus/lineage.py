@@ -1,7 +1,14 @@
-"""Swarm bus submodule: lineage."""
+"""Swarm bus submodule: lineage.
+
+Owns three additive layers over ``session_lineage.db``:
+
+* v1 routing (``session_routes`` / ``active_roots`` / ``scope_routes``) — zero payload, address-only.
+* v2 cross-session ``swarm_catalog`` — one row per root swarm (goal, repo, verdict, cost, SHAs).
+* v2 ``workspace_locks`` — one row per real repository path, so two chat tabs never clobber one repo.
+"""
 from __future__ import annotations
 
-import hashlib, json, os, re, sqlite3, threading
+import contextlib, hashlib, json, os, re, sqlite3, threading
 from pathlib import Path
 from typing import Any
 
@@ -151,6 +158,9 @@ def _get_lineage_writer_locked(lpath: Path) -> sqlite3.Connection:
     conn = _open_lineage_conn(lpath, readonly=False)
     try:
         _b._schema.ensure_lineage_schema(conn)
+        # Wave 2.1: every writer connection carries the v2 catalog/lock tables, so a v1 database
+        # upgrades in place on first open and the stamped ``user_version`` is 2, not 1.
+        ensure_lineage_v2(conn)
     except Exception:
         try:
             conn.close()
@@ -568,6 +578,10 @@ def has_open_scopes(db_path: str | os.PathLike[str] | None = None, *, max_idle_s
                 pass
 
 def _partition_sync_scope(conn: sqlite3.Connection, scope: dict[str, Any], *, state: str = "open") -> None:
+    # Wave 2.1: the catalog is written for every root scope regardless of storage layout, so a
+    # later session (or an override/legacy DB) can still browse this swarm after it closes.
+    with contextlib.suppress(Exception):
+        catalog_sync_scope(conn, str(scope.get("scope_id") or ""), state=state)
     pctx = _partition_context_for_conn(conn)
     if pctx is None:
         return
@@ -611,6 +625,15 @@ def _partition_sync_member(conn: sqlite3.Connection, scope_id: str, member: dict
         pass
 
 def _partition_sync_close(conn: sqlite3.Connection, scope_id: str, root_swarm_id: str, root_owner: str) -> None:
+    # Wave 2.1: close-time catalog row (state, verdict, cost, SHAs, capsule linkage) and lock
+    # release run before the routing early-returns below so every storage layout records them.
+    with contextlib.suppress(Exception):
+        catalog_sync_scope(conn, scope_id, state="closed")
+    with contextlib.suppress(Exception):
+        # Only the root's own close releases the repository lock: closing a child lane while the
+        # swarm is still running must never hand the repo to another session.
+        if str(scope_id or "").strip() == str(root_swarm_id or scope_id or "").strip():
+            workspace_lock_release(root_swarm_id or scope_id, base_db_path=_catalog_base(conn=conn))
     pctx = _partition_context_for_conn(conn)
     if pctx is None:
         return
@@ -688,3 +711,862 @@ def runtime_kv_delete(conn: sqlite3.Connection, scope_id: str, key: str) -> int:
         return int(cur.rowcount or 0)
 
     return int(_b._run_immediate(conn, _op))
+
+
+# --------------------------------------------------------------------------- #
+# Wave 2.1 (v25.2): cross-session swarm catalog + same-repo workspace locks
+# --------------------------------------------------------------------------- #
+#
+# Both tables are additive (``CREATE TABLE IF NOT EXISTS``) on top of the v1 routing schema, so a
+# v1 ``session_lineage.db`` upgrades in place on first open and re-running the migration twice is a
+# no-op. The catalog is *metadata only* (no prompt text, no payloads): enough for a later session or
+# the cockpit to name a swarm, show its repo, verdict, step counts, cost and landing SHAs, and to
+# open the archived board. ``workspace_locks`` is the same-repo collision guard: one row per real
+# repository path, held by the root swarm that is currently mutating it.
+
+#: Additive lineage schema revision owned by this module. v1 = routing only; v2 adds the two tables
+#: below. ``store_schema.LINEAGE_SCHEMA_VERSION`` is kept in lockstep (2) and points here for the DDL;
+#: every writer connection upgrades on open, so the on-disk ``user_version`` is 2 after any write.
+LINEAGE_SCHEMA_VERSION = 2
+LINEAGE_SCHEMA_VERSION_V1 = 1
+LINEAGE_V2_TABLES = ("swarm_catalog", "workspace_locks")
+LINEAGE_CATALOG_FIELDS: tuple[str, ...] = (
+    "root_swarm_id",
+    "owner_session",
+    "project_root_realpath",
+    "repo_label",
+    "goal_title",
+    "profile",
+    "state",
+    "verified",
+    "steps_done",
+    "steps_total",
+    "cost_usd",
+    "total_tokens",
+    "git_base_sha",
+    "git_landed_sha",
+    "integrate_branch",
+    "pinned",
+    "summary_digest",
+    "created_ts",
+    "closed_ts",
+    "db_relpath",
+)
+_CATALOG_INT_FIELDS = frozenset({"steps_done", "steps_total", "total_tokens", "pinned"})
+_CATALOG_BOOL_FIELDS = frozenset({"verified"})
+_CATALOG_REAL_FIELDS = frozenset({"cost_usd", "created_ts", "closed_ts"})
+_LINEAGE_V2_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS swarm_catalog (
+        root_swarm_id TEXT PRIMARY KEY,
+        owner_session TEXT NOT NULL DEFAULT '',
+        project_root_realpath TEXT NOT NULL DEFAULT '',
+        repo_label TEXT NOT NULL DEFAULT '',
+        goal_title TEXT NOT NULL DEFAULT '',
+        profile TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'open',
+        verified INTEGER NOT NULL DEFAULT 0,
+        steps_done INTEGER NOT NULL DEFAULT 0,
+        steps_total INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0.0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        git_base_sha TEXT NOT NULL DEFAULT '',
+        git_landed_sha TEXT NOT NULL DEFAULT '',
+        integrate_branch TEXT NOT NULL DEFAULT '',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        summary_digest TEXT NOT NULL DEFAULT '',
+        created_ts REAL NOT NULL DEFAULT 0.0,
+        closed_ts REAL,
+        db_relpath TEXT NOT NULL DEFAULT ''
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_catalog_owner ON swarm_catalog(owner_session, created_ts DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_catalog_repo ON swarm_catalog(project_root_realpath, closed_ts DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_catalog_state ON swarm_catalog(state, closed_ts DESC)",
+    """CREATE TABLE IF NOT EXISTS workspace_locks (
+        project_root_realpath TEXT PRIMARY KEY,
+        active_root_swarm_id TEXT NOT NULL,
+        owner_session TEXT NOT NULL,
+        acquired_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_workspace_locks_owner ON workspace_locks(owner_session, acquired_ts DESC)",
+)
+
+#: A crash that never released its lock must not wedge a repository forever; the row is still
+#: reclaimable by a later open, but only after this much wall-clock time has passed.
+_LOCK_MAX_AGE_S = 30 * 86400.0
+
+#: The typed answer to "this repository is already being mutated": never a silent double-open.
+REPO_COLLISION_CHOICES: tuple[dict[str, str], ...] = (
+    {
+        "id": "attach",
+        "label": "Share this repository with the live swarm (shared claims, one lander).",
+        "how": "hive_scope(action='open', repo_mode='attach')",
+    },
+    {
+        "id": "queue",
+        "label": "Wait for the live swarm to close, then open (nothing is mutated now).",
+        "how": "hive_scope(action='open', repo_mode='queue')",
+    },
+    {
+        "id": "isolated_branch",
+        "label": "Open now on an isolated branch of the same repository.",
+        "how": "hive_scope(action='open', repo_mode='isolated_branch')",
+    },
+)
+
+
+def ensure_lineage_v2(conn: sqlite3.Connection) -> None:
+    """Idempotently add the v2 catalog/lock tables and stamp ``PRAGMA user_version = 2``."""
+    need_tx = not conn.in_transaction
+    if need_tx:
+        _b._schema._begin_immediate(conn)
+    try:
+        for stmt in _LINEAGE_V2_STATEMENTS:
+            conn.execute(stmt)
+        try:
+            cur = conn.execute("PRAGMA user_version").fetchone()
+            have = int(cur[0] if cur else 0)
+        except (sqlite3.Error, TypeError, ValueError):
+            have = 0
+        # Never downgrade a database stamped by a newer store_schema revision.
+        try:
+            peer = int(getattr(_b._schema, "LINEAGE_SCHEMA_VERSION", 0) or 0)
+        except (TypeError, ValueError):
+            peer = 0
+        conn.execute(f"PRAGMA user_version = {max(have, LINEAGE_SCHEMA_VERSION, peer)}")
+        if need_tx:
+            conn.commit()
+    except Exception:
+        if need_tx and conn.in_transaction:
+            conn.rollback()
+        raise
+
+
+def lineage_v2_ready(conn: sqlite3.Connection) -> bool:
+    """Return True iff both v2 tables exist on *conn* (cheap ``sqlite_master`` probe)."""
+    try:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('swarm_catalog', 'workspace_locks')"
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    return {str(r[0]) for r in rows} == set(LINEAGE_V2_TABLES)
+
+
+@contextlib.contextmanager
+def _lineage_write(lpath: Path):
+    """Serialize one lineage write transaction on the pooled writer connection."""
+    with _LINEAGE_LOCK:
+        conn = _get_lineage_writer_locked(lpath)
+        _b._schema._begin_immediate(conn)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
+
+def _catalog_base(
+    conn: sqlite3.Connection | None = None,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Return the swarm-bus root that owns ``session_lineage.db`` for this conn/caller."""
+    if base_db_path is not None and str(os.fspath(base_db_path)).strip():
+        return swarm_bus_root(base_db_path)
+    if conn is not None:
+        pctx = _partition_context_for_conn(conn)
+        if pctx is not None:
+            return swarm_bus_root(pctx[1])
+        raw = _b._conn_db_path(conn)
+        if raw and raw not in (":memory:", "file::memory:") and not str(raw).startswith("file:"):
+            return swarm_bus_root(raw)
+    return swarm_bus_root(_b.db_path())
+
+
+def workspace_repo_key(project_root: str | os.PathLike[str] | None) -> str:
+    """Return the comparison/lock key for a repository path (realpath, case-folded on Windows)."""
+    raw = str(project_root or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(raw))
+    except OSError:
+        return os.path.normcase(os.path.abspath(raw))
+
+
+def _branch_slug(value: str, fallback: str = "scope") -> str:
+    """Mirror ``_runner.worktrees_git._safe_wt_slug`` without importing the runner."""
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(value or "").strip())
+    return cleaned.strip("_-") or fallback
+
+
+def _current_profile_label() -> str:
+    """Best-effort current profile token (``P5``) from the bus profiles module."""
+    for attr in ("current_profile", "resolve_profile"):
+        fn = getattr(_b, attr, None)
+        if callable(fn):
+            try:
+                preset = fn()
+                name = str(getattr(preset, "name", "") or getattr(preset, "slug", "") or "").strip()
+                if name:
+                    return name.upper() if name.lower().startswith("p") and len(name) <= 3 else name
+            except Exception:
+                continue
+    return ""
+
+
+def _coerce_catalog_value(field: str, value: Any) -> Any:
+    if field in _CATALOG_BOOL_FIELDS:
+        return 1 if value else 0
+    if field in _CATALOG_INT_FIELDS:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+    if field in _CATALOG_REAL_FIELDS:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+    return str(value)[:4000]
+
+
+def _catalog_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out: dict[str, Any] = {k: row[k] for k in row.keys()}
+    out["verified"] = bool(out.get("verified"))
+    out["pinned"] = bool(out.get("pinned"))
+    try:
+        out["steps_done"] = int(out.get("steps_done") or 0)
+        out["steps_total"] = int(out.get("steps_total") or 0)
+        out["total_tokens"] = int(out.get("total_tokens") or 0)
+        out["cost_usd"] = round(float(out.get("cost_usd") or 0.0), 6)
+        out["created_ts"] = float(out.get("created_ts") or 0.0)
+        closed = out.get("closed_ts")
+        out["closed_ts"] = float(closed) if closed not in (None, "") else None
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def catalog_upsert(
+    root_swarm_id: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    """Insert or update one catalog row; ``None`` values leave the stored column untouched."""
+    rid = str(root_swarm_id or "").strip()
+    if not rid:
+        return None
+    provided = {k: v for k, v in fields.items() if k in LINEAGE_CATALOG_FIELDS and v is not None}
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    cols = ["root_swarm_id", *provided.keys()]
+    vals: list[Any] = [rid, *(_coerce_catalog_value(k, v) for k, v in provided.items())]
+    sql = f"INSERT INTO swarm_catalog({', '.join(cols)}) VALUES({', '.join('?' for _ in cols)})"
+    updates = ", ".join(f"{c}=excluded.{c}" for c in provided)
+    sql += f" ON CONFLICT(root_swarm_id) DO UPDATE SET {updates}" if updates else " ON CONFLICT(root_swarm_id) DO NOTHING"
+    with _lineage_write(lpath) as conn:
+        ensure_lineage_v2(conn)
+        conn.execute(sql, tuple(vals))
+        return _catalog_row(conn.execute("SELECT * FROM swarm_catalog WHERE root_swarm_id=?", (rid,)).fetchone())
+
+
+def catalog_get(
+    root_swarm_id: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Read one catalog row (never creates a file, never raises)."""
+    rid = str(root_swarm_id or "").strip()
+    if not rid:
+        return None
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+        return _catalog_row(conn.execute("SELECT * FROM swarm_catalog WHERE root_swarm_id=?", (rid,)).fetchone())
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def catalog_list(
+    *,
+    repo_root: str = "",
+    owner_session: str = "",
+    query: str = "",
+    state: str = "",
+    pinned: bool | None = None,
+    limit: int = 20,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read catalog rows newest-first (pinned first); ``repo_root`` filters to one real path."""
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return []
+    where: list[str] = []
+    params: list[Any] = []
+    key = workspace_repo_key(repo_root)
+    if key:
+        where.append("project_root_realpath=?")
+        params.append(key)
+    if str(owner_session or "").strip():
+        where.append("owner_session=?")
+        params.append(str(owner_session).strip())
+    if str(state or "").strip():
+        where.append("state=?")
+        params.append(str(state).strip().lower())
+    if pinned is not None:
+        where.append("pinned=?")
+        params.append(1 if pinned else 0)
+    needle = str(query or "").strip()
+    if needle:
+        where.append("(goal_title LIKE ? OR repo_label LIKE ? OR root_swarm_id LIKE ? OR owner_session LIKE ?)")
+        params.extend([f"%{needle}%"] * 4)
+    try:
+        lim = max(1, min(int(limit or 20), 200))
+    except (TypeError, ValueError):
+        lim = 20
+    sql = "SELECT * FROM swarm_catalog"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY pinned DESC, COALESCE(closed_ts, created_ts) DESC LIMIT ?"
+    params.append(lim)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+        return [r for r in (_catalog_row(row) for row in conn.execute(sql, tuple(params)).fetchall()) if r]
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def catalog_mark_open(
+    root_swarm_id: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Flip a reopened swarm back to ``open`` and clear ``closed_ts`` (history shows it live again)."""
+    rid = str(root_swarm_id or "").strip()
+    if not rid:
+        return None
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    with _lineage_write(lpath) as conn:
+        ensure_lineage_v2(conn)
+        conn.execute("UPDATE swarm_catalog SET state='open', closed_ts=NULL WHERE root_swarm_id=?", (rid,))
+        return _catalog_row(conn.execute("SELECT * FROM swarm_catalog WHERE root_swarm_id=?", (rid,)).fetchone())
+
+
+def catalog_set_pinned(
+    root_swarm_id: str,
+    pinned: bool,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Pin/unpin an archived swarm so retention never purges it."""
+    return catalog_upsert(root_swarm_id, base_db_path=base_db_path, pinned=bool(pinned))
+
+
+def catalog_delete(
+    root_swarm_id: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> int:
+    """Delete one catalog row (used by the privacy tombstone sweep); returns rows removed."""
+    rid = str(root_swarm_id or "").strip()
+    if not rid:
+        return 0
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return 0
+    with _lineage_write(lpath) as conn:
+        cur = conn.execute("DELETE FROM swarm_catalog WHERE root_swarm_id=?", (rid,))
+        return int(cur.rowcount or 0)
+
+
+def lineage_db_for_relpath(
+    db_relpath: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> Path | None:
+    """Resolve a catalog ``db_relpath`` to an absolute path inside the swarm-bus root."""
+    rel = str(db_relpath or "").strip()
+    if not rel:
+        return None
+    try:
+        return _resolve_lineage_relpath(_catalog_base(base_db_path=base_db_path), rel)
+    except ValueError:
+        return None
+
+
+def _capsule_totals(conn: sqlite3.Connection, scope_id: str) -> tuple[float, int]:
+    """Read cost/token totals out of a close capsule when the v9 capsule column exists."""
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scopes)").fetchall()}
+    except sqlite3.Error:
+        return 0.0, 0
+    if "close_capsule_json" not in cols:
+        return 0.0, 0
+    try:
+        row = conn.execute("SELECT close_capsule_json FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
+    except sqlite3.Error:
+        return 0.0, 0
+    raw = str((row[0] if row is not None else "") or "").strip()
+    if not raw:
+        return 0.0, 0
+    try:
+        cap = json.loads(raw)
+    except Exception:
+        return 0.0, 0
+    if not isinstance(cap, dict):
+        return 0.0, 0
+    totals = cap.get("totals") if isinstance(cap.get("totals"), dict) else cap
+    cost = 0.0
+    tokens = 0
+    with contextlib.suppress(TypeError, ValueError):
+        cost = float(totals.get("cost_usd") or 0.0)
+    with contextlib.suppress(TypeError, ValueError):
+        tokens = int(totals.get("total_tokens") or 0)
+    if not tokens:
+        members = cap.get("members")
+        if isinstance(members, list):
+            for m in members:
+                if isinstance(m, dict):
+                    with contextlib.suppress(TypeError, ValueError):
+                        tokens += int(m.get("total_tokens") or 0)
+    return max(0.0, cost), max(0, tokens)
+
+
+def _audit_cost(conn: sqlite3.Connection, root_swarm_id: str) -> float:
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM audit_chain"
+            " WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
+            (root_swarm_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0.0
+    with contextlib.suppress(TypeError, ValueError):
+        return max(0.0, float(row[0] if row is not None else 0.0))
+    return 0.0
+
+
+def _landed_sha(conn: sqlite3.Connection, root_swarm_id: str) -> str:
+    for key in ("landed_sha", "git_landed_sha", "integrate_head"):
+        val = runtime_kv_get(conn, root_swarm_id, key, default="")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def catalog_sync_scope(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    state: str = "",
+    base_db_path: str | os.PathLike[str] | None = None,
+    project_root: str = "",
+    profile: str = "",
+) -> dict[str, Any] | None:
+    """Write/refresh the catalog row for a *root* scope from the live swarm database.
+
+    Runs at open and at close (via ``_partition_sync_scope`` / ``_partition_sync_close`` and the
+    ``hive_scope`` open/close actions). Non-root scopes are ignored: one row per root swarm. Every
+    field is best-effort — a missing table or an unreadable capsule degrades to a zero/empty value
+    instead of blocking an open or a close.
+    """
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return None
+    try:
+        sc = _b.scope_get(conn, sid)
+    except Exception:
+        return None
+    if not isinstance(sc, dict):
+        return None
+    root_id = str(sc.get("root_swarm_id") or "").strip()
+    if not root_id or root_id != sid:
+        return None
+    lp: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        raw_lp = _b._parse_meta(sc.get("loop_spec_json"))
+        lp = raw_lp if isinstance(raw_lp, dict) else {}
+    va: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        raw_va = _b._parse_meta(sc.get("vision_anchor_json"))
+        va = raw_va if isinstance(raw_va, dict) else {}
+    raw_root = str(project_root or lp.get("project_root") or lp.get("cwd") or "").strip()
+    repo_key = workspace_repo_key(raw_root)
+    repo_label = ""
+    if raw_root:
+        with contextlib.suppress(Exception):
+            repo_label = Path(raw_root.rstrip("\\/")).name
+    goal_title = " ".join(str(va.get("goal") or "").split())[:200]
+    cur_state = str(state or sc.get("state") or "open").strip().lower() or "open"
+    owner = ""
+    with contextlib.suppress(Exception):
+        owner = str(_b._scope_root_owner(conn, sid) or sc.get("owner_session") or "").strip()
+    steps_done = steps_total = 0
+    with contextlib.suppress(sqlite3.Error):
+        for row in conn.execute(
+            "SELECT s.status AS status, COUNT(*) AS n FROM steps s"
+            " JOIN scopes c ON c.scope_id = s.scope_id WHERE c.root_swarm_id=? GROUP BY s.status",
+            (root_id,),
+        ).fetchall():
+            n = int(row["n"] or 0)
+            steps_total += n
+            if str(row["status"] or "") in ("done", "verified"):
+                steps_done += n
+    verified = False
+    if cur_state in ("closed", "cancelled"):
+        with contextlib.suppress(Exception):
+            vsum = _b.scope_verification_summary(conn, sid)
+            verified = bool(vsum.get("has_judge_pass") or vsum.get("has_converged_review"))
+    base_sha = str(lp.get("base_sha") or lp.get("git_base_sha") or "").strip()
+    if not base_sha:
+        with contextlib.suppress(sqlite3.Error):
+            row = conn.execute(
+                "SELECT git_base_sha FROM steps WHERE scope_id IN"
+                " (SELECT scope_id FROM scopes WHERE root_swarm_id=?) AND COALESCE(git_base_sha, '')!=''"
+                " ORDER BY step_id ASC LIMIT 1",
+                (root_id,),
+            ).fetchone()
+            base_sha = str((row[0] if row is not None else "") or "").strip()
+    cap_cost, cap_tokens = _capsule_totals(conn, sid)
+    summary = str(sc.get("summary") or "").strip()
+    db_rel = ""
+    with contextlib.suppress(Exception):
+        raw_db = _b._conn_db_path(conn)
+        if raw_db and not str(raw_db).startswith("file:"):
+            db_rel = Path(raw_db).resolve().relative_to(_catalog_base(conn=conn).resolve()).as_posix()
+    fields: dict[str, Any] = {
+        "owner_session": owner,
+        "project_root_realpath": repo_key,
+        "repo_label": repo_label,
+        "goal_title": goal_title,
+        "profile": str(profile or _current_profile_label()),
+        "state": cur_state,
+        "verified": verified,
+        "steps_done": steps_done,
+        "steps_total": steps_total,
+        "cost_usd": cap_cost or _audit_cost(conn, root_id),
+        "total_tokens": cap_tokens,
+        "git_base_sha": base_sha,
+        "git_landed_sha": _landed_sha(conn, root_id),
+        "integrate_branch": f"swarm/{_branch_slug(root_id)}/integrate",
+        "created_ts": float(sc.get("created_ts") or 0.0),
+        "db_relpath": db_rel,
+    }
+    if summary:
+        fields["summary_digest"] = hashlib.sha256(summary.encode("utf-8", errors="replace")).hexdigest()
+    closed_ts = sc.get("closed_ts")
+    if cur_state in ("closed", "cancelled") and closed_ts not in (None, ""):
+        with contextlib.suppress(TypeError, ValueError):
+            fields["closed_ts"] = float(closed_ts)
+    return catalog_upsert(root_id, base_db_path=_catalog_base(conn=conn), **fields)
+
+
+def _live_root_ids(conn: sqlite3.Connection) -> set[str]:
+    """Root swarms that are still open, from routing *and* the catalog.
+
+    Routing (``active_roots``) only exists for partitioned installs; the catalog row is written for
+    every storage layout, so a lock held by an override/legacy database is still recognised as live.
+    """
+    live: set[str] = set()
+    for sql in (
+        "SELECT root_swarm_id FROM active_roots WHERE state='open'",
+        "SELECT root_swarm_id FROM swarm_catalog WHERE state='open'",
+    ):
+        try:
+            live.update(str(r[0]) for r in conn.execute(sql).fetchall() if str(r[0] or "").strip())
+        except sqlite3.Error:
+            continue
+    return live
+
+
+def _lock_holder(row: sqlite3.Row | dict[str, Any], now: float) -> dict[str, Any]:
+    acquired = float(row["acquired_ts"] or 0.0)
+    return {
+        "root_swarm_id": str(row["active_root_swarm_id"] or ""),
+        "owner_session": str(row["owner_session"] or ""),
+        "owner_tag": str(row["owner_session"] or "")[-8:],
+        "project_root_realpath": str(row["project_root_realpath"] or ""),
+        "acquired_ts": acquired,
+        "age_s": max(0, int(now - acquired)) if acquired else 0,
+    }
+
+
+def _lock_is_live(row: sqlite3.Row | dict[str, Any], live_ids: set[str], now: float) -> bool:
+    rid = str(row["active_root_swarm_id"] or "").strip()
+    if not rid or rid not in live_ids:
+        return False
+    acquired = float(row["acquired_ts"] or 0.0)
+    return acquired > 0 and (now - acquired) < _LOCK_MAX_AGE_S
+
+
+def workspace_lock_get(
+    project_root: str | os.PathLike[str],
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Return the current lock row for a repository path, or ``None`` (never creates a file)."""
+    key = workspace_repo_key(project_root)
+    if not key:
+        return None
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+        row = conn.execute("SELECT * FROM workspace_locks WHERE project_root_realpath=?", (key,)).fetchone()
+        return _lock_holder(row, _b._now()) if row is not None else None
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def workspace_lock_probe(
+    project_root: str | os.PathLike[str],
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Read-only collision probe: ``{"held": bool, "live": bool, "holder": {...}|None}``."""
+    key = workspace_repo_key(project_root)
+    if not key:
+        return {"held": False, "live": False, "holder": None, "project_root_realpath": ""}
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return {"held": False, "live": False, "holder": None, "project_root_realpath": key}
+    conn: sqlite3.Connection | None = None
+    now = _b._now()
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+        row = conn.execute("SELECT * FROM workspace_locks WHERE project_root_realpath=?", (key,)).fetchone()
+        if row is None:
+            return {"held": False, "live": False, "holder": None, "project_root_realpath": key}
+        return {
+            "held": True,
+            "live": _lock_is_live(row, _live_root_ids(conn), now),
+            "holder": _lock_holder(row, now),
+            "project_root_realpath": key,
+        }
+    except sqlite3.Error:
+        return {"held": False, "live": False, "holder": None, "project_root_realpath": key}
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def workspace_lock_acquire(
+    project_root: str | os.PathLike[str],
+    root_swarm_id: str,
+    owner_session: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Take the repository lock for a root swarm, or return the typed collision choice.
+
+    Returns ``{"ok": True, "acquired": True, ...}`` when this root now holds the repository, and
+    ``{"ok": False, "acquired": False, "collision": {...}, "choices": [...]}`` when another *live*
+    root in another session holds it. A lock whose root is no longer ``open`` is reclaimed.
+    """
+    key = workspace_repo_key(project_root)
+    rid = str(root_swarm_id or "").strip()
+    own = str(owner_session or "").strip()
+    if not key:
+        return {"ok": True, "acquired": False, "reason": "no_project_root"}
+    if not rid or not own:
+        return {"ok": True, "acquired": False, "reason": "no_root_swarm"}
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    now = _b._now()
+    with _lineage_write(lpath) as conn:
+        ensure_lineage_v2(conn)
+        row = conn.execute("SELECT * FROM workspace_locks WHERE project_root_realpath=?", (key,)).fetchone()
+        if row is not None and _lock_is_live(row, _live_root_ids(conn), now):
+            holder = _lock_holder(row, now)
+            if holder["root_swarm_id"] == rid or holder["owner_session"] == own:
+                conn.execute(
+                    "UPDATE workspace_locks SET active_root_swarm_id=?, owner_session=?, acquired_ts=?"
+                    " WHERE project_root_realpath=?",
+                    (rid, own, now, key),
+                )
+                return {"ok": True, "acquired": True, "adopted": True, "holder": holder}
+            return {
+                "ok": False,
+                "acquired": False,
+                "collision": True,
+                "error_code": "repo_collision",
+                "holder": holder,
+                "choices": [dict(c) for c in REPO_COLLISION_CHOICES],
+            }
+        reclaimed = row is not None
+        conn.execute(
+            "INSERT INTO workspace_locks(project_root_realpath, active_root_swarm_id, owner_session, acquired_ts)"
+            " VALUES(?, ?, ?, ?) ON CONFLICT(project_root_realpath) DO UPDATE SET"
+            " active_root_swarm_id=excluded.active_root_swarm_id, owner_session=excluded.owner_session,"
+            " acquired_ts=excluded.acquired_ts",
+            (key, rid, own, now),
+        )
+        return {
+            "ok": True,
+            "acquired": True,
+            "reclaimed": reclaimed,
+            "holder": {"root_swarm_id": rid, "owner_session": own, "project_root_realpath": key, "acquired_ts": now, "age_s": 0},
+        }
+
+
+def workspace_lock_release(
+    root_swarm_id: str = "",
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+    owner_session: str = "",
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> int:
+    """Release the repository lock held by ``root_swarm_id`` (or by path/owner); 0 when unheld."""
+    rid = str(root_swarm_id or "").strip()
+    key = workspace_repo_key(project_root)
+    own = str(owner_session or "").strip()
+    if not (rid or key or own):
+        return 0
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return 0
+    clauses: list[str] = []
+    params: list[Any] = []
+    if rid:
+        clauses.append("active_root_swarm_id=?")
+        params.append(rid)
+    if key:
+        clauses.append("project_root_realpath=?")
+        params.append(key)
+    if own and not (rid or key):
+        clauses.append("owner_session=?")
+        params.append(own)
+    sql = "DELETE FROM workspace_locks WHERE " + " OR ".join(clauses)
+    with _lineage_write(lpath) as conn:
+        cur = conn.execute(sql, tuple(params))
+        return int(cur.rowcount or 0)
+
+
+def workspace_lock_sweep(*, base_db_path: str | os.PathLike[str] | None = None) -> int:
+    """Drop locks whose root swarm is no longer open (crash cleanup); returns rows removed."""
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return 0
+    now = _b._now()
+    with _lineage_write(lpath) as conn:
+        live_ids = _live_root_ids(conn)
+        rows = conn.execute("SELECT * FROM workspace_locks").fetchall()
+        drop = [str(r["project_root_realpath"]) for r in rows if not _lock_is_live(r, live_ids, now)]
+        for key in drop:
+            conn.execute("DELETE FROM workspace_locks WHERE project_root_realpath=?", (key,))
+        return len(drop)
+
+
+def lineage_session_role(
+    session_id: str,
+    *,
+    session_key: str = "",
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Classify a caller from lineage routing: ``owner`` (Primary) / ``worker`` / ``unknown``.
+
+    A session that owns a root swarm (``root_owner_session == session``), or that matches the
+    partition's root-scope ``owner_session``, or that matches the stable ``owner_route_key`` of that
+    root is the Primary. Any other routed member (child, coordinator, leaf) is a ``worker`` and is
+    fenced out of the owner-only history surface. No routing rows at all ⇒ ``unknown`` — a fresh
+    Primary session with nothing archived yet.
+    """
+    sid = str(session_id or "").strip()
+    out: dict[str, Any] = {
+        "session_id": sid,
+        "role": "unknown",
+        "root_owner_session": "",
+        "root_swarm_id": "",
+        "db_relpath": "",
+        "db_path": None,
+    }
+    if not sid:
+        return out
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return out
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+        row = conn.execute(
+            "SELECT root_owner_session, root_swarm_id, db_relpath FROM session_routes"
+            " WHERE session_id=? OR (tip_session_id!='' AND tip_session_id=?)"
+            " ORDER BY updated_ts DESC LIMIT 1",
+            (sid, sid),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT root_owner_session, root_swarm_id, db_relpath FROM active_roots"
+                " WHERE root_owner_session=? LIMIT 1",
+                (sid,),
+            ).fetchone()
+    except (sqlite3.Error, OSError):
+        return out
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+    if row is None:
+        return out
+    owner = str(row["root_owner_session"] or "").strip()
+    root_id = str(row["root_swarm_id"] or "").strip()
+    out.update({"root_owner_session": owner, "root_swarm_id": root_id, "db_relpath": str(row["db_relpath"] or "")})
+    with contextlib.suppress(ValueError):
+        out["db_path"] = _resolve_lineage_relpath(swarm_bus_root(_catalog_base(base_db_path=base_db_path)), out["db_relpath"])
+    if owner and owner == sid:
+        out["role"] = "owner"
+        return out
+    # A compacted Primary keeps its identity on the partition's root scope row.
+    db_path = out["db_path"]
+    if db_path is not None and Path(db_path).is_file():
+        pconn: sqlite3.Connection | None = None
+        try:
+            pconn = _open_lineage_conn(Path(db_path), readonly=True)
+            sc = pconn.execute(
+                "SELECT owner_session, loop_spec_json FROM scopes WHERE scope_id=? OR root_swarm_id=?"
+                " ORDER BY depth ASC LIMIT 1",
+                (root_id, root_id),
+            ).fetchone()
+            if sc is not None:
+                part_owner = str(sc["owner_session"] or "").strip()
+                if part_owner and part_owner == sid:
+                    out["role"] = "owner"
+                    return out
+                route_key = ""
+                with contextlib.suppress(Exception):
+                    lp = json.loads(str(sc["loop_spec_json"] or "{}"))
+                    route_key = str(lp.get("owner_route_key") or "").strip() if isinstance(lp, dict) else ""
+                if route_key and session_key and route_key == str(session_key).strip():
+                    out["role"] = "owner"
+                    return out
+        except sqlite3.Error:
+            pass
+        finally:
+            if pconn is not None:
+                with contextlib.suppress(Exception):
+                    pconn.close()
+    out["role"] = "worker"
+    return out
+

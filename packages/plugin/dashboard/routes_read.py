@@ -1231,3 +1231,98 @@ def transcript(
         return _auth._error_payload("unavailable", f"transcript unavailable: {_auth._redact_error_text(exc)}")
     finally:
         _auth._close_quietly(bus, state_conn)
+
+
+# ── Cross-session history (Wave 2.1) ──────────────────────────────────────────
+#: ``GET /swarms`` — the "Past Swarms" drawer. Read-only, owner-scoped, additive to Board API v3:
+#: an older cockpit that never calls this route is unaffected, and a caller that is a routed worker
+#: is refused exactly like ``/transcript`` refuses a non-owner member.
+def swarms(
+    repo: str = "current",
+    q: str = "",
+    limit: Any = 20,
+    state: str = "",
+    pinned: Any = "",
+    mine: Any = "",
+    project_root: str = "",
+    viewer: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """List archived root swarms for this repository (default) or every repository."""
+    board = _auth._board_state()
+    eff_viewer, _aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    lim, bad = _int_param(limit, "limit", 20, response, minimum=1, maximum=100)
+    if bad is not None:
+        return bad
+    pinned_flag: bool | None = None
+    if str(pinned or "").strip():
+        pinned_flag, bad = _bool_param(pinned, "pinned", False, response)
+        if bad is not None:
+            return bad
+    mine_flag, bad = _bool_param(mine, "mine", False, response)
+    if bad is not None:
+        return bad
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
+
+    payload_fn = None
+    try:
+        payload_fn = getattr(_auth._bus_module(), "archive_route_payload", None)
+    except Exception:
+        payload_fn = None
+    if not callable(payload_fn):
+        return _auth._error_payload(
+            "unavailable", "history unavailable: swarm bus archive module not loaded", response=response
+        )
+    # The viewer's own store is the identity context: a routed worker or a roster member of another
+    # session's scope is refused before any catalog row is read.
+    identity_conn = None
+    try:
+        bus_path, _, _ = _auth._resolve_viewer_db(_aliases)
+        if bus_path is not None and bus_path.is_file():
+            identity_conn = _auth._open_ro(bus_path)
+    except Exception:
+        identity_conn = None
+    try:
+        body = payload_fn(
+            repo=repo,
+            project_root=(project_root or "").strip(),
+            query=q,
+            limit=lim,
+            viewer=eff_viewer,
+            mine_only=bool(mine_flag),
+            state=(state or "").strip(),
+            pinned=pinned_flag,
+            conn=identity_conn,
+            base_db_path=_auth._bus_db(),
+        )
+    except Exception as exc:
+        return _auth._error_payload(
+            "internal", f"history read failed: {_auth._redact_error_text(exc)}", response=response
+        )
+    finally:
+        _auth._close_quietly(identity_conn)
+    if not body.get("ok"):
+        return _auth._refused_payload(
+            "forbidden",
+            str(body.get("error") or "history is owner-only"),
+            response=response,
+            board=board,
+        )
+    payload = dict(body)
+    payload.update({"v": getattr(board, "API_VERSION", 3), "generated_at": board.now_iso()})
+    return payload

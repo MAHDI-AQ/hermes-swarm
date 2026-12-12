@@ -5,10 +5,12 @@ re-exports these names unchanged.
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import os
 import posixpath
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -599,6 +601,309 @@ def resolve_effective_capabilities(
         toolsets=toolsets,
         clamped=bool(eff_write.clamped),
     )
+
+
+# ── Wave 2.3: unknown / third-party tool posture ──────────────────────────────
+#
+# A tool the swarm has never modelled has no capability declaration: nothing here
+# knows whether ``mcp__jira__delete_issue`` reads or writes. The safe default is
+# *mutating*, because a missing declaration is indistinguishable from a write and an
+# unmodelled write on a vision-only Primary or a read-only judge is exactly the
+# failure this gate exists to prevent. Only two things buy a read-only verdict: the
+# tool's own metadata (``readOnlyHint=True``) or a strict read-only verb prefix.
+
+#: Host built-in tool names the plugin already models (shell/write/read/delegate/web).
+HOST_BUILTIN_TOOL_NAMES = frozenset(
+    {
+        # shell / process
+        "terminal", "bash", "execute_code", "process_manage", "run_job",
+        # structured file writes
+        "write_file", "edit_file", "multi_edit", "apply_patch", "create_file",
+        "notebook_edit", "str_replace", "patch", "move_file", "copy_file", "delete_file",
+        # structured reads
+        "read_file", "view_file", "read_media", "vision_analyze", "search_files",
+        "grep", "find_files", "list_dir", "list_directory", "glob", "glob_files",
+        "dir", "tree", "read_many_files", "read_terminal", "read_window_below",
+        # web / browser
+        "web_search", "web_extract", "browser_exec", "browser_vault", "capture_screenshot",
+        "page_info", "js", "fill_input", "click_at_xy", "goto_url", "new_tab", "wait_for_load",
+        "cdp", "ensure_real_tab",
+        # orchestration / discovery
+        "delegate_task", "tool_search", "tool_describe", "tool_call", "skill_view",
+        "skill_manage", "skills_list", "todo_list", "session_search", "hive_submit",
+        "hive_post", "hive_inbox", "hive_memory", "hive_artifact", "hive_review",
+        "hive_task", "hive_scope", "hive_spawn",
+        # host agent-loop + profile tools
+        "memory", "notes", "user_device", "computer_use", "react_to_message",
+        "vision_locate", "vision_locate_many", "read_media", "calendar", "email",
+        "chat", "run_job",
+        # desktop / cockpit (in-process, non-hermes-swarm)
+        "annotate_preview", "close_terminal", "desktop_preview", "drive_preview",
+        "focus_pane", "set_theme", "show_tip", "emit_metric", "emit_event",
+    }
+)
+
+#: A strict read-only verb allowlist: an unknown tool may prove itself harmless by name.
+READ_ONLY_TOOL_VERB_PREFIXES: tuple[str, ...] = ("get_", "list_", "read_", "search_")
+
+#: Third-party / server-namespaced tool spellings (MCP servers, connector bridges).
+_THIRD_PARTY_TOOL_RE = re.compile(
+    r"^(?:mcp__|mcp-|mcp\.|connectors__|plugin__|ext__)|__", re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class ToolPosture:
+    """Resolved mutability posture for one tool name.
+
+    ``kind`` is ``"known"`` (a host built-in or hive_* tool the plugin already
+    models), ``"read_only"`` (unknown, but positively proven read-only) or
+    ``"mutating"`` (unknown with no proof — gated like a write). ``rule`` names the
+    decision so a denial tells the caller *which* rule refused it.
+    """
+
+    kind: str
+    rule: str
+    reason: str
+    known: bool = False
+    third_party: bool = False
+
+    @property
+    def mutating(self) -> bool:
+        return self.kind == "mutating"
+
+    @property
+    def read_only(self) -> bool:
+        return self.kind != "mutating"
+
+
+def _coerce_read_only_hint(metadata: Any) -> bool | None:
+    """Read ``readOnlyHint`` from a tool metadata mapping (flat, nested, or object)."""
+    if isinstance(metadata, bool):
+        return metadata
+    if metadata is None or isinstance(metadata, str):
+        return None
+    if isinstance(metadata, Mapping):
+        for key in ("readOnlyHint", "read_only_hint", "readonly", "read_only", "is_read_only"):
+            if key in metadata:
+                val = metadata.get(key)
+                if isinstance(val, bool):
+                    return val
+                if isinstance(val, str):
+                    low = val.strip().lower()
+                    if low in ("true", "1", "yes"):
+                        return True
+                    if low in ("false", "0", "no"):
+                        return False
+        for key in ("annotations", "meta", "metadata", "tool", "function", "def"):
+            nested = metadata.get(key)
+            hint = _coerce_read_only_hint(nested)
+            if hint is not None:
+                return hint
+        return None
+    for attr in ("readOnlyHint", "read_only_hint", "readonly", "read_only"):
+        if hasattr(metadata, attr):
+            val = getattr(metadata, attr)
+            if isinstance(val, bool):
+                return val
+    return None
+
+
+def tool_read_only_hint(metadata: Any) -> bool | None:
+    """Public alias: ``True``/``False`` when the tool metadata declares it, else ``None``."""
+    return _coerce_read_only_hint(metadata)
+
+
+def is_third_party_tool_name(tool_name: str) -> bool:
+    """True for an MCP/connector/plugin namespaced tool spelling (``mcp__*``, ``a__b``)."""
+    return bool(_THIRD_PARTY_TOOL_RE.search(str(tool_name or "").strip()))
+
+
+def classify_tool_posture(
+    tool_name: str,
+    *,
+    metadata: Any = None,
+    known_names: Any = None,
+) -> ToolPosture:
+    """Classify a tool as known, proven read-only, or mutating (the default).
+
+    Unknown tools default to *mutating*; only ``readOnlyHint=True`` or a strict
+    read-only verb prefix (``get_*``, ``list_*``, ``read_*``, ``search_*``) lifts
+    that. ``known_names`` extends the built-in host/hive set (a caller's own
+    registry) without weakening the default.
+    """
+    name = str(tool_name or "").strip()
+    if not name:
+        return ToolPosture(kind="known", rule="swarm:unknown-tool:empty", reason="no tool name")
+    known = set(HOST_BUILTIN_TOOL_NAMES)
+    if known_names is not None:
+        with contextlib.suppress(Exception):
+            known.update(str(n).strip() for n in known_names if str(n).strip())
+    if name in known:
+        return ToolPosture(kind="known", rule="swarm:unknown-tool:known", reason="known host tool", known=True)
+    third_party = is_third_party_tool_name(name)
+    hint = _coerce_read_only_hint(metadata)
+    if hint is True:
+        return ToolPosture(
+            kind="read_only",
+            rule="swarm:unknown-tool:readonly-hint",
+            reason=f"'{name}' declares readOnlyHint=True",
+            third_party=third_party,
+        )
+    low = name.lower()
+    tail = low.rsplit("__", 1)[-1] if "__" in low else low
+    for prefix in READ_ONLY_TOOL_VERB_PREFIXES:
+        if low.startswith(prefix) or tail.startswith(prefix):
+            return ToolPosture(
+                kind="read_only",
+                rule="swarm:unknown-tool:readonly-verb",
+                reason=f"'{name}' matches the read-only verb allowlist ({prefix}*)",
+                third_party=third_party,
+            )
+    return ToolPosture(
+        kind="mutating",
+        rule="swarm:unknown-tool:mutating",
+        reason=(
+            f"'{name}' is not a host built-in or hive tool and declares no readOnlyHint, "
+            "so it defaults to mutating"
+        ),
+        third_party=third_party,
+    )
+
+
+# ── Wave 2.3: dynamic packet context budget ───────────────────────────────────
+
+#: Conservative fallback when neither the model nor a config map names a window.
+PACKET_DEFAULT_CONTEXT_WINDOW = 32_000
+PACKET_MIN_CHARS = 6_000
+PACKET_MAX_CHARS = 120_000
+#: Fraction of the reported context window a compiled work packet may occupy.
+PACKET_WINDOW_SHARE = 0.40
+#: Rough characters-per-token for English+code prose (used to turn tokens into chars).
+PACKET_CHARS_PER_TOKEN = 3.5
+
+#: Substring → context window (tokens), first match wins; most specific first.
+_MODEL_CONTEXT_WINDOWS: tuple[tuple[tuple[str, ...], int], ...] = (
+    (("gemini-1.5-pro", "gemini-2", "gemini-3"), 1_000_000),
+    (("gemini",), 128_000),
+    (("claude", "sonnet", "opus", "haiku"), 200_000),
+    (("gpt-4.1", "gpt-5", "o3", "o4"), 200_000),
+    (("gpt-4o", "gpt-4-turbo", "gpt-4", "gpt-3"), 128_000),
+    (("deepseek",), 128_000),
+    (("qwen3", "qwen2.5", "qwen"), 32_000),
+    (("llama-3.1", "llama3.1", "llama-3.3"), 128_000),
+    (("llama", "mistral", "mixtral", "phi-", "gemma"), 8_000),
+)
+
+
+def model_context_window(model_name: str, *, config: Any = None) -> int:
+    """Resolve a model's context window (tokens) from explicit config, then name heuristics."""
+    name = str(model_name or "").strip()
+    if isinstance(config, Mapping):
+        for key in (name, name.lower(), name.split("/")[-1]):
+            if key and key in config:
+                with contextlib.suppress(Exception):
+                    val = int(config[key])
+                    if val > 0:
+                        return val
+    low = name.lower()
+    for needles, window in _MODEL_CONTEXT_WINDOWS:
+        if any(n in low for n in needles):
+            return window
+    return PACKET_DEFAULT_CONTEXT_WINDOW
+
+
+def packet_context_budget(
+    model_name: str = "",
+    *,
+    context_window: int | None = None,
+    config: Any = None,
+) -> dict[str, int]:
+    """Scale a work packet's section budgets to the active model's context window.
+
+    A 32k local model and a 200k cloud model must not receive the same packet: the
+    small one truncates mid-section (the "why did my assignment end mid-sentence"
+    surprise) while the big one is starved of context it could use. Everything is
+    derived from one number — the effective window — and clamped so a bogus or tiny
+    window still yields a usable packet.
+    """
+    window = int(context_window or 0) or model_context_window(model_name, config=config)
+    window = max(2_000, min(window, 2_000_000))
+    chars = int(window * PACKET_WINDOW_SHARE * PACKET_CHARS_PER_TOKEN)
+    chars = max(PACKET_MIN_CHARS, min(PACKET_MAX_CHARS, chars))
+    return {
+        "context_window": window,
+        "packet_chars": chars,
+        "file_index_entries": max(16, min(200, chars // 600)),
+        "notes_lines": max(4, min(40, chars // 1500)),
+        "section_chars": max(2_000, chars // 3),
+    }
+
+
+_PACKET_TRIMMED_FOOTER = "\n[... packet trimmed to fit the {window}-token context window]"
+
+
+def fit_packet(text: str, budget: Mapping[str, Any] | None = None) -> str:
+    """Trim a compiled work packet to *budget*: file index, note lists, then a hard cap.
+
+    Section-aware on purpose — a blind tail clip can cut a section's header from its
+    body and leave the lane reading instructions that no longer apply. The file index
+    and the shared-notes/facts lists are the elastic sections; the goal, constraints,
+    acceptance and write policy above them are never cut.
+    """
+    raw = str(text or "")
+    b = dict(budget or packet_context_budget())
+    limit = int(b.get("packet_chars") or PACKET_MAX_CHARS)
+    if len(raw) <= limit:
+        return raw
+    max_files = int(b.get("file_index_entries") or 40)
+    max_notes = int(b.get("notes_lines") or 8)
+
+    def _block_bounds(joined: str, marker: str) -> tuple[int, int, int] | None:
+        idx = joined.find(marker)
+        if idx < 0:
+            return None
+        start = idx + len(marker)
+        end = joined.find("\n\n", start)
+        return idx, start, (len(joined) if end < 0 else end)
+
+    def _trim_file_index(joined: str) -> str:
+        bounds = _block_bounds(joined, "Workspace files:")
+        if bounds is None:
+            return joined
+        _, start, end = bounds
+        block = joined[start:end]
+        # The packet writes the index either inline ("Workspace files: a, b") or on the
+        # next line ("Workspace files:\n a, b, …"); both are one comma-separated list.
+        entries = [e.strip() for e in block.replace("\n", " ").split(",") if e.strip()]
+        if len(entries) <= max_files:
+            return joined
+        kept = "\n" + ", ".join(entries[:max_files]) + f", … (+{len(entries) - max_files} more)"
+        return joined[:start] + kept + joined[end:]
+
+    def _cap_block(joined: str, marker: str, keep: int) -> str:
+        bounds = _block_bounds(joined, marker)
+        if bounds is None:
+            return joined
+        _, start, end = bounds
+        lines = [ln for ln in joined[start:end].splitlines() if ln.strip()]
+        if len(lines) <= keep:
+            return joined
+        kept = "\n" + "\n".join(lines[:keep]) + f"\n- … (+{len(lines) - keep} more)"
+        return joined[:start] + kept + joined[end:]
+
+    trimmed = _trim_file_index(raw)
+    for marker in ("Active hive_memory facts:", "Shared notes:", "Opt-in playbook tips:"):
+        trimmed = _cap_block(trimmed, marker, max_notes)
+
+    if len(trimmed) <= limit:
+        return trimmed
+    cut = trimmed.rfind("\n", 0, limit)
+    if cut <= 0:
+        cut = limit
+    footer = _PACKET_TRIMMED_FOOTER.format(window=int(b.get("context_window") or 0))
+    room = max(0, limit - len(footer))
+    return trimmed[: min(cut, room)].rstrip() + footer
 
 
 def infer_model_family(model_name: str) -> str:

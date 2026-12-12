@@ -8,6 +8,7 @@ from ._ref import _LiveAttr, bus_ref
 from . import (
     pool as _pool_mod,
     lineage as _lineage_mod,
+    archive as _archive_mod,
     blobs as _blobs_mod,
     scopes as _scopes_mod,
     scope_ops as _scope_ops_mod,
@@ -26,6 +27,7 @@ from . import (
 SUBMODULES: tuple[types.ModuleType, ...] = (
     _pool_mod,
     _lineage_mod,
+    _archive_mod,
     _blobs_mod,
     _scopes_mod,
     _scope_ops_mod,
