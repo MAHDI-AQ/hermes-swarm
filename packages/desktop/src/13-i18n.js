@@ -14,7 +14,15 @@ const EN = {
     connectingHint: 'waiting for the first state payload',
     loadErrorTitle: 'Swarm state unavailable',
     retry: 'Retry',
-    open: 'Open'
+    open: 'Open',
+    pillLabel: (room, active, total) =>
+      `Pocket swarm ${room}: ${active} of ${total} agents active. Expand mission control for the full board.`,
+    statusAvatars: (shown, total) => `${shown} of ${total} teammates`,
+    statusDiff: (diffs, checks) => `${diffs} diff${diffs === 1 ? '' : 's'} · ${checks} check${checks === 1 ? '' : 's'}`,
+    statusDiffTitle: (diffs, checks, claims) =>
+      `Live: ${diffs} diff artifact(s), ${checks} check(s), ${claims} live claim(s)`,
+    expand: 'Expand mission control',
+    collapse: 'Collapse'
   },
   transport: {
     label: 'Live channel',
@@ -176,7 +184,28 @@ const EN = {
     filterMembers: 'Filter Members',
     issueCount: n => (Number(n) === 1 ? '· 1 issue' : `· ${n} issues`),
     approveBody: n => `Approved escalation #${n}`,
-    replyPlaceholder: n => `Reply to #${n}…`
+    replyPlaceholder: n => `Reply to #${n}…`,
+    rev: {
+      pausedTitle: 'Swarm paused',
+      pausedHint: 'Work is frozen and your own tools are back. Resume to continue, or cancel cleanly.',
+      resume: 'Resume swarm',
+      resumeFailed: 'Could not resume — try /swarm resume in the chat.',
+      cancel: 'Cancel swarm',
+      cancelConfirm: 'Cancel this swarm? Verified work stays on its branches.',
+      cancelFailed: 'Could not cancel — try /swarm stop in the chat.',
+      resumed: 'Resumed',
+      cancelled: 'Cancelled',
+      capsule: 'Proof capsule',
+      capsuleBusy: 'Building…',
+      capsuleReady: 'Capsule ready',
+      capsuleFailed: 'Capsule export failed',
+      undo: 'Undo merge',
+      undoBusy: 'Reverting…',
+      undoDone: n => `Reverted ${n} path(s) — unrelated edits kept`,
+      undoNoop: 'Nothing to revert',
+      undoFailed: 'Undo refused',
+      undoConfirm: 'Revert this swarm\'s landed commits? Unrelated changes are left untouched.'
+    }
   },
   await: n => `${n} waiting on you`,
   steps: {
@@ -578,7 +607,14 @@ const AR = {
     connectingHint: 'بانتظار أول حزمة حالة',
     loadErrorTitle: 'حالة السرب غير متاحة',
     retry: 'إعادة المحاولة',
-    open: 'فتح'
+    open: 'فتح',
+    pillLabel: (room, active, total) =>
+      `سرب الجيب ${room}: ${active} من ${total} وكلاء نشطون. وسّع مركز التحكم للوحة الكاملة.`,
+    statusAvatars: (shown, total) => `${shown} من ${total} teammates`,
+    statusDiff: (diffs, checks) => `${diffs} فرق · ${checks} فحص`,
+    statusDiffTitle: (diffs, checks, claims) => `حيّ: ${diffs} فرق، ${checks} فحص، ${claims} حجز`,
+    expand: 'وسّع مركز التحكم',
+    collapse: 'اطوِ'
   },
   transport: {
     label: 'القناة الحيّة',
@@ -740,7 +776,28 @@ const AR = {
     filterMembers: 'تصفية الأعضاء',
     issueCount: n => (Number(n) === 1 ? '· مشكلة واحدة' : `· ${n} مشكلات`),
     approveBody: n => `موافقة على التصعيد #${n}`,
-    replyPlaceholder: n => `رد على #${n}…`
+    replyPlaceholder: n => `رد على #${n}…`,
+    rev: {
+      pausedTitle: 'السرب متوقف مؤقتاً',
+      pausedHint: 'العمل مجمّد وأدواتك عادت إليك. استأنف للمتابعة أو ألغِ بهدوء.',
+      resume: 'استئناف السرب',
+      resumeFailed: 'تعذّر الاستئناف — جرّب /swarm resume في المحادثة.',
+      cancel: 'إلغاء السرب',
+      cancelConfirm: 'إلغاء هذا السرب؟ العمل المتحقَّق يبقى على فروعه.',
+      cancelFailed: 'تعذّر الإلغاء — جرّب /swarm stop في المحادثة.',
+      resumed: 'تم الاستئناف',
+      cancelled: 'تم الإلغاء',
+      capsule: 'كبسولة الإثبات',
+      capsuleBusy: 'يُبنى…',
+      capsuleReady: 'الكبسولة جاهزة',
+      capsuleFailed: 'فشل تصدير الكبسولة',
+      undo: 'تراجع عن الدمج',
+      undoBusy: 'يُتراجع…',
+      undoDone: n => `تم التراجع عن ${n} مسار — التغييرات الأخرى محفوظة`,
+      undoNoop: 'لا شيء للتراجع عنه',
+      undoFailed: 'رُفض التراجع',
+      undoConfirm: 'التراجع عن كوميتات هذا السرب؟ التغييرات غير المتعلقة تبقى كما هي.'
+    }
   },
   await: n => `${n} بانتظارك`,
   steps: {

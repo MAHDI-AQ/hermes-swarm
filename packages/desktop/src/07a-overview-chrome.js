@@ -1,5 +1,175 @@
 // ── the band (collapsed composer strip) ────────────────────────────────────
 
+//: Panel densities a seat profile can ask for (``profile.ui.surface``, plan 3.1).
+const SWARM_SURFACES = [
+  'status',
+  'inbox_board',
+  'board',
+  'workstreams',
+  'cockpit',
+  'divisions',
+  'enterprise',
+  'federated',
+  'corporation',
+  'portfolio'
+]
+
+/**
+ * The UI surface this room asked for, so panel density follows the seat profile.
+ *
+ * Sources, in order: the scope's recorded elastic decision (``active_scope.loop_spec``,
+ * written by ``hive_scope(action='launch')``), an additive board ``profile`` slice, then
+ * ``ui_prefs``. Unknown or absent -> ``cockpit`` (the full five-tab mission control), so an
+ * older gateway never loses the cockpit.
+ */
+function swarmSurface(data) {
+  const scope = (data && data.active_scope) || {}
+  const loop =
+    scope.loop_spec && typeof scope.loop_spec === 'object'
+      ? scope.loop_spec
+      : data && data.loop_spec && typeof data.loop_spec === 'object'
+        ? data.loop_spec
+        : {}
+  const prof = data && data.profile && typeof data.profile === 'object' ? data.profile : {}
+  const profUi = prof.ui && typeof prof.ui === 'object' ? prof.ui : {}
+  const prefs = data && data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
+  const raw = String(loop.ui_surface || profUi.surface || prefs.surface || '')
+    .trim()
+    .toLowerCase()
+  return SWARM_SURFACES.includes(raw) ? raw : 'cockpit'
+}
+
+/** Pocket/status swarms render the compact pill; everything else the full band. */
+function isStatusSurface(data) {
+  return swarmSurface(data) === 'status'
+}
+
+function statusPillAvatars(data) {
+  const members = Array.isArray(data && data.members) ? data.members : []
+  const usable = members.filter(m => m && (m.name || m.role))
+  const live = usable.filter(m => ['active', 'spawning', 'waiting'].includes(String(m.state || '')))
+  const rest = usable.filter(m => !live.includes(m))
+  return [...live, ...rest].slice(0, 3)
+}
+
+function statusPillDiff(data) {
+  const fileCounts = (data && data.files && data.files.counts) || {}
+  const diffs = Number(fileCounts.diffs) || 0
+  const checks = Number(fileCounts.checks) || 0
+  const claims = Array.isArray(data && data.claims)
+    ? data.claims.length
+    : Number((((data && data.overview) || {}).claims_summary || {}).active?.length) || 0
+  return { diffs, checks, claims }
+}
+
+/**
+ * Compact three-avatar pill for ``profile.ui.surface: status`` (P3 pocket).
+ *
+ * A flat pocket swarm does not get a five-tab cockpit by default: it gets a one-line pill
+ * with who is live, a live diff/check summary, and an explicit *Expand mission control*
+ * toggle that opens the full view. The band is a div (not a button) so the toggle is a real,
+ * separately focusable button.
+ */
+function StatusPillBand({ t, data, expanded, onToggle }) {
+  const swarmInfo = data.root_swarm || data.swarm || {}
+  const short = swarmInfo.short || ''
+  const counts = data.tree_counts || data.counts || {}
+  const active = Number(counts.active) || 0
+  const total = Number(counts.members) || 0
+  const closed = Boolean((data.status || {}).closed)
+  const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
+  const avatars = statusPillAvatars(data)
+  const overflow = Math.max(0, total - avatars.length)
+  const diff = statusPillDiff(data)
+  const scope = data.active_scope || {}
+  const profileName = String(
+    (scope.loop_spec && scope.loop_spec.profile) || (data.profile && data.profile.profile) || ''
+  ).trim()
+  return jsxs('div', {
+    className: 'hsw-status-pill',
+    'data-hsw-density': 'status',
+    'data-hsw-surface': 'status',
+    'data-hsw-profile': profileName,
+    role: 'group',
+    'aria-label': t('band.pillLabel', short, active, total),
+    children: [
+      jsx(
+        StatusDot,
+        {
+          tone: closed ? 'muted' : needsYou ? 'warn' : active > 0 ? 'good' : 'muted',
+          className: 'hsw-band-dot',
+          'aria-hidden': 'true'
+        },
+        'dot'
+      ),
+      jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
+      jsx(
+        'span',
+        {
+          className: 'hsw-status-avatars',
+          'data-avatar-count': String(avatars.length),
+          title: t('band.statusAvatars', avatars.length, total),
+          children: [
+            ...avatars.map((m, i) => {
+              const label = String(m.name || m.role || '').trim()
+              return jsx(
+                'span',
+                {
+                  className: 'hsw-status-avatar',
+                  'data-role': String(m.avatar_role || m.role_profile || m.role || ''),
+                  title: label,
+                  children: (label[0] || '·').toUpperCase()
+                },
+                `av-${i}-${label}`
+              )
+            }),
+            overflow > 0
+              ? jsx('span', { className: 'hsw-status-avatar is-more', children: `+${overflow}` }, 'more')
+              : null
+          ]
+        },
+        'avatars'
+      ),
+      jsx(
+        'span',
+        {
+          className: 'hsw-status-diff hsw-mono',
+          'data-diff-summary': `${diff.diffs}/${diff.checks}/${diff.claims}`,
+          title: t('band.statusDiffTitle', diff.diffs, diff.checks, diff.claims),
+          children: t('band.statusDiff', diff.diffs, diff.checks)
+        },
+        'diff'
+      ),
+      closed
+        ? jsx('span', { className: 'hsw-band-count', children: t('band.closed') }, 'closed')
+        : needsYou
+          ? jsx(
+              'span',
+              {
+                className: 'hsw-pill hsw-pill-wait',
+                title: t('overview.needsYou'),
+                children: `? ${t('overview.needsYouBadge')}`
+              },
+              'needs'
+            )
+          : null,
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-pill hsw-status-expand',
+          'aria-expanded': expanded,
+          'aria-controls': `hsw-panel-${short}`,
+          'data-hsw-expand': 'mission-control',
+          onClick: onToggle,
+          children: expanded ? t('band.collapse') : t('band.expand')
+        },
+        'expand'
+      )
+    ]
+  })
+}
+
 function Band({ t, data, telemetry, expanded, onToggle, offline }) {
   const transportMode = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
   const channel = transportMode

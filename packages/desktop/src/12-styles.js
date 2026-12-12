@@ -22,6 +22,17 @@ const CSS = `
 .hsw-band-m{font-size:.64rem;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
 .hsw-band-caret{margin-inline-start:auto;color:var(--ui-text-quaternary);font-size:.8rem}
+/* v26.0 status surface: the compact pocket pill (three avatars + live diff summary). */
+.hsw-status-pill{display:flex;align-items:center;gap:8px;width:100%;min-width:0;max-width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;overflow-x:clip}
+.hsw-status-pill:hover{border-color:var(--ui-stroke-tertiary)}
+.hsw-status-avatars{display:inline-flex;align-items:center;flex:none;padding-inline-start:2px}
+.hsw-status-avatar{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;margin-inline-start:-4px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.54rem;line-height:1;text-transform:uppercase}
+.hsw-status-avatar:first-child{margin-inline-start:0}
+.hsw-status-avatar.is-more{color:var(--ui-text-quaternary)}
+.hsw-status-diff{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.64rem;color:var(--ui-text-tertiary)}
+.hsw-status-expand{margin-inline-start:auto;flex:none;height:18px;padding:0 8px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.62rem;line-height:1;cursor:pointer;white-space:nowrap}
+.hsw-status-expand:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-status-expand:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-band-transport,.hsw-band-state-mode,.hsw-transport-pill{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:0;height:14px;padding:0 4px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.52rem;line-height:1;letter-spacing:.04em;text-transform:uppercase;color:var(--ui-text-quaternary)}
 .hsw-band-transport.is-ws,.hsw-band-state-mode.is-ws,.hsw-transport-pill.is-ws{color:var(--ui-green,rgb(31,138,101));border-color:transparent;background:transparent}
 .hsw-band-transport.is-sse,.hsw-band-state-mode.is-sse,.hsw-transport-pill.is-sse,.hsw-band-transport.is-poll,.hsw-band-state-mode.is-poll,.hsw-transport-pill.is-poll{color:var(--ui-yellow,#d9a441)}
@@ -1195,9 +1206,17 @@ const CSS = `
 .hsw-past-fork{appearance:none;border:1px solid var(--ui-accent);border-radius:8px;background:var(--ui-row-hover-background);color:var(--ui-text-primary);font-size:.73rem;font-weight:600;padding:4px 11px;cursor:pointer}
 .hsw-past-fork:disabled{opacity:.6;cursor:default}
 .hsw-past-note{font-size:.69rem;color:var(--ui-text-tertiary);min-width:0;overflow-wrap:anywhere}
+.hsw-paused-scope{display:flex;flex-direction:column;gap:8px;padding:11px 13px;border:1px solid color-mix(in srgb,var(--ui-yellow,var(--ui-accent)) 48%,transparent);border-radius:10px;background:color-mix(in srgb,var(--ui-yellow,var(--ui-accent)) 9%,transparent)}
+.hsw-paused-head{display:flex;align-items:center;gap:8px;min-width:0;font-size:.76rem}
+.hsw-paused-actions{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
+.hsw-rev-strip{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.hsw-rev-action{display:inline-flex;align-items:center;gap:5px;min-width:0}
+.hsw-rev-note{font-size:.66rem;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-head-btn.is-danger:hover:not(:disabled){border-color:rgba(239,68,68,.62);color:rgb(248,113,113)}
 @container hsw-panel (max-width: 520px){
   .hsw-past-search{flex-basis:100%}
   .hsw-past-row-open{display:none}
+  .hsw-paused-head{flex-wrap:wrap}
 }
 `
 

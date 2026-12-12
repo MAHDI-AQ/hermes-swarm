@@ -1,9 +1,11 @@
 # Autonomic swarms and full lifecycle resilience — `v25.1 → v26.0`
 
-> **Status: Wave 1 implemented, not released.** Wave 1 (`v25.1`, invisible plumbing) is implemented on
-> branch `v25.1-invisible-plumbing` at `a7df413`; see the Wave 1 section for its CI evidence. It is
-> **not tagged and not published**. Waves 2–4 below are still planned and unstarted, each gated on the
-> wave before it; see [`docs/ROADMAP.md`](../ROADMAP.md) for the horizon order and
+> **Status: Waves 1 and 2 implemented, not released.** Wave 1 (`v25.1`, invisible plumbing) and
+> Wave 2 (`v25.2`, cross-session memory, dual-database sync, host resilience) are implemented on
+> branch `v25.1-invisible-plumbing` at `9e26719`; see the Wave 1 and Wave 2 sections for their CI
+> evidence. Neither is **tagged or published** — `v25.0.0` is still the only tag. Wave 3 (`v26.0`)
+> is next; Waves 3–4 below are still planned and unstarted, each gated on the wave before it. See
+> [`docs/ROADMAP.md`](../ROADMAP.md) for the horizon order and
 > [`docs/v25/release-gate.md`](../v25/release-gate.md) for the rows behind the `v25.0.0` tag.
 > This is a handoff plan: it specifies mechanics, module placement, numeric targets, stop conditions
 > and the evidence each wave must produce.
@@ -32,8 +34,8 @@ buys.
 
 1. **Do not derail `v25.0.0`.** The v25 exit scorecard tracked in
    [`docs/v25/audit-ledger.md`](../v25/audit-ledger.md) and scored by `scripts/audit_score.py` must be
-   frozen green first. Waves land on `v25.1-invisible-plumbing`, `v25.2-dual-store` and
-   `v26-autonomic-lifecycle`, each cut from the tagged release.
+   frozen green first. Each wave lands on a branch cut from the tagged release — Wave 1 and Wave 2
+   both landed on `v25.1-invisible-plumbing`; Wave 3 will land on `v26-autonomic-lifecycle`.
 2. **Zero host edits.** No change to `hermes-agent` core; no dependency on, import of, or coupling to
    `antigravity-hermes-bridge`. Host capabilities are feature-detected, and every host integration has a
    stock-host fallback.
@@ -180,6 +182,13 @@ stream. A waiter that outlives the lease owner expires with a typed reason rathe
 
 *Goal: zero amnesia across sessions, zero split-brain drift with the host session store, and resilience
 to updates, MCP tools, provider outages, sleep and non-git folders.*
+
+> **Implemented, unreleased.** Wave 2 landed as `9e26719` on `v25.1-invisible-plumbing` (no separate
+> `v25.2-dual-store` branch). CI run `49000572842` is green on all five jobs (Windows, macOS, Linux,
+> host-doctor, docs), with pytest totals Windows 1221/19, macOS 1216/24, Linux 1215/25 and local
+> 1223/17. No `v25.2` tag, no GitHub Release and no marketplace listing exists — `v25.0.0` is still
+> the only tag, so the branch head is the artifact. SwarmBench scenarios 4–7 (the Wave 2 exit
+> targets) are still owed, so the wave is implemented, not exited.
 
 ### 2.1 Cross-session history and same-repo collision guard
 
@@ -484,3 +493,4 @@ proof, and a live proof is not a reason to leave an environment running.
 |---|---|
 | 2026-12-12 | Plan filed from the engineering handoff draft. Status set to **Planned, gated** on `v25.0.0`; waves, module map, targets, stop conditions and acceptance evidence written down. No code, test or config touched. |
 | 2026-12-12 | Status moved to **Wave 1 implemented, not released**: Wave 1 landed on `v25.1-invisible-plumbing` at `a7df413`, CI run `48985019000` green on all five jobs (Windows 1149/19, macOS 1144/24, Linux 1143/25; local 1151/17). No tag, no release, no marketplace listing. Waves 2–4 remain planned and unstarted. |
+| 2026-12-12 | Status moved to **Waves 1 and 2 implemented, not released**: Wave 2 landed as `9e26719` on `v25.1-invisible-plumbing` (no separate `v25.2-dual-store` branch), CI run `49000572842` green on all five jobs (Windows 1221/19, macOS 1216/24, Linux 1215/25; local 1223/17). No `v25.2` tag, no release, no marketplace listing — `v25.0.0` is still the only tag. Wave 3 (`v26.0`) is next; Waves 3–4 remain planned and unstarted. |

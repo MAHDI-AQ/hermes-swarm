@@ -2,15 +2,48 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 import sqlite3
+import sys
 import time
 from typing import Any
 
 from . import attachments as _attachments
 from . import auth as _auth
 from .auth import Request, Response
+
+
+def _tools_scope_lifecycle() -> Any:
+    """Resolve the tools' ``scope_lifecycle`` module in package, facade or flat loads.
+
+    The dashboard must not import app internals, and the plugin's tool subpackage may be loaded
+    under the installed package name, the test harness package, or a bare ``_tools`` path. Look in
+    ``sys.modules`` first (the normal case: tools load before the panel opens), then import by the
+    bus module's own package, and finally by the public names.
+    """
+    for name, mod in list(sys.modules.items()):
+        if name.endswith("._tools.scope_lifecycle") or name == "_tools.scope_lifecycle":
+            return mod
+    try:
+        bus_mod = _auth._bus_module()
+        pkg = str(getattr(bus_mod, "__name__", "") or "").rpartition(".")[0]
+    except Exception:
+        pkg = ""
+    for cand in (
+        f"{pkg}._tools.scope_lifecycle" if pkg else "",
+        "hermes_swarm._tools.scope_lifecycle",
+        "plugin._tools.scope_lifecycle",
+        "_tools.scope_lifecycle",
+    ):
+        if not cand:
+            continue
+        try:
+            return importlib.import_module(cand)
+        except Exception:
+            continue
+    return None
 
 
 def _cancel_member_runner(
@@ -120,10 +153,14 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             "pause_pod",
             "resume_pod",
             "steer_pod",
+            "resume_scope",
+            "undo_scope",
+            "export_capsule",
         ):
             return _auth._error_payload(
                 "invalid_request",
-                "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog, cancel_scope, pause_pod, resume_pod, steer_pod",
+                "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog,"
+                " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, undo_scope, export_capsule",
                 response=response,
             )
 
@@ -183,6 +220,67 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             _auth._signal_board_event()
             _auth._audit({"action": "steer_pod", "room": root_id, "scope_id": target_scope, "pod_label": pod_label, "msg_id": msg_id, "viewer": eff_viewer})
             return {"ok": True, "action": "steer_pod", "scope_id": target_scope, "pod_label": pod_label, "msg_id": msg_id}
+
+        mod = _tools_scope_lifecycle()
+        if action in ("resume_scope", "undo_scope", "export_capsule"):
+            if mod is None:
+                return _auth._error_payload(
+                    "unavailable",
+                    "reversibility is unavailable: tools.scope_lifecycle is not loaded",
+                    response=response,
+                )
+            try:
+                if action == "resume_scope":
+                    res = mod.resume_paused_scope(
+                        conn, target_scope, actor_session=say_actor, reason=body or "resumed from cockpit"
+                    )
+                elif action == "undo_scope":
+                    raw_keep = payload.get("keep") if payload.get("keep") is not None else payload.get("keep_paths")
+                    keep = (
+                        [p.strip() for p in str(raw_keep).replace(",", " ").split() if p.strip()]
+                        if isinstance(raw_keep, str)
+                        else [str(p) for p in (raw_keep or []) if str(p).strip()]
+                    )
+                    res = mod.undo_scopes(
+                        conn,
+                        scope_id=target_scope,
+                        all_scopes=bool(payload.get("all")),
+                        keep_paths=keep,
+                        force=bool(payload.get("force")),
+                        dry_run=bool(payload.get("dry_run")),
+                    )
+                else:
+                    res = mod.export_capsule(
+                        conn,
+                        target_scope,
+                        out_dir=str(payload.get("out_dir") or ""),
+                        write_file=bool(payload.get("write_file", True)),
+                    )
+            except Exception as exc:
+                return _auth._error_payload(
+                    "internal",
+                    f"{action} failed: {_auth._redact_error_text(exc)}",
+                    response=response,
+                )
+            if not isinstance(res, dict) or not res.get("ok"):
+                err = str((res or {}).get("error") or f"{action} failed")
+                return _auth._error_payload(
+                    str((res or {}).get("error_code") or "invalid_request"),
+                    err,
+                    response=response,
+                    scope_id=target_scope,
+                )
+            _auth._signal_board_event()
+            _auth._audit(
+                {
+                    "action": action,
+                    "room": root_id,
+                    "scope_id": target_scope,
+                    "viewer": eff_viewer,
+                    "result": {k: v for k, v in res.items() if k in ("method", "reverted_count", "artifact_id", "landed_count", "unverified_count", "was_suspended")},
+                }
+            )
+            return {"ok": True, "action": action, "swarm": root_id, "scope_id": target_scope, **res}
 
         if action == "dismiss_watchdog":
             if req_scope:

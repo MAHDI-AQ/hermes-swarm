@@ -168,12 +168,14 @@ def _assert_no_plumbing(text: str, label: str) -> None:
         assert token.lower() not in low, f"{label} leaks plumbing ({token!r}):\n{text}"
 
 
-# ── P1-1: six canonical verbs, silent aliases ───────────────────────────────
+# ── P1-1: canonical verbs (six lifecycle verbs + four Wave 3.3 verbs), silent aliases ──
 
 
 def test_canonical_verbs_are_one_word_per_intention(ux_env):
     commands = ux_env["commands"]
-    assert commands._CANONICAL_VERBS == ("status", "history", "stop", "pause", "resume", "help")
+    assert commands._CANONICAL_VERBS == (
+        "status", "history", "stop", "pause", "resume", "undo", "harvest", "export", "import", "help",
+    )
 
     for canonical, spellings in ALIASES.items():
         for word in spellings:

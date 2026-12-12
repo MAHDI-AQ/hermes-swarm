@@ -313,7 +313,7 @@ const capacityFixture = {
   pending_profile: null
 }
 
-const makeState = (scopeId, { allRetired = false, needsYou = true, closed = false, internalOnly = false, capacityUnconfigured = false } = {}) => {
+const makeState = (scopeId, { allRetired = false, needsYou = true, closed = false, internalOnly = false, capacityUnconfigured = false, paused = false, landed = false } = {}) => {
   const effectiveNeedsYou = !closed && !internalOnly && needsYou
   return {
     ok: true,
@@ -336,6 +336,8 @@ const makeState = (scopeId, { allRetired = false, needsYou = true, closed = fals
       : capacityFixture,
     root_swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
     swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
+    git_landed_sha: landed ? 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' : '',
+    git_base_sha: landed ? 'cafebabecafebabecafebabecafebabecafebabe' : '',
     active_scope: {
       scope_id: scopeId || 'local-abc',
       label: scopeId === 'scope-auth' ? 'auth-team' : 'Primary',
@@ -344,6 +346,7 @@ const makeState = (scopeId, { allRetired = false, needsYou = true, closed = fals
       state: closed ? 'closed' : 'open',
       cost_usd: scopeId === 'scope-auth' ? 0.45 : 1.25,
       vision_anchor: { title: 'Zero-trust auth v7' },
+      loop_spec: paused ? { suspended: true, primary_unlocked: true } : { suspended: false },
       breadcrumbs: [
         { scope_id: 'local-abc', label: 'Primary', depth: 0, attempt: 1, max_attempts: 1 },
         { scope_id: 'scope-coord', label: 'Coordinator', depth: 1, attempt: 1, max_attempts: 1 },
@@ -760,6 +763,29 @@ check(
 )
 check('Footer renders tree-wide agent counts, cost, cache & posts', expandedOverview.includes('1/6 agents') && expandedOverview.includes('$1.25') && expandedOverview.includes('60% cache saved') && expandedOverview.includes('42 posts'))
 check('Overview renders human-only needs_you banner with @primary #41', expandedOverview.includes('hsw-needs-you') && expandedOverview.includes('Needs your decision') && expandedOverview.includes('@primary') && expandedOverview.includes('#41'))
+
+// 4b. Wave 3.3 reversibility surfaces: paused-scope Resume/Cancel card + capsule/undo strip.
+stateOpts = { paused: true, landed: true }
+const pausedOverview = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'paused scope renders a Resume/Cancel card from loop_spec.suspended',
+  pausedOverview.includes('data-paused-scope') &&
+    pausedOverview.includes('Swarm paused') &&
+    pausedOverview.includes('data-paused-action="resume"') &&
+    pausedOverview.includes('data-paused-action="cancel"')
+)
+check(
+  'reversibility strip offers the proof capsule and Undo merge',
+  pausedOverview.includes('data-rev-strip') &&
+    pausedOverview.includes('data-rev-action="capsule"') &&
+    pausedOverview.includes('data-rev-action="undo"')
+)
+check(
+  'cockpit wires the real gateway actions (resume_scope / undo_scope / export_capsule)',
+  source.includes("'resume_scope'") && source.includes("'undo_scope'") && source.includes("'export_capsule'")
+)
+stateOpts = {}
+
 check('Overview renders calm internal handoff strip (Waiting on @coordinator · #40)', expandedOverview.includes('hsw-handoff-strip') && expandedOverview.includes('Waiting on @coordinator') && expandedOverview.includes('#40'))
 check('Overview renders GOAL card + vision anchor chip', expandedOverview.includes('GOAL') && expandedOverview.includes('Deliver hermes-swarm v7.1 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
 check('Overview renders collapsible X of Y tasks done bar + file locks badge', expandedOverview.includes('hsw-tasks-bar') && expandedOverview.includes('1 of 3 tasks done') && expandedOverview.includes('1 file lock'))
@@ -2636,6 +2662,101 @@ check(
 
 queryHandler = prevPastHandler
 composerSession = { sessionId: 'rt-this-chat', storedSessionId: 'stored-this-chat' }
+
+// ── v26.0 Wave 3.1: panel density follows the seat profile's ui.surface ──────
+// A P3 pocket swarm records ``ui_surface: 'status'`` on the scope at launch; the composer
+// band then renders the compact three-avatar pill + live diff summary + Expand mission
+// control, while cockpit-and-above keeps the full band and the five-tab panel.
+const surfaceState = (surface, extra = {}) => {
+  const base = makeState('all')
+  return {
+    ...base,
+    active_scope: {
+      ...base.active_scope,
+      loop_spec: {
+        ...(base.active_scope.loop_spec || {}),
+        profile: surface === 'status' ? 'P3' : 'P12',
+        ui_surface: surface
+      }
+    },
+    files: {
+      items: [],
+      locks: [],
+      counts: { all: 4, images: 0, notes: 0, diffs: 3, checks: 1 }
+    },
+    ...extra
+  }
+}
+
+globalThis.__HSW_ATOM.current = { expanded: {}, tab: {}, scopeId: {}, openSteps: {} }
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: surfaceState('status'), isError: false }
+}
+const pocketCollapsed = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v26.0 a status-surface swarm renders the compact pill instead of the full band',
+  pocketCollapsed.includes('hsw-status-pill') &&
+    pocketCollapsed.includes('data-hsw-density="status"') &&
+    !pocketCollapsed.includes('class="hsw-band"'),
+  pocketCollapsed.slice(0, 200)
+)
+check(
+  'v26.0 the pill shows at most three avatars plus an overflow count',
+  pocketCollapsed.includes('data-avatar-count="3"') && pocketCollapsed.includes('hsw-status-avatar'),
+  pocketCollapsed.slice(0, 300)
+)
+check(
+  'v26.0 the pill carries a live diff/check summary',
+  pocketCollapsed.includes('data-diff-summary="3/1/1"') && /3 diffs · 1 check/.test(pocketCollapsed),
+  pocketCollapsed.slice(0, 400)
+)
+check(
+  'v26.0 the pill offers an Expand mission control toggle (a real button, not a nested one)',
+  pocketCollapsed.includes('Expand mission control') &&
+    pocketCollapsed.includes('data-hsw-expand="mission-control"') &&
+    /<button[^>]*hsw-status-expand/.test(pocketCollapsed) &&
+    !/<button[^>]*>[^<]*<button/.test(pocketCollapsed)
+)
+
+globalThis.__HSW_ATOM.current = {
+  expanded: { 'stored-this-chat': true },
+  tab: { 'stored-this-chat': 'overview' },
+  scopeId: {},
+  openSteps: {}
+}
+const pocketExpanded = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v26.0 expanding a status swarm opens the full five-tab mission control',
+  pocketExpanded.includes('class="hsw-panel"') &&
+    pocketExpanded.includes('data-hsw-density="cockpit"') &&
+    ['Overview', 'Board', 'Members', 'Files', 'Graph', 'Past'].every(x => pocketExpanded.includes(x))
+)
+
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: surfaceState('cockpit'), isError: false }
+}
+const cockpitCollapsed = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v26.0 a cockpit-surface swarm keeps the full band and no pill',
+  cockpitCollapsed.includes('class="hsw-band"') &&
+    !cockpitCollapsed.includes('hsw-status-pill') &&
+    cockpitCollapsed.includes('data-hsw-surface="cockpit"')
+)
+
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: makeState('all'), isError: false }
+}
+const defaultSurface = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v26.0 an older gateway with no surface hint keeps the cockpit (no regression)',
+  defaultSurface.includes('class="hsw-band"') &&
+    !defaultSurface.includes('hsw-status-pill') &&
+    defaultSurface.includes('data-hsw-density="cockpit"')
+)
+
 globalThis.__HSW_ATOM.current = {
   expanded: { 'stored-this-chat': true },
   tab: { 'stored-this-chat': 'overview' },

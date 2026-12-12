@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import os
 import time
@@ -134,6 +135,60 @@ def _coerce_bool(val: Any, default: bool) -> bool:
     return default
 
 
+#: ``profile: auto`` — size the team from the goal at launch. Mirrors
+#: ``_bus.profiles.AUTO_PROFILE``; that module stays the source of truth and is
+#: imported lazily below so this fallback only matters when it is unavailable.
+AUTO_PROFILE = "auto"
+
+_PROFILES_MODULE_SENTINEL = object()
+_profiles_module_cache: Any = _PROFILES_MODULE_SENTINEL
+
+
+def _profiles_mod() -> Any:
+    """Import ``_bus.profiles`` in package or bare import mode (fail-safe; ``None`` if absent)."""
+    global _profiles_module_cache
+    if _profiles_module_cache is _PROFILES_MODULE_SENTINEL:
+        candidates: list[str] = []
+        if __package__:
+            candidates.append(f"{__package__.rsplit('.', 1)[0]}._bus.profiles")
+        candidates.append("_bus.profiles")
+        _profiles_module_cache = None
+        for dotted in candidates:
+            try:
+                _profiles_module_cache = importlib.import_module(dotted)
+                break
+            except Exception:
+                continue
+    return _profiles_module_cache
+
+
+def _profile_config_token(raw: Any) -> str:
+    """Map the raw ``profile`` setting onto the token held in ``_RUNTIME_CONFIG``.
+
+    ``auto`` (any spelling ``_bus.profiles`` recognises as elastic sizing) is kept as the
+    literal :data:`AUTO_PROFILE` so the launch can size the team from the goal; presets are
+    normalised to ``P<N>``; an unknown value degrades to the default preset.
+    """
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return "P5"
+    mod = _profiles_mod()
+    auto = str(getattr(mod, "AUTO_PROFILE", AUTO_PROFILE) or AUTO_PROFILE).strip().lower() or AUTO_PROFILE
+    if text.lower() == auto:
+        return auto
+    is_auto = getattr(mod, "is_auto_profile", None)
+    if callable(is_auto):
+        try:
+            if is_auto(text):
+                return auto
+        except Exception:
+            pass
+    candidate = text.upper()
+    if not candidate.startswith("P"):
+        candidate = f"P{candidate}"
+    return candidate if candidate in _PROFILE_CHOICES else "P5"
+
+
 def _maybe_refresh_config(*, force: bool = False) -> None:
     """Lazily refresh plugin settings on hive_scope(open) or active turn start when config.yaml changes."""
     ctx = get_plugin_ctx()
@@ -249,10 +304,9 @@ def _apply_config(ctx: Any) -> None:
     eff_iso = raw_iso if raw_iso in _ISOLATION_MODES else "auto"
     raw_t3 = str(_cfg_get("tier3_overnight_policy", "queue") or "queue").strip().lower()
     eff_t3 = raw_t3 if raw_t3 in _TIER3_OVERNIGHT_POLICIES else "queue"
-    raw_profile = str(_cfg_get("profile", "P5") or "P5").strip().upper()
-    if not raw_profile.startswith("P"):
-        raw_profile = f"P{raw_profile}"
-    eff_profile = raw_profile if raw_profile in _PROFILE_CHOICES else "P5"
+    # ``auto`` is a real, advertised choice: keep the literal token instead of coercing it
+    # to ``PAUTO``/``P5`` so the launch path and ``/swarm status`` see elastic sizing.
+    eff_profile = _profile_config_token(_cfg_get("profile", "P5"))
     eff_oracle = _coerce_bool(_cfg_get("oracle_anti_tamper", True), True)
     eff_playbooks = _coerce_bool(_cfg_get("playbooks_opt_in", False), False)
     eff_flame = _coerce_bool(_cfg_get("enable_flamegraph_spans", True), True)
