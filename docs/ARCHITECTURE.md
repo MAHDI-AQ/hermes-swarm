@@ -1,8 +1,8 @@
 # Architecture — `hermes-swarm` v24.0.0
 
-> **Canonical Baseline:** `hermes-swarm-native` · branch `v23-production-hardening` · manifest `version: "24.0.0"` (`Board API v3`, `SCHEMA_VERSION = 8`) · verified `2026-12-11`.
+> **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` · manifest `version: "24.0.0"` (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`.
 >
-> **v25 work-in-progress (`v25-production-readiness`):** V25.1 plugin-only Primary fallback and V25.2 separation-of-concerns splits are implemented on the branch; `watchdog.py`/`event_hub.py`/`policies.py` are now 24/25/22-line facades over `_watchdog/`, `_hub/`, `_policies/`. Release version remains 24.0.0 until the v25 gate passes.
+> **v25 work-in-progress:** V25.1 plugin-only Primary fallback and V25.2 separation-of-concerns splits are implemented on the branch; `watchdog.py`/`event_hub.py`/`policies.py` are now 24/25/22-line facades over `_watchdog/`, `_hub/`, `_policies/`. Release version remains 24.0.0 until the v25 gate passes (currently `3` open audit rows — see `docs/v25/release-gate.md`).
 
 `hermes-swarm` is a **100% plugin-only** multi-agent orchestration, verification, and mission-control system built directly atop the Hermes Agent plugin SDK and Hermes Desktop host extension APIs. It requires **zero edits to `hermes-agent` core** and maintains **zero runtime or import coupling to `antigravity-hermes-bridge`**.
 
@@ -10,7 +10,7 @@
 
 ## 1. Executive Summary
 
-- **100% Plugin-Only Architecture:** All runtime orchestration runs inside `packages/plugin/` (`18` host hooks, `9` deferred `hive_*` tools, `6` slash commands, `2` skills, `1` `DelegationProvider`, `15` FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `packages/desktop/plugin.js` (`composer.top`, `composer.actions`, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
+- **100% Plugin-Only Architecture:** All runtime orchestration runs inside `packages/plugin/` (`18` host hooks, `9` `hive_*` tools registered `defer="never"` so their schemas are eager, `6` slash commands, `2` skills, `1` `DelegationProvider`, `15` FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `packages/desktop/plugin.js` (`composer.top`, `composer.actions`, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
 - **3-Tier Execution & Delegation Model:**
   - **Tier 1 — `Vision-Only Primary`:** Once a swarm scope is open (and not `/swarm suspend`ed), the host `primary` session is hook-enforced read-only (`intent_guard.py` + `hooks.py`), keeping the user-facing agent focused on goals, pushback, and human approvals.
   - **Tier 2 — `@coordinator` + `@lead` Domain Pods:** `Tier A` (direct `Primary + 2–3` persistent teammates), `Tier B` (`Primary -> @coordinator + 3–5` specialists), and `Tier C` (fractal `Primary -> @coordinator -> @lead` child scopes -> leaf teams).
@@ -22,41 +22,46 @@
 
 ## 2. File & LOC Inventory
 
-### 2.1 v24 post-decomposition inventory (authoritative)
+### 2.1 Current inventory at `cf2d47e` (authoritative)
 
-**Runtime baseline (v24.0.0):** `67,755` L of backend Python across `109` modules, `23,067` L of Desktop ES source across `22` modules (`plugin.js` is the same `23,067` L bundled), `1,214` L of packaging scripts, and `24,538` L across `45` pytest files (`40` `test_*.py` modules) plus `3` Node/Playwright harnesses.
+**Runtime baseline:** `85,876` L of backend Python across `133` modules, `23,748` L of Desktop ES source across `23` modules (`plugin.js` is the same `23,748` L bundled), `3,692` L of packaging scripts across `7` files, and `44,434` L across `83` pytest files (`78` `test_*.py` modules) plus `3` Node/Playwright harnesses (`surface.test.mjs` `2,472`, `browser_verify.mjs` `4,733`, `live_e2e.mjs` `895`). Counts are `git archive cf2d47e` measurements, not working-tree estimates.
 
 > **Measured LOC trade-off:** the v23 monoliths totalled `57,488` L. Wave 3 cut the largest module from `9,103` L to `1,816` L and removed the import cycles, but facades, re-export tables, and module scaffolding added **+10,267 L net (+17.9%)**. The consultation's `-8,500` LOC projection was **not** met; coupling and blast radius fell, raw LOC did not. Recorded as a deliberate, measured trade-off rather than claimed as a reduction.
+>
+> **Against the v24 baseline (`67,755` L / `109` modules) the branch adds `+18,121` L (`+26.7%`) over `+24` modules.** Only `+2,387` L net of that is the three facade splits (`_watchdog/` `3,034` + `_hub/` `2,694` + `_policies/` `1,713` = `7,441` L against `5,054` L of former monoliths); the rest is v25 gate, capacity-governor, lexer and dashboard-auth work. The v24 "every module `<=1,100` L" ceiling does **not** hold at `cf2d47e` — see the three outliers below.
 
 | Package | Files | LOC | Module map (LOC) |
 |---|---:|---:|---|
-| top-level (`packages/plugin/*.py`) | 19 | 8,904 | `__init__` 248, `runtime_state` 42, `hooks` 57, `intent_guard` 31, `bus` 20, `tools` 70, `loop_driver` 62, `board_state` 77, `watchdog` 1,792, `event_hub` 1,816, `policies` 1,446, `store_schema` 812, `domain_packs` 575, `schemas` 409, `path_utils` 388, `legacy_v6_migrate` 378, `commands` 340, `playbooks` 335, `conftest` 6 |
-| `_bus/` | 17 | 9,800 | `__init__` 156, `_ref` 57, `pool` 648, `lineage` 690, `blobs` 488, `scopes` 700, `scope_ops` 578, `steps` 696, `steps_dag` 664, `roster` 800, `messaging` 865, `claims` 737, `memory_artifacts` 644, `reviews` 468, `verification` 477, `campaigns_audit` 647, `governance` 485 |
-| `_tools/` | 13 | 9,765 | `__init__` 157, `_ref` 53, `common` 990, `confinement` 858, `confinement_roots` 502, `scope` 962, `scope_lifecycle` 1,008, `spawn` 971, `spawn_warm` 505, `messaging` 1,022, `tasks` 901, `submit` 962, `collab` 874 |
-| `_hooks/` | 16 | 9,617 | `__init__` 26, `facade` 172, `state` 529, `config` 287, `db_conn` 886, `db_queries` 873, `session_maps` 489, `activity` 600, `telemetry_store` 375, `telemetry_budget` 581, `opt_in` 553, `tier3_oracle` 880, `pre_llm` 714, `pre_tool` 922, `post_tool` 758, `lifecycle` 972 |
-| `_guard/` | 8 | 4,517 | `__init__` 23, `_compat` 21, `paths` 543, `js_scan` 55, `shell_lex` 951, `python_ast` 868, `storage_paths` 1,038, `primary_gates` 1,018 |
-| `_runner/` | 15 | 10,087 | `__init__` 117, `state` 828, `runtime_kv` 363, `stream_callbacks` 412, `hermes_bridge` 759, `work_packet` 969, `worktrees` 112, `worktrees_git` 681, `worktrees_handback` 487, `cancel_steer` 724, `child_turn` 695, `spawn` 1,016, `wake_steer` 934, `wait_member` 977, `outer_loop` 1,013 |
-| `_board/` | 14 | 10,393 | `__init__` 249, `room_auth` 983, `labels` 707, `telemetry_shared` 686, `watermarks` 521, `steps_overview` 663, `workstreams` 881, `members_liveness` 1,015, `artifacts_board` 950, `blackboard` 382, `graph_timeline` 831, `escalations` 772, `base_slices` 843, `projection` 910 |
-| `dashboard/` | 7 | 4,672 | `plugin_api` 155 (router facade), `auth` 890, `attachments` 767, `ws_transport` 777, `sse_shim` 155, `routes_read` 1,043, `routes_write` 885 |
+| top-level (`packages/plugin/*.py`) | 19 | 4,610 | `commands` 993, `store_schema` 812, `domain_packs` 575, `schemas` 409, `path_utils` 388, `legacy_v6_migrate` 378, `playbooks` 341, `__init__` 278, facades `board_state` 77, `tools` 70, `loop_driver` 62, `hooks` 57, `runtime_state` 42, `intent_guard` 31, `event_hub` 25, `watchdog` 24, `policies` 22, `bus` 20, `conftest` 6 |
+| `_bus/` | 21 | 15,322 | `capacity` 2,814, `messaging` 1,155, `claims` 961, `roster` 933, `governance` 856, `scopes` 854, `profiles` 798, `pool` 754, `verification` 711, `steps` 696, `lineage` 690, `steps_dag` 664, `campaigns_audit` 647, `memory_artifacts` 644, `scope_ops` 517, `blobs` 488, `reviews` 468, `audit_anchor` 304, `__init__` 156, `replay` 155, `_ref` 57 |
+| `_hooks/` | 17 | 13,146 | `pre_tool` 3,078, `lifecycle` 1,112, `pre_llm` 1,024, `tier3_oracle` 1,020, `db_queries` 999, `post_tool` 916, `db_conn` 915, `session_maps` 629, `activity` 600, `opt_in` 593, `telemetry_budget` 581, `state` 527, `telemetry_store` 375, `config` 360, `logs` 210, `facade` 172, `__init__` 35 |
+| `_runner/` | 16 | 11,795 | `spawn` 1,022, `outer_loop` 1,013, `worktrees_git` 994, `work_packet` 979, `wait_member` 977, `cancel_steer` 960, `wake_steer` 934, `state` 842, `proc_tree` 776, `hermes_bridge` 759, `worktrees_handback` 751, `child_turn` 729, `stream_callbacks` 412, `runtime_kv` 363, `worktrees` 165, `__init__` 119 |
+| `_tools/` | 13 | 11,108 | `spawn` 1,327, `scope_lifecycle` 1,273, `submit` 1,214, `common` 1,178, `messaging` 1,131, `scope` 1,021, `collab` 968, `tasks` 921, `confinement` 858, `spawn_warm` 505, `confinement_roots` 502, `__init__` 157, `_ref` 53 |
+| `_board/` | 14 | 10,854 | `room_auth` 1,022, `members_liveness` 1,015, `artifacts_board` 950, `escalations` 932, `projection` 917, `base_slices` 894, `workstreams` 881, `graph_timeline` 831, `telemetry_shared` 722, `labels` 707, `watermarks` 689, `steps_overview` 663, `blackboard` 382, `__init__` 249 |
+| `_guard/` | 8 | 5,940 | `shell_lex` 2,240, `storage_paths` 1,172, `primary_gates` 1,018, `python_ast` 868, `paths` 543, `js_scan` 55, `__init__` 23, `_compat` 21 |
+| `dashboard/` | 7 | 5,660 | `auth` 1,335, `routes_read` 1,233, `routes_write` 978, `ws_transport` 844, `attachments` 817, `plugin_api` 230 (router facade), `sse_shim` 223 |
+| `_watchdog/` | 7 | 3,034 | `sweep` 947, `state` 592, `nudges` 428, `service` 377, `discovery` 374, `retention` 250, `__init__` 66 |
+| `_hub/` | 5 | 2,694 | `live_stream` 1,009, `sidecar` 786, `core` 682, `__init__` 138, `telemetry` 79 |
+| `_policies/` | 6 | 1,713 | `capability` 643, `profiles` 601, `aliases` 171, `config` 156, `facade` 113, `__init__` 29 |
 
-**Largest modules:** `event_hub.py` `1,816`, `watchdog.py` `1,792`, `policies.py` `1,446`; every other Python module is `<=1,100` L. `plugin.yaml` (202 L) declares `version: "24.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `27` `config_schema` keys.
+**Largest modules:** `_hooks/pre_tool.py` `3,078`, `_bus/capacity.py` `2,814`, `_guard/shell_lex.py` `2,240`; next are `dashboard/auth.py` `1,335` and `_tools/spawn.py` `1,327`, and the remaining `128` modules are `<=1,273` L. The three split facades are `24`/`25`/`22` L. `plugin.yaml` (`208` L) declares `version: "24.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys.
 
 #### 2.1.1 v25 work-in-progress (implemented, not released)
 
-| Area | v24 | v25 branch | Max module |
+| Area | v24 | v25 branch (measured at `cf2d47e`) | Max module |
 |---|---:|---:|---:|
-| `watchdog.py` | 1,792 L monolith | 24 L facade + `_watchdog/` 1,932 L over 7 modules | 709 (`sweep.py`) |
-| `event_hub.py` | 1,816 L monolith | 25 L facade + `_hub/` 1,989 L over 5 modules | 974 (`live_stream.py`) |
-| `policies.py` | 1,446 L monolith | 22 L facade + `_policies/` 1,646 L over 6 modules | 631 (`capability.py`) |
-| Runtime Python | 67,755 L / 109 modules | 68,603 L / 127 modules | 974 (`_hub/live_stream.py`) |
-| Tests | 317 collected | 957 collected / 953 passed, 4 skipped | — |
+| `watchdog.py` | 1,792 L monolith | 24 L facade + `_watchdog/` 3,034 L over 7 modules | 947 (`sweep.py`) |
+| `event_hub.py` | 1,816 L monolith | 25 L facade + `_hub/` 2,694 L over 5 modules | 1,009 (`live_stream.py`) |
+| `policies.py` | 1,446 L monolith | 22 L facade + `_policies/` 1,713 L over 6 modules | 643 (`capability.py`) |
+| Runtime Python | 67,755 L / 109 modules | 85,876 L / 133 modules | 3,078 (`_hooks/pre_tool.py`) |
+| Tests | 317 collected | 960 collected at `cf2d47e`; last recorded run 953 passed / 4 skipped at `a51475f` (957 collected) | — |
 | Role aliases | documented 104 | **111** (measured; docs corrected) | — |
 
-Every Python runtime module is now `<=1,100` L. The net +848 runtime LOC is facade/scaffolding cost for the three splits plus the V25.4 security hardening; behavior and wire contracts are unchanged.
+The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L ceiling: `_hooks/pre_tool.py` (`3,078`), `_bus/capacity.py` (`2,814`) and `_guard/shell_lex.py` (`2,240`) are the v25 gate, capacity-governor and shell-lexer surfaces (see `docs/v25/audit-ledger.md` OS-07/GIT-02/REV-CAPACITY), not facade scaffolding. Behaviour and wire contracts are unchanged.
 
-**Desktop cockpit (`23` modules, `23,748` L):** `01-state` 1,383; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 403; overview `07a/07b/07c` 849/1,677/1,302; capacity `07d`; board `08` 675; members `09a/09b/09c` 1,299/917/1,104; graph `10a/10b` 1,764/1,545; `11-panel` 1,600; `12-styles` 1,111; `13-i18n` 920; `14-index` 170. `plugin.js` is `23,748` L / `1,017,171` characters (`1,025,775` bytes on disk) with the `24.0.0` version injected from `.hermes-package.json`.
+**Desktop cockpit (`23` modules, `23,748` L):** `01-state` 1,473; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 411; overview `07a/07b/07c` 1,003/1,677/1,379; capacity `07d` 125; board `08` 675; members `09a/09b/09c` 1,299/917/1,166; graph `10a/10b` 1,764/1,545; `11-panel` 1,620; `12-styles` 1,154; `13-i18n` 1,022; `14-index` 170 (sums to `23,748`). `plugin.js` is `23,748` L / `1,017,171` characters (`wc -m`) / `1,025,775` bytes on disk, with the `24.0.0` version injected from `.hermes-package.json`.
 
-**Skills, packaging & tests:** `161` L across `8` skill files; `1,214` L across `3` scripts (`install.py` 1,112, `check_tool_namespaces.py` 80, `uninstall.py` 22); `957` collected tests (`953 passed, 4 skipped`), `surface.test.mjs` 2,172, `browser_verify.mjs` 4,533, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
+**Skills, packaging & tests:** `161` L across `8` skill files; `3,692` L across `7` scripts (`install.py` 1,500, `rollback.py` 674, `uninstall.py` 671, `support_bundle.py` 356, `audit_score.py` 337, `check_tool_namespaces.py` 91, `_prereq.py` 63); `960` collected tests at `cf2d47e` (last recorded run `953 passed, 4 skipped` at `a51475f`), `surface.test.mjs` 2,472, `browser_verify.mjs` 4,733, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
 
 ### 2.2 v23 baseline inventory (historical, pre-decomposition)
 
@@ -75,19 +80,19 @@ Every Python runtime module is now `<=1,100` L. The net +848 runtime LOC is faca
 | `intent_guard.py` | 3,632 | Tokenized shell/PowerShell-encoded/Python AST inspection, `CS-1` storage isolation, scratch/worktree confinement, skill/memory protection |
 | `runtime_state.py` | 3,321 | Shared RAM locks/caches, `VERSION`, `_apply_config` hot-reload, opt-in/cold state, `LIVE_TELEMETRY`, `LIVE_ACTIVITY`, settled timers |
 | `watchdog.py` | 1,663 | Single daemon anti-stall sweeper (`S1–S5`, `10s` poll), long-tool heartbeats (`300s`), bounded nudge ladder, human-mute ceiling |
-| `policies.py` | 1,431 | `CONFIG_CHOICES` (`8`), `CONFIG_DEFAULTS` (`27`), `ROLE_PROFILES` (`25`), `ROLE_ALIASES` (`111`), capability/toolset/publish policies |
+| `policies.py` | 1,431 | `CONFIG_CHOICES` (`9`), `CONFIG_DEFAULTS` (`28`), `ROLE_PROFILES` (`25`), `ROLE_ALIASES` (`111`), capability/toolset/publish policies |
 | `event_hub.py` | 1,368 | Process-wide `EVENT_HUB` pub/sub, `LIVE_MEMBER_STREAM` (`128`-cap LRU), lock-free coalescing Desktop event bridge |
-| `store_schema.py` | 776 | `SCHEMA_VERSION = 8` (`19` base tables + `facts_fts`), `LINEAGE_SCHEMA_VERSION = 1`, idempotent column/table migrations |
+| `store_schema.py` | 776 | `SCHEMA_VERSION = 8` (`21` base tables + `facts_fts` FTS5 virtual table), `LINEAGE_SCHEMA_VERSION = 1`, idempotent column/table migrations |
 | `__init__.py` | 769 | Thin facade (`register(ctx)`), skill frontmatter parser, `300+` compatibility re-exports |
 | `domain_packs.py` | 575 | `11` built-in `DomainPack`s + custom YAML pack loader, workstream taxonomy, verification oracles |
 | `path_utils.py` | 388 | Leaf OS path normalization, NTFS ADS/trailing-junk & reparse/junction checks, `load_sibling_module`, nonneg clamps |
-| `schemas.py` | 383 | `ALL_SCHEMAS` (`9` deferred `hive_*` schemas, `14,281` chars / `3,570.25` est. tokens) |
+| `schemas.py` | 409 | `ALL_SCHEMAS` (`9` eager `hive_*` schemas registered `defer="never"`: `15,197` chars / `3,799.25` est. tokens) |
 | `legacy_v6_migrate.py` | 378 | Lazy v6 -> v7/v8 schema migration loaded only when legacy tables/triggers exist |
 | `commands.py` | 327 | `6` slash command handlers (`/swarm`, `/swarm-status`, `/swarm-goal`, `/swarm-pause`, `/swarm-resume`, `/swarm-replay`) |
 | `playbooks.py` | 273 | Isolated `playbooks.db` Reflexion rule store (`quarantined -> active -> demoted`), regex sanitizer |
 | `conftest.py` | 6 | Pytest root marker preventing `__init__.py` top-level test-package import collision |
 | **Python Subtotal (`20` files)** | **57,488** | *(`57,482` runtime LOC + `6` L `conftest.py`; `57,416` L dossier baseline)* |
-| `plugin.yaml` | 202 | Canonical manifest (`version: "24.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `27` `config_schema` keys) |
+| `plugin.yaml` | 208 | Canonical manifest (`version: "24.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys) |
 | `dashboard/manifest.json` | 4 | Gateway plugin router registration (`"api": "plugin_api.py"`) |
 
 #### 2.2.2 Desktop Cockpit (`packages/desktop/` — `14` JS modules -> `plugin.js`) — v23
@@ -124,11 +129,11 @@ Every Python runtime module is now `<=1,100` L. The net +848 runtime LOC is faca
 [User / Hermes Host]
    ├─ Slash cmds (/swarm*) + Opt-in classifier ──▶ runtime_state.py + commands.py
    ├─ 18 Host Hooks + B1-SEC / Intent / Tier-3  ──▶ hooks.py + intent_guard.py + policies.py
-   ├─ 9 Deferred hive_* Tools (3,570.25 tok)    ──▶ tools.py + schemas.py
+   ├─ 9 hive_* Tools (eager, defer="never"; 3,799 tok) ──▶ tools.py + schemas.py
    │
    ▼
 [Persistence & Coordination Bus (<HERMES_HOME>/plugin-data/swarm-bus/)]
-   ├─ swarm_bus.db / sessions/<owner>/swarm.db  ──▶ store_schema.py (v8, 19 tables + facts_fts) + bus.py
+   ├─ swarm_bus.db / sessions/<owner>/swarm.db  ──▶ store_schema.py (v8, 21 tables + facts_fts) + bus.py
    ├─ session_lineage.db (3 routing tables)     ──▶ zero-payload ?mode=ro cross-session isolation
    ├─ playbooks.db + blobs/ CAS + audit.log     ──▶ opt-in Reflexion rules + 25 MiB blobs + SHA-256 audit
    │
@@ -151,11 +156,12 @@ Every Python runtime module is now `<=1,100` L. The net +848 runtime LOC is faca
 2. **Hooks & Intent Guards (`hooks.py`, `intent_guard.py`, `policies.py`):**
    - `pre_tool_call` runs envelope unwrapping, blast-radius budget checks, loop-entropy breaker (`>=3`), `B1-SEC` role-as-tool rewrite (`hive_spawn`), Layer-3 opt-in gating, unconditional storage/memory/skill isolation (`CS-1`), `delegate_task` bans, Tier-3 action checks (`pending_external_actions`), Vision-Only Primary enforcement, `EffectiveCapabilities` (`ROLE_PROFILES` + `B3` judge read-only isolation + worktree/scratch confinement + oracle anti-tamper), and `claims` conflict checks.
    - `post_tool_call` tracks `transform_terminal_output` exit codes, records/invalidates `git_tree_sha`-bound `evidence`, and runs `pre_verify` stop checks on mutating builder/verifier turns.
-3. **9 `hive_*` Tools & Deferred Schemas (`schemas.py`, `tools.py`):**
-   - `swarm-leaf` (`hive_submit` — `491.0` tok), `swarm-collab` (`hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review` — `2,001.0` tok), and `swarm-manage` (`hive_scope`, `hive_spawn` — `1,078.25` tok) total `3,570.25` deferred tokens.
+3. **9 `hive_*` Tools & Eager Schemas (`schemas.py`, `tools.py`):**
+   - `register()` feature-detects the host: when `ctx.register_tool` accepts a `defer` parameter it passes `defer="never"` for all `9` tools (`__init__.py:194-212`), so the host does **not** hide them behind `tool_search` — the schemas are eager and resident in every request's tool list. Measured cold footprint: `15,197` chars / `3,799.25` est. tokens at 4 chars/token. Per toolset: `swarm-leaf` (`hive_submit`) `1,812` chars (`453.0` est. tok), `swarm-collab` (`hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`) `8,423` (`2,105.75`), `swarm-manage` (`hive_scope`, `hive_spawn`) `4,962` (`1,240.5`).
+   - On a host whose `register_tool` has no `defer` parameter, the plugin registers normally, records that fact (`_hooks._set_host_tool_defer_support`, `_hooks/pre_llm.py:862-865`), and adds a `<=400`-char prompt section telling Primary to reach `hive_*` in one hop instead of calling `tool_search` first (`__init__.py:217-219`; section at `_hooks/pre_llm.py:945`, hint text at `:855-880`). The schemas are Loose-In either way.
    - `tools.py` implements Loose-In / Strict-Out execution: argument unwrapping/aliasing, partitioned DB routing, `B5` attachment/path confinement, and non-raising JSON envelopes (`_ok` / `_fail` with scrubbed paths and typed `error_code`s).
 4. **Storage, Bus, DAG, Claims & Playbooks (`store_schema.py`, `bus.py`, `playbooks.py`, `legacy_v6_migrate.py`):**
-   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 8`, `19` base tables + `facts_fts`, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
+   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 8`, `21` base tables + `facts_fts` FTS5 virtual table, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
    - `session_lineage.db` (`3` tables) routes `session_id`, compacted `tip_session_id`, and `scope_id` to owner-partitioned DBs via `?mode=ro` cold lookups.
    - `claims` + `claim_history` normalize paths across OSes (`claim_normalize_path`, 2D glob overlap DP) and carve subtrees atomically on `claim_transfer`. `audit_chain` links every audited decision via SHA-256 hashes and flags denial spikes (`>=5` in `60s`). `playbooks.db` isolates opt-in Reflexion rules (`<=3` rules / `120` tokens, skipped for blinded judges).
 5. **Execution Runner, Worktrees, Watchdog, `DomainPack`s & `EventHub` (`loop_driver.py`, `watchdog.py`, `domain_packs.py`, `event_hub.py`):**
@@ -195,9 +201,9 @@ Every Python runtime module is now `<=1,100` L. The net +848 runtime LOC is faca
 - **Subsystem Architecture Dossiers (`docs/architecture/`):**
   1. [`00-v24-decomposition-map.md`](architecture/00-v24-decomposition-map.md) — **authoritative v24 facade map**, old→new module mapping, import rules, measured deltas, verification receipt.
   2. [`01-runtime-hooks-and-guards.md`](architecture/01-runtime-hooks-and-guards.md) — Runtime lifecycle, `18` hooks, opt-in/cold isolation, `intent_guard.py`, `policies.py`, `commands.py`.
-  3. [`02-storage-bus-dag-claims.md`](architecture/02-storage-bus-dag-claims.md) — `SCHEMA_VERSION = 8` (`19` tables + `facts_fts`), `session_lineage.db`, `playbooks.db`, CAS blobs, DAG, claims, `audit_chain`.
+  3. [`02-storage-bus-dag-claims.md`](architecture/02-storage-bus-dag-claims.md) — `SCHEMA_VERSION = 8` (`21` base tables + `facts_fts`), `session_lineage.db`, `playbooks.db`, CAS blobs, DAG, claims, `audit_chain`.
   4. [`03-execution-runner-worktrees-watchdog.md`](architecture/03-execution-runner-worktrees-watchdog.md) — `PersistentRunner`, `state.db` resume, steer/tail-drain, AIMD, Git worktrees/merge queue, `watchdog.py`, `DomainPack`s, `EventHub`.
-  5. [`04-tools-schemas-and-skills.md`](architecture/04-tools-schemas-and-skills.md) — `9` `hive_*` tools, deferred schemas (`3,570.25` tok), `B5` attachment confinement, `C1`/`B4`/`E1–E3`/`D1–D2`, `2` skills + `6` references.
+  5. [`04-tools-schemas-and-skills.md`](architecture/04-tools-schemas-and-skills.md) — `9` `hive_*` tools, eager schemas (`defer="never"`, `3,799.25` est. tok), `B5` attachment confinement, `C1`/`B4`/`E1–E3`/`D1–D2`, `2` skills + `6` references.
   6. [`05-board-api-transport-telemetry.md`](architecture/05-board-api-transport-telemetry.md) — `board_state.py`, `plugin_api.py`, WS/SSE/Desktop bridge push architecture, `LIVE_TELEMETRY` ⋈ `state.db`, `/flamegraph`, `/replay`/`/fork`.
   7. [`06-desktop-cockpit-packaging-tests.md`](architecture/06-desktop-cockpit-packaging-tests.md) — `packages/desktop` (`22` modules -> `plugin.js`), `64x64` mascots, EN/AR i18n, `scripts/install.py`, live gateway E2E.
   8. [`07-capacity-and-residency.md`](architecture/07-capacity-and-residency.md) — host-reported capacity governor, queue/park/residency, control/verify reservations, deadlock avoidance.

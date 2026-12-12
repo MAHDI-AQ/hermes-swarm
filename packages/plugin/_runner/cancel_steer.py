@@ -539,6 +539,10 @@ def lane_cancel_status(scope_id: str) -> dict[str, Any]:
             {cs for (sc, cs) in _ACTIVE_RUNNERS if sc == str(scope_id or "")}
         )
     procs = _proc_tree.lane_process_pids(scope_id)
+    # A lane process that escaped the PID tree (setsid/double-fork) is invisible to the registry
+    # but still writes into the lane's worktree: deleting it under that process is the race this
+    # reports. The scan is bounded (/proc, own uid, marker match only).
+    orphans = _proc_tree.lane_orphan_pids(scope_id) if scope_id else []
     survivors = [
         int(d.get("pid") or 0)
         for d in (report.get("kill") or {}).get("details") or []
@@ -548,8 +552,9 @@ def lane_cancel_status(scope_id: str) -> dict[str, Any]:
         "scope_id": str(scope_id or ""),
         "active_runners": runners,
         "lane_pids": {f"{k[0]}/{k[1]}": v for k, v in procs.items()},
+        "orphan_pids": orphans,
         "kill_survivors": survivors,
-        "safe_to_delete": not runners and not procs and not survivors,
+        "safe_to_delete": not runners and not procs and not survivors and not orphans,
         "report": report,
     }
 
@@ -951,6 +956,13 @@ def shutdown_runtime() -> None:
         shutdown_kill = _proc_tree.kill_lane_processes("", (), grace_s=1.0, reason="shutdown")
         if int(shutdown_kill.get("killed") or 0):
             logger.info("shutdown killed %s lane process tree(s)", shutdown_kill.get("killed"))
+    # OS-05b: the tree kill cannot see a lane child that escaped its launcher (setsid/double-fork).
+    # Shutdown sweeps every scope that still has lane state so nothing outlives the gateway.
+    for sc_shutdown in _proc_tree.lane_known_scopes():
+        with contextlib.suppress(Exception):
+            swept = _proc_tree.sweep_lane_processes(sc_shutdown, (), reason="shutdown", grace_s=0.0)
+            if int(swept.get("killed") or 0):
+                logger.info("shutdown swept %s detached lane process(es) in %s", swept.get("killed"), sc_shutdown)
     if executor is not None:
         with contextlib.suppress(Exception):
             executor.shutdown(wait=False, cancel_futures=True)

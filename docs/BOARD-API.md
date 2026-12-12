@@ -5,7 +5,7 @@ The gateway is the socket; the board owns the pixels. Four files define the read
 - `packages/plugin/dashboard/plugin_api.py` — 15 FastAPI routes (14 HTTP + 1 WebSocket) mounted by Hermes at `/api/plugins/hermes-swarm/…`.
 - `packages/plugin/board_state.py` — deterministic, strictly read-only projection engine (`API_VERSION = 3`, `"v": 3`).
 - `packages/plugin/event_hub.py` — process-wide pubsub hub (`EVENT_HUB`), Desktop event bridge, and live stream ring (`LIVE_MEMBER_STREAM`).
-- `packages/plugin/store_schema.py` + `packages/plugin/bus.py` — the `SCHEMA_VERSION = 8` store (**19** tables + `facts_fts` virtual table in `swarm_bus.db`, plus the 3-table `session_lineage.db` router).
+- `packages/plugin/store_schema.py` + `packages/plugin/bus.py` — the `SCHEMA_VERSION = 8` store (**21** base tables + the `facts_fts` FTS5 virtual table in `swarm_bus.db`, plus the 3-table `session_lineage.db` router).
 
 ## Where it lives
 
@@ -13,13 +13,14 @@ The plugin opens **no port of its own** and ships no standalone HTML server. All
 
 ## Store Surface (`SCHEMA_VERSION = 8`)
 
-`swarm_bus.db` contains **19 tables** across five schema waves (plus `facts_fts` FTS5 index, 0 views, 0 triggers):
+`swarm_bus.db` contains **21 base tables** across six schema waves (plus the `facts_fts` FTS5 index and its five shadow tables, 0 views, 0 triggers). `store_schema.ALL_TABLES` is the canonical list (`store_schema.py:201-207`):
 
 - **Core v7 (7):** `scopes`, `steps`, `roster`, `messages`, `cursors`, `claims`, `artifacts`
 - **v8 hardening (2):** `claim_history`, `worktrees`
 - **v12 ADE / memory / blind review (3):** `facts`, `artifact_annotations`, `reviews`
 - **v18 campaigns & event ledger (4):** `campaigns`, `epochs`, `backlog_items`, `events`
 - **v19 governance & safety (3):** `merge_queue`, `pending_external_actions`, `audit_chain`
+- **v24 counters & runtime KV (2):** `scope_counters`, `runtime_kv`
 
 `session_lineage.db` adds 3 zero-payload routing tables: `session_routes`, `active_roots`, `scope_routes`.
 
@@ -206,7 +207,7 @@ Query parameters:
 
 - **`awaiting.needs_you` (Strict Human-Escalation Contract):** `true` **only** when the scope/root is open AND (`human_escalations` is non-empty OR `pending_approvals` is non-empty). `human_escalations` requires explicit `kind='need_decision'` messages with `audience='human'` (or posted by a root owner alias with empty/`human` recipient) and `resolved_ts IS NULL`. Internal worker/coordinator blockers (`audience` in `coordinator`/`lead`/`primary`) go to `awaiting.internal_escalations` and never flip `needs_you`. Never infers escalations from `?` characters in prose.
 - **`members[]` Liveness & Synthesis:** Each member includes `state` (`active | waiting | error | dormant | retired`), `display_state` (`working | waiting | waiting_escalation | error | done | retired`), `triage_tier` (`attention | active | standby | settled`), `activity_kind` (11-state mascot contract), `activity_detail`, `tool_name`, `thinking_since_ts`, `waiting_on`, `waiting_on_workers`, `live_activity`, `live_stream`, `activity_bins` (12 x 15 s cadence bins), `badges`, `workstream_id`, `workstream_ids`, `is_lead`, `pod_label`, `telemetry`, `active_claims`, `quiet_s`, `stalled` (`eff_state == 'active'` and `quiet_s >= threshold` where default is `120` s and long-running tools/thinking use `300` s), `orphaned`, `orphan_reason` (`"" | "boot_reconcile" | "dead_owner_pid" | "stale_boot_epoch"`), and `runtime_liveness` (`{live, orphaned, orphan_reason, owner_pid, boot_epoch_id, quiet_s, stalled}`).
-- **`claim_history` & `verdicts`:** `claim_history` surfaces the latest 100 rows from `claim_history` across `target_scope_ids` (`id`, `scope_id`, `item`, `display_item`, `holder_session`, `holder_label`, `lease_gen`, `action`, `actor_session`, `actor_label`, `ts`, `expires_ts`). `verdicts` extracts structured verdict artifacts (`id`, `artifact_id`, `scope_id`, `step_id`, `attempt`, `verdict`, `status`, `producer_session`, `producer_label`, `evidence_refs`, `verdict_data`, `passed_checks`, `failed_checks`, `falsifier`, `blockers`, `checks`, `summary`, `created_ts`).
+- **`claim_history` & `verdicts`:** `claim_history` is **capped at 25 rows** on the cockpit surface — `overview.claims_summary.history` is `claim_history[:25]` with the full length in `claims_summary.history_count` (`_board/artifacts_board.py:807-808`). The query itself reads at most `100` rows across `target_scope_ids` (`ORDER BY id DESC LIMIT 100`, `_board/artifacts_board.py:761`), so the top-level `state.claim_history` array can carry up to 100 entries while the summary never shows more than 25. Each row: `id`, `scope_id`, `item`, `display_item`, `holder_session`, `holder_label`, `lease_gen`, `action`, `actor_session`, `actor_label`, `ts`, `expires_ts`. `verdicts` extracts structured verdict artifacts (`id`, `artifact_id`, `scope_id`, `step_id`, `attempt`, `verdict`, `status`, `producer_session`, `producer_label`, `evidence_refs`, `verdict_data`, `passed_checks`, `failed_checks`, `falsifier`, `blockers`, `checks`, `summary`, `created_ts`).
 - **No-Room & Refusal Payloads:**
   - `no_room`: `{"ok": false, "v": 3, "generated_at": "...", "error": "no_room" | "no swarm room in this session yet" | "viewer session is required", "swarms": []}`
   - `refused` (`403`): `{"ok": false, "refused": true, "v": 3, "generated_at": "...", "error": "...", "swarms": []}`

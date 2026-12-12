@@ -1,7 +1,7 @@
 """Swarm bus submodule: claims."""
 from __future__ import annotations
 
-import fnmatch, math, os, re, sqlite3, threading, time
+import fnmatch, math, os, re, sqlite3, threading, time, unicodedata
 from collections import OrderedDict
 from typing import Any
 
@@ -175,15 +175,67 @@ def _looks_like_concrete_file(norm_path: str) -> bool:
         return False
     return "." in base and not base.startswith(".")
 
-def _paths_overlap(a: str, b: str) -> bool:
+def _path_utils_module() -> Any:
+    """Return the plugin's ``path_utils`` module through the bus facade, or None."""
+    return getattr(_b, "_path_utils", None)
+
+
+def _claim_case_insensitive(project_root: str = "") -> bool:
+    """True when claim keys must be NFC+casefolded (Windows or a case-insensitive POSIX volume).
+
+    OS-02: ``os.path.normcase`` is the identity on POSIX, so an APFS/HFS+ volume used to
+    carry two keys (``src/Auth.py`` and ``src/auth.py``) for one file.  The volume itself is
+    probed (cached, no writes) instead of guessing from ``os.name``.
+    """
+    root = str(project_root or "").strip()
+    if not root:
+        try:
+            root = os.getcwd()
+        except OSError:
+            root = ""
+    pu = _path_utils_module()
+    fn = getattr(pu, "is_case_insensitive_dir", None) if pu is not None else None
+    if callable(fn) and root:
+        try:
+            return bool(fn(root))
+        except Exception:
+            pass
+    return os.name == "nt"
+
+
+def _claim_fold(value: str, project_root: str = "", *, fold: bool | None = None) -> str:
+    """Fold a claim path for comparison: NFC always, casefold when the volume folds case.
+
+    ``fold`` overrides the probe; ``project_root`` keeps the probe anchored to the project
+    instead of the process cwd.
+    """
+    text = str(value or "")
+    if not text:
+        return ""
+    effective = fold
+    if effective is None:
+        effective = _claim_case_insensitive(project_root or "")
+    pu = _path_utils_module()
+    fn = getattr(pu, "path_compare_key", None) if pu is not None else None
+    if callable(fn):
+        try:
+            return str(fn(text, fold=bool(effective)))
+        except Exception:
+            pass
+    if effective:
+        return text.casefold()
+    return unicodedata.normalize("NFC", text)
+
+
+def _paths_overlap(a: str, b: str, *, case_insensitive: bool | None = None) -> bool:
     na = _b.normalize_claim_item(a)
     nb = _b.normalize_claim_item(b)
     if not na or not nb:
         return False
     na = na.replace("\\", "/")
     nb = nb.replace("\\", "/")
-    if os.name == "nt":
-        na, nb = na.lower(), nb.lower()
+    fold = _claim_case_insensitive("") if case_insensitive is None else bool(case_insensitive)
+    na, nb = _claim_fold(na, fold=fold), _claim_fold(nb, fold=fold)
     na_trim = "/" if na == "/" else na.rstrip("/")
     nb_trim = "/" if nb == "/" else nb.rstrip("/")
     if not na_trim or not nb_trim:
@@ -423,8 +475,8 @@ def claim_normalize_path(path: str, project_root: str = "") -> str:
             try:
                 root_norm = os.path.realpath(root_raw) if os.path.exists(root_raw) else os.path.abspath(root_raw)
                 path_norm = os.path.realpath(raw) if os.path.exists(raw) else os.path.abspath(raw)
-                cmp_root = os.path.normcase(root_norm)
-                cmp_path = os.path.normcase(path_norm)
+                cmp_root = _claim_fold(root_norm)
+                cmp_path = _claim_fold(path_norm)
                 sep_root = cmp_root if cmp_root.endswith(os.sep) else (cmp_root + os.sep)
                 if cmp_path == cmp_root:
                     return "."
@@ -455,7 +507,7 @@ def _claim_match_key(item: str, project_root: str = "") -> str:
     norm = claim_normalize_path(item, project_root)
     if not norm:
         return ""
-    return norm.lower() if os.name == "nt" else norm
+    return _claim_fold(norm, project_root)
 
 def _claim_holder_ids(conn: sqlite3.Connection, scope_id: str, holder_session: str) -> tuple[str, ...]:
     clean = str(holder_session or "").strip()
@@ -516,7 +568,7 @@ def _scope_project_root_norm(conn: sqlite3.Connection, scope_id: str, explicit_r
             raw = str(lp.get("project_root") or lp.get("repo_root") or lp.get("workspace_root") or lp.get("cwd") or "").strip()
     if not raw:
         return ""
-    norm = os.path.normcase(os.path.abspath(os.path.expanduser(raw))).replace("\\", "/").rstrip("/")
+    norm = _claim_fold(os.path.abspath(os.path.expanduser(raw)).replace("\\", "/")).rstrip("/")
     return norm
 
 
@@ -542,7 +594,7 @@ def _claim_group_scopes(conn: sqlite3.Connection, scope_id: str, project_root: s
         if cur_proj:
             lp_o = _b._parse_meta(srow["loop_spec_json"])
             raw_o = str(lp_o.get("project_root") or lp_o.get("repo_root") or lp_o.get("workspace_root") or lp_o.get("cwd") or "").strip()
-            other_proj = os.path.normcase(os.path.abspath(os.path.expanduser(raw_o))).replace("\\", "/").rstrip("/") if raw_o else ""
+            other_proj = _claim_fold(os.path.abspath(os.path.expanduser(raw_o)).replace("\\", "/")).rstrip("/") if raw_o else ""
             if other_proj and other_proj != cur_proj:
                 continue
         scopes.append(sid_other)
@@ -598,6 +650,7 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
         _sweep_expired_claims(conn, scope_id, now)
         h_ids = set(_claim_holder_ids(conn, scope_id, holder_session))
         check_scopes = _claim_group_scopes(conn, scope_id, project_root)
+        fold_overlap = _claim_case_insensitive(project_root)
         ph_sc = ",".join("?" * len(check_scopes))
         for r in conn.execute(
             f"SELECT scope_id, item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id IN ({ph_sc}) AND expires_ts>? AND holder_session!=''",
@@ -606,7 +659,9 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
             if str(r["holder_session"]) in h_ids:
                 continue
             held_cmp = _claim_match_key(str(r["item"]), project_root)
-            if _paths_overlap(norm_item, str(r["item"])) or (cmp_key and held_cmp and _paths_overlap(cmp_key, held_cmp)):
+            if _paths_overlap(norm_item, str(r["item"]), case_insensitive=fold_overlap) or (
+                cmp_key and held_cmp and _paths_overlap(cmp_key, held_cmp, case_insensitive=fold_overlap)
+            ):
                 out_c: dict[str, Any] = {
                     "ok": False, "item": norm_item, "held_by": r["holder_session"], "conflict_item": r["item"],
                     "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - ref)),

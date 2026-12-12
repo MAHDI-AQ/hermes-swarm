@@ -434,6 +434,12 @@ def test_lane_script_dispatch_arms_project_root_latch(env):
         session_id="cs_script",
         tool_call_id="tc-report",
     ) is None
+    # The escalation post is allowed but does not launder the escape.
+    assert init._project_root_escape_for("cs_script") is not None
+    ack = json.loads(
+        tools.hive_scope({"action": "ack_root_changes", "targets": ["lane-s"]}, session_id="owner_script")
+    )
+    assert ack.get("ok") is True, ack
     assert init._project_root_escape_for("cs_script") is None
 
 

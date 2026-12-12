@@ -20,46 +20,62 @@
 |---|---|
 | Release | `25.0.0` (not started) |
 | Audit candidate SHA | `3857258` (`38572584eb047febad36d4bc3cd1bf987fbe87dd`) on `v25-production-readiness` |
-| Fix candidate SHA | `a51475f` (code) / `25d931e` (docs head); CI run `48882721600` at `25d931e` green on all five jobs |
+| Fix candidate SHA | code `a51475f`, docs head `25d931e`; current head `cf2d47e` (docs + the severity-floor fix) |
+| CI evidence | `48878797674` at `a51475f` — five jobs green (Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`; host-doctor; docs). `48882721600` at `25d931e` — also five jobs green. No run is recorded for `cf2d47e`; it collects 960 tests locally and is cited nowhere as a green CI SHA. |
 | Installed version | `24.0.0` (current) |
 | Audit start | `2026-12-11` |
 | Audit owner | `@verifier` (cannot be the finder of a P0/P1) |
-| Evidence root | `docs/v25/findings/` — 13 auditor packages, 16 verification artifacts |
+| Evidence root | `docs/v25/findings/` — 13 per-domain packages (the release gate's input) plus 25 `reverify*.json` verification artifacts, of which the scorer skips 23 |
 
 ## Domain coverage
 
 | Domain | Questions | P0 | P1 | P2 | Answered | Passed | Open P0/P1 | Owner |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | ARCH | 8 | 4 | 3 | 1 | 8 | 7 | 0 | architect |
-| INS | 8 | 4 | 3 | 1 | 8 | 5 | 0 | install-matrix |
+| INS | 8 | 4 | 3 | 1 | 8 | 5 | 2 | install-matrix |
 | COLD | 8 | 6 | 2 | 0 | 8 | 8 | 0 | lifecycle |
 | LIFE | 8 | 7 | 1 | 0 | 8 | 8 | 0 | lifecycle |
-| SCALE | 8 | 3 | 4 | 1 | 8 | 7 | 1 | concurrency |
+| SCALE | 8 | 3 | 4 | 1 | 8 | 8 | 0 | concurrency |
 | DATA | 8 | 7 | 1 | 0 | 8 | 8 | 0 | storage-recovery |
 | SEC | 8 | 6 | 2 | 0 | 8 | 8 | 0 | security |
-| GIT | 8 | 4 | 3 | 1 | 8 | 7 | 1 | worktree-git |
+| GIT | 8 | 4 | 3 | 1 | 8 | 8 | 0 | worktree-git |
 | API | 8 | 3 | 5 | 0 | 8 | 8 | 0 | board-api |
-| UI | 7 | 1 | 4 | 2 | 7 | 4 | 2 | desktop-ui |
-| OS | 8 | 1 | 6 | 1 | 8 | 2 | 5 | cross-platform |
-| MKT | 7 | 3 | 3 | 1 | 7 | 3 | 3 | marketplace |
-| OPS | 7 | 2 | 4 | 1 | 7 | 1 | 4 | operations |
-| **Total** | **101** | **51** | **41** | **9** | **101** | **76** | **16** | — |
+| UI | 7 | 1 | 4 | 2 | 7 | 7 | 0 | desktop-ui |
+| OS | 8 | 1 | 6 | 1 | 8 | 7 | 1 | cross-platform |
+| MKT | 7 | 3 | 3 | 1 | 7 | 7 | 0 | marketplace |
+| OPS | 7 | 2 | 4 | 1 | 7 | 7 | 0 | operations |
+| **Total** | **101** | **51** | **41** | **9** | **101** | **96** | **3** | — |
 
-Counts are recomputed from `docs/v25/findings` at `3857258` (candidate files `ui.json`, `os.json`,
-`marketplace.json`, `ops.json`; verify reports `reverify*.json`). **Answered** = a package or verifier
-observation exists. **Passed** = the latest observation is `PASS`; a verifier re-test supersedes the
-auditor FAIL it re-tests. **Open P0/P1** counts `FAIL`/`UNVERIFIED`/`BLOCKED`/`PASS_WITH_RESIDUALS` at the
-severity the finding records (1 P0, 15 P1). The `P0/P1/P2` columns are the question bank's planned
-severities, so a recorded severity can differ (INS-03 is bank P0, recorded P3).
+`Passed` and `Open P0/P1` are the **release-gate view**, recomputed at `cf2d47e` from the 13
+`final-*.json` packages exactly as `docs/v25/release-gate.md` runs them
+(`records=101 passed=96 unresolved=5 blockers=3`, `verdicts: FAIL=4, PASS=96, UNVERIFIED=1`, exit `1`).
+**Answered** = a package or verifier observation exists. A question counts as passed only when every
+scored record for it is `PASS`. **Open P0/P1** is the unresolved set at the severity the gate applies,
+`max(bank.severity, finding.severity)`, which is why INS-03 (bank P0, recorded P3) and INS-06 (bank P1,
+recorded P2) block. The five unresolved rows are INS-03 (P0), INS-06 (P1), OS-02 (P1, `UNVERIFIED`)
+plus ARCH-08 and INS-08, both P2 and therefore non-blocking. The `P0/P1/P2` columns are the question
+bank's planned severities and sum to `101` (`51/41/9`).
 
-`scripts/audit_score.py --findings docs/v25/findings --bank docs/v25/question-bank.yaml` reads the same
-directory as a *frozen-package* gate: 13/13 packages schema-valid, 16 verification artifacts skipped,
-`records=101 passed=53 blockers=33`, exit 1. That pass count is lower on purpose — an auditor package is
-never rewritten after a fix, and the scorer will not let a verifier PASS launder a recorded FAIL. The
-`Passed` column above is the verifier-resolved view; release needs both green, which means re-issuing the
-auditor packages for the fixed questions, not only re-running the probes.
+Scoring the **whole** `docs/v25/findings/` directory instead — which still holds superseded auditor
+packages plus every `reverify*.json` — reports `records=213 passed=53 unresolved=53 blockers=46`,
+exit `1`: it scores audit packages that were never rewritten after their fix, and it skips 23 of the
+25 verification artifacts (the other two, `reverify4-ops.json` and `reverify5-ops.json`, load as
+ordinary packages). That number is deliberately not the release number. Both gates stay red until the
+three rows below are closed, which means re-issuing the auditor package for those questions, not only
+re-running the probes.
 
-## Open blockers
+## Blocker register
+
+`scripts/audit_score.py` over the 13 final packages exits `1` on exactly **three** rows — INS-03
+(**P0**), INS-06 (**P1**) and OS-02 (**P1**, `UNVERIFIED`). Every other row below is kept as history:
+its "Re-audit" column is the last verifier verdict, and a `PASS`/`PASS_WITH_RESIDUALS` row no longer
+blocks the gate. The three blocking rows:
+
+| Question | Effective severity | Finding |
+|---|---|---|
+| INS-03 | **P0** (recorded P3) | upgrade pruning drops the inline `plugins.enabled` comment and turns `[]` into `null` |
+| INS-06 | **P1** (recorded P2) | a host without PyYAML gets a raw `ModuleNotFoundError` traceback and no next step |
+| OS-02 | **P1** `UNVERIFIED` | APFS case-collision and TCC-protected path probes remain unmeasured |
 
 | ID | Severity | Finding | Owner | Fix wave | Re-audit |
 |---|---|---|---|---|---|
@@ -93,7 +109,7 @@ auditor packages for the fixed questions, not only re-running the probes.
 | UI-06 | P2 | transcripts and member grids are unvirtualized; “Load older” bypasses the 1200-item cap | desktop-ui | fixed in `a73f05a` | **PASS** `reverify4-ui.json` @`68b43b7` — 1200-item cap on older/live merges; 120-cell member window with Show more |
 | UI-07 | P1 | no host/plugin or API-version negotiation; a mismatched gateway renders a silently degraded cockpit | desktop-ui | fixed in `a73f05a` | **PASS** `reverify5-ui.json` @`6217c3c` — plugin_version 23.9.9/25.0.0 banner, silent matching 24.0.0, v:3 skeletal partial, v:99, persistence; built bundle probe 23/23 |
 | OS-01 | P2 | junctioned worktree root turns every Windows lane write into a false “worktree-isolated” block (spellings normalise) | cross-platform | fixed in `a73f05a` | **PASS** `reverify4-git-os.json` @`68b43b7` — junction-in worktree allows, escape/plain/`..` block |
-| OS-02 | P1 | macOS case-insensitive APFS and TCC-protected paths unmeasured; claim/glob keys case-sensitive on every POSIX host | cross-platform | open | **UNVERIFIED** `final-os7.json` @`a569ae3` — macOS CI suite green, but the APFS case-collision/TCC probe itself is still unmeasured; the release gate exits 1 on this row only |
+| OS-02 | P1 | macOS case-insensitive APFS and TCC-protected paths unmeasured; claim/glob keys case-sensitive on every POSIX host | cross-platform | open | **UNVERIFIED** `final-os7.json` @`a569ae3` — macOS CI suite green, but the APFS case-collision/TCC probe itself is still unmeasured; this is one of the three rows the release gate still fails |
 | OS-03 | P1 | read-only home raises a raw traceback with a fail-open hook; a symlinked worktree root blocks every write on Linux | cross-platform | fixed in `a73f05a` | **PASS_WITH_RESIDUALS** `reverify4-os-install.json` @`68b43b7` — typed install/read-only/ACL errors; hook fail-open residual remains P2 |
 | OS-04 | P1 | UTF-8 BOM before the first `plugins:` key appends a second plugins block and drops other enabled plugins | cross-platform | fixed in `a73f05a` | **PASS** `reverify4-os-install.json` @`68b43b7` — one block, BOM/EOL/comments preserved, duplicate refused |
 | OS-05 | P1 | lane processes are never registered, so cancel/shutdown kill nothing and detached children survive as “success” | cross-platform | fixed in `6217c3c` | **PASS_WITH_RESIDUALS** `reverify4-os-install.json` + CI `48803865663` @`6217c3c` — production lease registers/kills tree, macOS/Linux suite green after ps/zombie/own-group fixes; P3 attribution residual |
@@ -131,11 +147,17 @@ auditor packages for the fixed questions, not only re-running the probes.
 
 **Re-verified at `68b43b7` / `6217c3c`:** `reverify4-git-os.json` — PASS (16/16: eval/subshell alias bodies block both roles; cmd/PowerShell verbs block outside lane; junction containment). `reverify4-os-install.json` — OS-05/04/03 PASS_WITH_RESIDUALS. `reverify5-ui.json` — all UI-07/03/06 clauses PASS on the built bundle (plugin skew 23.9.9/25.0.0, silent 24.0.0, v:3 skeletal, 1200-item cap, 120-cell window). `reverify5-ops.json` — OPS-01/02/05/06/07 PASS; OPS-04 PASS_WITH_RESIDUALS (pre-v24 tags lack `--verify`/pre-seeded config; documented). `final-mkt7.json` — all MKT-01..07 PASS at `f3ce174`; support matrix, checklist and ledger agree. CI run `48882721600` at `25d931e` is green on Windows, macOS, Linux, host-doctor and docs. Earlier: ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 PASS on `b20c185`; COLD-03/05/08 on `5e78998`; GIT-04/07/08, DATA-06/07, API-02/03/07/08 on `9b23b4e`.
 
-Blocking findings after the bank-severity floor: **INS-03 is bank P0 (recorded P3)** and **INS-06 is bank P1 (recorded P2)**. The audit scorer now uses `max(bank.severity, finding.severity)`, so neither can be laundered into a non-blocking row. Non-blocking findings: INS-08 (P2 stale `.old-*` plugin), ARCH-08 (P2 dead helpers), UI-06 (P2 unvirtualized transcript / 1200-item cap bypass), OS-01 (P2 junctioned worktree root), MKT-07 (P2 templates/CoC), OPS-02 (P2 log correlation), OPS-05 (P2 support bundle). LIFE-05 was fixed and re-verified PASS; its residual is signature-based idempotency (edited summary/files can append).
+Blocking findings after the bank-severity floor: **INS-03 (bank P0, recorded P3)**, **INS-06 (bank P1,
+recorded P2)** and **OS-02 (P1, UNVERIFIED)** — the gate's `blockers=3`. The scorer uses
+`max(bank.severity, finding.severity)` (`scripts/audit_score.py:142-156`), so neither INS-03 nor INS-06
+can be laundered into a non-blocking row. Non-blocking findings still recorded as `FAIL`: ARCH-08 (P2
+dead helpers) and INS-08 (P2 stale `.old-*` plugin). Resolved with residuals, not blockers: UI-06,
+OS-01, OS-03, OS-05, OPS-02, OPS-04, OPS-05, SCALE-04, DATA-07, MKT-07. LIFE-05 was fixed and
+re-verified PASS; its residual is signature-based idempotency (edited summary/files can append).
 
 ## CI evidence
 
-**Current:** `a51475f` pushed to `v25-production-readiness`; GitHub Actions run [48878797674](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878797674) is **green on all five jobs** — windows-latest (`949 passed, 8 skipped`), ubuntu-latest (`941 passed, 16 skipped`), macos-latest (`941 passed, 16 skipped`), host-doctor, and docs consistency. Local Windows: `953 passed, 4 skipped` (`957 collected`).
+**Current:** `a51475f` pushed to `v25-production-readiness`; GitHub Actions run [48878797674](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878797674) is **green on all five jobs** — windows-latest (`949 passed, 8 skipped`), ubuntu-latest (`941 passed, 16 skipped`), macos-latest (`941 passed, 16 skipped`), host-doctor, and docs consistency. Local Windows: `953 passed, 4 skipped` (`957 collected`). Docs-only follow-up `25d931e`: run [48882721600](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48882721600) is green on the same five jobs. Head `cf2d47e` (docs + the severity-floor fix in `_bus/verification.py` and two test modules) has **no** CI run of its own; it collects `960` tests locally, and no document cites it as a green CI SHA.
 
 Earlier: `5e931e8` pushed to `v25-production-readiness`; run [48718007883](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48718007883) was green on all three OSes (Python 3.11). Local proof: Windows 433 passed / 3 skipped; Linux 426 passed / 10 skipped; desktop SSR all checks passed.
 
@@ -164,7 +186,7 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | Date | SHA | Change |
 |---|---|---|
 | 2026-12-11 | `7319e11` | Bank, schema, scorer, runbook and plan created; no audit run yet |
-| 2026-12-11 | branch `v25-production-readiness` | V25.1 plugin-only fallback implemented (stock-host one-hop prompt + frozen-prompt role-hint delivery); V25.2 splits shipped: `_watchdog/` (max 709 L), `_hub/` (max 974 L), `_policies/` (max 631 L); V25.3 real Windows lock + 3-OS CI; V25.4 SEC-01..08 red team; V25.6 marketplace docs; 364 passed / 3 skipped |
+| 2026-12-11 | branch `v25-production-readiness` | V25.1 plugin-only fallback implemented (stock-host one-hop prompt + frozen-prompt role-hint delivery); V25.2 splits shipped: `_watchdog/`, `_hub/`, `_policies/` (current maxima on this branch: `947` L, `1,009` L, `643` L); V25.3 real Windows lock + 3-OS CI; V25.4 SEC-01..08 red team; V25.6 marketplace docs; 364 passed / 3 skipped |
 | 2026-12-11 | `3d3f436` | Frozen audit candidate; 4 read-only auditors answered 32/101 questions: 18 PASS, 14 FAIL, 9 P0/P1 blockers |
 | 2026-12-11 | `5e931e8` | All 9 P0/P1 blockers fixed with regressions; 3-OS CI green (run 48718007883); Windows 433 passed / 3 skipped, Linux 426 passed / 10 skipped |
 | 2026-12-11 | `b20c185` | Independent re-verification: ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 all PASS |
@@ -179,4 +201,4 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | 2026-12-11 | `48f4883` | Reverify2: GIT-02 env/wrappers/POSIX hook PASS but `-c` shell aliases + script dispatch FAIL; governance 5/6 PASS with skip-payload residual; API 19/20 (405 remains); UX first-run path PASS but README stale + status needs_you mismatch; capacity/WAL/COLD PASS |
 | 2026-12-11 | `3857258` | UI/OS/MKT/OPS audited: 29 answers, 10 PASS / 18 FAIL / 1 UNVERIFIED. UI 4/7, OS 2/8, MKT 3/7, OPS 1/7. Coverage now 101/101; unresolved P0/P1 = 16 (1 P0 GIT-02, 15 P1), P2/P3 = 9 |
 | 2026-12-11 | `3857258` | Reverify3: core 14/14 PASS across 57 probes (governance/API/UX/reliability), capacity PASS (3 P3 residuals), GIT-02 FAIL narrowed to `eval`/subshell `-c` alias bodies (GIT-02c/02d/02f). API-06, REV-GOV-SKIP, REV-UX-STATUS, REV-API-405, REV-RELIABILITY and REV-CAPACITY close |
-| 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed (101 answered, 76 passed, 16 open P0/P1), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |
+| 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed at that SHA (101 answered, 76 passed, 16 open P0/P1 — the audit-package view; the gate view at `cf2d47e` is 96 passed / 3 blocking), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |

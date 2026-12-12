@@ -30,7 +30,7 @@ supports it.
 | 11 | Desktop headless Chromium suite | **PASS** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including capacity/profile strip and windowed member grid. A real Desktop app mount remains unverified. |
 | 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
 | 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`). |
-| 14 | Full 101-question audit | **PASS (complete; blockers tracked)** | `docs/v25/audit-ledger.md` records `101/101` answered across 13 domains at `3857258`, with `76` PASS and `16` open P0/P1 at that SHA; fixes landed on this branch and are being reverified. |
+| 14 | Full 101-question audit | **PASS (complete; gate red on 3 rows)** | `101/101` answered across 13 domains at `3857258`. The gate over the 13 `final-*.json` packages at `cf2d47e` is `records=101 passed=96 unresolved=5 blockers=3` with exit `1`: INS-03 (bank P0, recorded P3), INS-06 (P1, recorded P2), OS-02 (P1, UNVERIFIED). Completion is PASS; the release gate is not. |
 | 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48878797674` at `a51475f`: all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
 | 16 | Security policy | **PASS** | `SECURITY.md` states supported versions, private reporting, scope, exclusions, and handling. |
 | 17 | Private advisory channel reachable | **PASS (disabled, documented)** | `GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting` returns `{"enabled":false}`; `SECURITY.md` and `README.md` document the fallback public-issue channel. |
@@ -66,8 +66,9 @@ The repository is **release-candidate ready on the tested evidence**: documentat
 namespace separation, version lockstep, full unit/SSR/Chromium checks, install/uninstall/rollback,
 the 101-question audit, the 3-OS CI matrix, host-doctor, templates, and one live model-backed
 software scenario pass. Remaining UNVERIFIED rows are 3 (clean-profile cold install), 29
-(dependency/supply-chain policy), 30 (v25 dossier regeneration), and 33 (marketplace listing);
-OS-02's APFS/TCC probe is tracked in the audit ledger. The live lab found four P1 usability defects
+(dependency/supply-chain policy), 30 (v25 dossier regeneration), and 33 (marketplace listing); the
+release gate is separately red on 3 audit rows (INS-03 P0, INS-06 P1, OS-02 P1), so "ready" here
+means ready to keep testing, not ready to publish. The live lab found four P1 usability defects
 (worktree path confusion, submit-without-verification, escape-latch recovery, orphan browser on
 stop); they are recorded in [v25/live-lab-report.md](v25/live-lab-report.md) and are not claimed as
 fixed.

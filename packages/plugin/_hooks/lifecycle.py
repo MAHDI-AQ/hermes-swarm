@@ -122,6 +122,38 @@ def _capacity_on_stop(
 
 
 
+def _sweep_lane_orphans(
+    ld: Any,
+    scope_id: str,
+    session_ids: Any,
+    *,
+    reason: str = "lane_retired",
+) -> dict[str, Any]:
+    """Reap OS processes a departing lane left behind (OS-05b).
+
+    A retired/cancelled lane may have started a headless browser that double-forked or
+    ``setsid``-ed away from its launcher, so the PPID/process-group tree kill can no longer
+    see it. The lane marker injected into the lane's spawns can, and is the only signal that
+    survives the escape. A parked teammate is *not* swept: its background processes are still
+    the lane's work.
+    """
+    fn = getattr(ld, "sweep_lane_processes", None) if ld is not None else None
+    sid = str(scope_id or "").strip()
+    if not callable(fn) or not sid:
+        return {}
+    sessions = tuple(
+        dict.fromkeys(str(x or "").strip() for x in (session_ids or ()) if str(x or "").strip())
+    )
+    try:
+        res = fn(sid, sessions, reason=reason, grace_s=0.0)
+    except Exception as exc:
+        logger.debug("lane process sweep skipped (%s): %s", sid, exc)
+        return {}
+    if isinstance(res, dict) and int(res.get("killed") or 0):
+        logger.info("reaped %s detached lane process(es) in %s (%s)", res.get("killed"), sid, reason)
+    return res if isinstance(res, dict) else {}
+
+
 _GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
 _CRASH_DEPART_STATUSES = frozenset(
     {
@@ -828,6 +860,17 @@ def _on_subagent_stop(
             # Clean turn end: the session is parked, not destroyed — a wake
             # re-admits it through subagent_start.
             capacity_mode = "park"
+
+        # OS-05b: a lane leaving for good (retire / cancel / scope close / ephemeral leaf) must
+        # not leave an escaped browser or daemon behind. A parked teammate keeps its processes.
+        if capacity_mode == "retire":
+            _sweep_lane_orphans(
+                ld,
+                scope_id,
+                (canon_sid, child_sid, tip_sid),
+                reason=f"lane_{cancel_kind or 'closed'}",
+            )
+
         _capacity_on_stop(
             root_swarm_id=root_swarm_id,
             scope_id=scope_id,

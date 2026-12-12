@@ -291,12 +291,23 @@ HIVE_SCOPE = {
                     "campaign_open", "campaign_status", "campaign_next_epoch",
                     "campaign_pause", "campaign_resume", "backlog_add", "backlog_list",
                     "audit_verify", "approvals_list", "approval_resolve",
+                    "ack_root_changes",
                 ],
             },
-            "target": {"type": ["string", "null"]},
+            "target": {
+                "type": ["string", "null"],
+                "description": "Single lane/role selector (alias of targets[0]).",
+            },
             "from_seq": {"type": "integer", "minimum": 0},
             "steer_note": {"type": "string"},
-            "targets": {"type": "array", "items": {"type": "string"}},
+            "targets": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Lanes to name for 'ack_root_changes': roster role names or lane session ids. "
+                    "Clears only those lanes' project_root_escape latches; owner/@coordinator only."
+                ),
+            },
             "force": {"type": "boolean"},
             "compact": {"type": "boolean", "description": "Summary counts only on 'status' (auto when >12 members or >20 steps)."},
             "limit": {"type": "integer", "minimum": 0, "description": "Max steps/members on 'status' (default 50; 0=unbounded)."},

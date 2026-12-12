@@ -12,9 +12,10 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > **Status:** `24.0.0` is the version frozen in the source tree. It is **not published** —
 > there is no tag or GitHub Release for it yet (the newest tag is `v21.0.0`), so install from a
 > checkout. The `v25-production-readiness` branch contains unreleased work; the version remains
-> `24.0.0` until the v25 release gate passes. CI run `48878797674` at `a51475f` is green on
-> Windows, macOS and Linux. See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact
-> tested and unverified rows.
+> `24.0.0` until the v25 release gate passes; that gate is **in progress** and is not green.
+> The latest code evidence is CI run `48878797674` at `a51475f` on Windows, macOS and Linux; the
+> post-audit fixes on `cf2d47e` have not yet been re-run through the matrix.
+> See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
 
 ---
 
@@ -188,9 +189,11 @@ python scripts/audit_score.py --selftest
 
 The v25 audit kit (101 questions, runbook, schema, and score gate) lives in
 [docs/v25/](docs/v25/README.md). `scripts/audit_score.py` exits `1` on an open P0/P1 or a coverage
-gap and `2` when it measured nothing. The audit is **in progress** against a frozen candidate: the
-per-SHA evidence lives in [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md), and open P0/P1
-findings are still being fixed and re-verified. A passing run is not yet a release claim.
+gap and `2` when it measured nothing. All 101 questions are answered against the frozen candidate;
+the gate over the 13 final packages still exits `1` on **three** rows — INS-03 (bank P0), INS-06
+(P1) and OS-02 (P1, unmeasured APFS/TCC probe) — so the per-SHA evidence in
+[docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) is the authoritative status. A passing run is
+not yet a release claim.
 
 ## Screenshots
 
@@ -215,9 +218,11 @@ pretend otherwise.
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
   open a minimal issue asking for a private channel and put no details in it until one exists.
 - **The v25 audit is complete but not closed.** All 101 questions are answered against candidate
-  `3857258`; 16 P0/P1 blockers were open at that SHA. Fixes for GIT-02, the unmatched-route 405,
-  OS, UI, OPS and MKT findings are on this branch and are being independently reverified. The
-  authoritative status is [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md), not this summary.
+  `3857258`. After the fixes on this branch the release gate is down to **three** blocking rows —
+  INS-03 (bank P0, recorded P3), INS-06 (P1, recorded P2) and OS-02 (P1, UNVERIFIED: no APFS
+  case-collision or TCC probe) — and still exits `1`. The authoritative status is
+  [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) and
+  [docs/v25/release-gate.md](docs/v25/release-gate.md), not this summary.
 - **Live multi-agent scenarios are partially verified.** Deterministic P3/P5/P7 profile E2E covers
   seats, claims, escalation, verification, close, and capacity queueing without model calls. The
   isolated WSL2 lab additionally ran one model-backed `/swarm` software scenario (a self-contained

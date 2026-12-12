@@ -12,6 +12,13 @@ stop the OS processes such a tool started. This module supplies the enforcing ha
 * ``kill_lane_processes`` - terminate everything registered for a scope/session set and report
   what died, what survived, and why (a survivor is what forces the caller to *retain* the
   worktree instead of deleting it under a running child).
+* ``sweep_lane_processes`` - the PPID/killpg escape hatch. A headless browser may double-fork /
+  ``setsid`` away from its launcher, so a tree kill can no longer find it. Every lane spawn is
+  therefore stamped with ``HERMES_SWARM_LANE_ID=<scope_id>:<session_id>`` (and the lane scratch
+  dir), and a stop/retire/cancel sweeps processes of our own uid whose ``/proc/<pid>/environ``
+  or cmdline carries that lane id. On Windows the same containment is a per-lane Job Object with
+  ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``, with a tracked-pid tree kill as the documented fallback
+  when a process cannot be assigned (it is already inside a job that forbids breakaway).
 
 Nothing here raises: every failure is reported in the returned dict.
 """
@@ -519,11 +526,13 @@ def kill_lane_processes(
     grace_s: float = 1.0,
     reason: str = "cancelled",
     keep: Any = (),
+    sweep: bool = True,
 ) -> dict[str, Any]:
-    """Kill every registered lane process for a scope and report what survived."""
+    """Kill every registered lane process for a scope (and sweep what escaped the tree)."""
     keep_set = {int(x) for x in (keep or ()) if str(x).strip().isdigit()}
     targets = lane_process_pids(scope_id, sessions)
     killed: list[dict[str, Any]] = []
+    attempted_pids: set[int] = set()
     for (sc, cs), pids in targets.items():
         for pid in pids:
             if pid in keep_set:
@@ -534,18 +543,33 @@ def kill_lane_processes(
             res["scope_id"] = sc
             res["session_id"] = cs
             killed.append(res)
+            attempted_pids.add(int(pid))
             if res.get("ok"):
                 unregister_lane_process(sc, cs, pid)
+    # OS-05b: a detached (setsid / double-fork) grandchild is no longer reachable through its
+    # launcher's PPID or process group. Sweep it by the lane marker it inherited instead.
+    sweep_report: dict[str, Any] = {}
+    if sweep:
+        sweep_report = sweep_lane_processes(
+            scope_id,
+            sessions,
+            reason=reason,
+            grace_s=grace_s,
+            keep=keep_set | attempted_pids,
+        )
+    details = [*killed, *(sweep_report.get("details") or [])]
     survivors = [
         {"pid": int(r["pid"]), "scope_id": r.get("scope_id"), "session_id": r.get("session_id")}
-        for r in killed
+        for r in details
         if r.get("survivors")
     ]
     return {
-        "attempted": len(killed),
-        "killed": sum(1 for r in killed if r.get("ok")),
+        "attempted": len(details),
+        "killed": sum(1 for r in details if r.get("ok")),
         "survivors": survivors,
-        "details": killed,
+        "details": details,
+        "swept": int(sweep_report.get("killed") or 0),
+        "sweep": sweep_report,
         "sessions_with_live_processes": sorted({str(k[1]) for k in lane_process_pids(scope_id, sessions)}),
     }
 
@@ -622,7 +646,7 @@ def _bound_lane() -> tuple[str, str] | None:
     return None
 
 
-def _note_spawn(pid: int, label: str = "") -> None:
+def _note_spawn(pid: int, label: str = "", lane: tuple[str, str] | None = None) -> None:
     """Register one freshly spawned OS process (and any descendants it already forked)."""
     if int(getattr(_CAPTURE_SUSPEND, "depth", 0) or 0) > 0:
         return
@@ -632,7 +656,8 @@ def _note_spawn(pid: int, label: str = "") -> None:
         return
     if p <= 0:
         return
-    lane = _bound_lane()
+    if lane is None:
+        lane = _bound_lane()
     if lane is None:
         return
     if not register_lane_process(lane[0], lane[1], p, label=label):
@@ -648,9 +673,24 @@ def _install_spawn_capture() -> bool:
         orig = subprocess.Popen.__init__
 
         def _capturing_init(self, *args, **kwargs):
+            lane = None
+            try:
+                lane = _bound_lane()
+                if lane is not None:
+                    # Stamp the spawn *before* it exists: the lane marker must be in the child's
+                    # environment from exec on, so a detached grandchild inherits it and a later
+                    # stop/retire/cancel can find it without any PPID chain.
+                    _apply_lane_env(lane, kwargs)
+            except Exception:
+                lane = None
             orig(self, *args, **kwargs)
             try:
-                _note_spawn(int(getattr(self, "pid", 0) or 0), _spawn_label(args, kwargs))
+                _note_spawn(int(getattr(self, "pid", 0) or 0), _spawn_label(args, kwargs), lane=lane)
+            except Exception:
+                pass
+            try:
+                if lane is not None and os.name == "nt":
+                    _win_assign_lane_job(lane, int(getattr(self, "pid", 0) or 0))
             except Exception:
                 pass
 
@@ -774,3 +814,624 @@ def reset_process_registry_for_tests() -> None:
         _uninstall_spawn_capture()
     with _LOCK:
         _LANE_PROCESSES.clear()
+    with _SWEEP_LOCK:
+        _LANE_SCRATCH.clear()
+        _SCOPE_SCRATCH.clear()
+        _WIN_LANE_PIDS.clear()
+        for handle in list(_WIN_JOBS.values()):
+            with contextlib.suppress(Exception):
+                _win_close_job(handle)
+        _WIN_JOBS.clear()
+
+
+# ---------------------------------------------------------------------------
+# Lane identity: env marker, scratch dirs, and the detached-process sweep (OS-05b)
+# ---------------------------------------------------------------------------
+# The confirmed gap: a lane-started headless Chrome survives ``/swarm stop``. Chrome can
+# double-fork/``setsid``, so neither the recorded PPID chain (``child_pids``) nor ``killpg`` on
+# the launcher's group reaches it once it has escaped. Process *ownership* therefore travels in
+# the environment: every lane spawn carries
+#
+#     HERMES_SWARM_LANE_ID=<scope_id>:<session_id>
+#     HERMES_SWARM_LANE_SCRATCH=<lane scratch dir>   (when the lane has one)
+#
+# which every ``exec`` in the chain inherits. A stop/retire/cancel then scans processes of our
+# own uid for that marker (``/proc/<pid>/environ``) or for the lane scratch dir in
+# ``/proc/<pid>/cmdline`` / cwd, and kills them. Only the lane's own marker matches, so an
+# ordinary process started by the same user, or another lane in the same scope, is untouched.
+# Windows has no ``/proc``: the same marker is read out of the target's PEB (see
+# ``_win_lane_env_blocks``), and a per-lane Job Object with KILL_ON_JOB_CLOSE is the fast path
+# that also contains anything a POSIX-looking tree kill would miss.
+_SWEEP_LOCK = threading.RLock()
+LANE_ID_ENV = "HERMES_SWARM_LANE_ID"
+LANE_SCRATCH_ENV = "HERMES_SWARM_LANE_SCRATCH"
+#: (scope, session) -> scratch dirs that lane's commands run in.
+_LANE_SCRATCH: dict[tuple[str, str], set[str]] = {}
+#: scope -> scratch dirs (used for a scope-wide sweep when the session is not known).
+_SCOPE_SCRATCH: dict[str, set[str]] = {}
+#: lane id -> PIDs spawned for that lane on Windows (job-assigned or tracked for the fallback).
+_WIN_LANE_PIDS: dict[str, set[int]] = {}
+#: lane id -> Job Object handle (Windows containment; killed/closed on stop and at shutdown).
+_WIN_JOBS: dict[str, int] = {}
+#: Shortest scratch path we will trust as a cmdline/cwd match (never match a bare ``/tmp``).
+_MIN_SCRATCH_MATCH_LEN = 12
+_ENVIRON_READ_LIMIT = 256 * 1024
+_MAX_SWEEP_PIDS = 512
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+#: Deliberately NOT ``SILENT_BREAKAWAY_OK``: that flag makes a job member's children
+#: *not* join the job, which is exactly how a detached grandchild escaped the kill in the
+#: lab. Inheriting the job is what makes a stop reach a setsid/detached descendant; a child
+#: that explicitly asks to break away instead fails to start, and lanes whose spawn cannot
+#: be assigned a job at all fall back to the tracked-pid taskkill /T sweep.
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+def lane_id(scope_id: str, session_id: str = "") -> str:
+    """Canonical lane marker value ``<scope_id>:<session_id>`` (``""`` without a scope)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return ""
+    return f"{sid}:{str(session_id or '').strip()}"
+
+
+def _lane_scope_prefix(scope_id: str) -> str:
+    sid = str(scope_id or "").strip()
+    return f"{sid}:" if sid else ""
+
+
+def register_lane_scratch(scope_id: str, session_id: str, path: str) -> bool:
+    """Remember a lane scratch dir so a sweep can match a process by where it works."""
+    sid = str(scope_id or "").strip()
+    clean = str(path or "").strip().rstrip("/\\")
+    if not sid or len(clean) < _MIN_SCRATCH_MATCH_LEN:
+        return False
+    cs = str(session_id or "").strip()
+    with _SWEEP_LOCK:
+        if cs:
+            _LANE_SCRATCH.setdefault((sid, cs), set()).add(clean)
+        _SCOPE_SCRATCH.setdefault(sid, set()).add(clean)
+    return True
+
+
+def lane_scratch_dirs(scope_id: str, session_id: str = "") -> list[str]:
+    sid = str(scope_id or "").strip()
+    cs = str(session_id or "").strip()
+    with _SWEEP_LOCK:
+        if cs:
+            return sorted(_LANE_SCRATCH.get((sid, cs), set()))
+        return sorted(_SCOPE_SCRATCH.get(sid, set()))
+
+
+def _apply_lane_env(lane: tuple[str, str], kwargs: dict[str, Any]) -> None:
+    """Put the lane marker into a child's environment (before it is created)."""
+    try:
+        lid = lane_id(lane[0], lane[1])
+        if not lid:
+            return
+        raw = kwargs.get("env")
+        if raw is None:
+            env = {str(k): str(v) for k, v in os.environ.items()}
+        else:
+            env = {str(k): str(v) for k, v in dict(raw).items()}
+        env[LANE_ID_ENV] = lid
+        with _SWEEP_LOCK:
+            scratch = sorted(_LANE_SCRATCH.get((str(lane[0] or ""), str(lane[1] or "")), set()))
+        if scratch:
+            env[LANE_SCRATCH_ENV] = scratch[0]
+        kwargs["env"] = env
+    except Exception:
+        # Never break a spawn because attribution failed: the caller's kwargs stay untouched
+        # because ``env`` is only written after it has been built successfully.
+        return
+
+
+def _win_kernel32() -> Any:
+    import ctypes
+
+    return ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+def _win_job_for_lane(lid: str) -> int:
+    """Create (once) the lane's Job Object with KILL_ON_JOB_CLOSE and return its handle."""
+    with _SWEEP_LOCK:
+        handle = _WIN_JOBS.get(lid, 0)
+        if handle:
+            return handle
+    import ctypes
+    from ctypes import wintypes
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class _BASIC_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _EXTENDED_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BASIC_LIMIT),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32 = _win_kernel32()
+    handle = int(k32.CreateJobObjectW(None, None) or 0)
+    if not handle:
+        return 0
+    info = _EXTENDED_LIMIT()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = bool(
+        k32.SetInformationJobObject(
+            ctypes.c_void_p(handle),
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(_EXTENDED_LIMIT),
+        )
+    )
+    if not ok:
+        with contextlib.suppress(Exception):
+            k32.CloseHandle(ctypes.c_void_p(handle))
+        return 0
+    with _SWEEP_LOCK:
+        _WIN_JOBS[lid] = handle
+    return handle
+
+
+def _win_assign_lane_job(lane: tuple[str, str], pid: int) -> bool:
+    """Track a freshly spawned lane process and put it in its lane Job Object (best effort)."""
+    if os.name != "nt":
+        return False
+    lid = lane_id(lane[0], lane[1])
+    if not lid or int(pid or 0) <= 0 or int(pid) in _protected_pids():
+        return False
+    # Track the pid even when assignment is refused: the taskkill /T sweep needs it then.
+    with _SWEEP_LOCK:
+        _WIN_LANE_PIDS.setdefault(lid, set()).add(int(pid))
+    try:
+        import ctypes
+
+        handle = _win_job_for_lane(lid)
+        if not handle:
+            return False
+        k32 = _win_kernel32()
+        proc_handle = k32.OpenProcess(0x0100 | 0x0001, False, int(pid))  # SET_QUOTA | TERMINATE
+        if not proc_handle:
+            return False
+        try:
+            return bool(k32.AssignProcessToJobObject(ctypes.c_void_p(handle), ctypes.c_void_p(proc_handle)))
+        finally:
+            with contextlib.suppress(Exception):
+                k32.CloseHandle(ctypes.c_void_p(proc_handle))
+    except Exception:
+        return False
+
+
+def _win_close_job(handle: int) -> None:
+    if os.name != "nt" or not handle:
+        return
+    import ctypes
+
+    with contextlib.suppress(Exception):
+        _win_kernel32().CloseHandle(ctypes.c_void_p(int(handle)))
+
+
+def _win_terminate_job(handle: int) -> bool:
+    """Terminate every process in a lane Job Object, then close the handle."""
+    if os.name != "nt" or not handle:
+        return False
+    import ctypes
+
+    ok = False
+    try:
+        ok = bool(_win_kernel32().TerminateJobObject(ctypes.c_void_p(int(handle)), 1))
+    except Exception:
+        ok = False
+    _win_close_job(handle)
+    return ok
+
+
+def _win_read_process_memory(handle: int, address: int, size: int) -> bytes:
+    """Read ``size`` bytes of another process's address space (b"" when refused)."""
+    import ctypes
+
+    k32 = _win_kernel32()
+    try:
+        rpm = k32.ReadProcessMemory
+        rpm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        rpm.restype = ctypes.c_bool
+    except Exception:
+        return b""
+    buf = ctypes.create_string_buffer(max(1, int(size)))
+    read = ctypes.c_size_t(0)
+    ok = rpm(
+        ctypes.c_void_p(int(handle)),
+        ctypes.c_void_p(int(address)),
+        ctypes.cast(buf, ctypes.c_void_p),
+        ctypes.c_size_t(int(size)),
+        ctypes.byref(read),
+    )
+    if not ok or not read.value:
+        return b""
+    return buf.raw[: int(read.value)]
+
+
+def _win_lane_env_blocks(pid: int) -> list[bytes]:
+    """Environment blocks of another process (UTF-16LE), read out of its PEB.
+
+    Windows has no ``/proc``: the block lives in ``RTL_USER_PROCESS_PARAMETERS``, reached
+    through ``NtQueryInformationProcess`` + ``ReadProcessMemory``. Only same-user, non-protected
+    processes are readable, which is exactly the set a lane may own. The field offset moves
+    between Windows builds (and between 32/64-bit processes), so candidate fields are scanned
+    and a block is accepted only when it looks like ``NAME=value\0...``: a wrong guess simply
+    yields no marker match, never a kill.
+    """
+    if os.name != "nt" or int(pid or 0) <= 0:
+        return []
+    import ctypes
+
+    class _PROCESS_BASIC_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("ExitStatus", ctypes.c_long),
+            ("PebBaseAddress", ctypes.c_void_p),
+            ("AffinityMask", ctypes.c_void_p),
+            ("BasePriority", ctypes.c_long),
+            ("UniqueProcessId", ctypes.c_void_p),
+            ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+        ]
+
+    k32 = _win_kernel32()
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+    except Exception:
+        return []
+    handle = k32.OpenProcess(0x0400 | 0x0010, False, int(pid))  # QUERY_INFORMATION | VM_READ
+    if not handle:
+        return []
+    try:
+        pbi = _PROCESS_BASIC_INFORMATION()
+        ret = ctypes.c_ulong(0)
+        try:
+            status = ntdll.NtQueryInformationProcess(
+                ctypes.c_void_p(int(handle)),
+                0,  # ProcessBasicInformation
+                ctypes.byref(pbi),
+                ctypes.sizeof(pbi),
+                ctypes.byref(ret),
+            )
+        except Exception:
+            return []
+        if int(status) != 0 or not pbi.PebBaseAddress:
+            return []
+        peb = int(pbi.PebBaseAddress)
+        params = 0
+        # PEB->ProcessParameters: 0x20 on 64-bit PEBs, 0x10 on 32-bit (WOW64) PEBs.
+        for params_off in (0x20, 0x10):
+            blob = _win_read_process_memory(handle, peb + params_off, 8)
+            if len(blob) < 8:
+                continue
+            candidate = int.from_bytes(blob[:8], "little")
+            head = _win_read_process_memory(handle, candidate, 0x60) if candidate else b""
+            if len(head) >= 0x60:
+                params = candidate
+                break
+        if not params:
+            return []
+        fields = _win_read_process_memory(handle, params, 0x180)
+        blocks: list[bytes] = []
+        for off in range(0x30, max(0, len(fields) - 16), 8):
+            chunk = fields[off : off + 16]
+            length = int.from_bytes(chunk[0:2], "little")
+            maxlen = int.from_bytes(chunk[2:4], "little")
+            ptr = int.from_bytes(chunk[8:16], "little")
+            if not ptr or not (0 < length <= maxlen <= 0x40000):
+                continue
+            block = _win_read_process_memory(handle, ptr, min(max(maxlen, length), 0x8000))
+            if len(block) < 16:
+                continue
+            head_text = block[:240].decode("utf-16-le", "ignore")
+            if "=" in head_text and "\x00" in head_text:
+                blocks.append(block)
+            if len(blocks) >= 4:
+                break
+        return blocks
+    finally:
+        with contextlib.suppress(Exception):
+            k32.CloseHandle(ctypes.c_void_p(int(handle)))
+
+
+def _win_pid_matches_lane(pid: int, lane_ids: set[str], prefix: str) -> bool:
+    """True when a Windows process's environment names one of the swept lanes."""
+    marker = LANE_ID_ENV + "="
+    for block in _win_lane_env_blocks(pid):
+        for part in block.decode("utf-16-le", "ignore").split("\x00"):
+            if not part.startswith(marker):
+                continue
+            value = part[len(marker) :].strip()
+            if not value:
+                continue
+            if value in lane_ids:
+                return True
+            if prefix and value.startswith(prefix):
+                return True
+    return False
+
+
+def _win_lane_pids(lane_ids: set[str], prefix: str) -> list[int]:
+    """Windows processes whose inherited lane marker matches the sweep (bounded)."""
+    if os.name != "nt":
+        return []
+    protected = _protected_pids()
+    out: list[int] = []
+    for pid, _ppid in _win_process_rows():
+        if pid <= 0 or pid in protected:
+            continue
+        if len(out) >= _MAX_SWEEP_PIDS:
+            break
+        if _win_pid_matches_lane(pid, lane_ids, prefix):
+            out.append(pid)
+    return out
+
+
+def _sweep_selection(scope_id: str, sessions: Any) -> tuple[set[str], str]:
+    """(exact lane ids, scope prefix) selected by a sweep call."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return set(), ""
+    ids = {lane_id(sid, s) for s in (sessions or ()) if str(s or "").strip()}
+    if ids:
+        return ids, ""
+    return set(), _lane_scope_prefix(sid)
+
+
+def _sweep_scratch(scope_id: str, sessions: Any) -> set[str]:
+    sid = str(scope_id or "").strip()
+    wanted = [str(s or "").strip() for s in (sessions or ())]
+    out: set[str] = set()
+    with _SWEEP_LOCK:
+        for cs in wanted:
+            if cs:
+                out |= _LANE_SCRATCH.get((sid, cs), set())
+        if not any(wanted):
+            out |= _SCOPE_SCRATCH.get(sid, set())
+    return {p for p in out if len(p) >= _MIN_SCRATCH_MATCH_LEN}
+
+
+def _posix_pid_matches_lane(pid: int, lane_ids: set[str], prefix: str, scratch: set[str]) -> bool:
+    """True when ``pid``'s environment or command line names one of the swept lanes."""
+    marker = (LANE_ID_ENV + "=").encode()
+    try:
+        with open(f"/proc/{int(pid)}/environ", "rb") as fh:
+            raw = fh.read(_ENVIRON_READ_LIMIT)
+    except OSError:
+        raw = b""
+    for chunk in raw.split(b"\0"):
+        if not chunk.startswith(marker):
+            continue
+        value = chunk[len(marker) :].decode("utf-8", "replace").strip()
+        if not value:
+            continue
+        if value in lane_ids:
+            return True
+        if prefix and value.startswith(prefix):
+            return True
+    if not scratch:
+        return False
+    text = ""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+            text = fh.read(65536).replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        text = ""
+    try:
+        text = f"{text} {os.readlink(f'/proc/{int(pid)}/cwd')}"
+    except OSError:
+        pass
+    return any(d in text for d in scratch)
+
+
+def _posix_lane_pids(lane_ids: set[str], prefix: str, scratch: set[str]) -> list[int]:
+    """Processes of our uid carrying a swept lane marker (or working inside its scratch dir)."""
+    if os.name == "nt" or not os.path.isdir("/proc"):
+        return []
+    try:
+        uid = os.geteuid()
+    except Exception:
+        uid = -1
+    protected = _protected_pids()
+    out: list[int] = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 0 or pid in protected or len(out) >= _MAX_SWEEP_PIDS:
+            continue
+        try:
+            if uid >= 0 and os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+        except OSError:
+            continue
+        if is_zombie(pid):
+            continue
+        if _posix_pid_matches_lane(pid, lane_ids, prefix, scratch):
+            out.append(pid)
+    return out
+
+
+def lane_known_scopes() -> list[str]:
+    """Scopes that have (or had) lane processes tracked - the shutdown sweep's work list."""
+    scopes: set[str] = set()
+    with _LOCK:
+        scopes |= {str(sc) for (sc, _cs) in _LANE_PROCESSES}
+    with _SWEEP_LOCK:
+        scopes |= set(_SCOPE_SCRATCH)
+        scopes |= {sc for (sc, _cs) in _LANE_SCRATCH}
+        scopes |= {lid.split(":", 1)[0] for lid in _WIN_JOBS}
+        scopes |= {lid.split(":", 1)[0] for lid in _WIN_LANE_PIDS}
+    return sorted(s for s in scopes if s)
+
+
+def lane_orphan_pids(scope_id: str, sessions: Any = ()) -> list[int]:
+    """Live processes owned by the lane(s) that the PID registry does not account for."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return []
+    lane_ids, prefix = _sweep_selection(sid, sessions)
+    registered = {int(p) for pids in lane_process_pids(sid, sessions).values() for p in pids}
+    if os.name == "nt":
+        with _SWEEP_LOCK:
+            tracked = {
+                int(p)
+                for lid, pids in _WIN_LANE_PIDS.items()
+                if lid in lane_ids or (prefix and lid.startswith(prefix))
+                for p in pids
+            }
+        candidates = tracked | set(_win_lane_pids(lane_ids, prefix))
+        return sorted(p for p in candidates if pid_alive(p) and p not in registered)
+    scratch = _sweep_scratch(sid, sessions)
+    return [p for p in _posix_lane_pids(lane_ids, prefix, scratch) if p not in registered]
+
+
+def sweep_lane_processes(
+    scope_id: str,
+    sessions: Any = (),
+    *,
+    reason: str = "lane_stopped",
+    grace_s: float = 0.0,
+    keep: Any = (),
+) -> dict[str, Any]:
+    """Kill processes that carry this lane's marker but escaped the registered process tree.
+
+    ``sessions`` empty means "every lane in this scope" (scope close / shutdown); a specific
+    session list narrows the sweep to exactly those lane ids so a sibling lane is never touched.
+    """
+    sid = str(scope_id or "").strip()
+    out: dict[str, Any] = {
+        "scope_id": sid,
+        "lane_ids": [],
+        "attempted": 0,
+        "killed": 0,
+        "survivors": [],
+        "details": [],
+        "method": "",
+        "error": "",
+    }
+    if not sid:
+        out["error"] = "no scope_id"
+        return out
+    lane_ids, prefix = _sweep_selection(sid, sessions)
+    out["lane_ids"] = sorted(lane_ids) or [f"{prefix}*" if prefix else ""]
+    try:
+        keep_set = {int(x) for x in (keep or ()) if str(x).strip().isdigit()}
+    except Exception:
+        keep_set = set()
+    protected = _protected_pids()
+    details: list[dict[str, Any]] = []
+
+    if os.name == "nt":
+        # Job Objects are the containment primitive: terminating the lane's job kills every
+        # process in it, including a detached grandchild Windows still tracks by job. A process
+        # whose assignment was refused (already in a job that forbids breakaway) is tracked by
+        # pid instead and gets the taskkill /T tree kill below.
+        with _SWEEP_LOCK:
+            matched = [
+                lid
+                for lid in (set(_WIN_JOBS) | set(_WIN_LANE_PIDS))
+                if lid in lane_ids or (prefix and lid.startswith(prefix))
+            ]
+            lane_state = [
+                (lid, _WIN_JOBS.pop(lid, 0), sorted(_WIN_LANE_PIDS.pop(lid, set())))
+                for lid in matched
+            ]
+        out["method"] = "job_object"
+        for lid, handle, pids in lane_state:
+            job_ok = _win_terminate_job(handle) if handle else False
+            for pid in pids:
+                if pid in keep_set or pid in protected:
+                    continue
+                if job_ok or not pid_alive(pid):
+                    details.append(
+                        {
+                            "pid": int(pid),
+                            "ok": True,
+                            "method": "job_object" if handle else "gone",
+                            "reason": str(reason or "")[:120],
+                            "label": f"lane:{lid}"[:120],
+                            "escalated": False,
+                            "survivors": [],
+                            "error": "",
+                            "source": "lane_job_sweep",
+                        }
+                    )
+                    continue
+                res = kill_process_tree(pid, grace_s=grace_s, reason=reason, label=f"lane:{lid}")
+                res["source"] = "lane_pid_sweep"
+                details.append(res)
+        if not lane_state and not details:
+            out["method"] = "none"
+        # Environment scan: a lane child that detached through a short-lived intermediate (a
+        # shim/launcher process, a browser re-exec) is in no job of ours and its parent chain is
+        # already gone - the inherited lane marker is the only handle left.
+        seen = {int(d["pid"]) for d in details}
+        env_hits = 0
+        for pid_env in _win_lane_pids(lane_ids, prefix):
+            if pid_env in keep_set or pid_env in protected or pid_env in seen:
+                continue
+            res_env = kill_process_tree(
+                pid_env, grace_s=grace_s, reason=reason, label="detached-lane-proc"
+            )
+            res_env["source"] = "lane_env_sweep"
+            details.append(res_env)
+            env_hits += 1
+        if env_hits:
+            out["method"] = "job_object+env" if lane_state else "env_sweep"
+    else:
+        scratch = _sweep_scratch(sid, sessions)
+        # Two passes: killing a launcher can leave a grandchild that only now became reachable.
+        for _ in range(2):
+            candidates = [
+                p
+                for p in _posix_lane_pids(lane_ids, prefix, scratch)
+                if p not in keep_set and p not in protected and p not in {int(d["pid"]) for d in details}
+            ]
+            if not candidates:
+                break
+            for pid in candidates:
+                res = kill_process_tree(pid, grace_s=grace_s, reason=reason, label="detached-lane-proc")
+                res["source"] = "lane_env_sweep"
+                details.append(res)
+        out["method"] = "lane_env_sweep"
+
+    out["details"] = details
+    out["attempted"] = len(details)
+    out["killed"] = sum(1 for d in details if d.get("ok"))
+    out["survivors"] = [int(d["pid"]) for d in details if d.get("survivors")]
+    return out

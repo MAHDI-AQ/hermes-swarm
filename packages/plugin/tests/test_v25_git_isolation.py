@@ -454,13 +454,22 @@ def test_git02_post_tool_assertion_blocks_project_root_escape(env):
     assert isinstance(blocked, dict) and blocked.get("action") == "block"
     assert "project_root_escape" in json.dumps(blocked)
 
-    # Escalating is the remediation path; it clears the latch instead of dead-locking the lane.
+    # Escalating stays callable, but a swarm call never clears the latch by itself: that was the
+    # laundering hole (one hive_inbox and the lane could mutate again).
     assert init._on_pre_tool_call(
         tool_name="hive_post",
         args={"to": "@coordinator", "message": "saw a project_root change from my lane", "decision": True},
         session_id="cs_post",
         tool_call_id="tc-report",
     ) is None
+    assert init._project_root_escape_for("cs_post") is not None
+
+    # The owner clears exactly this lane's latch, by name.
+    ack = json.loads(
+        tools.hive_scope({"action": "ack_root_changes", "targets": ["lane-w"]}, session_id="owner_g02post")
+    )
+    assert ack.get("ok") is True, ack
+    assert ack.get("count") == 1
     assert init._project_root_escape_for("cs_post") is None
 
     # An uncommitted write into the project root is attributed to the offending paths.
@@ -487,6 +496,12 @@ def test_git02_post_tool_assertion_blocks_project_root_escape(env):
         session_id="cs_post",
         tool_call_id="tc-report2",
     ) is None
+    # Still latched: reporting is not acknowledging.
+    assert init._project_root_escape_for("cs_post") is not None
+    ack2 = json.loads(
+        tools.hive_scope({"action": "ack_root_changes", "targets": ["cs_post"]}, session_id="owner_g02post")
+    )
+    assert ack2.get("ok") is True, ack2
     assert init._project_root_escape_for("cs_post") is None
 
     # A worktree-only change is normal lane work and must never latch.

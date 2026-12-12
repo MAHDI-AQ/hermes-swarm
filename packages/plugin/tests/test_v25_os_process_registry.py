@@ -429,3 +429,215 @@ def test_signal_group_refuses_to_kill_our_own_process_group(monkeypatch):
 
     proc_tree._signal_group(888, sigkill)
     assert calls == [(9999, sigkill)], "a distinct child group is still signaled"
+
+
+# ---------------------------------------------------------------------------
+# OS-05b: processes that escaped the tree (setsid / double-fork)
+#
+# The live WSL2 lab found a lane-started headless Chrome alive after ``/swarm stop``: Chrome
+# double-forks (and may ``setsid``), so neither the recorded PPID chain nor ``killpg`` on the
+# launcher's group can reach it. Lane ownership therefore travels in the environment
+# (``HERMES_SWARM_LANE_ID``) and stop/retire/cancel sweeps by that marker.
+# ---------------------------------------------------------------------------
+_LANE_ID_ENV = "HERMES_SWARM_LANE_ID"
+
+
+def _spawn_marked(script: str, *, env: dict[str, str]) -> subprocess.Popen:
+    """Spawn a process with an explicit environment and its own session (no lane capture)."""
+    kwargs: dict[str, object] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen([sys.executable, script], **kwargs)
+
+
+def _registered_pids(sid: str) -> set[int]:
+    return {int(p) for pids in loop_driver.lane_process_pids(sid).values() for p in pids}
+
+
+def test_lane_marker_is_injected_only_inside_a_lease(rel_env, monkeypatch):
+    """Every lane spawn carries ``HERMES_SWARM_LANE_ID``; outside a lease nothing is stamped."""
+    monkeypatch.delenv(_LANE_ID_ENV, raising=False)
+    tmp = rel_env["tmp"]
+    sid, sess = "sw-os05b-env", "w_env"
+    probe = _write_script(
+        tmp / "env_probe.py",
+        "import os\nprint(os.environ.get('HERMES_SWARM_LANE_ID', ''), end='')\n",
+    )
+    lease = loop_driver.begin_lane_run(sid, sess, run_token=7)
+    try:
+        inside = subprocess.run(
+            [sys.executable, probe],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        assert inside.stdout.strip() == f"{sid}:{sess}", inside
+    finally:
+        loop_driver.end_lane_run(sid, sess, lease=lease)
+    # Capture is uninstalled with the lease, so the host's own processes are never stamped.
+    outside = subprocess.run(
+        [sys.executable, probe],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    assert outside.stdout.strip() == "", outside
+
+
+@pytest.mark.skipif(os.name == "nt", reason="setsid/double-fork is a POSIX escape")
+def test_setsid_detached_grandchild_is_reaped_on_stop(rel_env):
+    """A setsid'd grandchild outlives its launcher and is still killed by a scope stop."""
+    tmp = rel_env["tmp"]
+    sid, sess = "sw-os05b-setsid", "w_setsid"
+    pid_file = tmp / "setsid.pid"
+    inner = _write_script(tmp / "inner.py", "import time; time.sleep(180)\n")
+    launcher = _write_script(
+        tmp / "launcher.py",
+        "import subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, {inner!r}], start_new_session=True)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(0.3)\n",
+    )
+    proc: subprocess.Popen | None = None
+    lease = ""
+    detached_pid = 0
+    try:
+        lease = loop_driver.begin_lane_run(sid, sess, run_token=9)
+        proc = _spawn(launcher)
+        detached_pid = int(_wait_file(pid_file))
+        proc.wait(timeout=60)
+        assert _wait(lambda: loop_driver.pid_alive(detached_pid)), "the setsid child must be live"
+
+        # The escape is real: the launcher is gone, the child has its own session, and the
+        # registry only ever knew the launcher's pid.
+        assert detached_pid not in _registered_pids(sid), loop_driver.lane_process_pids(sid)
+        assert detached_pid in loop_driver.lane_orphan_pids(sid, (sess,)), "marker scan missed it"
+        assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
+
+        loop_driver.cancel_scope_runners(
+            sid, reason="scope_closed", drain_s=0.0, kill_tree=True, kill_grace_s=0.2
+        )
+        assert _wait(lambda: _dead(detached_pid), timeout=30), "detached lane process survived stop"
+        report = loop_driver.scope_cancel_report(sid)
+        sweep = (report.get("kill") or {}).get("sweep") or {}
+        assert int(sweep.get("killed") or 0) >= 1, report
+        assert loop_driver.lane_orphan_pids(sid, (sess,)) == []
+        assert loop_driver.lane_cancel_status(sid)["orphan_pids"] == []
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        _cleanup_pids(detached_pid)
+        if lease:
+            loop_driver.end_lane_run(sid, sess, lease=lease)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX marker sweep")
+def test_sweep_spares_unmarked_processes_and_sibling_lanes(rel_env):
+    """The sweep is marker-exact: an unmarked process and another lane both survive."""
+    tmp = rel_env["tmp"]
+    sid, sess = "sw-os05b-keep", "w_keep"
+    script = _write_script(tmp / "sleeper.py", "import time; time.sleep(180)\n")
+    base = {k: v for k, v in os.environ.items() if k != _LANE_ID_ENV}
+    plain = _spawn_marked(script, env=base)  # ordinary process of the same uid, no marker
+    sibling = _spawn_marked(script, env={**base, _LANE_ID_ENV: f"{sid}:w_sibling"})
+    foreign = _spawn_marked(script, env={**base, _LANE_ID_ENV: "sw-os05b-elsewhere:w_x"})
+    mine = _spawn_marked(script, env={**base, _LANE_ID_ENV: f"{sid}:{sess}"})
+    try:
+        res = loop_driver.sweep_lane_processes(sid, (sess,), reason="scope_closed")
+        assert mine.pid in [int(d["pid"]) for d in res["details"]], res
+        assert _wait(lambda: _dead(mine.pid)), "the lane's own marked process must die"
+        assert loop_driver.pid_alive(sibling.pid), "a sibling lane in the same scope was over-killed"
+        assert loop_driver.pid_alive(plain.pid), "an unmarked process was over-killed"
+        assert loop_driver.pid_alive(foreign.pid), "another scope's lane was over-killed"
+
+        # A scope-wide sweep (scope close / shutdown) takes the sibling lane, and still nothing
+        # outside the scope.
+        loop_driver.sweep_lane_processes(sid, (), reason="scope_closed")
+        assert _wait(lambda: _dead(sibling.pid)), "scope-wide sweep must cover every lane in scope"
+        assert loop_driver.pid_alive(plain.pid)
+        assert loop_driver.pid_alive(foreign.pid)
+    finally:
+        for proc in (plain, sibling, foreign, mine):
+            if proc.poll() is None:
+                proc.kill()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object containment")
+def test_windows_lane_job_reaps_a_detached_grandchild_on_stop(rel_env):
+    """Windows containment: the lane Job Object kills a grandchild that detached itself."""
+    tmp = rel_env["tmp"]
+    sid, sess = "sw-os05b-job", "w_job"
+    pid_file = tmp / "job_grandchild.pid"
+    inner = _write_script(tmp / "job_sleeper.py", "import time; time.sleep(180)\n")
+    launcher = _write_script(
+        tmp / "job_launcher.py",
+        "import subprocess, sys, time\n"
+        # DETACHED_PROCESS: no console, not a child of the console tree - but still inside the
+        # lane's Job Object, which is the only handle a stop can use.
+        f"child = subprocess.Popen([sys.executable, {inner!r}], creationflags=0x00000008)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(0.3)\n",
+    )
+    launcher_proc: subprocess.Popen | None = None
+    lease = ""
+    grandchild_pid = 0
+    try:
+        lease = loop_driver.begin_lane_run(sid, sess, run_token=13)
+        launcher_proc = _spawn(launcher)
+        grandchild_pid = int(_wait_file(pid_file))
+        launcher_proc.wait(timeout=60)
+        assert _wait(lambda: loop_driver.pid_alive(grandchild_pid)), "detached grandchild must be live"
+
+        loop_driver.cancel_scope_runners(
+            sid, reason="scope_closed", drain_s=0.0, kill_tree=True, kill_grace_s=0.2
+        )
+        assert _wait(lambda: _dead(grandchild_pid), timeout=30), "job containment failed"
+        sweep = (loop_driver.scope_cancel_report(sid).get("kill") or {}).get("sweep") or {}
+        # The job is the containment primitive; the inherited lane marker is the documented
+        # best-effort fallback for a grandchild the job could not adopt (a launcher shim can
+        # spawn it before the assignment lands). Either way the pid is reported as killed.
+        assert sweep.get("method", "").startswith("job_object") or sweep.get("method") == "env_sweep", sweep
+        assert int(sweep.get("killed") or 0) >= 1, sweep
+        # Nothing that still carries this scope's lane marker may be left alive.
+        assert loop_driver.lane_orphan_pids(sid, ()) == [], "a lane-marked process survived stop"
+    finally:
+        if launcher_proc is not None and launcher_proc.poll() is None:
+            launcher_proc.kill()
+        _cleanup_pids(grandchild_pid)
+        if lease:
+            loop_driver.end_lane_run(sid, sess, lease=lease)
+
+
+def test_retire_sweep_targets_only_the_departing_lane():
+    """The subagent_stop boundary sweeps exactly the departing lane, and never raises."""
+    lifecycle_hook = load("_hooks.lifecycle")
+    calls: list[tuple[str, tuple[str, ...], str, float]] = []
+
+    class _Ld:
+        def sweep_lane_processes(self, scope_id, sessions=(), *, reason="", grace_s=0.0):
+            calls.append((scope_id, tuple(sessions), reason, grace_s))
+            return {"killed": 1, "details": []}
+
+    res = lifecycle_hook._sweep_lane_orphans(
+        _Ld(), "sw-os05b-ret", ("w_a", "w_a", "", None), reason="lane_retire"
+    )
+    assert calls == [("sw-os05b-ret", ("w_a",), "lane_retire", 0.0)], calls
+    assert res.get("killed") == 1
+
+    # Fail-safe: no runner, no scope, or a raising sweep is a no-op for the stop hook.
+    assert lifecycle_hook._sweep_lane_orphans(None, "sw-os05b-ret", ("w_a",)) == {}
+    assert lifecycle_hook._sweep_lane_orphans(_Ld(), "", ("w_a",)) == {}
+
+    class _Boom:
+        def sweep_lane_processes(self, *a, **kw):
+            raise RuntimeError("sweep exploded")
+
+    assert lifecycle_hook._sweep_lane_orphans(_Boom(), "sw-os05b-ret", ("w_a",)) == {}

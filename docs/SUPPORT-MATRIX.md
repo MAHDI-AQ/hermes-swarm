@@ -9,7 +9,14 @@ download for it yet — install from a checkout.
 Evidence is CI run **48878797674** at `a51475f` (green on Windows, macOS, Linux, host-doctor and docs)
 plus a local Windows run. At `a51475f` CI recorded `949 passed, 8 skipped` on Windows and
 `941 passed, 16 skipped` on macOS/Linux; the local Windows suite was `953 passed, 4 skipped`
-(`957 collected`). The local/CI difference is expected platform skips.
+(`957 collected`). The local/CI difference is expected platform skips. A docs-only follow-up run
+**48882721600** at `25d931e` is also green on all five jobs.
+
+**Branch head vs that evidence:** head is now `cf2d47e`, which is docs plus one fix
+(`packages/plugin/_bus/verification.py` and two test modules) on top of `a51475f`. That commit adds
+3 tests, so head **collects 960** (`pytest --collect-only -q`); no suite run and no CI run of its own
+is recorded for it, and this file does not claim one. Cite the `a51475f` numbers as `a51475f`
+numbers.
 
 ## Status definitions
 
@@ -107,7 +114,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Support bundle | **Tested** | `scripts/support_bundle.py` writes a zip of versions, counters, doctor output, and a redacted log tail; a planted API key, bearer token, `sk-` key, email, and home path do not appear in any member (`test_support_bundle_redacts_secrets_and_paths`). |
 | Namespace gate | **Tested** | 9 + 7 tools, `0` collisions. |
 | Audit gate self-test | **Tested** | `python scripts/audit_score.py --selftest` → `PASS` (good=0, bad=1, empty=2). |
-| Full 101-question audit | **Complete; blockers tracked** | 101/101 answered across 13 domains against `3857258`; the ledger records 76 PASS/16 open P0/P1 at that SHA and the fixes landed on this branch. Read `docs/v25/audit-ledger.md` for the authoritative per-domain status. |
+| Full 101-question audit | **Complete; gate still red** | 101/101 answered across 13 domains against `3857258`. The release gate (`scripts/audit_score.py` over the 13 `final-*.json` packages, run at `cf2d47e`) reports `records=101 passed=96 unresolved=5 blockers=3`, exit `1`: **INS-03 (bank P0, recorded P3)**, **INS-06 (P1, recorded P2)**, **OS-02 (P1, UNVERIFIED)**. Read `docs/v25/audit-ledger.md` and `docs/v25/release-gate.md` for the authoritative per-domain status. |
 
 ## Feature scenarios
 
