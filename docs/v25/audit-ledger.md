@@ -32,7 +32,7 @@
 | Domain | Questions | P0 | P1 | P2 | Answered | Passed | Open P0/P1 | Owner |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | ARCH | 8 | 4 | 3 | 1 | 8 | 7 | 0 | architect |
-| INS | 8 | 4 | 3 | 1 | 8 | 5 | 2 | install-matrix |
+| INS | 8 | 4 | 3 | 1 | 8 | 8 | 0 | install-matrix |
 | COLD | 8 | 6 | 2 | 0 | 8 | 8 | 0 | lifecycle |
 | LIFE | 8 | 7 | 1 | 0 | 8 | 8 | 0 | lifecycle |
 | SCALE | 8 | 3 | 4 | 1 | 8 | 8 | 0 | concurrency |
@@ -44,37 +44,34 @@
 | OS | 8 | 1 | 6 | 1 | 8 | 7 | 1 | cross-platform |
 | MKT | 7 | 3 | 3 | 1 | 7 | 7 | 0 | marketplace |
 | OPS | 7 | 2 | 4 | 1 | 7 | 7 | 0 | operations |
-| **Total** | **101** | **51** | **41** | **9** | **101** | **96** | **3** | — |
+| **Total** | **101** | **51** | **41** | **9** | **101** | **100** | **1** | — |
 
-`Passed` and `Open P0/P1` are the **release-gate view**, recomputed at `cf2d47e` from the 13
-`final-*.json` packages exactly as `docs/v25/release-gate.md` runs them
-(`records=101 passed=96 unresolved=5 blockers=3`, `verdicts: FAIL=4, PASS=96, UNVERIFIED=1`, exit `1`).
+`Passed` and `Open P0/P1` are the **release-gate view**, recomputed from the 13 final packages
+exactly as `docs/v25/release-gate.md` runs them
+(`records=101 passed=100 unresolved=1 blockers=1`, `verdicts: FAIL=0, PASS=100, UNVERIFIED=1`, exit `1`).
 **Answered** = a package or verifier observation exists. A question counts as passed only when every
 scored record for it is `PASS`. **Open P0/P1** is the unresolved set at the severity the gate applies,
-`max(bank.severity, finding.severity)`, which is why INS-03 (bank P0, recorded P3) and INS-06 (bank P1,
-recorded P2) block. The five unresolved rows are INS-03 (P0), INS-06 (P1), OS-02 (P1, `UNVERIFIED`)
-plus ARCH-08 and INS-08, both P2 and therefore non-blocking. The `P0/P1/P2` columns are the question
-bank's planned severities and sum to `101` (`51/41/9`).
+`max(bank.severity, finding.severity)`. The single unresolved row is OS-02 (P1, `UNVERIFIED`);
+INS-03, INS-06 and INS-08 were re-issued PASS in `final-ins.json`. The `P0/P1/P2` columns are the
+question bank's planned severities and sum to `101` (`51/41/9`).
 
 Scoring the **whole** `docs/v25/findings/` directory instead — which still holds superseded auditor
 packages plus every `reverify*.json` — reports `records=213 passed=53 unresolved=53 blockers=46`,
 exit `1`: it scores audit packages that were never rewritten after their fix, and it skips 23 of the
 25 verification artifacts (the other two, `reverify4-ops.json` and `reverify5-ops.json`, load as
 ordinary packages). That number is deliberately not the release number. Both gates stay red until the
-three rows below are closed, which means re-issuing the auditor package for those questions, not only
+one row below is closed, which means re-issuing the auditor package for that question, not only
 re-running the probes.
 
 ## Blocker register
 
-`scripts/audit_score.py` over the 13 final packages exits `1` on exactly **three** rows — INS-03
-(**P0**), INS-06 (**P1**) and OS-02 (**P1**, `UNVERIFIED`). Every other row below is kept as history:
-its "Re-audit" column is the last verifier verdict, and a `PASS`/`PASS_WITH_RESIDUALS` row no longer
-blocks the gate. The three blocking rows:
+`scripts/audit_score.py` over the 13 final packages exits `1` on exactly **one** row: OS-02
+(**P1**, `UNVERIFIED`). INS-03, INS-06 and INS-08 are PASS in `final-ins.json` at `8c2d2df`. Every
+other row below is kept as history: its "Re-audit" column is the last verifier verdict, and a
+`PASS`/`PASS_WITH_RESIDUALS` row no longer blocks the gate. The one blocking row:
 
 | Question | Effective severity | Finding |
 |---|---|---|
-| INS-03 | **P0** (recorded P3) | upgrade pruning drops the inline `plugins.enabled` comment and turns `[]` into `null` |
-| INS-06 | **P1** (recorded P2) | a host without PyYAML gets a raw `ModuleNotFoundError` traceback and no next step |
 | OS-02 | **P1** `UNVERIFIED` | APFS case-collision and TCC-protected path probes remain unmeasured |
 
 | ID | Severity | Finding | Owner | Fix wave | Re-audit |
@@ -109,7 +106,7 @@ blocks the gate. The three blocking rows:
 | UI-06 | P2 | transcripts and member grids are unvirtualized; “Load older” bypasses the 1200-item cap | desktop-ui | fixed in `a73f05a` | **PASS** `reverify4-ui.json` @`68b43b7` — 1200-item cap on older/live merges; 120-cell member window with Show more |
 | UI-07 | P1 | no host/plugin or API-version negotiation; a mismatched gateway renders a silently degraded cockpit | desktop-ui | fixed in `a73f05a` | **PASS** `reverify5-ui.json` @`6217c3c` — plugin_version 23.9.9/25.0.0 banner, silent matching 24.0.0, v:3 skeletal partial, v:99, persistence; built bundle probe 23/23 |
 | OS-01 | P2 | junctioned worktree root turns every Windows lane write into a false “worktree-isolated” block (spellings normalise) | cross-platform | fixed in `a73f05a` | **PASS** `reverify4-git-os.json` @`68b43b7` — junction-in worktree allows, escape/plain/`..` block |
-| OS-02 | P1 | macOS case-insensitive APFS and TCC-protected paths unmeasured; claim/glob keys case-sensitive on every POSIX host | cross-platform | open | **UNVERIFIED** `final-os7.json` @`a569ae3` — macOS CI suite green, but the APFS case-collision/TCC probe itself is still unmeasured; this is one of the three rows the release gate still fails |
+| OS-02 | P1 | macOS case-insensitive APFS and TCC-protected paths unmeasured; claim/glob keys case-sensitive on every POSIX host | cross-platform | open | **UNVERIFIED** `final-os7.json` @`a569ae3` — macOS CI suite green, but the APFS case-collision/TCC probe itself is still unmeasured; this is the only row the release gate still fails |
 | OS-03 | P1 | read-only home raises a raw traceback with a fail-open hook; a symlinked worktree root blocks every write on Linux | cross-platform | fixed in `a73f05a` | **PASS_WITH_RESIDUALS** `reverify4-os-install.json` @`68b43b7` — typed install/read-only/ACL errors; hook fail-open residual remains P2 |
 | OS-04 | P1 | UTF-8 BOM before the first `plugins:` key appends a second plugins block and drops other enabled plugins | cross-platform | fixed in `a73f05a` | **PASS** `reverify4-os-install.json` @`68b43b7` — one block, BOM/EOL/comments preserved, duplicate refused |
 | OS-05 | P1 | lane processes are never registered, so cancel/shutdown kill nothing and detached children survive as “success” | cross-platform | fixed in `6217c3c` | **PASS_WITH_RESIDUALS** `reverify4-os-install.json` + CI `48803865663` @`6217c3c` — production lease registers/kills tree, macOS/Linux suite green after ps/zombie/own-group fixes; P3 attribution residual |
@@ -147,11 +144,11 @@ blocks the gate. The three blocking rows:
 
 **Re-verified at `68b43b7` / `6217c3c`:** `reverify4-git-os.json` — PASS (16/16: eval/subshell alias bodies block both roles; cmd/PowerShell verbs block outside lane; junction containment). `reverify4-os-install.json` — OS-05/04/03 PASS_WITH_RESIDUALS. `reverify5-ui.json` — all UI-07/03/06 clauses PASS on the built bundle (plugin skew 23.9.9/25.0.0, silent 24.0.0, v:3 skeletal, 1200-item cap, 120-cell window). `reverify5-ops.json` — OPS-01/02/05/06/07 PASS; OPS-04 PASS_WITH_RESIDUALS (pre-v24 tags lack `--verify`/pre-seeded config; documented). `final-mkt7.json` — all MKT-01..07 PASS at `f3ce174`; support matrix, checklist and ledger agree. CI run `48882721600` at `25d931e` is green on Windows, macOS, Linux, host-doctor and docs. Earlier: ARCH-01/02/06/07, SEC-01/02/03, LIFE-01/05/07 PASS on `b20c185`; COLD-03/05/08 on `5e78998`; GIT-04/07/08, DATA-06/07, API-02/03/07/08 on `9b23b4e`.
 
-Blocking findings after the bank-severity floor: **INS-03 (bank P0, recorded P3)**, **INS-06 (bank P1,
-recorded P2)** and **OS-02 (P1, UNVERIFIED)** — the gate's `blockers=3`. The scorer uses
-`max(bank.severity, finding.severity)` (`scripts/audit_score.py:142-156`), so neither INS-03 nor INS-06
-can be laundered into a non-blocking row. Non-blocking findings still recorded as `FAIL`: ARCH-08 (P2
-dead helpers) and INS-08 (P2 stale `.old-*` plugin). Resolved with residuals, not blockers: UI-06,
+Blocking findings: **OS-02 (P1, UNVERIFIED)** is the only gate blocker. INS-03 (bank P0), INS-06
+(bank P1) and INS-08 (bank P1) were re-issued PASS in `final-ins.json` at `8c2d2df`; the scorer uses
+`max(bank.severity, finding.severity)` (`scripts/audit_score.py:142-156`), so a future downgrade cannot
+hide. Non-blocking finding still recorded as `FAIL`: ARCH-08 (P2 dead helpers). Resolved with residuals,
+not blockers: UI-06,
 OS-01, OS-03, OS-05, OPS-02, OPS-04, OPS-05, SCALE-04, DATA-07, MKT-07. LIFE-05 was fixed and
 re-verified PASS; its residual is signature-based idempotency (edited summary/files can append).
 
