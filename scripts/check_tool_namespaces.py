@@ -10,6 +10,11 @@ both manifests and fails if the two ``provides_tools`` lists intersect.
 Usage:
     python scripts/check_tool_namespaces.py
     python scripts/check_tool_namespaces.py --ours A/plugin.yaml --theirs B/plugin.yaml
+
+Exit codes:
+    0  OK (disjoint, or bridge absent and ours all ``hive_*``)
+    1  FAIL (colliding tool name, or a non-``hive_*`` tool of ours)
+    2  FAIL (a manifest is missing) or DEPENDENCY_MISSING (PyYAML cannot be imported)
 """
 
 from __future__ import annotations
@@ -19,7 +24,15 @@ import os
 import sys
 from pathlib import Path
 
-import yaml
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import _prereq  # noqa: E402  (sibling preflight: typed exit 2, never a traceback)
+
+try:
+    import yaml  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # main() prints the typed dependency envelope
+    yaml = None  # type: ignore[assignment]
 
 HERMES_PLUGINS = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "plugins"
 if not HERMES_PLUGINS.exists() and not os.environ.get("HERMES_HOME"):  # Windows layout
@@ -55,6 +68,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ours", type=Path, default=DEFAULT_OURS)
     ap.add_argument("--theirs", type=Path, default=None)
     args = ap.parse_args(argv)
+
+    # A host without PyYAML gets the shared typed envelope (exit 2 / DEPENDENCY_MISSING)
+    # instead of a ModuleNotFoundError traceback from this gate.
+    if _prereq.require():
+        return _prereq.EXIT_DEPENDENCY
 
     if not args.ours.is_file():
         print(f"FAIL missing manifest: {args.ours}", file=sys.stderr)

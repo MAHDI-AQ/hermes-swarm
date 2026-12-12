@@ -875,3 +875,95 @@ def test_permission_error_during_copy_is_a_typed_error_not_a_traceback(tmp_path,
     staging_root = home / "plugins"
     if staging_root.is_dir():
         assert not list(staging_root.glob(".*.staging-*")), "staging dir survived a failed copy"
+
+
+# --------------------------------------------------------------------------- 10. INS-03 lossless config rewrite
+
+INS03_CONFIG = (
+    "# hand-written config: comments must survive\r\n"
+    "model: gpt-5 # keep this\r\n"
+    "plugins:\r\n"
+    "  enabled: [other-plugin, hermes-swarm]  # order matters\r\n"
+    "  disabled: []  # nothing disabled yet\r\n"
+    "\r\n"
+    "gateway:\r\n"
+    "  port: 8080\r\n"
+)
+
+
+def test_install_preserves_flow_list_inline_comment_and_empty_list_type(tmp_path):
+    """INS-03: expanding ``enabled: [..]`` must keep its inline comment, and ``[]``.
+
+    The audit repro: a flow list came back as a block list with ``# order matters``
+    deleted, and ``disabled: []`` came back as a bare key that ``yaml.safe_load``
+    reads as ``None``. Neither may happen, and a second install must not drift.
+    """
+    home = _home(tmp_path, "ins03")
+    home.mkdir(parents=True)
+    cfg = home / "config.yaml"
+    cfg.write_bytes(INS03_CONFIG.encode("utf-8"))
+
+    proc = _install(home)
+    assert proc.returncode == 0, f"install failed:\n{proc.stdout}\n{proc.stderr}"
+
+    raw = cfg.read_bytes()
+    text = raw.decode("utf-8")
+    parsed = yaml.safe_load(text)
+
+    assert parsed["plugins"]["enabled"] == ["other-plugin", ID]
+    assert parsed["plugins"]["disabled"] == [], "an empty list was rewritten into a null"
+    assert isinstance(parsed["plugins"]["disabled"], list)
+    assert parsed["gateway"]["port"] == 8080
+    for comment in ("# hand-written config: comments must survive", "# keep this", "# order matters", "# nothing disabled yet"):
+        assert comment in text, f"installer deleted {comment!r}:\n{text}"
+    enabled_line = next(line for line in text.splitlines() if line.strip().startswith("enabled:"))
+    assert "# order matters" in enabled_line, f"the inline comment left the enabled key: {enabled_line!r}"
+    assert _bare_lf(raw) == 0, "installer mixed bare LF into a CRLF config"
+
+    # Idempotent: the second install must not re-flow the lists or lose anything.
+    proc_again = _install(home)
+    assert proc_again.returncode == 0, f"reinstall failed:\n{proc_again.stdout}\n{proc_again.stderr}"
+    assert cfg.read_bytes() == raw, "config drifted on an idempotent reinstall"
+
+
+def test_disabling_the_only_plugin_keeps_enabled_an_empty_list(tmp_path):
+    """An emptied ``plugins.enabled`` must stay ``[]`` — never become a null key."""
+    home = _home(tmp_path, "ins03-disabled")
+    home.mkdir(parents=True)
+    cfg = home / "config.yaml"
+    cfg.write_bytes(
+        b"# solo install\r\nplugins:\r\n  enabled:\r\n    - hermes-swarm\r\n  disabled: []\r\n"
+    )
+
+    assert _install(home).returncode == 0
+    proc = _uninstall(home)
+    assert proc.returncode == 0, f"uninstall failed:\n{proc.stdout}\n{proc.stderr}"
+
+    text = cfg.read_text(encoding="utf-8")
+    parsed = yaml.safe_load(text)
+    assert isinstance(parsed["plugins"]["enabled"], list), text
+    assert parsed["plugins"]["enabled"] == [], text
+    assert parsed["plugins"]["disabled"] == [ID], text
+    assert "# solo install" in text
+
+
+def test_config_rewrite_helpers_are_lossless_on_their_own(tmp_path):
+    """Unit-level proof of the same contract, without a full install."""
+    inst = _load_install_module("install_v25_ins03_helpers")
+
+    on = inst.enable_plugin('plugins:\n  enabled: ["a,b", c]  # keep\n  disabled: []\n')
+    parsed = yaml.safe_load(on)
+    assert parsed["plugins"]["enabled"] == ["a,b", "c", ID]
+    assert parsed["plugins"]["disabled"] == []
+    assert "# keep" in on and "keep" in on.split("#", 1)[1]
+    assert inst.enable_plugin(on) == on, "second pass rewrote the config"
+
+    off = inst.disable_plugin(on)
+    assert yaml.safe_load(off)["plugins"]["enabled"] == ["a,b", "c"]
+    assert yaml.safe_load(off)["plugins"]["disabled"] == [ID]
+    assert "# keep" in off
+
+    # A config with no plugins block at all is created with real (empty) lists.
+    fresh = inst.enable_plugin("model: gpt-5\n")
+    assert yaml.safe_load(fresh)["plugins"]["disabled"] == []
+    assert yaml.safe_load(fresh)["plugins"]["enabled"] == [ID]

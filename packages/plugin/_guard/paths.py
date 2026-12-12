@@ -22,11 +22,135 @@ _READ_INSPECT_TOOLS = _rs._READ_INSPECT_TOOLS
 _PROTECTED_SWARM_SKILLS = _rs._PROTECTED_SWARM_SKILLS
 _DISCOVERY_TOOL_NAMES = _rs._DISCOVERY_TOOL_NAMES
 _HIVE_TOOL_NAMES = _rs._HIVE_TOOL_NAMES
-_BUS_WRITE_API_RE = re.compile(
+_BUS_STORE_REF_RE = re.compile(
+    r"(?:swarm-bus|swarm_bus\.db|session_lineage|playbooks\.db|plugin-data|audit\.log|sqlite3|hermes_home)",
+    re.IGNORECASE,
+)
+# Read-only search heads: their operands are patterns and paths, so a bus-writer *name* among them
+# is data being searched for, never a call. `git grep` is handled separately (the subcommand is
+# behind `git`'s own options).
+_READONLY_SEARCH_VERBS = frozenset(
+    {"grep", "egrep", "fgrep", "rg", "ag", "ack", "pt", "sift", "findstr", "select-string", "sls"}
+)
+_GIT_VALUE_OPTS = frozenset(
+    {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path", "--super-prefix"}
+)
+# Pure stdout filters a search may pipe into (`rg … | head -20`). They read stdin and print; the
+# write-capable variants (`sort -o`, `sed -i`, `awk system(…)`) are caught by the mutation-flag scan.
+_STDOUT_FILTER_VERBS = frozenset(
+    {
+        "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "less", "more", "nl", "column",
+        "sed", "awk", "gawk", "mawk", "nawk", "grep", "egrep", "fgrep", "rg",
+    }
+)
+_BUS_WRITE_API_NAME_RE = re.compile(
     r"\b(?:evidence_record|evidence_invalidate|verdict_record|step_submit|"
     r"step_mark_done|step_mark_failed_if_active|step_retry_or_freeze|"
     r"artifact_add|claim_upsert|claim_transfer|scope_close|roster_retire)\b"
 )
+
+
+def _shell_lex_module() -> Any:
+    """Import the sibling ``shell_lex`` module lazily: it imports this module while it loads."""
+    pkg = str(__package__ or "").strip()
+    if pkg:
+        import importlib
+
+        return importlib.import_module(".shell_lex", package=pkg)
+    return _import_plugin_module(__package__, "shell_lex")
+
+
+def _git_subcommand(sl: Any, toks: list[str], idx: int) -> str:
+    """Git subcommand word after *idx*, skipping git's own options (and their values)."""
+    i = idx + 1
+    n = len(toks)
+    while i < n and str(toks[i]).startswith("-"):
+        opt = str(toks[i]).lower()
+        i += 2 if (opt in _GIT_VALUE_OPTS and i + 1 < n) else 1
+    return sl._shell_base_name(str(toks[i])) if i < n else ""
+
+
+def _segment_is_readonly_search(sl: Any, toks: list[str], idx: int, verb: str) -> bool:
+    """True when one command segment only searches/reads (`rg …`, `grep …`, `git grep …`)."""
+    if verb in _READONLY_SEARCH_VERBS:
+        return True
+    return verb == "git" and _git_subcommand(sl, toks, idx) == "grep"
+
+
+def _is_readonly_bus_name_search(text: str) -> bool:
+    """True when *text* is nothing but read-only searches over paths.
+
+    A worker running `rg step_submit packages/` is reading the tree, not calling the bus: the
+    writer name is a pattern operand. The allowance is deliberately narrow — every segment must
+    be a plain search or a pure stdout filter those results are piped into (`rg … | head -20`),
+    no command substitution may run code, no redirection or ``--pre`` hook may write, and the
+    text may not name the store at all (``$HERMES_HOME``, ``swarm-bus``, ``plugin-data``,
+    ``swarm_bus.db``, ``sqlite3``), because reaching the store *is* the tamper.
+    """
+    src = str(text or "").strip()
+    if not src or "$(" in src or "`" in src:
+        return False
+    if _BUS_STORE_REF_RE.search(src):
+        return False
+    try:
+        sl = _shell_lex_module()
+        if sl._analyze_shell(src).get("has_redirect"):
+            return False
+        segs = sl._split_shell_ops_outside_quotes(src)
+        if not segs:
+            return False
+        for pos, (prev_op, seg) in enumerate(segs):
+            toks = sl._tokenize_shell_segment(sl._FD_DUP_HEAD_RE.sub(" ", seg).strip())
+            if not toks:
+                return False
+            idx, verb = sl._shell_head_verb(toks)
+            if not verb:
+                return False
+            # `rg …` itself, or a pure stdout filter the search is piped into (`rg … | head -20`).
+            piped_filter = prev_op in ("|", "|&") and pos > 0 and verb in _STDOUT_FILTER_VERBS
+            if not piped_filter and not _segment_is_readonly_search(sl, toks, idx, verb):
+                return False
+            if sl._has_mutating_measurement_flag(seg):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+class _BusWriterApiSearch:
+    """Bus-writer call pattern whose ``search`` ignores read-only searches for the same names.
+
+    The guard blocks *calling* an internal bus writer (`bus.scope_close(…)`). A read-only search
+    that spells the writer name — `rg scope_close packages/`, `grep -rn "step_submit(" src`,
+    `git grep artifact_add` — is reading source, so it is not a hit. Kept duck-typed to
+    ``re.Pattern.search`` so the single gate call site is unchanged.
+    """
+
+    __slots__ = ("pattern",)
+
+    def __init__(self, pattern: re.Pattern[str]) -> None:
+        self.pattern = pattern
+
+    def search(self, text: Any, *args: Any, **kwargs: Any) -> re.Match[str] | None:
+        src = str(text or "")
+        if not src:
+            return None
+        match = self.pattern.search(src, *args, **kwargs)
+        if match is None or _is_readonly_bus_name_search(src):
+            return None
+        return match
+
+    def findall(self, text: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        src = str(text or "")
+        if _is_readonly_bus_name_search(src):
+            return []
+        return self.pattern.findall(src, *args, **kwargs)
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"_BusWriterApiSearch({self.pattern.pattern!r})"
+
+
+_BUS_WRITE_API_RE = _BusWriterApiSearch(_BUS_WRITE_API_NAME_RE)
 _SQL_WRITE_KW_RE = re.compile(r"\b(?:insert|update|delete|replace|drop|alter|create)\b", re.IGNORECASE)
 _PROJECT_ROOT_RE = re.compile(r"Project\s+root\s*:\s*([A-Za-z]:[^\s()'\"]+|/[^\s()'\"]+)", re.IGNORECASE)
 _NULL_REDIR_RE = re.compile(r"^(?:/dev/null|\$null|nul)$", re.IGNORECASE)

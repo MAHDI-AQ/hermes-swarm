@@ -151,6 +151,41 @@ def _crashed_verifier_count(conn: Any, scope_id: str, target_step_id: int, targe
     return count
 
 
+def _freeze_wake_target(conn: Any, scope: dict, step: dict, retry_res: dict) -> tuple[str, str]:
+    """Resolve ``(session, audience)`` to wake for a freeze in a scope that has no parent.
+
+    P5 keeps ``@coordinator`` and its workers *inside the root scope*, so the parent-scope
+    lookup above finds nobody and the wake used to fall through to the Primary - which is
+    asleep and cannot answer a worker's freeze. ``_bus.steps.step_retry_or_freeze`` already
+    routed that ask to the live rank-2 authority, so the wake follows the same route: the
+    in-scope coordinator/lead when one exists, and the Primary only when the frozen step
+    *is* the coordinator's own work or no coordinator/lead is left.
+    """
+    owner_sid = str(scope.get("owner_session") or "")
+    rr = retry_res if isinstance(retry_res, dict) else {}
+    holder = str(rr.get("holder") or "").strip()
+    audience = str(rr.get("audience") or "").strip().lower()
+    if audience in ("coordinator", "lead") and holder and holder not in ("owner", "primary", owner_sid):
+        return holder, audience
+    if audience == "primary":
+        return (holder if holder and holder not in ("owner", "primary") else owner_sid), "primary"
+    scope_id = str(scope.get("scope_id") or "")
+    frozen_by = str(step.get("child_session") or "")
+    belongs_fn = getattr(_bus, "_frozen_step_belongs_to_coordinator", None)
+    if callable(belongs_fn):
+        with contextlib.suppress(Exception):
+            if belongs_fn(conn, scope_id, frozen_by):
+                return owner_sid, "primary"
+    coord: tuple[str, str] = ("", "")
+    live_coord_fn = getattr(_bus, "_live_scope_coordinator", None)
+    if callable(live_coord_fn):
+        with contextlib.suppress(Exception):
+            coord = live_coord_fn(conn, scope_id, exclude=(frozen_by,), owners=(owner_sid,))
+    if coord and coord[0]:
+        return str(coord[0]), (str(coord[1] or "coordinator").lower() or "coordinator")
+    return owner_sid, "primary"
+
+
 def _escalate_freeze(
     ctx: Any,
     conn: Any,
@@ -201,12 +236,17 @@ def _escalate_freeze(
                 by_session=str(scope.get("owner_session") or scope_id),
             )
     owner_sid = str(scope.get("owner_session") or "")
-    aud = "primary" if not parent_scope_id else "coordinator"
+    if parent_scope_id:
+        wake_sid, aud = owner_sid, "coordinator"
+    else:
+        # Root-scope P5 shape: the coordinator/lead lives *inside* this scope, so the freeze
+        # wake must reach it instead of the (usually asleep) Primary.
+        wake_sid, aud = _freeze_wake_target(conn, scope, st_row, retry_res)
     notify_owner_or_wake(
         conn,
         root_swarm_id,
         scope_id,
-        owner_sid,
+        wake_sid,
         freeze_msg,
         ctx=ctx,
         audience=aud,

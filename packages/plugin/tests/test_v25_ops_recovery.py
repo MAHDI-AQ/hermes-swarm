@@ -259,6 +259,98 @@ def test_install_missing_pyyaml_is_typed_and_changes_nothing(tmp_path):
     assert not home.exists(), "preflight must not create the home"
 
 
+def _run_bare_python(script: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    """Run *script* on an interpreter that cannot import PyYAML (``python -S``)."""
+    return subprocess.run(
+        [sys.executable, "-S", str(script), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**_child_env(), "PYTHONNOUSERSITE": "1"},
+        cwd=str(REPO_ROOT),
+        timeout=timeout,
+        check=False,
+    )
+
+
+def test_every_install_entry_point_without_pyyaml_is_typed(tmp_path):
+    """INS-06: no install/verify path may leak a raw ``ModuleNotFoundError``.
+
+    The audit found the installer itself exiting 1 with a bare traceback on a clean
+    interpreter. Every script in the install surface — including the tool-namespace
+    gate that ``install.py --verify`` shells out to — must instead print the typed
+    ``DEPENDENCY_MISSING`` block, exit 2, and touch nothing.
+    """
+    home = _home(tmp_path, "ins06_entry_points")
+    alone = [str(REPO_ROOT / "packages" / "plugin" / "plugin.yaml")]
+    cases: list[tuple[Path, list[str]]] = [
+        (INSTALL, ["--hermes-home", str(home)]),
+        (INSTALL, ["--dry-run", "--hermes-home", str(home)]),
+        (INSTALL, ["--verify", "--hermes-home", str(home)]),
+        (INSTALL, ["--uninstall", "--hermes-home", str(home)]),
+        (UNINSTALL, ["--hermes-home", str(home)]),
+        (ROLLBACK, ["--to", str(REPO_ROOT), "--hermes-home", str(home)]),
+        (SCRIPTS / "check_tool_namespaces.py", ["--ours", *alone]),
+    ]
+    for script, flags in cases:
+        proc = _run_bare_python(script, *flags)
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        assert proc.returncode == 2, f"{script.name} {flags}: expected exit 2, got {proc.returncode}:\n{combined}"
+        assert "DEPENDENCY_MISSING" in combined, f"{script.name}: no typed envelope:\n{combined}"
+        assert "PyYAML" in combined, f"{script.name}: does not name PyYAML:\n{combined}"
+        assert "python -m pip install pyyaml" in combined, f"{script.name}: no install command:\n{combined}"
+        assert "Traceback" not in combined, f"{script.name}: leaked a traceback:\n{combined}"
+    assert not home.exists(), "a refused run created the Hermes home"
+
+    # ``--help`` stays usable without the dependency (it never touches yaml).
+    helped = _run_bare_python(SCRIPTS / "check_tool_namespaces.py", "--help")
+    assert helped.returncode == 0, helped.stderr
+    assert "Traceback" not in helped.stderr
+
+
+def test_verify_turns_a_child_dependency_crash_into_a_typed_exit(tmp_path, monkeypatch, capsys):
+    """A gate that dies on a missing module is a dependency error, not a verdict."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("install_ins06_child", INSTALL)
+    assert spec is not None and spec.loader is not None
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+
+    home = _home(tmp_path, "ins06_child")
+    plugin_dst = home / "plugins" / ID
+    (plugin_dst / "dashboard").mkdir(parents=True)
+    for rel in ("plugin.yaml", "__init__.py", "board_state.py", "dashboard/plugin_api.py"):
+        (plugin_dst / rel).write_text("name: hermes-swarm\nversion: 0.0.0\n", encoding="utf-8")
+
+    traceback_text = (
+        "Traceback (most recent call last):\n"
+        '  File "...\\check_tool_namespaces.py", line 22, in <module>\n'
+        "    import yaml\n"
+        "ModuleNotFoundError: No module named 'yaml'\n"
+    )
+    real_run = inst.subprocess.run
+
+    def _fake_run(argv, *args, **kwargs):
+        if any("check_tool_namespaces" in str(part) for part in argv):
+            return subprocess.CompletedProcess(list(argv), 2, stdout="", stderr=traceback_text)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(inst.subprocess, "run", _fake_run)
+    with pytest.raises(inst.InstallFailure) as excinfo:
+        inst.verify_install(home)
+
+    failure = excinfo.value
+    assert failure.error_code == "DEPENDENCY_MISSING"
+    assert failure.rc == 2
+    assert inst._report_failure(failure) == 2
+    err = capsys.readouterr().err
+    assert "install: FAILED [DEPENDENCY_MISSING]" in err
+    assert "pip install pyyaml" in err
+    assert "Traceback" not in err, err
+
+
 def test_missing_yaml_override_is_typed_not_silent(tmp_path, monkeypatch, caplog):
     """The plugin surfaces the same condition as a typed warning instead of ignoring it."""
     config = load("_hooks.config")

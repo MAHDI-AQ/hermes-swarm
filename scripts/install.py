@@ -9,6 +9,7 @@
 Exit codes:
     0 — success
     1 — verification or fatal error
+    2 — DEPENDENCY_MISSING: PyYAML cannot be imported (nothing was changed)
     3 — PARTIAL_LOCKED: one or more target files were locked on Windows (existing sibling files left intact)
 
 Fatal errors are printed as a typed, actionable envelope on stderr — never a raw
@@ -20,6 +21,10 @@ traceback::
       cause: PermissionError: [Errno 13] … (EACCES)
       fix: grant write access (chmod u+w) …
 
+The same guarantee holds for the gates this script shells out to: a child that
+dies on a missing module is reported as ``DEPENDENCY_MISSING`` rather than having
+its traceback echoed.
+
 The config edit is line-based on purpose: config.yaml carries comments and a
 round-trip through a YAML dumper would destroy them. The file is read as UTF-8
 with an optional BOM (``utf-8-sig``) and written back with the same BOM, so a
@@ -27,6 +32,11 @@ BOM before the first ``plugins:`` key can never append a duplicate block. Every
 write is backed up to config.yaml.bak-hermes-swarm and validated with
 yaml.safe_load afterwards — if the result does not parse (or would contain a
 duplicate top-level key), the backup is restored and the script exits 1.
+
+Rewriting ``plugins.enabled`` / ``plugins.disabled`` is lossless too (INS-03): a
+trailing ``# comment`` on the edited key moves with it, and an empty list stays
+``[]`` — it is never collapsed to a bare key that ``yaml.safe_load`` reads as
+``None``.
 """
 
 from __future__ import annotations
@@ -50,6 +60,10 @@ try:
     import yaml  # type: ignore[import-not-found]
 except ModuleNotFoundError:  # main() prints the typed dependency envelope
     yaml = None  # type: ignore[assignment]
+
+# When PyYAML is absent this is empty, so `except _YAML_ERROR` below catches
+# nothing instead of itself raising AttributeError on `yaml.YAMLError`.
+_YAML_ERROR: tuple[type[BaseException], ...] = (yaml.YAMLError,) if yaml is not None else ()
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -284,8 +298,74 @@ def _blocks(lines: list[str]) -> tuple[int, int] | None:
     return start, end
 
 
+def _parse_flow_items(inner: str) -> list[str]:
+    """Items of a YAML flow sequence body (the text between ``[`` and ``]``).
+
+    Quotes are respected so ``["a,b", c]`` stays two items, and each item is
+    unquoted the way the block-list writer re-emits it.
+    """
+    chunks: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    for ch in inner:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        if ch == "," and not in_single and not in_double:
+            chunks.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    chunks.append("".join(buf))
+    items: list[str] = []
+    for chunk in chunks:
+        value = chunk.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if value:
+            items.append(value)
+    return items
+
+
+def _list_line_parts(line: str, key: str) -> tuple[str, str] | None:
+    """``(value, trailing_comment)`` for a ``  <key>:`` line inside ``plugins:``.
+
+    ``value`` is everything between the colon and an unquoted ``#``; the comment
+    keeps its original leading whitespace so it can be re-emitted verbatim. That
+    is what stops a rewrite from silently deleting a hand-written comment.
+    """
+    match = re.match(rf"^  {re.escape(key)}:(.*)$", line.rstrip(_EOL))
+    if not match:
+        return None
+    return _split_yaml_comment(match.group(1))
+
+
+def _block_item(line: str) -> str:
+    """Value of a ``    - value`` block-list line, or ``""`` for anything else.
+
+    A trailing ``# comment`` on the item is split off, so ``- hermes-swarm  # x``
+    still compares equal to ``hermes-swarm``.
+    """
+    stripped = line.strip()
+    if not stripped.startswith("- "):
+        return ""
+    value, _comment = _split_yaml_comment(stripped[2:])
+    return value.strip().strip("'\"")
+
+
 def _ensure_plugins_structure(text: str) -> str:
-    """Idempotently ensure ``plugins:``, ``  enabled:``, and ``  disabled:`` exist."""
+    """Idempotently ensure ``plugins:``, ``  enabled:``, and ``  disabled:`` exist.
+
+    Lossless by contract:
+
+    * a non-empty flow list (``enabled: [a, b]``) is expanded to a block list and
+      its trailing ``# comment`` moves onto the key line instead of disappearing;
+    * an empty list stays ``enabled: []`` — it is never rewritten to a bare
+      ``enabled:``, which ``yaml.safe_load`` reads back as ``None``;
+    * a list that is already in block form is left byte-for-byte alone.
+    """
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
@@ -293,7 +373,7 @@ def _ensure_plugins_structure(text: str) -> str:
     if bounds is None:
         if lines and lines[-1].strip():
             lines.append("\n")
-        lines.extend(["plugins:\n", "  enabled:\n", "  disabled:\n"])
+        lines.extend(["plugins:\n", "  enabled: []\n", "  disabled: []\n"])
         return "".join(lines)
 
     start, end = bounds
@@ -302,68 +382,116 @@ def _ensure_plugins_structure(text: str) -> str:
     if m_empty:
         lines[start] = f"plugins:{m_empty.group(1)}\n"
 
-    has_enabled = False
-    has_disabled = False
-    new_lines: list[str] = []
+    present: dict[str, bool] = {"enabled": False, "disabled": False}
+    expanded_lines: list[str] = []
     for idx, line in enumerate(lines):
+        replacement: list[str] | None = None
         if start < idx < end:
-            m_en = re.match(r"^  enabled:\s*\[\s*(.*?)\s*\]\s*(?:#.*)?$", line.rstrip(_EOL))
-            m_dis = re.match(r"^  disabled:\s*\[\s*(.*?)\s*\]\s*(?:#.*)?$", line.rstrip(_EOL))
-            if m_en:
-                has_enabled = True
-                new_lines.append("  enabled:\n")
-                inner = m_en.group(1).strip()
-                if inner:
-                    for item in inner.split(","):
-                        val = item.strip().strip("'\"")
-                        if val:
-                            new_lines.append(f"    - {val}\n")
-                continue
-            if m_dis:
-                has_disabled = True
-                new_lines.append("  disabled:\n")
-                inner = m_dis.group(1).strip()
-                if inner:
-                    for item in inner.split(","):
-                        val = item.strip().strip("'\"")
-                        if val:
-                            new_lines.append(f"    - {val}\n")
-                continue
-            if re.match(r"^  enabled:\s*(?:#.*)?$", line.rstrip(_EOL)):
-                has_enabled = True
-            elif re.match(r"^  disabled:\s*(?:#.*)?$", line.rstrip(_EOL)):
-                has_disabled = True
-        new_lines.append(line)
+            for key in ("enabled", "disabled"):
+                parts = _list_line_parts(line, key)
+                if parts is None:
+                    continue
+                present[key] = True
+                value, comment = parts
+                stripped = value.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    items = _parse_flow_items(stripped[1:-1])
+                    if items:
+                        replacement = [f"  {key}:{comment}\n", *(f"    - {item}\n" for item in items)]
+                break
+        expanded_lines.extend(replacement if replacement is not None else [line])
 
-    lines = new_lines
+    lines = expanded_lines
     bounds = _blocks(lines)
     assert bounds is not None
     start, end = bounds
     insert_at = end
     while insert_at > start + 1 and not lines[insert_at - 1].strip():
         insert_at -= 1
-    additions: list[str] = []
-    if not has_enabled:
-        additions.append("  enabled:\n")
-    if not has_disabled:
-        additions.append("  disabled:\n")
+    additions = [f"  {key}: []\n" for key in ("enabled", "disabled") if not present[key]]
     if additions:
         lines[insert_at:insert_at] = additions
     return "".join(lines)
 
 
-def _list_bounds(lines: list[str], key: str) -> tuple[int, int] | None:
+def _list_bounds(lines: list[str], key: str) -> tuple[int, int, list[str] | None] | None:
+    """``(key_idx, end_idx, flow_items)`` for ``  <key>:`` inside ``plugins:``.
+
+    ``end_idx`` is exclusive. ``flow_items`` is ``None`` for a block list (the
+    items live on the following ``    - x`` lines) and the parsed item list for
+    an inline flow list (``<key>: []`` included, as ``[]``).
+    """
     bounds = _blocks(lines)
     if bounds is None:
         return None
     start, end = bounds
     for i in range(start, end):
-        if re.match(rf"^  {re.escape(key)}:\s*(?:#.*)?$", lines[i].rstrip(_EOL)):
+        parts = _list_line_parts(lines[i], key)
+        if parts is None:
+            continue
+        value = parts[0].strip()
+        if value.startswith("[") and value.endswith("]"):
+            return i, i + 1, _parse_flow_items(value[1:-1])
+        if value in ("", "~", "null", "Null", "NULL"):
             j = i + 1
             while j < end and lines[j].startswith("    - "):
                 j += 1
-            return i, j
+            return i, j, None
+        return None  # some other shape (scalar/mapping): never rewrite it
     return None
+
+
+def _list_items(lines: list[str], key: str) -> list[str]:
+    found = _list_bounds(lines, key)
+    if found is None:
+        return []
+    i, j, flow = found
+    if flow is not None:
+        return list(flow)
+    return [item for item in (_block_item(line) for line in lines[i + 1 : j]) if item]
+
+
+def _list_insert(lines: list[str], key: str, item: str) -> list[str]:
+    """Append *item* to ``<key>`` exactly once.
+
+    A flow list or an empty block list is written back in block form, which keeps
+    the key a list (never a null) and keeps its inline comment on the key line.
+    """
+    found = _list_bounds(lines, key)
+    if found is None:
+        return lines
+    i, j, flow = found
+    current = _list_items(lines, key)
+    if item in current:
+        return lines
+    comment = (_list_line_parts(lines[i], key) or ("", ""))[1]
+    if flow is not None or not current:
+        lines[i:j] = [f"  {key}:{comment}\n"] + [f"    - {value}\n" for value in [*current, item]]
+        return lines
+    lines.insert(j, f"    - {item}\n")
+    return lines
+
+
+def _list_remove(lines: list[str], key: str, item: str) -> list[str]:
+    """Remove *item* from ``<key>``; an emptied list becomes ``[]``, never null."""
+    found = _list_bounds(lines, key)
+    if found is None:
+        return lines
+    i, j, flow = found
+    current = _list_items(lines, key)
+    kept = [value for value in current if value != item]
+    if len(kept) == len(current):
+        return lines
+    comment = (_list_line_parts(lines[i], key) or ("", ""))[1]
+    if flow is not None:
+        inner = ", ".join(kept)
+        lines[i] = f"  {key}: [{inner}]{comment}\n"
+        return lines
+    if kept:
+        lines[i + 1 : j] = [line for line in lines[i + 1 : j] if _block_item(line) != item]
+        return lines
+    lines[i:j] = [f"  {key}: []{comment}\n"]
+    return lines
 
 
 def _line_indent(line: str) -> int:
@@ -601,16 +729,8 @@ def enable_plugin(text: str) -> str:
     text = _strip_bom(text)
     text = _ensure_plugins_structure(text)
     lines = text.splitlines(keepends=True)
-    en = _list_bounds(lines, "enabled")
-    if en is not None:
-        en_i, en_j = en
-        entry = f"    - {ID}\n"
-        if not any(l.strip() == f"- {ID}" for l in lines[en_i + 1 : en_j]):
-            lines.insert(en_j, entry)
-    dis = _list_bounds(lines, "disabled")
-    if dis is not None:
-        dis_i, dis_j = dis
-        lines = [l for k, l in enumerate(lines) if not (dis_i < k < dis_j and l.strip() == f"- {ID}")]
+    lines = _list_insert(lines, "enabled", ID)
+    lines = _list_remove(lines, "disabled", ID)
     return _ensure_allow_gateway_injection("".join(lines))
 
 
@@ -619,15 +739,8 @@ def disable_plugin(text: str) -> str:
     lines = text.splitlines(keepends=True)
     if _blocks(lines) is None:
         return text
-    b = _list_bounds(lines, "enabled")
-    if b is not None:
-        i, j = b
-        lines = [l for k, l in enumerate(lines) if not (i < k < j and l.strip() == f"- {ID}")]
-    b = _list_bounds(lines, "disabled")
-    if b is not None:
-        entry = f"    - {ID}\n"
-        if not any(l.strip() == f"- {ID}" for l in lines[b[0] + 1 : b[1]]):
-            lines.insert(b[1], entry)
+    lines = _list_remove(lines, "enabled", ID)
+    lines = _list_insert(lines, "disabled", ID)
     return "".join(lines)
 
 
@@ -1304,8 +1417,23 @@ def verify_install(home: Path) -> int:
             encoding="utf-8",
             check=False,
         )
+        ns_text = f"{proc_ns.stderr or ''}\n{proc_ns.stdout or ''}".strip()
+        if proc_ns.returncode != 0 and _prereq.is_dependency_traceback(ns_text):
+            # A gate that died on a missing module is not a namespace verdict: report
+            # the dependency envelope (exit 2) instead of echoing its traceback.
+            raise InstallFailure(
+                "DEPENDENCY_MISSING",
+                "the tool-namespace gate could not run: a required module is missing",
+                path=check_script,
+                cause=ns_text.splitlines()[-1] if ns_text else f"exit {proc_ns.returncode}",
+                fix=(
+                    "install the missing dependency (python -m pip install pyyaml for PyYAML), "
+                    "then re-run scripts/install.py --verify"
+                ),
+                rc=_prereq.EXIT_DEPENDENCY,
+            )
         if proc_ns.returncode == 1:
-            issues.append(f"tool namespace collision: {(proc_ns.stderr or proc_ns.stdout).strip()}")
+            issues.append(f"tool namespace collision: {ns_text}")
         elif proc_ns.returncode == 2:
             err_txt = (proc_ns.stderr or proc_ns.stdout).strip()
             if str(installed_manifest) in err_txt:
@@ -1318,9 +1446,7 @@ def verify_install(home: Path) -> int:
                 if bad_tools:
                     issues.append(f"unexpected non-hive_* tools in {installed_manifest}: {bad_tools}")
         elif proc_ns.returncode != 0:
-            issues.append(
-                f"namespace check failed (rc={proc_ns.returncode}): {(proc_ns.stderr or proc_ns.stdout).strip()}"
-            )
+            issues.append(f"namespace check failed (rc={proc_ns.returncode}): {ns_text}")
 
     # Import probe (without writing __pycache__ bytecode into the installed tree)
     if (plugin_dst / "board_state.py").is_file():
@@ -1448,9 +1574,16 @@ def _run(args: argparse.Namespace, home: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    missing = _prereq.missing_requirements()
-    if missing:
-        print(_prereq.format_missing(missing), file=sys.stderr)
+    global yaml
+    # Fail with the typed envelope before argparse, before any filesystem touch and
+    # before any yaml use: a host without PyYAML must never see a raw traceback.
+    if yaml is None:
+        try:
+            import yaml as _yaml  # noqa: PLC0415 - retry after a racing install
+            yaml = _yaml  # type: ignore[assignment]
+        except Exception:  # noqa: BLE001 - _prereq.require() below reports the gap
+            pass
+    if _prereq.require():
         return _prereq.EXIT_DEPENDENCY
     ap = argparse.ArgumentParser(description="Install, verify, or uninstall Hermes Swarm.")
     ap.add_argument(
@@ -1482,7 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
                 fix="re-save the file as UTF-8, then re-run scripts/install.py",
             )
         )
-    except yaml.YAMLError as exc:
+    except _YAML_ERROR as exc:
         return _report_failure(
             InstallFailure(
                 "CONFIG_INVALID_YAML",
