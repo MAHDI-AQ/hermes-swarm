@@ -20,8 +20,8 @@
 |---|---|
 | Release | `25.0.0` (not started) |
 | Audit candidate SHA | `3857258` (`38572584eb047febad36d4bc3cd1bf987fbe87dd`) on `v25-production-readiness` |
-| Fix candidate SHA | code `a51475f`, docs head `25d931e`; current head `cf2d47e` (docs + the severity-floor fix) |
-| CI evidence | `48878797674` at `a51475f` — five jobs green (Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`; host-doctor; docs). `48882721600` at `25d931e` — also five jobs green. No run is recorded for `cf2d47e`; it collects 960 tests locally and is cited nowhere as a green CI SHA. |
+| Fix candidate SHA | code `a51475f`, docs head `25d931e`, severity-floor fix `cf2d47e`; current head `66c2e70` (docs on top of that fix) |
+| CI evidence | `48940243523` at `66c2e70` — five jobs green (Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`; host-doctor; docs). Local Windows on the same tree: `1057 passed, 11 skipped` (`1068 collected`). Earlier runs `48878797674` (`a51475f`) and `48882721600` (`25d931e`) were green on the same five jobs and are superseded. |
 | Installed version | `24.0.0` (current) |
 | Audit start | `2026-12-11` |
 | Audit owner | `@verifier` (cannot be the finder of a P0/P1) |
@@ -44,15 +44,16 @@
 | OS | 8 | 1 | 6 | 1 | 8 | 7 | 1 | cross-platform |
 | MKT | 7 | 3 | 3 | 1 | 7 | 7 | 0 | marketplace |
 | OPS | 7 | 2 | 4 | 1 | 7 | 7 | 0 | operations |
-| **Total** | **101** | **51** | **41** | **9** | **101** | **100** | **1** | — |
+| **Total** | **101** | **51** | **41** | **9** | **101** | **99** | **1** | — |
 
 `Passed` and `Open P0/P1` are the **release-gate view**, recomputed from the 13 final packages
 exactly as `docs/v25/release-gate.md` runs them
-(`records=101 passed=100 unresolved=1 blockers=1`, `verdicts: FAIL=0, PASS=100, UNVERIFIED=1`, exit `1`).
+(`records=101 passed=99 unresolved=2 blockers=1`, `verdicts: FAIL=1, PASS=99, UNVERIFIED=1`, exit `1`).
 **Answered** = a package or verifier observation exists. A question counts as passed only when every
 scored record for it is `PASS`. **Open P0/P1** is the unresolved set at the severity the gate applies,
-`max(bank.severity, finding.severity)`. The single unresolved row is OS-02 (P1, `UNVERIFIED`);
-INS-03, INS-06 and INS-08 were re-issued PASS in `final-ins.json`. The `P0/P1/P2` columns are the
+`max(bank.severity, finding.severity)`. The single blocking row is OS-02 (P1, `UNVERIFIED`);
+`ARCH-08` remains a P2 non-blocking FAIL, and INS-03/INS-06/INS-08 were re-issued PASS in
+`final-ins.json`. The `P0/P1/P2` columns are the
 question bank's planned severities and sum to `101` (`51/41/9`).
 
 Scoring the **whole** `docs/v25/findings/` directory instead — which still holds superseded auditor
@@ -154,7 +155,7 @@ re-verified PASS; its residual is signature-based idempotency (edited summary/fi
 
 ## CI evidence
 
-**Current:** `a51475f` pushed to `v25-production-readiness`; GitHub Actions run [48878797674](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878797674) is **green on all five jobs** — windows-latest (`949 passed, 8 skipped`), ubuntu-latest (`941 passed, 16 skipped`), macos-latest (`941 passed, 16 skipped`), host-doctor, and docs consistency. Local Windows: `953 passed, 4 skipped` (`957 collected`). Docs-only follow-up `25d931e`: run [48882721600](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48882721600) is green on the same five jobs. Head `cf2d47e` (docs + the severity-floor fix in `_bus/verification.py` and two test modules) has **no** CI run of its own; it collects `960` tests locally, and no document cites it as a green CI SHA.
+**Current:** `66c2e70` is head on `v25-production-readiness`; GitHub Actions run [48940243523](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48940243523) is **green on all five jobs** — windows-latest (`1055 passed, 13 skipped`), macos-latest (`1050 passed, 18 skipped`), ubuntu-latest (`1049 passed, 19 skipped`), host-doctor, and docs consistency. Local Windows on the same tree: `1057 passed, 11 skipped` (`1068 collected`). The earlier runs [48878797674](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878797674) at `a51475f` (Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`) and [48882721600](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48882721600) at `25d931e` were green on the same five jobs but are superseded; their counts describe those SHAs.
 
 Earlier: `5e931e8` pushed to `v25-production-readiness`; run [48718007883](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48718007883) was green on all three OSes (Python 3.11). Local proof: Windows 433 passed / 3 skipped; Linux 426 passed / 10 skipped; desktop SSR all checks passed.
 
@@ -167,8 +168,8 @@ CI fixes were real cross-platform defects, not only workflow ordering:
 - error redaction now includes temp roots (`/tmp`, `TMPDIR`, `TEMP`, `TMP`), not only Windows home paths.
 
 No CI run exists on the original audit candidate `3857258`: `marketplace.json` MKT-04 (P1) records that
-the workflow matrix was defined but never ran for that SHA. The current green run is `48878797674` at
-`a51475f` (all five jobs); it is evidence for the fix candidate, not for `3857258`.
+the workflow matrix was defined but never ran for that SHA. The current green run is `48940243523` at
+`66c2e70` (all five jobs); it is evidence for the fix candidate, not for `3857258`.
 
 ## Signed exceptions (P1 only)
 
@@ -198,4 +199,4 @@ No P0 exception is allowed. A P1 exception without an expiry is not an exception
 | 2026-12-11 | `48f4883` | Reverify2: GIT-02 env/wrappers/POSIX hook PASS but `-c` shell aliases + script dispatch FAIL; governance 5/6 PASS with skip-payload residual; API 19/20 (405 remains); UX first-run path PASS but README stale + status needs_you mismatch; capacity/WAL/COLD PASS |
 | 2026-12-11 | `3857258` | UI/OS/MKT/OPS audited: 29 answers, 10 PASS / 18 FAIL / 1 UNVERIFIED. UI 4/7, OS 2/8, MKT 3/7, OPS 1/7. Coverage now 101/101; unresolved P0/P1 = 16 (1 P0 GIT-02, 15 P1), P2/P3 = 9 |
 | 2026-12-11 | `3857258` | Reverify3: core 14/14 PASS across 57 probes (governance/API/UX/reliability), capacity PASS (3 P3 residuals), GIT-02 FAIL narrowed to `eval`/subshell `-c` alias bodies (GIT-02c/02d/02f). API-06, REV-GOV-SKIP, REV-UX-STATUS, REV-API-405, REV-RELIABILITY and REV-CAPACITY close |
-| 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed at that SHA (101 answered, 76 passed, 16 open P0/P1 — the audit-package view; the gate view at `cf2d47e` is 96 passed / 3 blocking), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |
+| 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed at that SHA (101 answered, 76 passed, 16 open P0/P1 — the audit-package view; the gate view recorded then was 96 passed / 3 blocking, and is now `passed=99 blockers=1`), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |

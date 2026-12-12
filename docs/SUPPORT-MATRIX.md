@@ -1,22 +1,21 @@
 # Support Matrix
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
-verification pass for this document was **2026-12-11** on branch `v25-production-readiness` at commit
-`a51475f`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
+verification pass for this document was **2026-12-12** on branch `v25-production-readiness` at commit
+`66c2e70`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
 Releases for this repository is empty and the newest tag is `v21.0.0`, so there is nothing to
 download for it yet — install from a checkout.
 
-Evidence is CI run **48878797674** at `a51475f` (green on Windows, macOS, Linux, host-doctor and docs)
-plus a local Windows run. At `a51475f` CI recorded `949 passed, 8 skipped` on Windows and
-`941 passed, 16 skipped` on macOS/Linux; the local Windows suite was `953 passed, 4 skipped`
-(`957 collected`). The local/CI difference is expected platform skips. A docs-only follow-up run
-**48882721600** at `25d931e` is also green on all five jobs.
+Evidence is CI run **48940243523** at `66c2e70` (green on Windows, macOS, Linux, host-doctor and docs)
+plus a local Windows run on the same tree. That run recorded `1055 passed, 13 skipped` on Windows,
+`1050 passed, 18 skipped` on macOS and `1049 passed, 19 skipped` on Linux; the local Windows suite
+was `1057 passed, 11 skipped` (`1068 collected`). The local/CI difference is expected platform skips.
 
-**Branch head vs that evidence:** head is now `cf2d47e`, which is docs plus one fix
-(`packages/plugin/_bus/verification.py` and two test modules) on top of `a51475f`. That commit adds
-3 tests, so head **collects 960** (`pytest --collect-only -q`); no suite run and no CI run of its own
-is recorded for it, and this file does not claim one. Cite the `a51475f` numbers as `a51475f`
-numbers.
+**Branch head vs older evidence:** `66c2e70` is the SHA these numbers belong to. The earlier runs
+`48878797674` at `a51475f` and `48882721600` at `25d931e` were also green on the same five jobs, but
+they are superseded: their counts (Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16
+skipped`; local `953 passed, 4 skipped` of `957 collected`) describe those SHAs, not this one. Cite
+the `66c2e70` numbers as `66c2e70` numbers.
 
 ## Status definitions
 
@@ -58,20 +57,20 @@ interpreters from the absence of a declaration.
 
 | OS | Status | Evidence / notes |
 |---|---|---|
-| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `a51475f`: `953 passed, 4 skipped` (`957 collected`); CI Windows `949 passed, 8 skipped`; desktop build, SSR, Chromium, install + `--verify` all passed. |
+| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `66c2e70`: `1057 passed, 11 skipped` (`1068 collected`); CI Windows `1055 passed, 13 skipped`; desktop build, SSR, Chromium, install + `--verify` all passed. |
 | Windows 10 | **Unverified** | Same installer code path is intended to work; no run in this tree. |
-| macOS (Apple silicon) | **Tested (CI)** | CI `macos-latest` at `a51475f`: `941 passed, 16 skipped`; desktop build/SSR and install passed. |
+| macOS (Apple silicon) | **Tested (CI)** | CI `macos-latest` at `66c2e70`: `1050 passed, 18 skipped`; desktop build/SSR and install passed. |
 | macOS (Intel) | **Best effort / Unverified** | No run. |
-| Linux x86_64 (glibc) | **Tested (CI)** | CI `ubuntu-latest` at `a51475f`: `941 passed, 16 skipped`; desktop build/SSR and install passed. |
+| Linux x86_64 (glibc) | **Tested (CI)** | CI `ubuntu-latest` at `66c2e70`: `1049 passed, 19 skipped`; desktop build/SSR and install passed. |
 | Linux arm64 | **Unverified** | No run. |
 | WSL2 | **Tested (live lab)** | Isolated `hermes-lab` distro with its own `$HERMES_HOME`: install, `--verify` (153 files), `doctor` (9 tools/18 hooks), a model-backed `/swarm` run that produced an 18,229-byte Snake game, and headless Chromium QA at 18/19. One scenario only; see [v25/live-lab-report.md](v25/live-lab-report.md) for the four P1 usability defects it found. |
-| Containers / CI containers | **Verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners all completed the suite at `a51475f`. |
+| Containers / CI containers | **Verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners all completed the suite at `66c2e70`. |
 
 ## Python versions
 
 | Python | Status | Notes |
 |---|---|---|
-| `3.11` | **Tested (test suite)** | CI at `a51475f`: Windows `949 passed, 8 skipped`; macOS and Linux `941 passed, 16 skipped`. Local Windows `953 passed, 4 skipped`. |
+| `3.11` | **Tested (test suite)** | CI at `66c2e70`: Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`. Local Windows `1057 passed, 11 skipped` (`1068 collected`). |
 | `3.14.9` | **Tested (scripts)** | `install.py --dry-run`, `check_tool_namespaces.py`, and `audit_score.py --selftest` ran under this interpreter. |
 | `3.13.x` | **Unverified** | No run. `uv run` resolved to `3.13.15` when invoked, but the suite was not executed there. |
 | `3.12.x` | **Unverified** | No run. |
@@ -99,22 +98,22 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 
 | Component | Status | Evidence |
 |---|---|---|
-| Python plugin test suite | **Tested (local Windows + CI)** | Local `a51475f`: `953 passed, 4 skipped` (`957 collected`); CI run 48878797674: Windows `949 passed, 8 skipped`. |
-| Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 48878797674 at `a51475f`: `941 passed, 16 skipped` on both. |
+| Python plugin test suite | **Tested (local Windows + CI)** | Local `66c2e70`: `1057 passed, 11 skipped` (`1068 collected`); CI run 48940243523: Windows `1055 passed, 13 skipped`. |
+| Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 48940243523 at `66c2e70`: `1050 passed, 18 skipped` on macOS, `1049 passed, 19 skipped` on Linux. |
 | Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks) locally (Node 26.4.0) and in CI (Node 20). |
-| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `a51475f`. |
+| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `66c2e70`. |
 | Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 lines, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK`. |
 | Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including the capacity/profile strip and windowed member grid. A real Hermes Desktop app mount remains unverified. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
-| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes at `a51475f`. |
+| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes at `66c2e70`. |
 | Installer `--verify` | **Tested (CI, throwaway home)** | Exits `0` immediately after that install. On a long-lived host it can still fail with SHA-256 drift when the installed copy predates the checkout; that is expected drift, not a clean-install result. |
 | Uninstaller | **Tested** | Refuses while a gateway/desktop pid owns the home (`4 / LIVE_PROCESS`) or a file is held (`3 / IN_USE`) and changes nothing in either case; on success it detaches the halves into a quarantine, deletes them, and only then disables config. Proven by `test_v25_ops_recovery.py` and `test_v25_install_matrix.py`. |
 | Rollback + two-version drill | **Tested** | `scripts/rollback.py --drill --to <24.0.0> --candidate <24.1.0 copy>` runs install → upgrade → rollback → verify → bus round-trip and exits `0` (`test_rollback_drill_two_versions`). A live pid gives `4`, an unreadable database gives `5` with the install untouched. |
 | Support bundle | **Tested** | `scripts/support_bundle.py` writes a zip of versions, counters, doctor output, and a redacted log tail; a planted API key, bearer token, `sk-` key, email, and home path do not appear in any member (`test_support_bundle_redacts_secrets_and_paths`). |
 | Namespace gate | **Tested** | 9 + 7 tools, `0` collisions. |
 | Audit gate self-test | **Tested** | `python scripts/audit_score.py --selftest` → `PASS` (good=0, bad=1, empty=2). |
-| Full 101-question audit | **Complete; gate still red** | 101/101 answered across 13 domains against `3857258`. The release gate (`scripts/audit_score.py` over the 13 `final-*.json` packages) reports `records=101 passed=100 unresolved=1 blockers=1`, exit `1`: **OS-02 (P1, UNVERIFIED)** only. INS-03/INS-06/INS-08 are PASS in `final-ins.json`. Read `docs/v25/audit-ledger.md` and `docs/v25/release-gate.md` for the authoritative per-domain status. |
+| Full 101-question audit | **Complete; gate still red** | 101/101 answered across 13 domains against `3857258`. The release gate (`scripts/audit_score.py` over the 13 `final-*.json` packages) reports `records=101 passed=99 unresolved=2 blockers=1`, exit `1`: **OS-02 (P1, UNVERIFIED)** only; `ARCH-08` is the one non-blocking P2 FAIL. INS-03/INS-06/INS-08 are PASS in `final-ins.json`. Read `docs/v25/audit-ledger.md` and `docs/v25/release-gate.md` for the authoritative per-domain status. |
 
 ## Feature scenarios
 
@@ -127,9 +126,9 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Crash/restart recovery at four points | **Unverified** | Not executed. |
 | 50 members in one root / 200 total | **Unverified** | Not executed. |
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
-| Windows locked-file upgrade | **Verified** | `test_v25_install_matrix.py` holds a real open handle and asserts exit 3 (`PARTIAL_LOCKED`) with siblings preserved; re-run at `a51475f`. |
-| macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `a51475f`. |
-| CI matrix (Windows/macOS/Linux) | **Verified** | Run **48878797674** at `a51475f`: all five jobs green (Windows, macOS, Linux, host-doctor, docs). |
+| Windows locked-file upgrade | **Verified** | `test_v25_install_matrix.py` holds a real open handle and asserts exit 3 (`PARTIAL_LOCKED`) with siblings preserved; part of the suite re-run at `66c2e70`. |
+| macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `66c2e70`. |
+| CI matrix (Windows/macOS/Linux) | **Verified** | Run **48940243523** at `66c2e70`: all five jobs green (Windows, macOS, Linux, host-doctor, docs). |
 
 ## How to reproduce the tested rows
 
