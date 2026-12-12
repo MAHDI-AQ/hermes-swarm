@@ -266,6 +266,20 @@ def _open_scope_impl(
                         tuple(params_sc),
                     ),
                 )
+    # Wave 1.4: probe the repo toolchain once, here, and persist the manifest on the scope row.
+    # It runs AFTER the domain-pack manifest merge above so ``_oracles`` only adds its
+    # ``toolchain`` key, and it is deliberately bounded/fail-open: the helper is TTL-cached
+    # (fresh entries are one row read and never re-probe) and capped at 200 ms internally.
+    # Packet compilation never probes; it only renders the cached commands.
+    if actual_sid:
+        with contextlib.suppress(Exception):
+            oracle_fn = getattr(_t._bus, "scope_oracle_manifest", None)
+            if callable(oracle_fn):
+                oracle_fn(
+                    conn,
+                    actual_sid,
+                    project_root=_t._scope_project_root(conn, actual_sid) or str(inferred_root or "").strip(),
+                )
     actual_root = str((scope or {}).get("root_swarm_id") or (scope or {}).get("scope_id") or root_swarm_id)
     _t._driver.remember_scope_owner(actual_root)
     if ctx is not None:

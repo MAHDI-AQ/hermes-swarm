@@ -1,0 +1,380 @@
+"""200 ms toolchain preflight: what can actually run in this repo, right now.
+
+Probing is stat/``which``/``find_spec`` only — never a subprocess and never a
+test-collection run — so the sweep fits inside the 200 ms budget the plan sets.
+Two things keep it cheap: a toolchain is probed only when the project's own
+marker files imply it (``Cargo.toml`` before ``cargo``, ``tsconfig.json`` before
+``tsc``), and browsers are looked up at their fixed install locations before any
+PATH walk (a Windows PATH with dozens of entries costs ~6 ms per miss).
+
+A hard monotonic deadline is checked before every probe: once the cap is spent
+the remaining probes are named in ``skipped_probes`` and ``capped`` is true, so a
+caller can tell a partial sweep from a complete one instead of reading a missing
+runner as an unavailable one.
+
+The result is pure data (no DB, no logging); ``_bus.verification`` persists it in
+``scopes.oracle_manifest_json`` and renders the commands into work packets.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+#: Hard cap for one sweep. Callers may lower it (tests) but should not raise it.
+CAP_S = 0.2
+
+#: Manifest older than this is re-probed on next touch.
+TTL_S = 900.0
+
+SCHEMA = 1
+
+#: Binaries probed unconditionally: cheap and useful in every repo.
+_ALWAYS_BINARIES: tuple[str, ...] = ("git", "node")
+
+#: Browser executables looked up on PATH, in preference order (after the fixed
+#: install locations, which are far cheaper than a PATH walk).
+BROWSER_NAMES: tuple[str, ...] = (
+    "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome", "msedge",
+)
+
+#: Fixed install locations for browsers that never land on PATH.
+_BROWSER_PATHS: tuple[str, ...] = (
+    r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe",
+    r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe",
+    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+    r"%PROGRAMFILES%\Microsoft\Edge\Application\msedge.exe",
+    r"%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+)
+
+_PYTEST_CONFIG_FILES: tuple[str, ...] = ("pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "conftest.py")
+
+_TEST_RUNNER_ORDER: tuple[str, ...] = ("pytest", "npm_test", "vitest", "jest", "cargo", "go")
+_OTHER_RUNNER_ORDER: tuple[str, ...] = ("tsc", "ruff", "playwright")
+
+
+def _which(name: str) -> str:
+    try:
+        return str(shutil.which(name) or "")
+    except Exception:
+        return ""
+
+
+def _module_available(name: str) -> bool:
+    """True when the *running* interpreter can import ``name`` (no import cost)."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
+
+
+def _norm_root(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(Path(text).expanduser().resolve())
+    except Exception:
+        return text
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _bin_dir(root: Path, name: str) -> str:
+    """Path to a locally installed npm binary (``node_modules/.bin/<name>``)."""
+    for cand in (root / "node_modules" / ".bin" / name, root / "node_modules" / ".bin" / f"{name}.cmd"):
+        try:
+            if cand.is_file():
+                return str(cand)
+        except Exception:
+            continue
+    return ""
+
+
+def _expand(path: str) -> str:
+    return os.path.expandvars(os.path.expanduser(path))
+
+
+def _find_browser(skipped: list[str], due: Callable[[], bool], which: Callable[[str], str]) -> dict[str, str]:
+    for raw in _BROWSER_PATHS:
+        if not due():
+            skipped.append("browser:install_paths")
+            return {}
+        try:
+            cand = Path(_expand(raw))
+            if cand.is_file():
+                return {"name": cand.stem.lower(), "path": str(cand), "source": "install"}
+        except Exception:
+            continue
+    for name in BROWSER_NAMES:
+        if not due():
+            skipped.append(f"browser:{name}")
+            continue
+        found = which(name)
+        if found:
+            return {"name": name, "path": found, "source": "PATH"}
+    return {}
+
+
+def run_preflight(
+    project_root: str = "",
+    *,
+    cap_s: float = CAP_S,
+    extra_binaries: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Probe ``project_root`` for runners/binaries under a hard ``cap_s`` deadline.
+
+    Returns a JSON-serialisable manifest. Never raises.
+    """
+    started = time.monotonic()
+    try:
+        cap = max(0.0, float(CAP_S if cap_s is None else cap_s))
+    except Exception:
+        cap = CAP_S
+    deadline = started + cap
+    root_text = _norm_root(project_root)
+    root = Path(root_text) if root_text else Path(os.getcwd())
+    skipped: list[str] = []
+    notes: list[str] = []
+    binaries: dict[str, str] = {}
+    runners: dict[str, dict[str, Any]] = {}
+
+    cache: dict[str, str] = {}
+
+    def due() -> bool:
+        return time.monotonic() <= deadline
+
+    def which(name: str) -> str:
+        if name not in cache:
+            cache[name] = _which(name)
+        return cache[name]
+
+    def stat_name(name: str) -> bool:
+        if not due():
+            skipped.append(f"stat:{name}")
+            return False
+        try:
+            return (root / name).exists()
+        except Exception:
+            return False
+
+    # -- python -----------------------------------------------------------
+    py_exe = str(sys.executable or "")
+    if py_exe and Path(py_exe).exists():
+        binaries["python"] = py_exe
+    else:
+        fallback = which("python3") or which("python")
+        if fallback:
+            binaries["python"] = fallback
+
+    # -- always-needed binaries -------------------------------------------
+    for name in (*_ALWAYS_BINARIES, *extra_binaries):
+        if not due():
+            skipped.append(f"which:{name}")
+            continue
+        found = which(name)
+        if found:
+            binaries[name] = found
+    if due():
+        found = which("npm")
+        if found:
+            binaries["npm"] = found
+    else:
+        skipped.append("which:npm")
+
+    # -- project markers (one stat each, in priority order) ---------------
+    py_cfg: list[str] = [name for name in _PYTEST_CONFIG_FILES if stat_name(name)]
+    has_pkg = stat_name("package.json")
+    has_tsconfig = stat_name("tsconfig.json")
+    has_cargo = stat_name("Cargo.toml")
+    has_go = stat_name("go.mod")
+    pw_cfg = [name for name in ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs") if stat_name(name)]
+
+    # -- python test runner -----------------------------------------------
+    pytest_mod = _module_available("pytest")
+    pytest_bin = "" if pytest_mod else which("pytest")
+    if pytest_bin:
+        binaries["pytest"] = pytest_bin
+    if pytest_mod or pytest_bin:
+        runners["pytest"] = {
+            "available": True,
+            "command": "python -m pytest -q",
+            "source": "module:pytest" if pytest_mod else "binary:pytest",
+            "configured": bool(py_cfg),
+        }
+    elif py_cfg:
+        runners["pytest"] = {
+            "available": False,
+            "command": "python -m pytest -q",
+            "source": f"config:{py_cfg[0]}",
+            "configured": True,
+            "detail": "pytest config found but the pytest module/binary is not importable here",
+        }
+
+    # -- node ecosystem ---------------------------------------------------
+    pkg: dict[str, Any] = {}
+    if has_pkg and due():
+        pkg = _read_json(root / "package.json")
+    elif has_pkg:
+        skipped.append("read:package.json")
+    scripts_raw = pkg.get("scripts")
+    dev_raw = pkg.get("devDependencies")
+    deps_raw = pkg.get("dependencies")
+    scripts: dict[str, Any] = scripts_raw if isinstance(scripts_raw, dict) else {}
+    dev: dict[str, Any] = dev_raw if isinstance(dev_raw, dict) else {}
+    deps: dict[str, Any] = deps_raw if isinstance(deps_raw, dict) else {}
+    all_deps: dict[str, Any] = {**deps, **dev}
+    node_ok = bool(binaries.get("node") or binaries.get("npm"))
+
+    test_script = str(scripts.get("test") or "").strip()
+    if test_script and "no test specified" not in test_script.lower() and node_ok:
+        runners["npm_test"] = {"available": True, "command": "npm test --silent", "source": "package.json:scripts.test"}
+
+    for name, cmd in (("vitest", "npx vitest run"), ("jest", "npx jest --ci")):
+        local_bin = _bin_dir(root, name) if due() else ""
+        if (local_bin or name in all_deps) and node_ok:
+            runners[name] = {
+                "available": True,
+                "command": cmd,
+                "source": f"binary:{local_bin}" if local_bin else f"package.json:{name}",
+            }
+
+    if has_tsconfig and node_ok:
+        local_tsc = _bin_dir(root, "tsc") if due() else ""
+        tsc_bin = local_tsc or (which("tsc") if due() else "")
+        if tsc_bin:
+            binaries.setdefault("tsc", tsc_bin)
+            runners["tsc"] = {"available": True, "command": "npx tsc --noEmit", "source": f"binary:{tsc_bin}"}
+
+    if pw_cfg or "playwright" in all_deps or "playwright-core" in all_deps:
+        local_pw = _bin_dir(root, "playwright") if due() else ""
+        if (local_pw or pw_cfg or "playwright" in all_deps) and node_ok:
+            runners["playwright"] = {
+                "available": True,
+                "command": "npx playwright test",
+                "source": f"config:{pw_cfg[0]}" if pw_cfg else "package.json:playwright",
+            }
+
+    # -- rust / go --------------------------------------------------------
+    if has_cargo and due():
+        cargo_bin = which("cargo")
+        if cargo_bin:
+            binaries["cargo"] = cargo_bin
+            runners["cargo"] = {"available": True, "command": "cargo test --quiet", "source": "Cargo.toml"}
+    if has_go and due():
+        go_bin = which("go")
+        if go_bin:
+            binaries["go"] = go_bin
+            runners["go"] = {"available": True, "command": "go test ./...", "source": "go.mod"}
+
+    # -- ruff -------------------------------------------------------------
+    if py_cfg or has_pkg:
+        ruff_bin = which("ruff") if due() else ""
+        if not ruff_bin and _module_available("ruff"):
+            ruff_bin = str(binaries.get("python") or "ruff")
+        if ruff_bin:
+            binaries["ruff"] = ruff_bin
+            runners["ruff"] = {"available": True, "command": "ruff check .", "source": "binary:ruff"}
+
+    browser = _find_browser(skipped, due, which)
+
+    # -- ordered command list ---------------------------------------------
+    details: list[dict[str, str]] = []
+    for name in (*_TEST_RUNNER_ORDER, *_OTHER_RUNNER_ORDER):
+        entry = runners.get(name) or {}
+        if entry.get("available") and entry.get("command"):
+            details.append({"name": name, "command": str(entry["command"]), "source": str(entry.get("source") or "")})
+    test_names = set(_TEST_RUNNER_ORDER)
+    has_suite = any(runners.get(n, {}).get("available") for n in test_names)
+    if not due():
+        notes.append("preflight cap reached; some probes were skipped")
+    if not details:
+        notes.append("no repo runner detected under the cap")
+
+    elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+    return {
+        "schema": SCHEMA,
+        "checked_ts": round(time.time(), 3),
+        "elapsed_ms": elapsed_ms,
+        "cap_ms": int(round(cap * 1000)),
+        "capped": bool(skipped),
+        "skipped_probes": skipped,
+        "project_root": root_text or str(root),
+        "has_git": (root / ".git").exists(),
+        "has_test_suite": bool(has_suite),
+        "node": bool(node_ok),
+        "python": binaries.get("python", ""),
+        "runners": runners,
+        "binaries": binaries,
+        "browser": browser,
+        "commands": [d["command"] for d in details],
+        "command_details": details,
+        "notes": notes,
+    }
+
+
+def commands(manifest: Any) -> list[str]:
+    """Exact runnable commands from a manifest (or a manifest's ``toolchain`` entry)."""
+    entry = manifest
+    if isinstance(entry, dict) and isinstance(entry.get("toolchain"), dict):
+        entry = entry["toolchain"]
+    if not isinstance(entry, dict):
+        return []
+    raw = entry.get("commands")
+    out: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            cmd = item.get("command") if isinstance(item, dict) else item
+            text = str(cmd or "").strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
+def render_lines(manifest: Any, *, limit: int = 8, heading: str = "Available checks (200 ms preflight)") -> list[str]:
+    """Prompt lines listing the exact commands a worker/verifier may run."""
+    cmds = commands(manifest)[: max(0, int(limit))]
+    if not cmds:
+        return []
+    return [f"{heading}:"] + [f"- {c}" for c in cmds]
+
+
+def manifest_fresh(entry: Any, project_root: str = "", *, ttl_s: float = TTL_S, now: float | None = None) -> bool:
+    """True when ``entry`` was probed for the same root and is younger than ``ttl_s``."""
+    if not isinstance(entry, dict) or not entry.get("schema"):
+        return False
+    try:
+        age = float(now if now is not None else time.time()) - float(entry.get("checked_ts") or 0.0)
+    except Exception:
+        return False
+    # ``checked_ts`` is rounded to milliseconds and can sit a fraction of a
+    # millisecond in the future; only a real clock jump invalidates freshness.
+    if age < -5.0 or age > max(1.0, float(ttl_s)):
+        return False
+    want = _norm_root(project_root)
+    if not want:
+        return True
+    got = _norm_root(entry.get("project_root") or "")
+    if not got:
+        return True
+    try:
+        return os.path.normcase(got) == os.path.normcase(want)
+    except Exception:
+        return got == want

@@ -1,7 +1,7 @@
 """Swarm bus submodule: claims."""
 from __future__ import annotations
 
-import fnmatch, math, os, re, sqlite3, threading, time, unicodedata
+import contextlib, fnmatch, math, os, re, sqlite3, threading, time, unicodedata
 from collections import OrderedDict
 from typing import Any
 
@@ -259,6 +259,33 @@ def _paths_overlap(a: str, b: str, *, case_insensitive: bool | None = None) -> b
         return True
     return False
 
+def _publish_claim_release(scope_id: str, item: str, holder_session: str = "", reason: str = "release") -> None:
+    """Announce a released/expired lease on ``EVENT_HUB`` (in-memory; safe inside a write txn).
+
+    Wave 1.3 wakes parked claim waiters from this event instead of from a poll. The publish
+    only enqueues to in-memory subscribers, so calling it from inside ``_run_immediate``
+    never blocks the releasing transaction on a waiter's connection.
+    """
+    hub = getattr(_b, "EVENT_HUB", None)
+    publish = getattr(hub, "publish", None)
+    if not callable(publish) or not scope_id or not item:
+        return
+    event_type = "claim.expired" if str(reason) == "expire" else "claim.released"
+    try:
+        publish(
+            event_type,
+            root_swarm_id=str(scope_id),
+            scope_id=str(scope_id),
+            payload={
+                "item": str(item),
+                "holder_session": str(holder_session or ""),
+                "reason": str(reason or "release"),
+            },
+        )
+    except Exception:  # a hub failure must never fail a release
+        pass
+
+
 def _log_claim_history(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -299,6 +326,11 @@ def _log_claim_history(
         )
     except sqlite3.OperationalError:
         pass
+    # Wave 1.3: every release/expiry is the one moment a parked waiter can be served.
+    # Publishing here (in-memory, non-blocking) covers every release path -- explicit
+    # release, bulk release, roster park and the TTL sweep -- from a single choke point.
+    if str(action) in ("release", "expire"):
+        _publish_claim_release(scope_id, str(item), str(holder_session or ""), str(action))
 
 def claim_history_list(
     conn: sqlite3.Connection,
@@ -1349,8 +1381,509 @@ def open_claims(conn: sqlite3.Connection, scope_id: str, *, sweep: bool = False)
     if sweep:
         try:
             _b._run_immediate(conn, lambda: _sweep_expired_claims(conn, scope_id, now))
-        except sqlite3.OperationalError as exc:
-            _log.debug("open_claims sweep skipped: %s", exc)
+        except sqlite3.OperationalError:
+            pass
     rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' ORDER BY ts ASC", (scope_id, ref)).fetchall()
     labels = {m["child_session"]: (m.get("role_name") or m["child_session"][-8:]) for m in _b.roster_list(conn, scope_id)}
     return [{"item": r["item"], "holder": r["holder_session"], "holder_session": r["holder_session"], "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - ref))} for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# v25.1 Wave 1.3 -- event-driven claim wait queue
+#
+# A shared-repo worker that needs a path another lane holds live does not have to
+# burn a turn retrying or write into a lost update.  It records a ``claim_waiters``
+# row, ends its turn parked, and waits for ``claim.released`` on EVENT_HUB.  The
+# dispatcher in ``_runner/wake_steer.py`` acquires the lease for the waiter the
+# instant the holder releases and wakes it -- no idle SQLite polling anywhere.
+#
+# Every terminal transition is typed so a waiter can never hang:
+#   fulfilled / claim_released      -- acquired, worker woken
+#   expired   / wait_timeout        -- outlived its deadline while still held
+#   cancelled / wait_cancelled      -- caller or coordinator withdrew the wait
+#   cancelled / waiter_gone         -- the waiting member retired/was replaced
+#   cancelled / scope_closed        -- the swarm closed underneath it
+# --------------------------------------------------------------------------- #
+CLAIM_WAIT_DEFAULT_TIMEOUT_S = 300
+CLAIM_WAIT_MAX_TIMEOUT_S = 1800
+CLAIM_WAIT_MIN_TIMEOUT_S = 5
+CLAIM_WAIT_RETENTION_S = 600.0
+CLAIM_WAIT_EVENTS = ("claim.released", "claim.expired")
+
+_CLAIM_WAIT_DDL: tuple[str, ...] = (
+    "CREATE TABLE IF NOT EXISTS claim_waiters ("
+    " wait_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " scope_id TEXT NOT NULL,"
+    " waiter_session TEXT NOT NULL,"
+    " item TEXT NOT NULL,"
+    " holder_session TEXT NOT NULL DEFAULT '',"
+    " conflict_item TEXT NOT NULL DEFAULT '',"
+    " state TEXT NOT NULL DEFAULT 'waiting',"
+    " reason TEXT NOT NULL DEFAULT '',"
+    " step_id INTEGER NOT NULL DEFAULT 0,"
+    " lease_gen INTEGER NOT NULL DEFAULT 0,"
+    " created_ts REAL NOT NULL,"
+    " refreshed_ts REAL NOT NULL,"
+    " deadline_ts REAL NOT NULL,"
+    " meta_json TEXT NOT NULL DEFAULT '{}',"
+    " UNIQUE(scope_id, waiter_session, item))",
+    "CREATE INDEX IF NOT EXISTS idx_claim_waiters_scope ON claim_waiters(scope_id, state, deadline_ts)",
+    "CREATE INDEX IF NOT EXISTS idx_claim_waiters_session ON claim_waiters(scope_id, waiter_session, state)",
+)
+
+
+def _claim_wait_ensure(conn: sqlite3.Connection) -> bool:
+    """Create the additive ``claim_waiters`` table/indexes in place (idempotent).
+
+    The table is additive to ``SCHEMA_VERSION`` 8, so it is created lazily from the
+    owning module instead of rewriting the shared schema bootstrap. A read-only or
+    legacy connection simply reports the queue as unavailable rather than raising.
+    """
+    try:
+        for stmt in _CLAIM_WAIT_DDL:
+            conn.execute(stmt)
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def _claim_wait_norm(item: str, project_root: str = "") -> str:
+    """Normalize a waited item to the POSIX form waiters are stored and reported in."""
+    raw = str(item or "").strip()
+    if not raw:
+        return ""
+    norm = ""
+    if project_root:
+        try:
+            norm = claim_normalize_path(raw, project_root)
+        except (OSError, ValueError):
+            norm = ""
+    if not norm:
+        norm = _b.normalize_claim_item(raw)
+    return str(norm or "").replace("\\", "/")
+
+
+def _claim_wait_timeout(timeout_s: Any) -> int:
+    try:
+        val = int(timeout_s)
+    except (TypeError, ValueError):
+        val = CLAIM_WAIT_DEFAULT_TIMEOUT_S
+    return max(CLAIM_WAIT_MIN_TIMEOUT_S, min(val, CLAIM_WAIT_MAX_TIMEOUT_S))
+
+
+def _claim_wait_row(row: Any) -> dict[str, Any]:
+    rec = dict(row)
+    rec["meta"] = _b._parse_meta(rec.get("meta_json"))
+    rec["wait_id"] = int(rec.get("wait_id") or 0)
+    rec["step_id"] = int(rec.get("step_id") or 0)
+    rec["lease_gen"] = int(rec.get("lease_gen") or 0)
+    rec["deadline_ts"] = float(rec.get("deadline_ts") or 0.0)
+    return rec
+
+
+def _claim_wait_terminal(
+    conn: sqlite3.Connection,
+    wait_id: int,
+    state: str,
+    reason: str,
+    *,
+    now: float,
+    holder_session: str = "",
+) -> None:
+    sets = ["state=?", "reason=?", "refreshed_ts=?"]
+    args: list[Any] = [str(state), str(reason), float(now)]
+    if holder_session:
+        sets.append("holder_session=?")
+        args.append(str(holder_session))
+    args.append(int(wait_id))
+    with contextlib.suppress(sqlite3.OperationalError):
+        conn.execute(f"UPDATE claim_waiters SET {', '.join(sets)} WHERE wait_id=?", tuple(args))
+
+
+def _claim_wait_step_settled(conn: sqlite3.Connection, scope_id: str, step_id: int) -> bool:
+    """True when the waiter's own step already reached a terminal state (nothing to wake)."""
+    if not (scope_id and int(step_id or 0) > 0):
+        return False
+    with contextlib.suppress(Exception):
+        step = _b.step_get(conn, scope_id, int(step_id))
+        if step is not None:
+            return str(step.get("status") or "").strip().lower() in ("done", "skipped", "failed", "cancelled")
+    return False
+
+
+def claim_wait_register(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    waiter_session: str,
+    items: list[str] | tuple[str, ...],
+    *,
+    holder_session: str = "",
+    conflicts: list[dict[str, Any]] | None = None,
+    step_id: int = 0,
+    timeout_s: Any = CLAIM_WAIT_DEFAULT_TIMEOUT_S,
+    project_root: str = "",
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record (or refresh) a parked waiter for each conflicting item.
+
+    Duplicate waiters are idempotent: the UNIQUE key collapses a re-registration onto
+    the existing row, extending -- never shortening -- its deadline, so a retried claim
+    cannot spawn a second waiter for the same path.
+    """
+    out: dict[str, Any] = {
+        "ok": True,
+        "waiting": False,
+        "wait_ids": [],
+        "items": [],
+        "holder_session": str(holder_session or ""),
+        "timeout_s": _claim_wait_timeout(timeout_s),
+        "deadline_ts": 0.0,
+        "duplicates": 0,
+        "reason": "",
+    }
+    waiter = str(waiter_session or "").strip()
+    norm_items = list(dict.fromkeys(p for p in (_claim_wait_norm(i, project_root) for i in (items or [])) if p))
+    if not (scope_id and waiter and norm_items):
+        out["ok"] = False
+        out["reason"] = "invalid_wait"
+        return out
+    ttl_s = int(out["timeout_s"])
+    by_item: dict[str, dict[str, Any]] = {}
+    for c in conflicts or []:
+        if not isinstance(c, dict):
+            continue
+        key = _claim_wait_norm(str(c.get("requested") or c.get("item") or ""), project_root)
+        if key:
+            by_item[key] = c
+    meta_payload = dict(meta or {})
+    if project_root:
+        meta_payload.setdefault("project_root", str(project_root))
+
+    def _op() -> dict[str, Any]:
+        if not _claim_wait_ensure(conn):
+            return {"ok": False, "reason": "wait_table_unavailable"}
+        now = float(_b._now())
+        deadline = now + ttl_s
+        wait_ids: list[int] = []
+        duplicates = 0
+        for norm in norm_items:
+            c = by_item.get(norm) or {}
+            holder = str(c.get("holder_session") or c.get("holder") or holder_session or "")
+            conflict_item = str(c.get("item") or norm)
+            gen = int(c.get("lease_gen") or 0)
+            prev = None
+            with contextlib.suppress(sqlite3.OperationalError):
+                prev = conn.execute(
+                    "SELECT wait_id, state FROM claim_waiters WHERE scope_id=? AND waiter_session=? AND item=?",
+                    (scope_id, waiter, norm),
+                ).fetchone()
+            conn.execute(
+                "INSERT INTO claim_waiters(scope_id, waiter_session, item, holder_session, conflict_item,"
+                " state, reason, step_id, lease_gen, created_ts, refreshed_ts, deadline_ts, meta_json)"
+                " VALUES(?, ?, ?, ?, ?, 'waiting', '', ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(scope_id, waiter_session, item) DO UPDATE SET"
+                " holder_session=excluded.holder_session, conflict_item=excluded.conflict_item,"
+                " state='waiting', reason='', step_id=excluded.step_id, lease_gen=excluded.lease_gen,"
+                " refreshed_ts=excluded.refreshed_ts,"
+                " deadline_ts=MAX(claim_waiters.deadline_ts, excluded.deadline_ts),"
+                " meta_json=excluded.meta_json",
+                (
+                    scope_id, waiter, norm, holder, conflict_item,
+                    int(step_id or 0), gen, now, now, deadline,
+                    _b._to_json(meta_payload, "{}"),
+                ),
+            )
+            if prev is not None and str(prev["state"]) == "waiting":
+                duplicates += 1
+            row = conn.execute(
+                "SELECT wait_id, deadline_ts FROM claim_waiters WHERE scope_id=? AND waiter_session=? AND item=?",
+                (scope_id, waiter, norm),
+            ).fetchone()
+            if row is not None:
+                wait_ids.append(int(row["wait_id"]))
+                deadline = max(deadline, float(row["deadline_ts"] or deadline))
+        return {"ok": True, "wait_ids": wait_ids, "duplicates": duplicates, "deadline_ts": deadline}
+
+    try:
+        res = _b._run_immediate(conn, _op)
+    except sqlite3.OperationalError:
+        res = {"ok": False, "reason": "bus_busy"}
+    if not res.get("ok"):
+        out["ok"] = False
+        out["reason"] = str(res.get("reason") or "wait_register_failed")
+        return out
+    out["waiting"] = True
+    out["wait_ids"] = list(res.get("wait_ids") or [])
+    out["items"] = norm_items
+    out["duplicates"] = int(res.get("duplicates") or 0)
+    out["deadline_ts"] = float(res.get("deadline_ts") or 0.0)
+    return out
+
+
+def claim_wait_cancel(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    waiter_session: str = "",
+    *,
+    items: list[str] | tuple[str, ...] | None = None,
+    step_id: int = 0,
+    reason: str = "wait_cancelled",
+    project_root: str = "",
+) -> int:
+    """Withdraw a waiter (optionally only for some items/one step); returns the count."""
+    if not scope_id or not (waiter_session or items or step_id):
+        return 0
+    norm_items = list(dict.fromkeys(p for p in (_claim_wait_norm(i, project_root) for i in (items or [])) if p))
+
+    def _op() -> int:
+        if not _claim_wait_ensure(conn):
+            return 0
+        now = float(_b._now())
+        clauses = ["scope_id=?", "state='waiting'"]
+        params: list[Any] = [scope_id]
+        if waiter_session:
+            clauses.append("waiter_session=?")
+            params.append(str(waiter_session))
+        if step_id:
+            clauses.append("step_id=?")
+            params.append(int(step_id))
+        if norm_items:
+            clauses.append(f"item IN ({','.join('?' * len(norm_items))})")
+            params.extend(norm_items)
+        rows = conn.execute(
+            f"SELECT wait_id FROM claim_waiters WHERE {' AND '.join(clauses)}", tuple(params)
+        ).fetchall()
+        for r in rows:
+            _claim_wait_terminal(conn, int(r["wait_id"]), "cancelled", reason, now=now)
+        return len(rows)
+
+    try:
+        return int(_b._run_immediate(conn, _op))
+    except sqlite3.OperationalError:
+        return 0
+
+
+def claim_wait_sweep(
+    conn: sqlite3.Connection,
+    scope_id: str | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Expire/withdraw waiters that can no longer be served; return the terminal rows.
+
+    A waiter that outlives its deadline while the path is still held is expired with
+    ``wait_timeout`` -- a typed outcome the parked worker is woken with, never a hang.
+    Waiters whose swarm closed or whose member retired are withdrawn for the same reason.
+    """
+    ts = float(_b._now() if now is None else now)
+
+    def _op() -> list[dict[str, Any]]:
+        if not _claim_wait_ensure(conn):
+            return []
+        where = "state='waiting'" if not scope_id else "scope_id=? AND state='waiting'"
+        params: tuple[Any, ...] = () if not scope_id else (scope_id,)
+        rows = conn.execute(f"SELECT * FROM claim_waiters WHERE {where} ORDER BY wait_id ASC", params).fetchall()
+        if not rows:
+            return []
+        scopes_seen: dict[str, str] = {}
+        members_seen: dict[tuple[str, str], Any] = {}
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rec = _claim_wait_row(r)
+            sid = str(rec["scope_id"])
+            waiter = str(rec["waiter_session"])
+            if sid not in scopes_seen:
+                sc = _b.scope_get(conn, sid) or {}
+                scopes_seen[sid] = "closed" if (sc.get("state") != "open" or sc.get("closed_ts")) else "open"
+            state = "expired"
+            reason = "wait_timeout"
+            if scopes_seen[sid] == "closed":
+                state, reason = "cancelled", "scope_closed"
+            elif _claim_wait_step_settled(conn, sid, int(rec["step_id"] or 0)):
+                state, reason = "cancelled", "step_settled"
+            elif not waiter.startswith("step:"):
+                key = (sid, waiter)
+                if key not in members_seen:
+                    members_seen[key] = _b.member_row(conn, sid, waiter)
+                mrow = members_seen[key]
+                if mrow is not None and str(mrow.get("state") or "") == "retired":
+                    state, reason = "cancelled", "waiter_gone"
+            if state == "expired" and float(rec["deadline_ts"]) > ts:
+                continue
+            _claim_wait_terminal(conn, int(rec["wait_id"]), state, reason, now=ts)
+            rec["state"] = state
+            rec["reason"] = reason
+            out.append(rec)
+        _claim_wait_prune_locked(conn, ts)
+        return out
+
+    try:
+        return list(_b._run_immediate(conn, _op))
+    except sqlite3.OperationalError:
+        return []
+
+
+def _claim_wait_prune_locked(conn: sqlite3.Connection, now: float) -> int:
+    """Drop terminal waiter rows past their retention window (caller holds the write txn)."""
+    cutoff = float(now) - CLAIM_WAIT_RETENTION_S
+    try:
+        return int(
+            conn.execute(
+                "DELETE FROM claim_waiters WHERE state!='waiting' AND refreshed_ts<?", (cutoff,)
+            ).rowcount
+            or 0
+        )
+    except sqlite3.OperationalError:
+        return 0
+
+
+def claim_wait_prune(conn: sqlite3.Connection, now: float | None = None) -> int:
+    """Public prune of settled waiter rows (terminal rows kept briefly for audit)."""
+    ts = float(_b._now() if now is None else now)
+    try:
+        return int(_b._run_immediate(conn, lambda: _claim_wait_prune_locked(conn, ts)))
+    except sqlite3.OperationalError:
+        return 0
+
+
+def claim_wait_list(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    waiter_session: str = "",
+    state: str = "",
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Return waiter rows for scope_id (newest first), optionally filtered."""
+    if not scope_id:
+        return []
+    lim = max(1, min(int(limit or 100), 1000))
+    clauses = ["scope_id=?"]
+    params: list[Any] = [scope_id]
+    if waiter_session:
+        clauses.append("waiter_session=?")
+        params.append(str(waiter_session))
+    if state:
+        clauses.append("state=?")
+        params.append(str(state))
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM claim_waiters WHERE {' AND '.join(clauses)} ORDER BY wait_id DESC LIMIT ?",
+            (*params, lim),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [_claim_wait_row(r) for r in rows]
+
+
+def claim_wait_fulfil(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    waiter_session: str = "",
+    *,
+    ttl: int = DEFAULT_CLAIM_TTL,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Try to acquire every waited item for its waiter; mark rows fulfilled when served.
+
+    Idempotent and race-safe: ``claim_upsert`` re-checks live conflicts inside the same
+    write transaction, so two dispatchers (or a dispatcher racing a manual claim) can
+    never hand one lease to two holders.
+    """
+    out: dict[str, Any] = {"ok": True, "attempted": 0, "acquired": [], "blocked": [], "fulfilled": []}
+    if not scope_id:
+        return out
+
+    def _op() -> dict[str, Any]:
+        if not _claim_wait_ensure(conn):
+            return out
+        ts = float(_b._now() if now is None else now)
+        clauses = ["scope_id=?", "state='waiting'"]
+        params: list[Any] = [scope_id]
+        if waiter_session:
+            clauses.append("waiter_session=?")
+            params.append(str(waiter_session))
+        rows = conn.execute(
+            f"SELECT * FROM claim_waiters WHERE {' AND '.join(clauses)} ORDER BY wait_id ASC", tuple(params)
+        ).fetchall()
+        if not rows:
+            return out
+        by_waiter: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            rec = _claim_wait_row(r)
+            by_waiter.setdefault(str(rec["waiter_session"]), []).append(rec)
+        for waiter, wrecks in by_waiter.items():
+            acquired: list[str] = []
+            blocked: list[dict[str, Any]] = []
+            step_id = max((int(w["step_id"] or 0) for w in wrecks), default=0)
+            for rec in wrecks:
+                item = str(rec["item"])
+                out["attempted"] = int(out["attempted"]) + 1
+                if _claim_wait_step_settled(conn, scope_id, int(rec["step_id"] or 0)):
+                    _claim_wait_terminal(
+                        conn, int(rec["wait_id"]), "cancelled", "step_settled", now=ts
+                    )
+                    out["cancelled"] = int(out.get("cancelled") or 0) + 1
+                    continue
+                project_root = str((rec.get("meta") or {}).get("project_root") or "")
+                conflicts = claim_conflicts_prefix(conn, scope_id, waiter, [item])
+                if conflicts:
+                    c0 = conflicts[0]
+                    conn.execute(
+                        "UPDATE claim_waiters SET holder_session=?, conflict_item=?, lease_gen=?, refreshed_ts=?"
+                        " WHERE wait_id=?",
+                        (
+                            str(c0.get("holder_session") or ""),
+                            str(c0.get("item") or item),
+                            int(c0.get("lease_gen") or 0),
+                            ts,
+                            int(rec["wait_id"]),
+                        ),
+                    )
+                    blocked.append(
+                        {
+                            "item": item,
+                            "holder_session": str(c0.get("holder_session") or ""),
+                            "holder_label": str(c0.get("holder_label") or ""),
+                            "lease_gen": int(c0.get("lease_gen") or 0),
+                        }
+                    )
+                    continue
+                try:
+                    res = claim_upsert(conn, scope_id, item, waiter, ttl=ttl, project_root=project_root)
+                except (ValueError, sqlite3.OperationalError) as exc:
+                    blocked.append({"item": item, "error": str(exc)})
+                    continue
+                if res.get("ok", True):
+                    acquired.append(str(res.get("item") or item).replace("\\", "/"))
+                    _claim_wait_terminal(
+                        conn, int(rec["wait_id"]), "fulfilled", "claim_released", now=ts,
+                        holder_session=str(res.get("holder") or waiter),
+                    )
+                else:
+                    blocked.append(
+                        {
+                            "item": item,
+                            "holder_session": str(res.get("held_by") or res.get("holder_session") or ""),
+                            "lease_gen": int(res.get("lease_gen") or 0),
+                        }
+                    )
+            out["acquired"].extend(acquired)
+            out["blocked"].extend(blocked)
+            if acquired and not blocked:
+                out["fulfilled"].append(
+                    {
+                        "scope_id": scope_id,
+                        "waiter_session": waiter,
+                        "step_id": step_id,
+                        "items": acquired,
+                        "wait_ids": [int(w["wait_id"]) for w in wrecks],
+                    }
+                )
+        _claim_wait_prune_locked(conn, ts)
+        return out
+
+    try:
+        return _b._run_immediate(conn, _op)
+    except sqlite3.OperationalError:
+        out["ok"] = False
+        return out

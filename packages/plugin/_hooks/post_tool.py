@@ -19,6 +19,7 @@ from .facade import import_plugin_module as _import_plugin_module
 _ig = _import_plugin_module(__package__, "intent_guard")
 _policies = _import_plugin_module(__package__, "policies")
 _rs = _import_plugin_module(__package__, "runtime_state")
+_root_latch = _import_plugin_module(__package__, "_guard.root_latch")
 from .opt_in import _find_role_as_tool_name, _iter_wrapped_tool_calls, _parse_json_mapping, logger
 from .telemetry_budget import (
     _args_hash, _check_budget_and_record_span, _consec_err_clear_session, _consec_err_update,
@@ -90,23 +91,59 @@ def _post_escape_board_note(session_id: str, detail: Mapping[str, Any]) -> None:
 
 def _head_change_paths(root: str, head_before: str, head_after: str) -> list[str] | None:
     """Paths a HEAD move landed (relative to *root*), or None when it cannot be read."""
-    if not root or not head_before or not head_after or head_before == head_after:
-        return []
-    from .pre_tool import _hook_git_env
+    return _root_latch.head_change_paths(root, head_before, head_after)
 
-    cmd = ["git"]
-    if os.name == "nt":
-        cmd.extend(["-c", "core.longpaths=true"])
-    cmd.extend(["-C", root, "diff", "--name-only", "-z", head_before, head_after])
+
+def _swarm_claimed_rel_paths(session_id: str, root: str) -> set[str]:
+    """Relative project-root paths leased by *other* swarm holders in this session's scope."""
+    conn = None
+    must_close = False
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=8.0, check=False, env=_hook_git_env()
-        )
+        conn, must_close = _rs._open_hook_conn(session_id)
     except Exception:
-        return None
-    if proc.returncode != 0:
-        return None
-    return [p for p in str(proc.stdout or "").split("\x00") if p.strip()]
+        return set()
+    if conn is None:
+        return set()
+    try:
+        scope_id = _rs._resolve_scope_for_session(conn, session_id)
+        if not scope_id:
+            return set()
+        return _root_latch.swarm_claim_items(conn, scope_id)
+    except Exception as exc:
+        logger.debug("swarm claim lookup skipped: %s", exc)
+        return set()
+    finally:
+        with contextlib.suppress(Exception):
+            _rs._close_conn(conn, force_close=must_close)
+
+
+def _record_human_edits(session_id: str, root: str, rel_paths: list[str]) -> list[str]:
+    """Record externally edited project-root paths as implicit ``human:external`` claims.
+
+    This is the whole point of Wave 1.2: a file the human saved mid-run shows up in the cockpit
+    ``Claims`` slice as an edit of theirs, and never as a ``project_root_escape`` latch.
+    """
+    if not session_id or not root or not rel_paths:
+        return []
+    conn = None
+    must_close = False
+    try:
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is None:
+            return []
+        scope_id = _rs._resolve_scope_for_session(conn, session_id)
+        if not scope_id:
+            return []
+        claimed = _root_latch.record_human_claims(conn, scope_id, root, rel_paths)
+        if claimed:
+            logger.debug("hermes-swarm human co-edit claims: %s", claimed[:6])
+        return claimed
+    except Exception as exc:
+        logger.debug("human co-edit claim recording skipped: %s", exc)
+        return []
+    finally:
+        with contextlib.suppress(Exception):
+            _rs._close_conn(conn, force_close=must_close)
 
 
 # Test/build caches a runner legitimately leaves behind in the project root. They are ignored
@@ -119,14 +156,17 @@ _PROJECT_ROOT_EPHEMERAL_RE = re.compile(
 
 
 def _project_root_integrity_check(session_id: str, tool_call_id: str) -> None:
-    """Compare project_root HEAD + working-tree digest around a mutating tool call.
+    """Attribute what changed in project_root around a mutating tool call, causally.
 
     Called for a lane and for a worktree-less path-clamped caller (a docs-only coordinator).
 
     The static pre-tool guard cannot see every route into the project root (a repo alias, a
-    script the lane wrote, `python -c`). This assertion is the detection net: any change not
-    covered by the call's own claims latches ``project_root_escape`` for the session, which
-    pre_tool then uses to block further mutations until the lane escalates.
+    script the lane wrote, `python -c`). This assertion is the detection net -- but a diff of two
+    whole-directory snapshots is not evidence that *this lane* made the change: on a live repo it is
+    usually the human saving an editor. ``root_latch`` therefore separates the paths the lane is
+    causally responsible for (a HEAD move inside the call, or an overwrite of a git-tracked /
+    swarm-leased path outside its clamp) from external human edits, which are recorded as implicit
+    ``human:external`` claims instead of latching ``project_root_escape``.
     """
     from .pre_tool import (
         _note_project_root_escape,
@@ -146,30 +186,27 @@ def _project_root_integrity_check(session_id: str, tool_call_id: str) -> None:
     if not after.get("ok"):
         logger.debug("project_root integrity probe unavailable for %s: %s", root, after.get("error"))
         return
-    head_changed = str(before.get("head") or "") != str(after.get("head") or "")
-    before_paths = before.get("paths") or {}
-    after_paths = after.get("paths") or {}
-    changed: list[str] = [rel for rel, sig in after_paths.items() if before_paths.get(rel) != sig]
-    changed.extend(rel for rel in before_paths if rel not in after_paths)
     claims = [str(c) for c in (snap.get("claims") or [])]
-    offenders = [
-        rel
-        for rel in dict.fromkeys(changed)
-        if not _claim_covers(root, rel, claims) and not _PROJECT_ROOT_EPHEMERAL_RE.search(str(rel).replace("\\", "/"))
-    ]
-    # A worktree-less but path-clamped caller (e.g. a docs-only coordinator) has no lane branch:
-    # a commit of only its own claimed paths is its sanctioned landing, so attribute the HEAD
-    # move instead of latching on it. With a worktree, any root HEAD move is an escape.
-    head_offense = head_changed
-    head_paths: list[str] = []
-    if head_changed:
-        committed = _head_change_paths(root, str(before.get("head") or ""), str(after.get("head") or ""))
-        if committed is not None:
-            head_paths = [rel for rel in committed if not _claim_covers(root, rel, claims)]
-            if not str(snap.get("worktree_root") or "").strip():
-                head_offense = bool(head_paths)
-    offenders = list(dict.fromkeys([*offenders, *head_paths]))
-    if not head_offense and not offenders:
+    decision = _root_latch.classify_root_delta(
+        root=root,
+        before=before,
+        after=after,
+        covered=lambda rel: _claim_covers(root, rel, claims),
+        worktree_root=str(snap.get("worktree_root") or ""),
+        swarm_claimed=_swarm_claimed_rel_paths(session_id, root),
+        ephemeral=_PROJECT_ROOT_EPHEMERAL_RE,
+        head_paths_fn=lambda b, a: _head_change_paths(root, b, a),
+    )
+    human_paths = list(decision.get("human") or [])
+    if human_paths:
+        # Co-editing, not an escape: the human owns these paths. Recorded as an implicit claim so
+        # the board shows "edited by you" and integration can merge around them.
+        _record_human_edits(session_id, root, human_paths)
+        logger.debug("hermes-swarm human co-edit attributed: %s", human_paths[:6])
+
+    offenders = list(decision.get("offenders") or [])
+    head_changed = bool(decision.get("head_changed"))
+    if not decision.get("head_offense") and not offenders:
         return
     detail: dict[str, Any] = {
         "project_root": root,
@@ -178,6 +215,9 @@ def _project_root_integrity_check(session_id: str, tool_call_id: str) -> None:
         "head_after": str(after.get("head") or ""),
         "head_changed": head_changed,
         "paths": offenders[:8],
+        "attribution": {
+            p: (decision.get("attribution") or {}).get(p) for p in offenders[:8]
+        },
         "tool_call_id": str(tool_call_id or ""),
     }
     _note_project_root_escape(session_id, detail)

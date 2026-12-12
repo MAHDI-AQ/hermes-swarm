@@ -235,10 +235,31 @@ HIVE_TASK = {
             },
             "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisites for 'reparent'."},
             "reason": {"type": "string"},
-            "op": {"type": "string", "enum": ["renew", "release", "transfer", "history"]},
+            "op": {
+                "type": "string",
+                "enum": ["renew", "release", "transfer", "history", "wait_status", "wait_cancel"],
+                "description": (
+                    "Lease op: 'wait_status' lists this lane's parked claim waits; "
+                    "'wait_cancel' withdraws them (optional paths= filters by item)."
+                ),
+            },
             "all": {"type": "boolean", "description": "Release all leases on op='release'."},
             "to": {"type": "string"},
             "ttl_s": {"type": "integer", "minimum": 30},
+            "wait_on_conflict": {
+                "type": "boolean",
+                "description": (
+                    "On action='claim'/op='renew': park at zero token cost in a claim_waiter instead "
+                    "of failing with a conflict, then wake with the lease auto-acquired when the "
+                    "holder releases it (default true for 'claim', false for 'renew')."
+                ),
+            },
+            "wait_timeout_s": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 1800,
+                "description": "Deadline for a parked claim wait before it expires with a typed reason.",
+            },
             "summary": {"type": "string"},
             "files": {"type": "array", "items": {"type": "string"}},
             "edges": {"type": "array", "items": {"type": "object"}},

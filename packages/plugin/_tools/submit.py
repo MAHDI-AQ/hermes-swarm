@@ -971,6 +971,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         read_only=step_pkt.get("read_only"),
     )
     need_cmd = str(step.get("evidence_cmd") or "").strip()
+    auto_verified: dict[str, Any] | None = None
     if (
         status_norm == "done"
         and not step_is_coord
@@ -1041,12 +1042,71 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         ev_problems.append(f"evidence {cmd_s or '(check)'} ran on an older working tree")
                 if not ev_rows:
                     ev_problems.append("no passing verification run recorded for this attempt")
-                return _t._fail(
-                    f"Run verification checks ({step.get('evidence_cmd') or 'tests/checks'}) after your latest edits "
-                    "before calling hive_submit(outcome='done').",
-                    reason="; ".join(ev_problems)[:600],
-                    next="Re-run the verification command now (exit 0), then call hive_submit again.",
-                )
+                # Wave 1.4: instead of bouncing the worker with "run checks first", run the
+                # step's evidence_cmd (or the built-in by-extension oracle) inside this call.
+                # Exit 0 records tree-SHA-bound evidence and the submission completes; a
+                # non-zero exit returns a typed verification_failed with the stderr tail.
+                auto_res: dict[str, Any] | None = None
+                auto_fn = getattr(_t._bus, "run_step_evidence", None)
+                if callable(auto_fn) and args.get("auto_verify") is not False:
+                    with contextlib.suppress(Exception):
+                        auto_res = auto_fn(
+                            conn,
+                            scope_id,
+                            step,
+                            cwd=cwd,
+                            producer_session=producer,
+                            attempt=attempt_cur,
+                            tree_sha=tree_sha,
+                            files_changed=files_changed,
+                            root=_t._scope_project_root(conn, scope_id),
+                        )
+                if isinstance(auto_res, dict) and auto_res.get("ok"):
+                    submit_tree_sha = str(auto_res.get("tree_sha") or submit_tree_sha)
+                    auto_verified = {
+                        k: auto_res[k]
+                        for k in ("oracle_type", "command", "returncode", "artifact_id", "elapsed_ms", "degraded", "already")
+                        if auto_res.get(k) is not None
+                    }
+                elif isinstance(auto_res, dict) and auto_res.get("error_code") == "verification_failed":
+                    rc_auto = auto_res.get("returncode")
+                    detail = next((str(f) for f in (auto_res.get("failures") or []) if str(f).strip()), "")
+                    if auto_res.get("no_retry"):
+                        headline = "Automatic verification already failed on this exact tree; nothing was re-run"
+                    else:
+                        headline = "Automatic verification failed"
+                    msg = f"{headline} (exit {rc_auto})" + (f": {detail}" if detail else "")
+                    return _t._fail(
+                        msg[:1600],
+                        error_code="verification_failed",
+                        command=str(auto_res.get("command") or "")[:400],
+                        returncode=rc_auto,
+                        stderr_tail=str(auto_res.get("stderr_tail") or "")[:2000],
+                        failures=list(auto_res.get("failures") or [])[:8],
+                        oracle={
+                            "type": str(auto_res.get("oracle_type") or ""),
+                            "label": str(auto_res.get("oracle_label") or ""),
+                            "timed_out": bool(auto_res.get("timed_out")),
+                        },
+                        no_retry=bool(auto_res.get("no_retry")),
+                        scope_id=scope_id,
+                        step_id=step_id,
+                        retryable=False,
+                        next=(
+                            "The same working tree is not re-checked automatically: fix the reported defect "
+                            "(which changes the tree SHA), then call hive_submit(outcome='done') again."
+                            if auto_res.get("no_retry")
+                            else "Fix the reported defect, then call hive_submit(outcome='done') again — "
+                            "verification re-runs on the new tree."
+                        ),
+                    )
+                else:
+                    return _t._fail(
+                        f"Run verification checks ({step.get('evidence_cmd') or 'tests/checks'}) after your latest edits "
+                        "before calling hive_submit(outcome='done').",
+                        reason="; ".join(ev_problems)[:600],
+                        next="Re-run the verification command now (exit 0), then call hive_submit again.",
+                    )
 
     submit_kwargs: dict[str, Any] = {}
     if _t._BUS_CAPS.has(_t._bus.step_submit, "attempt_override"):
@@ -1206,6 +1266,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         status=final_status,
         **msg_fields,
         **({"note": coerced_pass_note} if coerced_pass_note else {}),
+        **({"auto_verified": auto_verified} if auto_verified else {}),
         **({"attachments": stored_atts} if stored_atts else {}),
         **({"handback_files": handback_files} if handback_files else {}),
         **({"merge_queue": merge_q_res} if merge_q_res else {}),

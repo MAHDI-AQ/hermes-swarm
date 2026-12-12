@@ -42,6 +42,30 @@ def _tail_cap(text: str, limit: int = _MAX_TEXT_CHARS) -> str:
     return text[-limit:]
 
 
+def _normalize_event_types(event_types: Any) -> frozenset[str] | None:
+    """Return a normalized event-type filter, or None for "all events".
+
+    Accepts a single type name or any iterable of them. An empty/invalid filter is
+    treated as "all events" so a bad filter can never silently starve a waiter.
+    """
+    if event_types is None:
+        return None
+    raw = [event_types] if isinstance(event_types, str) else list(event_types)
+    types = frozenset(_safe_event_type(str(t)) for t in raw if str(t or "").strip())
+    return types or None
+
+
+def _sync_sub_parts(entry: tuple[Any, ...]) -> tuple[str | None, Any, frozenset[str] | None]:
+    """Unpack a sync subscriber entry that predates (or postdates) the event-type filter.
+
+    ``wait_member`` inserts ``(root_filter, proxy)`` straight into ``_sync_subs``; the
+    typed form is ``(root_filter, event, types)``. Both shapes stay valid.
+    """
+    if len(entry) >= 3:
+        return entry[0], entry[1], entry[2]
+    return entry[0], entry[1], None
+
+
 def _bridge_priority(event_type: str) -> int:
     if event_type == "stream.clear" or event_type.startswith(_CRITICAL_EVENT_PREFIXES):
         return 0
@@ -166,7 +190,8 @@ class EventHub:
         self._root_owners: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._sess_owners: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._subs: dict[str, tuple[str | None, asyncio.Queue[dict[str, Any]], asyncio.AbstractEventLoop | None]] = {}
-        self._sync_subs: dict[str, tuple[str | None, threading.Event]] = {}
+        # Subscribers are ``(root_filter, event)`` or ``(root_filter, event, types)``.
+        self._sync_subs: dict[str, tuple[Any, ...]] = {}
         self._bridge_queue: list[dict[str, Any]] = []
         self._bridge_by_ckey: dict[tuple[str, ...], dict[str, Any]] = {}
         self._bridge_order_seq: int = 0
@@ -309,13 +334,24 @@ class EventHub:
         with self._lock:
             self._subs.pop(sub_id, None)
 
-    def subscribe_sync(self, root_swarm_id: str | None = None) -> tuple[str, threading.Event]:
-        """Register a thread-based wakeup Event for sync SSE waiters."""
+    def subscribe_sync(
+        self,
+        root_swarm_id: str | None = None,
+        *,
+        event_types: Any = None,
+    ) -> tuple[str, threading.Event]:
+        """Register a thread-based wakeup Event for sync SSE waiters.
+
+        ``event_types`` narrows the subscription to a set of event type names (e.g.
+        ``{"claim.released"}``), so an event-driven waiter is woken by the one event it
+        cares about instead of by every publish in the swarm.
+        """
         sub_id = uuid.uuid4().hex
         root_filter = str(root_swarm_id).strip() or None if root_swarm_id else None
         ev = threading.Event()
+        types = _normalize_event_types(event_types)
         with self._lock:
-            self._sync_subs[sub_id] = (root_filter, ev)
+            self._sync_subs[sub_id] = (root_filter, ev, types)
         return sub_id, ev
 
     def unsubscribe_sync(self, sub_id: str) -> None:
@@ -599,8 +635,9 @@ class EventHub:
             ]
             matching_sync = [
                 ev
-                for rf, ev in self._sync_subs.values()
-                if rf is None or (root_key and rf == root_key) or (scope_key and rf == scope_key)
+                for rf, ev, types in (_sync_sub_parts(v) for v in self._sync_subs.values())
+                if (types is None or safe_type in types)
+                and (rf is None or (root_key and rf == root_key) or (scope_key and rf == scope_key))
             ]
 
             if stale_stream_ev:
