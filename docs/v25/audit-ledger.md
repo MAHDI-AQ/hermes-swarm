@@ -19,11 +19,11 @@
 
 | Field | Value |
 |---|---|
-| Release | `25.0.0` (tag pending) |
+| Release | `25.0.0` — annotated tag `v25.0.0` at `d13d2d5` (`d13d2d50b4d99a5440451e220c12cfe44d7b11e3`); no GitHub Release published |
 | Audit candidate SHA | `3857258` (`38572584eb047febad36d4bc3cd1bf987fbe87dd`) on `v25-production-readiness` |
-| Fix candidate SHA | code `a51475f`, docs head `25d931e`, severity-floor fix `cf2d47e`; current head `66c2e70` (docs on top of that fix) |
-| CI evidence | `48940243523` at `66c2e70` — five jobs green (Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`; host-doctor; docs). Local Windows on the same tree: `1057 passed, 11 skipped` (`1068 collected`). Earlier runs `48878797674` (`a51475f`) and `48882721600` (`25d931e`) were green on the same five jobs and are superseded. |
-| Installed version | `25.0.0` (source tree) |
+| Fix candidate SHA | code `a51475f`, docs head `25d931e`, severity-floor fix `cf2d47e`; release head `d13d2d5` (tagged) |
+| CI evidence | `48961535052` at `d13d2d5` — five jobs green (Windows `1093 passed, 19 skipped`; macOS `1088 passed, 24 skipped`; Linux `1087 passed, 25 skipped`; host-doctor; docs). Earlier green run `48940243523` at `66c2e70` (Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`; local Windows `1057 passed, 11 skipped`, `1068 collected`), and `48878797674` (`a51475f`) / `48882721600` (`25d931e`) before it, are superseded. |
+| Installed version | `25.0.0` (from the tagged tree) |
 | Audit start | `2026-12-11` |
 | Audit owner | `@verifier` (cannot be the finder of a P0/P1) |
 | Evidence root | `docs/v25/findings/` — 13 per-domain packages (the release gate's input) plus 25 `reverify*.json` verification artifacts, of which the scorer skips 23 |
@@ -164,7 +164,17 @@ re-verified PASS; its residual is signature-based idempotency (edited summary/fi
 
 ## CI evidence
 
-**Current:** `66c2e70` is head on `v25-production-readiness`; GitHub Actions run [48940243523](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48940243523) is **green on all five jobs** — windows-latest (`1055 passed, 13 skipped`), macos-latest (`1050 passed, 18 skipped`), ubuntu-latest (`1049 passed, 19 skipped`), host-doctor, and docs consistency. Local Windows on the same tree: `1057 passed, 11 skipped` (`1068 collected`). The earlier runs [48878797674](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878797674) at `a51475f` (Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`) and [48882721600](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48882721600) at `25d931e` were green on the same five jobs but are superseded; their counts describe those SHAs.
+**Current:** `d13d2d5` is the tagged release commit (`v25.0.0`) on `v25-production-readiness`; GitHub
+Actions run [48961535052](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48961535052) is
+**green on all five jobs** — windows-latest (`1093 passed, 19 skipped`), macos-latest (`1088 passed,
+24 skipped`), ubuntu-latest (`1087 passed, 25 skipped`), host-doctor, and docs consistency. The
+previous green run [48940243523](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48940243523) at
+`66c2e70` recorded windows-latest `1055 passed, 13 skipped`, macos-latest `1050 passed, 18 skipped`,
+ubuntu-latest `1049 passed, 19 skipped`, with local Windows `1057 passed, 11 skipped` (`1068
+collected`). The earlier runs [48878797674](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48878797674)
+at `a51475f` (Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`) and
+[48882721600](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48882721600) at `25d931e` were
+green on the same five jobs but are superseded; their counts describe those SHAs.
 
 Earlier: `5e931e8` pushed to `v25-production-readiness`; run [48718007883](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/48718007883) was green on all three OSes (Python 3.11). Local proof: Windows 433 passed / 3 skipped; Linux 426 passed / 10 skipped; desktop SSR all checks passed.
 
@@ -177,8 +187,8 @@ CI fixes were real cross-platform defects, not only workflow ordering:
 - error redaction now includes temp roots (`/tmp`, `TMPDIR`, `TEMP`, `TMP`), not only Windows home paths.
 
 No CI run exists on the original audit candidate `3857258`: `marketplace.json` MKT-04 (P1) records that
-the workflow matrix was defined but never ran for that SHA. The current green run is `48940243523` at
-`66c2e70` (all five jobs); it is evidence for the fix candidate, not for `3857258`.
+the workflow matrix was defined but never ran for that SHA. The tag's run is `48961535052` at
+`d13d2d5` (all five jobs); it is evidence for the release commit, not for `3857258`.
 
 ## Signed exceptions (P1 only)
 
@@ -215,6 +225,7 @@ claims P0.
 | 2026-12-11 | `48f4883` | Reverify2: GIT-02 env/wrappers/POSIX hook PASS but `-c` shell aliases + script dispatch FAIL; governance 5/6 PASS with skip-payload residual; API 19/20 (405 remains); UX first-run path PASS but README stale + status needs_you mismatch; capacity/WAL/COLD PASS |
 | 2026-12-11 | `3857258` | UI/OS/MKT/OPS audited: 29 answers, 10 PASS / 18 FAIL / 1 UNVERIFIED. UI 4/7, OS 2/8, MKT 3/7, OPS 1/7. Coverage now 101/101; unresolved P0/P1 = 16 (1 P0 GIT-02, 15 P1), P2/P3 = 9 |
 | 2026-12-11 | `3857258` | Reverify3: core 14/14 PASS across 57 probes (governance/API/UX/reliability), capacity PASS (3 P3 residuals), GIT-02 FAIL narrowed to `eval`/subshell `-c` alias bodies (GIT-02c/02d/02f). API-06, REV-GOV-SKIP, REV-UX-STATUS, REV-API-405, REV-RELIABILITY and REV-CAPACITY close |
-| 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed at that SHA (101 answered, 76 passed, 16 open P0/P1 — the audit-package view; the gate view recorded then was 96 passed / 3 blocking, and is now `passed=99 blockers=1`), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |
+| 2026-12-11 | `3857258` | Ledger integrated: candidate SHA set, domain table recomputed at that SHA (101 answered, 76 passed, 16 open P0/P1 — the audit-package view; the gate view recorded then was 96 passed / 3 blocking, and the final gate is `passed=99 blockers=0 accepted_exceptions=1`), 19 new blocker rows, `finding.schema.json` accepts 2-letter domains (`^[A-Z]{2,5}-[0-9]{2}$`), `audit_score.py` skips verification artifacts and no longer prints `RESULT: PASS` for invalid records |
 | 2026-12-12 | `ab49424` | OS-02 accepted as a signed P1 exception (owner `repository owner`, accepted `2026-12-12`, expires `2027-03-12`): `docs/v25/exceptions.yaml` added and `scripts/audit_score.py` gained `--exceptions` (default that file), `accepted_exceptions=N`, P0 refusal and expiry enforcement. Gate is `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`, exit `0`; `tests/test_v25_release_exceptions.py` pins accepted/expired/P0/exit-0. macOS stays supported; TCC is best-effort and re-opens as a blocker on expiry |
+| 2026-12-12 | `d13d2d5` | Released: version lockstep bumped to `25.0.0` and the annotated tag `v25.0.0` created at `d13d2d5`. CI run `48961535052` green on all five jobs (Windows `1093 passed, 19 skipped`; macOS `1088 passed, 24 skipped`; Linux `1087 passed, 25 skipped`). No GitHub Release and no marketplace listing is published; OS-02 stays an accepted P1 exception until `2027-03-12` and its manual non-FDA Mac checklist remains owed |
 

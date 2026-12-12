@@ -3,6 +3,11 @@
 This directory is the repeatable production-readiness audit for `hermes-swarm` 25.0.0. It exists so
 “is it ready?” is answered by evidence, not by the author’s optimism.
 
+**Status:** `v25.0.0` is an annotated tag at `d13d2d5` (the gate exit `0` described below is what it
+was cut on). CI run `48961535052` at that commit is green on all five jobs. No GitHub Release and no
+marketplace listing exists — the tag is the artifact. OS-02 remains an accepted P1 exception, not a
+PASS, and its manual non-FDA Mac checklist is still owed.
+
 | File | Purpose |
 |---|---|
 | `question-bank.yaml` | 101 failure-shaped questions across 13 domains, each with severity and a pass oracle |

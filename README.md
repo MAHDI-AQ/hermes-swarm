@@ -9,12 +9,12 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
-> **Status:** `25.0.0` is the version in the source tree. It is **not published** — there is no tag
-> or GitHub Release for it yet (the newest tag is `v21.0.0`), so install from a checkout. The
-> `v25-production-readiness` branch carries the 25.0.0 release lockstep; the v25 release gate passes
-> with one signed P1 exception (OS-02, macOS TCC-protected paths) recorded in
-> [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
-> The latest code evidence is CI run `48940243523` at head `66c2e70`, green on all five jobs
+> **Status:** `25.0.0` is tagged as the annotated tag `v25.0.0` at `d13d2d5` on
+> `v25-production-readiness`. No GitHub Release or marketplace listing is published — GitHub Releases
+> for this repository is still empty — so install from the tag (`git checkout v25.0.0`) or a
+> checkout. The v25 release gate passes with one signed P1 exception (OS-02, macOS TCC-protected
+> paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
+> The tag's code evidence is CI run `48961535052` at `d13d2d5`, green on all five jobs
 > (Windows, macOS, Linux, host-doctor, docs).
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
 
@@ -84,6 +84,7 @@ installed. Run them from the repository root.
 ```bash
 git clone https://github.com/MAHDI-AQ/hermes-swarm.git
 cd hermes-swarm
+git checkout v25.0.0            # the released tag; no GitHub Release artifact exists yet
 ```
 
 **Windows (PowerShell or cmd):**
@@ -196,8 +197,9 @@ PASS with `unresolved=2`, `blockers=0` and `accepted_exceptions=1`, exit `0`. Th
 OS-02 (macOS TCC-protected paths), covered by a signed exception that expires `2027-03-12`;
 `ARCH-08` (P2) is the one non-blocking FAIL. The
 per-SHA evidence in
-[docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) is the authoritative status. A passing gate is
-not a release claim: read the exception before quoting it.
+[docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) is the authoritative status. That gate is what
+the `v25.0.0` tag was cut on; it is not a claim that OS-02 is measured — read the exception before
+quoting it.
 
 ## Screenshots
 
@@ -206,10 +208,10 @@ pretend otherwise.
 
 ## Known limitations
 
-- **v25 is staged, not published.** The tree carries `25.0.0`; there is no tag or GitHub Release for
-  it yet (the newest tag is `v21.0.0`), so install from a checkout.
+- **v25 is tagged, not published.** `v25.0.0` is an annotated tag at `d13d2d5`; GitHub Releases and
+  the marketplace listing are still empty, so install from the tag or a checkout.
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
-  `macos-latest` and `ubuntu-latest` all pass the suite at `66c2e70`; Windows 10, macOS Intel,
+  `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
   `~/Library/...`, the TCC store) are **best effort / known limitation**: the hosted runner
   pre-grants Full Disk Access, so a real TCC refusal is only closable on a Mac
@@ -217,11 +219,11 @@ pretend otherwise.
   ([docs/v25/live-lab-report.md](docs/v25/live-lab-report.md)): a real model-backed swarm built and
   verified a self-contained Snake game, and that run also found four P1 and five P2 usability
   defects that are listed in the report and are not release blockers for the tested path.
-- **CI coverage is green on all three OSes as of `66c2e70`.** `.github/workflows/ci.yml` runs a
+- **CI coverage is green on all three OSes as of `d13d2d5`.** `.github/workflows/ci.yml` runs a
   Windows/macOS/Linux matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes
   CLI, runs `hermes plugins doctor --ci`, and proves a broken manifest is rejected, and a `docs`
-  job for lockstep, counts and links. Run `48940243523` is green on all five jobs. Read the run ids
-  in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
+  job for lockstep, counts and links. Run `48961535052` at the tag is green on all five jobs. Read the
+  run ids in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
 - **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
   open a minimal issue asking for a private channel and put no details in it until one exists.
