@@ -281,3 +281,46 @@ def test_v25_reopen_clears_stale_stopped_ts_and_watchdog_keeps_it_clear(ts_env):
     assert bus.roster_retire(conn, sid, coord, fail_waiting=False) is True
     row = bus.member_row(conn, sid, coord)
     assert row["state"] == "retired" and row["stopped_ts"] is not None
+
+
+def test_v25_rollback_after_reopen_wake_never_stamps_a_live_member(ts_env):
+    """Reopen -> wake -> late worker rollback ("no live parent") must leave stopped_ts NULL.
+
+    ``hive_post`` reopens the scope and dispatches the coordinator wake onto the plugin
+    executor; that worker can decide it cannot start a turn *after* the reopen committed and
+    call ``roster_rollback_wake(next_state='waiting')``. Stamping the stop there produced the
+    Linux CI shape ``state='waiting'`` with ``stopped_ts`` set on a live, just-woken member.
+    """
+    _, _, conn, _ = ts_env
+    sid, owner, coord = "sw-v25-ts5", "prim_ts5", "coord_ts5"
+    _open_scope(conn, sid, owner)
+    _coordinator(conn, sid, coord, owner)
+
+    # Close parks the member dormant *with* a stop stamp; reopen clears it.
+    assert bus.scope_close(conn, sid, closed_by=owner, force=True)["closed"] is True
+    assert bus.member_row(conn, sid, coord)["stopped_ts"] is not None
+    assert bus.scope_reopen(conn, sid, reopened_by=owner, reason="Pushback")["reopened"] is True
+    claimed = bus.roster_try_wake(conn, sid, coord, expected_states=("waiting",), target_state="active")
+    assert claimed is not None and int(claimed["wake_count"] or 0) == 1 and claimed["stopped_ts"] is None
+
+    # The dispatched worker could not start a turn and rolled the member back to waiting.
+    rolled = bus.roster_rollback_wake(conn, sid, coord, next_state="waiting", summary="no live parent on wake")
+    assert rolled is not None and rolled["state"] == "waiting"
+    assert rolled["stopped_ts"] is None, "a deferred wake is not a stop"
+    assert int(rolled["wake_count"] or 0) == 0
+
+    # Same shape via a second ordering: the late rollback lands after a clean park.
+    bus.roster_park(conn, sid, coord, next_state="waiting")
+    bus.roster_rollback_wake(conn, sid, coord, next_state="waiting", summary="queued wake cancelled")
+    row = bus.member_row(conn, sid, coord)
+    assert row["state"] == "waiting" and row["stopped_ts"] is None
+
+    # Positive control: a hard-failure rollback is a real stop and stamps the timestamp.
+    err = bus.roster_rollback_wake(conn, sid, coord, next_state="error", summary="persistent runner unavailable")
+    assert err is not None and err["state"] == "error" and err["stopped_ts"] is not None
+
+    # Resuming the live member clears the stale stop again.
+    bus.roster_park(conn, sid, coord, next_state="waiting")
+    row = bus.member_row(conn, sid, coord)
+    assert row["state"] == "waiting" and row["stopped_ts"] is None
+

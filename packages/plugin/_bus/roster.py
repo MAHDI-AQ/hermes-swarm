@@ -302,7 +302,14 @@ def roster_try_wake(
 def roster_rollback_wake(
     conn: sqlite3.Connection, scope_id: str, child_session: str, *, next_state: str = STATE_ERROR, summary: str = "",
 ) -> dict[str, Any] | None:
-    """Roll back wake_count increment when wake dispatch fails before _run_child_lifecycle."""
+    """Roll back wake_count increment when wake dispatch fails before _run_child_lifecycle.
+
+    A rollback says "this dispatched turn never ran", not "the teammate is gone". Only a
+    hard error/dormant rollback is a stop and stamps ``stopped_ts``; a live park
+    (waiting/idle/sleeping) clears it, exactly like ``roster_park``. The failure that
+    matters here runs on a worker thread *after* a reopen+wake committed, so
+    unconditionally stamping re-marked a live, just-woken member as stopped.
+    """
     if not (scope_id and child_session):
         return None
     st = next_state if next_state in (_b.STATE_WAITING, _b.STATE_IDLE, _b.STATE_SLEEPING, _b.STATE_DORMANT, _b.STATE_ERROR) else _b.STATE_ERROR
@@ -311,9 +318,10 @@ def roster_rollback_wake(
         if m is None or m.get("state") == _b.STATE_RETIRED:
             return m
         cs, now = str(m["child_session"]), _b._now()
+        stop_ts = now if st in (_b.STATE_ERROR, _b.STATE_DORMANT) else None
         conn.execute(
             "UPDATE roster SET state=?, wake_count=MAX(0, wake_count-1), stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=? AND state!='retired'",
-            (st, now, now, scope_id, cs),
+            (st, stop_ts, now, scope_id, cs),
         )
         return member_row(conn, scope_id, cs)
     return _b._run_immediate(conn, _op)
