@@ -142,6 +142,55 @@ _COORDINATOR_FIRST_MSG = (
     "— Primary stays Vision-Only and never spawns specialists directly."
 )
 
+#: Flat-pocket allowance (v26.0 Wave 3.3). A ``P3`` pocket preset has no ``@coordinator``
+#: seat, so Primary *is* its control plane and dispatches the pocket's own specialist
+#: lanes itself. Every preset that carries a control seat keeps the Vision-Only guard.
+_POCKET_PROFILE = "P3"
+
+
+def _pocket_specialist_allowance(conn: Any, scope_id: str, scope_row: dict) -> dict[str, Any] | None:
+    """Allowance record for a flat P3 pocket scope; ``None`` means "not a pocket".
+
+    ``{"allowed": True}`` lets Primary dispatch one of the pocket's own specialist lanes.
+    ``{"allowed": False}`` means the pocket's specialist seats are already filled, so the
+    caller gets a typed refusal instead of the coordinator-first redirect (a pocket has no
+    coordinator seat to spawn). Nothing here relaxes a preset with a coordinator seat.
+    """
+    mod = _profiles_module()
+    if mod is None or not scope_id or not isinstance(scope_row, dict):
+        return None
+    try:
+        spec = _t._driver._json_loads(scope_row.get("loop_spec_json"), {})
+        if not isinstance(spec, dict):
+            return None
+        name = str(mod.normalise_profile(spec.get("profile")) or "")
+        if name != _POCKET_PROFILE:
+            return None
+        seats = int((mod.profile_spec(name) or {}).get("seats") or 0)
+        allowance = max(1, seats - 1)  # the pocket's specialist seats (primary excluded)
+    except Exception:
+        return None
+    live = 0
+    try:
+        for row in _t._bus.roster_list(conn, scope_id) or []:
+            role = str((row or {}).get("role_profile") or "").strip().lower()
+            state = str((row or {}).get("state") or "").strip().lower()
+            if not role or state == "retired" or _t._driver.is_coordinator_role(role):
+                continue
+            live += 1
+    except Exception:
+        return None
+    out: dict[str, Any] = {
+        "profile": name,
+        "live_specialists": live,
+        "allowance": allowance,
+        "allowed": live < allowance,
+    }
+    if out["allowed"]:
+        out["note"] = "a flat P3 pocket has no @coordinator seat; Primary dispatches its specialists"
+    return out
+
+
 _CAPACITY_SENTINEL = object()
 _capacity_module_cache: Any = _CAPACITY_SENTINEL
 _profiles_module_cache: Any = _CAPACITY_SENTINEL
@@ -655,6 +704,7 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                     "Post spawn requests to @coordinator via hive_post.",
                     error_code="unauthorized",
                 )
+    pocket_allowance: dict[str, Any] | None = None
     if (
         session_id
         and root_owner
@@ -662,17 +712,28 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         and not scope_row.get("parent_scope_id")
         and not _t._driver.is_coordinator_role(profile.name)
     ):
-        coord_row = _t._latest_scope_coordinator(conn, scope_id, exclude_session=root_owner)
-        if coord_row is None:
+        # v26.0 Wave 3.3: a flat P3 pocket has no coordinator seat. Primary dispatches the
+        # pocket's own specialist lanes; every other preset keeps the Vision-Only guard.
+        pocket_allowance = _pocket_specialist_allowance(conn, scope_id, scope_row)
+        if pocket_allowance is None:
+            coord_row = _t._latest_scope_coordinator(conn, scope_id, exclude_session=root_owner)
+            if coord_row is None:
+                return _t._fail(
+                    "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+                    "— Primary stays Vision-Only and never spawns specialists directly."
+                )
+            cname = str(coord_row["role_name"] or "coordinator")
             return _t._fail(
-                "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
-                "— Primary stays Vision-Only and never spawns specialists directly."
+                f"@{cname} is leading this swarm. Primary stays Vision-Only — route tasks to @{cname} "
+                f"via hive_post(to='@{cname}', message=...) instead of spawning specialists directly."
             )
-        cname = str(coord_row["role_name"] or "coordinator")
-        return _t._fail(
-            f"@{cname} is leading this swarm. Primary stays Vision-Only — route tasks to @{cname} "
-            f"via hive_post(to='@{cname}', message=...) instead of spawning specialists directly."
-        )
+        if not pocket_allowance.get("allowed"):
+            return _t._fail(
+                f"This {_POCKET_PROFILE} pocket already runs its {pocket_allowance['allowance']} "
+                "specialist seats; add work with hive_post(to='@name', message=...) instead of a new lane.",
+                error_code="pocket_full",
+                pocket_allowance=pocket_allowance,
+            )
     _t._driver.remember_scope_owner(root_id)
 
     created_here = step_id == 0
@@ -1272,6 +1333,8 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         profile_check = _profile_check(profile.name)
         if profile_check:
             slim["profile"] = profile_check
+        if pocket_allowance:
+            slim["pocket_allowance"] = pocket_allowance
         if is_queued:
             slim["queued"] = True
             if res.get("waiting_on"):

@@ -1,7 +1,7 @@
 """Swarm tools submodule: scope_lifecycle."""
 from __future__ import annotations
 
-import contextlib, json, os, sys, time
+import contextlib, hashlib, html as _html, json, os, re, subprocess, sys, time
 from pathlib import Path
 from typing import Any
 
@@ -794,6 +794,17 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     # conflict is reported with conflict_files so the operator/coordinator can resolve it.
     integration: dict[str, Any] = {}
     integration_fail: dict[str, Any] | None = None
+    # Wave 3.3: capture the pre-landing HEAD per scope so the completion receipt and /swarm undo
+    # know the exact base even when integration lands with a fast-forward.
+    pre_land_heads: dict[str, str] = {}
+    if hasattr(_t._driver, "integrate_scope_worktrees"):
+        for target_sid in [*descendants, scope_id]:
+            _sc_h = _t._bus.scope_get(conn, target_sid) or {}
+            if str(_sc_h.get("closed_by") or "").strip().lower() == "cancelled" or str(_sc_h.get("state") or "").lower() == "cancelled":
+                continue
+            wt_proj_h = _t._scope_project_root(conn, target_sid)
+            if wt_proj_h and _git_is_repo(wt_proj_h):
+                pre_land_heads[target_sid] = _git_rev(wt_proj_h, "HEAD")
     if hasattr(_t._driver, "integrate_scope_worktrees"):
         for target_sid in [*descendants, scope_id]:
             _sc_t = _t._bus.scope_get(conn, target_sid) or {}
@@ -1059,6 +1070,23 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     _t._driver.signal_board_event()
     if not _t._is_explicit_db_override()[0] and db_file is not None:
         tctx.checkpoint_db = tctx.db_file
+    # Wave 3.3: a closed scope always emits its completion receipt (files, range, checks, verdicts,
+    # cost, elapsed) and records the exact base→landed range that /swarm undo will revert.
+    receipt_info: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        promote_pb = False
+        flag_fn = getattr(_t._driver, "_runtime_cfg_flag", None)
+        if callable(flag_fn):
+            with contextlib.suppress(Exception):
+                promote_pb = bool(flag_fn(ctx, "playbooks_opt_in", False))
+        receipt_info = record_scope_git_landing(
+            conn,
+            scope_id,
+            project_root=_t._scope_project_root(conn, scope_id) or "",
+            base_sha=pre_land_heads.get(scope_id, ""),
+            verified=is_verified,
+            promote_toolchain=promote_pb,
+        )
     out_res: dict[str, Any] = {
         "ok": True,
         "scope_id": scope_id,
@@ -1066,6 +1094,14 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         "verified": is_verified,
         "summary": summary or str((res or {}).get("digest") or "")[:600],
     }
+    if isinstance(receipt_info, dict) and receipt_info.get("ok"):
+        out_res["receipt_artifact_id"] = int(receipt_info.get("receipt_artifact_id") or 0)
+        out_res["git_base_sha"] = str(receipt_info.get("base_sha") or "")
+        out_res["git_landed_sha"] = str(receipt_info.get("landed_sha") or "")
+        if isinstance(receipt_info.get("receipt"), dict):
+            out_res["completion_receipt"] = receipt_info["receipt"]
+        if receipt_info.get("playbook"):
+            out_res["playbook"] = receipt_info["playbook"]
     # Reporting integrity: a forced/partial close must name what it skipped, so an agent never
     # reads a bare {ok:true, verified:false} and guesses why. ``closed_by`` stays internal (the
     # v12 zero-slop contract forbids echoing it); the ``forced`` flag carries that signal.
@@ -1271,3 +1307,1740 @@ def _scope_action_reopen(tctx: _ToolCtx, scope_id: str, *, session_id: str = "",
         **({"woke": woke_list} if woke_list else {}),
         next="Steer @coordinator or end your turn cleanly to wait for verification proof.",
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# v26.0 Wave 3.3 — reversibility, partial harvest, proof capsules, snapshots
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Everything below is additive and fail-safe: a missing git binary, a non-repo folder, an
+# unreadable artifact or a pruned database degrades to a typed ``{ok: false, error_code: …}``
+# instead of raising into a tool handler or a slash command. The invariant this section exists
+# to protect is "no lost work": undo never deletes a commit it moved (it parks the old tip on a
+# ``swarm/<scope>/undo-backup`` ref), partial harvest never cancels before it has committed
+# what it could verify, and every receipt/manifest says exactly what was and was not verified.
+
+_SNAPSHOT_SCHEMA = "hermes-swarm/snapshot@1"
+_CAPSULE_MAX_BYTES = 1_900_000
+_SNAPSHOT_MAX_MESSAGES = 200
+_UNDO_ARTIFACT = "undo-receipt.json"
+_RECEIPT_ARTIFACT = "completion-receipt.json"
+_CAPSULE_ARTIFACT_PREFIX = "proof-capsule-"
+_HARVEST_MANIFEST_ARTIFACT = "harvest-manifest.json"
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    ("assignment", re.compile(
+        r"(?i)\b(api[_-]?key|secret|token|password|passwd|authorization)\b\s*[:=]\s*['\"]?[^\s'\"]{8,}"
+    )),
+)
+
+
+def _redact_secrets(text: Any, limit: int = 0) -> str:
+    """Strip credential-shaped substrings from anything a capsule, receipt or manifest prints."""
+    out = str(text or "")
+    for label, pat in _SECRET_PATTERNS:
+        out = pat.sub(f"[redacted:{label}]", out)
+    if limit and len(out) > limit:
+        out = out[: max(0, limit - 1)].rstrip() + "…"
+    return out
+
+
+def _git(args: list[str], cwd: str, *, timeout: int = 30, input_text: str | None = None) -> Any:
+    """Run git read-only-ish plumbing in ``cwd``; returns a CompletedProcess-shaped result."""
+    if not cwd or not os.path.isdir(cwd):
+        return subprocess.CompletedProcess(args, 128, "", "no working directory")
+    env = dict(os.environ)
+    # A capsule/undo must never block on a credential prompt or a pager.
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0"})
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    except Exception as exc:  # missing binary, timeout, permission
+        return subprocess.CompletedProcess(args, 124, "", str(exc))
+
+
+def _git_out(args: list[str], cwd: str, *, timeout: int = 30) -> str:
+    res = _git(args, cwd, timeout=timeout)
+    return str(res.stdout or "").strip() if int(res.returncode or 0) == 0 else ""
+
+
+def _git_is_repo(project_root: str) -> bool:
+    return bool(project_root) and _git_out(["rev-parse", "--is-inside-work-tree"], project_root).lower() == "true"
+
+
+def _git_rev(project_root: str, ref: str) -> str:
+    if not ref:
+        return ""
+    return _git_out(["rev-parse", "--verify", f"{ref}^{{commit}}"], project_root)
+
+
+def _git_ancestor(project_root: str, older: str, newer: str) -> bool:
+    if not older or not newer:
+        return False
+    res = _git(["merge-base", "--is-ancestor", older, newer], project_root)
+    return int(res.returncode or 0) == 0
+
+
+def _git_branch(project_root: str) -> str:
+    return _git_out(["rev-parse", "--abbrev-ref", "HEAD"], project_root)
+
+
+def _git_slug(value: str, fallback: str = "scope") -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(value or "").strip())
+    return cleaned.strip("_-") or fallback
+
+
+def _norm_rel(path: str) -> str:
+    raw = str(path or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw.strip("/")
+
+
+def _scope_root_id(conn: Any, scope_id: str) -> str:
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    return str(scope.get("root_swarm_id") or scope_id or "").strip()
+
+
+def _kv_get(conn: Any, scope_id: str, key: str) -> str:
+    fn = getattr(_t._bus, "runtime_kv_get", None)
+    if not callable(fn):
+        return ""
+    try:
+        val = fn(conn, scope_id, key, default="")
+    except Exception:
+        return ""
+    return str(val or "").strip()
+
+
+def _kv_set(conn: Any, scope_id: str, key: str, value: Any) -> None:
+    fn = getattr(_t._bus, "runtime_kv_set", None)
+    if not callable(fn) or not scope_id:
+        return
+    with contextlib.suppress(Exception):
+        fn(conn, scope_id, key, value)
+
+
+def _first_step_base_sha(conn: Any, root_id: str) -> str:
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT git_base_sha FROM steps WHERE scope_id IN"
+            " (SELECT scope_id FROM scopes WHERE root_swarm_id=?) AND COALESCE(git_base_sha, '')!=''"
+            " ORDER BY step_id ASC LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if row is not None:
+            return str(row[0] or "").strip()
+    return ""
+
+
+def _merge_queue_base_sha(conn: Any, scope_id: str) -> str:
+    fn = getattr(_t._bus, "merge_queue_list", None)
+    if not callable(fn):
+        return ""
+    with contextlib.suppress(Exception):
+        rows = fn(conn, scope_id, limit=200) or []
+        bases = [str(r.get("base_sha") or "").strip() for r in rows if isinstance(r, dict)]
+        bases = [b for b in bases if b]
+        if bases:
+            return bases[0]
+    return ""
+
+
+def _bus_playbooks() -> Any:
+    """Load ``_bus/playbooks.py`` without assuming a bound facade or an installed package."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    for name in (f"{pkg}._bus.playbooks" if pkg else "", "hermes_swarm._bus.playbooks", "plugin._bus.playbooks"):
+        if not name:
+            continue
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    cand = Path(__file__).resolve().parent.parent / "_bus" / "playbooks.py"
+    for name in (f"{pkg}._bus.playbooks" if pkg else "", "_hermes_swarm_bus_playbooks"):
+        if not name:
+            continue
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location(name, cand)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception:
+            continue
+    return None
+
+
+def git_facts(conn: Any, scope_id: str, *, project_root: str = "") -> dict[str, Any]:
+    """Resolve the recorded landing range for ``scope_id`` from the DB and git, read-only."""
+    root_id = _scope_root_id(conn, scope_id)
+    proj = str(project_root or _t._scope_project_root(conn, scope_id) or "").strip()
+    base = (
+        _kv_get(conn, root_id, "base_sha")
+        or _kv_get(conn, root_id, "git_base_sha")
+        or _merge_queue_base_sha(conn, scope_id)
+        or _first_step_base_sha(conn, root_id)
+    )
+    landed = (
+        _kv_get(conn, root_id, "landed_sha")
+        or _kv_get(conn, root_id, "git_landed_sha")
+        or _kv_get(conn, root_id, "integrate_head")
+    )
+    integrate_branch = _kv_get(conn, root_id, "integrate_branch") or f"swarm/{_git_slug(root_id)}/integrate"
+    head = branch = ""
+    if _git_is_repo(proj):
+        head = _git_rev(proj, "HEAD")
+        branch = _git_branch(proj)
+        if not landed:
+            landed = _git_rev(proj, integrate_branch)
+        if not base and landed:
+            # Last resort: the integrate branch's merge-base with HEAD is the fork point.
+            with contextlib.suppress(Exception):
+                base = _git_out(["merge-base", landed, "HEAD"], proj)
+    return {
+        "scope_id": scope_id,
+        "root_swarm_id": root_id,
+        "project_root": proj,
+        "base_sha": base,
+        "landed_sha": landed,
+        "integrate_branch": integrate_branch,
+        "head_sha": head,
+        "branch": branch,
+        "is_repo": _git_is_repo(proj),
+    }
+
+
+def _commit_log(project_root: str, base: str, landed: str, limit: int = 50) -> list[dict[str, str]]:
+    if not (_git_is_repo(project_root) and base and landed):
+        return []
+    out = _git_out(
+        ["log", f"--max-count={limit}", "--pretty=format:%H%x1f%s%x1f%an%x1f%at", f"{base}..{landed}"],
+        project_root,
+    )
+    rows: list[dict[str, str]] = []
+    for line in out.splitlines():
+        parts = line.split("\x1f")
+        if len(parts) >= 4:
+            rows.append({"sha": parts[0], "summary": _redact_secrets(parts[1], 240), "author": parts[2], "ts": parts[3]})
+    return rows
+
+
+def _changed_entries(project_root: str, base: str, landed: str) -> list[dict[str, Any]]:
+    """``git diff --name-status`` between base and landed, renames flattened to D + A."""
+    if not (_git_is_repo(project_root) and base and landed):
+        return []
+    out = _git_out(["diff", "--name-status", "-z", "--no-renames", base, landed], project_root)
+    fields = [f for f in out.split("\x00") if f != ""]
+    entries: list[dict[str, Any]] = []
+    idx = 0
+    while idx + 1 < len(fields):
+        status, path = fields[idx], fields[idx + 1]
+        idx += 2
+        code = str(status or "").strip().upper()[:1]
+        if code in ("A", "M", "T", "D"):
+            entries.append({"status": code, "paths": [_norm_rel(path)]})
+    return entries
+
+
+def _diff_numstat(project_root: str, base: str, landed: str, limit: int = 400) -> list[dict[str, Any]]:
+    if not (_git_is_repo(project_root) and base and landed):
+        return []
+    out = _git_out(["diff", "--numstat", "--no-renames", base, landed], project_root)
+    rows: list[dict[str, Any]] = []
+    for line in out.splitlines()[:limit]:
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            rows.append(
+                {
+                    "path": _norm_rel(parts[2]),
+                    "added": int(parts[0]) if parts[0].isdigit() else 0,
+                    "deleted": int(parts[1]) if parts[1].isdigit() else 0,
+                }
+            )
+    return rows
+
+
+def _dirty_under(project_root: str, paths: list[str]) -> dict[str, str]:
+    """Working-tree state for exactly ``paths`` (never touches the repo)."""
+    if not paths or not _git_is_repo(project_root):
+        return {}
+    out: dict[str, str] = {}
+    for start in range(0, len(paths), 200):
+        chunk = paths[start : start + 200]
+        res = _git(
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", *chunk],
+            project_root,
+        )
+        if int(res.returncode or 0) != 0:
+            continue
+        for item in str(res.stdout or "").split("\x00"):
+            if len(item) < 4:
+                continue
+            code, path = item[:2], item[3:]
+            out[_norm_rel(path)] = code
+    return out
+
+
+def _all_dirty(project_root: str) -> dict[str, str]:
+    if not _git_is_repo(project_root):
+        return {}
+    res = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], project_root)
+    if int(res.returncode or 0) != 0:
+        return {}
+    out: dict[str, str] = {}
+    for item in str(res.stdout or "").split("\x00"):
+        if len(item) < 4:
+            continue
+        out[_norm_rel(item[3:])] = item[:2]
+    return out
+
+
+def _git_identity_args(project_root: str) -> list[str]:
+    """A deterministic identity for the undo/revert/harvest commit (never the human's)."""
+    name = _git_out(["config", "user.name"], project_root)
+    email = _git_out(["config", "user.email"], project_root)
+    args: list[str] = []
+    if not name:
+        args += ["-c", "user.name=hermes-swarm"]
+    if not email:
+        args += ["-c", "user.email=swarm@localhost"]
+    return args
+
+
+def _record_json_artifact(
+    conn: Any,
+    scope_id: str,
+    name: str,
+    payload: Any,
+    *,
+    producer: str = "swarm",
+    artifact_type: str = "report",
+    meta: dict[str, Any] | None = None,
+) -> int:
+    """Store a JSON receipt/manifest as an artifact; returns 0 instead of raising."""
+    fn = getattr(_t._bus, "artifact_add", None)
+    if not callable(fn):
+        return 0
+    try:
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
+        max_body = int(getattr(_t._bus, "MAX_ARTIFACT_BODY", 500_000) or 500_000)
+        if len(body) > max_body:
+            body = body[: max_body - 40] + '\n{"truncated": true}'
+        info = fn(
+            conn,
+            scope_id,
+            producer or "swarm",
+            name,
+            type_value=artifact_type,
+            body=body,
+            meta=meta or {},
+            mime_type="application/json",
+        )
+        return int((info or {}).get("id") or 0)
+    except Exception as exc:
+        _t.logger.debug("scope_lifecycle artifact %s skipped: %s", name, exc)
+        return 0
+
+
+def _verification_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
+    """Verification commands (evidence artifacts) across the swarm tree, exit codes included."""
+    rows: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT a.id, a.scope_id, a.name, a.body, a.meta_json, a.producer_session, a.created_ts"
+            " FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+            " WHERE s.root_swarm_id=? AND a.type='evidence' ORDER BY a.id ASC LIMIT 80",
+            (root_id,),
+        ).fetchall():
+            meta = _t._bus._parse_meta(r["meta_json"]) if hasattr(_t._bus, "_parse_meta") else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            cmd = str(meta.get("cmd") or meta.get("command") or r["name"] or "").strip()
+            exit_code = meta.get("exit_code", meta.get("returncode"))
+            rows.append(
+                {
+                    "artifact_id": int(r["id"]),
+                    "scope_id": str(r["scope_id"]),
+                    "cmd": _redact_secrets(cmd, 300),
+                    "exit_code": int(exit_code) if isinstance(exit_code, (int, float)) else None,
+                    "summary": _redact_secrets(meta.get("summary") or str(r["body"] or "")[:200], 400),
+                    "producer": str(r["producer_session"] or ""),
+                    "ts": r["created_ts"],
+                }
+            )
+    return rows
+
+
+def _verdict_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
+    """Independent verdicts recorded as ``type='verdict'`` artifacts."""
+    rows: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT a.id, a.scope_id, a.step_id, a.attempt, a.body, a.meta_json, a.producer_session, a.created_ts"
+            " FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+            " WHERE s.root_swarm_id=? AND a.type='verdict' ORDER BY a.id ASC LIMIT 120",
+            (root_id,),
+        ).fetchall():
+            meta = _t._bus._parse_meta(r["meta_json"]) if hasattr(_t._bus, "_parse_meta") else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            rows.append(
+                {
+                    "artifact_id": int(r["id"]),
+                    "scope_id": str(r["scope_id"]),
+                    "step_id": int(r["step_id"] or 0),
+                    "attempt": int(r["attempt"] or 1),
+                    "judge": str(meta.get("judge_session") or r["producer_session"] or ""),
+                    "verdict": str(meta.get("verdict") or "").upper() or str(r["body"] or "").split(":")[0].upper(),
+                    "self_verdict": bool(meta.get("self_verdict")),
+                    "verifies": bool(meta.get("verifies", not meta.get("self_verdict"))),
+                    "body": _redact_secrets(r["body"] or "", 600),
+                    "ts": r["created_ts"],
+                }
+            )
+    return rows
+
+
+def _scope_cost(conn: Any, root_id: str) -> dict[str, Any]:
+    """Best-effort cost/token totals; a missing audit_chain degrades to zeros."""
+    out = {"cost_usd": 0.0, "tokens": 0, "calls": 0}
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0), COUNT(*)"
+            " FROM audit_chain WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
+            (root_id,),
+        ).fetchone()
+        if row is not None:
+            out["cost_usd"] = round(float(row[0] or 0.0), 6)
+            out["calls"] = int(row[1] or 0)
+    with contextlib.suppress(Exception):
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(audit_chain)").fetchall()}
+        if {"tokens_in", "tokens_out"} <= cols:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(tokens_in),0)+COALESCE(SUM(tokens_out),0) FROM audit_chain"
+                " WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
+                (root_id,),
+            ).fetchone()
+            out["tokens"] = int((row[0] if row else 0) or 0)
+    return out
+
+
+def _elapsed_s(scope: dict[str, Any]) -> float:
+    start = float(scope.get("created_ts") or 0.0)
+    end = float(scope.get("closed_ts") or 0.0) or time.time()
+    return round(max(0.0, end - start), 3) if start else 0.0
+
+
+def _step_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT s.scope_id, s.step_id, s.name, s.role_profile, s.status, s.attempt, s.max_attempts,"
+            " s.evidence_cmd, s.lane_key, s.child_session"
+            " FROM steps s JOIN scopes c ON c.scope_id=s.scope_id"
+            " WHERE c.root_swarm_id=? ORDER BY c.depth ASC, s.scope_id ASC, s.step_id ASC LIMIT 400",
+            (root_id,),
+        ).fetchall():
+            rows.append(
+                {
+                    "scope_id": str(r["scope_id"]),
+                    "step_id": int(r["step_id"]),
+                    "name": str(r["name"] or ""),
+                    "role_profile": str(r["role_profile"] or ""),
+                    "status": str(r["status"] or ""),
+                    "attempt": int(r["attempt"] or 1),
+                    "max_attempts": int(r["max_attempts"] or 1),
+                    "evidence_cmd": _redact_secrets(r["evidence_cmd"] or "", 300),
+                    "lane_key": str(r["lane_key"] or ""),
+                    "child_session": str(r["child_session"] or ""),
+                }
+            )
+    return rows
+
+
+def _deliverable_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT a.id, a.scope_id, a.name, a.type, a.meta_json, a.byte_size FROM artifacts a"
+            " JOIN scopes s ON a.scope_id=s.scope_id WHERE s.root_swarm_id=?"
+            " AND a.type IN ('file','report','diff','image','screenshot','url','data')"
+            " ORDER BY a.id ASC LIMIT 120",
+            (root_id,),
+        ).fetchall():
+            meta = _t._bus._parse_meta(r["meta_json"]) if hasattr(_t._bus, "_parse_meta") else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            rows.append(
+                {
+                    "artifact_id": int(r["id"]),
+                    "scope_id": str(r["scope_id"]),
+                    "name": _redact_secrets(r["name"] or "", 200),
+                    "type": str(r["type"] or ""),
+                    "bytes": int(r["byte_size"] or 0),
+                    "uri": _redact_secrets(meta.get("uri") or "", 300),
+                }
+            )
+    return rows
+
+
+def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = "") -> dict[str, Any]:
+    """Structured close receipt: landed files, base→head commits, checks, verdicts, cost, elapsed."""
+    facts = git_facts(conn, scope_id, project_root=project_root)
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    root_id = facts["root_swarm_id"] or scope_id
+    base, landed = facts["base_sha"], facts["landed_sha"]
+    proj = facts["project_root"]
+    files = _diff_numstat(proj, base, landed) if (base and landed) else []
+    return {
+        "v": 1,
+        "scope_id": scope_id,
+        "root_swarm_id": root_id,
+        "goal": _redact_secrets((scope.get("vision_anchor_json") and json.loads(scope.get("vision_anchor_json") or "{}").get("goal")) or "", 400),
+        "state": str(scope.get("state") or ""),
+        "summary": _redact_secrets(scope.get("summary") or "", 1200),
+        "project_root": proj,
+        "git": {
+            "base_sha": base,
+            "landed_sha": landed,
+            "integrate_branch": facts["integrate_branch"],
+            "head_sha": facts["head_sha"],
+            "branch": facts["branch"],
+            "commits": _commit_log(proj, base, landed),
+            "files": files,
+        },
+        "steps": _step_rows(conn, root_id),
+        "checks": _verification_rows(conn, root_id),
+        "verdicts": _verdict_rows(conn, root_id),
+        "deliverables": _deliverable_rows(conn, root_id),
+        "cost": _scope_cost(conn, root_id),
+        "elapsed_s": _elapsed_s(scope),
+        "generated_ts": time.time(),
+    }
+
+
+def record_scope_git_landing(
+    conn: Any,
+    scope_id: str,
+    *,
+    project_root: str = "",
+    base_sha: str = "",
+    landed_sha: str = "",
+    verified: bool = False,
+    promote_toolchain: bool = True,
+) -> dict[str, Any]:
+    """Persist the landing range for a (usually just-closed) scope and emit its completion receipt.
+
+    Called from close with the *pre-integration* HEAD so the base is exact even for a fast-forward
+    land. Also promotes verified per-repo toolchain facts into ``playbooks.db``; a non-verified
+    close only records the receipt.
+    """
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    if not scope:
+        return {"ok": False, "error": f"scope {scope_id!r} not found"}
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    proj = str(project_root or _t._scope_project_root(conn, scope_id) or "").strip()
+    base = str(base_sha or "").strip()
+    landed = str(landed_sha or "").strip()
+    if _git_is_repo(proj):
+        landed = _git_rev(proj, landed or "HEAD")
+        if not base:
+            base = (
+                _kv_get(conn, root_id, "base_sha")
+                or _merge_queue_base_sha(conn, scope_id)
+                or _first_step_base_sha(conn, root_id)
+            )
+    if base and landed and base != landed:
+        _kv_set(conn, root_id, "base_sha", base)
+        _kv_set(conn, root_id, "git_base_sha", base)
+        _kv_set(conn, root_id, "landed_sha", landed)
+        _kv_set(conn, root_id, "integrate_branch", f"swarm/{_git_slug(root_id)}/integrate")
+    receipt = build_completion_receipt(conn, scope_id, project_root=proj)
+    receipt["verified"] = bool(verified)
+    art_id = _record_json_artifact(
+        conn,
+        scope_id,
+        _RECEIPT_ARTIFACT,
+        receipt,
+        producer=str(scope.get("owner_session") or "swarm"),
+        meta={"verified": bool(verified), "base_sha": base, "landed_sha": landed},
+    )
+    promoted: dict[str, Any] | None = None
+    if promote_toolchain and verified and proj:
+        pb = _bus_playbooks()
+        promote = getattr(pb, "promote_on_verified_close", None) if pb is not None else None
+        if callable(promote):
+            with contextlib.suppress(Exception):
+                promoted = promote(
+                    proj,
+                    bus_root=_t._canonical_bus_root_for_conn(conn),
+                    scope_id=scope_id,
+                    verified=True,
+                )
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "base_sha": base,
+        "landed_sha": landed,
+        "receipt_artifact_id": art_id,
+        "receipt": receipt,
+        "playbook": promoted or {},
+    }
+
+
+# ── undo ──────────────────────────────────────────────────────────────────────
+
+
+def _undo_backup_ref(conn: Any, scope_id: str) -> str:
+    root_id = _scope_root_id(conn, scope_id)
+    return f"swarm/{_git_slug(root_id)}/undo-backup"
+
+
+def _kept(path: str, keep: set[str]) -> bool:
+    rel = _norm_rel(path)
+    if not keep:
+        return False
+    if rel in keep:
+        return True
+    return any(rel.startswith(k.rstrip("/") + "/") for k in keep if k)
+
+
+def _restore_paths_to_base(project_root: str, entries: list[dict[str, Any]]) -> None:
+    """Move each reverted path back to ``base`` in index+worktree, leaving anything else alone."""
+    for entry in entries:
+        code = str(entry.get("status") or "")
+        for path in entry.get("paths") or []:
+            if code == "A":
+                # Added by the swarm: drop it from the index and the working tree.
+                _git(["rm", "-f", "--ignore-unmatch", "--quiet", "--", path], project_root)
+                fp = Path(project_root) / path
+                with contextlib.suppress(Exception):
+                    if fp.is_file() and not fp.is_symlink():
+                        fp.unlink()
+            else:
+                _git(["restore", "--source=HEAD", "--staged", "--worktree", "--", path], project_root)
+
+
+def undo_scope_git(
+    conn: Any,
+    scope_id: str,
+    *,
+    keep_paths: list[str] | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    project_root: str = "",
+) -> dict[str, Any]:
+    """Revert only this swarm's landed range, preserving every unrelated dirty change.
+
+    Two honest paths: when ``HEAD`` still equals the recorded ``git_landed_sha`` the branch pointer
+    is reset to ``git_base_sha`` (the old tip is parked on ``swarm/<scope>/undo-backup``); when the
+    branch has moved on, the exact range is reverse-applied as a revert commit. Both refuse to
+    touch a swarm path the operator has uncommitted edits in (unless ``force``) and never touch a
+    path outside the landed range.
+    """
+    facts = git_facts(conn, scope_id, project_root=project_root)
+    proj = facts["project_root"]
+    base, landed = facts["base_sha"], facts["landed_sha"]
+    result: dict[str, Any] = {
+        "ok": False,
+        "scope_id": scope_id,
+        "project_root": proj,
+        "base_sha": base,
+        "landed_sha": landed,
+        "integrate_branch": facts["integrate_branch"],
+    }
+    if not proj or not _git_is_repo(proj):
+        return {**result, "error": "project root is not a git repository", "error_code": "not_a_repo"}
+    if not (base and landed):
+        return {
+            **result,
+            "error": "no recorded landing range (git_base_sha → git_landed_sha) for this swarm",
+            "error_code": "no_landed_range",
+        }
+    if base == landed:
+        return {**result, "ok": True, "noop": True, "method": "none", "note": "base and landed are identical"}
+    if not _git_rev(proj, base) or not _git_rev(proj, landed):
+        return {**result, "error": "recorded commit is missing from this repository", "error_code": "unknown_sha"}
+    if not _git_ancestor(proj, base, landed):
+        return {
+            **result,
+            "error": "landed is not a descendant of base; refusing to guess a range",
+            "error_code": "not_linear",
+        }
+
+    keep = {_norm_rel(p) for p in (keep_paths or []) if str(p or "").strip()}
+    entries = [e for e in _changed_entries(proj, base, landed) if not any(_kept(p, keep) for p in e["paths"])]
+    kept_entries = [e for e in _changed_entries(proj, base, landed) if any(_kept(p, keep) for p in e["paths"])]
+    revert_paths = [p for e in entries for p in e["paths"]]
+    result["paths"] = revert_paths
+    result["kept_paths"] = [p for e in kept_entries for p in e["paths"]]
+    if not revert_paths:
+        return {**result, "ok": True, "noop": True, "method": "none", "note": "every landed path was kept"}
+
+    dirty_before = _all_dirty(proj)
+    dirty_swarm = _dirty_under(proj, revert_paths)
+    if dirty_swarm and not force:
+        return {
+            **result,
+            "error": "uncommitted changes in swarm-touched paths; commit/stash them, pass --keep, or force",
+            "error_code": "dirty_swarm_paths",
+            "dirty_paths": sorted(dirty_swarm),
+        }
+    unrelated_before = {p: c for p, c in dirty_before.items() if p not in set(revert_paths)}
+    result["unrelated_dirty"] = sorted(unrelated_before)
+    head_before = facts["head_sha"] or _git_rev(proj, "HEAD")
+    branch_before = facts["branch"] or _git_branch(proj)
+    backup_ref = _undo_backup_ref(conn, scope_id)
+    result.update({"head_before": head_before, "branch": branch_before, "backup_ref": backup_ref})
+
+    if dry_run:
+        method = "reset" if head_before == landed else "revert"
+        return {**result, "ok": True, "dry_run": True, "method": method}
+
+    if head_before == landed:
+        method = "reset"
+        if int(_git(["branch", "-f", backup_ref, landed], proj).returncode or 0) != 0:
+            return {**result, "error": "could not park the landed tip on a backup ref", "error_code": "backup_failed"}
+        if int(_git(["reset", "--soft", base], proj).returncode or 0) != 0:
+            return {**result, "error": "git reset --soft failed", "error_code": "reset_failed"}
+        _restore_paths_to_base(proj, entries)
+        # Keep the working tree exactly as restored; only the index returns to HEAD (= base).
+        _git(["reset", "--quiet"], proj)
+    else:
+        if not _git_ancestor(proj, base, head_before):
+            return {
+                **result,
+                "error": "HEAD has diverged from the landed range; resolve it manually or reopen the swarm",
+                "error_code": "head_drifted",
+            }
+        # Reverse-apply the exact range. A dirty swarm path makes `--index` fail atomically.
+        patch = _git(["diff", "--binary", "--no-ext-diff", base, landed, "--", *revert_paths], proj)
+        if int(patch.returncode or 0) != 0 or not str(patch.stdout or "").strip():
+            return {**result, "error": "could not build the reverse patch", "error_code": "patch_failed"}
+        applied = _git(["apply", "-R", "--index", "--whitespace=nowarn"], proj, input_text=str(patch.stdout))
+        if int(applied.returncode or 0) != 0:
+            _git(["reset", "--quiet"], proj)
+            return {
+                **result,
+                "error": f"clean revert failed: {_redact_secrets((applied.stderr or applied.stdout or '').strip(), 400)}",
+                "error_code": "revert_conflict",
+                "dirty_paths": sorted(dirty_swarm),
+            }
+        method = "revert"
+        msg = f"revert(swarm {scope_id}): undo landed work {base[:12]}..{landed[:12]}"
+        commit = _git([*_git_identity_args(proj), "commit", "-m", msg], proj)
+        if int(commit.returncode or 0) != 0:
+            _git(["reset", "--quiet"], proj)
+            return {
+                **result,
+                "error": f"revert applied but the revert commit failed: {_redact_secrets((commit.stderr or commit.stdout or '').strip(), 300)}",
+                "error_code": "revert_commit_failed",
+            }
+
+    head_after = _git_rev(proj, "HEAD")
+    dirty_after = _all_dirty(proj)
+    unrelated_after = {p: c for p, c in dirty_after.items() if p not in set(revert_paths)}
+    remaining_swarm = {p: c for p, c in dirty_after.items() if p in set(revert_paths)}
+    receipt = {
+        "v": 1,
+        "scope_id": scope_id,
+        "root_swarm_id": facts["root_swarm_id"],
+        "method": method,
+        "base_sha": base,
+        "landed_sha": landed,
+        "head_before": head_before,
+        "head_after": head_after,
+        "branch": branch_before,
+        "backup_ref": backup_ref,
+        "reverted_paths": revert_paths,
+        "kept_paths": result["kept_paths"],
+        "unrelated_dirty": sorted(unrelated_before),
+        "unrelated_dirty_preserved": unrelated_after == unrelated_before,
+        "ts": time.time(),
+    }
+    art_id = _record_json_artifact(
+        conn,
+        scope_id,
+        _UNDO_ARTIFACT,
+        receipt,
+        producer="swarm-undo",
+        meta={"method": method, "base_sha": base, "landed_sha": landed},
+    )
+    _kv_set(conn, facts["root_swarm_id"], "last_undo", receipt)
+    _t._driver.signal_board_event()
+    return {
+        **result,
+        "ok": True,
+        "method": method,
+        "head_after": head_after,
+        "reverted_count": len(revert_paths),
+        "unrelated_dirty_preserved": unrelated_after == unrelated_before,
+        "unrelated_dirty_after": sorted(unrelated_after),
+        "remaining_swarm_dirty": sorted(remaining_swarm),
+        "undo_artifact_id": art_id,
+    }
+
+
+def undo_scopes(
+    conn: Any,
+    *,
+    scope_id: str = "",
+    all_scopes: bool = False,
+    keep_paths: list[str] | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Undo one scope, or every landed scope of this swarm (``--all``), newest landing first."""
+    if not all_scopes:
+        res = undo_scope_git(conn, scope_id, keep_paths=keep_paths, force=force, dry_run=dry_run)
+        return {"ok": bool(res.get("ok")), "scopes": [res], **{k: v for k, v in res.items() if k != "ok"}}
+    root_id = _scope_root_id(conn, scope_id)
+    candidates: list[str] = []
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT scope_id FROM scopes WHERE root_swarm_id=? ORDER BY depth DESC, created_ts DESC",
+            (root_id,),
+        ).fetchall():
+            sid = str(r[0])
+            facts = git_facts(conn, sid)
+            if facts.get("base_sha") and facts.get("landed_sha") and facts["base_sha"] != facts["landed_sha"]:
+                candidates.append(sid)
+    results: list[dict[str, Any]] = []
+    undone_roots: set[str] = set()
+    for sid in candidates:
+        facts = git_facts(conn, sid)
+        proj = facts["project_root"]
+        if proj in undone_roots:
+            continue
+        res = undo_scope_git(conn, sid, keep_paths=keep_paths, force=force, dry_run=dry_run)
+        results.append(res)
+        if res.get("ok"):
+            undone_roots.add(proj)
+    ok = bool(results) and all(bool(r.get("ok")) for r in results)
+    return {"ok": ok, "scopes": results, "count": len(results)}
+
+
+# ── partial harvest ──────────────────────────────────────────────────────────
+
+
+def _lane_branches(conn: Any, scope_id: str) -> list[dict[str, Any]]:
+    """Candidate lane branches with the step status that decides whether they may land."""
+    lanes: list[dict[str, Any]] = []
+    steps = {int(s["step_id"]): s for s in (_t._bus.step_list(conn, scope_id) or [])}
+    rows: list[dict[str, Any]] = []
+    mq = getattr(_t._bus, "merge_queue_list", None)
+    if callable(mq):
+        with contextlib.suppress(Exception):
+            rows = [dict(r) for r in (mq(conn, scope_id, limit=200) or [])]
+    seen: set[str] = set()
+    for r in rows:
+        br = str(r.get("branch_name") or "").strip()
+        if not br or br in seen:
+            continue
+        seen.add(br)
+        sid = int(r.get("step_id") or 0)
+        step = steps.get(sid) or {}
+        lanes.append(
+            {
+                "branch": br,
+                "lane": str(r.get("lane_name") or br),
+                "step_id": sid,
+                "status": str(step.get("status") or r.get("state") or ""),
+                "queue_state": str(r.get("state") or ""),
+            }
+        )
+    if not lanes:
+        # Fallback: a live worktree's checked-out branch, keyed by its member's step.
+        with contextlib.suppress(Exception):
+            for m in _t._bus.roster_list(conn, scope_id) or []:
+                wt = str(m.get("worktree_path") or "").strip()
+                if not wt or not os.path.isdir(wt):
+                    continue
+                br = _git_branch(wt)
+                if not br or br == "HEAD" or br in seen:
+                    continue
+                seen.add(br)
+                st = _t._bus.step_for_session(conn, scope_id, str(m.get("child_session") or "")) or {}
+                lanes.append(
+                    {
+                        "branch": br,
+                        "lane": str(m.get("role_name") or br),
+                        "step_id": int(st.get("step_id") or 0),
+                        "status": str(st.get("status") or ""),
+                        "queue_state": "worktree",
+                    }
+                )
+    return lanes
+
+
+def harvest_partial(
+    conn: Any,
+    scope_id: str,
+    *,
+    reason: str = "",
+    cancel_rest: bool = True,
+    project_root: str = "",
+) -> dict[str, Any]:
+    """Commit verified lane diffs, then cancel — with an honest manifest of what was not verified.
+
+    Verified = the lane's step reached ``done``/``verified``/``passed`` **and** its branch still
+    exists. Everything else (blocked, failed, still pending, conflicting) is parked in the
+    manifest as a follow-up item; nothing is silently described as landed. The swarm database is
+    left in place for inspection and the manifest is stored as an artifact before the cancel.
+    """
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    if not scope:
+        return {"ok": False, "error": f"scope {scope_id!r} not found", "error_code": "not_found"}
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    proj = str(project_root or _t._scope_project_root(conn, scope_id) or "").strip()
+    verified_status = {"done", "verified", "passed"}
+    lanes = _lane_branches(conn, scope_id)
+    landed: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    if not _git_is_repo(proj):
+        return {
+            "ok": False,
+            "scope_id": scope_id,
+            "error": "project root is not a git repository",
+            "error_code": "not_a_repo",
+        }
+    head_before = _git_rev(proj, "HEAD")
+    id_args = _git_identity_args(proj)
+    for lane in lanes:
+        br = str(lane.get("branch") or "")
+        status = str(lane.get("status") or "").lower()
+        if status not in verified_status:
+            unverified.append({**lane, "reason": f"step status is {status or 'unknown'}, not done/verified"})
+            continue
+        if not _git_rev(proj, br):
+            unverified.append({**lane, "reason": "branch ref is missing"})
+            continue
+        if _git_ancestor(proj, br, "HEAD"):
+            landed.append({**lane, "commit": _git_rev(proj, br), "already_landed": True})
+            continue
+        merge = _git([*id_args, "merge", "--no-ff", "--no-edit", br], proj)
+        if int(merge.returncode or 0) == 0:
+            landed.append({**lane, "commit": _git_rev(proj, "HEAD"), "already_landed": False})
+            continue
+        cf = _git_out(["diff", "--name-only", "--diff-filter=U"], proj)
+        cfiles = [ln.strip() for ln in cf.splitlines() if ln.strip()]
+        _git(["merge", "--abort"], proj)
+        item = {**lane, "reason": "merge conflict", "conflict_files": cfiles}
+        conflicts.append(item)
+        unverified.append(item)
+
+    head_after = _git_rev(proj, "HEAD")
+    follow_ups: list[dict[str, Any]] = []
+    camp_fn = getattr(_t._bus, "campaign_for_scope", None)
+    camp = {}
+    if callable(camp_fn):
+        with contextlib.suppress(Exception):
+            camp = camp_fn(conn, scope_id) or {}
+    campaign_id = str((camp or {}).get("campaign_id") or "")
+    backlog_fn = getattr(_t._bus, "backlog_add", None)
+    for item in unverified:
+        title = f"[follow-up] {item.get('lane') or item.get('branch')}: {item.get('reason')}"[:240]
+        entry = {"title": title, "scope_id": scope_id, "step_id": item.get("step_id", 0), "reason": item.get("reason")}
+        if campaign_id and callable(backlog_fn):
+            with contextlib.suppress(Exception):
+                added = backlog_fn(conn, campaign_id, title=title, priority=0, source="harvest_partial")
+                entry["backlog_item_id"] = int((added or {}).get("item_id") or (added or {}).get("id") or 0)
+        follow_ups.append(entry)
+
+    manifest = {
+        "v": 1,
+        "scope_id": scope_id,
+        "root_swarm_id": root_id,
+        "project_root": proj,
+        "head_before": head_before,
+        "head_after": head_after,
+        "landed": landed,
+        "unverified": unverified,
+        "conflicts": conflicts,
+        "follow_ups": follow_ups,
+        "verified_count": len(landed),
+        "unverified_count": len(unverified),
+        "reason": _redact_secrets(reason or "partial harvest", 500),
+        "ts": time.time(),
+    }
+    art_id = _record_json_artifact(
+        conn,
+        scope_id,
+        _HARVEST_MANIFEST_ARTIFACT,
+        manifest,
+        producer="swarm-harvest",
+        meta={"landed": len(landed), "unverified": len(unverified)},
+    )
+    if landed:
+        _kv_set(conn, root_id, "base_sha", head_before)
+        _kv_set(conn, root_id, "landed_sha", head_after)
+    cancelled = False
+    if cancel_rest:
+        cancel_fn = getattr(_t._bus, "scope_cancel", None)
+        if callable(cancel_fn):
+            with contextlib.suppress(Exception):
+                cancel_fn(conn, scope_id, reason=reason or "partial harvest: verified work committed")
+                cancelled = True
+    _t._driver.signal_board_event()
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "landed": landed,
+        "landed_count": len(landed),
+        "unverified": unverified,
+        "unverified_count": len(unverified),
+        "follow_ups": follow_ups,
+        "manifest_artifact_id": art_id,
+        "head_before": head_before,
+        "head_after": head_after,
+        "cancelled": cancelled,
+        "swarm_db_kept": True,
+    }
+
+
+# ── proof capsule ────────────────────────────────────────────────────────────
+
+
+def _replay_command(conn: Any, scope_id: str) -> str:
+    seq = 0
+    with contextlib.suppress(Exception):
+        row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE scope_id=?", (scope_id,)).fetchone()
+        seq = int((row[0] if row else 0) or 0)
+    return f"/swarm-replay {scope_id}:{seq}"
+
+
+def _per_file_diffs(project_root: str, base: str, landed: str, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for f in files[:120]:
+        path = str(f.get("path") or "")
+        if not path:
+            continue
+        patch = ""
+        if _git_is_repo(project_root) and base and landed:
+            res = _git(["diff", "--no-ext-diff", base, landed, "--", path], project_root, timeout=20)
+            if int(res.returncode or 0) == 0:
+                patch = _redact_secrets(res.stdout or "", 12_000)
+        out.append({**f, "patch": patch})
+    return out
+
+
+def build_proof_capsule(conn: Any, scope_id: str, *, project_root: str = "") -> dict[str, Any]:
+    """Build one self-contained HTML proof capsule (result, steps, verdicts, diffs, cost, replay).
+
+    No external stylesheet, font, image or script is referenced: the file opens standalone in any
+    browser with networking off. Every string passes :func:`_redact_secrets` before it is embedded.
+    """
+    receipt = build_completion_receipt(conn, scope_id, project_root=project_root)
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    files = (receipt.get("git") or {}).get("files") or []
+    diffs = _per_file_diffs(receipt["project_root"], (receipt.get("git") or {}).get("base_sha", ""),
+                            (receipt.get("git") or {}).get("landed_sha", ""), files)
+    replay_cmd = _replay_command(conn, scope_id)
+    capsule = {
+        "schema": "hermes-swarm/proof-capsule@1",
+        "generated_ts": time.time(),
+        "scope_id": scope_id,
+        "goal": receipt.get("goal") or "",
+        "summary": receipt.get("summary") or "",
+        "state": receipt.get("state") or "",
+        "verified": bool((scope.get("state") or "") == "closed" and (receipt.get("verdicts") or [])),
+        "elapsed_s": receipt.get("elapsed_s") or 0.0,
+        "cost": receipt.get("cost") or {},
+        "git": receipt.get("git") or {},
+        "steps": receipt.get("steps") or [],
+        "verdicts": receipt.get("verdicts") or [],
+        "checks": receipt.get("checks") or [],
+        "deliverables": receipt.get("deliverables") or [],
+        "diffs": diffs,
+        "replay_command": replay_cmd,
+    }
+    data_json = json.dumps(capsule, ensure_ascii=False).replace("</", "<\\/")
+    html_doc = _capsule_html(capsule, data_json)
+    encoded = html_doc.encode("utf-8")
+    if len(encoded) > _CAPSULE_MAX_BYTES:
+        # Keep the capsule honest and openable: shed diff bodies first, never the verdicts.
+        capsule["diffs"] = [{k: v for k, v in d.items() if k != "patch"} for d in diffs]
+        capsule["truncated_diffs"] = True
+        data_json = json.dumps(capsule, ensure_ascii=False).replace("</", "<\\/")
+        html_doc = _capsule_html(capsule, data_json)
+        encoded = html_doc.encode("utf-8")
+    sha = hashlib.sha256(encoded).hexdigest()
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "html": html_doc,
+        "data": capsule,
+        "sha256": sha,
+        "bytes": len(encoded),
+        "filename": f"{_CAPSULE_ARTIFACT_PREFIX}{_git_slug(scope_id)}.html",
+        "replay_command": replay_cmd,
+    }
+
+
+def _esc(value: Any, limit: int = 4000) -> str:
+    return _html.escape(_redact_secrets(value, limit), quote=True)
+
+
+def _capsule_html(c: dict[str, Any], data_json: str) -> str:
+    git = c.get("git") or {}
+    cost = c.get("cost") or {}
+    rows = []
+    for s in c.get("steps") or []:
+        rows.append(
+            "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s/%s</td></tr>"
+            % (
+                _esc(s.get("step_id"), 12),
+                _esc(s.get("name"), 120),
+                _esc(s.get("role_profile"), 40),
+                _esc(s.get("status"), 24),
+                _esc(s.get("attempt"), 8),
+                _esc(s.get("max_attempts"), 8),
+            )
+        )
+    verdicts = "".join(
+        "<li><span class='pill %s'>%s</span> step #%s · judge %s%s</li>"
+        % (
+            "pass" if str(v.get("verdict") or "").upper() == "PASS" else "fail",
+            _esc(v.get("verdict"), 12),
+            _esc(v.get("step_id"), 12),
+            _esc(v.get("judge"), 80),
+            " · self-verdict (does not verify)" if v.get("self_verdict") else "",
+        )
+        for v in c.get("verdicts") or []
+    ) or "<li class='muted'>No independent verdict recorded.</li>"
+    checks = "".join(
+        "<tr><td><code>%s</code></td><td>%s</td><td>%s</td></tr>"
+        % (
+            _esc(k.get("cmd"), 200),
+            "—" if k.get("exit_code") is None else _esc(k.get("exit_code"), 8),
+            _esc(k.get("summary"), 300),
+        )
+        for k in c.get("checks") or []
+    ) or "<tr><td colspan='3' class='muted'>No check artifacts recorded.</td></tr>"
+    diffs = "".join(
+        "<details><summary><code>%s</code> <span class='muted'>+%s −%s</span></summary><pre>%s</pre></details>"
+        % (
+            _esc(d.get("path"), 200),
+            _esc(d.get("added"), 8),
+            _esc(d.get("deleted"), 8),
+            _esc(d.get("patch") or "(diff body not captured)", 12_000),
+        )
+        for d in c.get("diffs") or []
+    ) or "<p class='muted'>No per-file diffs captured (no git range).</p>"
+    deliverables = "".join(
+        "<li><code>%s</code> <span class='muted'>%s · %s bytes</span></li>"
+        % (_esc(d.get("name"), 200), _esc(d.get("type"), 24), _esc(d.get("bytes"), 16))
+        for d in c.get("deliverables") or []
+    ) or "<li class='muted'>No deliverable artifacts.</li>"
+    commits = "".join(
+        "<li><code>%s</code> %s</li>" % (_esc(k.get("sha")[:12], 20), _esc(k.get("summary"), 200))
+        for k in git.get("commits") or []
+    ) or "<li class='muted'>No commits landed.</li>"
+    return """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swarm proof capsule · {scope}</title>
+<style>
+:root{{color-scheme:dark}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:#0b0b0c;color:#e7e7ea;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
+main{{max-width:1040px;margin:0 auto;padding:32px 20px 64px}}
+h1{{font-size:22px;margin:0 0 4px}}
+h2{{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#9a9aa2;margin:28px 0 10px}}
+.muted{{color:#8b8b93}}
+.card{{border:1px solid #24242a;border-radius:12px;padding:16px 18px;background:#121216;margin:12px 0}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}}
+.k{{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#8b8b93}}
+.v{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;word-break:break-all}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+td,th{{text-align:left;padding:6px 8px;border-bottom:1px solid #222228;vertical-align:top}}
+th{{color:#9a9aa2;font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.06em}}
+code,pre{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}}
+pre{{white-space:pre-wrap;word-break:break-word;background:#0d0d10;border:1px solid #222228;border-radius:8px;padding:10px;max-height:420px;overflow:auto}}
+ul{{margin:0;padding-left:18px}}
+li{{margin:4px 0}}
+.pill{{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid #2c2c34;font-size:11px;font-weight:600}}
+.pill.pass{{border-color:#2f6f3f;color:#7ee29b}}
+.pill.fail{{border-color:#7a3030;color:#ff9b9b}}
+details{{margin:8px 0}}
+summary{{cursor:pointer}}
+footer{{margin-top:32px;color:#8b8b93;font-size:12px}}
+</style></head>
+<body><main>
+<h1>{goal}</h1>
+<p class="muted">{summary}</p>
+<div class="card"><div class="grid">
+  <div><div class="k">Result</div><div class="v">{state}</div></div>
+  <div><div class="k">Verified</div><div class="v">{verified}</div></div>
+  <div><div class="k">Elapsed</div><div class="v">{elapsed}</div></div>
+  <div><div class="k">Cost</div><div class="v">${cost}</div></div>
+  <div><div class="k">Tokens</div><div class="v">{tokens}</div></div>
+  <div><div class="k">Range</div><div class="v">{base} → {landed}</div></div>
+</div></div>
+
+<h2>Deliverables</h2><div class="card"><ul>{deliverables}</ul></div>
+
+<h2>Landed commits</h2><div class="card"><ul>{commits}</ul></div>
+
+<h2>Steps</h2><div class="card"><table>
+<thead><tr><th>#</th><th>Lane</th><th>Role</th><th>Status</th><th>Attempt</th></tr></thead>
+<tbody>{rows}</tbody></table></div>
+
+<h2>Independent verdicts</h2><div class="card"><ul>{verdicts}</ul></div>
+
+<h2>Verification commands</h2><div class="card"><table>
+<thead><tr><th>Command</th><th>Exit</th><th>Summary</th></tr></thead>
+<tbody>{checks}</tbody></table></div>
+
+<h2>Per-file diffs</h2><div class="card">{diffs}</div>
+
+<h2>Replay</h2><div class="card"><pre>{replay}</pre>
+<p class="muted">Run this in the owning chat to replay the board at the final sequence.</p></div>
+
+<footer>Self-contained proof capsule · scope {scope} · generated {generated}. No external requests.</footer>
+<script type="application/json" id="capsule-data">{data}</script>
+</main></body></html>
+""".format(
+        scope=_esc(c.get("scope_id"), 120),
+        goal=_esc(c.get("goal") or c.get("scope_id") or "Swarm proof capsule", 300),
+        summary=_esc(c.get("summary") or "(no summary recorded)", 1200),
+        state=_esc(c.get("state") or "unknown", 40),
+        verified="yes" if c.get("verified") else "no",
+        elapsed=f"{float(c.get('elapsed_s') or 0):.1f}s",
+        cost=f"{float(cost.get('cost_usd') or 0):.4f}",
+        tokens=_esc(cost.get("tokens") or 0, 16),
+        base=_esc((git.get("base_sha") or "?")[:12], 20),
+        landed=_esc((git.get("landed_sha") or "?")[:12], 20),
+        deliverables=deliverables,
+        commits=commits,
+        rows="".join(rows) or "<tr><td colspan='5' class='muted'>No steps.</td></tr>",
+        verdicts=verdicts,
+        checks=checks,
+        diffs=diffs,
+        replay=_esc(c.get("replay_command") or "", 300),
+        generated=_esc(time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()), 40),
+        data=data_json,
+    )
+
+
+def export_capsule(
+    conn: Any,
+    scope_id: str,
+    *,
+    out_dir: str = "",
+    project_root: str = "",
+    write_file: bool = True,
+) -> dict[str, Any]:
+    """Build the capsule, write the standalone file, and register it as a gateway-served artifact."""
+    built = build_proof_capsule(conn, scope_id, project_root=project_root)
+    if not built.get("ok"):
+        return built
+    html_doc = str(built["html"])
+    target_dir = Path(out_dir).expanduser() if str(out_dir or "").strip() else (
+        Path(_t._canonical_bus_root_for_conn(conn)) / "capsules"
+    )
+    path = ""
+    if write_file:
+        with contextlib.suppress(Exception):
+            target_dir.mkdir(parents=True, exist_ok=True)
+            fp = target_dir / str(built["filename"])
+            fp.write_text(html_doc, encoding="utf-8")
+            path = str(fp)
+    max_body = int(getattr(_t._bus, "MAX_ARTIFACT_BODY", 500_000) or 500_000)
+    body = html_doc if len(html_doc.encode("utf-8")) <= max_body else html_doc[: max_body - 30]
+    art_id = 0
+    fn = getattr(_t._bus, "artifact_add", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            info = fn(
+                conn,
+                scope_id,
+                "swarm-capsule",
+                str(built["filename"]),
+                type_value="file",
+                body=body,
+                meta={
+                    "mime": "text/html",
+                    "sha256": built["sha256"],
+                    "path": path,
+                    "replay_command": built["replay_command"],
+                    "truncated": bool(len(body) < len(html_doc)),
+                },
+                mime_type="text/html",
+                sha256=built["sha256"],
+                byte_size=int(built["bytes"]),
+            )
+            art_id = int((info or {}).get("id") or 0)
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "path": path,
+        "artifact_id": art_id,
+        "filename": built["filename"],
+        "sha256": built["sha256"],
+        "bytes": built["bytes"],
+        "replay_command": built["replay_command"],
+        "download_url": (
+            f"/api/plugins/hermes-swarm/artifact?artifact_id={art_id}" if art_id else ""
+        ),
+    }
+
+
+# ── pause / resume (dashboard card backend) ─────────────────────────────────
+
+
+def _set_runtime_suspended(scope_id: str, suspended: bool) -> None:
+    """Mirror the suspension into the in-process guard table, when a hook module is loaded."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    for name in (f"{pkg}._hooks.session_maps", "hermes_swarm._hooks.session_maps", "plugin._hooks.session_maps"):
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        fn = getattr(mod, "set_scope_suspended", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(scope_id, bool(suspended))
+            return
+
+
+def resume_paused_scope(
+    conn: Any,
+    scope_id: str,
+    *,
+    actor_session: str = "",
+    reason: str = "",
+    wake_coordinator: bool = True,
+) -> dict[str, Any]:
+    """Clear a scope's suspension (the dashboard resume path) and wake its coordinator.
+
+    This is the same state transition ``hive_scope(action='resume')`` performs, exposed as a plain
+    function so the gateway route can call it in-process without going through a tool dispatch.
+    """
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    if not scope:
+        return {"ok": False, "error": f"scope {scope_id!r} not found", "error_code": "not_found"}
+    state = str(scope.get("state") or "open").strip().lower()
+    if state in ("closed", "cancelled"):
+        return {"ok": False, "error": f"scope is {state}; resume is not possible", "error_code": "scope_closed"}
+    lp = _t._driver._json_loads(scope.get("loop_spec_json"), {})
+    if not isinstance(lp, dict):
+        lp = {}
+    was_suspended = bool(lp.get("suspended"))
+    lp["suspended"] = False
+    lp["primary_unlocked"] = False
+    lp["resumed_ts"] = time.time()
+    if reason:
+        lp["resume_reason"] = _redact_secrets(reason, 500)
+    _t._driver._db_write(
+        conn,
+        lambda: conn.execute(
+            "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+            (json.dumps(lp, ensure_ascii=False), scope_id),
+        ),
+    )
+    mute_fn = getattr(_t._bus, "scope_set_watchdog_muted", None)
+    if callable(mute_fn):
+        with contextlib.suppress(Exception):
+            mute_fn(conn, scope_id, False)
+    _set_runtime_suspended(scope_id, False)
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    woke: list[str] = []
+    if wake_coordinator:
+        coord_fn = getattr(_t._bus, "latest_scope_coordinator", None)
+        coord = {}
+        if callable(coord_fn):
+            with contextlib.suppress(Exception):
+                coord = coord_fn(conn, scope_id) or {}
+        if not coord:
+            with contextlib.suppress(Exception):
+                for m in _t._bus.roster_list(conn, scope_id) or []:
+                    if _t._driver.is_coordinator_role(str(m.get("role_profile") or "")) and str(m.get("state") or "") != "retired":
+                        coord = dict(m)
+                        break
+        coord_session = str((coord or {}).get("child_session") or "").strip()
+        if coord_session:
+            wake = getattr(_t._driver, "wake_teammate", None)
+            if callable(wake):
+                with contextlib.suppress(Exception):
+                    wres = wake(
+                        root_id,
+                        scope_id,
+                        coord_session,
+                        "[Scope resumed] The human resumed this swarm from the cockpit. "
+                        "Re-read the board and continue the current step.",
+                        conn=conn,
+                        by_session=actor_session or "owner",
+                        reason="scope_resume",
+                    )
+                    if isinstance(wres, dict) and (wres.get("woke") or wres.get("steered") or wres.get("queued")):
+                        woke.append(coord_session)
+    _t._driver.signal_board_event()
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "suspended": False,
+        "was_suspended": was_suspended,
+        "woke": woke,
+        "state": state,
+    }
+
+
+# ── snapshot export / import ────────────────────────────────────────────────
+
+
+def _anchor_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip().startswith("{"):
+        with contextlib.suppress(Exception):
+            val = json.loads(raw)
+            return val if isinstance(val, dict) else {}
+    return {}
+
+
+def _sanitize_loop_spec(raw: Any) -> dict[str, Any]:
+    lp = _anchor_dict(raw)
+    out: dict[str, Any] = {}
+    for key, val in lp.items():
+        if isinstance(val, str):
+            out[key] = _redact_secrets(val, 2000)
+        elif isinstance(val, (int, float, bool)) or val is None:
+            out[key] = val
+        elif isinstance(val, dict):
+            out[key] = {k: _redact_secrets(v, 500) if isinstance(v, str) else v for k, v in val.items()}
+        elif isinstance(val, list):
+            out[key] = [_redact_secrets(v, 500) if isinstance(v, str) else v for v in val]
+    return out
+
+
+def export_snapshot(conn: Any, scope_id: str, *, include_messages: bool = True) -> dict[str, Any]:
+    """Portable JSON snapshot of one swarm (scopes, steps, members, verdicts, artifacts, messages)."""
+    scope = _t._bus.scope_get(conn, scope_id) or {}
+    if not scope:
+        return {"ok": False, "error": f"scope {scope_id!r} not found", "error_code": "not_found"}
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    scope_rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC", (root_id,)
+    ).fetchall()]
+    scopes_out = []
+    for r in scope_rows:
+        scopes_out.append(
+            {
+                "scope_id": str(r["scope_id"]),
+                "root_swarm_id": str(r.get("root_swarm_id") or ""),
+                "parent_scope_id": r.get("parent_scope_id"),
+                "parent_step_id": r.get("parent_step_id"),
+                "depth": int(r.get("depth") or 0),
+                "owner_session": str(r.get("owner_session") or ""),
+                "tier": str(r.get("tier") or "B"),
+                "state": str(r.get("state") or "open"),
+                "summary": _redact_secrets(r.get("summary") or "", 2000),
+                "vision_anchor": _anchor_dict(r.get("vision_anchor_json")),
+                "plan": _anchor_dict(r.get("plan_json")),
+                "loop_spec": _sanitize_loop_spec(r.get("loop_spec_json")),
+                "domain_profile": str(r.get("domain_profile") or "auto"),
+                "max_members": int(r.get("max_members") or 0),
+                "created_ts": r.get("created_ts"),
+                "closed_ts": r.get("closed_ts"),
+                "closed_by": r.get("closed_by"),
+            }
+        )
+    steps_out = []
+    for r in conn.execute(
+        "SELECT s.* FROM steps s JOIN scopes c ON c.scope_id=s.scope_id"
+        " WHERE c.root_swarm_id=? ORDER BY s.scope_id ASC, s.step_id ASC LIMIT 500",
+        (root_id,),
+    ).fetchall():
+        d = dict(r)
+        steps_out.append(
+            {
+                "scope_id": str(d.get("scope_id")),
+                "step_id": int(d.get("step_id") or 0),
+                "name": str(d.get("name") or ""),
+                "role_profile": str(d.get("role_profile") or "coder"),
+                "kind": str(d.get("kind") or "lane"),
+                "status": str(d.get("status") or "pending"),
+                "attempt": int(d.get("attempt") or 1),
+                "max_attempts": int(d.get("max_attempts") or 1),
+                "depends_on": _anchor_dict(d.get("depends_on_json")) or [],
+                "work_packet": _sanitize_loop_spec(d.get("work_packet_json")),
+                "requires_verdict": bool(d.get("requires_verdict")),
+                "evidence_cmd": _redact_secrets(d.get("evidence_cmd") or "", 500),
+                "lane_key": str(d.get("lane_key") or ""),
+                "child_session": str(d.get("child_session") or ""),
+            }
+        )
+    members_out = []
+    for r in conn.execute(
+        "SELECT r.* FROM roster r JOIN scopes s ON s.scope_id=r.scope_id WHERE s.root_swarm_id=?"
+        " ORDER BY r.started_ts ASC LIMIT 200",
+        (root_id,),
+    ).fetchall():
+        d = dict(r)
+        members_out.append(
+            {
+                "scope_id": str(d.get("scope_id")),
+                "child_session": str(d.get("child_session") or ""),
+                "role_name": str(d.get("role_name") or ""),
+                "role_profile": str(d.get("role_profile") or "coder"),
+                "parent_session": str(d.get("parent_session") or ""),
+                "state": str(d.get("state") or "active"),
+                "goal": _redact_secrets(d.get("goal") or "", 600),
+                "model": str(d.get("model") or ""),
+                "provider": str(d.get("provider") or ""),
+            }
+        )
+    artifacts_out = []
+    for r in conn.execute(
+        "SELECT a.id, a.scope_id, a.step_id, a.name, a.type, a.body, a.meta_json, a.created_ts"
+        " FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id WHERE s.root_swarm_id=?"
+        " ORDER BY a.id ASC LIMIT 300",
+        (root_id,),
+    ).fetchall():
+        d = dict(r)
+        artifacts_out.append(
+            {
+                "scope_id": str(d.get("scope_id")),
+                "step_id": int(d.get("step_id") or 0),
+                "name": _redact_secrets(d.get("name") or "", 200),
+                "type": str(d.get("type") or ""),
+                "body": _redact_secrets(d.get("body") or "", 4000),
+                "meta": _sanitize_loop_spec(d.get("meta_json")),
+            }
+        )
+    messages_out = []
+    if include_messages:
+        with contextlib.suppress(Exception):
+            for r in conn.execute(
+                "SELECT m.* FROM messages m JOIN scopes s ON s.scope_id=m.scope_id WHERE s.root_swarm_id=?"
+                " ORDER BY m.id DESC LIMIT ?",
+                (root_id, _SNAPSHOT_MAX_MESSAGES),
+            ).fetchall():
+                d = dict(r)
+                messages_out.append(
+                    {
+                        "scope_id": str(d.get("scope_id")),
+                        "sender_name": str(d.get("sender_name") or ""),
+                        "kind": str(d.get("kind") or "info"),
+                        "body": _redact_secrets(d.get("body") or "", 4000),
+                        "ts": d.get("ts"),
+                    }
+                )
+    snapshot = {
+        "schema": _SNAPSHOT_SCHEMA,
+        "exported_ts": time.time(),
+        "source": {"root_swarm_id": root_id, "scope_id": scope_id},
+        "root": scopes_out[0] if scopes_out else {},
+        "scopes": scopes_out,
+        "steps": steps_out,
+        "members": members_out,
+        "artifacts": artifacts_out,
+        "messages": messages_out,
+        "counts": {
+            "scopes": len(scopes_out),
+            "steps": len(steps_out),
+            "members": len(members_out),
+            "artifacts": len(artifacts_out),
+            "messages": len(messages_out),
+        },
+    }
+    return {"ok": True, "snapshot": snapshot, "scope_id": scope_id, "counts": snapshot["counts"]}
+
+
+def import_snapshot(
+    conn: Any,
+    snapshot: Any,
+    *,
+    owner_session: str = "",
+    new_scope_id: str = "",
+    project_root: str = "",
+) -> dict[str, Any]:
+    """Recreate a swarm from :func:`export_snapshot` output under a new scope id.
+
+    Import is deliberately additive: it never writes into the source scope's rows, never re-runs a
+    verifier, and never claims a lane's old branch/worktree. Artifacts are restored as metadata +
+    redacted body so a diff still reads, and messages are restored as one ``imported-messages``
+    artifact instead of being re-posted (an import must not wake a coordinator).
+    """
+    if not isinstance(snapshot, dict) or str(snapshot.get("schema") or "") != _SNAPSHOT_SCHEMA:
+        return {"ok": False, "error": f"snapshot schema must be {_SNAPSHOT_SCHEMA!r}", "error_code": "bad_schema"}
+    root_src = snapshot.get("root") or {}
+    owner = str(owner_session or root_src.get("owner_session") or "").strip()
+    if not owner:
+        return {"ok": False, "error": "owner_session is required to import", "error_code": "no_owner"}
+    src_id = str(root_src.get("scope_id") or (snapshot.get("source") or {}).get("scope_id") or "swarm")
+    new_id = str(new_scope_id or "").strip() or f"{_git_slug(src_id)}-copy-{hashlib.sha1(str(time.time()).encode()).hexdigest()[:6]}"
+    if _t._bus.scope_get(conn, new_id):
+        return {"ok": False, "error": f"scope {new_id!r} already exists", "error_code": "scope_exists"}
+    id_map: dict[str, str] = {}
+    loop_spec = _sanitize_loop_spec(root_src.get("loop_spec"))
+    if project_root:
+        loop_spec["project_root"] = str(project_root)
+        loop_spec["cwd"] = str(project_root)
+    try:
+        _t._bus.scope_open(
+            conn,
+            root_swarm_id=new_id,
+            scope_id=new_id,
+            owner_session=owner,
+            tier=str(root_src.get("tier") or "B"),
+            vision_anchor=root_src.get("vision_anchor") or {"goal": "Imported swarm"},
+            plan_json=root_src.get("plan") or {},
+            loop_spec=loop_spec,
+            domain_profile=str(root_src.get("domain_profile") or "auto"),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"scope_open failed: {exc}", "error_code": "import_failed"}
+    id_map[str(root_src.get("scope_id") or src_id)] = new_id
+    for sc in snapshot.get("scopes") or []:
+        if not isinstance(sc, dict):
+            continue
+        old = str(sc.get("scope_id") or "")
+        if not old or old in id_map:
+            continue
+        parent_old = str(sc.get("parent_scope_id") or "")
+        parent_new = id_map.get(parent_old)
+        if parent_old and not parent_new:
+            continue
+        child_new = f"{new_id}:{_git_slug(old.split(':')[-1])[:24]}"
+        with contextlib.suppress(Exception):
+            _t._bus.scope_open(
+                conn,
+                root_swarm_id=new_id,
+                parent_scope_id=parent_new,
+                scope_id=child_new,
+                owner_session=owner,
+                tier=str(sc.get("tier") or "B"),
+                vision_anchor=sc.get("vision_anchor") or {},
+                plan_json=sc.get("plan") or {},
+                loop_spec=_sanitize_loop_spec(sc.get("loop_spec")),
+                domain_profile=str(sc.get("domain_profile") or "auto"),
+            )
+            id_map[old] = child_new
+    imported_steps = 0
+    for st in snapshot.get("steps") or []:
+        if not isinstance(st, dict):
+            continue
+        old_scope = str(st.get("scope_id") or "")
+        new_scope = id_map.get(old_scope)
+        if not new_scope:
+            continue
+        try:
+            new_step = _t._bus.step_create(
+                conn,
+                new_scope,
+                name=str(st.get("name") or ""),
+                role_profile=str(st.get("role_profile") or "coder"),
+                kind=str(st.get("kind") or "lane"),
+                max_attempts=int(st.get("max_attempts") or 1),
+                work_packet=st.get("work_packet") or {},
+                requires_verdict=1 if st.get("requires_verdict") else 0,
+                evidence_cmd=str(st.get("evidence_cmd") or ""),
+                lane_key=str(st.get("lane_key") or "") or None,
+            )
+        except Exception:
+            continue
+        imported_steps += 1
+        status = str(st.get("status") or "pending")
+        with contextlib.suppress(Exception):
+            conn.execute(
+                "UPDATE steps SET status=?, attempt=? WHERE scope_id=? AND step_id=?",
+                (status, max(1, int(st.get("attempt") or 1)), new_scope, int(new_step)),
+            )
+    imported_members = 0
+    for m in snapshot.get("members") or []:
+        if not isinstance(m, dict):
+            continue
+        new_scope = id_map.get(str(m.get("scope_id") or ""))
+        if not new_scope:
+            continue
+        child = str(m.get("child_session") or "")
+        if not child:
+            continue
+        with contextlib.suppress(Exception):
+            _t._bus.roster_upsert(
+                conn,
+                new_scope,
+                f"import-{_git_slug(child)[:32]}-{imported_members}",
+                role_name=str(m.get("role_name") or ""),
+                role_profile=str(m.get("role_profile") or "coder"),
+                parent_session=str(m.get("parent_session") or ""),
+                state=str(m.get("state") or "retired") if str(m.get("state") or "") != "active" else _t._bus.STATE_ACTIVE,
+                goal=str(m.get("goal") or ""),
+                model=str(m.get("model") or ""),
+                provider=str(m.get("provider") or ""),
+            )
+            imported_members += 1
+    imported_artifacts = 0
+    add_fn = getattr(_t._bus, "artifact_add", None)
+    if callable(add_fn):
+        for a in snapshot.get("artifacts") or []:
+            if not isinstance(a, dict):
+                continue
+            new_scope = id_map.get(str(a.get("scope_id") or ""))
+            if not new_scope:
+                continue
+            with contextlib.suppress(Exception):
+                add_fn(
+                    conn,
+                    new_scope,
+                    "snapshot-import",
+                    str(a.get("name") or "imported-artifact"),
+                    type_value=str(a.get("type") or "note") if str(a.get("type") or "") in _t._bus.ARTIFACT_TYPES else "note",
+                    body=str(a.get("body") or ""),
+                    meta={**(a.get("meta") or {}), "imported": True},
+                )
+                imported_artifacts += 1
+    if snapshot.get("messages"):
+        _record_json_artifact(
+            conn,
+            new_id,
+            "imported-messages.json",
+            {"messages": snapshot.get("messages") or []},
+            producer="snapshot-import",
+            meta={"imported": True, "count": len(snapshot.get("messages") or [])},
+        )
+    root_state = str(root_src.get("state") or "").strip().lower()
+    if root_state in ("closed", "cancelled"):
+        with contextlib.suppress(Exception):
+            conn.execute(
+                "UPDATE scopes SET state=?, closed_ts=COALESCE(closed_ts, ?), closed_by=?, summary=?"
+                " WHERE scope_id=?",
+                (root_state, root_src.get("closed_ts") or time.time(), str(root_src.get("closed_by") or ""),
+                 str(root_src.get("summary") or ""), new_id),
+            )
+    with contextlib.suppress(Exception):
+        conn.commit()
+    with contextlib.suppress(Exception):
+        sync_fn = getattr(_t._bus, "catalog_sync_scope", None)
+        if callable(sync_fn):
+            sync_fn(conn, new_id, state=root_state or "open", project_root=project_root)
+    _t._driver.signal_board_event()
+    return {
+        "ok": True,
+        "scope_id": new_id,
+        "source_scope_id": src_id,
+        "scopes": len(id_map),
+        "steps": imported_steps,
+        "members": imported_members,
+        "artifacts": imported_artifacts,
+        "imported_messages": len(snapshot.get("messages") or []),
+    }

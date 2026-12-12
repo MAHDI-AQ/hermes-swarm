@@ -16,19 +16,33 @@ Public API (stable for commands, the desktop cockpit and tests):
 
 * :data:`PROFILE_NAMES` — canonical order of the ladder.
 * :data:`DEFAULT_PROFILE` — ``"P5"`` (Squad).
+* :data:`AUTO_PROFILE` — ``"auto"``: size the team from the goal at launch (v26.0).
 * :func:`profile_spec` — JSON-ready spec for one profile.
 * :func:`list_profiles` — specs for the whole ladder.
 * :func:`resolve_profile` / :func:`is_valid_profile` / :func:`normalise_profile`.
 * :func:`validate_profile_config` — config-key validation (never raises).
 * :func:`validate_seats` / :func:`seat_for_role` — advisory spawn validation.
+
+Elastic auto-sizing (v26.0 Wave 3.1), all deterministic and host-free:
+
+* :func:`is_auto_profile` — is this value "unset or auto"?
+* :func:`estimate_profile` — turn-0 blast-radius estimate over the goal and a repo index.
+* :func:`auto_team_plan` — the initial lane plan a fused launch materialises.
+* :func:`promotion_decision` — may the profile climb one rung on the ``P3→P5→P7→P12`` chain?
+* :func:`retrench_decision` — which surplus lanes park or retire as waves converge.
 """
 
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 DEFAULT_PROFILE = "P5"
+
+#: ``profile: auto`` — the team size is estimated from the goal at launch (v26.0).
+AUTO_PROFILE = "auto"
 
 #: Canonical order of the ladder (ascending logical seats).
 PROFILE_NAMES: tuple[str, ...] = (
@@ -658,10 +672,12 @@ def validate_profile_config(value: Any) -> tuple[bool, str]:
     text = str(value).strip()
     if not text:
         return True, "empty value uses the default profile"
+    if is_auto_profile(text):
+        return True, f"{AUTO_PROFILE} sizes the team from the goal at launch"
     if normalise_profile(text):
         return True, ""
     expected = " | ".join(PROFILE_NAMES)
-    return False, f"unknown profile {text!r} (expected one of: {expected})"
+    return False, f"unknown profile {text!r} (expected one of: {AUTO_PROFILE} | {expected})"
 
 
 def seat_for_role(preset: ProfilePreset | str, role: Any) -> Seat | None:
@@ -776,21 +792,633 @@ def current_profile(config: Mapping[str, Any] | None = None) -> ProfilePreset:
     return resolve_profile(value)
 
 
+# --------------------------------------------------------------------------- #
+# Elastic auto-sizing (v26.0 Wave 3.1)
+# --------------------------------------------------------------------------- #
+
+#: Tokens that mean "size the team from the goal at launch".
+_AUTO_TOKENS: frozenset[str] = frozenset({"auto", "autoteam", "adaptive", "elastic", "sizeauto"})
+
+#: The only ladder the live elastic promotion may climb (plan 3.1: P3 → P5 → P7 → P12).
+PROMOTION_CHAIN: tuple[str, ...] = ("P3", "P5", "P7", "P12")
+
+#: Directory names a repo index never descends into.
+_INDEX_IGNORED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "vendor",
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        "target",
+        ".next",
+        ".turbo",
+        "coverage",
+        ".idea",
+        ".vscode",
+    }
+)
+
+#: File extensions that count as work surface in a repo index.
+_INDEX_SOURCE_EXTS: frozenset[str] = frozenset(
+    {
+        ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+        ".go", ".rs", ".java", ".kt", ".swift", ".rb", ".php", ".cs", ".c", ".h", ".cpp",
+        ".css", ".scss", ".html", ".sql", ".sh", ".ps1", ".md", ".mdx", ".rst",
+    }
+)
+
+#: A path-like token in the goal that names an editable file.
+_FILE_REF_RE = re.compile(
+    r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|md|mdx|ya?ml|json|toml|css|scss|html|sql|sh|go|rs|java|kt|swift|rb|php|cs|c|h|cpp))(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+#: Path segment -> canonical surface bucket (so a path and a goal keyword agree).
+_SURFACE_ALIASES: dict[str, str] = {
+    "plugin": "plugin",
+    "plugins": "plugin",
+    "server": "gateway",
+    "gateway": "gateway",
+    "dashboard": "gateway",
+    "api": "gateway",
+    "desktop": "desktop",
+    "ui": "desktop",
+    "app": "desktop",
+    "docs": "docs",
+    "doc": "docs",
+    "documentation": "docs",
+    "scripts": "cli",
+    "script": "cli",
+    "bin": "cli",
+    "cli": "cli",
+    "skills": "skills",
+    "tests": "tests",
+    "test": "tests",
+}
+
+#: Surface buckets: (surface label, keyword list). Keywords are matched as lowercase substrings.
+_SURFACE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "plugin",
+        (
+            "plugin", "hive_", "bus.py", "board_state", "tool handler", "_tools", "_bus",
+            "_runner", "_hooks", "_guard", "_oracles", "_board", "pytest", "tool schema",
+        ),
+    ),
+    (
+        "desktop",
+        (
+            "desktop", "cockpit", "composer", "panel", "band", "plugin.js", "five-tab",
+            "tabs", "ssr", "react", "mascot", "status pill",
+        ),
+    ),
+    (
+        "gateway",
+        ("gateway", "dashboard", "fastapi", "endpoint", "route", "sse", "websocket", "api route"),
+    ),
+    ("docs", ("docs/", "readme", "changelog", "documentation", "adr", "guide")),
+    ("cli", ("cli", "/swarm", "installer", "scripts/install", "uninstall")),
+    ("skills", ("skill", "playbook")),
+)
+
+#: Words that mean "one small, contained change".
+_SINGLE_SIGNALS: tuple[str, ...] = (
+    "typo", "one file", "single file", "small bug", "one-line", "one line", "quick fix",
+    "direct question", "explain", "why does", "docstring", "rename", "pocket", "just ", "trivial",
+)
+
+#: Words that mean "a feature spanning a handful of files on one surface".
+_MULTI_FILE_SIGNALS: tuple[str, ...] = (
+    "feature", "implement", "add ", "refactor", "extend", "wire up", "several files",
+    "multi-file", "multi file", "endpoint", "migrate", "paginate", "tests for",
+)
+
+#: Words that mean "work that spans more than one surface".
+_MULTI_SURFACE_SIGNALS: tuple[str, ...] = (
+    "wave", "across", "every surface", "all surfaces", "multi-surface", "multi surface",
+    "end-to-end", "end to end", "full stack", "full-stack", "release", "rewrite",
+    "program", "campaign", "benchmark suite", "portfolio", "company-wide",
+)
+
+#: The subset of the above that alone justifies a multi-surface band (the rest only corroborate).
+_STRONG_SCOPE_SIGNALS: tuple[str, ...] = (
+    "every surface", "all surfaces", "multi-surface", "multi surface", "end-to-end",
+    "end to end", "full stack", "full-stack", "portfolio", "company-wide",
+)
+
+
+def is_auto_profile(value: Any) -> bool:
+    """True when *value* asks for elastic sizing (unset, empty, or an ``auto`` spelling)."""
+    if value is None or isinstance(value, bool):
+        return True
+    text = str(value).strip().lower().replace("-", "_").replace(" ", "_").replace(".", "")
+    if not text:
+        return True
+    if text in _AUTO_TOKENS:
+        return True
+    if text.startswith("profile"):
+        text = text[len("profile"):].strip("_:. -/")
+        return text in _AUTO_TOKENS
+    return False
+
+
+def _loose_paths(paths: Any) -> list[str]:
+    if paths is None:
+        return []
+    raw = [paths] if isinstance(paths, str) else list(paths) if isinstance(paths, (list, tuple, set)) else []
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip().replace("\\", "/").lstrip("./")
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _surface_of_path(path: str) -> str:
+    """Deterministic surface label for one repo-relative path (``plugin``, ``desktop``, ``docs``...).
+
+    Path labels collapse onto the same buckets the goal keywords use, so ``packages/plugin``
+    and the word "plugin" count as **one** surface instead of two.
+    """
+    parts = [p for p in str(path or "").replace("\\", "/").split("/") if p and p != "."]
+    if not parts:
+        return ""
+    lowered = [p.lower() for p in parts]
+    if "tests" in lowered or any(p.startswith("test_") for p in lowered):
+        return "tests"
+    if "packages" in lowered:
+        idx = lowered.index("packages")
+        if idx + 1 < len(lowered):
+            return _SURFACE_ALIASES.get(lowered[idx + 1], lowered[idx + 1])
+    head = lowered[0]
+    return _SURFACE_ALIASES.get(head, head)
+
+
+def index_repo(project_root: str, *, max_depth: int = 2, max_entries: int = 400) -> dict[str, Any]:
+    """Bounded, deterministic index of a repo root (top-level surfaces + file counts).
+
+    Walks at most ``max_depth`` levels and ``max_entries`` directory entries, sorted,
+    skipping dependency/build/VCS trees. Never raises: an unreadable or missing root
+    returns an empty index with ``ok`` false, so the estimate degrades to goal text only.
+    """
+    root = str(project_root or "").strip()
+    out: dict[str, Any] = {
+        "ok": False,
+        "root": root,
+        "surfaces": [],
+        "source_files": 0,
+        "truncated": False,
+        "capped": False,
+    }
+    if not root or not os.path.isdir(root):
+        return out
+    surfaces: dict[str, int] = {}
+    source_files = 0
+    seen = 0
+    stack: list[tuple[str, str, int]] = [(root, "", 0)]
+    try:
+        while stack:
+            abs_dir, rel_dir, depth = stack.pop()
+            if seen >= max_entries:
+                out["capped"] = True
+                break
+            try:
+                entries = sorted(os.scandir(abs_dir), key=lambda e: e.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                seen += 1
+                if seen >= max_entries:
+                    out["capped"] = True
+                    break
+                name = entry.name
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if name.lower() in _INDEX_IGNORED_DIRS or name.startswith("."):
+                            continue
+                        if depth < max_depth:
+                            stack.append((entry.path, rel, depth + 1))
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                except OSError:
+                    continue
+                if ext not in _INDEX_SOURCE_EXTS:
+                    continue
+                source_files += 1
+                label = _surface_of_path(rel)
+                if label:
+                    surfaces[label] = surfaces.get(label, 0) + 1
+    except Exception:  # pragma: no cover - a hostile FS must never break sizing
+        out["truncated"] = True
+    out["ok"] = True
+    out["surfaces"] = sorted(surfaces)
+    out["surface_files"] = {key: surfaces[key] for key in sorted(surfaces)}
+    out["source_files"] = int(source_files)
+    out["entries_scanned"] = int(seen)
+    return out
+
+
+def estimate_profile(
+    goal: Any = "",
+    *,
+    constraints: Any = "",
+    acceptance: Any = "",
+    paths: Any = None,
+    project_root: str = "",
+    file_index: Mapping[str, Any] | None = None,
+    default: str = DEFAULT_PROFILE,
+) -> dict[str, Any]:
+    """Deterministic turn-0 blast-radius estimate: goal + explicit paths + repo index -> preset.
+
+    The ladder mapping is fixed by plan 3.1:
+
+    * single file / small bug / direct question -> ``P3``;
+    * multi-file work (2–8 files, one surface) -> ``P5`` / ``P7``;
+    * multi-surface work -> ``P9`` / ``P12``.
+
+    Pure function of its inputs (no clock, no randomness, sorted traversal), so the same
+    goal and repo always pick the same preset.
+    """
+    text = " ".join(
+        str(part or "").strip()
+        for part in (goal, constraints, acceptance)
+    ).strip()
+    lowered = text.lower()
+    explicit = _loose_paths(paths)
+    referenced = sorted({m.group(1) for m in _FILE_REF_RE.finditer(text)})
+
+    path_surfaces = sorted({s for s in (_surface_of_path(p) for p in explicit) if s})
+    ref_surfaces = sorted({s for s in (_surface_of_path(p) for p in referenced) if s})
+    keyword_surfaces: list[str] = []
+    for label, words in _SURFACE_KEYWORDS:
+        if any(word in lowered for word in words):
+            keyword_surfaces.append(label)
+    surfaces = sorted(set(path_surfaces) | set(ref_surfaces) | set(keyword_surfaces))
+
+    files = {p.lower() for p in explicit} | {p.lower() for p in referenced}
+    file_count = len(files)
+
+    idx: Mapping[str, Any] = file_index if isinstance(file_index, Mapping) else {}
+    if not idx and project_root:
+        idx = index_repo(project_root)
+
+    signals: list[str] = []
+    single_hit = [w for w in _SINGLE_SIGNALS if w in lowered]
+    multi_file_hit = [w for w in _MULTI_FILE_SIGNALS if w in lowered]
+    multi_scope_hit = [w for w in _MULTI_SURFACE_SIGNALS if w in lowered]
+    # A scope word ("across", "wave") only *corroborates* a multi-surface read; the band needs
+    # real evidence (two or more distinct surfaces) unless the goal says "every surface".
+    strong_scope = [w for w in multi_scope_hit if w in _STRONG_SCOPE_SIGNALS]
+    if single_hit:
+        signals.append(f"single:{single_hit[0].strip()}")
+    if multi_file_hit:
+        signals.append(f"multi_file:{multi_file_hit[0].strip()}")
+    if multi_scope_hit:
+        signals.append(f"scope:{multi_scope_hit[0].strip()}")
+    if path_surfaces:
+        signals.append(f"paths:{len(path_surfaces)}_surfaces")
+    if ref_surfaces:
+        signals.append(f"refs:{len(ref_surfaces)}_surfaces")
+    if referenced:
+        signals.append(f"refs:{len(referenced)}_files")
+
+    code_surfaces = sorted(set(path_surfaces) | set(ref_surfaces))
+    if (
+        strong_scope
+        or len(surfaces) >= 3
+        or len(code_surfaces) >= 2
+        or (len(keyword_surfaces) >= 2 and not code_surfaces)
+    ):
+        band = "multi_surface"
+    elif single_hit and not multi_file_hit and file_count <= 1:
+        band = "single"
+    elif file_count >= 2 or multi_file_hit:
+        band = "multi_file"
+    elif file_count == 1:
+        band = "single"
+    elif len(text.split()) <= 8:
+        band = "single"
+        signals.append("short_goal")
+    else:
+        band = "multi_file"
+        signals.append("unclassified_goal")
+
+    if band == "single":
+        name = "P3" if file_count <= 1 else "P5"
+        why = "one contained change" if file_count <= 1 else f"{file_count} files in one lane"
+    elif band == "multi_file":
+        if file_count <= 4:
+            name, why = "P5", f"{file_count or 'a few'} files on one surface"
+        elif file_count <= 8:
+            name, why = "P7", f"{file_count} files on one surface"
+        elif file_count <= 12:
+            name, why = "P7", f"{file_count} files on one surface (wide team)"
+        else:
+            name, why = "P9", f"{file_count} files, more than one lead can hold"
+    else:
+        if len(surfaces) >= 3 or any(w in lowered for w in ("portfolio", "company-wide", "every surface", "all surfaces")):
+            name, why = "P12", f"{len(surfaces) or 'several'} surfaces"
+        else:
+            name, why = "P9", f"{len(surfaces) or 2} surfaces"
+    canonical = normalise_profile(name) or normalise_profile(default) or DEFAULT_PROFILE
+    preset = PROFILES[canonical]
+    reason = f"{why} -> {canonical} ({preset.slug})"
+    return {
+        "ok": True,
+        "requested": AUTO_PROFILE,
+        "profile": canonical,
+        "slug": preset.slug,
+        "display_name": preset.display_name,
+        "seats": preset.seats,
+        "band": band,
+        "estimated_files": int(file_count),
+        "surfaces": surfaces,
+        "signals": signals,
+        "evidence": {
+            "explicit_paths": explicit,
+            "referenced_paths": referenced,
+            "path_surfaces": path_surfaces,
+            "keyword_surfaces": keyword_surfaces,
+            "repo": {
+                "ok": bool(idx.get("ok")),
+                "root": str(idx.get("root") or project_root or ""),
+                "surfaces": list(idx.get("surfaces") or []),
+                "source_files": int(idx.get("source_files") or 0),
+                "capped": bool(idx.get("capped")),
+            },
+        },
+        "reason": reason,
+        "deterministic": True,
+    }
+
+
+def auto_team_plan(preset: ProfilePreset | str = DEFAULT_PROFILE) -> dict[str, Any]:
+    """The initial lane plan a fused launch materialises from a preset composition.
+
+    Workers/builders become writer lanes; verifiers become judge lanes; the first turn is
+    the coordinator when the preset has one (``P5`` and above) and the builder for the flat
+    ``P3`` pocket. This is a *plan*, not a cap: extra lanes stay allowed.
+    """
+    prof = preset if isinstance(preset, ProfilePreset) else resolve_profile(preset)
+    lanes: list[dict[str, Any]] = []
+    judges: list[dict[str, Any]] = []
+    w_idx = 0
+    v_idx = 0
+    for seat in prof.composition:
+        kind = seat.slot_class
+        if kind == "worker":
+            for _ in range(int(seat.count)):
+                w_idx += 1
+                prefix = "builder" if seat.role == "builder" else "coder"
+                lanes.append(
+                    {
+                        "name": f"{prefix}-{w_idx}",
+                        "role": "coder",
+                        "seat": seat.role,
+                        "slot_class": "worker",
+                    }
+                )
+        elif kind == "verify":
+            for _ in range(int(seat.count)):
+                v_idx += 1
+                judges.append(
+                    {
+                        "name": f"verifier-{v_idx}",
+                        "role": "verifier",
+                        "seat": seat.role,
+                        "slot_class": "verify",
+                    }
+                )
+    has_coordinator = any(seat.slot_class == "control" and seat.role in ("coordinator", "chief_of_staff") for seat in prof.composition)
+    return {
+        "profile": prof.name,
+        "topology": prof.topology,
+        "seats": prof.seats,
+        "lanes": lanes,
+        "judges": judges,
+        "first_turn": {
+            "role": "coordinator" if has_coordinator else "coder",
+            "name": "coordinator" if has_coordinator else (lanes[0]["name"] if lanes else "builder-1"),
+            "reason": (
+                "preset has a coordinator seat; dispatch @coordinator first"
+                if has_coordinator
+                else "flat pocket preset; dispatch the builder lane first"
+            ),
+        },
+        "requires_coordinator_first": has_coordinator,
+    }
+
+
+def promotion_decision(
+    current: Any,
+    *,
+    ready_fanout: int = 0,
+    active_seats: int = 0,
+    chain: Iterable[str] = PROMOTION_CHAIN,
+) -> dict[str, Any]:
+    """May the profile climb one rung because ready-step fanout outgrew the active seats?
+
+    Promotion is deliberately conservative (plan 3.1): only along ``P3 → P5 → P7 → P12``,
+    only when *disjoint* ready fanout strictly exceeds the seats actually active, and only
+    one rung per call. Capacity still comes from the host, so a preset above the host's
+    decode width simply degrades instead of over-spawning.
+    """
+    ladder = tuple(normalise_profile(name) or "" for name in chain)
+    ladder = tuple(name for name in ladder if name)
+    cur = normalise_profile(current)
+    fanout = max(0, int(ready_fanout or 0))
+    seats = max(0, int(active_seats or 0)) or (PROFILES[cur].seats if cur else 0)
+    out: dict[str, Any] = {
+        "promote": False,
+        "from": cur,
+        "to": cur,
+        "fanout": fanout,
+        "seats": seats,
+        "chain": list(ladder),
+    }
+    if not cur:
+        out["reason"] = "current profile is unknown; no elastic promotion"
+        return out
+    if cur not in ladder:
+        out["reason"] = f"{cur} is outside the elastic chain {' -> '.join(ladder)}"
+        return out
+    pos = ladder.index(cur)
+    if pos + 1 >= len(ladder):
+        out["reason"] = f"{cur} is the top of the elastic chain"
+        return out
+    target = ladder[pos + 1]
+    if fanout <= seats:
+        out["reason"] = f"ready fanout {fanout} fits {seats} active seats"
+        return out
+    if PROFILES[target].seats <= PROFILES[cur].seats:
+        out["reason"] = f"{target} would not add seats over {cur}"
+        return out
+    out.update(
+        {
+            "promote": True,
+            "to": target,
+            "seats_to": PROFILES[target].seats,
+            "reason": f"ready fanout {fanout} exceeds {seats} active seats -> {target}",
+        }
+    )
+    return out
+
+
+def retrench_decision(
+    lanes: Iterable[Mapping[str, Any]],
+    *,
+    profile: Any = DEFAULT_PROFILE,
+    ready_fanout: int = 0,
+    converging: bool = False,
+    retire_idle: bool = True,
+) -> dict[str, Any]:
+    """Which surplus lanes park (or retire) as waves converge.
+
+    Control and verification seats are never parked — a converging swarm still has to land
+    and be judged. Busy lanes are never touched mid-step; only idle lanes beyond the
+    profile's worker seats are parked, most recently named first, and only lanes that are
+    already idle at convergence are retired.
+    """
+    prof = profile if isinstance(profile, ProfilePreset) else resolve_profile(profile)
+    worker_seats = int(prof.seats_by_class.get("worker", 0) or 0)
+    fanout = max(0, int(ready_fanout or 0))
+    at_convergence = bool(converging) or fanout == 0
+    rows: list[dict[str, Any]] = []
+    for raw in lanes or ():
+        if not isinstance(raw, Mapping):
+            continue
+        name = str(raw.get("name") or raw.get("lane") or raw.get("role_name") or "").strip()
+        if not name:
+            continue
+        role = str(raw.get("role") or raw.get("role_profile") or raw.get("seat") or "").strip().lower()
+        kind = seat_kind_for_role(role) or str(raw.get("slot_class") or "").strip().lower()
+        state = str(raw.get("state") or "").strip().lower()
+        busy = bool(raw.get("busy")) or state in ("active", "spawning", "waiting", "running")
+        rows.append({"name": name, "role": role, "kind": kind, "state": state, "busy": busy})
+    rows.sort(key=lambda r: r["name"].lower())
+    keep: list[dict[str, Any]] = []
+    workers: list[dict[str, Any]] = []
+    for row in rows:
+        if row["kind"] in (
+            "primary",
+            "coordinator",
+            "chief_of_staff",
+            "division_coordinator",
+            "program_office",
+            "lead",
+            "verifier",
+        ):
+            keep.append(row)  # control + verification never park: the swarm must still land and be judged
+        elif row["kind"] in ("worker", "builder", ""):
+            workers.append(row)
+        else:
+            keep.append(row)  # a custom seat kind is never retrenched silently
+    keep_workers = max(0, worker_seats) or len(workers)
+    surplus = max(0, len(workers) - keep_workers)
+    if not at_convergence:
+        return {
+            "profile": prof.name,
+            "converging": False,
+            "fanout": fanout,
+            "keep": keep + workers,
+            "park": [],
+            "retire": [],
+            "surplus": surplus,
+            "reason": f"ready fanout {fanout} still needs {len(workers)} lanes; nothing parked",
+        }
+    # Busy lanes first, then earliest names: the first `keep_workers` survive; the rest park/retire.
+    ordered = sorted(workers, key=lambda r: (not r["busy"], r["name"].lower()))
+    park: list[dict[str, Any]] = []
+    retire: list[dict[str, Any]] = []
+    for idx, row in enumerate(ordered):
+        if idx < keep_workers or row["busy"]:
+            keep.append(row)
+            continue
+        if retire_idle and row["state"] in ("done", "idle", "retired"):
+            retire.append(row)
+        else:
+            park.append(row)
+    return {
+        "profile": prof.name,
+        "converging": True,
+        "fanout": fanout,
+        "keep": keep,
+        "park": park,
+        "retire": retire,
+        "surplus": surplus,
+        "reason": (
+            f"converged: {len(park)} lane(s) park, {len(retire)} retire, {len(keep)} stay"
+            if (park or retire)
+            else f"converged inside {keep_workers} worker seat(s); nothing to park"
+        ),
+    }
+
+
+def elastic_resize(
+    current: Any,
+    *,
+    ready_fanout: int = 0,
+    active_seats: int = 0,
+    lanes: Iterable[Mapping[str, Any]] = (),
+    converging: bool = False,
+) -> dict[str, Any]:
+    """One combined elastic evaluation: promote first, then retrench the resulting profile.
+
+    ``@coordinator``/the outer loop calls this on a tick; it is idempotent for the same
+    inputs, so re-evaluating never oscillates between rungs.
+    """
+    promo = promotion_decision(current, ready_fanout=ready_fanout, active_seats=active_seats)
+    effective = promo["to"] if promo.get("promote") else (normalise_profile(current) or DEFAULT_PROFILE)
+    retrench = retrench_decision(
+        lanes,
+        profile=effective,
+        ready_fanout=ready_fanout,
+        converging=converging,
+    )
+    return {
+        "profile": effective,
+        "from": normalise_profile(current) or DEFAULT_PROFILE,
+        "promotion": promo,
+        "retrenchment": retrench,
+        "changed": bool(promo.get("promote")) or bool(retrench.get("park") or retrench.get("retire")),
+    }
+
+
 __all__ = [
+    "AUTO_PROFILE",
     "DEFAULT_PROFILE",
     "PROFILES",
     "PROFILE_NAMES",
     "PROFILE_SEATS",
+    "PROMOTION_CHAIN",
     "SEAT_ROLES",
     "ProfilePreset",
     "Seat",
+    "auto_team_plan",
     "current_profile",
+    "elastic_resize",
+    "estimate_profile",
+    "index_repo",
+    "is_auto_profile",
     "is_valid_profile",
     "list_profiles",
     "normalise_profile",
     "profile_for_seats",
     "profile_spec",
+    "promotion_decision",
     "resolve_profile",
+    "retrench_decision",
     "seat_for_role",
     "seat_kind_for_role",
     "validate_profile_config",

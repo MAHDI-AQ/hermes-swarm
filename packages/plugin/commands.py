@@ -30,23 +30,24 @@ else:
 
 _SWARM_USAGE = (
     "hermes-swarm — hand one goal to a team of agents, inside this chat.\n"
-    "\n"
     "  /swarm <goal>    start a swarm, e.g. /swarm add a settings page with tests\n"
     "  /swarm status    where it is, and whether anything needs you\n"
     "  /swarm history   past swarms in this repo (open one, or fork it in Desktop)\n"
     "  /swarm pause     pause the work and give me my own tools back\n"
     "  /swarm resume    carry on from a pause\n"
     "  /swarm stop      end the swarm in this session\n"
+    "  /swarm undo      revert only this swarm's landed commits\n"
+    "  /swarm harvest   land verified lanes now, then cancel the rest\n"
+    "  /swarm export    write a self-contained HTML proof capsule\n"
+    "  /swarm import    rebuild a swarm from an exported JSON snapshot\n"
     "  /swarm help      this message\n"
-    "\n"
-    "  /swarm status --verbose    the full board: tasks, teammates, claims\n"
-    "  /swarm history --all       past swarms across every repo in this profile\n"
-    "  /swarm history --inspect <id>   one archived swarm: verdicts, cost, diffs\n"
+    "  /swarm status --verbose    full board · /swarm history --all · history --inspect <id>\n"
+    "  /swarm undo --all · undo --keep <paths> · export --json [path]\n"
 )
 
 # One word per intention. Every other spelling stays a silent alias so old habits,
 # scripts, and bookmarks keep working — but help only advertises the canonical verbs.
-_CANONICAL_VERBS = ("status", "history", "stop", "pause", "resume", "help")
+_CANONICAL_VERBS = ("status", "history", "stop", "pause", "resume", "undo", "harvest", "export", "import", "help")
 
 _VERB_ALIASES: dict[str, str] = {
     "status": "status", "show": "status", "state": "status", "brief": "status",
@@ -54,6 +55,11 @@ _VERB_ALIASES: dict[str, str] = {
     "stop": "stop", "end": "stop", "quit": "stop", "close": "stop", "cancel": "stop", "kill": "stop",
     "pause": "pause", "off": "pause", "disarm": "pause", "suspend": "pause", "hold": "pause", "wait": "pause",
     "resume": "resume", "continue": "resume", "unpause": "resume", "restore": "resume",
+    # Wave 3.3 verbs: bare spellings stay canonical; the handlers parse their own flags first.
+    "undo": "undo", "revert": "undo",
+    "harvest": "harvest", "harvest-partial": "harvest",
+    "export": "export", "capsule": "export",
+    "import": "import", "restore-snapshot": "import",
     "help": "help", "?": "help",
 }
 
@@ -91,6 +97,38 @@ _SWARM_LAUNCH_TEXT = (
     "Start a persistent-teammate swarm for {target} (see the `hermes-swarm:swarm` skill)."
 )
 
+#: Injected steers for the fused launch (v26.0 Wave 3.1). The team is already running by the
+#: time the Primary sees this, so it steers instead of re-opening or re-spawning.
+_SWARM_LAUNCH_STEER = (
+    "A hermes-swarm is already launched for {target} — profile {profile} ({seats} seats, {surface} surface), "
+    "lane(s) {lanes}, first turn dispatched. Do not call hive_scope(action='open') or hive_spawn again — "
+    "steer with hive_post(to='@coordinator', message=...) and judge proof with hive_scope(action='status')."
+)
+
+_SWARM_LAUNCH_PLANNED = (
+    "A hermes-swarm was opened for {target} — profile {profile} ({seats} seats), lane(s) {lanes} planned, "
+    "but the first turn could not be dispatched ({reason}). Start it with one call: "
+    "hive_scope(action='launch', goal=...) on a profile whose preset has a coordinator, or hive_spawn."
+)
+
+
+def _fused_launch(ctx: Any, goal: str, session: str) -> dict[str, Any]:
+    """One-call launch: ``hive_scope(action='launch', goal=..., auto_team=True)`` (fail-safe)."""
+    dispatch_tool = getattr(ctx, "dispatch_tool", None)
+    if not callable(dispatch_tool):
+        return {}
+    try:
+        out = dispatch_tool(
+            "hive_scope",
+            {"action": "launch", "goal": goal, "auto_team": True},
+            session_id=session,
+        )
+        data = json.loads(out) if isinstance(out, str) else out
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        _rs.logger.warning("hermes-swarm fused launch failed: %s", exc)
+        return {}
+    return data if isinstance(data, dict) and data.get("ok") else {}
+
 
 def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "") -> str:
     route_key = (inject_key or "").strip() or _rs._session_env_key()
@@ -105,7 +143,46 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
             "hermes-swarm: this host cannot start a swarm from a command.\n"
             "  Send the goal as a normal chat message instead."
         )
-    target = f"this goal: {goal}" if goal else "this session's current work"
+    session = (owner_id or "").strip() or _rs._session_env_session()
+    target = f'the goal "{goal}"' if goal else "this session's current work"
+
+    # v26.0 Wave 3.1: one fused call opens the scope, runs the preflight, sizes the team,
+    # plans the initial DAG and dispatches turn 1. The injected turn then only steers.
+    fused = _fused_launch(ctx, goal, session) if goal else {}
+    if fused:
+        profile = fused.get("profile") or {}
+        team = fused.get("team") or {}
+        dispatch = fused.get("dispatch") or {}
+        lanes = ", ".join(f"@{name}" for name in (team.get("lanes") or [])[:6]) or "none yet"
+        bits = {
+            "target": target,
+            "profile": str(profile.get("profile") or "P5"),
+            "seats": _count(profile.get("seats")),
+            "surface": str(profile.get("ui_surface") or "cockpit"),
+            "lanes": lanes,
+        }
+        if dispatch.get("ok"):
+            content = _SWARM_LAUNCH_STEER.format(**bits)
+            head = (
+                f"hermes-swarm: swarm launch queued — {bits['profile']} ({bits['seats']} seats, "
+                f"{bits['surface']} surface), {len(team.get('lanes') or [])} lane(s) planned, "
+                "first turn dispatched.\n"
+                "  /swarm status shows progress; you can close this chat and come back later."
+            )
+        else:
+            reason = str(dispatch.get("blocked_by") or dispatch.get("reason") or "host refused")
+            content = _SWARM_LAUNCH_PLANNED.format(reason=reason, **bits)
+            head = (
+                f"hermes-swarm: swarm launch queued — {bits['profile']} ({bits['seats']} seats), "
+                f"{len(team.get('lanes') or [])} lane(s) planned; first turn needs one more call "
+                f"({reason}).\n  /swarm status shows the board."
+            )
+        try:
+            if bool(inject(content, session_key=route_key)):
+                return head
+        except Exception as exc:  # noqa: BLE001
+            _rs.logger.warning("hermes-swarm launch inject failed: %s", exc)
+
     content = _SWARM_LAUNCH_TEXT.format(target=target)
     try:
         accepted = bool(inject(content, session_key=route_key))
@@ -1057,6 +1134,306 @@ def _history_text(ctx: Any, session: str, rest: str) -> str:
     return _render_history(data, opts)
 
 
+_REVERSIBILITY_VERBS = frozenset({"undo", "harvest", "export", "import"})
+
+
+def _reversibility_rest(raw: str) -> tuple[str, str] | None:
+    """``(verb, rest)`` for the v26.3 reversibility verbs, else ``None``.
+
+    Parsed before :func:`_split_verb` because every one of them takes arguments; treating them as
+    goals would launch a swarm whose goal is literally "undo --all".
+    """
+    words = (raw or "").split()
+    if not words:
+        return None
+    verb = words[0].lower()
+    if verb not in _REVERSIBILITY_VERBS:
+        return None
+    return verb, " ".join(words[1:]).strip()
+
+
+def _scope_lifecycle_mod() -> Any:
+    """Import the tools submodule in package or flat/bare mode (a command must never crash)."""
+    try:
+        from ._tools import scope_lifecycle as mod  # type: ignore[import-not-found]
+
+        return mod
+    except Exception:
+        pass
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _tools import scope_lifecycle as mod  # type: ignore[no-redef]
+
+        return mod
+    except Exception:
+        return None
+
+
+def _reversibility_conn(session: str, scope_ref: str = ""):
+    """Open the owning database and resolve the scope (any state: undo runs after a close)."""
+    bus_m = _rs._bus_mod()
+    if bus_m is None:
+        return None, False, "", "swarm bus not loaded"
+    try:
+        conn, must_close = _rs._open_unpooled(session, scope_id=scope_ref)
+    except Exception as exc:
+        return None, False, "", str(exc)
+    if conn is None:
+        return None, False, "", "no swarm store for this session"
+    scope_id = str(scope_ref or "").strip()
+    if not scope_id:
+        resolver = getattr(_rs, "_resolve_scope_for_session_any_state", None) or getattr(
+            _rs, "_resolve_scope_for_session", None
+        )
+        try:
+            scope_id = str(resolver(conn, session) or "") if callable(resolver) else ""
+        except Exception:
+            scope_id = ""
+    if not scope_id:
+        _rs._close_conn(conn, force_close=must_close)
+        return None, False, "", "no swarm scope found for this session"
+    if scope_ref:
+        # An explicit reference from the same database is still owner/member scope: never let a
+        # chat undo or export another session's swarm just by naming it.
+        auth_fn = getattr(bus_m, "is_session_authorized_for_scope", None)
+        if callable(auth_fn):
+            try:
+                allowed = bool(auth_fn(conn, scope_id, session))
+            except Exception:
+                allowed = False
+            if not allowed:
+                _rs._close_conn(conn, force_close=must_close)
+                return None, False, "", "not authorized for that swarm"
+    return conn, must_close, scope_id, ""
+
+
+def _split_rev_args(rest: str) -> tuple[list[str], dict[str, Any]]:
+    """Positionals + flags for undo/harvest/export/import (``--keep`` takes a path list)."""
+    positional: list[str] = []
+    flags: dict[str, Any] = {"keep": [], "all": False, "force": False, "json": False, "dry_run": False}
+    words = (rest or "").split()
+    idx = 0
+    while idx < len(words):
+        word = words[idx]
+        low = word.lower()
+        if low in ("--all", "-a"):
+            flags["all"] = True
+        elif low in ("--force", "-f"):
+            flags["force"] = True
+        elif low in ("--json", "-j"):
+            flags["json"] = True
+        elif low in ("--dry-run", "--dry"):
+            flags["dry_run"] = True
+        elif low in ("--keep", "-k"):
+            idx += 1
+            while idx < len(words) and not words[idx].startswith("--"):
+                flags["keep"].extend(p for p in re.split(r"[,\s]+", words[idx]) if p)
+                idx += 1
+            continue
+        elif low.startswith("--keep="):
+            flags["keep"].extend(p for p in re.split(r"[,\s]+", word.split("=", 1)[1]) if p)
+        elif word.startswith("-"):
+            flags.setdefault("unknown", []).append(word)
+        else:
+            positional.append(word)
+        idx += 1
+    return positional, flags
+
+
+def _undo_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm undo [--all] [--keep <paths>] [--force] [--dry-run]`."""
+    mod = _scope_lifecycle_mod()
+    if mod is None or not hasattr(mod, "undo_scopes"):
+        return "hermes-swarm: undo is unavailable in this build (scope_lifecycle not loaded)."
+    positional, flags = _split_rev_args(rest)
+    scope_ref = positional[0] if positional else ""
+    conn, must_close, scope_id, err = _reversibility_conn(session, scope_ref)
+    if conn is None:
+        return f"hermes-swarm: cannot undo — {err}."
+    try:
+        res = mod.undo_scopes(
+            conn,
+            scope_id=scope_id,
+            all_scopes=bool(flags.get("all")),
+            keep_paths=list(flags.get("keep") or []),
+            force=bool(flags.get("force")),
+            dry_run=bool(flags.get("dry_run")),
+        )
+    except Exception as exc:
+        return f"hermes-swarm: undo failed ({exc})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+    rows = [r for r in (res.get("scopes") or []) if isinstance(r, Mapping)]
+    if not res.get("ok") and not rows:
+        return f"hermes-swarm: could not undo ({res.get('error') or 'unknown error'})."
+    lines = [f"Undo · {scope_id}"]
+    for row in rows:
+        sid = str(row.get("scope_id") or scope_id)
+        if not row.get("ok"):
+            lines.append(f"  ✗ {_rs._short_id(sid) or sid}: {row.get('error') or 'failed'}")
+            hint = row.get("dirty_paths") or []
+            if hint:
+                lines.append(f"    uncommitted in: {', '.join(str(p) for p in hint[:8])}")
+            continue
+        if row.get("noop"):
+            lines.append(f"  · {_rs._short_id(sid) or sid}: nothing to revert ({row.get('note') or 'no-op'})")
+            continue
+        bits = [f"method {row.get('method')}"]
+        if row.get("dry_run"):
+            bits.append("dry run — nothing changed")
+        else:
+            bits.append(f"{int(row.get('reverted_count') or 0)} path(s) reverted")
+        if row.get("kept_paths"):
+            bits.append(f"kept {len(row.get('kept_paths') or [])}")
+        lines.append(f"  ✓ {_rs._short_id(sid) or sid}: " + " · ".join(bits))
+        if row.get("head_after"):
+            lines.append(f"    head {str(row.get('head_before') or '?')[:12]} → {str(row.get('head_after') or '?')[:12]}")
+        if row.get("backup_ref"):
+            lines.append(f"    old tip kept on {row.get('backup_ref')} (nothing lost)")
+        if row.get("unrelated_dirty"):
+            state = "preserved" if row.get("unrelated_dirty_preserved", True) else "changed"
+            lines.append(
+                f"    unrelated dirty changes {state}: "
+                + ", ".join(str(p) for p in (row.get("unrelated_dirty_after") or row.get("unrelated_dirty"))[:8])
+            )
+    lines.append("  Re-run `/swarm status` to confirm; `/swarm history` keeps the record.")
+    return "\n".join(lines)
+
+
+def _harvest_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm harvest [--keep-going]` — commit verified lanes, cancel the rest, keep the DB."""
+    mod = _scope_lifecycle_mod()
+    if mod is None or not hasattr(mod, "harvest_partial"):
+        return "hermes-swarm: harvest is unavailable in this build (scope_lifecycle not loaded)."
+    positional, _flags = _split_rev_args(rest)
+    scope_ref = positional[0] if positional else ""
+    conn, must_close, scope_id, err = _reversibility_conn(session, scope_ref)
+    if conn is None:
+        return f"hermes-swarm: cannot harvest — {err}."
+    try:
+        res = mod.harvest_partial(conn, scope_id, reason="partial harvest from /swarm harvest", cancel_rest=True)
+    except Exception as exc:
+        return f"hermes-swarm: harvest failed ({exc})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+    if not res.get("ok"):
+        return f"hermes-swarm: cannot harvest ({res.get('error') or 'unknown error'})."
+    lines = [
+        f"Partial harvest · {scope_id}",
+        f"  verified lanes landed: {int(res.get('landed_count') or 0)}",
+    ]
+    for item in (res.get("landed") or [])[:8]:
+        lines.append(f"    ✓ {item.get('lane') or item.get('branch')} @ {str(item.get('commit') or '')[:12]}")
+    unverified = int(res.get("unverified_count") or 0)
+    if unverified:
+        lines.append(f"  unverified (NOT landed): {unverified}")
+        for item in (res.get("unverified") or [])[:8]:
+            lines.append(f"    · {item.get('lane') or item.get('branch')}: {item.get('reason')}")
+    if res.get("cancelled"):
+        lines.append("  scope cancelled — remaining work parked as follow-ups")
+    lines.append(f"  manifest artifact #{res.get('manifest_artifact_id') or '?'}; swarm db kept for inspection")
+    return "\n".join(lines)
+
+
+def _export_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm export [--json] [path]` — standalone HTML proof capsule or JSON snapshot."""
+    mod = _scope_lifecycle_mod()
+    if mod is None:
+        return "hermes-swarm: export is unavailable in this build (scope_lifecycle not loaded)."
+    positional, flags = _split_rev_args(rest)
+    scope_ref = ""
+    target = ""
+    for item in positional:
+        if _rs._SWARM_REF_RE.match(item) and not scope_ref:
+            scope_ref = item
+        else:
+            target = item
+    conn, must_close, scope_id, err = _reversibility_conn(session, scope_ref)
+    if conn is None:
+        return f"hermes-swarm: cannot export — {err}."
+    try:
+        if flags.get("json"):
+            res = mod.export_snapshot(conn, scope_id)
+            if not res.get("ok"):
+                return f"hermes-swarm: export failed ({res.get('error') or 'unknown error'})."
+            out_path = Path(target).expanduser() if target else Path.cwd() / f"{_rs._short_id(scope_id) or 'swarm'}-snapshot.json"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(res["snapshot"], ensure_ascii=False, indent=2), encoding="utf-8")
+            counts = res.get("counts") or {}
+            return (
+                f"Snapshot written · {out_path}\n"
+                f"  {counts.get('scopes', 0)} scope(s), {counts.get('steps', 0)} task(s), "
+                f"{counts.get('members', 0)} teammate(s), {counts.get('artifacts', 0)} artifact(s)\n"
+                "  Restore it with /swarm import <file>."
+            )
+        out_dir = str(Path(target).expanduser()) if target else ""
+        res = mod.export_capsule(conn, scope_id, out_dir=out_dir)
+    except Exception as exc:
+        return f"hermes-swarm: export failed ({exc})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+    if not res.get("ok"):
+        return f"hermes-swarm: export failed ({res.get('error') or 'unknown error'})."
+    lines = [
+        f"Proof capsule · {scope_id}",
+        f"  file        {res.get('path') or '(not written)'}",
+        f"  size        {int(res.get('bytes') or 0)} bytes · sha256 {str(res.get('sha256') or '')[:12]}",
+    ]
+    if res.get("artifact_id"):
+        lines.append(f"  gateway     {res.get('download_url')}")
+    if res.get("replay_command"):
+        lines.append(f"  replay      {res.get('replay_command')}")
+    lines.append("  Open the file anywhere — it needs no network.")
+    return "\n".join(lines)
+
+
+def _import_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm import <snapshot.json> [new-scope-id]` — additive restore under a new scope id."""
+    mod = _scope_lifecycle_mod()
+    if mod is None or not hasattr(mod, "import_snapshot"):
+        return "hermes-swarm: import is unavailable in this build (scope_lifecycle not loaded)."
+    positional, _flags = _split_rev_args(rest)
+    if not positional:
+        return "Usage: /swarm import <snapshot.json> [new-scope-id]"
+    src = Path(positional[0]).expanduser()
+    new_scope = positional[1] if len(positional) > 1 else ""
+    try:
+        if not src.is_file():
+            return f"hermes-swarm: no snapshot at {src}."
+        if src.stat().st_size > 20 * 1024 * 1024:
+            return "hermes-swarm: snapshot is larger than 20MB; refusing to import it."
+        snapshot = json.loads(src.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return f"hermes-swarm: cannot read that snapshot ({exc})."
+    conn, must_close, _scope_id, err = _reversibility_conn(session, "")
+    if conn is None:
+        conn, must_close = _rs._open_unpooled(session, create_for_owner=True)
+        if conn is None:
+            return f"hermes-swarm: cannot import — {err}."
+    try:
+        res = mod.import_snapshot(conn, snapshot, owner_session=session, new_scope_id=new_scope)
+    except Exception as exc:
+        return f"hermes-swarm: import failed ({exc})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+    if not res.get("ok"):
+        return f"hermes-swarm: import failed ({res.get('error') or 'unknown error'})."
+    return (
+        f"Imported · {res.get('scope_id')}\n"
+        f"  {res.get('scopes', 0)} scope(s), {res.get('steps', 0)} task(s), "
+        f"{res.get('members', 0)} teammate(s), {res.get('artifacts', 0)} artifact(s)\n"
+        "  /swarm status shows it; the source swarm is untouched."
+    )
+
+
+_REVERSIBILITY_RENDERERS = {
+    "undo": _undo_text,
+    "harvest": _harvest_text,
+    "export": _export_text,
+    "import": _import_text,
+}
+
+
 def _run_verb(ctx: Any, verb: str, session: str, *, verbose: bool = False, show_ref: bool = False, via: str = "") -> str:
     if verb == "status":
         return _status_text(ctx, session, verbose=verbose, show_ref=show_ref)
@@ -1084,6 +1461,10 @@ def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
         hist = _history_rest(ref)
         if hist is not None:
             return _history_text(ctx, session, hist)
+        rev = _reversibility_rest(ref)
+        if rev is not None:
+            render = _REVERSIBILITY_RENDERERS.get(rev[0])
+            return render(ctx, session, rev[1]) if callable(render) else _swarm_usage(alias)
         verb, verbose = _split_verb(ref)
         if verb:
             return _run_verb(ctx, verb, session, verbose=verbose, show_ref=True, via=low)
@@ -1106,6 +1487,10 @@ def _make_swarm_launch_handler(ctx: Any):
         hist = _history_rest(raw)
         if hist is not None:
             return _history_text(ctx, session, hist)
+        rev = _reversibility_rest(raw)
+        if rev is not None:
+            render = _REVERSIBILITY_RENDERERS.get(rev[0])
+            return render(ctx, session, rev[1]) if callable(render) else _swarm_usage()
         verb, verbose = _split_verb(raw)
         if verb == "help":
             return _swarm_usage()

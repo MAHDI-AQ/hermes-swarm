@@ -708,6 +708,598 @@ def _scope_action_inspect_archive(args: dict[str, Any], session_id: str) -> str:
     return _t._ok(action="inspect_archive", role=str(gate.get("role") or "unknown"), **payload)
 
 
+def _scope_profile_record(conn: Any, scope_id: str) -> dict[str, Any]:
+    """The elastic decision recorded on this scope, for ``status``/``launch`` payloads."""
+    record: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        row = _t._bus.scope_get(conn, scope_id) or {}
+        lp = _t._driver._json_loads(row.get("loop_spec_json"), {})
+        if not isinstance(lp, dict):
+            return record
+        name = str(lp.get("profile") or "").strip()
+        if not name:
+            return record
+        record = {
+            "profile": name,
+            "source": str(lp.get("profile_source") or ""),
+            "ui_surface": str(lp.get("ui_surface") or ""),
+        }
+        mod = _profiles_mod()
+        if mod is not None:
+            with contextlib.suppress(Exception):
+                record["seats"] = int(mod.PROFILES[name].seats) if name in mod.PROFILES else 0
+                record["display_name"] = mod.PROFILES[name].display_name if name in mod.PROFILES else ""
+        if isinstance(lp.get("profile_estimate"), dict):
+            record["estimate"] = lp["profile_estimate"]
+    return record
+
+
+def _profiles_mod() -> Any:
+    """Import ``_bus.profiles`` the way every other tools submodule does (fail-safe)."""
+    fn = getattr(_t, "_profiles_module", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            mod = fn()
+            if mod is not None:
+                return mod
+    return None
+
+
+def _scope_profile_from_row(conn: Any, scope_id: str) -> str:
+    """The seat preset recorded on this scope (``""`` when none was recorded)."""
+    with contextlib.suppress(Exception):
+        row = _t._bus.scope_get(conn, scope_id) or {}
+        lp = _t._driver._json_loads(row.get("loop_spec_json"), {})
+        if isinstance(lp, dict):
+            return str(lp.get("profile") or "").strip().upper()
+    return ""
+
+
+def _record_scope_profile(
+    conn: Any,
+    scope_id: str,
+    *,
+    profile: str,
+    source: str,
+    estimate: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist the elastic decision on the scope row (``loop_spec``), returning the record."""
+    mod = _profiles_mod()
+    spec: dict[str, Any] = {}
+    surface = ""
+    if mod is not None and profile:
+        with contextlib.suppress(Exception):
+            spec = dict(mod.profile_spec(profile) or {})
+            surface = str(((spec.get("ui") or {}) or {}).get("surface") or "")
+    record: dict[str, Any] = {
+        "profile": profile,
+        "source": source,
+        "ui_surface": surface,
+        "seats": int((spec or {}).get("seats") or 0),
+    }
+    if isinstance(estimate, dict) and estimate:
+        record["estimate"] = {
+            "profile": estimate.get("profile"),
+            "band": estimate.get("band"),
+            "estimated_files": estimate.get("estimated_files"),
+            "surfaces": list(estimate.get("surfaces") or []),
+            "signals": list(estimate.get("signals") or []),
+            "reason": estimate.get("reason"),
+            "deterministic": bool(estimate.get("deterministic")),
+        }
+    if not scope_id:
+        return record
+    with contextlib.suppress(Exception):
+        row = _t._bus.scope_get(conn, scope_id) or {}
+        lp = _t._driver._json_loads(row.get("loop_spec_json"), {})
+        if not isinstance(lp, dict):
+            lp = {}
+        lp["profile"] = profile
+        lp["profile_source"] = source
+        if surface:
+            lp["ui_surface"] = surface
+        if record.get("estimate"):
+            lp["profile_estimate"] = record["estimate"]
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                (json.dumps(lp, ensure_ascii=False), scope_id),
+            ),
+        )
+    return record
+
+
+def _launch_profile_choice(
+    args: dict[str, Any],
+    ctx: Any,
+    *,
+    goal: str,
+    paths: list[str],
+    project_root: str,
+) -> dict[str, Any]:
+    """Pick the seat preset for a launch: explicit arg > raw config > runtime config > auto.
+
+    ``profile: auto`` (or an unset profile) runs the deterministic blast-radius estimate.
+    The raw host config is read through ``ctx.get_config`` so an explicit ``auto`` is seen
+    before the config layer coerces unknown values to the default preset.
+    """
+    explicit = _t._text(
+        args.get("profile") if args.get("profile") is not None else args.get("profile_preset"),
+        "profile",
+        limit=32,
+    ).strip()
+    raw_cfg = ""
+    get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+    # The raw host config is the only reliable signal for "unset": the runtime config has
+    # already coerced an empty or ``auto`` value to the default preset by registration time.
+    if callable(get_cfg):
+        with contextlib.suppress(Exception):
+            raw_cfg = str(get_cfg("profile", "") or "").strip()
+        requested = explicit or raw_cfg
+    else:
+        with contextlib.suppress(Exception):
+            raw_cfg = str(_t._runtime_cfg().get("profile") or "").strip()
+        requested = explicit or raw_cfg
+    mod = _profiles_mod()
+    if mod is None:
+        return {
+            "profile": requested.upper() if requested.upper().startswith("P") else "P5",
+            "source": "fallback",
+            "estimate": None,
+            "requested": requested or "auto",
+            "spec": {},
+        }
+    if mod.is_auto_profile(requested):
+        est = mod.estimate_profile(
+            goal,
+            constraints=_t._text(args.get("constraints"), "constraints", limit=65536).strip(),
+            acceptance=_t._text(args.get("acceptance"), "acceptance", limit=65536).strip(),
+            paths=paths,
+            project_root=project_root,
+        )
+        return {
+            "profile": str(est.get("profile") or mod.DEFAULT_PROFILE),
+            "source": "auto",
+            "estimate": est,
+            "requested": "auto",
+        }
+    name = mod.normalise_profile(requested) or mod.DEFAULT_PROFILE
+    return {
+        "profile": name,
+        "source": "explicit" if explicit else "config",
+        "estimate": None,
+        "requested": requested,
+    }
+
+
+def _scope_preflight_summary(conn: Any, scope_id: str, project_root: str) -> dict[str, Any]:
+    """The 200 ms toolchain preflight that ``open`` already ran, summarised for the launch.
+
+    The probe itself is capped at 200 ms and cached on the scope row (TTL), so a launch pays
+    it once and every later packet renders the cached commands instead of re-probing.
+    """
+    out: dict[str, Any] = {
+        "ran": False,
+        "elapsed_ms": 0.0,
+        "cap_ms": 0,
+        "capped": False,
+        "has_test_suite": False,
+        "has_git": False,
+        "runners": [],
+        "commands": [],
+        "notes": [],
+    }
+    with contextlib.suppress(Exception):
+        row = _t._bus.scope_get(conn, scope_id) or {}
+        doc = _t._driver._json_loads(row.get("oracle_manifest_json"), {})
+        if not isinstance(doc, dict):
+            doc = {}
+        raw_tc = doc.get("toolchain")
+        tc: dict[str, Any] = dict(raw_tc) if isinstance(raw_tc, dict) else {}
+        out["ran"] = bool(tc)
+        out["elapsed_ms"] = float(tc.get("elapsed_ms") or 0.0)
+        out["cap_ms"] = int(tc.get("cap_ms") or 0)
+        out["capped"] = bool(tc.get("capped"))
+        out["has_test_suite"] = bool(tc.get("has_test_suite"))
+        out["has_git"] = bool(tc.get("has_git"))
+        runners = tc.get("runners")
+        if isinstance(runners, dict):
+            out["runners"] = sorted(str(name) for name, entry in runners.items() if (entry or {}).get("available"))
+        out["commands"] = [str(c) for c in (tc.get("commands") or []) if str(c).strip()]
+        out["notes"] = [str(n) for n in (tc.get("notes") or []) if str(n).strip()]
+        out["project_root"] = str(tc.get("project_root") or project_root or "")
+        fn = getattr(_t._bus, "oracle_manifest_commands", None)
+        if callable(fn):
+            extra = list(fn(conn, scope_id, project_root=project_root) or [])
+            if extra:
+                out["commands"] = list(dict.fromkeys([*out["commands"], *extra]))
+    return out
+
+
+def _scope_ready_fanout(conn: Any, scope_id: str) -> tuple[int, int]:
+    """(disjoint ready fanout, pending count) for a scope's DAG.
+
+    Fanout counts *distinct* ready lanes (workstream / lane key / name), which is the
+    "disjoint subtrees" measure plan 3.1 promotes on: six ready steps in one lane are one
+    lane of work, not six.
+    """
+    ready_fn = getattr(_t._bus, "step_ready", None)
+    rows: list[dict[str, Any]] = []
+    pending = 0
+    with contextlib.suppress(Exception):
+        if callable(ready_fn):
+            rows = [dict(r) for r in (ready_fn(conn, scope_id) or [])]
+    with contextlib.suppress(Exception):
+        pending = int(
+            (conn.execute(
+                "SELECT COUNT(*) FROM steps WHERE scope_id=? AND status='pending'", (scope_id,)
+            ).fetchone() or [0])[0]
+            or 0
+        )
+    keys: set[str] = set()
+    for row in rows:
+        pk = _t._driver._json_loads(row.get("work_packet_json"), {})
+        ws = str((pk or {}).get("workstream") or "").strip() if isinstance(pk, dict) else ""
+        keys.add(ws or str(row.get("lane_key") or row.get("name") or row.get("step_id") or ""))
+    return len(keys), pending
+
+
+def _scope_lanes(conn: Any, scope_id: str) -> list[dict[str, Any]]:
+    """Roster lanes as the elastic retrenchment sees them (name, role, state, busy)."""
+    lanes: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for row in _t._bus.roster_list(conn, scope_id) or []:
+            state = str(row.get("state") or "").strip().lower()
+            lanes.append(
+                {
+                    "name": str(row.get("role_name") or row.get("child_session") or "").strip(),
+                    "role": str(row.get("role_profile") or "").strip(),
+                    "state": state,
+                    "busy": state in ("active", "spawning", "waiting"),
+                    "session": str(row.get("child_session") or ""),
+                }
+            )
+    return lanes
+
+
+def _scope_action_launch(
+    tctx: Any,
+    *,
+    session_id: str = "",
+    repo_decision: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> str:
+    """``hive_scope(action='launch')`` — the fused fast launch (v26.0 Wave 3.1).
+
+    One tool call: open the scope, run the 200 ms preflight (already inside ``open``), size
+    the team (``profile: auto`` when unset), plan the initial DAG from the preset, and
+    dispatch turn 1 of the coordinator (or the flat pocket builder lane).
+    """
+    args, conn = tctx.args, tctx.conn
+    ctx = kwargs.get("ctx") or _t.get_ctx()
+    if conn is None:
+        return _t._fail("bus unavailable for this session", error_code="no_store")
+    goal = _t._text(
+        args.get("goal") if args.get("goal") is not None else (args.get("brief") or args.get("objective")),
+        "goal",
+        limit=65536,
+    ).strip()
+    if not goal:
+        return _t._fail("goal is required for action='launch'", error_code="missing_param")
+    paths = _t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths"))
+    project_root = _scope_repo_root_from_args(args) or str(os.getcwd())
+    auto_team = _t._parse_bool(args.get("auto_team"), True)
+
+    # 1. Open exactly as hive_scope(open) does: opt-in gate, repo guard, oracle preflight.
+    scope = _open_scope_impl(
+        conn,
+        args,
+        session_id=session_id,
+        ctx=ctx,
+        auto_reuse_existing=not bool(_t._parse_bool(args.get("force_new"), False)),
+    )
+    scope_id = str((scope or {}).get("scope_id") or "").strip()
+    if not scope_id:
+        return _t._fail("launch could not open a scope", error_code="internal_error")
+    repo_info = _scope_record_repo(conn, scope, session_id=session_id, decision=dict(repo_decision or {}))
+    reused = bool((scope or {}).get("reused_existing"))
+    steps_before = int(
+        (conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=?", (scope_id,)).fetchone() or [0])[0] or 0
+    )
+
+    # 2. Size the team (auto unless a preset is named).
+    choice = _launch_profile_choice(args, ctx, goal=goal, paths=paths, project_root=project_root)
+    profile_record = _record_scope_profile(
+        conn,
+        scope_id,
+        profile=str(choice.get("profile") or ""),
+        source=str(choice.get("source") or "auto"),
+        estimate=choice.get("estimate"),
+    )
+
+    # 3. Preflight summary (the probe itself ran inside open and is cached on the scope row).
+    preflight = _scope_preflight_summary(conn, scope_id, project_root)
+
+    mod = _profiles_mod()
+    team: dict[str, Any] = {}
+    plan: dict[str, Any] = {"planned": False, "created_step_ids": []}
+    if mod is not None:
+        with contextlib.suppress(Exception):
+            team = dict(mod.auto_team_plan(str(choice.get("profile") or mod.DEFAULT_PROFILE)) or {})
+    if auto_team and team and steps_before == 0:
+        lanes = [dict(lane) for lane in team.get("lanes") or []]
+        judges = [dict(judge) for judge in team.get("judges") or []]
+        subtasks: list[dict[str, Any]] = []
+        objective = _t._driver._clip(goal, 400)
+        for lane in lanes:
+            sub: dict[str, Any] = {
+                "name": lane["name"],
+                "role": lane.get("role") or "coder",
+                "kind": "lane",
+                "lane_key": lane["name"],
+                "objective": objective,
+            }
+            if paths:
+                sub["allowed_paths"] = list(paths)
+            subtasks.append(sub)
+        lane_idx = list(range(len(subtasks)))
+        for judge in judges:
+            subtasks.append(
+                {
+                    "name": judge["name"],
+                    "role": judge.get("role") or "verifier",
+                    "kind": "lane",
+                    "lane_key": judge["name"],
+                    "objective": f"Independently verify the landed lanes for: {objective}",
+                    "depends_on_indices": lane_idx,
+                }
+            )
+        plan_fn = getattr(_t._bus, "plan_steps", None)
+        if callable(plan_fn) and subtasks:
+            with contextlib.suppress(Exception):
+                res = plan_fn(
+                    conn,
+                    scope_id,
+                    subtasks,
+                    actor_session=str(session_id or ""),
+                    default_role="coder",
+                    kind="lane",
+                    wave_num=1,
+                )
+                plan = {
+                    "planned": bool(res.get("ok")),
+                    "created_step_ids": list(res.get("created_step_ids") or []),
+                    "error": str(res.get("error") or "") if not res.get("ok") else "",
+                }
+
+    # 4. Dispatch turn 1 in the same call. A re-launch of a scope with planned lanes but no
+    #    live lane at all retries the turn instead of dead-ending on "already running".
+    live_lanes = [lane for lane in _scope_lanes(conn, scope_id) if lane.get("state") != "retired"]
+    dispatch: dict[str, Any] = {"attempted": False, "ok": False, "mode": "none"}
+    first = dict((team or {}).get("first_turn") or {})
+    if auto_team and first and (steps_before == 0 or not live_lanes):
+        dispatch["attempted"] = True
+        dispatch["role"] = str(first.get("role") or "coder")
+        dispatch["name"] = str(first.get("name") or "coordinator")
+        spawn_args: dict[str, Any] = {
+            "name": dispatch["name"],
+            "role": dispatch["role"],
+            "brief": goal,
+            "objective": goal,
+            "paths": list(paths) if paths else None,
+        }
+        if args.get("acceptance"):
+            spawn_args["acceptance"] = _t._text(args.get("acceptance"), "acceptance", limit=65536).strip()
+        spawn_fn = getattr(_t, "hive_spawn", None)
+        raw = ""
+        if callable(spawn_fn):
+            with contextlib.suppress(Exception):
+                raw = spawn_fn(dict(spawn_args), session_id=session_id, ctx=ctx)
+        parsed: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            parsed = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+        if parsed.get("ok"):
+            dispatch.update(
+                {
+                    "ok": True,
+                    "launched": bool(parsed.get("launched")),
+                    "mode": "spawn",
+                    "step_id": int(parsed.get("step_id") or 0),
+                }
+            )
+        else:
+            err = str(parsed.get("error") or "spawn unavailable")
+            code = str(parsed.get("error_code") or "")
+            dispatch.update(
+                {
+                    "ok": False,
+                    "launched": False,
+                    "mode": "planned_lane",
+                    "blocked_by": code or "spawn_unavailable",
+                    "error": err[:400],
+                    "next": (
+                        "The lane step is planned and ready; this host refuses a root specialist before a "
+                        "@coordinator exists. Spawn @coordinator once (hive_spawn(role='coordinator')) or "
+                        "run the launch with profile='P5'."
+                        if code == "coordinator_required"
+                        else "The lane step is planned; retry the dispatch with hive_spawn once the host accepts it."
+                    ),
+                }
+            )
+    elif steps_before:
+        dispatch.update({
+            "mode": "already_running",
+            "reason": "this scope already has planned steps and a live lane",
+        })
+
+    with contextlib.suppress(Exception):
+        _t._bus._publish_scope_event(
+            conn,
+            "scope.launch",
+            root_swarm_id=str((scope or {}).get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            session_id=str(session_id or ""),
+            payload={
+                "profile": profile_record.get("profile"),
+                "source": profile_record.get("source"),
+                "planned": plan.get("created_step_ids"),
+                "dispatched": dispatch.get("ok"),
+            },
+        )
+    with contextlib.suppress(Exception):
+        _t._driver.signal_board_event()
+    va = _t._driver._json_loads((scope or {}).get("vision_anchor_json"), {})
+    lp = _t._driver._json_loads((scope or {}).get("loop_spec_json"), {})
+    return _t._ok(
+        action="launch",
+        scope_id=scope_id,
+        state=(scope or {}).get("state") or "open",
+        goal=str((va or {}).get("goal") or goal),
+        domain=(scope or {}).get("domain_profile") or (lp or {}).get("domain_profile") or "auto",
+        profile=profile_record,
+        requested_profile=choice.get("requested"),
+        estimate=choice.get("estimate"),
+        preflight=preflight,
+        team={
+            "profile": (team or {}).get("profile"),
+            "topology": (team or {}).get("topology"),
+            "seats": (team or {}).get("seats"),
+            "lanes": [lane.get("name") for lane in (team or {}).get("lanes") or []],
+            "judges": [judge.get("name") for judge in (team or {}).get("judges") or []],
+        },
+        plan=plan,
+        dispatch=dispatch,
+        auto_team=bool(auto_team),
+        **( {"reused_existing": True} if reused else {}),
+        **repo_info,
+        next=(
+            "Turn 1 is dispatched; end your turn cleanly and let the team work (hive_scope(action='status') to watch)."
+            if dispatch.get("ok")
+            else "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
+        ),
+    )
+
+
+def _scope_resize_authorized(conn: Any, scope_id: str, session_id: str) -> tuple[bool, str]:
+    """Owner or @coordinator only: elastic resize changes who is running."""
+    row = _t._bus.scope_get(conn, scope_id) or {}
+    canon = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+    if not session_id:
+        return False, "resize needs a caller identity"
+    if canon and canon == str(row.get("owner_session") or ""):
+        return True, "owner"
+    if canon and session_id == str(row.get("owner_session") or ""):
+        return True, "owner"
+    member = _t._bus.member_row(conn, scope_id, canon) if canon else None
+    role = str((member or {}).get("role_profile") or "").strip().lower()
+    if member is not None and _t._driver.is_coordinator_role(role):
+        return True, role
+    return False, "caller is neither the swarm owner nor @coordinator"
+
+
+def _scope_action_resize(tctx: Any, scope_id: str, *, session_id: str = "", **kwargs: Any) -> str:
+    """``hive_scope(action='resize')`` — live elastic promotion and retrenchment (plan 3.1).
+
+    Promotes ``P3 → P5 → P7 → P12`` only while the *disjoint* ready fanout exceeds the seats
+    actually active, then parks or retires surplus idle lanes once a wave converges. Capacity
+    still comes from the host: the plugin sizes roles, never model memory.
+    """
+    args, conn = tctx.args, tctx.conn
+    mod = _profiles_mod()
+    if mod is None:
+        return _t._fail("profiles module unavailable in this build", error_code="unsupported")
+    allowed, who = _scope_resize_authorized(conn, scope_id, session_id)
+    if not allowed:
+        return _t._fail(
+            f"Only the swarm owner or @coordinator may resize the team ({who}).",
+            error_code="unauthorized",
+            scope_id=scope_id,
+        )
+    current = _scope_profile_from_row(conn, scope_id)
+    if not current:
+        with contextlib.suppress(Exception):
+            current = str(_t._runtime_cfg().get("profile") or "").strip().upper()
+    if mod.is_auto_profile(current):
+        with contextlib.suppress(Exception):
+            row = _t._bus.scope_get(conn, scope_id) or {}
+            va = _t._driver._json_loads(row.get("vision_anchor_json"), {})
+            est = mod.estimate_profile(
+                str((va or {}).get("goal") or ""),
+                project_root=_t._scope_project_root(conn, scope_id) or "",
+            )
+            current = str(est.get("profile") or mod.DEFAULT_PROFILE)
+    current = mod.normalise_profile(current) or mod.DEFAULT_PROFILE
+    fanout, pending = _scope_ready_fanout(conn, scope_id)
+    lanes = _scope_lanes(conn, scope_id)
+    active_live = sum(1 for lane in lanes if bool(lane.get("busy")))
+    active_seats = active_live or mod.PROFILES[current].seats
+    converging = _t._parse_bool(args.get("converging"), None)
+    decision = mod.elastic_resize(
+        current,
+        ready_fanout=fanout,
+        active_seats=active_seats,
+        lanes=lanes,
+        converging=bool(converging) if converging is not None else (fanout == 0 and pending == 0),
+    )
+    apply = _t._parse_bool(args.get("apply"), True)
+    applied: dict[str, Any] = {"promoted": False, "parked": [], "retired": []}
+    if apply:
+        target = str(decision.get("profile") or current)
+        if decision.get("promotion", {}).get("promote"):
+            _record_scope_profile(conn, scope_id, profile=target, source="elastic")
+            applied["promoted"] = True
+            applied["profile"] = target
+        retrench = decision.get("retrenchment") or {}
+        by_name = {str(lane.get("name") or "").lower(): lane for lane in lanes}
+        park_fn = getattr(_t._bus, "roster_park", None)
+        retire_fn = getattr(_t._bus, "roster_retire", None)
+        for lane in retrench.get("park") or []:
+            sid = str(by_name.get(str(lane.get("name") or "").lower(), {}).get("session") or "")
+            if sid and callable(park_fn):
+                with contextlib.suppress(Exception):
+                    park_fn(conn, scope_id, sid, next_state="sleeping", summary="elastic retrenchment")
+                    applied["parked"].append(lane.get("name"))
+        for lane in retrench.get("retire") or []:
+            sid = str(by_name.get(str(lane.get("name") or "").lower(), {}).get("session") or "")
+            if sid and callable(retire_fn):
+                with contextlib.suppress(Exception):
+                    retire_fn(conn, scope_id, sid, summary="elastic retrenchment at convergence")
+                    applied["retired"].append(lane.get("name"))
+        if applied["promoted"] or applied["parked"] or applied["retired"]:
+            with contextlib.suppress(Exception):
+                _t._bus._publish_scope_event(
+                    conn,
+                    "scope.resize",
+                    root_swarm_id=str((_t._bus.scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
+                    scope_id=scope_id,
+                    session_id=str(session_id or ""),
+                    payload=dict(applied),
+                )
+            with contextlib.suppress(Exception):
+                _t._driver.signal_board_event()
+    return _t._ok(
+        action="resize",
+        scope_id=scope_id,
+        by=who,
+        profile=str(decision.get("profile") or current),
+        from_profile=str(decision.get("from") or current),
+        fanout=fanout,
+        pending_steps=pending,
+        active_seats=active_seats,
+        lanes=len(lanes),
+        promotion=decision.get("promotion"),
+        retrenchment=decision.get("retrenchment"),
+        applied=applied,
+        changed=bool(decision.get("changed")),
+        next=(
+            "Team resized; the cockpit and /swarm status show the new seats."
+            if (applied["promoted"] or applied["parked"] or applied["retired"])
+            else "No resize needed: fanout fits the current seats and nothing is surplus yet."
+        ),
+    )
+
+
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args_u = _t._unwrap_args(args)
     action = _t._text(args_u.get("action"), "action").strip().lower()
@@ -721,9 +1313,9 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if action == "history":
             return _scope_action_history(args_u, session_id)
         return _scope_action_inspect_archive(args_u, session_id)
-    is_root_open = action in ("open", "campaign_open") and not _t._text(args_u.get("parent_scope_id"), "parent_scope_id").strip()
+    is_root_open = action in ("open", "launch", "campaign_open") and not _t._text(args_u.get("parent_scope_id"), "parent_scope_id").strip()
     repo_decision: dict[str, Any] = {"repo": "", "mode": "", "holder_root": ""}
-    if action == "open" and is_root_open:
+    if action in ("open", "launch") and is_root_open:
         try:
             _t._check_opt_in_before_open(session_id, args_u)
             conflict = _t._check_scope_id_lineage_conflict(
@@ -739,7 +1331,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             return gate_failure
     missing_msg = (
         "Not authorized to access the requested scope."
-        if action == "open"
+        if action in ("open", "launch")
         else "no active scope for this session (call hive_scope(action='open') first)"
     )
     with _t._open_tool_ctx(
@@ -949,6 +1541,11 @@ def _hive_scope_body(
     **kwargs: Any,
 ) -> str:
     args, conn, db_file, ctx = tctx.args, tctx.conn, tctx.db_file, tctx.ctx
+    if action == "launch":
+        # v26.0 Wave 3.1 fused fast launch: open + preflight + plan + dispatch in one call.
+        return _scope_action_launch(
+            tctx, session_id=session_id, repo_decision=repo_decision, **kwargs
+        )
     if action == "open":
         ctx = kwargs.get("ctx") or _t.get_ctx()
         scope = _open_scope_impl(
@@ -1101,6 +1698,10 @@ def _hive_scope_body(
         scope_id = _t._resolve_reopenable_root_scope_id(conn, session_id)
     if not scope_id:
         return _t._fail("no active scope for this session (call hive_scope(action='open') first)")
+
+    if action == "resize":
+        # v26.0 Wave 3.1 elastic promotion/retrenchment (owner or @coordinator only).
+        return _scope_action_resize(tctx, scope_id, session_id=session_id, **kwargs)
 
     if action in ("suspend", "resume"):
         scope = _t._bus.scope_get(conn, scope_id)
@@ -1505,6 +2106,9 @@ def _hive_scope_body(
             "orphaned_count": orphaned_count,
             "child_scopes": child_scopes,
         }
+        profile_record = _scope_profile_record(conn, scope_id)
+        if profile_record:
+            payload["profile"] = profile_record
         if compact:
             payload["compact"] = True
             if auto_compacted:
@@ -1591,6 +2195,6 @@ def _hive_scope_body(
         return res_raw
 
     return _t._fail(
-        "action must be one of: open, status, suspend, resume, retire, cancel, close, reopen, ack_root_changes, "
-        "history, inspect_archive"
+        "action must be one of: open, launch, resize, status, suspend, resume, retire, cancel, close, reopen, "
+        "ack_root_changes, history, inspect_archive"
     )

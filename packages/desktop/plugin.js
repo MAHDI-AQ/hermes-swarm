@@ -8235,6 +8235,176 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
 
 // ── the band (collapsed composer strip) ────────────────────────────────────
 
+//: Panel densities a seat profile can ask for (``profile.ui.surface``, plan 3.1).
+const SWARM_SURFACES = [
+  'status',
+  'inbox_board',
+  'board',
+  'workstreams',
+  'cockpit',
+  'divisions',
+  'enterprise',
+  'federated',
+  'corporation',
+  'portfolio'
+]
+
+/**
+ * The UI surface this room asked for, so panel density follows the seat profile.
+ *
+ * Sources, in order: the scope's recorded elastic decision (``active_scope.loop_spec``,
+ * written by ``hive_scope(action='launch')``), an additive board ``profile`` slice, then
+ * ``ui_prefs``. Unknown or absent -> ``cockpit`` (the full five-tab mission control), so an
+ * older gateway never loses the cockpit.
+ */
+function swarmSurface(data) {
+  const scope = (data && data.active_scope) || {}
+  const loop =
+    scope.loop_spec && typeof scope.loop_spec === 'object'
+      ? scope.loop_spec
+      : data && data.loop_spec && typeof data.loop_spec === 'object'
+        ? data.loop_spec
+        : {}
+  const prof = data && data.profile && typeof data.profile === 'object' ? data.profile : {}
+  const profUi = prof.ui && typeof prof.ui === 'object' ? prof.ui : {}
+  const prefs = data && data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
+  const raw = String(loop.ui_surface || profUi.surface || prefs.surface || '')
+    .trim()
+    .toLowerCase()
+  return SWARM_SURFACES.includes(raw) ? raw : 'cockpit'
+}
+
+/** Pocket/status swarms render the compact pill; everything else the full band. */
+function isStatusSurface(data) {
+  return swarmSurface(data) === 'status'
+}
+
+function statusPillAvatars(data) {
+  const members = Array.isArray(data && data.members) ? data.members : []
+  const usable = members.filter(m => m && (m.name || m.role))
+  const live = usable.filter(m => ['active', 'spawning', 'waiting'].includes(String(m.state || '')))
+  const rest = usable.filter(m => !live.includes(m))
+  return [...live, ...rest].slice(0, 3)
+}
+
+function statusPillDiff(data) {
+  const fileCounts = (data && data.files && data.files.counts) || {}
+  const diffs = Number(fileCounts.diffs) || 0
+  const checks = Number(fileCounts.checks) || 0
+  const claims = Array.isArray(data && data.claims)
+    ? data.claims.length
+    : Number((((data && data.overview) || {}).claims_summary || {}).active?.length) || 0
+  return { diffs, checks, claims }
+}
+
+/**
+ * Compact three-avatar pill for ``profile.ui.surface: status`` (P3 pocket).
+ *
+ * A flat pocket swarm does not get a five-tab cockpit by default: it gets a one-line pill
+ * with who is live, a live diff/check summary, and an explicit *Expand mission control*
+ * toggle that opens the full view. The band is a div (not a button) so the toggle is a real,
+ * separately focusable button.
+ */
+function StatusPillBand({ t, data, expanded, onToggle }) {
+  const swarmInfo = data.root_swarm || data.swarm || {}
+  const short = swarmInfo.short || ''
+  const counts = data.tree_counts || data.counts || {}
+  const active = Number(counts.active) || 0
+  const total = Number(counts.members) || 0
+  const closed = Boolean((data.status || {}).closed)
+  const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
+  const avatars = statusPillAvatars(data)
+  const overflow = Math.max(0, total - avatars.length)
+  const diff = statusPillDiff(data)
+  const scope = data.active_scope || {}
+  const profileName = String(
+    (scope.loop_spec && scope.loop_spec.profile) || (data.profile && data.profile.profile) || ''
+  ).trim()
+  return jsxs('div', {
+    className: 'hsw-status-pill',
+    'data-hsw-density': 'status',
+    'data-hsw-surface': 'status',
+    'data-hsw-profile': profileName,
+    role: 'group',
+    'aria-label': t('band.pillLabel', short, active, total),
+    children: [
+      jsx(
+        StatusDot,
+        {
+          tone: closed ? 'muted' : needsYou ? 'warn' : active > 0 ? 'good' : 'muted',
+          className: 'hsw-band-dot',
+          'aria-hidden': 'true'
+        },
+        'dot'
+      ),
+      jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
+      jsx(
+        'span',
+        {
+          className: 'hsw-status-avatars',
+          'data-avatar-count': String(avatars.length),
+          title: t('band.statusAvatars', avatars.length, total),
+          children: [
+            ...avatars.map((m, i) => {
+              const label = String(m.name || m.role || '').trim()
+              return jsx(
+                'span',
+                {
+                  className: 'hsw-status-avatar',
+                  'data-role': String(m.avatar_role || m.role_profile || m.role || ''),
+                  title: label,
+                  children: (label[0] || '·').toUpperCase()
+                },
+                `av-${i}-${label}`
+              )
+            }),
+            overflow > 0
+              ? jsx('span', { className: 'hsw-status-avatar is-more', children: `+${overflow}` }, 'more')
+              : null
+          ]
+        },
+        'avatars'
+      ),
+      jsx(
+        'span',
+        {
+          className: 'hsw-status-diff hsw-mono',
+          'data-diff-summary': `${diff.diffs}/${diff.checks}/${diff.claims}`,
+          title: t('band.statusDiffTitle', diff.diffs, diff.checks, diff.claims),
+          children: t('band.statusDiff', diff.diffs, diff.checks)
+        },
+        'diff'
+      ),
+      closed
+        ? jsx('span', { className: 'hsw-band-count', children: t('band.closed') }, 'closed')
+        : needsYou
+          ? jsx(
+              'span',
+              {
+                className: 'hsw-pill hsw-pill-wait',
+                title: t('overview.needsYou'),
+                children: `? ${t('overview.needsYouBadge')}`
+              },
+              'needs'
+            )
+          : null,
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-pill hsw-status-expand',
+          'aria-expanded': expanded,
+          'aria-controls': `hsw-panel-${short}`,
+          'data-hsw-expand': 'mission-control',
+          onClick: onToggle,
+          children: expanded ? t('band.collapse') : t('band.expand')
+        },
+        'expand'
+      )
+    ]
+  })
+}
+
 function Band({ t, data, telemetry, expanded, onToggle, offline }) {
   const transportMode = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
   const channel = transportMode
@@ -11725,6 +11895,8 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
+      jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
+      jsx(ReversibilityStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'rev-strip'),
       jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'gov-v19'),
       needsYou
         ? jsxs(
@@ -13018,6 +13190,289 @@ function SwarmPastAction({ ctx }) {
     ]
   })
 }
+// ── Reversibility: paused-scope card, proof capsule and Undo merge (v26.0 Wave 3.3) ──────────
+//
+// Three small cockpit surfaces backed by the gateway's existing `/say` write route:
+//
+//   * `PausedScopeCard` — appears whenever the active scope's `loop_spec.suspended` is true (the
+//     exact state `/swarm pause` writes, already present in the v3 state payload). Resume calls the
+//     `resume_scope` action, which clears the flag in-process and wakes the coordinator; Cancel
+//     calls the existing `cancel_scope` action, which cancels and closes cleanly.
+//   * `ProofCapsuleButton` — asks the gateway to build + serve the self-contained HTML capsule,
+//     then downloads the served artifact bytes as a file. No external request is made by the file.
+//   * `UndoMergeButton` — reverts only the swarm's landed range (`undo_scope`); the gateway keeps
+//     the old tip on a backup ref and leaves unrelated dirty paths alone.
+//
+// Everything degrades to a typed note and never throws into React: a failing gateway action sets a
+// local error string, and every button is disabled while in flight.
+
+const revScopeId = (data, scopeId) => {
+  const active = (data && data.active_scope) || {}
+  let raw = String(scopeId && scopeId !== 'all' ? scopeId : active.scope_id || '').trim()
+  if (!raw || raw === 'all') {
+    const root = (data && (data.root_swarm || data.swarm)) || {}
+    raw = String(root.id || root.root_swarm_id || '').trim()
+  }
+  return raw === 'all' ? '' : raw
+}
+
+const revSuspended = data => {
+  const active = (data && data.active_scope) || {}
+  const spec = (active.loop_spec && typeof active.loop_spec === 'object' && active.loop_spec) || {}
+  return Boolean(
+    spec.suspended ??
+      (data && (data.suspended ?? ((data.overview || {}).suspended)))
+  )
+}
+
+const revClosed = data =>
+  Boolean((data && data.status && data.status.closed) || (data && data.active_scope && data.active_scope.closed_ts))
+
+const revHasLanding = data => {
+  const active = (data && data.active_scope) || {}
+  const integration = (data && data.integration) || {}
+  const landed =
+    (data && (data.git_landed_sha || data.landed_sha)) ||
+    active.git_landed_sha ||
+    ((data && data.receipt) || {}).git_landed_sha ||
+    integration.landed_sha ||
+    ''
+  return Boolean(String(landed || '').trim() || integration.applied)
+}
+
+const revDownloadTextFile = (text, filename, mime) => {
+  try {
+    if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof Blob === 'undefined') return false
+    const blob = new Blob([String(text || '')], { type: mime || 'text/html' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename || 'capsule.html'
+    anchor.rel = 'noopener'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 4000)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const revPost = async (ctx, viewer, scopeId, body) => {
+  const payload = withStoredSessionBody(viewer, {
+    viewer,
+    scope_id: scopeId || '',
+    ...body
+  })
+  return ctx.rest('/say', { method: 'POST', body: payload })
+}
+
+const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId = '', data, onMutate = null }) {
+  const [busy, setBusy] = useState('')
+  const [note, setNote] = useState('')
+  const suspended = revSuspended(data)
+  const closed = revClosed(data)
+  const target = revScopeId(data, scopeId)
+  const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
+  if (!suspended || closed) return null
+
+  const act = async action => {
+    if (!canAct || busy) return
+    if (action === 'cancel_scope' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      if (!window.confirm(t('overview.rev.cancelConfirm'))) return
+    }
+    setBusy(action)
+    setNote('')
+    try {
+      const out = await revPost(ctx, viewer, target, {
+        action,
+        body: action === 'resume_scope' ? 'resumed from cockpit' : 'cancelled from cockpit'
+      })
+      if (out && out.ok) {
+        setNote(action === 'resume_scope' ? t('overview.rev.resumed') : t('overview.rev.cancelled'))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setNote(action === 'resume_scope' ? t('overview.rev.resumeFailed') : t('overview.rev.cancelFailed'))
+      }
+    } catch {
+      setNote(action === 'resume_scope' ? t('overview.rev.resumeFailed') : t('overview.rev.cancelFailed'))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return jsxs('section', {
+    className: 'hsw-card hsw-paused-scope',
+    'data-paused-scope': target || '1',
+    'data-paused-suspended': '1',
+    role: 'status',
+    'aria-label': t('overview.rev.pausedTitle'),
+    children: [
+      jsxs('div', {
+        className: 'hsw-paused-head',
+        children: [
+          jsx('span', { className: 'hsw-pill hsw-pill-wait', children: '❚❚' }, 'glyph'),
+          jsx('strong', { children: t('overview.rev.pausedTitle') }, 'title'),
+          jsx('span', { className: 'hsw-spacer' }, 'sp'),
+          note ? jsx('span', { className: 'hsw-dim hsw-mono', 'data-paused-note': note, children: note }, 'note') : null
+        ]
+      }, 'head'),
+      jsx('p', { className: 'hsw-dim', children: t('overview.rev.pausedHint') }, 'hint'),
+      jsxs('div', {
+        className: 'hsw-paused-actions',
+        children: [
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-esc-btn is-approve',
+              'data-paused-action': 'resume',
+              disabled: !canAct || Boolean(busy),
+              onClick: () => act('resume_scope'),
+              children: busy === 'resume_scope' ? t('overview.rev.resume') + '…' : t('overview.rev.resume')
+            },
+            'resume'
+          ),
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-esc-btn is-cancel',
+              'data-paused-action': 'cancel',
+              disabled: !canAct || Boolean(busy),
+              onClick: () => act('cancel_scope'),
+              children: busy === 'cancel_scope' ? t('overview.rev.cancel') + '…' : t('overview.rev.cancel')
+            },
+            'cancel'
+          )
+        ]
+      }, 'actions')
+    ]
+  })
+})
+
+const ProofCapsuleButton = memo(function ProofCapsuleButton({ t, ctx, viewer, scopeId = '', data, onMutate = null }) {
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
+  const target = revScopeId(data, scopeId)
+  const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
+
+  const exportCapsule = async () => {
+    if (!canAct || busy) return
+    setBusy(true)
+    setNote('')
+    try {
+      const out = await revPost(ctx, viewer, target, { action: 'export_capsule' })
+      if (!out || !out.ok) {
+        setNote(t('overview.rev.capsuleFailed'))
+        return
+      }
+      let saved = false
+      if (out.artifact_id) {
+        const art = await ctx.rest(
+          `/artifact?artifact_id=${encodeURIComponent(out.artifact_id)}&viewer=${encodeURIComponent(viewer)}`
+        )
+        const text = art && art.ok !== false ? art.text || '' : ''
+        saved = revDownloadTextFile(text, out.filename, 'text/html')
+      }
+      setNote(saved ? t('overview.rev.capsuleReady') : out.path || t('overview.rev.capsuleReady'))
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      setNote(t('overview.rev.capsuleFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!canAct) return null
+  return jsxs('span', {
+    className: 'hsw-rev-action',
+    'data-rev-action': 'capsule',
+    children: [
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-head-btn hsw-head-tool-btn',
+          disabled: busy,
+          onClick: exportCapsule,
+          title: t('overview.rev.capsule'),
+          children: busy ? t('overview.rev.capsuleBusy') : t('overview.rev.capsule')
+        },
+        'btn'
+      ),
+      note ? jsx('span', { className: 'hsw-dim hsw-mono hsw-rev-note', 'data-rev-note': note, children: note }, 'note') : null
+    ]
+  })
+})
+
+const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId = '', data, onMutate = null, force = false }) {
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
+  const target = revScopeId(data, scopeId)
+  const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
+  const hasLanding = revHasLanding(data) || force
+  if (!canAct || !hasLanding) return null
+
+  const undo = async () => {
+    if (busy) return
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      if (!window.confirm(t('overview.rev.undoConfirm'))) return
+    }
+    setBusy(true)
+    setNote('')
+    try {
+      const out = await revPost(ctx, viewer, target, { action: 'undo_scope' })
+      if (out && out.ok) {
+        const scopes = Array.isArray(out.scopes) ? out.scopes : []
+        const first = scopes[0] || out
+        const count = Number(first.reverted_count || out.reverted_count || 0)
+        setNote(count > 0 ? t('overview.rev.undoDone', count) : t('overview.rev.undoNoop'))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setNote((out && out.error) || t('overview.rev.undoFailed'))
+      }
+    } catch {
+      setNote(t('overview.rev.undoFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return jsxs('span', {
+    className: 'hsw-rev-action',
+    'data-rev-action': 'undo',
+    children: [
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-head-btn hsw-head-tool-btn is-danger',
+          disabled: busy,
+          onClick: undo,
+          title: t('overview.rev.undo'),
+          children: busy ? t('overview.rev.undoBusy') : t('overview.rev.undo')
+        },
+        'btn'
+      ),
+      note ? jsx('span', { className: 'hsw-dim hsw-mono hsw-rev-note', 'data-rev-note': note, children: note }, 'note') : null
+    ]
+  })
+})
+
+const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, scopeId = '', data, onMutate = null }) {
+  const target = revScopeId(data, scopeId)
+  if (!target) return null
+  return jsxs('div', {
+    className: 'hsw-rev-strip',
+    'data-rev-strip': '1',
+    children: [
+      jsx(ProofCapsuleButton, { t, ctx, viewer, scopeId: target, data }, 'capsule'),
+      jsx(UndoMergeButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo')
+    ]
+  })
+})
 // ── board (replaces Inbox; zero native <select>, markdown, full names) ──────
 
 const KIND_FILTERS = [
@@ -21010,7 +21465,8 @@ const Panel = memo(function Panel({
   onMutate,
   onLoadOlderBoard,
   telemetry,
-  storedSession = ''
+  storedSession = '',
+  surface = 'cockpit'
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
@@ -21294,6 +21750,7 @@ const Panel = memo(function Panel({
     role: 'region',
     'aria-label': t('panel.label'),
     'data-mount-id': mountId,
+    'data-hsw-surface': surface,
     onPointerDownCapture: () => {
       _lastActivePaneId = mountId
     },
@@ -21894,6 +22351,8 @@ function SwarmSurface({ ctx }) {
     })
   }
 
+  const surface = swarmSurface(data)
+  const statusSurface = surface === 'status'
   return jsx(PaneContext.Provider, {
     value: paneCtxValue,
     children: jsxs('div', {
@@ -21901,6 +22360,8 @@ function SwarmSurface({ ctx }) {
       'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
       'data-mount-id': mountIdRef.current,
       'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
+      'data-hsw-surface': surface,
+      'data-hsw-density': expanded ? 'cockpit' : statusSurface ? 'status' : 'full',
       children: [
         expanded
           ? jsx(
@@ -21926,12 +22387,15 @@ function SwarmSurface({ ctx }) {
                 onMutate,
                 onLoadOlderBoard: loadOlderBoard,
                 telemetry: tele,
-                storedSession: effStoredSession
+                storedSession: effStoredSession,
+                surface
               },
               'panel'
             )
           : null,
-        jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
+        statusSurface
+          ? jsx(StatusPillBand, { t, data, expanded, onToggle }, 'band')
+          : jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
       ]
     })
   })
@@ -22062,6 +22526,17 @@ const CSS = `
 .hsw-band-m{font-size:.64rem;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
 .hsw-band-caret{margin-inline-start:auto;color:var(--ui-text-quaternary);font-size:.8rem}
+/* v26.0 status surface: the compact pocket pill (three avatars + live diff summary). */
+.hsw-status-pill{display:flex;align-items:center;gap:8px;width:100%;min-width:0;max-width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;overflow-x:clip}
+.hsw-status-pill:hover{border-color:var(--ui-stroke-tertiary)}
+.hsw-status-avatars{display:inline-flex;align-items:center;flex:none;padding-inline-start:2px}
+.hsw-status-avatar{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;margin-inline-start:-4px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.54rem;line-height:1;text-transform:uppercase}
+.hsw-status-avatar:first-child{margin-inline-start:0}
+.hsw-status-avatar.is-more{color:var(--ui-text-quaternary)}
+.hsw-status-diff{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.64rem;color:var(--ui-text-tertiary)}
+.hsw-status-expand{margin-inline-start:auto;flex:none;height:18px;padding:0 8px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.62rem;line-height:1;cursor:pointer;white-space:nowrap}
+.hsw-status-expand:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-status-expand:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-band-transport,.hsw-band-state-mode,.hsw-transport-pill{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:0;height:14px;padding:0 4px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.52rem;line-height:1;letter-spacing:.04em;text-transform:uppercase;color:var(--ui-text-quaternary)}
 .hsw-band-transport.is-ws,.hsw-band-state-mode.is-ws,.hsw-transport-pill.is-ws{color:var(--ui-green,rgb(31,138,101));border-color:transparent;background:transparent}
 .hsw-band-transport.is-sse,.hsw-band-state-mode.is-sse,.hsw-transport-pill.is-sse,.hsw-band-transport.is-poll,.hsw-band-state-mode.is-poll,.hsw-transport-pill.is-poll{color:var(--ui-yellow,#d9a441)}
@@ -23235,9 +23710,17 @@ const CSS = `
 .hsw-past-fork{appearance:none;border:1px solid var(--ui-accent);border-radius:8px;background:var(--ui-row-hover-background);color:var(--ui-text-primary);font-size:.73rem;font-weight:600;padding:4px 11px;cursor:pointer}
 .hsw-past-fork:disabled{opacity:.6;cursor:default}
 .hsw-past-note{font-size:.69rem;color:var(--ui-text-tertiary);min-width:0;overflow-wrap:anywhere}
+.hsw-paused-scope{display:flex;flex-direction:column;gap:8px;padding:11px 13px;border:1px solid color-mix(in srgb,var(--ui-yellow,var(--ui-accent)) 48%,transparent);border-radius:10px;background:color-mix(in srgb,var(--ui-yellow,var(--ui-accent)) 9%,transparent)}
+.hsw-paused-head{display:flex;align-items:center;gap:8px;min-width:0;font-size:.76rem}
+.hsw-paused-actions{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
+.hsw-rev-strip{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.hsw-rev-action{display:inline-flex;align-items:center;gap:5px;min-width:0}
+.hsw-rev-note{font-size:.66rem;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-head-btn.is-danger:hover:not(:disabled){border-color:rgba(239,68,68,.62);color:rgb(248,113,113)}
 @container hsw-panel (max-width: 520px){
   .hsw-past-search{flex-basis:100%}
   .hsw-past-row-open{display:none}
+  .hsw-paused-head{flex-wrap:wrap}
 }
 `
 
@@ -23269,7 +23752,15 @@ const EN = {
     connectingHint: 'waiting for the first state payload',
     loadErrorTitle: 'Swarm state unavailable',
     retry: 'Retry',
-    open: 'Open'
+    open: 'Open',
+    pillLabel: (room, active, total) =>
+      `Pocket swarm ${room}: ${active} of ${total} agents active. Expand mission control for the full board.`,
+    statusAvatars: (shown, total) => `${shown} of ${total} teammates`,
+    statusDiff: (diffs, checks) => `${diffs} diff${diffs === 1 ? '' : 's'} · ${checks} check${checks === 1 ? '' : 's'}`,
+    statusDiffTitle: (diffs, checks, claims) =>
+      `Live: ${diffs} diff artifact(s), ${checks} check(s), ${claims} live claim(s)`,
+    expand: 'Expand mission control',
+    collapse: 'Collapse'
   },
   transport: {
     label: 'Live channel',
@@ -23431,7 +23922,28 @@ const EN = {
     filterMembers: 'Filter Members',
     issueCount: n => (Number(n) === 1 ? '· 1 issue' : `· ${n} issues`),
     approveBody: n => `Approved escalation #${n}`,
-    replyPlaceholder: n => `Reply to #${n}…`
+    replyPlaceholder: n => `Reply to #${n}…`,
+    rev: {
+      pausedTitle: 'Swarm paused',
+      pausedHint: 'Work is frozen and your own tools are back. Resume to continue, or cancel cleanly.',
+      resume: 'Resume swarm',
+      resumeFailed: 'Could not resume — try /swarm resume in the chat.',
+      cancel: 'Cancel swarm',
+      cancelConfirm: 'Cancel this swarm? Verified work stays on its branches.',
+      cancelFailed: 'Could not cancel — try /swarm stop in the chat.',
+      resumed: 'Resumed',
+      cancelled: 'Cancelled',
+      capsule: 'Proof capsule',
+      capsuleBusy: 'Building…',
+      capsuleReady: 'Capsule ready',
+      capsuleFailed: 'Capsule export failed',
+      undo: 'Undo merge',
+      undoBusy: 'Reverting…',
+      undoDone: n => `Reverted ${n} path(s) — unrelated edits kept`,
+      undoNoop: 'Nothing to revert',
+      undoFailed: 'Undo refused',
+      undoConfirm: 'Revert this swarm\'s landed commits? Unrelated changes are left untouched.'
+    }
   },
   await: n => `${n} waiting on you`,
   steps: {
@@ -23833,7 +24345,14 @@ const AR = {
     connectingHint: 'بانتظار أول حزمة حالة',
     loadErrorTitle: 'حالة السرب غير متاحة',
     retry: 'إعادة المحاولة',
-    open: 'فتح'
+    open: 'فتح',
+    pillLabel: (room, active, total) =>
+      `سرب الجيب ${room}: ${active} من ${total} وكلاء نشطون. وسّع مركز التحكم للوحة الكاملة.`,
+    statusAvatars: (shown, total) => `${shown} من ${total} teammates`,
+    statusDiff: (diffs, checks) => `${diffs} فرق · ${checks} فحص`,
+    statusDiffTitle: (diffs, checks, claims) => `حيّ: ${diffs} فرق، ${checks} فحص، ${claims} حجز`,
+    expand: 'وسّع مركز التحكم',
+    collapse: 'اطوِ'
   },
   transport: {
     label: 'القناة الحيّة',
@@ -23995,7 +24514,28 @@ const AR = {
     filterMembers: 'تصفية الأعضاء',
     issueCount: n => (Number(n) === 1 ? '· مشكلة واحدة' : `· ${n} مشكلات`),
     approveBody: n => `موافقة على التصعيد #${n}`,
-    replyPlaceholder: n => `رد على #${n}…`
+    replyPlaceholder: n => `رد على #${n}…`,
+    rev: {
+      pausedTitle: 'السرب متوقف مؤقتاً',
+      pausedHint: 'العمل مجمّد وأدواتك عادت إليك. استأنف للمتابعة أو ألغِ بهدوء.',
+      resume: 'استئناف السرب',
+      resumeFailed: 'تعذّر الاستئناف — جرّب /swarm resume في المحادثة.',
+      cancel: 'إلغاء السرب',
+      cancelConfirm: 'إلغاء هذا السرب؟ العمل المتحقَّق يبقى على فروعه.',
+      cancelFailed: 'تعذّر الإلغاء — جرّب /swarm stop في المحادثة.',
+      resumed: 'تم الاستئناف',
+      cancelled: 'تم الإلغاء',
+      capsule: 'كبسولة الإثبات',
+      capsuleBusy: 'يُبنى…',
+      capsuleReady: 'الكبسولة جاهزة',
+      capsuleFailed: 'فشل تصدير الكبسولة',
+      undo: 'تراجع عن الدمج',
+      undoBusy: 'يُتراجع…',
+      undoDone: n => `تم التراجع عن ${n} مسار — التغييرات الأخرى محفوظة`,
+      undoNoop: 'لا شيء للتراجع عنه',
+      undoFailed: 'رُفض التراجع',
+      undoConfirm: 'التراجع عن كوميتات هذا السرب؟ التغييرات غير المتعلقة تبقى كما هي.'
+    }
   },
   await: n => `${n} بانتظارك`,
   steps: {

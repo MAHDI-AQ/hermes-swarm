@@ -624,7 +624,8 @@ const Panel = memo(function Panel({
   onMutate,
   onLoadOlderBoard,
   telemetry,
-  storedSession = ''
+  storedSession = '',
+  surface = 'cockpit'
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
@@ -908,6 +909,7 @@ const Panel = memo(function Panel({
     role: 'region',
     'aria-label': t('panel.label'),
     'data-mount-id': mountId,
+    'data-hsw-surface': surface,
     onPointerDownCapture: () => {
       _lastActivePaneId = mountId
     },
@@ -1508,6 +1510,8 @@ function SwarmSurface({ ctx }) {
     })
   }
 
+  const surface = swarmSurface(data)
+  const statusSurface = surface === 'status'
   return jsx(PaneContext.Provider, {
     value: paneCtxValue,
     children: jsxs('div', {
@@ -1515,6 +1519,8 @@ function SwarmSurface({ ctx }) {
       'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
       'data-mount-id': mountIdRef.current,
       'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
+      'data-hsw-surface': surface,
+      'data-hsw-density': expanded ? 'cockpit' : statusSurface ? 'status' : 'full',
       children: [
         expanded
           ? jsx(
@@ -1540,12 +1546,15 @@ function SwarmSurface({ ctx }) {
                 onMutate,
                 onLoadOlderBoard: loadOlderBoard,
                 telemetry: tele,
-                storedSession: effStoredSession
+                storedSession: effStoredSession,
+                surface
               },
               'panel'
             )
           : null,
-        jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
+        statusSurface
+          ? jsx(StatusPillBand, { t, data, expanded, onToggle }, 'band')
+          : jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
       ]
     })
   })

@@ -92,8 +92,8 @@ config_schema:
   profile:
     type: string
     label: "Team Profile"
-    description: "Default team shape and governance preset (P3 Pocket, P5 Squad, P7 Team, P9 Program, P12 Studio, P16 Crew, P24 Division, P32 Enterprise, P48 Federation, P64 Corporation, P128 Portfolio). A preset, not a role cap."
-    choices: [P3, P5, P7, P9, P12, P16, P24, P32, P48, P64, P128]
+    description: "Default team shape and governance preset (auto sizes the team from the goal at launch; P3 Pocket, P5 Squad, P7 Team, P9 Program, P12 Studio, P16 Crew, P24 Division, P32 Enterprise, P48 Federation, P64 Corporation, P128 Portfolio). A preset, not a role cap."
+    choices: [auto, P3, P5, P7, P9, P12, P16, P24, P32, P48, P64, P128]
     default: P5
   default_topology:
     type: string

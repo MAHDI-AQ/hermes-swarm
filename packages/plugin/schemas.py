@@ -29,7 +29,7 @@ _ATTACHMENT_ITEMS = {
 _ATTACHMENTS_PROP = {
     "type": "array",
     "items": _ATTACHMENT_ITEMS,
-    "description": "Files/images/logs (paths, IDs, or {path, kind, name, caption}).",
+    "description": "Files/images/logs (paths, IDs, or {path,kind,name}).",
 }
 
 _STRUCTURED_VERDICT_PROPS = {
@@ -44,7 +44,7 @@ _STRUCTURED_VERDICT_PROPS = {
 
 HIVE_SUBMIT = {
     "name": "hive_submit",
-    "description": "Report completion, verdict, or blocker (not chatter — use hive_post). End turn after.",
+    "description": "Report completion, verdict, or blocker (not chatter; use hive_post). End turn.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -70,13 +70,13 @@ HIVE_SUBMIT = {
 HIVE_POST = {
     "name": "hive_post",
     "description": (
-        "Post a message, question, decision, or attachment (@name wakes teammate; @parent reaches parent coordinator; @all broadcasts). "
-        "Use hive_submit for final task completion."
+        "Post a message, question, decision, or attachment; @name wakes a teammate, @all broadcasts. "
+        "Use hive_submit to finish."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "to": {"type": "string", "description": "Recipient ('@api', 'coordinator', '@parent', 'all', or 'human')."},
+            "to": {"type": "string", "description": "Recipient ('@api', '@parent', 'all', 'human')."},
             "message": {"type": "string"},
             "kind": {"type": "string", "enum": ["info", "need_decision", "verdict", "steer"]},
             "attachments": _ATTACHMENTS_PROP,
@@ -95,7 +95,7 @@ HIVE_POST = {
 
 HIVE_INBOX = {
     "name": "hive_inbox",
-    "description": "Read board messages and attachment pointers; pass last seen seq as since_seq.",
+    "description": "Read board messages and attachment pointers; pass the last seen seq.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -111,7 +111,7 @@ HIVE_INBOX = {
                 "description": "Filter kinds (info, steer, verdict, need_decision).",
             },
             "from_member": {"type": "string", "description": "Filter sender @name or session."},
-            "max_chars": {"type": "integer", "minimum": 200, "description": "Response char budget (default 8000)."},
+            "max_chars": {"type": "integer", "minimum": 200, "description": "Char budget (default 8000)."},
             "compact": {"type": "boolean", "description": "Compact previews/clipping (default true; false for full bodies)."},
             "advance": {"type": "boolean", "description": "Advance read cursor (default true)."},
         },
@@ -121,7 +121,7 @@ HIVE_INBOX = {
 
 HIVE_MEMORY = {
     "name": "hive_memory",
-    "description": "Query, record, verify, or retract shared project facts on the blackboard.",
+    "description": "Query, record, verify, or retract shared facts on the blackboard.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -157,7 +157,7 @@ HIVE_MEMORY = {
 
 HIVE_ARTIFACT = {
     "name": "hive_artifact",
-    "description": "Publish, list, fetch, line-slice, or annotate versioned artifacts by ID, name, or URI.",
+    "description": "Publish, list, fetch, slice, or annotate versioned artifacts.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -180,7 +180,7 @@ HIVE_ARTIFACT = {
             "end_line": {"type": "integer", "minimum": 1},
             "line_start": {"type": "integer", "minimum": 1},
             "line_end": {"type": "integer", "minimum": 1},
-            "annotations_limit": {"type": "integer", "minimum": 0, "description": "Max annotations on fetch (default 20)."},
+            "annotations_limit": {"type": "integer", "minimum": 0, "description": "Max annotations (default 20)."},
             "severity": {"type": "string", "enum": ["blocker", "nit"]},
             "anchor": {"type": "string"},
             "body": {"type": "string"},
@@ -207,7 +207,7 @@ _STEP_ITEM_SCHEMA = {"type": "object", "properties": _STEP_ITEM_PROPS, "required
 
 HIVE_TASK = {
     "name": "hive_task",
-    "description": "Inspect DAG, claim/plan/split/cancel/reparent/skip/requeue tasks, manage leases, or checkpoint.",
+    "description": "DAG view, claim/plan/split/cancel/reparent/skip/requeue, leases, checkpoint.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -226,39 +226,35 @@ HIVE_TASK = {
             "subtasks": {
                 "type": "array",
                 "items": _STEP_ITEM_SCHEMA,
-                "description": "Steps/subtasks for 'split' or 'plan_steps'.",
+                "description": "Steps for 'split' or 'plan_steps'.",
             },
             "steps": {
                 "type": "array",
                 "items": _STEP_ITEM_SCHEMA,
-                "description": "Alias for subtasks on 'plan_steps' or 'split'.",
+                "description": "Alias for subtasks.",
             },
             "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisites for 'reparent'."},
             "reason": {"type": "string"},
             "op": {
                 "type": "string",
                 "enum": ["renew", "release", "transfer", "history", "wait_status", "wait_cancel"],
-                "description": (
-                    "Lease op: 'wait_status' lists this lane's parked claim waits; "
-                    "'wait_cancel' withdraws them (optional paths= filters by item)."
-                ),
+                "description": "Lease op: 'wait_status' lists parked claim waits; 'wait_cancel' withdraws them.",
             },
-            "all": {"type": "boolean", "description": "Release all leases on op='release'."},
+            "all": {"type": "boolean", "description": "op='release': release all leases."},
             "to": {"type": "string"},
             "ttl_s": {"type": "integer", "minimum": 30},
             "wait_on_conflict": {
                 "type": "boolean",
                 "description": (
-                    "On action='claim'/op='renew': park at zero token cost in a claim_waiter instead "
-                    "of failing with a conflict, then wake with the lease auto-acquired when the "
-                    "holder releases it (default true for 'claim', false for 'renew')."
+                    "On 'claim'/'renew': park instead of erroring on conflict; wake with the lease "
+                    "auto-acquired when released (default true for claim)."
                 ),
             },
             "wait_timeout_s": {
                 "type": "integer",
                 "minimum": 5,
                 "maximum": 1800,
-                "description": "Deadline for a parked claim wait before it expires with a typed reason.",
+                "description": "Deadline (s) for a parked claim wait before it expires.",
             },
             "summary": {"type": "string"},
             "files": {"type": "array", "items": {"type": "string"}},
@@ -274,7 +270,7 @@ HIVE_TASK = {
 
 HIVE_REVIEW = {
     "name": "hive_review",
-    "description": "Run structured peer reviews with blinded voting, change requests, and quorum convergence.",
+    "description": "Structured peer reviews: blinded voting, change requests, quorum convergence.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -300,14 +296,14 @@ HIVE_REVIEW = {
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": "Manage swarms, suspend/resume Primary isolation, campaigns, forks, audits, and approvals.",
+    "description": "Manage swarms, Primary isolation, campaigns, forks, audits, approvals.",
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": [
-                    "status", "list", "retire", "cancel", "open", "close", "reopen",
+                    "status", "list", "retire", "cancel", "open", "launch", "resize", "close", "reopen",
                     "suspend", "resume", "fork", "integrate",
                     "campaign_open", "campaign_status", "campaign_next_epoch",
                     "campaign_pause", "campaign_resume", "backlog_add", "backlog_list",
@@ -322,38 +318,32 @@ HIVE_SCOPE = {
             "repo": {
                 "type": "string",
                 "enum": ["current", "all"],
-                "description": "Scope of action='history': this repository (default) or every repository.",
+                "description": "'history' scope: this repository (default) or every repository.",
             },
-            "query": {"type": "string", "description": "Substring filter on goal, repo label or swarm id for action='history'."},
-            "mine_only": {"type": "boolean", "description": "Only swarms opened by this session on action='history'."},
-            "pinned": {"type": "boolean", "description": "Filter (history) or set the pin flag of an archived swarm."},
-            "target_swarm_id": {"type": "string", "description": "Archived root swarm to read on action='inspect_archive'."},
+            "query": {"type": "string", "description": "Substring filter on goal, repo or swarm id for 'history'."},
+            "mine_only": {"type": "boolean", "description": "Only swarms opened by this session ('history')."},
+            "pinned": {"type": "boolean", "description": "Filter ('history') or set an archived swarm's pin flag."},
+            "target_swarm_id": {"type": "string", "description": "Archived root swarm for 'inspect_archive'."},
             "repo_mode": {
                 "type": "string",
                 "enum": ["attach", "queue", "isolated_branch"],
-                "description": (
-                    "Answer to a repo_collision: 'attach' shares the live swarm's repository, 'queue' waits, "
-                    "'isolated_branch' opens on its own branch. Omit to receive the typed choice."
-                ),
+                "description": "Answer to a repo_collision: 'attach' shares the live repo, 'queue' waits, 'isolated_branch' opens its own branch.",
             },
             "from_seq": {"type": "integer", "minimum": 0},
             "steer_note": {"type": "string"},
             "targets": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": (
-                    "Lanes to name for 'ack_root_changes': roster role names or lane session ids. "
-                    "Clears only those lanes' project_root_escape latches; owner/@coordinator only."
-                ),
+                "description": "Lanes for 'ack_root_changes': role names or session ids; clears only their project_root_escape latches.",
             },
             "force": {"type": "boolean"},
-            "compact": {"type": "boolean", "description": "Summary counts only on 'status' (auto when >12 members or >20 steps)."},
-            "limit": {"type": "integer", "minimum": 0, "description": "Max steps/members on 'status' (default 50; 0=unbounded)."},
+            "compact": {"type": "boolean", "description": "Counts only on 'status' (auto when >12 members or >20 steps)."},
+            "limit": {"type": "integer", "minimum": 0, "description": "Max steps/members on 'status' (50 default; 0=all)."},
             "include_vision": {"type": "boolean"},
             "include_messages": {"type": "boolean"},
-            "include_children": {"type": "boolean", "description": "Also reopen closed child pods on 'reopen'."},
-            "include_claim_history": {"type": "boolean", "description": "Include lease audit trail on 'status'."},
-            "record_globs": {"description": "Project-relative record-write globs on 'open'."},
+            "include_children": {"type": "boolean", "description": "Also reopen closed child pods."},
+            "include_claim_history": {"type": "boolean", "description": "Include lease audit trail."},
+            "record_globs": {"description": "Record-write globs on 'open'."},
             "tree_cap": {"type": "integer", "minimum": 0, "description": "Live tree member cap (0 = unlimited)."},
             "domain": {"type": "string", "enum": ["auto", "software", "research", "planning", "design", "writing", "ops"]},
             "domain_pack": {"type": "string"},
@@ -362,6 +352,22 @@ HIVE_SCOPE = {
             "reason": {"type": "string"},
             "campaign_id": {"type": "string"},
             "goal": {"type": "string"},
+            "profile": {
+                "type": "string",
+                "description": "Seat preset for 'launch' (P3…P128) or 'auto' to size the team from the goal; omit to use config.yaml.",
+            },
+            "auto_team": {
+                "type": "boolean",
+                "description": "'launch': plan the initial DAG from the preset and dispatch turn 1 in the same call (default true).",
+            },
+            "converging": {
+                "type": "boolean",
+                "description": "'resize': force the convergence pass so surplus idle lanes park or retire.",
+            },
+            "apply": {
+                "type": "boolean",
+                "description": "'resize': apply promotion/retrenchment (default true); false is a dry run.",
+            },
             "constraints": {"type": "string"},
             "summary": {"type": "string"},
             "attachments": _ATTACHMENTS_PROP,
@@ -407,8 +413,8 @@ _WORKER_ITEM_PROPS = {
 HIVE_SPAWN = {
     "name": "hive_spawn",
     "description": (
-        "Add a persistent @name teammate (or batch wave via workers=[...]) with owned paths. "
-        "Primary spawns role='coordinator' first; @coordinator spawns specialists."
+        "Add a persistent @name teammate (or batch via workers=[...]) with owned paths. "
+        "Primary spawns @coordinator first; a P3 pocket may dispatch its one specialist."
     ),
     "parameters": {
         "type": "object",
@@ -426,7 +432,7 @@ HIVE_SPAWN = {
             "max_attempts": {"type": "integer", "minimum": 1},
             "contract_schema": {"type": "object"},
             "isolation": {"type": "string", "enum": ["auto", "worktree", "shared_claims"]},
-            "fresh": {"type": "boolean", "description": "Spawn fresh session instead of warm-reviving a retired lane."},
+            "fresh": {"type": "boolean", "description": "Fresh session instead of warm-reviving a retired lane."},
             "allow_dep_install": {"type": "boolean", "description": "Skip shared dep junctioning so lane can install packages."},
             "required_fields": {"type": "array", "items": {"type": "string"}},
             "race_group": {"type": "string"},

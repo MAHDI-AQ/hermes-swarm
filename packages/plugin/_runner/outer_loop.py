@@ -15,7 +15,7 @@ from .state import (
     _db_write,
     _json_loads,
     _mark_step_terminal,
-    _norm_path,
+    _read_config_value,
     is_coordinator_role,
     logger,
     resolve_effective_write_policy,
@@ -296,36 +296,30 @@ def _retire_member_preserving_waiting(conn: Any, scope_id: str, child_session: s
 
 def _scope_needs_refinery(conn: Any, scope_id: str) -> bool:
     """Only run refinery if >=2 mutators used worktrees or edited overlapping files."""
-    if (
-        conn.execute(
-            "SELECT 1 FROM roster WHERE scope_id = ? AND trim(worktree_path) != '' LIMIT 1",
-            (scope_id,),
-        ).fetchone()
-        is not None
-    ):
-        return True
-    rows = conn.execute(
-        "SELECT a.step_id, a.meta_json, s.role_profile FROM artifacts a JOIN steps s "
-        "ON a.scope_id = s.scope_id AND a.step_id = s.step_id "
-        "WHERE a.scope_id = ? AND a.type = 'delta'",
-        (scope_id,),
-    ).fetchall()
-    seen_files: dict[str, int] = {}
-    for r in rows:
-        prof = resolve_role_profile(str(r["role_profile"] or ""))
-        if not prof.needs_refinery:
-            continue
-        sid = int(r["step_id"] or 0)
-        meta = _json_loads(r["meta_json"], {})
-        for fp in meta.get("files_changed") or []:
-            norm = _norm_path(str(fp))
-            if not norm:
-                continue
-            prev = seen_files.get(norm)
-            if prev is not None and prev != sid:
-                return True
-            seen_files[norm] = sid
+    fn = getattr(_bus, "scope_needs_refinery", None)
+    if not callable(fn):
+        return False
+    with contextlib.suppress(Exception):
+        return bool(fn(conn, scope_id))
     return False
+
+
+def _primary_turn_fn(ctx: Any) -> Any:
+    """Feature-detect a bounded read-only Primary turn on the host (``None`` -> prior context only)."""
+    candidates = (getattr(ctx, a, None) for a in ("headless_primary_turn", "run_primary_turn", "ask_primary"))
+    return next((fn for fn in candidates if callable(fn)), None)
+
+
+def _primary_busy(ctx: Any, scope: dict) -> bool:
+    """True when the Primary already holds an active turn, so a headless turn must not race it."""
+    owner = str(scope.get("owner_session") or "")
+    probe, flag = getattr(ctx, "is_session_streaming", None), getattr(ctx, "primary_turn_active", None)
+    with contextlib.suppress(Exception):
+        if callable(probe) and owner:
+            return bool(probe(owner))
+        if callable(flag):
+            return bool(flag())
+    return flag if isinstance(flag, bool) else False
 
 
 def _retry_or_freeze_coder(
@@ -337,10 +331,26 @@ def _retry_or_freeze_coder(
     *,
     failure_delta: str,
     attempt_hint: int = 1,
+    allow_reshape: bool = True,
 ) -> dict:
     scope_id = str(scope["scope_id"])
     root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
     cur_step = _step_fetch(conn, scope_id, target_step_id)
+    # Reshape before attempt 2: a first attempt that died on a ceiling (timeout, context window,
+    # loop entropy) is not fixed by the identical prompt — split it along the file scope it
+    # already declares and let the smaller chain finish instead.
+    reshape_fn = getattr(_bus, "reshape_failed_step", None)
+    if allow_reshape and callable(reshape_fn) and int((cur_step or {}).get("attempt") or 1) == 1:
+        reshape: dict = {}
+        with contextlib.suppress(Exception):
+            reshape = reshape_fn(conn, scope_id, int(target_step_id), reason=reason,
+                                 actor_session=str(scope.get("owner_session") or ""))
+        head = int((reshape.get("created_step_ids") or [0])[0] or 0) if reshape.get("reshaped") else 0
+        if head:
+            return {"ok": True, "action": "reshaped_step", "scope_id": scope_id,
+                    "step_id": int(target_step_id), "failure_kind": str(reshape.get("failure_kind") or ""),
+                    "created_step_ids": list(reshape.get("created_step_ids") or []),
+                    "spawn": spawn_step(ctx, conn, scope_id, head)}
     prev_holder = str((cur_step or {}).get("child_session") or "").strip()
     prev_member = _bus.member_row(conn, scope_id, prev_holder) if prev_holder else None
     retry_res = _bus.step_retry_or_freeze(conn, scope_id, target_step_id, reason)
@@ -474,6 +484,23 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     step = _step_fetch(conn, scope_id, step_id)
     if not step:
         return {"ok": False, "error": f"step {step_id} not found"}
+
+    # 0a. Level-3 closure: answer a Primary-rung question from prior context when the Primary has
+    # no active turn; only genuine ambiguity mints a level-4 decision card with a recommended default.
+    arb_fn = getattr(_bus, "arbitrate_open_level3_questions", None)
+    if callable(arb_fn):
+        arb: dict = {}
+        with contextlib.suppress(Exception):
+            arb = arb_fn(conn, scope_id, primary_turn=_primary_turn_fn(ctx),
+                         primary_busy=_primary_busy(ctx, scope), owner_session=str(scope.get("owner_session") or ""))
+        ans_raw = arb.get("answered") if isinstance(arb, dict) else None
+        ans = ans_raw if isinstance(ans_raw, dict) else {}
+        if ans.get("wake_session"):
+            notify_owner_or_wake(
+                conn, str(scope.get("root_swarm_id") or scope_id), scope_id, str(ans["wake_session"]),
+                f"[Arbitration] {ans.get('answer') or ''}"[:1200], ctx=ctx, audience="coordinator",
+                by_session=str(scope.get("owner_session") or ""), step_id=int(ans.get("step_id") or 0),
+            )
 
     tier = str(scope.get("tier") or "B").upper()
     role = str(step.get("role_profile") or "coder")
@@ -857,6 +884,23 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                         audience="coordinator" if (coord_r is not None or scope.get("parent_scope_id")) else "primary",
                         by_session=str(step.get("child_session") or ""),
                     )
+
+    # 2c. Closed-loop conflict resolution: seed an @refinery with both lane diffs and their step
+    # goals and chain an independent @verifier on swarm/<scope>/integrate. A verified resolution
+    # lands the queue; only refinery *and* verification failing leaves the lanes parked for a human.
+    chain_fn = getattr(_bus, "reconcile_conflict_chain", None)
+    if callable(chain_fn):
+        strict = str(_read_config_value(ctx, "qa_gate_mode", "strict") or "strict").strip().lower() != "advisory"
+        chain: dict = {}
+        with contextlib.suppress(Exception):
+            chain = chain_fn(conn, scope_id, strict=strict, actor_session=str(scope.get("owner_session") or ""))
+        ref_id = int(chain.get("refinery_step_id") or 0) if chain.get("created") else 0
+        if ref_id:
+            return {"ok": True, "action": "spawned_conflict_refinery", "scope_id": scope_id,
+                    "from_step_id": int(step_id), "refinery_step_id": ref_id,
+                    "verifier_step_id": int(chain.get("verifier_step_id") or 0),
+                    "conflict_files": list(chain.get("conflict_files") or []),
+                    "spawn": spawn_step(ctx, conn, scope_id, ref_id)}
 
     # 3. Check if all steps in scope are terminal (done/skipped) using atomic CAS helpers
     steps = _steps_in_scope(conn, scope_id)

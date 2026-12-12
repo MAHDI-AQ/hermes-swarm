@@ -348,13 +348,65 @@ def test_profile_config_key_is_in_lockstep_across_manifest_and_defaults() -> Non
     spec = schema["profile"]
     assert spec["type"] == "string"
     assert spec["default"] == profiles.DEFAULT_PROFILE == "P5"
-    assert tuple(spec["choices"]) == profiles.PROFILE_NAMES
-    assert list(spec["choices"]) == list(profiles.PROFILE_NAMES)
+    # ``auto`` is advertised first and the ladder follows in canonical order.
+    assert profiles.AUTO_PROFILE == "auto"
+    assert tuple(spec["choices"]) == (profiles.AUTO_PROFILE, *profiles.PROFILE_NAMES)
+    assert list(spec["choices"]) == [profiles.AUTO_PROFILE, *profiles.PROFILE_NAMES]
+    assert profiles.validate_profile_config(profiles.AUTO_PROFILE)[0] is True
 
     assert policies.CONFIG_DEFAULTS["profile"] == "P5"
-    assert tuple(policies.CONFIG_CHOICES["profile"]) == profiles.PROFILE_NAMES
+    assert tuple(policies.CONFIG_CHOICES["profile"]) == (profiles.AUTO_PROFILE, *profiles.PROFILE_NAMES)
     assert runtime_state._RUNTIME_CONFIG_DEFAULTS["profile"] == "P5"
     assert runtime_state._RUNTIME_CONFIG_DEFAULTS["profile"] == spec["default"]
+
+
+def test_config_auto_profile_is_advertised_and_kept_raw_for_the_launch(tmp_path, monkeypatch) -> None:
+    """``profile: auto`` survives config reading; the launch sizes the team from it."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ctx = _Ctx(cwd=tmp_path, config={"claims_enforce": "refuse", "profile": profiles.AUTO_PROFILE})
+    hooks_config._apply_config(ctx)
+    # The host config is never rewritten: the launch reads the raw value and estimates.
+    assert ctx.get_config("profile") == profiles.AUTO_PROFILE
+    assert ctx.get_config("profile", None) == profiles.AUTO_PROFILE
+    assert profiles.is_auto_profile(ctx.get_config("profile")) is True
+    # The registered config schema accepts it, so the host keeps it too.
+    manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
+    assert profiles.AUTO_PROFILE in manifest["config_schema"]["profile"]["choices"]
+
+
+def test_config_apply_keeps_the_auto_profile_in_runtime_config(tmp_path, monkeypatch) -> None:
+    """Regression: ``profile: auto`` must reach ``RUNTIME_CONFIG`` as ``auto``.
+
+    The launch path reads the raw host config, but ``/swarm status`` and the elastic
+    resize/oracle paths read ``RUNTIME_CONFIG['profile']``. That layer used to uppercase
+    and ``P``-prefix the value, recording ``P5`` (via ``PAUTO``) for an ``auto`` config.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # The local fallback token and the preset registry's constant agree.
+    assert hooks_config.AUTO_PROFILE == profiles.AUTO_PROFILE
+    ctx = _Ctx(cwd=tmp_path, config={"claims_enforce": "refuse", "profile": profiles.AUTO_PROFILE})
+    hooks_config._apply_config(ctx)
+    assert runtime_state.get_runtime_config()["profile"] == "auto"
+    assert runtime_state.get_runtime_config()["profile"] == profiles.AUTO_PROFILE
+    assert profiles.is_auto_profile(runtime_state.get_runtime_config()["profile"]) is True
+
+    # Other spellings of the same intent collapse onto the canonical token.
+    for spelling in (" AUTO ", "Auto", "elastic"):
+        ctx.config["profile"] = spelling
+        hooks_config._apply_config(ctx)
+        assert runtime_state.get_runtime_config()["profile"] == profiles.AUTO_PROFILE, spelling
+
+    # Presets keep normalising exactly as before…
+    ctx.config["profile"] = "7"
+    hooks_config._apply_config(ctx)
+    assert runtime_state.get_runtime_config()["profile"] == "P7"
+    ctx.config["profile"] = "p12"
+    hooks_config._apply_config(ctx)
+    assert runtime_state.get_runtime_config()["profile"] == "P12"
+    # …and an unknown value still degrades to the default preset.
+    ctx.config["profile"] = "P6"
+    hooks_config._apply_config(ctx)
+    assert runtime_state.get_runtime_config()["profile"] == profiles.DEFAULT_PROFILE
 
 
 def test_config_apply_normalises_profile_and_degrades_unknown(tmp_path, monkeypatch) -> None:

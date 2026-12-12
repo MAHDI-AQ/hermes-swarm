@@ -33,9 +33,10 @@ CONFIG_CHOICES: dict[str, tuple[str, ...]] = {
     "tier3_overnight_policy": ("queue", "block"),
     "activation_mode": ("dynamic", "explicit", "slash_only", "off"),
     "claims_enforce": ("auto", "off", "warn", "refuse"),
-    # Profile presets (P3…P128): mirrored from ``_bus.profiles.PROFILE_NAMES``;
-    # tests/test_v25_profiles.py enforces the lockstep.
-    "profile": ("P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"),
+    # Profile presets (P3…P128) plus `auto` (size the team from the goal at launch):
+    # the presets mirror ``_bus.profiles.PROFILE_NAMES`` and `auto` is
+    # ``_bus.profiles.AUTO_PROFILE``; tests/test_v25_profiles.py enforces the lockstep.
+    "profile": ("auto", "P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"),
 }
 
 CONFIG_DEFAULTS: dict[str, Any] = {
