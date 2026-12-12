@@ -136,6 +136,26 @@ def load_bank(path: Path | None) -> list[dict[str, Any]]:
     return out
 
 
+_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+
+def _effective_severity(recorded: str, bank: str) -> str:
+    """The stricter of the package's recorded severity and the question bank's severity.
+
+    A package may record a *lighter* severity than the bank because the auditor saw a
+    narrower symptom; that must never downgrade a bank P0/P1 blocker. The gate uses the
+    stricter value so a P0 question cannot be laundered into P3 by the package that
+    failed it.
+    """
+    rec = str(recorded or "P2").strip().upper()
+    bn = str(bank or "").strip().upper()
+    if rec not in _SEVERITY_RANK:
+        rec = "P2"
+    if bn not in _SEVERITY_RANK:
+        return rec
+    return rec if _SEVERITY_RANK[rec] <= _SEVERITY_RANK[bn] else bn
+
+
 def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_coverage: bool) -> tuple[int, dict[str, Any]]:
     """Return (exit_code, report). No I/O, so the self-test can call it directly."""
     if not records:
@@ -153,12 +173,18 @@ def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_cov
 
     # A question is resolved only when every observation of it is PASS. A single
     # FAIL/BLOCKED/UNVERIFIED from an independent auditor dominates a PASS.
+    bank_sev = {str(q.get("id")): str(q.get("severity") or "") for q in (bank or [])}
     unresolved: list[dict[str, Any]] = []
     passed = 0
     for qid, recs in sorted(by_q.items()):
         bad = [r for r in recs if r["verdict"] != "PASS"]
         if bad:
             for r in bad:
+                eff = _effective_severity(str(r.get("severity") or ""), bank_sev.get(qid, ""))
+                if eff != r.get("severity"):
+                    r = dict(r)
+                    r["recorded_severity"] = r.get("severity")
+                    r["severity"] = eff
                 unresolved.append(r)
         else:
             passed += 1
@@ -195,7 +221,7 @@ def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_cov
         "coverage_enforced": require_coverage,
         "domains": domain_rows,
         "blocker_list": [
-            {"question_id": r["question_id"], "severity": r["severity"], "verdict": r["verdict"], "title": r["title"], "auditor": r.get("__auditor")}
+            {"question_id": r["question_id"], "severity": r["severity"], "recorded_severity": r.get("recorded_severity"), "verdict": r["verdict"], "title": r["title"], "auditor": r.get("__auditor")}
             for r in blockers
         ],
         "verdict_counts": dict(Counter(r["verdict"] for r in records)),
@@ -225,7 +251,8 @@ def print_report(report: dict[str, Any]) -> None:
         if report.get("blocker_list"):
             print("\nUNRESOLVED P0/P1")
             for b in report["blocker_list"]:
-                print(f"  [{b['severity']}] {b['question_id']} {b['verdict']}: {b['title']}")
+                note = f" (recorded {b['recorded_severity']})" if b.get("recorded_severity") else ""
+                print(f"  [{b['severity']}] {b['question_id']} {b['verdict']}: {b['title']}{note}")
         if report.get("coverage_gaps"):
             print(f"\nCOVERAGE GAPS ({len(report['coverage_gaps'])}): " + ", ".join(report["coverage_gaps"][:40]))
             if len(report["coverage_gaps"]) > 40:

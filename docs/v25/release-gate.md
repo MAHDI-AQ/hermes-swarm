@@ -24,31 +24,36 @@ python scripts/audit_score.py \
   --bank docs/v25/question-bank.yaml
 ```
 
-## Result at code `a51475f` / docs `f3ce174`
+## Result after the severity-floor fix
 
 ```
-records=101 questions=101 passed=96 unresolved=5 blockers=1
+records=101 questions=101 passed=96 unresolved=5 blockers=3
 verdicts: FAIL=4, PASS=96, UNVERIFIED=1
 ...
 UNRESOLVED P0/P1
+  [P0] INS-03 FAIL: Upgrade pruning ... (recorded P3)
+  [P1] INS-06 FAIL: Offline install ... (recorded P2)
   [P1] OS-02 UNVERIFIED: APFS case-collision and TCC probes remain unmeasured
 RESULT: FAIL
 ```
 
-The gate exits `1` on **one** P1 row: OS-02 (macOS APFS case-collision and TCC-protected paths).
-No P0 is open. The four remaining FAIL records are non-blocking P2/P3:
+The gate exits `1` on **three** rows. The first two are the reason the scorer now applies the bank
+severity floor: `INS-03` is a bank **P0** recorded as P3 by its package, and `INS-06` is a bank
+**P1** recorded as P2. Neither can be called non-blocking without amending the question bank or a
+signed exception.
 
-| Question | Severity | Finding |
+| Question | Effective severity | Finding |
 |---|---|---|
+| INS-03 | **P0** (recorded P3) | upgrade pruning drops inline config comments and turns `[]` into `null` |
+| INS-06 | **P1** (recorded P2) | missing PyYAML gives a raw `ModuleNotFoundError` in one install path |
+| OS-02 | **P1** UNVERIFIED | APFS case-collision and TCC-protected paths remain unmeasured |
 | ARCH-08 | P2 | dead helpers and a no-op compatibility stub with zero call sites |
-| INS-03 | P3 | upgrade pruning drops inline config comments |
-| INS-06 | P2 | missing PyYAML gives a raw `ModuleNotFoundError` in one install path |
 | INS-08 | P2 | installer does not reap a crashed run's `.old-<pid>` sibling |
 
-The gate is **not** claimed green. Publishing `24.0.0`/`25.0.0` before OS-02 is measured would be a
+The gate is **not** claimed green. Publishing `24.0.0`/`25.0.0` before these rows are closed would be a
 release lie. The macOS CI job runs the suite and install on `macos-latest`; it does not assert an
 APFS case-collision or TCC oracle. A macOS host (or a runner with an APFS image and TCC fixtures) is
-required to close the row.
+required to close OS-02.
 
 ## What this gate does not cover
 

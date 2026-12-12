@@ -407,6 +407,20 @@ def _strip_cd_base(cmd_text: str, base_dir: str) -> str:
         norm = re.sub(rf"(^|\s)(?:\./)?{pref}", r"\1", norm, flags=re.IGNORECASE if os.name == "nt" else 0)
     return re.sub(r"(^|\s)\./", r"\1", norm)
 
+def _has_unguarded_pipe(text: str) -> bool:
+    """True when a tail/head sink can mask the exit status of its producer.
+
+    ``pytest -q | tail`` returns ``tail``'s 0 even when pytest failed. Evidence is a
+    trust boundary, so that pattern is not acceptable evidence unless the command
+    explicitly enables ``pipefail``. A non-sink pipeline such as ``ls | wc -l`` is
+    still allowed; the concern is the exit-status mask, not pipelines in general.
+    """
+    raw = str(text or "")
+    if "pipefail" in raw.lower():
+        return False
+    return bool(re.search(r"\|\s*(?:tail|head|Select-Object)\b", raw, re.IGNORECASE))
+
+
 def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
     """Match expected acceptance_cmd against executed command, stripping cd/tail/head/2>&1 and resolving cd base paths."""
     need_raw = _norm_cmd(need_cmd)
@@ -414,6 +428,8 @@ def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
         return True
     ran_raw = _norm_cmd(ran_cmd)
     if not ran_raw:
+        return False
+    if _has_unguarded_pipe(ran_raw):
         return False
     if need_raw in ran_raw:
         return True
