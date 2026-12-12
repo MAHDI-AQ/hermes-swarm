@@ -354,7 +354,7 @@ function VersionBanner({ t, data }) {
 }
 
 // ── panel chrome & scope selector ──────────────────────────────────────────
-const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null }) {
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null }) {
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
@@ -436,6 +436,20 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               },
               'transport'
             ),
+            onOpenPast
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-head-btn hsw-head-tool-btn hsw-past-head-btn',
+                    onClick: onOpenPast,
+                    title: t('past.openTitle'),
+                    'aria-label': t('past.openTitle'),
+                    children: t('past.open')
+                  },
+                  'past'
+                )
+              : null,
             onOpenPalette
               ? jsxs(
                   'button',

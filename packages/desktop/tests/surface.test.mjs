@@ -7,6 +7,7 @@
 //   3. collapsed band shows room id, counts, unread, and human-only needs_you indicator;
 //   4. expanded panel renders ALL 5 Antigravity tabs (Overview, Board, Members, Files, Graph)
 //      plus Palette & Export buttons and drops legacy Agents/Steps/Inbox/Claims tabs;
+//      Wave 2.1 adds the sixth Past tab (owner-only cross-session history) beside them;
 //   5. Overview enforces Human = Vision ONLY, Blackboard Panel (Open/Resolved/Facts/Checks),
 //      Goal card, collapsible tasks bar, grouped workstreams, and The team preview;
 //   6. Board renders @sender -> @to, #seq, safe markdown, Open decisions pill, dark custom
@@ -715,7 +716,7 @@ globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: {
 const expandedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check('auto-selects scope_id=all when no single scope chosen', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=all')), recordedRestCalls.join(', '))
 check('expanded draws the panel', expandedOverview.includes('hsw-panel'))
-check('panel has ALL 5 Antigravity tabs', ['Overview', 'Board', 'Members', 'Files', 'Graph'].every(x => expandedOverview.includes(x)))
+check('panel has ALL 6 cockpit tabs (5 Antigravity views + Past)', ['Overview', 'Board', 'Members', 'Files', 'Graph', 'Past'].every(x => expandedOverview.includes(x)))
 const capField = field => {
   const m = expandedOverview.match(
     new RegExp(`data-cap-field="${field}"[^>]*>[\\s\\S]*?<span class="hsw-cap-v[^"]*">([^<]*)</span>`)
@@ -2467,6 +2468,181 @@ const noRoomHtml = renderToStaticMarkup(h(surface, { ctx }))
 check('UI-03 a resolved no-room session still renders nothing at all', noRoomHtml === '', JSON.stringify(noRoomHtml).slice(0, 120))
 
 queryHandler = prevBulkHandler
+
+// ── v25.2 Wave 2.1: Past Swarms (history tab, inspect, pin/unpin, Fork/Continue) ──────────────
+const pastRows = [
+  {
+    swarm_id: 'sw-old-1',
+    root_swarm_id: 'sw-old-1',
+    goal: 'ship the parser fix',
+    repo_label: 'hermes-swarm-native',
+    state: 'closed',
+    verified: true,
+    steps_done: 4,
+    steps_total: 5,
+    cost_usd: 1.25,
+    pinned: true,
+    mine: false,
+    available: true,
+    created_at: '2026-12-01T10:00:00Z',
+    closed_at: '2026-12-01T12:00:00Z'
+  },
+  {
+    swarm_id: 'sw-old-2',
+    root_swarm_id: 'sw-old-2',
+    goal: 'docs sweep',
+    repo_label: 'other-repo',
+    state: 'closed',
+    verified: false,
+    steps_done: 0,
+    steps_total: 2,
+    cost_usd: 0,
+    pinned: false,
+    mine: true,
+    available: false,
+    created_at: '2026-11-20T08:00:00Z',
+    closed_at: '2026-11-20T09:00:00Z'
+  }
+]
+
+const pastDetail = {
+  ok: true,
+  v: 3,
+  target_swarm_id: 'sw-old-1',
+  swarm: pastRows[0],
+  goal: 'ship the parser fix',
+  state: 'closed',
+  verified: true,
+  available: true,
+  summary: 'Parser rewritten; 4 of 5 tasks verified.',
+  verdicts: [{ artifact_id: 9, step_id: 3, judge: 'judge0001', verdict: 'pass' }],
+  artifacts: [{ artifact_id: 10, name: 'src/parser.py.diff', type: 'diff' }],
+  steps: { done: 4, failed: 0 },
+  scopes: [],
+  git_base_sha: 'abc123def4567890',
+  git_landed_sha: 'def456abc1237890',
+  integrate_branch: 'swarm/past-1'
+}
+
+const prevPastHandler = queryHandler
+globalThis.__HSW_ATOM.current = {
+  expanded: { 'stored-this-chat': true },
+  tab: { 'stored-this-chat': 'past' },
+  scopeId: {},
+  openSteps: {},
+  pastSwarm: {}
+}
+recordedRestCalls.length = 0
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  if (queryKey[1] === 'past') return { data: { ok: true, v: 3, repo: 'current', count: pastRows.length, swarms: pastRows }, isError: false }
+  if (queryKey[1] === 'past-detail') return { data: pastDetail, isError: false }
+  return { data: makeState('all'), isError: false }
+}
+const pastListHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v25.2 Past tab renders owner history with repo scope, pins, meta and inspect',
+  pastListHtml.includes('hsw-panel') &&
+    pastListHtml.includes('Past') &&
+    pastListHtml.includes('hsw-past') &&
+    pastListHtml.includes('ship the parser fix') &&
+    pastListHtml.includes('docs sweep') &&
+    pastListHtml.includes('This repo') &&
+    pastListHtml.includes('All repos') &&
+    pastListHtml.includes('★') &&
+    pastListHtml.includes('Inspect') &&
+    pastListHtml.includes('db pruned'),
+  `bytes=${pastListHtml.length}`
+)
+check(
+  'v25.2 Past tab reads GET /swarms for this repo with the stored session',
+  recordedRestCalls.some(
+    p => p.includes('/swarms?') && p.includes('viewer=rt-this-chat') && p.includes('repo=current') && p.includes('stored_session=stored-this-chat')
+  ),
+  recordedRestCalls.filter(p => p.includes('/swarms')).join(', ')
+)
+
+// The persisted selection reopens the inspect pane; detail carries verdicts, diffs and SHAs.
+globalThis.__HSW_ATOM.current = {
+  expanded: { 'stored-this-chat': true },
+  tab: { 'stored-this-chat': 'past' },
+  scopeId: {},
+  openSteps: {},
+  pastSwarm: { 'stored-this-chat': 'sw-old-1' }
+}
+recordedRestCalls.length = 0
+const pastDetailHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v25.2 archived inspect renders summary, verdicts, diffs, landing SHAs and Fork/Continue',
+  pastDetailHtml.includes('hsw-past-detail') &&
+    pastDetailHtml.includes('Parser rewritten; 4 of 5 tasks verified.') &&
+    pastDetailHtml.includes('Independent verdicts (1)') &&
+    pastDetailHtml.includes('src/parser.py.diff') &&
+    pastDetailHtml.includes('abc123def456') &&
+    pastDetailHtml.includes('Fork / Continue') &&
+    pastDetailHtml.includes('hsw-past-pin is-on'),
+  `bytes=${pastDetailHtml.length}`
+)
+check(
+  'v25.2 archived inspect reads GET /swarms/detail for exactly that swarm',
+  recordedRestCalls.some(p => p.includes('/swarms/detail?') && p.includes('swarm_id=sw-old-1')),
+  recordedRestCalls.filter(p => p.includes('/swarms')).join(', ')
+)
+
+// Owner-only refusal renders the fence copy, never rows.
+globalThis.__HSW_ATOM.current = {
+  expanded: { 'stored-this-chat': true },
+  tab: { 'stored-this-chat': 'past' },
+  scopeId: {},
+  openSteps: {},
+  pastSwarm: {}
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  if (queryKey[1] === 'past') return { data: { ok: false, refused: true, error: 'history is owner-only', swarms: [] }, isError: false }
+  return { data: makeState('all'), isError: false }
+}
+const pastRefusedHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v25.2 a worker/refused history read renders the owner-only fence and no rows',
+  pastRefusedHtml.includes('History is owner-only') &&
+    pastRefusedHtml.includes('A swarm worker cannot read archived boards') &&
+    !pastRefusedHtml.includes('ship the parser fix'),
+  `bytes=${pastRefusedHtml.length}`
+)
+
+// The launcher keeps history reachable from a chat with no open swarm (surface stays silent).
+composerSession = { sessionId: 'rt-fresh-chat', storedSessionId: 'stored-fresh-chat' }
+const pastAction = registered.find(c => c.id === 'swarm-past')
+check(
+  'v25.2 a composer-actions Past entry opens the history drawer with no swarm room',
+  Boolean(pastAction) &&
+    pastAction.area === 'composer.actions' &&
+    (() => {
+      const html = renderToStaticMarkup(h(pastAction.render, { ctx }))
+      return html.includes('hsw-past-action') && html.includes('hsw-past-open') && html.includes('Past')
+    })()
+)
+check(
+  'v25.2 pin/unpin posts to /swarms/pin and Fork/Continue posts to /fork with the archived id',
+  source.includes("ctx.rest('/swarms/pin'") &&
+    source.includes("method: 'POST'") &&
+    source.includes('pinned: !!next') &&
+    source.includes("ctx.rest('/fork'") &&
+    source.includes('scope_id: swarmId') &&
+    source.includes('override_goal') &&
+    !/hive_scope\s*\(\s*\{[^}]*action:\s*['"]history/.test(source)
+)
+
+queryHandler = prevPastHandler
+composerSession = { sessionId: 'rt-this-chat', storedSessionId: 'stored-this-chat' }
+globalThis.__HSW_ATOM.current = {
+  expanded: { 'stored-this-chat': true },
+  tab: { 'stored-this-chat': 'overview' },
+  scopeId: {},
+  openSteps: {},
+  pastSwarm: {}
+}
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

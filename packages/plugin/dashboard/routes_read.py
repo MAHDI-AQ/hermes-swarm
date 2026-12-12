@@ -100,6 +100,82 @@ def _add_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
     dst["cache_hit_pct"] = round(rate * 100.0, 1) if (denom > 0 and int(dst["cached"]) > 0) else 0.0
 
 
+def _capsule_entry(row: dict[str, Any]) -> dict[str, Any]:
+    """Build a ``collect_room_telemetry``-shaped entry from one ``member_snapshots`` row."""
+    pure = int(row.get("input_tokens") or 0)
+    cached = int(row.get("cached_tokens") or 0)
+    cwrite = int(row.get("cache_write_tokens") or 0)
+    out_t = int(row.get("output_tokens") or 0)
+    reasoning = int(row.get("reasoning_tokens") or 0)
+    proc = pure + cached + cwrite + out_t
+    cost = round(float(row.get("cost_usd") or 0.0), 6)
+    denom = pure + cached
+    rate = (cached / denom) if denom else 0.0
+    model = str(row.get("model") or "").strip()
+    return {
+        "session": str(row.get("child_session") or ""),
+        "models": [model] if model else [],
+        "pure": pure,
+        "cached": cached,
+        "cacheWrite": cwrite,
+        "out": out_t,
+        "reasoning": reasoning,
+        "calls": int(row.get("calls") or 0),
+        "tool_calls": int(row.get("tool_calls") or 0),
+        "cost": cost,
+        "cost_usd": cost,
+        "proc": proc,
+        "tokens": proc,
+        "rateLimitErrors": 0,
+        "first": None,
+        "last": float(row.get("captured_ts") or 0.0) or None,
+        "cacheHitRate": rate,
+        "cache_hit_pct": round(rate * 100.0, 1) if (denom > 0 and cached > 0) else 0.0,
+        "tpsMean": 0.0,
+        "spanSeconds": 0.0,
+        # Additive (v9): where this member's numbers came from, and when they were frozen.
+        "source": "capsule",
+        "captured_ts": row.get("captured_ts"),
+        "turns": int(row.get("turns") or 0),
+        "scope_id": str(row.get("scope_id") or ""),
+        "role": str(row.get("role_name") or ""),
+        "role_profile": str(row.get("role_profile") or ""),
+        "tip_session_id": str(row.get("tip_session_id") or ""),
+    }
+
+
+def _capsule_member_telemetry(bus: sqlite3.Connection, scope_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Per-member telemetry frozen at close (``member_snapshots``), keyed by session id.
+
+    Wave 2.2: the host ``state.db`` prunes session rows, so ``/telemetry`` answers from the close
+    capsule instead of reporting a swarm that spent money as free. A v8 store has no such table —
+    the reader returns ``{}`` and nothing changes.
+    """
+    ids = [str(s) for s in (scope_ids or []) if str(s or "").strip()]
+    # ``_state_table_columns`` returns the table's columns; an empty set means the v8 store has no
+    # such table (or the read failed), so the fallback stays silent.
+    if not ids or not _state_table_columns(bus, "member_snapshots"):
+        return {}
+    marks = ",".join("?" * len(ids))
+    try:
+        rows = bus.execute(
+            f"SELECT * FROM member_snapshots WHERE scope_id IN ({marks})", ids
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw in rows:
+        row = dict(raw)
+        entry = _capsule_entry(row)
+        cs = str(row.get("child_session") or "").strip()
+        tip = str(row.get("tip_session_id") or "").strip()
+        if cs:
+            out[cs] = entry
+        if tip and tip not in out:
+            out[tip] = entry
+    return out
+
+
 def _telemetry_for_conn(
     bus: sqlite3.Connection,
     state: sqlite3.Connection | None,
@@ -180,22 +256,64 @@ def _telemetry_for_conn(
     by_raw = tele_res["by_raw_session"]
     direct_by_scope = tele_res["by_scope"]
 
+    # Wave 2.2 capsule fallback: when the host store pruned a member's rows, the frozen
+    # ``member_snapshots`` numbers are the truth. Only members with no live telemetry are filled,
+    # so a live swarm is never double-counted.
+    capsule_entries = _capsule_member_telemetry(bus, subtree)
+    capsule_fallback = 0
     members: list[dict[str, Any]] = []
     for r in roster_rows:
         cs = str(r["child_session"] or "")
         tip = str(r["tip_session_id"] or "")
         t = by_canonical.get(cs) or (by_raw.get(tip) if tip else None)
+        member: dict[str, Any] = {
+            "scope_id": str(r["scope_id"]),
+            "role": str(r["role_name"] or "agent"),
+            "role_profile": str(r["role_profile"] or ""),
+            "session": cs,
+            "tip_session_id": tip,
+            "state": str(r["state"] or ""),
+            "telemetry": dict(t) if isinstance(t, dict) else None,
+        }
+        if member["telemetry"] is None:
+            cap = capsule_entries.get(cs) or (capsule_entries.get(tip) if tip else None)
+            if isinstance(cap, dict):
+                cap_entry = dict(cap)
+                member["telemetry"] = cap_entry
+                member["telemetry_source"] = "capsule"
+                capsule_fallback += 1
+                by_canonical.setdefault(cs, cap_entry)
+                by_raw.setdefault(cs, cap_entry)
+                _add_totals(direct_by_scope.setdefault(str(r["scope_id"]), _empty_totals()), cap_entry)
+        members.append(member)
+
+    # A snapshot whose roster row was reaped still represents real spend: surface it instead of
+    # silently dropping the member from the board. ``_capsule_member_telemetry`` maps both the
+    # canonical and the tip session to the same entry object, so identity dedupes them.
+    covered = {m["session"] for m in members} | {m["tip_session_id"] for m in members if m["tip_session_id"]}
+    seen_entries = {id(m["telemetry"]) for m in members if isinstance(m["telemetry"], dict)}
+    for sess, cap in capsule_entries.items():
+        if sess in covered or id(cap) in seen_entries:
+            continue
+        seen_entries.add(id(cap))
+        covered.add(sess)
+        cap_scope = str(cap.get("scope_id") or target_root)
+        if cap_scope not in subtree_set:
+            continue
         members.append(
             {
-                "scope_id": str(r["scope_id"]),
-                "role": str(r["role_name"] or "agent"),
-                "role_profile": str(r["role_profile"] or ""),
-                "session": cs,
-                "tip_session_id": tip,
-                "state": str(r["state"] or ""),
-                "telemetry": dict(t) if isinstance(t, dict) else None,
+                "scope_id": cap_scope,
+                "role": str(cap.get("role") or "agent"),
+                "role_profile": str(cap.get("role_profile") or ""),
+                "session": sess,
+                "tip_session_id": str(cap.get("tip_session_id") or ""),
+                "state": "capsule",
+                "telemetry": dict(cap),
+                "telemetry_source": "capsule",
             }
         )
+        capsule_fallback += 1
+        _add_totals(direct_by_scope.setdefault(cap_scope, _empty_totals()), cap)
 
     recursive_by_scope: dict[str, dict[str, Any]] = {}
 
@@ -214,6 +332,8 @@ def _telemetry_for_conn(
     swarm_totals = dict(recursive_by_scope[target_root])
 
     primary = by_raw.get(eff_viewer) if eff_viewer else None
+    if primary is None and eff_viewer:
+        primary = capsule_entries.get(eff_viewer)
     if primary and target_root == root_id and not any(m["session"] == eff_viewer for m in members):
         _add_totals(swarm_totals, primary)
 
@@ -225,6 +345,8 @@ def _telemetry_for_conn(
         "scopes": recursive_by_scope,
         "primary": primary,
         "members": members,
+        "capsule_fallback": capsule_fallback,
+        "capsule_members": len(capsule_entries),
         "note": "context usage is not reported: Hermes stores no per-call context size",
     }
 
@@ -898,9 +1020,152 @@ _TRANSCRIPT_FIELDS = (
 )
 
 
+def _capsule_transcript(
+    bus: sqlite3.Connection,
+    *,
+    scope_id: str,
+    sessions: tuple[str, ...],
+    include_tools: bool,
+    max_bytes: int,
+    model: str = "",
+) -> dict[str, Any] | None:
+    """Rebuild a lane's tail from the close capsule after the host pruned the transcript rows.
+
+    Returns ``None`` when this member has no snapshot (a live lane, or a v8 store), so the caller
+    keeps its normal empty-transcript answer. Items are marked ``source='capsule'`` and carry the
+    frozen timestamp; deliverables and step outcomes travel with them, so a closed swarm stays
+    inspectable even though ``state.db`` no longer holds a single turn.
+    """
+    ids = [str(s).strip() for s in (sessions or ()) if str(s or "").strip()]
+    if not ids or not _state_table_columns(bus, "member_snapshots"):
+        return None
+    marks = ",".join("?" * len(ids))
+    req_scope = (scope_id or "").strip()
+    try:
+        rows = bus.execute(
+            f"SELECT * FROM member_snapshots WHERE child_session IN ({marks})"
+            " AND (?='' OR scope_id=?) ORDER BY captured_ts DESC",
+            (*ids, req_scope, req_scope),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    if not rows:
+        return None
+    row = dict(rows[0])
+    digest_raw = str(row.get("digest_json") or "{}")
+    try:
+        digest = json.loads(digest_raw) if digest_raw.strip() else {}
+    except Exception:
+        digest = {}
+    if not isinstance(digest, dict):
+        digest = {}
+    turns = [t for t in (digest.get("turns") or []) if isinstance(t, dict)]
+    posts = [p for p in (digest.get("posts") or []) if isinstance(p, dict)]
+    deliverables: list[dict[str, Any]] = []
+    deliv_raw = row.get("deliverables_json")
+    try:
+        parsed_deliv = json.loads(str(deliv_raw or "[]"))
+    except Exception:
+        parsed_deliv = []
+    if isinstance(parsed_deliv, list):
+        deliverables = [d for d in parsed_deliv if isinstance(d, dict)]
+    steps = [s for s in (digest.get("steps") or []) if isinstance(s, dict)]
+    frozen_ts = row.get("captured_ts")
+    items: list[dict[str, Any]] = []
+    if turns:
+        source_rows = turns
+        for idx, t in enumerate(source_rows, start=1):
+            role = str(t.get("role") or "assistant")
+            text = str(t.get("text") or "")
+            items.append(
+                {
+                    "id": idx,
+                    "role": role,
+                    "content": text,
+                    "text": text,
+                    "tool": str(t.get("tool") or ""),
+                    "tool_name": str(t.get("tool") or ""),
+                    "tool_call_id": "",
+                    "tool_calls": [],
+                    "tool_call_labels": None,
+                    "truncated": False,
+                    "ts": t.get("ts"),
+                    "timestamp": t.get("ts"),
+                    "finish_reason": "",
+                    "is_commentary": False,
+                    "reasoning": "",
+                    "reasoning_content": "",
+                    "display_kind": "",
+                    "display_metadata": None,
+                    "source": "capsule",
+                }
+            )
+    elif posts:
+        for idx, p in enumerate(posts, start=1):
+            text = str(p.get("text") or "")
+            items.append(
+                {
+                    "id": idx,
+                    "role": "assistant",
+                    "content": text,
+                    "text": text,
+                    "tool": "",
+                    "tool_name": "",
+                    "tool_call_id": "",
+                    "tool_calls": [],
+                    "tool_call_labels": None,
+                    "truncated": False,
+                    "ts": p.get("ts"),
+                    "timestamp": p.get("ts"),
+                    "finish_reason": "",
+                    "is_commentary": False,
+                    "reasoning": "",
+                    "reasoning_content": "",
+                    "display_kind": "board_post",
+                    "display_metadata": {"kind": str(p.get("kind") or "")},
+                    "source": "capsule",
+                }
+            )
+    bytes_out = sum(len(str(i["text"]).encode("utf-8")) for i in items)
+    return {
+        "ok": True,
+        "scope_id": str(row.get("scope_id") or scope_id or ""),
+        "capsule_fallback": True,
+        "capsule_ts": frozen_ts,
+        "captured_ts": frozen_ts,
+        "model": model or str(row.get("model") or ""),
+        "head": len(items),
+        "count": len(items),
+        "total_count": int(row.get("turns") or len(items)),
+        "oldest_id": int(items[0]["id"]) if items else 0,
+        "has_more_older": False,
+        "bytes": bytes_out,
+        "max_bytes": max_bytes,
+        "include_tools": bool(include_tools),
+        "truncated": False,
+        "truncated_by": "",
+        "items": items,
+        "live_stream": None,
+        "deliverables": deliverables,
+        "steps": steps,
+        "telemetry": {
+            "input_tokens": int(row.get("input_tokens") or 0),
+            "cached_tokens": int(row.get("cached_tokens") or 0),
+            "output_tokens": int(row.get("output_tokens") or 0),
+            "reasoning_tokens": int(row.get("reasoning_tokens") or 0),
+            "cost_usd": round(float(row.get("cost_usd") or 0.0), 6),
+            "turns": int(row.get("turns") or 0),
+        },
+        "note": (
+            "host transcript rows were pruned; serving the close capsule (turns, deliverables, "
+            "step outcomes and final telemetry frozen at close)"
+        ),
+    }
+
+
 def _transcript_for_conn(
     bus: sqlite3.Connection,
-    state: sqlite3.Connection,
+    state: sqlite3.Connection | None,
     board: Any,
     *,
     root_id: str,
@@ -970,26 +1235,61 @@ def _transcript_for_conn(
         except Exception:
             goal = ""
 
-    model_row = state.execute("SELECT model FROM sessions WHERE id=?", (state_session_id,)).fetchone()
-    if model_row is None and state_session_id != member_id:
-        model_row = state.execute("SELECT model FROM sessions WHERE id=?", (member_id,)).fetchone()
-    model = str(model_row[0] or "") if model_row else ""
+    model = ""
+    if state is not None:
+        model_row = state.execute("SELECT model FROM sessions WHERE id=?", (state_session_id,)).fetchone()
+        if model_row is None and state_session_id != member_id:
+            model_row = state.execute("SELECT model FROM sessions WHERE id=?", (member_id,)).fetchone()
+        model = str(model_row[0] or "") if model_row else ""
 
     after_id = max(0, int(after or 0))
     before_id = max(0, int(before or 0))
     lim = max(1, min(int(limit or 100), 500))
     budget = max(2000, min(int(max_bytes or 512_000), 2_000_000))
 
-    msg_cols = _state_table_columns(state, "messages")
+    msg_cols = _state_table_columns(state, "messages") if state is not None else set()
     select_exprs = [col if col in msg_cols else f"NULL AS {col}" for col in _TRANSCRIPT_FIELDS]
     role_filter = "" if include_tools else " AND (role IS NULL OR role!='tool')"
-    total_count = int(
-        state.execute(
-            f"SELECT COUNT(*) FROM messages WHERE session_id=?{role_filter}",
-            (state_session_id,),
-        ).fetchone()[0]
-    )
-    if after_id > 0 and before_id <= 0:
+    total_count = 0
+    if state is not None:
+        total_count = int(
+            state.execute(
+                f"SELECT COUNT(*) FROM messages WHERE session_id=?{role_filter}",
+                (state_session_id,),
+            ).fetchone()[0]
+        )
+    if total_count == 0:
+        # Wave 2.2: the host store pruned this lane's rows (compaction, "Delete chat", retention).
+        # Answer from the close capsule instead of claiming the member never spoke.
+        cap = _capsule_transcript(
+            bus,
+            scope_id=str(row["scope_id"]),
+            sessions=(
+                *(s for s in (state_session_id,) if s),
+                *(s for s in (member_id,) if s and s != state_session_id),
+                *(s for s in (canon_session_id,) if s),
+            ),
+            include_tools=include_tools,
+            max_bytes=budget,
+            model=model,
+        )
+        if cap is not None:
+            cap.update(
+                {
+                    "swarm_id": root_id,
+                    "member": member_id,
+                    "name": name,
+                    "kind": kind,
+                    "state": life,
+                    "goal": goal,
+                    "model": str(cap.get("model") or model or ""),
+                }
+            )
+            return cap
+    if state is None:
+        # No host store at all: the capsule (when the member has one) already answered above.
+        ordered_rows: list[Any] = []
+    elif after_id > 0 and before_id <= 0:
         ordered_rows = list(
             state.execute(
                 f"SELECT {', '.join(select_exprs)} FROM messages "
@@ -1098,7 +1398,7 @@ def _transcript_for_conn(
         state.execute(
             "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (state_session_id,)
         ).fetchone()[0]
-    )
+    ) if state is not None else 0
     live_stream = _auth._live_stream_for_member(
         board,
         tuple(dict.fromkeys(s for s in (state_session_id, member_id, canon_session_id) if s)),
@@ -1106,7 +1406,8 @@ def _transcript_for_conn(
     )
     oldest_id = int(items[0]["id"]) if items else 0
     has_more_older = bool(
-        items
+        state is not None
+        and items
         and state.execute(
             f"SELECT 1 FROM messages WHERE session_id=? AND id<?{role_filter} LIMIT 1",
             (state_session_id, oldest_id),
@@ -1184,8 +1485,8 @@ def transcript(
     state_path = _auth._state_db()
     if bus_path is None or not bus_path.exists():
         return _auth._error_payload("no_room", "transcript unavailable: bus store not found")
-    if not state_path.exists():
-        return _auth._error_payload("unavailable", f"transcript unavailable: {state_path.name} not found")
+    # v9: a missing host store is no longer fatal — the close capsule still holds the lane's tail.
+    state_available = state_path.exists()
     member_id = (member or "").strip()
     if not member_id:
         return _auth._error_payload(
@@ -1194,7 +1495,7 @@ def transcript(
 
     try:
         bus = _auth._open_ro(bus_path)
-        state_conn = _auth._open_state()
+        state_conn = _auth._open_state() if state_available else None
     except sqlite3.Error as exc:
         return _auth._error_payload("unavailable", f"transcript unavailable: {_auth._redact_error_text(exc)}")
 
@@ -1325,4 +1626,101 @@ def swarms(
         )
     payload = dict(body)
     payload.update({"v": getattr(board, "API_VERSION", 3), "generated_at": board.now_iso()})
+    return payload
+
+
+def swarms_detail(
+    swarm_id: str = "",
+    limit: Any = 20,
+    viewer: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """``GET /swarms/detail`` — one archived swarm, read-only, owner-scoped.
+
+    The drawer's inspect pane: summary, step counts, independent verdicts, artifact/diff names,
+    landing SHAs and a typed tombstone when the archived database was pruned. Never creates a file
+    and is fenced by the same owner gate as ``/swarms``: a routed worker is refused before the
+    catalog or archive is touched.
+    """
+    board = _auth._board_state()
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    target = str(swarm_id or "").strip()
+    if not target:
+        return _auth._error_payload(
+            "invalid_request", "swarm_id is required", response=response
+        )
+    lim, bad = _int_param(limit, "limit", 20, response, minimum=1, maximum=100)
+    if bad is not None:
+        return bad
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
+
+    try:
+        bus_mod = _auth._bus_module()
+    except Exception:
+        bus_mod = None
+    gate_fn = getattr(bus_mod, "archive_owner_check", None)
+    inspect_fn = getattr(bus_mod, "archive_inspect", None)
+    open_fn = getattr(bus_mod, "archive_identity_conn", None)
+    if not callable(gate_fn) or not callable(inspect_fn):
+        return _auth._error_payload(
+            "unavailable", "history unavailable: swarm bus archive module not loaded", response=response
+        )
+    identity_conn = None
+    if callable(open_fn):
+        try:
+            identity_conn = open_fn(eff_viewer, base_db_path=_auth._bus_db())
+        except Exception:
+            identity_conn = None
+    try:
+        gate = gate_fn(eff_viewer, conn=identity_conn, base_db_path=_auth._bus_db()) or {}
+        if not gate.get("allowed"):
+            return _auth._refused_payload(
+                "forbidden",
+                str(gate.get("reason") or "history is owner-only"),
+                response=response,
+                board=board,
+            )
+        body = inspect_fn(
+            target,
+            owner_session=eff_viewer,
+            limit=lim,
+            base_db_path=_auth._bus_db(),
+        )
+    except Exception as exc:
+        return _auth._error_payload(
+            "internal", f"archive inspect failed: {_auth._redact_error_text(exc)}", response=response
+        )
+    finally:
+        _auth._close_quietly(identity_conn)
+    if not body.get("ok"):
+        code = str(body.get("error_code") or "not_found")
+        return _auth._error_payload(
+            code,
+            str(body.get("error") or f"no archived swarm {target!r}"),
+            response=response,
+            target_swarm_id=target,
+        )
+    payload = dict(body)
+    payload.update(
+        {
+            "v": getattr(board, "API_VERSION", 3),
+            "generated_at": board.now_iso(),
+            "role": str(gate.get("role") or "unknown"),
+        }
+    )
     return payload

@@ -199,7 +199,7 @@ const stateErrorMessage = query => {
   return (direct || fromErr).slice(0, 240)
 }
 
-const TABS = ['overview', 'board', 'members', 'files', 'graph']
+const TABS = ['overview', 'board', 'members', 'files', 'graph', 'past']
 
 const createMiniStore = initial => {
   let current = initial
@@ -224,7 +224,7 @@ const createMiniStore = initial => {
   }
 }
 
-const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {} })
+const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {}, pastSwarm: {} })
 const $liveStreams = createMiniStore({})
 const $liveActivities = createMiniStore({})
 const $swarmStatus = createMiniStore({})
@@ -1457,7 +1457,8 @@ const prune = state => {
     tab: grab(state.tab),
     height: grab(state.height),
     scopeId: grab(state.scopeId),
-    openSteps: state.openSteps || {}
+    openSteps: state.openSteps || {},
+    pastSwarm: grab(state.pastSwarm)
   }
 }
 
@@ -1470,4 +1471,6 @@ const setExpanded = (key, on) => patchUi(key, { expanded: { ...($ui.get().expand
 const setTab = (key, tab) => patchUi(key, { tab: { ...($ui.get().tab || {}), [key]: tab } })
 const setHeight = (key, px) => patchUi(key, { height: { ...($ui.get().height || {}), [key]: px } })
 const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().scopeId || {}), [key]: scopeId } })
+const setPastSwarm = (key, swarmId) =>
+  patchUi(key, { pastSwarm: { ...($ui.get().pastSwarm || {}), [key]: String(swarmId || '') } })
 

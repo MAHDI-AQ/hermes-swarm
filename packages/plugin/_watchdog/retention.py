@@ -225,12 +225,23 @@ def _maybe_retention_pass(conn: sqlite3.Connection) -> None:
     db_file = _conn_main_db_file(conn)
     if not db_file or db_file in (":memory:", "file::memory:") or db_file.startswith("file:"):
         return
+    eff_root = None
     try:
         root_fn = getattr(b, "swarm_bus_root", None)
         eff_root = root_fn(db_file) if callable(root_fn) else None
         ret_fn(conn, max_budget_ms=50.0, bus_root=eff_root)
     except Exception as exc:
         _state._log.debug("watchdog retention_pass skipped: %s", exc)
+        return
+    # v9 self-healing: an external cleaner that removed <bus_root>/wt/<hash> must not strand an
+    # open swarm. Re-materialize missing checkouts from swarm/<scope>/<lane> on the same hourly tick
+    # as retention (bounded, best-effort, confined to <bus_root>/wt/).
+    repair_fn = getattr(b, "repair_open_worktrees", None)
+    if callable(repair_fn):
+        try:
+            repair_fn(conn, bus_root=eff_root, limit=8)
+        except Exception as exc:
+            _state._log.debug("watchdog worktree repair skipped: %s", exc)
 
 
 def _maybe_idle_retention_pass(db_path: str | os.PathLike[str] | None = None) -> None:

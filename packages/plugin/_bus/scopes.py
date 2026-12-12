@@ -1,7 +1,8 @@
 """Swarm bus submodule: scopes."""
 from __future__ import annotations
 
-import json, os, sqlite3, threading, time, uuid
+import hashlib, json, os, sqlite3, threading, time, uuid
+from pathlib import Path
 from typing import Any
 
 from ._ref import bus_ref as _b
@@ -619,6 +620,591 @@ def _scope_member_sessions(conn: sqlite3.Connection, scope_ids: list[str]) -> li
                 out.append(s)
     return out
 
+
+# ── v9.0 dual-database lifecycle sync: close capsule + member snapshots ──────
+# A swarm outlives the host's session store: Hermes prunes ``state.db`` rows (context
+# compaction, "Delete chat", retention), and the bus must not go amnesiac with it. At close we
+# freeze the final numbers we would otherwise have to re-derive from ``state.db``, into:
+#   * ``member_snapshots`` — one row per roster member (final token/cost split, model, turns and
+#     deliverables), and
+#   * ``scopes.close_capsule_json`` — a compact per-swarm capsule (totals, member rollup, step and
+#     verdict counts, git anchors, summary digest).
+# ``/telemetry`` and ``/transcript`` fall back to these rows when the host rows are gone. The
+# capsule is additive: a v8 reader never selects the column and keeps working.
+CAPSULE_VERSION = 1
+CAPSULE_SUMMARY_MAX_CHARS = 2_000
+CAPSULE_TURNS_MAX = 12
+CAPSULE_TURN_CHARS = 280
+CAPSULE_POSTS_MAX = 8
+CAPSULE_DELIVERABLES_MAX = 16
+CAPSULE_MEMBERS_MAX = 64
+CAPSULE_MAX_BYTES = 64_000
+_STATE_DB_TIMEOUT_S = 0.75
+
+
+def _main_db_path(conn: sqlite3.Connection | None) -> str:
+    """Return the connection's main database file (empty for an in-memory store)."""
+    if conn is None:
+        return ""
+    try:
+        for _seq, name, filename in conn.execute("PRAGMA database_list").fetchall():
+            if str(name) == "main":
+                fpath = str(filename or "").strip()
+                return "" if fpath in ("", ":memory:", "file::memory:") or fpath.startswith("file:") else fpath
+    except sqlite3.Error:
+        return ""
+    return ""
+
+
+def host_state_db_path(conn: sqlite3.Connection | None = None) -> str:
+    """Locate the host ``state.db`` beside ``conn``'s bus root (empty when no readable store)."""
+    candidates: list[Path] = []
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home) / "state.db")
+    db_file = _main_db_path(conn)
+    if db_file:
+        try:
+            bus_root = Path(_b.swarm_bus_root(db_file)).resolve()
+            candidates.append(bus_root.parent.parent / "state.db")
+            candidates.append(bus_root / "state.db")
+        except Exception:
+            pass
+        try:
+            p = Path(db_file).resolve()
+            candidates.extend((p.parent.parent / "state.db", p.parent / "state.db"))
+        except OSError:
+            pass
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return ""
+
+
+def _host_columns(host: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(r[1]) for r in host.execute(f'PRAGMA table_info("{table}")').fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _read_host_member_usage(
+    sessions: list[str] | tuple[str, ...],
+    *,
+    state_db: str = "",
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read per-session usage + a short turn tail from the host store (best-effort, read-only).
+
+    Returns ``{}`` when the host store is absent, unreadable or has no such rows — the caller then
+    records roster-only facts instead of failing a close.
+    """
+    sids = [str(s).strip() for s in (sessions or ()) if str(s or "").strip()]
+    sids = list(dict.fromkeys(sids))[:256]
+    if not sids:
+        return {}
+    db = str(state_db or "").strip() or host_state_db_path(conn)
+    if not db:
+        return {}
+    host: sqlite3.Connection | None = None
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        host = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True, timeout=_STATE_DB_TIMEOUT_S)
+        host.execute("PRAGMA busy_timeout=2000")
+        marks = ",".join("?" * len(sids))
+        smu_cols = _host_columns(host, "session_model_usage")
+        if "session_id" in smu_cols:
+            picks = [c for c in (
+                "input_tokens", "cache_read_tokens", "cache_write_tokens",
+                "output_tokens", "reasoning_tokens", "api_call_count", "estimated_cost_usd",
+            ) if c in smu_cols]
+            if picks:
+                sel = ", ".join(f"COALESCE(SUM({c}),0)" for c in picks)
+                for row in host.execute(
+                    f"SELECT session_id, {sel} FROM session_model_usage"
+                    f" WHERE session_id IN ({marks}) GROUP BY session_id",
+                    sids,
+                ).fetchall():
+                    entry = out.setdefault(str(row[0]), {})
+                    for idx, col in enumerate(picks, start=1):
+                        entry[col] = float(row[idx] or 0.0) if col == "estimated_cost_usd" else int(row[idx] or 0)
+        sess_cols = _host_columns(host, "sessions")
+        if "id" in sess_cols:
+            wanted = [c for c in (
+                "model", "tool_call_count", "estimated_cost_usd", "input_tokens", "cache_read_tokens",
+                "cache_write_tokens", "output_tokens", "reasoning_tokens",
+            ) if c in sess_cols]
+            if wanted:
+                for row in host.execute(
+                    f"SELECT id, {', '.join(wanted)} FROM sessions WHERE id IN ({marks})",
+                    sids,
+                ).fetchall():
+                    sd = dict(zip(wanted, row[1:]))
+                    entry = out.setdefault(str(row[0]), {})
+                    model_v = str(sd.get("model") or "").strip()
+                    if model_v and not str(entry.get("model") or "").strip():
+                        entry["model"] = model_v
+                    for col in ("tool_call_count", "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens"):
+                        if col in sd:
+                            entry[col] = max(int(entry.get(col) or 0), int(sd.get(col) or 0))
+                    if "estimated_cost_usd" in sd:
+                        entry["estimated_cost_usd"] = max(
+                            float(entry.get("estimated_cost_usd") or 0.0), float(sd.get("estimated_cost_usd") or 0.0)
+                        )
+        msg_cols = _host_columns(host, "messages")
+        if "session_id" in msg_cols and "role" in msg_cols:
+            has_ts = "timestamp" in msg_cols
+            sel = "session_id, role, content" + (", timestamp" if has_ts else ", 0")
+            if "tool_name" in msg_cols:
+                sel += ", tool_name"
+            else:
+                sel += ", ''"
+            per_session: dict[str, list[dict[str, Any]]] = {}
+            for row in host.execute(
+                f"SELECT {sel} FROM messages WHERE session_id IN ({marks}) ORDER BY id DESC LIMIT ?",
+                (*sids, max(64, len(sids) * 24)),
+            ).fetchall():
+                sid = str(row[0])
+                bucket = per_session.setdefault(sid, [])
+                if len(bucket) >= CAPSULE_TURNS_MAX:
+                    continue
+                text = " ".join(str(row[2] or "").split())[:CAPSULE_TURN_CHARS]
+                bucket.append({
+                    "role": str(row[1] or ""),
+                    "text": text,
+                    "ts": float(row[3] or 0.0),
+                    "tool": str(row[4] or ""),
+                })
+            for sid, turns in per_session.items():
+                entry = out.setdefault(sid, {})
+                entry["turns"] = list(reversed(turns))
+                entry["turns_total"] = len(turns)
+    except Exception:
+        return {}
+    finally:
+        if host is not None:
+            try:
+                host.close()
+            except Exception:
+                pass
+    return out
+
+
+def _session_usage_value(entry: dict[str, Any], host_key: str, alias: str = "") -> float:
+    val = entry.get(host_key)
+    if val is None and alias:
+        val = entry.get(alias)
+    try:
+        return float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _member_deliverables(conn: sqlite3.Connection, scope_id: str, child_session: str) -> list[dict[str, Any]]:
+    """Artifacts this member produced, newest first, capped — the deliverables half of the digest."""
+    if not (scope_id and child_session):
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        rows = conn.execute(
+            "SELECT id, name, type, step_id, sha256, git_tree_sha FROM artifacts"
+            " WHERE scope_id=? AND producer_session=? ORDER BY id DESC LIMIT ?",
+            (scope_id, child_session, CAPSULE_DELIVERABLES_MAX),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    for r in rows:
+        out.append({
+            "artifact_id": int(r["id"] or 0),
+            "name": str(r["name"] or "")[:160],
+            "type": str(r["type"] or "")[:40],
+            "step_id": int(r["step_id"] or 0),
+            "sha256": str(r["sha256"] or "")[:64],
+            "git_tree_sha": str(r["git_tree_sha"] or "")[:64],
+        })
+    return out
+
+
+def _member_posts(conn: sqlite3.Connection, scope_id: str, child_session: str) -> list[dict[str, Any]]:
+    """The member's most recent bus posts — the text half of the digest when the host has none."""
+    if not (scope_id and child_session):
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT kind, body, ts FROM messages WHERE scope_id=? AND sender_session=? ORDER BY id DESC LIMIT ?",
+            (scope_id, child_session, CAPSULE_POSTS_MAX),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in reversed(rows):
+        out.append({
+            "kind": str(r["kind"] or "info")[:32],
+            "text": " ".join(str(r["body"] or "").split())[:CAPSULE_TURN_CHARS],
+            "ts": float(r["ts"] or 0.0),
+        })
+    return out
+
+
+def _member_step_rows(conn: sqlite3.Connection, scope_id: str, child_session: str) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT step_id, name, status FROM steps WHERE scope_id=? AND child_session=? ORDER BY step_id ASC LIMIT 32",
+            (scope_id, child_session),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [
+        {"step_id": int(r["step_id"] or 0), "name": str(r["name"] or "")[:120], "status": str(r["status"] or "")}
+        for r in rows
+    ]
+
+
+def _capsule_json(capsule: dict[str, Any]) -> str:
+    """Serialize a capsule within ``CAPSULE_MAX_BYTES``, shedding previews before facts."""
+    def _dump(obj: dict[str, Any]) -> str:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+
+    text = _dump(capsule)
+    if len(text.encode("utf-8")) <= CAPSULE_MAX_BYTES:
+        return text
+    trimmed = dict(capsule)
+    trimmed["members"] = [
+        {k: v for k, v in m.items() if k not in ("deliverables", "steps")}
+        for m in (capsule.get("members") or [])
+        if isinstance(m, dict)
+    ]
+    trimmed["truncated"] = True
+    text = _dump(trimmed)
+    if len(text.encode("utf-8")) <= CAPSULE_MAX_BYTES:
+        return text
+    return _dump({"v": CAPSULE_VERSION, "scope_id": capsule.get("scope_id"), "truncated": True})
+
+
+def build_close_capsules(
+    conn: sqlite3.Connection,
+    scopes: list[dict[str, Any]],
+    *,
+    verified_by_scope: dict[str, bool] | None = None,
+    summary_by_scope: dict[str, str] | None = None,
+    closed_by: str = "",
+    captured_ts: float | None = None,
+    state_db: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Snapshot final per-member telemetry and a compact digest for every scope in ``scopes``.
+
+    One host-store read serves every member of every scope, so cancelling a deep tree is still one
+    bounded read. Never raises: a scope with no roster still gets a capsule (totals of zero), and an
+    unreadable host store degrades each member to roster-only facts with ``source='roster'``.
+    """
+    now = float(captured_ts or _b._now())
+    targets: list[dict[str, Any]] = [s for s in (scopes or []) if isinstance(s, dict) and str(s.get("scope_id") or "").strip()]
+    if not targets:
+        return {}
+    roster: dict[str, list[Any]] = {}
+    sessions: list[str] = []
+    for sc in targets:
+        sid = str(sc["scope_id"])
+        try:
+            rows = list(
+                conn.execute(
+                    "SELECT child_session, tip_session_id, role_name, role_profile, model, state,"
+                    " started_ts, last_seen_ts, subagent_id FROM roster WHERE scope_id=? ORDER BY started_ts ASC LIMIT ?",
+                    (sid, CAPSULE_MEMBERS_MAX),
+                ).fetchall()
+            )
+        except sqlite3.Error:
+            rows = []
+        roster[sid] = rows
+        for r in rows:
+            for val in (r["child_session"], r["tip_session_id"]):
+                clean = str(val or "").strip()
+                if clean and clean not in sessions:
+                    sessions.append(clean)
+        owner = str(sc.get("owner_session") or "").strip()
+        if owner and owner not in sessions:
+            sessions.append(owner)
+    usage = _read_host_member_usage(sessions, state_db=state_db, conn=conn)
+    out: dict[str, dict[str, Any]] = {}
+    for sc in targets:
+        sid = str(sc["scope_id"])
+        root_id = str(sc.get("root_swarm_id") or sid)
+        try:
+            out[sid] = _build_one_capsule(
+                conn,
+                sc,
+                root_id=root_id,
+                roster_rows=roster.get(sid) or [],
+                usage=usage,
+                verified=bool((verified_by_scope or {}).get(sid, False)),
+                summary=str((summary_by_scope or {}).get(sid) or sc.get("summary") or ""),
+                closed_by=str(closed_by or sc.get("closed_by") or ""),
+                captured_ts=now,
+            )
+        except Exception:
+            out[sid] = {
+                "v": CAPSULE_VERSION,
+                "scope_id": sid,
+                "root_swarm_id": root_id,
+                "captured_ts": now,
+                "totals": {"cost_usd": 0.0, "total_tokens": 0, "members": 0, "calls": 0},
+                "members": [],
+            }
+    return out
+
+
+def _build_one_capsule(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    *,
+    root_id: str,
+    roster_rows: list[Any],
+    usage: dict[str, dict[str, Any]],
+    verified: bool,
+    summary: str,
+    closed_by: str,
+    captured_ts: float,
+) -> dict[str, Any]:
+    sid = str(scope.get("scope_id") or "")
+    totals = {
+        "input_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": 0,
+        "calls": 0,
+        "tool_calls": 0,
+        "turns": 0,
+        "cost_usd": 0.0,
+        "members": 0,
+    }
+    members: list[dict[str, Any]] = []
+    member_digest: dict[str, dict[str, Any]] = {}
+    for r in roster_rows:
+        cs = str(r["child_session"] or "").strip()
+        tip = str(r["tip_session_id"] or "").strip()
+        if not cs:
+            continue
+        u = usage.get(cs) or (usage.get(tip) if tip else None) or {}
+        deliverables = _member_deliverables(conn, sid, cs)
+        posts = _member_posts(conn, sid, cs)
+        step_rows = _member_step_rows(conn, sid, cs)
+        turns = list(u.get("turns") or [])
+        input_tokens = int(_session_usage_value(u, "input_tokens"))
+        cached_tokens = int(_session_usage_value(u, "cache_read_tokens", "cached_tokens"))
+        cache_write_tokens = int(_session_usage_value(u, "cache_write_tokens"))
+        output_tokens = int(_session_usage_value(u, "output_tokens"))
+        reasoning_tokens = int(_session_usage_value(u, "reasoning_tokens"))
+        calls = int(_session_usage_value(u, "api_call_count", "calls"))
+        tool_calls = int(_session_usage_value(u, "tool_call_count", "tool_calls"))
+        cost_usd = round(_session_usage_value(u, "estimated_cost_usd", "cost_usd"), 6)
+        turns_total = int(u.get("turns_total") or len(turns) or len(posts))
+        model = str(u.get("model") or r["model"] or "").strip()[:120]
+        total_tokens = input_tokens + cached_tokens + cache_write_tokens + output_tokens
+        member_digest[cs] = {
+            "turns": turns,
+            "posts": posts,
+            "steps": step_rows,
+            "turns_total": turns_total,
+            "deliverables": deliverables,
+            "verdicts": {"pass": 0, "fail": 0},
+            "captured_ts": captured_ts,
+        }
+        members.append({
+            "session": cs,
+            "tip_session_id": tip,
+            "role": str(r["role_name"] or "agent")[:80],
+            "role_profile": str(r["role_profile"] or "")[:40],
+            "model": model,
+            "state": str(r["state"] or ""),
+            "started_ts": float(r["started_ts"] or 0.0),
+            "input_tokens": input_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "total_tokens": total_tokens,
+            "calls": calls,
+            "tool_calls": tool_calls,
+            "turns": turns_total,
+            "cost_usd": cost_usd,
+            "source": "state_db" if u else "roster",
+            "deliverables": [
+                {"name": d["name"], "type": d["type"], "step_id": d["step_id"], "sha256": d["sha256"]}
+                for d in deliverables[:8]
+            ],
+            "steps": [{"step_id": s["step_id"], "status": s["status"]} for s in step_rows[:12]],
+        })
+        totals["input_tokens"] += input_tokens
+        totals["cached_tokens"] += cached_tokens
+        totals["cache_write_tokens"] += cache_write_tokens
+        totals["output_tokens"] += output_tokens
+        totals["reasoning_tokens"] += reasoning_tokens
+        totals["total_tokens"] += total_tokens
+        totals["calls"] += calls
+        totals["tool_calls"] += tool_calls
+        totals["turns"] += turns_total
+        totals["cost_usd"] = round(float(totals["cost_usd"]) + cost_usd, 6)
+    totals["members"] = len(members)
+
+    step_counts: dict[str, int] = {}
+    try:
+        for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM steps WHERE scope_id=? GROUP BY status", (sid,)
+        ).fetchall():
+            step_counts[str(row["status"] or "unknown")] = int(row["n"] or 0)
+    except sqlite3.Error:
+        step_counts = {}
+    verdicts = {"pass": 0, "fail": 0, "converged_reviews": 0}
+    try:
+        vsum = _b.scope_verification_summary(conn, sid)
+        verdicts["pass"] = len(vsum.get("judge_pass_steps") or [])
+        verdicts["converged_reviews"] = len(vsum.get("converged_review_ids") or [])
+        verdicts["fail"] = len(vsum.get("skipped_writer_steps") or [])
+    except Exception:
+        pass
+    artifact_count = 0
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
+            (root_id,),
+        ).fetchone()
+        artifact_count = int((row[0] if row is not None else 0) or 0)
+    except sqlite3.Error:
+        artifact_count = 0
+    git_base = ""
+    try:
+        row = conn.execute(
+            "SELECT git_base_sha FROM steps WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)"
+            " AND COALESCE(git_base_sha, '')!='' ORDER BY step_id ASC LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        git_base = str((row[0] if row is not None else "") or "")
+    except sqlite3.Error:
+        git_base = ""
+    flat_summary = " ".join(str(summary or "").split())
+    return {
+        "v": CAPSULE_VERSION,
+        "schema": 9,
+        "scope_id": sid,
+        "root_swarm_id": root_id,
+        "owner_session": str(scope.get("owner_session") or ""),
+        "state": str(scope.get("state") or "closed"),
+        "closed_by": str(closed_by or ""),
+        "closed_ts": captured_ts,
+        "verified": bool(verified),
+        "summary": flat_summary[:CAPSULE_SUMMARY_MAX_CHARS],
+        "summary_digest": hashlib.sha256(flat_summary.encode("utf-8", errors="replace")).hexdigest() if flat_summary else "",
+        "totals": totals,
+        "members": members,
+        "steps": step_counts,
+        "verdicts": verdicts,
+        "artifacts": artifact_count,
+        "git": {
+            "base_sha": git_base,
+            "integrate_branch": f"swarm/{sid}/integrate",
+        },
+        "captured_ts": captured_ts,
+        "member_digest": member_digest,
+    }
+
+
+def write_close_capsule(conn: sqlite3.Connection, capsule: dict[str, Any], *, capture_digest: bool = True) -> int:
+    """Persist one capsule: ``member_snapshots`` rows plus ``scopes.close_capsule_json``.
+
+    Must be called inside the caller's transaction (close/cancel), so the capsule and the closed
+    state land atomically. Returns the number of snapshot rows written.
+    """
+    if not isinstance(capsule, dict):
+        return 0
+    sid = str(capsule.get("scope_id") or "").strip()
+    if not sid:
+        return 0
+    root_id = str(capsule.get("root_swarm_id") or sid)
+    captured = float(capsule.get("captured_ts") or _b._now())
+    wrote = 0
+    digests_raw = capsule.get("member_digest")
+    digests: dict[str, Any] = digests_raw if isinstance(digests_raw, dict) else {}
+    for m in capsule.get("members") or []:
+        if not isinstance(m, dict):
+            continue
+        cs = str(m.get("session") or "").strip()
+        if not cs:
+            continue
+        raw_digest = digests.get(cs)
+        digest = dict(raw_digest) if isinstance(raw_digest, dict) else {}
+        if not capture_digest:
+            digest = {}
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO member_snapshots(scope_id, child_session, root_swarm_id, tip_session_id,"
+                " role_name, role_profile, model, input_tokens, cached_tokens, cache_write_tokens, output_tokens,"
+                " reasoning_tokens, calls, tool_calls, cost_usd, turns, deliverables_json, digest_json, source,"
+                " started_ts, stopped_ts, captured_ts)"
+                " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sid, cs, root_id, str(m.get("tip_session_id") or ""),
+                    str(m.get("role") or "")[:80], str(m.get("role_profile") or "")[:40], str(m.get("model") or "")[:120],
+                    int(m.get("input_tokens") or 0), int(m.get("cached_tokens") or 0), int(m.get("cache_write_tokens") or 0),
+                    int(m.get("output_tokens") or 0), int(m.get("reasoning_tokens") or 0),
+                    int(m.get("calls") or 0), int(m.get("tool_calls") or 0), float(m.get("cost_usd") or 0.0),
+                    int(m.get("turns") or 0),
+                    json.dumps(m.get("deliverables") or [], ensure_ascii=False, default=str),
+                    json.dumps(digest, ensure_ascii=False, default=str),
+                    str(m.get("source") or ""),
+                    float(m.get("started_ts") or captured), None, captured,
+                ),
+            )
+            wrote += 1
+        except sqlite3.Error:
+            continue
+    payload = {k: v for k, v in capsule.items() if k != "member_digest"}
+    try:
+        conn.execute("UPDATE scopes SET close_capsule_json=? WHERE scope_id=?", (_capsule_json(payload), sid))
+    except sqlite3.Error:
+        pass
+    return wrote
+
+
+def scope_close_capsule(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """Read one scope's close capsule (empty dict when the scope never closed or has none)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}
+    try:
+        row = conn.execute("SELECT close_capsule_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()
+    except sqlite3.Error:
+        return {}
+    raw = str((row[0] if row is not None else "") or "").strip()
+    if not raw or raw == "{}":
+        return {}
+    try:
+        cap = json.loads(raw)
+    except Exception:
+        return {}
+    return cap if isinstance(cap, dict) else {}
+
+
+def capsule_member_snapshots(conn: sqlite3.Connection, root_id: str) -> list[dict[str, Any]]:
+    """Return every ``member_snapshots`` row for a room (all scopes of ``root_id``)."""
+    rid = str(root_id or "").strip()
+    if not rid:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT * FROM member_snapshots WHERE root_swarm_id=? OR scope_id IN"
+            " (SELECT scope_id FROM scopes WHERE root_swarm_id=?) ORDER BY captured_ts DESC",
+            (rid, rid),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(r) for r in rows]
+
+
 def _skipped_writer_blocks(conn: sqlite3.Connection, scope_id: str, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Skipped/cancelled writer steps that produced a delta and lack an independent PASS verdict.
 
@@ -727,6 +1313,23 @@ def scope_close(
             conn.execute("UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'scope_closed' ELSE resolved_by END"
                          " WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL AND (COALESCE(lower(audience), '')!='human' OR body LIKE '[Watchdog Pause]%')", (now, scope_id))
         local_sess = _scope_member_sessions(conn, [scope_id])
+        # v9: freeze the final per-member telemetry and digest into the swarm DB *before* the
+        # roster is retired, so the capsule describes the members as they finished. Best-effort:
+        # a capsule failure must never block a close, and the host read is bounded and read-only.
+        capsules: dict[str, dict[str, Any]] = {}
+        try:
+            capsules = build_close_capsules(
+                conn,
+                [scope],
+                verified_by_scope={scope_id: verified},
+                summary_by_scope={scope_id: final_summary},
+                closed_by=eff_closed_by,
+                captured_ts=now,
+            )
+            for cap in capsules.values():
+                write_close_capsule(conn, cap)
+        except Exception:
+            capsules = {}
         close_roster_state = _b.STATE_RETIRED if eff_closed_by.strip().lower() == "cancelled" else _b.STATE_DORMANT
         conn.execute(
             "UPDATE roster SET state=?, pending_wake=0, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND state!='retired'",
@@ -749,6 +1352,8 @@ def scope_close(
                 "scope_ids": all_scopes, "session_ids": all_sessions,
                 "closed_ts": now, "closed_by": eff_closed_by, "summary": final_summary, "digest": digest,
                 "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified,
+                "capsule_members": len((capsules.get(scope_id) or {}).get("members") or []) if capsules else 0,
+                "capsule_ts": (capsules.get(scope_id) or {}).get("captured_ts") if capsules else None,
                 "skipped_writers": skipped_writers}
     res = _b._run_immediate(conn, _op)
     if res.get("closed"):
@@ -784,6 +1389,23 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
         target_scopes = list(dict.fromkeys([*[str(d["scope_id"]) for d in desc], scope_id]))
         session_ids = _scope_member_sessions(conn, target_scopes)
         now = _b._now()
+        # v9: a cancel is a close for archiving purposes — freeze per-member telemetry + digest for
+        # every scope in the tree before the roster is retired, in one bounded host read.
+        capsules: dict[str, dict[str, Any]] = {}
+        try:
+            scope_rows = [scope_get(conn, tid) or {"scope_id": tid, "root_swarm_id": scope.get("root_swarm_id")} for tid in target_scopes]
+            capsules = build_close_capsules(
+                conn,
+                scope_rows,
+                verified_by_scope={tid: False for tid in target_scopes},
+                summary_by_scope={tid: clean_reason for tid in target_scopes},
+                closed_by="cancelled",
+                captured_ts=now,
+            )
+            for cap in capsules.values():
+                write_close_capsule(conn, cap)
+        except Exception:
+            capsules = {}
         ph = ",".join("?" * len(target_scopes))
         skipped_steps = 0
         for st in conn.execute(
@@ -831,6 +1453,8 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
             "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
             "reason": clean_reason, "scope_ids": target_scopes, "session_ids": session_ids,
             "skipped_steps": skipped_steps, "resolved_escalations": resolved_esc, "retired_members": retired_members,
+            "capsule_scopes": len(capsules),
+            "capsule_members": sum(len((c or {}).get("members") or []) for c in capsules.values()),
         }
     res = _b._run_immediate(conn, _op)
     for sid in (res.get("scope_ids") or [scope_id]):

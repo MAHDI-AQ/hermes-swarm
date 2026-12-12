@@ -2,7 +2,7 @@
 
 The gateway is the socket; the board owns the pixels. Four files define the read/transport surface:
 
-- `packages/plugin/dashboard/plugin_api.py` — 15 FastAPI routes (14 HTTP + 1 WebSocket) mounted by Hermes at `/api/plugins/hermes-swarm/…`.
+- `packages/plugin/dashboard/plugin_api.py` — 18 FastAPI routes (17 HTTP + 1 WebSocket) mounted by Hermes at `/api/plugins/hermes-swarm/…`.
 - `packages/plugin/board_state.py` — deterministic, strictly read-only projection engine (`API_VERSION = 3`, `"v": 3`).
 - `packages/plugin/event_hub.py` — process-wide pubsub hub (`EVENT_HUB`), Desktop event bridge, and live stream ring (`LIVE_MEMBER_STREAM`).
 - `packages/plugin/store_schema.py` + `packages/plugin/bus.py` — the `SCHEMA_VERSION = 8` store (**21** base tables + the `facts_fts` FTS5 virtual table in `swarm_bus.db`, plus the 3-table `session_lineage.db` router).
@@ -65,6 +65,9 @@ The plugin opens **no port of its own** and ships no standalone HTML server. All
 | `POST /campaign/control` | Root owner only + rate limit + audit | Campaign `pause`, `resume`, or `inject_backlog` |
 | `GET /audit/verify` | Viewer + room (`?mode=ro`) | Verify SHA-256 `audit_chain` hash links and denial-spike anomalies |
 | `POST /approvals/resolve` | Root owner only + rate limit + audit | Approve/reject Tier-3 `pending_external_actions` item (`audit_chain` recorded) |
+| `GET /swarms` | Owner gate (routed workers refused) + rate limit (`?mode=ro`) | Past Swarms list: archived root swarms for this repo or every repo |
+| `GET /swarms/detail` | Owner gate (routed workers refused) + rate limit (`?mode=ro`) | One archived swarm: summary, steps, independent verdicts, artifacts/diffs, SHAs |
+| `POST /swarms/pin` | Owner gate + authenticated mutation + rate limit + audit | Pin/unpin an archived swarm (catalog metadata only; never opens the archive) |
 
 ---
 
@@ -336,6 +339,108 @@ Query parameters: `viewer`, `swarm`, `scope_id`, `stored_session`. Rate-limited 
   - Body: `{"viewer", "swarm"|"swarm_id", "stored_session", "scope_id", "at_seq"|"seq", "steer_note", "override_goal"}`.
   - Calls `bus.fork_scope_from_seq(...)` (creating a new scope seeded with historical facts up to `at_seq`, `git_base_sha`, and optional `steer_note`).
   - Returns `ok`, `source_scope_id`, `at_seq`, `scope_id` / `forked_scope_id`, `git_base_sha`, `copied_facts`, `scope`.
+
+---
+
+## `GET /swarms`, `GET /swarms/detail` & `POST /swarms/pin` (Wave 2.1)
+
+The Past Swarms drawer and `/swarm history`. This surface is **additive to Board API v3**: the keys below
+are new, existing v3 consumers never call these routes, and every payload also carries `v` and
+`generated_at` so a cockpit can keep the same contract check as `/state`.
+
+**Access is owner-only at the door.** The gateway classifies the authenticated viewer from lineage
+routing (plus the caller's own roster as a second opinion) and refuses any routed member — leaf worker,
+child, or coordinator — with `403 {"ok": false, "refused": true, "error": "...", "swarms": []}` before
+the catalog or an archive is read. A fresh Primary session with no routing rows is allowed, which is what
+makes history survive across chats. No read creates a file; a pruned archive is a typed tombstone.
+
+### `GET /swarms`
+
+Query parameters:
+- `viewer` (string, required unless bound by the authenticated request context)
+- `stored_session` (string, optional lineage-verified prior session ID)
+- `repo` (`current` default, or `all`)
+- `q` (string, optional substring across goal, repo label, swarm id and owner)
+- `limit` (int, default `20`, clamped `1..100`)
+- `state` (string, optional exact catalog state, e.g. `closed`)
+- `pinned` (bool-like, optional filter)
+- `mine` (bool-like, optional: only swarms opened by this viewer and its aliases)
+- `project_root` (string, optional explicit repo path for `repo=current`)
+
+Additive keys in the response:
+
+```json
+{
+  "ok": true,
+  "v": 3,
+  "generated_at": "2026-12-12T10:00:00+03:00",
+  "role": "owner",
+  "repo": "current",
+  "repo_root": "/abs/path/hermes-swarm-native",
+  "repo_label": "hermes-swarm-native",
+  "count": 2,
+  "truncated": false,
+  "swarms": [
+    {
+      "swarm_id": "sw-old-1", "root_swarm_id": "sw-old-1",
+      "goal": "ship the parser fix", "repo_label": "hermes-swarm-native",
+      "project_root_realpath": "/abs/path/hermes-swarm-native", "profile": "default",
+      "state": "closed", "verified": true,
+      "steps_done": 4, "steps_total": 5,
+      "cost_usd": 1.25, "total_tokens": 180000,
+      "git_base_sha": "abc123…", "git_landed_sha": "def456…", "integrate_branch": "swarm/past-1",
+      "pinned": true, "summary_digest": "sha256:…",
+      "created_ts": 1796000000.0, "closed_ts": 1796003600.0,
+      "created_at": "2026-12-01T10:00:00Z", "closed_at": "2026-12-01T12:00:00Z",
+      "mine": false, "owner_tag": "sess-own", "available": true, "repo_match": true
+    }
+  ]
+}
+```
+
+Pinned rows sort first, then newest `COALESCE(closed_ts, created_ts)`. `available: false` means the
+archived database was pruned or is unreadable — the row and its digest still render.
+
+### `GET /swarms/detail`
+
+Query parameters: `viewer`, `stored_session`, `swarm_id` (required), `limit` (default `20`, clamped
+`1..100`, caps verdict/artifact/scope rows).
+
+Returns the same `v`/`generated_at`/`role` wrapper plus one archived record:
+
+- `swarm` — the same row shape as `GET /swarms`.
+- `summary`, `state`, `verified`, `cost_usd`, `total_tokens`, `git_base_sha`, `git_landed_sha`,
+  `integrate_branch`, `forkable`.
+- `verdicts[]` — `{artifact_id, step_id, judge, verdict, checks?, verdict_data?}`.
+- `artifacts[]` — `{artifact_id, name, type, scope_id}` (diffs are the rows whose `type` is
+  `diff`/`patch`/`worktree_diff`).
+- `steps{}` — status → count; `steps_done`, `steps_total`; `scopes[]`, `members`, `capsule`.
+- `available`, `archive_missing`, `reason` — a pruned archive answers `200` with
+  `available: false, archive_missing: true`; an unknown id answers `404` (`error_code: not_found`).
+
+### `POST /swarms/pin`
+
+JSON body: `{viewer, stored_session?, swarm_id, pinned}` where `pinned` must be a boolean (the strings
+`true/false`, `1/0`, `pin/unpin` are accepted). Requires the same owner gate **and** an authenticated
+mutation (host-admitted request or viewer token), is rate-limited on the mutation bucket, and records
+`swarm_pin`/`swarm_unpin` in the audit chain.
+
+```json
+{ "ok": true, "v": 3, "generated_at": "…", "swarm_id": "sw-old-1", "pinned": true,
+  "role": "owner", "swarm": { "root_swarm_id": "sw-old-1", "pinned": true } }
+```
+
+Pin is catalog metadata only: it never opens the archived database and never creates one. `404` when the
+id is not in this profile's catalog, `400` for a missing id or a non-boolean `pinned`.
+
+### Desktop & `/swarm history`
+
+The cockpit's sixth tab (**Past**) and its composer-action drawer render this same data: repo
+current/all, search, mine/pinned filters, row pin/unpin, an inspect pane (summary, verdicts, diffs,
+landing SHAs) and **Fork / Continue**, which posts `{viewer, swarm, scope_id, at_seq, override_goal}` to
+the existing `POST /fork`. The CLI equivalent is `/swarm history [--all] [--mine] [--pinned]
+[--limit N] [query]` and `/swarm history --inspect <swarm-id>`; both go through
+`hive_scope(action='history'|'inspect_archive')` and inherit the same worker fence.
 
 ---
 

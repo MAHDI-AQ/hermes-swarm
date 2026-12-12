@@ -117,6 +117,12 @@ export default {
       render: () => jsx(SwarmActionButton, { ctx })
     })
 
+    ctx.register({
+      id: 'swarm-past',
+      area: 'composer.actions',
+      render: () => jsx(SwarmPastAction, { ctx })
+    })
+
     if (typeof ctx.registerStatusBarItem === 'function') {
       const stopSb = ctx.registerStatusBarItem({
         id: 'swarm-status',

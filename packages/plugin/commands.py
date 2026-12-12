@@ -1,4 +1,4 @@
-"""Slash commands for hermes-swarm (/swarm, /swarm-status, /swarm-goal, /swarm-pause, /swarm-resume, /swarm-replay)."""
+"""Slash commands for hermes-swarm (/swarm, /swarm-status, /swarm-goal, /swarm history, /swarm-pause, /swarm-resume, /swarm-replay)."""
 
 from __future__ import annotations
 
@@ -33,20 +33,24 @@ _SWARM_USAGE = (
     "\n"
     "  /swarm <goal>    start a swarm, e.g. /swarm add a settings page with tests\n"
     "  /swarm status    where it is, and whether anything needs you\n"
+    "  /swarm history   past swarms in this repo (open one, or fork it in Desktop)\n"
     "  /swarm pause     pause the work and give me my own tools back\n"
     "  /swarm resume    carry on from a pause\n"
     "  /swarm stop      end the swarm in this session\n"
     "  /swarm help      this message\n"
     "\n"
     "  /swarm status --verbose    the full board: tasks, teammates, claims\n"
+    "  /swarm history --all       past swarms across every repo in this profile\n"
+    "  /swarm history --inspect <id>   one archived swarm: verdicts, cost, diffs\n"
 )
 
 # One word per intention. Every other spelling stays a silent alias so old habits,
 # scripts, and bookmarks keep working — but help only advertises the canonical verbs.
-_CANONICAL_VERBS = ("status", "stop", "pause", "resume", "help")
+_CANONICAL_VERBS = ("status", "history", "stop", "pause", "resume", "help")
 
 _VERB_ALIASES: dict[str, str] = {
     "status": "status", "show": "status", "state": "status", "brief": "status",
+    "history": "history", "past": "history", "archive": "history",
     "stop": "stop", "end": "stop", "quit": "stop", "close": "stop", "cancel": "stop", "kill": "stop",
     "pause": "pause", "off": "pause", "disarm": "pause", "suspend": "pause", "hold": "pause", "wait": "pause",
     "resume": "resume", "continue": "resume", "unpause": "resume", "restore": "resume",
@@ -816,9 +820,248 @@ def _resume_swarm(ctx: Any, session: str) -> str:
     return f"hermes-swarm: could not resume the swarm ({err})."
 
 
+def _history_rest(raw: str) -> str | None:
+    """Arguments after ``/swarm history`` (or its ``past``/``archive`` aliases), else ``None``.
+
+    Parsed before :func:`_split_verb` because history takes its own flags; treating it as a goal
+    would launch a swarm whose goal is literally "history --all".
+    """
+    words = (raw or "").split()
+    if not words:
+        return None
+    verb = _VERB_ALIASES.get(words[0].lower())
+    if verb != "history":
+        return None
+    rest = " ".join(words[1:])
+    # Only the canonical verb may swallow free text. A bare ``/swarm past`` / ``/swarm archive``
+    # opens history, but ``/swarm past the tests`` stays a goal instead of becoming a search.
+    if words[0].lower() != "history" and rest and not rest.lstrip().startswith("-"):
+        return None
+    return rest
+
+
+_HISTORY_USAGE = (
+    "Usage: /swarm history [--all] [--mine] [--pinned] [--limit N] [query]\n"
+    "       /swarm history --inspect <swarm-id>\n"
+    "  Lists past swarms for this repo (or every repo with --all), newest and pinned first.\n"
+    "  Workers cannot read history: archived boards, verdicts and diffs are Primary-only.\n"
+)
+
+
+def _parse_history_args(rest: str) -> tuple[dict[str, Any] | None, str]:
+    """Parse the flags after ``/swarm history``; ``(opts, "")`` or ``(None, usage_error)``."""
+    opts: dict[str, Any] = {
+        "repo": "current",
+        "query": "",
+        "mine_only": False,
+        "pinned": None,
+        "limit": 20,
+        "inspect": "",
+        "help": False,
+    }
+    words: list[str] = []
+    tokens = (rest or "").split()
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        low = token.lower()
+        if low in {"--all", "-a"}:
+            opts["repo"] = "all"
+        elif low in {"--current", "--repo-here"}:
+            opts["repo"] = "current"
+        elif low in {"--mine", "-m", "mine"}:
+            opts["mine_only"] = True
+        elif low in {"--pinned", "--pin", "-p"}:
+            opts["pinned"] = True
+        elif low in {"--unpinned", "--unpin"}:
+            opts["pinned"] = False
+        elif low in {"--inspect", "inspect", "--open", "open", "show"}:
+            if idx + 1 >= len(tokens):
+                return None, "--inspect needs a swarm id"
+            opts["inspect"] = tokens[idx + 1].strip()
+            idx += 1
+        elif low.startswith("--inspect="):
+            opts["inspect"] = token.split("=", 1)[1].strip()
+        elif low in {"--limit", "-n"}:
+            if idx + 1 >= len(tokens):
+                return None, "--limit needs a number"
+            raw_limit = tokens[idx + 1]
+            idx += 1
+            try:
+                opts["limit"] = max(1, min(int(raw_limit), 100))
+            except (TypeError, ValueError):
+                return None, f"--limit expects a number, got {raw_limit!r}"
+        elif low.startswith("--limit="):
+            raw_limit = token.split("=", 1)[1]
+            try:
+                opts["limit"] = max(1, min(int(raw_limit), 100))
+            except (TypeError, ValueError):
+                return None, f"--limit expects a number, got {raw_limit!r}"
+        elif low in {"--help", "-h", "help", "?"}:
+            opts["help"] = True
+        elif low.startswith("-") and low != "-":
+            return None, f"unknown option {token!r}"
+        else:
+            words.append(token)
+        idx += 1
+    opts["query"] = " ".join(words).strip()
+    return opts, ""
+
+
+def _history_refusal(err: str) -> str:
+    lowered = err.lower()
+    if "owner-only" in lowered or "not authorized" in lowered or "unauthorized" in lowered:
+        return (
+            "Past swarms are owner-only — a swarm worker cannot read another session's history.\n"
+            "  Ask the Primary (the chat that opened the swarm) for the record you need."
+        )
+    if "unavailable" in lowered or "not loaded" in lowered:
+        return f"hermes-swarm: history is unavailable in this build ({err})."
+    return f"hermes-swarm: could not read past swarms ({err})."
+
+
+def _history_when(row: Mapping[str, Any]) -> str:
+    stamp = str(row.get("closed_at") or row.get("created_at") or "")
+    return stamp[:10] if stamp else ""
+
+
+def _render_history(data: Mapping[str, Any], opts: Mapping[str, Any]) -> str:
+    rows = [r for r in (data.get("swarms") or []) if isinstance(r, Mapping)]
+    label = str(data.get("repo_label") or data.get("repo_root") or "").strip()
+    where = "all repos" if str(data.get("repo") or opts.get("repo")) == "all" else (label or "this repo")
+    if not rows:
+        hint = (
+            "  /swarm history --all looks across every repo in this profile."
+            if str(opts.get("repo") or "current") != "all"
+            else "  Close a swarm (/swarm stop) and it lands here."
+        )
+        return f"Past swarms · {where}\n  none yet for this filter.\n{hint}"
+    lines = [f"Past swarms · {where} — {len(rows)} shown" + (" (more available)" if data.get("truncated") else "")]
+    open_rows = 0
+    for row in rows[:20]:
+        sid = str(row.get("root_swarm_id") or row.get("swarm_id") or "")
+        pinned = "★" if row.get("pinned") else " "
+        if str(row.get("state") or "").lower() == "open":
+            open_rows += 1
+        state = "verified" if row.get("verified") else (str(row.get("state") or "closed") or "closed")
+        done = _count(row.get("steps_done"))
+        total = _count(row.get("steps_total"))
+        progress = f"{done}/{total} tasks" if total else "no tasks"
+        bits = [_rs._short_id(sid) or sid[:8], _history_when(row), state, progress]
+        cost = float(row.get("cost_usd") or 0.0)
+        if cost > 0:
+            bits.append(f"${cost:.2f}")
+        if row.get("mine"):
+            bits.append("yours")
+        if row.get("available") is False:
+            bits.append("db pruned")
+        goal = _rs._flat(row.get("goal"), 64).strip() or "(no goal recorded)"
+        lines.append(f"  {pinned} {goal}")
+        lines.append(f"    {' · '.join(b for b in bits if b)}")
+    if open_rows:
+        lines.append(f"  {open_rows} still open — /swarm status shows the live ones.")
+    lines.append("  /swarm history --inspect <id> opens one · Desktop → Past Swarms pins and forks.")
+    return "\n".join(lines)
+
+
+def _render_history_inspect(data: Mapping[str, Any]) -> str:
+    swarm = data.get("swarm") if isinstance(data.get("swarm"), Mapping) else {}
+    swarm = swarm or {}
+    sid = str(data.get("target_swarm_id") or swarm.get("root_swarm_id") or "")
+    goal = _rs._flat(data.get("goal") or swarm.get("goal"), 140).strip() or "(no goal recorded)"
+    state = "verified" if data.get("verified") else (str(data.get("state") or "closed") or "closed")
+    lines = [f"Archived swarm · {goal}", f"  id         {sid}"]
+    bits = [_history_when(swarm), state]
+    done = _count(swarm.get("steps_done"))
+    total = _count(swarm.get("steps_total"))
+    if total:
+        bits.append(f"{done}/{total} tasks")
+    cost = float(data.get("cost_usd") or swarm.get("cost_usd") or 0.0)
+    if cost > 0:
+        bits.append(f"${cost:.2f}")
+    tokens = _count(data.get("total_tokens") or swarm.get("total_tokens"))
+    if tokens:
+        bits.append(f"{tokens} tokens")
+    if swarm.get("pinned"):
+        bits.append("pinned")
+    lines.append("  " + " · ".join(b for b in bits if b))
+    if data.get("available") is False:
+        lines.append("  board      pruned — metadata and verdict summary survive, rows are gone")
+    summary = _rs._flat(data.get("summary"), 240).strip()
+    if summary:
+        lines.append(f"  summary    {summary}")
+    verdicts = [v for v in (data.get("verdicts") or []) if isinstance(v, Mapping)]
+    if verdicts:
+        lines.append("  verdicts:")
+        for v in verdicts[:8]:
+            mark = str(v.get("verdict") or "recorded")
+            lines.append(f"    - #{v.get('step_id') or '?'} {mark} · judge {v.get('judge') or '?'}")
+    artifacts = [a for a in (data.get("artifacts") or []) if isinstance(a, Mapping)]
+    diffs = [a for a in artifacts if str(a.get("type") or "").lower() in {"diff", "patch", "worktree_diff"}]
+    if diffs:
+        lines.append("  diffs:")
+        for a in diffs[:8]:
+            lines.append(f"    - {_rs._flat(a.get('name'), 80)} ({a.get('type')})")
+    base = str(data.get("git_base_sha") or swarm.get("git_base_sha") or "")
+    landed = str(data.get("git_landed_sha") or swarm.get("git_landed_sha") or "")
+    branch = str(data.get("integrate_branch") or swarm.get("integrate_branch") or "")
+    if base or landed:
+        lines.append(f"  git        {base[:12] or '?'} → {landed[:12] or '?'}" + (f" on {branch}" if branch else ""))
+    steps = data.get("steps") if isinstance(data.get("steps"), Mapping) else {}
+    if steps:
+        lines.append("  steps      " + " · ".join(f"{k} {v}" for k, v in list(steps.items())[:6]))
+    lines.append("  Desktop → Past Swarms opens the board, and Fork/Continue starts a new swarm from it.")
+    return "\n".join(lines)
+
+
+def _history_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm history` — owner-only past swarms, or one archived swarm via ``--inspect``."""
+    opts, usage_error = _parse_history_args(rest)
+    if opts is None:
+        return f"hermes-swarm: {usage_error}.\n\n{_HISTORY_USAGE}"
+    if opts.get("help"):
+        return _HISTORY_USAGE
+    if opts.get("inspect"):
+        try:
+            data = _dispatch_scope(
+                ctx, {"action": "inspect_archive", "target_swarm_id": opts["inspect"]}, session
+            )
+        except Exception as exc:
+            return f"hermes-swarm: could not open that archived swarm ({exc}). Try /swarm history."
+        if not isinstance(data, Mapping) or not data.get("ok"):
+            err = _scope_error(data)
+            if "not found" in err.lower() or "no archived swarm" in err.lower():
+                return (
+                    f"No archived swarm {opts['inspect']} in this profile.\n"
+                    "  /swarm history --all lists every repo's swarms."
+                )
+            return _history_refusal(err) if err else "hermes-swarm: could not open that archived swarm."
+        return _render_history_inspect(data)
+    args: dict[str, Any] = {
+        "action": "history",
+        "repo": opts["repo"],
+        "limit": opts["limit"],
+    }
+    if opts["query"]:
+        args["query"] = opts["query"]
+    if opts["mine_only"]:
+        args["mine_only"] = True
+    if opts["pinned"] is not None:
+        args["pinned"] = bool(opts["pinned"])
+    try:
+        data = _dispatch_scope(ctx, args, session)
+    except Exception as exc:
+        return f"hermes-swarm: could not read past swarms ({exc}). Try again in a moment."
+    if not isinstance(data, Mapping) or not data.get("ok"):
+        return _history_refusal(_scope_error(data))
+    return _render_history(data, opts)
+
+
 def _run_verb(ctx: Any, verb: str, session: str, *, verbose: bool = False, show_ref: bool = False, via: str = "") -> str:
     if verb == "status":
         return _status_text(ctx, session, verbose=verbose, show_ref=show_ref)
+    if verb == "history":
+        return _history_text(ctx, session, "")
     if verb == "stop":
         return _stop_swarm(ctx, session)
     if verb == "pause":
@@ -838,6 +1081,9 @@ def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
         if low in {"help", "?"}:
             return _swarm_usage(alias)
         session = (session_id or "").strip() or _rs._session_env_session()
+        hist = _history_rest(ref)
+        if hist is not None:
+            return _history_text(ctx, session, hist)
         verb, verbose = _split_verb(ref)
         if verb:
             return _run_verb(ctx, verb, session, verbose=verbose, show_ref=True, via=low)
@@ -857,6 +1103,9 @@ def _make_swarm_launch_handler(ctx: Any):
         session = (session_id or "").strip() or _rs._session_env_session()
         if not raw or low in {"help", "?"}:
             return _swarm_usage()
+        hist = _history_rest(raw)
+        if hist is not None:
+            return _history_text(ctx, session, hist)
         verb, verbose = _split_verb(raw)
         if verb == "help":
             return _swarm_usage()
