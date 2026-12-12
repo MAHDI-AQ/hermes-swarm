@@ -6,6 +6,65 @@ from typing import Any
 
 from ._ref import bus_ref as _b
 
+#: Wave 1.4 fallback oracles + DB glue, loaded lazily (see ``_oracle_mods``) so a
+#: partial install or a loose test harness cannot stop the bus from importing.
+_ORACLE_MODS: tuple[Any, ...] | None = None
+
+
+def _load_oracle_files() -> tuple[Any, ...]:
+    """Load the oracle modules straight from the sibling ``_oracles/`` dir."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    base = Path(__file__).resolve().parent.parent / "_oracles"
+    out: list[Any] = []
+    for stem in ("preflight", "builtins", "runner", "glue"):
+        mod_name = f"swarm_oracles_{stem}"
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            path = base / f"{stem}.py"
+            if not path.is_file():
+                return (None, None, None, None)
+            spec = importlib.util.spec_from_file_location(mod_name, path)
+            if spec is None or spec.loader is None:
+                return (None, None, None, None)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except Exception:
+                sys.modules.pop(mod_name, None)
+                return (None, None, None, None)
+        out.append(mod)
+    return (out[0], out[1], out[2], out[3])
+
+
+def _oracle_mods() -> tuple[Any, ...]:
+    """``(preflight, builtins, runner, glue)`` or ``(None, None, None, None)``; cached."""
+    global _ORACLE_MODS
+    if _ORACLE_MODS is not None:
+        return _ORACLE_MODS
+    mods: tuple[Any, ...] = (None, None, None, None)
+    parent = (__package__ or "").rpartition(".")[0]
+    if parent:
+        try:
+            import importlib
+
+            pkg = f"{parent}._oracles"
+            mods = (
+                importlib.import_module(f"{pkg}.preflight"),
+                importlib.import_module(f"{pkg}.builtins"),
+                importlib.import_module(f"{pkg}.runner"),
+                importlib.import_module(f"{pkg}.glue"),
+            )
+        except Exception:
+            mods = (None, None, None, None)
+    if not all(mods):
+        mods = _load_oracle_files()
+    _ORACLE_MODS = mods
+    return mods
+
 _NON_WRITER_VERIF_ROLES = frozenset({
     "coordinator", "lead", "planner", "secretary", "researcher", "librarian",
     "briefer", "analyst", "strategist", "synthesizer", "verifier", "auditor",
@@ -235,6 +294,110 @@ def evidence_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attem
     return _b.artifact_add(conn, scope_id, canon, slug, type_value="evidence", body=f"$ {command}\nexit={int(returncode)}"[:_b.MAX_ARTIFACT_BODY],
                         meta={"command": command, "returncode": int(returncode), "valid": True},
                         step_id=sid_int, attempt=max(1, int(attempt or 1)), git_tree_sha=(git_tree_sha or "").strip())
+
+# ---------------------------------------------------------------------------
+# Wave 1.4: self-driving verification (auto-oracles, in-submit execution)
+# ---------------------------------------------------------------------------
+#: Key under which the preflight manifest lives inside ``oracle_manifest_json``.
+ORACLE_MANIFEST_KEY = "toolchain"
+
+#: Per-attempt ceiling for automatic oracle runs (see ``_oracles/glue.py``).
+ORACLE_AUTO_RUN_CAP = 6
+
+
+def _oracle_glue() -> Any:
+    """The DB-facing oracle glue module, or ``None`` when the package is missing."""
+    mods = _oracle_mods()
+    return mods[3] if len(mods) > 3 else None
+
+
+def scope_oracle_manifest(conn: sqlite3.Connection, scope_id: str, *, project_root: str = "",
+                          force: bool = False, ttl_s: float = 900.0) -> dict[str, Any]:
+    """Return the scope's toolchain manifest, running the 200 ms preflight on first touch.
+
+    The persistence half of the Wave 1.4 preflight: call it with ``project_root``
+    at scope open (``_tools/scope.py``) or let the first submit do it. Fresh
+    entries are reused, so repeated calls are one row read and never re-probe.
+    """
+    glue = _oracle_glue()
+    if glue is None:
+        return {}
+    try:
+        return glue.scope_manifest(conn, _b, scope_id, project_root=project_root, force=force, ttl_s=ttl_s)
+    except Exception:
+        return {}
+
+
+def oracle_manifest_commands(conn: sqlite3.Connection, scope_id: str, *, project_root: str = "") -> list[str]:
+    """Exact runnable commands the preflight found for this scope's repo."""
+    glue = _oracle_glue()
+    if glue is None:
+        return []
+    try:
+        return glue.manifest_commands(conn, _b, scope_id, project_root=project_root)
+    except Exception:
+        return []
+
+
+def oracle_packet_lines(conn: sqlite3.Connection, scope_id: str, *, limit: int = 8,
+                        project_root: str = "") -> list[str]:
+    """Prompt lines a packet builder renders: the exact checks that exist here.
+
+    An empty list means the repo has no detectable runner, in which case the
+    built-in by-extension oracle covers the touched files at submit time.
+    """
+    glue = _oracle_glue()
+    if glue is None:
+        return []
+    try:
+        return glue.packet_lines(conn, _b, scope_id, limit=limit, project_root=project_root)
+    except Exception:
+        return []
+
+
+def step_evidence_plan(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], *,
+                       files_changed: list[str] | None = None, cwd: str = "",
+                       root: str = "") -> dict[str, Any]:
+    """Decide how this step proves itself: its ``evidence_cmd`` or a built-in oracle.
+
+    Order: ``steps.evidence_cmd`` -> ``work_packet.acceptance_cmd`` -> built-in
+    oracle chosen by the extensions the step touched. ``oracle_type='none'`` means
+    neither exists, and the caller keeps the old actionable bounce.
+    """
+    empty = {"oracle_type": "none", "command": "", "source": "", "label": "", "kinds": [], "paths": {}}
+    glue = _oracle_glue()
+    if glue is None:
+        return empty
+    try:
+        return glue.step_plan(conn, _b, scope_id, step, files_changed=files_changed, cwd=cwd, root=root)
+    except Exception:
+        return empty
+
+
+def run_step_evidence(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], *,
+                      cwd: str = "", producer_session: str = "", attempt: int = 0,
+                      tree_sha: str = "", files_changed: list[str] | None = None,
+                      root: str = "", timeout_s: float = 0.0) -> dict[str, Any]:
+    """Run the step's evidence command / built-in oracle inside the submit call.
+
+    Success records tree-SHA-bound evidence and returns ``{"ok": True, ...}`` so
+    the submission completes in one turn. Failure returns a typed
+    ``verification_failed`` payload with the command, exit code and stderr tail.
+    A second call for the *same* (step, attempt, tree, file state) never re-runs a
+    failed oracle: it replays the recorded failure with ``no_retry=True``.
+    """
+    glue = _oracle_glue()
+    if glue is None:
+        return {"ok": False, "error_code": "verification_error", "error": "oracle glue unavailable",
+                "command": "", "returncode": -1, "stderr_tail": "", "tree_sha": str(tree_sha or "")}
+    try:
+        return glue.run_evidence(conn, _b, scope_id, step, cwd=cwd, producer_session=producer_session,
+                                 attempt=attempt, tree_sha=tree_sha, files_changed=files_changed,
+                                 root=root, timeout_s=timeout_s)
+    except Exception as exc:
+        return {"ok": False, "error_code": "verification_error", "error": f"oracle execution failed: {exc}",
+                "command": "", "returncode": -1, "stderr_tail": "", "tree_sha": str(tree_sha or "")}
+
 
 def evidence_invalidate(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
                         new_tree_sha: str = "", *, force: bool = False, session_id: str = "", producer_session: str = "") -> int:

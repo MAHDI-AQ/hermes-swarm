@@ -140,6 +140,172 @@ def _task_paths_within_globs(requested: list[str], auth_globs: list[str], projec
             return False
     return True
 
+
+# --------------------------------------------------------------------------- #
+# v25.1 Wave 1.3 -- claim wait queue (shared-repo mode)
+#
+# A worker that claims a task whose paths are leased by another live lane parks
+# instead of failing a write or burning turns re-asking. The record lives in
+# ``claim_waiters``; the event-driven dispatcher in ``_runner/wake_steer.py``
+# acquires the lease and wakes this worker the instant the holder releases.
+# ``wait_on_conflict=True`` is the default for ``hive_task(action='claim')``; pass
+# ``wait_on_conflict=False`` to keep the old, typed conflict refusal.
+# --------------------------------------------------------------------------- #
+def _claim_wait_conflicts(
+    conn: Any,
+    scope_id: str,
+    session_id: str,
+    paths: list[str],
+    can_write: bool,
+) -> list[dict[str, Any]]:
+    """Return live claim conflicts for the caller's paths (empty when it cannot write)."""
+    if not (can_write and paths and session_id):
+        return []
+    fn = getattr(_t._bus, "claim_conflicts_prefix", None)
+    if not callable(fn):
+        return []
+    try:
+        return list(fn(conn, scope_id, session_id, list(paths)) or [])
+    except Exception:
+        return []
+
+
+def _claim_wait_db_path(conn: Any) -> str:
+    """Best-effort database file for the caller's connection (dispatcher needs its own)."""
+    candidates: list[Any] = []
+    conn_fn = getattr(_t._bus, "_conn_db_path", None)
+    if callable(conn_fn):
+        with contextlib.suppress(Exception):
+            candidates.append(conn_fn(conn))
+    path_fn = getattr(_t._bus, "db_path", None)
+    if callable(path_fn):
+        with contextlib.suppress(Exception):
+            candidates.append(path_fn())
+    with contextlib.suppress(Exception):
+        candidates.append(_t._db_path())
+    for val in candidates:
+        text = str(val or "").strip()
+        if text and ":memory:" not in text:
+            return text
+    return ""
+
+
+def _park_claim_waiter(
+    conn: Any,
+    scope_id: str,
+    waiter: str,
+    *,
+    step_id: int,
+    conflicts: list[dict[str, Any]],
+    timeout_s: int,
+    project_root: str = "",
+    source: str = "hive_task.claim",
+) -> dict[str, Any]:
+    """Record waiter rows for the conflicting paths, park the caller, and arm the dispatcher."""
+    register = getattr(_t._bus, "claim_wait_register", None)
+    if not callable(register) or not (scope_id and waiter):
+        return {"waiting": False, "error_code": "claim_wait_unavailable"}
+    items: list[str] = []
+    for c in conflicts:
+        raw = str(c.get("requested") or c.get("item") or "").strip()
+        if raw:
+            items.append(raw)
+    items = list(dict.fromkeys(items))
+    if not items:
+        return {"waiting": False, "error_code": "claim_wait_unavailable"}
+    try:
+        res = register(
+            conn,
+            scope_id,
+            waiter,
+            items,
+            holder_session=str(conflicts[0].get("holder_session") or "") if conflicts else "",
+            conflicts=conflicts,
+            step_id=int(step_id or 0),
+            timeout_s=int(timeout_s),
+            project_root=project_root,
+            meta={"source": source, "step_id": int(step_id or 0)},
+        )
+    except Exception as exc:
+        _t.logger.debug("claim_wait_register failed: %s", exc)
+        return {"waiting": False, "error_code": "claim_wait_failed"}
+    if not res.get("waiting"):
+        return {"waiting": False, "error_code": str(res.get("reason") or "claim_wait_failed")}
+    # Park WITHOUT releasing the leases the caller already holds: this is a wait,
+    # not a turn end, and its other paths stay protected while it sleeps.
+    now = time.time()
+    with contextlib.suppress(Exception):
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE roster SET state='waiting', stopped_ts=NULL, last_seen_ts=?"
+                " WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (now, scope_id, waiter),
+            ),
+        )
+    arm = getattr(_t._driver, "arm_claim_wait", None)
+    if callable(arm):
+        with contextlib.suppress(Exception):
+            arm(
+                scope_id,
+                db_path=_claim_wait_db_path(conn),
+                deadline_ts=float(res.get("deadline_ts") or 0.0),
+                items=res.get("items") or items,
+            )
+    return {
+        "waiting": True,
+        "wait_ids": list(res.get("wait_ids") or []),
+        "items": list(res.get("items") or items),
+        "deadline_ts": float(res.get("deadline_ts") or 0.0),
+        "duplicates": int(res.get("duplicates") or 0),
+    }
+
+
+def _cancel_claim_waits(
+    conn: Any,
+    scope_id: str,
+    waiter: str = "",
+    *,
+    items: list[str] | None = None,
+    step_id: int = 0,
+    reason: str = "wait_cancelled",
+) -> int:
+    """Withdraw waiters for a session/step/paths (fail-safe, never raises)."""
+    fn = getattr(_t._bus, "claim_wait_cancel", None)
+    if not callable(fn):
+        return 0
+    with contextlib.suppress(Exception):
+        return int(
+            fn(conn, scope_id, waiter, items=items or None, step_id=int(step_id or 0), reason=reason) or 0
+        )
+    return 0
+
+
+def _claim_wait_payload(conflicts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Typed, non-blocking conflict payload for ``wait_on_conflict=False``."""
+    if not conflicts:
+        return {}
+    return {
+        "claim_wait": {
+            "waiting": False,
+            "wait_on_conflict": False,
+            "error_code": "claim_conflict",
+            "conflicts": conflicts[:4],
+            "items": _requested_items(conflicts),
+        }
+    }
+
+
+def _requested_items(conflicts: list[dict[str, Any]]) -> list[str]:
+    """POSIX-form requested paths named by a conflict list (what the caller asked for)."""
+    return list(
+        dict.fromkeys(
+            str(c.get("requested") or c.get("item") or "").replace("\\", "/").strip()
+            for c in conflicts
+            if str(c.get("requested") or c.get("item") or "").strip()
+        )
+    )
+
 def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     with _t._open_tool_ctx(args, session_id, require_scope=True, kwargs=kwargs) as tctx:
         if tctx.error:
@@ -211,10 +377,10 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             )
         role_filter = _t._text(args.get("role"), "role", limit=64).strip()
         extra_paths = _t._str_list(args.get("paths"))
+        proj_root_claim = _t._scope_project_root(conn, scope_id)
         is_owner_or_coord, caller_member = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
         if extra_paths and not is_owner_or_coord:
             can_w, auth_globs = _caller_task_write_globs(conn, scope_id, canon_caller, caller_member)
-            proj_root_claim = _t._scope_project_root(conn, scope_id)
             if not can_w or not _task_paths_within_globs(extra_paths, auth_globs, proj_root_claim):
                 return _t._fail(
                     "Only @coordinator or scope owner can expand task allowed_paths beyond your existing scope.",
@@ -242,12 +408,70 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         c_prof = _t._driver.get_role_profile(str(claimed_step.get("role_profile") or "coder"))
         merged_paths = list(dict.fromkeys([*(str(x) for x in (c_pkt.get("allowed_paths") or []) if x), *extra_paths]))
         eff = _t._driver.resolve_effective_write_policy(c_prof, allowed_paths=merged_paths or None, read_only=c_pkt.get("read_only"))
+        wait_on_conflict = bool(_t._parse_bool(args.get("wait_on_conflict"), True))
+        wait_timeout_s = _t._int(
+            args.get("wait_timeout_s"),
+            int(getattr(_t._bus, "CLAIM_WAIT_DEFAULT_TIMEOUT_S", 300)),
+            low=int(getattr(_t._bus, "CLAIM_WAIT_MIN_TIMEOUT_S", 5)),
+            high=int(getattr(_t._bus, "CLAIM_WAIT_MAX_TIMEOUT_S", 1800)),
+        )
+        claim_conflicts = _claim_wait_conflicts(conn, scope_id, claimer, merged_paths, eff.can_write)
+        if claim_conflicts and wait_on_conflict:
+            parked = _park_claim_waiter(
+                conn,
+                scope_id,
+                claimer,
+                step_id=c_sid,
+                conflicts=claim_conflicts,
+                timeout_s=wait_timeout_s,
+                project_root=proj_root_claim,
+                source="hive_task.claim",
+            )
+            if parked.get("waiting"):
+                _t._driver.signal_board_event()
+                holder = str(claim_conflicts[0].get("holder_session") or "")
+                holder_label = str(claim_conflicts[0].get("holder_label") or "") or holder[-8:]
+                return _t._ok(
+                    scope_id=scope_id,
+                    claimed=True,
+                    step_id=c_sid,
+                    name=str(claimed_step.get("lane_key") or claimed_step.get("name") or f"task-{c_sid}"),
+                    role=str(claimed_step.get("role_profile") or ""),
+                    status="waiting",
+                    waiting=True,
+                    parked=True,
+                    paths=[],
+                    wait_ids=parked.get("wait_ids") or [],
+                    wait_items=parked.get("items") or [],
+                    holder=holder,
+                    holder_label=holder_label,
+                    timeout_s=wait_timeout_s,
+                    conflicts=claim_conflicts[:4],
+                    next=(
+                        f"End your turn now: {', '.join(parked.get('items') or [])} is leased by @{holder_label}. "
+                        "You are parked at zero token cost and will be woken automatically the moment the "
+                        "lease is released; do not retry the claim and do not write those paths."
+                    ),
+                )
+            _t.logger.debug("claim wait registration fell back to typed conflict: %s", parked.get("error_code"))
+        if claim_conflicts:
+            # wait_on_conflict=False (or the wait could not be recorded): keep the old,
+            # typed conflict behaviour and make sure no stale waiter survives.
+            _cancel_claim_waits(
+                conn,
+                scope_id,
+                claimer,
+                items=[str(c.get("requested") or c.get("item") or "") for c in claim_conflicts],
+                reason="wait_declined",
+            )
         bound_paths: list[str] = []
         if eff.can_write and merged_paths:
             bound, c_notes = _t._driver._prebind_member_claims(conn, scope_id, claimer, merged_paths)
             if c_notes and not bound:
                 _t.logger.debug("claim prebind note on hive_task(claim): %s", c_notes)
-            bound_paths = merged_paths
+            # With a live conflict, report only the paths actually leased: claiming the
+            # full list would tell the worker it owns paths the fence will refuse later.
+            bound_paths = list(bound) if claim_conflicts else merged_paths
             if merged_paths != list(c_pkt.get("allowed_paths") or []):
                 _t._driver._update_step_packet(conn, scope_id, c_sid, {"allowed_paths": merged_paths})
             if _t._bus.member_row(conn, scope_id, claimer) is not None:
@@ -268,6 +492,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             role=str(claimed_step.get("role_profile") or ""),
             status="active",
             paths=bound_paths,
+            **_claim_wait_payload(claim_conflicts),
             **({"warm_affinity_top": affinity_note[:3]} if affinity_note else {}),
         )
 
@@ -406,8 +631,29 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
     if action == "lease":
         op = _t._text(args.get("op"), "op", limit=24).strip().lower()
         paths = _t._str_list(args.get("paths"))
-        if op not in ("renew", "release", "transfer", "history"):
-            return _t._fail("op must be one of: renew, release, transfer, history")
+        if op not in ("renew", "release", "transfer", "history", "wait_status", "wait_cancel"):
+            return _t._fail("op must be one of: renew, release, transfer, history, wait_status, wait_cancel")
+        if op in ("wait_status", "wait_cancel"):
+            list_fn = getattr(_t._bus, "claim_wait_list", None)
+            if op == "wait_cancel":
+                withdrawn = _cancel_claim_waits(
+                    conn,
+                    scope_id,
+                    canon_caller or session_id,
+                    items=paths or None,
+                    reason=_t._text(args.get("reason"), "reason", limit=120).strip() or "wait_cancelled",
+                )
+                _t._driver.signal_board_event()
+                return _t._ok(scope_id=scope_id, op="wait_cancel", withdrawn=withdrawn)
+            rows_w = list(list_fn(conn, scope_id, waiter_session=canon_caller or session_id, limit=50) or []) if callable(list_fn) else []
+            return _t._ok(
+                scope_id=scope_id,
+                op="wait_status",
+                waiting=any(str(r.get("state") or "") == "waiting" for r in rows_w),
+                waiters=rows_w,
+                count=len(rows_w),
+                dispatcher=getattr(_t._driver, "claim_wait_dispatcher_snapshot", lambda: {})(),
+            )
         if op == "history":
             ch_fn = getattr(_t._bus, "claim_history_list", None)
             if not callable(ch_fn):
@@ -430,6 +676,43 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         if op == "renew":
             renewed: list[str] = []
             conflicts: list[Any] = []
+            wait_on_conflict = bool(_t._parse_bool(args.get("wait_on_conflict"), False))
+            if wait_on_conflict:
+                proj_root_lease = _t._scope_project_root(conn, scope_id)
+                pre_conflicts = _claim_wait_conflicts(conn, scope_id, holder, paths, True)
+                if pre_conflicts:
+                    step_now = _t._active_step_for_session(conn, scope_id, canon_caller or session_id) or {}
+                    parked = _park_claim_waiter(
+                        conn,
+                        scope_id,
+                        holder,
+                        step_id=int(step_now.get("step_id") or 0),
+                        conflicts=pre_conflicts,
+                        timeout_s=_t._int(
+                            args.get("wait_timeout_s"),
+                            int(getattr(_t._bus, "CLAIM_WAIT_DEFAULT_TIMEOUT_S", 300)),
+                            low=int(getattr(_t._bus, "CLAIM_WAIT_MIN_TIMEOUT_S", 5)),
+                            high=int(getattr(_t._bus, "CLAIM_WAIT_MAX_TIMEOUT_S", 1800)),
+                        ),
+                        project_root=proj_root_lease,
+                        source="hive_task.lease.renew",
+                    )
+                    if parked.get("waiting"):
+                        _t._driver.signal_board_event()
+                        return _t._ok(
+                            scope_id=scope_id,
+                            op="renew",
+                            waiting=True,
+                            parked=True,
+                            renewed=[],
+                            wait_items=parked.get("items") or [],
+                            wait_ids=parked.get("wait_ids") or [],
+                            conflicts=pre_conflicts[:4],
+                            next=(
+                                "End your turn now: the lease will be acquired for you and you will be "
+                                "woken automatically when the current holder releases it."
+                            ),
+                        )
             for p in paths:
                 r = _t._bus.claim_upsert(conn, scope_id, p, holder, ttl=ttl_s)
                 if r.get("ok", True):
@@ -811,6 +1094,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             if hasattr(_t._bus, "claim_release_all"):
                 with contextlib.suppress(Exception):
                     _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
+            _cancel_claim_waits(conn, scope_id, "", step_id=target_sid, reason="task_cancelled")
             _t._driver.signal_board_event()
             return _t._ok(
                 scope_id=scope_id,
@@ -834,6 +1118,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             if hasattr(_t._bus, "claim_release_all"):
                 with contextlib.suppress(Exception):
                     _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
+            _cancel_claim_waits(conn, scope_id, "", step_id=target_sid, reason="task_skipped")
             _t._driver.signal_board_event()
             # Skip honesty: skipping an already-terminal step changes nothing, so it must not
             # report status='skipped' (which implies the work was discarded).
@@ -915,6 +1200,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             )
 
         _t._driver._db_write(conn, _requeue_tx)
+        _cancel_claim_waits(conn, scope_id, "", step_id=target_sid, reason="task_requeued")
         _t._driver.signal_board_event()
         return _t._ok(scope_id=scope_id, action="requeue", step_id=target_sid, status="pending", max_attempts=new_max, recovered_orphan=is_step_orphaned)
 

@@ -12,8 +12,32 @@ from .state import (
     _json_loads,
     _path_utils,
     _read_config_value,
+    logger,
 )
 from .work_packet import _step_fetch, _steps_in_scope, _update_step_packet
+
+_ROOT_LATCH: Any = None
+
+
+def _root_latch_mod() -> Any:
+    """Load ``_guard.root_latch`` on first use, in package and flat/bare import modes alike.
+
+    A module-level import is unsafe: ``_guard/__init__`` eagerly imports ``paths``, which reads
+    ``runtime_state`` while ``runtime_state`` is still importing ``_runner`` (ARCH-01 flat imports).
+    """
+    global _ROOT_LATCH
+    if _ROOT_LATCH is not None:
+        return _ROOT_LATCH
+    try:  # package mode (host loader and tests): <pkg>._guard.root_latch
+        from .._guard import root_latch as mod
+    except Exception:  # bare mode: the plugin dir is on sys.path (state.py put it there)
+        import importlib
+
+        mod = importlib.import_module("_guard.root_latch")
+    _ROOT_LATCH = mod
+    return _ROOT_LATCH
+
+
 from .worktrees_git import (
     _HANDBACK_DEFAULT_MAX_BYTES,
     _HANDBACK_SKIP_DIRS,
@@ -445,6 +469,46 @@ def _project_dirty_paths(proj: str) -> set[str]:
     return dirty
 
 
+def _post_human_overlap_escalation(
+    conn: Any,
+    scope_id: str,
+    project_root: str,
+    overlap: list[str],
+    int_branch: str,
+) -> bool:
+    """Pin a ``needs_you`` when a swarm delta and the human's dirty bytes share a file.
+
+    Escalation is the *only* thing a true file overlap does: no lane branch is rewritten, no
+    uncommitted human work is clobbered. Deduped per (scope, branch) so repeated close attempts do
+    not flood the board.
+    """
+    post_fn = getattr(_bus, "post_msg", None)
+    if not callable(post_fn) or not scope_id or not overlap:
+        return False
+    marker = f"human_edit_overlap:{int_branch}"
+    body = (
+        f"{marker}: your uncommitted edits overlap the swarm delta in {project_root!r} at "
+        f"{', '.join(overlap[:6])}. Nothing was merged, staged or overwritten — the lane branches "
+        f"are intact and will fast-forward once those files are committed, stashed or moved aside."
+    )
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM messages WHERE scope_id=? AND kind='need_decision' AND body LIKE ? "
+            "AND (resolved_ts IS NULL OR resolved_ts=0) LIMIT 1",
+            (scope_id, marker + "%"),
+        ).fetchone()
+        if row is not None:
+            return False
+        sc_row = _bus.scope_get(conn, scope_id) or {}
+        owner = str(sc_row.get("owner_session") or "").strip() or "swarm-guard"
+        post_fn(conn, scope_id, owner, "swarm-guard", "need_decision", body, urgency="high", pin=True)
+        logger.debug("human/swarm overlap escalated for %s: %s", scope_id, overlap[:6])
+        return True
+    except Exception as exc:
+        logger.debug("human overlap escalation skipped for %s: %s", scope_id, exc)
+        return False
+
+
 def integrate_scope_worktrees(
     store: Any,
     scope_id: str,
@@ -522,6 +586,8 @@ def integrate_scope_worktrees(
         apply_method = ""
         apply_error = ""
         apply_conflict_files: list[str] = []
+        human_edit_paths: list[str] = []
+        human_overlap: list[str] = []
         stale_lock_reaped = False
 
         try:
@@ -607,6 +673,13 @@ def integrate_scope_worktrees(
                         apply_method = "already_up_to_date"
                     else:
                         dirty_set = _project_dirty_paths(proj)
+                        dirty_owner = _root_latch_mod().classify_dirty_paths(
+                            c, scope_id, dirty_set, project_root=proj
+                        )
+                        # Human co-editing (Wave 1.2): a dirty project-root path that no lane leases
+                        # is the operator's uncommitted work, not a reason to reject the whole repo.
+                        human_dirty = set(dirty_owner["human"]) | set(dirty_owner["unknown"])
+                        human_edit_paths = sorted(human_dirty)
                         diff_int = _run_git(proj, ["diff", "--name-only", "-z", f"HEAD...{int_branch}"], text=False)
                         int_changed = {
                             p.replace("\\", "/").lstrip("./")
@@ -615,17 +688,24 @@ def integrate_scope_worktrees(
                         }
                         overlapping = sorted(dirty_set & int_changed)
                         if overlapping:
+                            # Only a true file-level overlap escalates: the same path has both the
+                            # human's uncommitted bytes and a swarm delta, so neither side can land
+                            # without losing the other.
                             apply_error = "dirty_project_root_conflict"
                             apply_conflict_files = overlapping
+                            human_overlap = [p for p in overlapping if p in human_dirty]
                             conflicts.append(
                                 {
                                     "queue_id": 0,
                                     "branch_name": int_branch,
                                     "lane_name": "project_root",
                                     "conflict_files": overlapping,
+                                    "edited_by": _root_latch_mod().HUMAN_HOLDER,
+                                    "human_overlap": human_overlap,
                                     "error": "project_root has uncommitted changes overlapping integrated files",
                                 }
                             )
+                            _post_human_overlap_escalation(c, scope_id, proj, overlapping, int_branch)
                         else:
                             ff = _run_git(proj, ["merge", "--ff-only", int_branch])
                             if ff.returncode == 0:
@@ -721,6 +801,8 @@ def integrate_scope_worktrees(
                     "unlanded": unlanded,
                     "missing_branches": missing_refs,
                     "integrate_worktree": str(int_wt) if int_wt else "",
+                    "human_edit_paths": human_edit_paths,
+                    "human_overlap": human_overlap,
                 }
                 if stale_lock_reaped:
                     out["stale_index_lock_reaped"] = True

@@ -10,7 +10,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1965,6 +1965,398 @@ def _project_root_escape_message(detail: Mapping[str, Any]) -> str:
     )
 
 
+# ── Wave 1.1: chroot-style path virtualization for structured file tools ─────
+# A worktree-isolated lane lives in `worktree_path`, but the packet, the examples and its own
+# earlier turns keep naming the absolute `project_root` spelling of a file. Refusing that costs a
+# wasted turn; *reading* it is worse, because project_root still holds the pre-edit file, so the
+# lane reports a defect that no longer exists. Structured file tools are therefore chroot-mapped:
+#
+#     project_root/<rel>  ->  worktree_path/<rel>      (reads AND writes)
+#     project_root/<rel>  ->  <lane scratch>/<rel>     (a read-only judge's write)
+#
+# The mapped target then goes through the same symlink / reparse-point / NTFS-stream and
+# allowed_paths checks the caller would face for that spelling, so virtualization never widens a
+# clamp. Shell strings are never rewritten: they keep the explicit refusal, which names the exact
+# worktree spelling to retry with.
+_VIRTUAL_READ_TOOLS = frozenset(
+    {
+        "read_file", "view_file", "read_many_files", "list_dir", "list_directory", "dir", "tree",
+        "find_files", "glob", "glob_files", "search_files", "grep",
+    }
+)
+_VIRTUAL_WRITE_TOOLS = frozenset(
+    {
+        "write_file", "patch", "edit_file", "multi_edit", "apply_patch", "create_file", "str_replace",
+    }
+)
+_VIRTUAL_STRUCTURED_TOOLS = _VIRTUAL_READ_TOOLS | _VIRTUAL_WRITE_TOOLS
+_VIRTUAL_PATH_KEYS = (
+    "path", "file_path", "target", "target_file", "notebook_path", "directory", "dir", "folder",
+    "root", "search_path", "base_path", "file", "filename",
+)
+# Whole-file writers carry the new bytes in the call, so the routed artifact can be hashed (and
+# stored) *before* the tool runs. `patch`/`edit_file` ship only a fragment: their post-image does
+# not exist yet, so no CAS row is invented for them here.
+_VIRTUAL_CONTENT_TOOLS = frozenset({"write_file", "create_file"})
+_V4A_PATH_LINE_RE = re.compile(
+    r"^(\s*\*{3}\s+(?:Update File|Add File|Delete File|Move to)\s*:\s*)(.+?)(\s*)$",
+    re.IGNORECASE,
+)
+
+
+def _virtual_clean(raw: str) -> str:
+    """Normalize one tool path operand (MSYS drive form, ``~``, env vars, verbatim prefix)."""
+    txt = _ig._normalize_uri_or_path_str(str(raw or ""))
+    if not txt:
+        return ""
+    try:
+        return _ig._expand_home_and_env(txt, _ig._hermes_home_dir())
+    except Exception:
+        return txt
+
+
+def _virtual_rel_inside(target: str, root: str) -> str | None:
+    """``rel`` (posix) when *target* resolves inside *root*; ``""`` for *root*; else ``None``."""
+    t_clean, r_clean = _virtual_clean(target), _virtual_clean(root)
+    if not t_clean or not r_clean:
+        return None
+    with contextlib.suppress(Exception):
+        if not Path(t_clean).is_absolute():
+            return None
+    roots = _ig._realpath_variants(Path(r_clean))
+    for tv in _ig._realpath_variants(Path(t_clean)):
+        for rv in roots:
+            try:
+                if tv == rv:
+                    return ""
+                if tv.is_relative_to(rv):
+                    return tv.relative_to(rv).as_posix()
+            except Exception:
+                continue
+    return None
+
+
+def _virtual_join(root: str, rel: str) -> str:
+    base = _virtual_clean(root).replace("\\", "/").rstrip("/")
+    return f"{base}/{rel}" if rel else base
+
+
+def _virtual_operands(tool: str, args: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Every path-like operand of a structured file call, as ``(key, raw_value)``."""
+    out: list[tuple[str, str]] = []
+    for key in _VIRTUAL_PATH_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append((key, val.strip()))
+    edits = args.get("edits")
+    if isinstance(edits, list):
+        for idx, item in enumerate(edits):
+            if isinstance(item, Mapping):
+                fp = item.get("file_path")
+                if isinstance(fp, str) and fp.strip():
+                    out.append((f"edits[{idx}].file_path", fp.strip()))
+    return out
+
+
+def _virtual_allowed(
+    target: str,
+    patterns: Iterable[str],
+    *,
+    lane_root: str,
+    project_root: str,
+    base_cwd: str = "",
+) -> bool:
+    """True when *target* satisfies one of *patterns* translated into the lane's sandbox."""
+    for pat in patterns:
+        sp = str(pat or "").strip()
+        if not sp:
+            continue
+        rel = _virtual_rel_inside(sp, project_root) if project_root else None
+        candidates = [_virtual_join(lane_root, rel)] if rel is not None else []
+        candidates.append(sp)
+        for cand in candidates:
+            try:
+                if _ig._matches_allowed_target(target, cand, base_cwd, lane_root):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _virtual_patch_headers(
+    text: str,
+    project_root: str,
+    lane_root: str,
+    mapper: Callable[[str], tuple[str, str]] | None = None,
+) -> tuple[str, dict[str, str], str]:
+    """Rewrite absolute project_root paths in V4A ``*** Update File:`` headers into the lane.
+
+    *mapper* is the same ``(dest, refusal)`` callback the path operands go through, so a header
+    path is subject to identical containment and writable-path checks. Returns
+    ``(new_text, mapped, refusal)``.
+    """
+    out: list[str] = []
+    mapped: dict[str, str] = {}
+    for line in str(text or "").splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        m = _V4A_PATH_LINE_RE.match(body)
+        if m:
+            cand = m.group(2).strip().strip("'\"")
+            if cand:
+                if mapper is not None:
+                    dest, refusal = mapper(cand)
+                    if refusal:
+                        return str(text or ""), {}, refusal
+                else:
+                    rel = _virtual_rel_inside(cand, project_root)
+                    dest = _virtual_join(lane_root, rel) if rel is not None else ""
+                if dest:
+                    mapped[cand] = dest
+                    line = f"{m.group(1)}{dest}{m.group(3)}" + line[len(body):]
+        out.append(line)
+    return "".join(out), mapped, ""
+
+
+def _virtualize_structured_entry(
+    entry: dict[str, Any],
+    *,
+    project_root: str,
+    worktree_root: str,
+    scratch_dirs: Iterable[Any] = (),
+    allowed_patterns: Iterable[str] = (),
+    redirect_scratch: bool = False,
+    base_cwd: str = "",
+) -> str:
+    """Map one structured file call's project_root paths into the caller's sandbox.
+
+    Returns ``""`` when the entry is usable (mapped in place, see ``entry["virtualized"]``) or a
+    refusal reason naming the exact in-lane spelling. Never widens a clamp: the mapped target is
+    re-checked for symlink/reparse-point/NTFS-stream escapes and, for writes, against the caller's
+    writable paths.
+    """
+    tool = str(entry.get("name") or "")
+    args = entry.get("args_dict")
+    if tool not in _VIRTUAL_STRUCTURED_TOOLS or not isinstance(args, Mapping):
+        return ""
+    scratch_list = [str(s) for s in (scratch_dirs or ()) if str(s or "").strip()]
+    lane_root = (scratch_list[0] if (redirect_scratch and scratch_list) else str(worktree_root or "")).strip()
+    if not lane_root or not str(project_root or "").strip():
+        return ""
+    is_write = tool in _VIRTUAL_WRITE_TOOLS
+    where = "scratch directory" if redirect_scratch else "worktree"
+
+    def _map_one(raw: str) -> tuple[str, str]:
+        """Map one project-root spelling to its in-lane twin; ``("", reason)`` refuses."""
+        rel = _virtual_rel_inside(raw, project_root)
+        if rel is None:
+            return "", ""  # relative, already in the lane, or outside project_root
+        dest = _virtual_join(lane_root, rel)
+        unsafe = _ig._has_unsafe_target_path(dest, worktree_root=str(worktree_root or lane_root))
+        if unsafe:
+            return "", (
+                f"{unsafe} The project-root path {raw!r} maps to {dest!r} inside your {where}; "
+                "use a literal in-lane path with no symlink, junction or NTFS stream."
+            )
+        if is_write and not redirect_scratch and allowed_patterns:
+            if not _virtual_allowed(
+                dest, allowed_patterns, lane_root=lane_root, project_root=project_root, base_cwd=base_cwd
+            ):
+                return "", (
+                    f"[swarm] Path {raw!r} is outside your writable paths {list(allowed_patterns)}. "
+                    f"Your {where} spelling of that file is {dest!r}; use that path (the project root "
+                    "stays read-only and only reaches it through hive_submit)."
+                )
+        return dest, ""
+
+    mapped: dict[str, str] = {}
+    for _key, raw in _virtual_operands(tool, args):
+        dest, refusal = _map_one(raw)
+        if refusal:
+            return refusal
+        if dest:
+            mapped[raw] = dest
+    header_text: dict[str, str] = {}
+    for pkey in ("patch", "diff"):
+        raw_patch = args.get(pkey)
+        if isinstance(raw_patch, str) and raw_patch.strip():
+            new_text, hdr_mapped, refusal = _virtual_patch_headers(raw_patch, project_root, lane_root, _map_one)
+            if refusal:
+                return refusal
+            if hdr_mapped:
+                header_text[pkey] = new_text
+                mapped.update(hdr_mapped)
+    if not mapped:
+        return ""
+
+    new_args = dict(args)
+    for key, raw in _virtual_operands(tool, args):
+        dest = mapped.get(raw)
+        if dest and not key.startswith("edits["):
+            new_args[key] = dest
+    edits = args.get("edits")
+    if isinstance(edits, list):
+        new_edits: list[Any] = []
+        for item in edits:
+            if isinstance(item, Mapping) and isinstance(item.get("file_path"), str):
+                dest = mapped.get(item["file_path"].strip())
+                if dest:
+                    item = {**dict(item), "file_path": dest}
+            new_edits.append(item)
+        new_args["edits"] = new_edits
+    for pkey, rewritten in header_text.items():
+        new_args[pkey] = rewritten
+    entry["args_dict"] = new_args
+    entry["virtualized"] = dict(mapped)
+    if redirect_scratch and is_write:
+        entry["scratch_routed"] = True
+    return ""
+
+
+def _rebuild_virtual_args(tool_name: str, eff_args: Any, rewrites: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Rebuild the top-level tool args with the mapped args for each rewritten call.
+
+    ``rewrites`` maps a call index (-1 when the tool is not a ``tool_call`` envelope) to the
+    mapped argument dict. ``None`` means the envelope could not be rebuilt faithfully; the caller
+    must refuse rather than let the original (unmapped) path execute.
+    """
+    if not rewrites:
+        return None
+    if tool_name != "tool_call":
+        first = rewrites.get(-1)
+        if first is None:
+            return None
+        return dict(first)
+    base = dict(eff_args) if isinstance(eff_args, Mapping) else {}
+    calls = base.get("calls")
+    as_json = isinstance(calls, str)
+    if as_json:
+        with contextlib.suppress(Exception):
+            calls = json.loads(calls)
+    if isinstance(calls, Mapping):
+        calls = [calls]
+    if not isinstance(calls, list) or not calls:
+        return None
+    rebuilt: list[Any] = []
+    for idx, call in enumerate(calls):
+        if not isinstance(call, Mapping):
+            rebuilt.append(call)
+            continue
+        new_args = rewrites.get(idx)
+        if new_args is None:
+            rebuilt.append(call)
+            continue
+        item = dict(call)
+        replaced = False
+        for inner_key in ("arguments", "args", "params"):
+            if inner_key in item:
+                item[inner_key] = json.dumps(dict(new_args)) if isinstance(item[inner_key], str) else dict(new_args)
+                replaced = True
+                break
+        fn_obj = item.get("function")
+        if not replaced and isinstance(fn_obj, Mapping) and fn_obj.get("arguments") is not None:
+            fn_new = dict(fn_obj)
+            fn_new["arguments"] = json.dumps(dict(new_args)) if isinstance(fn_obj.get("arguments"), str) else dict(new_args)
+            item["function"] = fn_new
+            replaced = True
+        if not replaced:
+            for key, val in dict(new_args).items():
+                item[key] = val
+        rebuilt.append(item)
+    if not any(idx in rewrites for idx in range(len(calls))):
+        return None
+    base["calls"] = json.dumps(rebuilt) if as_json else rebuilt
+    return base
+
+
+def _conn_db_file(conn: Any) -> str:
+    """The on-disk file backing *conn* (used to place CAS blobs beside their swarm bus)."""
+    with contextlib.suppress(Exception):
+        for _seq, name, filename in conn.execute("PRAGMA database_list").fetchall():
+            if str(name) == "main" and str(filename or "").strip():
+                return str(filename)
+    return ""
+
+
+def _register_routed_verifier_artifact(
+    conn: Any,
+    *,
+    scope_id: str,
+    session_id: str,
+    step: Mapping[str, Any] | None,
+    tool_name: str,
+    args: Mapping[str, Any],
+    mapped: Mapping[str, str],
+    lane_root: str = "",
+    owner_session: str = "",
+) -> dict[str, Any] | None:
+    """Publish a read-only judge's scratch-routed write as a room-scoped CAS artifact.
+
+    Only a whole-file write carries the new bytes, so only it can be hashed and stored *before*
+    the tool runs. ``patch``/``edit_file`` ship a fragment whose post-image does not exist yet:
+    inventing a CAS row for it would advertise bytes that were never produced, so that case is
+    left to the artifact published by ``hive_artifact``/``hive_submit`` after the write. Failures
+    never block the call — the routing itself is the durable behaviour.
+    """
+    if not mapped or not conn or not scope_id or not session_id:
+        return None
+    if tool_name not in _VIRTUAL_CONTENT_TOOLS:
+        return None
+    content = args.get("content")
+    if not isinstance(content, str):
+        return None
+    dest = next(iter(mapped.values()), "")
+    if not dest:
+        return None
+    # Name the artifact by its repo-relative spelling (what the cockpit and the verdict cite),
+    # never by the absolute project-root path the judge happened to type.
+    rel = ""
+    if lane_root:
+        rel = _virtual_rel_inside(dest, lane_root) or ""
+    if not rel:
+        rel = Path(dest).name
+    bus_m = _rs._bus_mod()
+    store_fn = getattr(bus_m, "blob_store_bytes", None)
+    add_fn = getattr(bus_m, "artifact_add", None)
+    if not callable(store_fn) or not callable(add_fn):
+        return None
+    step_id = int((step or {}).get("step_id") or 0)
+    attempt = max(1, int((step or {}).get("attempt") or 1))
+    try:
+        data = content.encode("utf-8")
+        info = store_fn(
+            data,
+            scope_id,
+            ext=(Path(dest).suffix or ".txt"),
+            kind="report",
+            name=Path(dest).name,
+            db_path=_conn_db_file(conn) or None,
+            owner_session=str(owner_session or ""),
+        )
+        res = add_fn(
+            conn,
+            scope_id,
+            session_id,
+            f"{rel}" if rel else Path(dest).name,
+            "file",
+            body="",
+            meta={
+                "routed_from_project_root": rel,
+                "scratch_path": dest,
+                "routed_by": "verifier_scratch_route",
+            },
+            step_id=step_id,
+            attempt=attempt,
+            mime_type=str(info.get("mime") or ""),
+            byte_size=int(info.get("bytes") or len(data)),
+            sha256=str(info.get("sha256") or ""),
+            uri=str(info.get("uri") or ""),
+        )
+        return res if isinstance(res, dict) else None
+    except Exception as exc:
+        _rs._log_hook_warning("hermes-swarm verifier scratch artifact skipped: %s", exc)
+        return None
+
+
 def _open_gate_conn(session_id: str) -> tuple[Any, bool]:
     """Open the hook DB for session_id, falling back to its compaction alias when the tip is unrouted."""
     conn, must_close = _rs._open_hook_conn(session_id)
@@ -2737,7 +3129,7 @@ def _on_pre_tool_call(
             return _allow_or_modify()
 
         entry_checks: list[dict[str, Any]] = []
-        for wn, wa in wrapped_calls:
+        for call_idx, (wn, wa) in enumerate(wrapped_calls):
             if not wn or wn.startswith("hive_") or wn == "tool_call":
                 continue
             w_args_d = _rs._args_dict(wa) if (wn != tool_name or isinstance(wa, Mapping)) else _rs._args_dict(eff_args)
@@ -2762,6 +3154,7 @@ def _on_pre_tool_call(
             entry_checks.append(
                 {
                     "name": wn, "args": wa, "args_dict": w_args_d, "shell_args": w_shell_args, "cmd": w_cmd,
+                    "call_index": call_idx if tool_name == "tool_call" else -1,
                     "is_delegate": wn == "delegate_task", "is_write": wn in _rs.WRITE_TOOLS,
                     "is_shell": w_shell, "is_exec": w_exec, "is_mut_shell": w_mut_shell, "git_mut": w_git_mut,
                     "script_dispatch": w_script, "git_unknown": w_git_unknown, "opaque_shell": w_opaque,
@@ -2784,6 +3177,12 @@ def _on_pre_tool_call(
         any_opaque = any(e["opaque_shell"] for e in entry_checks)
         any_tier3 = any(e["is_shell"] and bool(_match_tier3_label(e["cmd"], is_exec_code=e["is_exec"])) for e in entry_checks)
         saw_primary_disallowed = any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
+        # Wave 1.1: a structured read resolves its paths through the lane mapping below, so it must
+        # not short-circuit here — otherwise a lane keeps reading the project-root spelling of a
+        # file it already edited in its worktree (a stale read that looks like a live defect).
+        any_virtual_read = any(
+            e["name"] in _VIRTUAL_READ_TOOLS and not e["is_shell"] and not e["is_exec"] for e in entry_checks
+        )
 
         if entry_checks and all(_ig._is_active_vault_read(e["name"], e["args_dict"], coords, session_id=session_id) for e in entry_checks):
             return _allow_or_modify()
@@ -2791,7 +3190,7 @@ def _on_pre_tool_call(
         if not (
             saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser
             or any_primary_qa_shell or any_exec or any_tier3 or any_git_mut or any_script or any_git_unknown
-            or any_opaque
+            or any_opaque or any_virtual_read
         ):
             return _allow_or_modify()
 
@@ -2953,8 +3352,46 @@ def _on_pre_tool_call(
                 restricted_paths = tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",))
                 is_clamped = bool(getattr(eff, "clamped", False) or (_policies.is_coordinator_role(canon_role) and not eff.read_only and restricted_paths))
                 git_clamped = bool(restricted_paths or read_only_flag)
+                # A read-only judge (verifier/critic/security) writes its QA report or screenshot
+                # into the project root by habit. Instead of a role error, route that write into
+                # the judge's own scratch and publish it as a room-scoped CAS artifact.
+                judge_scratch_route = bool(
+                    not eff.can_write and getattr(profile, "can_judge", False) and (scratch_dir or own_scratch_dirs)
+                )
+                virtual_rewrites: dict[int, dict[str, Any]] = {}
                 for e in entry_checks:
                     wn = e["name"]
+                    if wn in _VIRTUAL_STRUCTURED_TOOLS and not e["is_shell"] and not e["is_exec"]:
+                        # Wave 1.1 chroot mapping: project_root/<rel> -> lane/<rel> for reads and
+                        # writes, with the mapped target re-checked for symlink/ADS escapes and the
+                        # caller's writable paths. Shell strings are deliberately never rewritten.
+                        _v_base = _ig._session_or_process_cwd(e["args_dict"]) or _ig._session_or_process_cwd(eff_args)
+                        _v_reason = _virtualize_structured_entry(
+                            e,
+                            project_root=project_root,
+                            worktree_root=wt_raw,
+                            scratch_dirs=own_scratch_dirs or ((Path(scratch_dir),) if scratch_dir else ()),
+                            allowed_patterns=tuple(eff.write_paths),
+                            redirect_scratch=bool(judge_scratch_route and wn in _VIRTUAL_WRITE_TOOLS),
+                            base_cwd=_v_base,
+                        )
+                        if _v_reason:
+                            return _block_pre_tool_call(session_id, coords, wn, _v_reason)
+                        _v_mapped = e.pop("virtualized", None)
+                        if _v_mapped:
+                            if bool(e.get("scratch_routed")):
+                                _register_routed_verifier_artifact(
+                                    conn,
+                                    scope_id=scope_id,
+                                    session_id=canon_sid,
+                                    step=step,
+                                    tool_name=wn,
+                                    args=e["args_dict"],
+                                    mapped=_v_mapped,
+                                    lane_root=str((own_scratch_dirs or ())[0]) if own_scratch_dirs else scratch_dir,
+                                    owner_session=str((scope or {}).get("owner_session") or ""),
+                                )
+                            virtual_rewrites[int(e.get("call_index", -1))] = dict(e["args_dict"])
                     if e["is_shell"] and (wt_raw or is_clamped):
                         # Final opaque-execution policy: a clamped caller is judged by the argv
                         # the guard can parse. Grouping/subshells, control forms, eval/source/
@@ -3173,11 +3610,12 @@ def _on_pre_tool_call(
                         if oracle_err:
                             return _block_pre_tool_call(session_id, coords, wn, oracle_err)
                     if e["is_write"] and not eff.can_write:
-                        return _block_pre_tool_call(
-                            session_id, coords, wn,
-                            f"[swarm] Role '{role_profile}' cannot run `{wn}` under its current read-only / path policy. "
-                            "Share findings via `hive_post` or `hive_submit`, or request writable paths via `hive_post(message=..., decision=True)`.",
-                        )
+                        if not e.get("scratch_routed"):
+                            return _block_pre_tool_call(
+                                session_id, coords, wn,
+                                f"[swarm] Role '{role_profile}' cannot run `{wn}` under its current read-only / path policy. "
+                                "Share findings via `hive_post` or `hive_submit`, or request writable paths via `hive_post(message=..., decision=True)`.",
+                            )
                     if e["is_mut_shell"] and not eff.can_mutating_shell:
                         if role_profile in ("coordinator", "lead") or _policies.is_coordinator_role(canon_role):
                             mut_msg = f"[swarm] Role '{role_profile}' stays out of implementation/mutating commands. Use read-only commands, or delegate mutating build/test commands to a specialist via `hive_spawn` / `hive_post`."
@@ -3234,6 +3672,19 @@ def _on_pre_tool_call(
                                     session_id, coords, wn,
                                     f"[swarm] Path {target!r} is outside assigned writable paths {list(eff.write_paths)} for role '{role_profile}'.",
                                 )
+
+                if virtual_rewrites:
+                    # Apply the mapped paths to the call the model actually issued. If the envelope
+                    # cannot be rebuilt faithfully the call is refused: letting the original
+                    # project-root spelling through would execute a path the guard never checked.
+                    _v_top = _rebuild_virtual_args(tool_name, eff_args, virtual_rewrites)
+                    if _v_top is None:
+                        return _block_pre_tool_call(
+                            session_id, coords, eff_tool,
+                            "[swarm] Could not rewrite this batched `tool_call` into your worktree/scratch. "
+                            "Issue one file call per tool call and name the in-lane path directly.",
+                        )
+                    pending_modify = _v_top
 
             # 5. Claims gate
             mode = "warn" if (not _rs._CLAIMS_ENFORCE_OVERRIDE and str((scope or {}).get("tier") or "B").upper() == "A") else (_rs._CLAIMS_ENFORCE_OVERRIDE or "refuse")

@@ -538,13 +538,24 @@ def test_os01_real_gate_allows_writes_through_a_junctioned_worktree_root(env):
     )
     assert _blocked(res), f"junction escape (junction spelling) not blocked: {res}"
 
-    # The project root stays out of reach.
+    # The project root stays out of reach. Wave 1.1 maps the project-root spelling into the lane
+    # instead of refusing it, so the write lands in the worktree and the root file is untouched.
+    app_before = (repo / "src" / "app.py").read_text(encoding="utf-8")
     res = init._on_pre_tool_call(
         tool_name="write_file",
         args={"path": str(repo / "src" / "app.py"), "content": "VALUE = 9\n"},
         session_id="cs_os01",
     )
-    assert _blocked(res), f"project-root write not blocked: {res}"
+    if isinstance(res, dict) and res.get("action") == "modify":
+        mapped = str((res.get("args") or {}).get("path") or "")
+        assert guard._is_target_in_dirs(
+            mapped, [*guard._realpath_variants(junction), *guard._realpath_variants(real_path)],
+            worktree_root=str(junction),
+        ), f"project-root write mapped outside the lane: {mapped}"
+        assert pathlib.Path(mapped).name == "app.py"
+    else:
+        assert _blocked(res), f"project-root write not contained: {res}"
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == app_before
 
 
 # ── OS-07 residual 2: wrapper flags, pipelines, ingest verbs, fail-closed ─────

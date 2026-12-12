@@ -56,6 +56,7 @@ from .work_packet import (
     _prebind_member_claims,
     _release_prebound_claims,
     _reopen_closing_scope,
+    _sanitized_repo_text,
     _step_fetch,
     _update_step_packet,
     compile_work_packet,
@@ -353,6 +354,24 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 pkt_updates["base_sha"] = str(wt_res["base_sha"])
                 packet["base_sha"] = str(wt_res["base_sha"])
 
+    # Wave 1.1: a worktree-isolated child works *in* its worktree and is told so through the
+    # environment, so relative paths, workspace discovery and `$SWARM_WORKSPACE_ROOT` all agree
+    # with the containment rule the guard enforces.
+    child_env: dict[str, str] = {}
+    if wt_path_sp:
+        if str(packet.get("cwd") or "").strip() != wt_path_sp:
+            pkt_updates["cwd"] = wt_path_sp
+            packet["cwd"] = wt_path_sp
+        if str(packet.get("workspace_root") or "").strip() != wt_path_sp:
+            pkt_updates["workspace_root"] = wt_path_sp
+            packet["workspace_root"] = wt_path_sp
+        child_env["SWARM_WORKSPACE_ROOT"] = wt_path_sp
+    if scratch_dir:
+        child_env["SWARM_LANE_SCRATCH"] = scratch_dir
+    if child_env and packet.get("env") != child_env:
+        pkt_updates["env"] = dict(child_env)
+        packet["env"] = dict(child_env)
+
     def _rollback_worktree() -> None:
         if not (wt_provisioned_here and wt_path_sp):
             return
@@ -484,6 +503,9 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
     work_packet = compile_work_packet(conn, scope_id, step)
     goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
+    # Wave 1.1: the launch goal is the assignment the child reads first — it must not teach an
+    # absolute project_root spelling the lane is not allowed to write.
+    goal_text = _sanitized_repo_text(goal_text, str(packet.get("project_root") or wt_proj_sp or ""))
     tag_prefix = f"[{scope_id}#{step_id}]"
     tagged_goal = goal_text if goal_text.startswith(tag_prefix) else f"{tag_prefix} {goal_text}"
     next_attempt = max(1, int(step.get("attempt") or 1))
@@ -504,6 +526,11 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         "attempt": next_attempt,
         "read_only": not eff.can_write,
         **({"workstream": workstream} if workstream else {}),
+        # Wave 1.1: the child's working directory defaults to its worktree and the workspace root
+        # is exported, so a relative path means the same thing to the lane, the guard and the
+        # packet. A launcher that cannot honour these still gets them through the metadata below.
+        **({"cwd": wt_path_sp} if wt_path_sp else {}),
+        **({"env": dict(child_env)} if child_env else {}),
     }
 
     if ctx is None:
@@ -869,6 +896,10 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "role_profile": profile.name,
                 "lane_key": lane_key,
                 "attempt": next_attempt,
+                # Wave 1.1: a launcher that forwards metadata can honour the lane's worktree
+                # as cwd and export these variables into the child's environment.
+                **({"cwd": wt_path_sp, "workspace_root": wt_path_sp} if wt_path_sp else {}),
+                **({"env": dict(child_env)} if child_env else {}),
             },
         )
 

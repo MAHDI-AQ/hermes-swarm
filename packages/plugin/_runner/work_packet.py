@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -349,6 +350,43 @@ def _hermes_home_root() -> str:
     return str(_path_utils.hermes_home())
 
 
+# ── Wave 1.1: packet path sanitization ───────────────────────────────────────
+# A worktree-isolated lane must never be taught the absolute project_root spelling of a file it
+# is not allowed to write. The prompt, the objective copied from the scope vision and the
+# allowed_paths list are therefore rewritten to repo-relative ``./<rel>`` form, so the model
+# names a path its own sandbox can resolve instead of one the guard has to refuse.
+_REPO_ROOT_MIN_SEGMENTS = 2
+_REPO_ROOT_END_RE = r"(?=[/\\]|[\s'\"`,;:)\]}]|$)"
+
+
+def _sanitized_repo_text(text: str, project_root: str) -> str:
+    """Replace literal *project_root* prefixes in *text* with repo-relative ``./<rel>`` spellings."""
+    src = str(text or "")
+    root = str(project_root or "").strip()
+    if not src or not root:
+        return src
+    cleaned = root.replace("\\", "/").rstrip("/")
+    # A bare drive ("C:") or a single-component root ("/repo") would match unrelated text.
+    if len([seg for seg in cleaned.split("/") if seg]) < _REPO_ROOT_MIN_SEGMENTS:
+        return src
+    variants = {cleaned, root.rstrip("\\/"), cleaned.replace("/", "\\")}
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    out = src
+    for variant in sorted((v for v in variants if v), key=len, reverse=True):
+        with contextlib.suppress(Exception):
+            out = re.sub(re.escape(variant) + _REPO_ROOT_END_RE, ".", out, flags=flags)
+    return out
+
+
+def _sanitized_repo_paths(paths: Any, project_root: str) -> list[Any]:
+    """Sanitize each entry of an allowed/review path list (non-strings pass through)."""
+    if not paths:
+        return []
+    return [
+        _sanitized_repo_text(p, project_root) if isinstance(p, str) else p for p in paths
+    ]
+
+
 def _lane_scratch_dir(
     scope_id: str,
     lane_key: str,
@@ -541,6 +579,18 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     constraints = str(vision.get("constraints") or "").strip()
     acceptance = str(vision.get("acceptance") or "").strip()
     objective = str(packet.get("objective") or packet.get("brief") or step_dict.get("name") or "").strip()
+    # Wave 1.1: the lane is never taught an absolute project_root spelling it may not write.
+    # goal/assignment/constraints/acceptance and every path list are rewritten repo-relative.
+    project_root_pkt = (
+        str(packet.get("project_root") or "").strip()
+        or str((_json_loads(scope.get("loop_spec_json"), {}) or {}).get("project_root") or "").strip()
+        or str(packet.get("cwd") or "").strip()
+    )
+    if project_root_pkt:
+        goal = _sanitized_repo_text(goal, project_root_pkt)
+        constraints = _sanitized_repo_text(constraints, project_root_pkt)
+        acceptance = _sanitized_repo_text(acceptance, project_root_pkt)
+        objective = _sanitized_repo_text(objective, project_root_pkt)
     part_owner = _partition_owner_for_conn(conn, scope, scope_id)
     cur_db_file = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or scope_id))
     scratch_dir = str(
@@ -554,13 +604,15 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         read_only=packet.get("read_only"),
     )
     if eff.can_write:
-        allowed_paths = list(eff.write_paths) or ["(workspace files)"]
-        review_paths: list[Any] = list(packet.get("review_paths") or [])
+        allowed_paths = _sanitized_repo_paths(list(eff.write_paths), project_root_pkt) or ["(workspace files)"]
+        review_paths: list[Any] = _sanitized_repo_paths(list(packet.get("review_paths") or []), project_root_pkt)
     else:
-        review_paths = list(packet.get("review_paths") or eff.review_paths)
+        review_paths = _sanitized_repo_paths(
+            list(packet.get("review_paths") or eff.review_paths), project_root_pkt
+        )
         allowed_paths = []
     is_blinded = bool(getattr(profile, "blinded_review", False) or profile.name == "breaker" or packet.get("is_blinded"))
-    out_of_scope = str(packet.get("out_of_scope") or "").strip()
+    out_of_scope = _sanitized_repo_text(str(packet.get("out_of_scope") or "").strip(), project_root_pkt)
     acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
     failure_delta = "" if is_blinded else str(packet.get("failure_delta") or packet.get("last_failure") or "").strip()
 
@@ -744,6 +796,14 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(f"Out of scope: {out_of_scope}")
     if acceptance_cmd:
         lines.append(f"Checks: {acceptance_cmd}")
+    # Wave 1.4: the checks that actually exist in this repo, from the scope's 200 ms preflight
+    # manifest (persisted at scope open). Bounded to 8 commands and read-only here — a packet
+    # compile never probes the host, so a verifier stops burning turns discovering that
+    # playwright or a browser binary is missing.
+    with contextlib.suppress(Exception):
+        oracle_lines = _bus.oracle_packet_lines(conn, scope_id)
+        if oracle_lines:
+            lines.append("\n".join(oracle_lines))
     if failure_delta:
         lines.append(f"Prior feedback:\n{failure_delta}")
     if context_ptrs:
@@ -790,15 +850,15 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     # v21.0.0 role-specific speed & ergonomics guidance
     wt_pkt = str(packet.get("worktree_path") or "").strip()
     if eff.can_write and wt_pkt:
-        proj_pkt = str(packet.get("project_root") or packet.get("cwd") or "").strip()
         map_note = (
-            f" Project-root paths under {proj_pkt} map to {wt_pkt}/<relative>."
-            if proj_pkt and proj_pkt != wt_pkt
+            " A project-root spelling of one of your files is mapped into the same relative path "
+            "inside that root, for reads as well as writes"
+            if project_root_pkt and str(project_root_pkt) != wt_pkt
             else ""
         )
         lines.append(
-            f"- Worktree writer: your writable root is {wt_pkt}.{map_note} "
-            "Never write to the project root; write the same relative path inside the worktree. "
+            f"- Worktree writer: your writable root is {wt_pkt} (exported as SWARM_WORKSPACE_ROOT).{map_note}. "
+            "Never write outside it; write the same relative path inside the worktree. "
             "hive_submit auto-commits & enqueues your worktree branch cleanly (no manual git commit ceremony required)."
         )
     if profile.name in ("verifier", "critic", "auditor"):

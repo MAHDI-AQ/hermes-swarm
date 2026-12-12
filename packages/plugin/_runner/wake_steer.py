@@ -932,3 +932,315 @@ def notify_owner_or_wake(
             injected = True if res_inj is None else bool(res_inj)
     signal_board_event()
     return {"ok": True, "woke": injected, "mode": "inject_message", "target": dest, "board_seq": bseq}
+
+
+# --------------------------------------------------------------------------- #
+# v25.1 Wave 1.3 -- event-driven claim wait dispatcher
+#
+# A worker whose paths are leased by another lane parks instead of burning turns.
+# The bus publishes ``claim.released`` / ``claim.expired`` on EVENT_HUB from a single
+# release choke point (``_bus.claims._log_claim_history``); this one process-wide
+# thread wakes on that event, acquires the lease for the waiter inside a single write
+# transaction, and wakes the parked teammate with the outcome.  With an empty queue
+# the thread blocks on the hub event with no timeout at all -- there is no idle
+# SQLite polling.  The bounded safety interval is a cross-process reconciliation for
+# a release performed by *another* process, not a poll loop.
+# --------------------------------------------------------------------------- #
+CLAIM_WAIT_EVENTS = frozenset({"claim.released", "claim.expired"})
+CLAIM_WAIT_SILENT_REASONS = frozenset({"scope_closed", "waiter_gone", "step_settled"})
+CLAIM_WAIT_SAFETY_S = 60.0
+CLAIM_WAIT_MIN_TICK_S = 0.05
+
+_CLAIM_WAIT_LOCK = threading.Lock()
+_CLAIM_WAIT_DISPATCHER: Any = None
+
+
+def _claim_wait_text(kind: str, rec: dict[str, Any], scope_id: str, holder_label: str) -> str:
+    items = [str(i) for i in (rec.get("items") or [rec.get("item") or ""]) if str(i or "").strip()]
+    joined = ", ".join(items) or "the requested path"
+    if kind == "fulfilled":
+        return (
+            f"Lease acquired: {joined} is now yours (the previous holder released it). "
+            "Re-read the files before editing; a peer may have changed them since you last ran."
+        )
+    return (
+        f"Claim wait timed out: {joined} is still leased by {holder_label or 'another lane'} "
+        f"in scope {scope_id}. Do not write those paths. Continue with the paths you hold, "
+        "or ask @coordinator to reassign the task."
+    )
+
+
+class ClaimWaitDispatcher:
+    """Single background thread that serves parked claim waiters on release events."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._event: threading.Event | None = None
+        # Always-present idle event so arm()/stop() can wake the loop even when the
+        # hub offers no typed subscription.
+        self._idle = threading.Event()
+        self._sub_id = ""
+        self._db_path = ""
+        self._armed: dict[str, float] = {}
+        self._stop = False
+        self.stats: dict[str, int] = {
+            "wakes": 0,
+            "drains": 0,
+            "ticks": 0,
+            "fulfilled": 0,
+            "expired": 0,
+            "wake_sent": 0,
+            "wake_failed": 0,
+        }
+
+    # -- lifecycle -------------------------------------------------------- #
+    def subscribe(self) -> None:
+        """Attach one typed sync subscription to EVENT_HUB (idempotent)."""
+        if self._sub_id:
+            return
+        hub = getattr(_bus, "EVENT_HUB", None)
+        sub_fn = getattr(hub, "subscribe_sync", None)
+        if not callable(sub_fn):
+            return
+        try:
+            self._sub_id, self._event = sub_fn(None, event_types=CLAIM_WAIT_EVENTS)
+        except TypeError:  # older hub without typed subscriptions
+            with contextlib.suppress(Exception):
+                self._sub_id, self._event = sub_fn(None)
+        except Exception:
+            self._sub_id, self._event = "", None
+
+    def arm(self, *, scope_id: str, db_path: str = "", deadline_ts: float = 0.0) -> None:
+        """Register an armed scope, start the thread, and wake it for an immediate pass."""
+        sid = str(scope_id or "").strip()
+        if not sid:
+            return
+        self.subscribe()
+        with self._lock:
+            self._stop = False
+            if db_path:
+                self._db_path = str(db_path)
+            prev = float(self._armed.get(sid) or 0.0)
+            new_dl = float(deadline_ts or 0.0)
+            if new_dl > 0.0 and prev > 0.0:
+                self._armed[sid] = min(prev, new_dl)
+            else:
+                self._armed[sid] = max(prev, new_dl)
+            thread = self._thread
+        self._ensure_thread(thread)
+        if self._event is not None:
+            self._event.set()
+        self._idle.set()
+
+    def _ensure_thread(self, current: threading.Thread | None) -> None:
+        if current is not None and current.is_alive():
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            th = threading.Thread(
+                target=self._loop, name="hermes-swarm-claim-wait", daemon=True
+            )
+            self._thread = th
+        th.start()
+
+    def stop(self, timeout: float = 0.5) -> None:
+        with self._lock:
+            self._stop = True
+            thread = self._thread
+        if self._event is not None:
+            self._event.set()
+        self._idle.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        hub = getattr(_bus, "EVENT_HUB", None)
+        unsub = getattr(hub, "unsubscribe_sync", None)
+        if self._sub_id and callable(unsub):
+            with contextlib.suppress(Exception):
+                unsub(self._sub_id)
+        with self._lock:
+            self._sub_id = ""
+            self._event = None
+            self._thread = None
+            self._armed.clear()
+
+    # -- loop ------------------------------------------------------------- #
+    def _next_timeout(self) -> float | None:
+        with self._lock:
+            if not self._armed:
+                return None
+            deadlines = [d for d in self._armed.values() if d > 0.0]
+        if not deadlines:
+            return CLAIM_WAIT_SAFETY_S
+        remaining = min(deadlines) - time.time()
+        return max(CLAIM_WAIT_MIN_TICK_S, min(remaining, CLAIM_WAIT_SAFETY_S))
+
+    def _loop(self) -> None:
+        while not self._stop and not _SHUTTING_DOWN:
+            ev = self._event or self._idle
+            ev.wait(self._next_timeout())
+            if self._stop or _SHUTTING_DOWN:
+                break
+            ev.clear()
+            if ev is not self._event and self._event is not None:
+                self._event.clear()
+            self._drain()
+        with self._lock:
+            self._thread = None
+
+    def _drain(self) -> None:
+        with self._lock:
+            scopes = list(self._armed)
+            db_path = self._db_path
+            self.stats["wakes"] += 1
+        if not scopes or not db_path:
+            return
+        conn: Any = None
+        close = False
+        try:
+            conn, close = _connect_for_scope(db_path)
+        except Exception as exc:
+            logger.debug("claim-wait dispatcher connect failed (%s): %s", db_path, exc)
+            return
+        try:
+            for scope_id in scopes:
+                self.stats["ticks"] += 1
+                jobs: list[tuple[str, dict[str, Any]]] = []
+                try:
+                    for rec in _bus.claim_wait_sweep(conn, scope_id) or []:
+                        jobs.append(("expired", dict(rec)))
+                except Exception as exc:
+                    logger.debug("claim-wait sweep failed (%s): %s", scope_id, exc)
+                try:
+                    res = _bus.claim_wait_fulfil(conn, scope_id) or {}
+                except Exception as exc:
+                    res = {}
+                    logger.debug("claim-wait fulfil failed (%s): %s", scope_id, exc)
+                for rec in res.get("fulfilled") or []:
+                    jobs.append(("fulfilled", dict(rec)))
+                for kind, rec in jobs:
+                    if kind == "expired" and str(rec.get("reason") or "") in CLAIM_WAIT_SILENT_REASONS:
+                        # Nothing left to tell the worker: its swarm/step/member is gone.
+                        continue
+                    self._wake_waiter(conn, scope_id, rec, kind)
+                remaining: list[dict[str, Any]] = []
+                with contextlib.suppress(Exception):
+                    remaining = list(_bus.claim_wait_list(conn, scope_id, state="waiting", limit=1000) or [])
+                with self._lock:
+                    if remaining:
+                        live_dl = [float(r.get("deadline_ts") or 0.0) for r in remaining]
+                        live_dl = [d for d in live_dl if d > 0.0]
+                        self._armed[scope_id] = min(live_dl) if live_dl else 0.0
+                    else:
+                        self._armed.pop(scope_id, None)
+            self.stats["drains"] += 1
+        finally:
+            if close and conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+
+    def _wake_waiter(self, conn: Any, scope_id: str, rec: dict[str, Any], kind: str) -> None:
+        waiter = str(rec.get("waiter_session") or "").strip()
+        if not waiter:
+            return
+        scope_row = {}
+        with contextlib.suppress(Exception):
+            scope_row = _bus.scope_get(conn, scope_id) or {}
+        root_id = str(scope_row.get("root_swarm_id") or scope_id)
+        holder_label = ""
+        holder = str(rec.get("holder_session") or "")
+        if holder:
+            with contextlib.suppress(Exception):
+                mrow = _bus.member_row(conn, scope_id, holder)
+                if mrow is not None:
+                    holder_label = f"@{mrow.get('role_name') or holder[-8:]}"
+        text = _claim_wait_text(kind, rec, scope_id, holder_label)
+        with self._lock:
+            self.stats["fulfilled" if kind == "fulfilled" else "expired"] += 1
+        try:
+            res = wake_teammate(
+                root_id,
+                scope_id,
+                waiter,
+                text,
+                conn=conn,
+                reason="claim_released" if kind == "fulfilled" else "claim_wait_timeout",
+                step_id=int(rec.get("step_id") or 0),
+                bypass_breaker=True,
+                reassign_step=False,
+            )
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+            logger.debug("claim-wait wake failed (%s / %s): %s", scope_id, waiter, exc)
+        ok = bool(isinstance(res, dict) and res.get("ok"))
+        with self._lock:
+            self.stats["wake_sent" if ok else "wake_failed"] += 1
+        if ok:
+            return
+        # A waiter that cannot be woken must not sit on a lease that blocks a live lane.
+        if kind == "fulfilled":
+            for item in rec.get("items") or []:
+                with contextlib.suppress(Exception):
+                    _bus.claim_release(conn, scope_id, str(item), waiter)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            th = self._thread
+            return {
+                "thread_alive": bool(th is not None and th.is_alive()),
+                "armed_scopes": sorted(self._armed),
+                "subscribed": bool(self._sub_id),
+                **dict(self.stats),
+            }
+
+
+def claim_wait_dispatcher() -> ClaimWaitDispatcher:
+    """Return the process-wide dispatcher, creating it once."""
+    global _CLAIM_WAIT_DISPATCHER
+    with _CLAIM_WAIT_LOCK:
+        if _CLAIM_WAIT_DISPATCHER is None:
+            _CLAIM_WAIT_DISPATCHER = ClaimWaitDispatcher()
+        return _CLAIM_WAIT_DISPATCHER
+
+
+def arm_claim_wait(
+    scope_id: str,
+    *,
+    db_path: str = "",
+    deadline_ts: float = 0.0,
+    items: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Arm the claim-wait dispatcher for one scope (called after a waiter is recorded)."""
+    try:
+        d = claim_wait_dispatcher()
+        d.arm(scope_id=scope_id, db_path=db_path, deadline_ts=deadline_ts)
+        return {"ok": True, "armed": str(scope_id), "items": list(items or [])}
+    except Exception as exc:
+        logger.debug("arm_claim_wait failed (%s): %s", scope_id, exc)
+        return {"ok": False, "error": str(exc)}
+
+
+def claim_wait_dispatcher_snapshot() -> dict[str, Any]:
+    """Return dispatcher liveness/counters (cockpit diagnostics and tests)."""
+    try:
+        return claim_wait_dispatcher().snapshot()
+    except Exception:
+        return {}
+
+
+def stop_claim_wait_dispatcher() -> None:
+    """Stop and unsubscribe the dispatcher (shutdown and tests)."""
+    global _CLAIM_WAIT_DISPATCHER
+    with _CLAIM_WAIT_LOCK:
+        d = _CLAIM_WAIT_DISPATCHER
+        _CLAIM_WAIT_DISPATCHER = None
+    if d is not None:
+        d.stop()
+
+
+def reset_claim_wait_dispatcher_for_tests() -> dict[str, Any]:
+    """Stop the dispatcher and drop all in-process state; returns the final counters."""
+    snap = claim_wait_dispatcher_snapshot()
+    stop_claim_wait_dispatcher()
+    return snap

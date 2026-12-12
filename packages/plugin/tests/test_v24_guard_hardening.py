@@ -323,7 +323,15 @@ def test_nc3_b07_oracle_real_schema_roles_and_scoped_judge_scratch(guard_env):
             args={"path": str(proj / "src" / "app.py"), "content": "x = 1"},
             session_id=ver_sid,
         )
-        assert isinstance(blocked_proj, dict) and blocked_proj.get("action") == "block"
+        # Wave 1.1: a read-only judge's project-root write is routed into its own scratch instead
+        # of a role error, so the project file stays out of reach either way.
+        assert isinstance(blocked_proj, dict)
+        if blocked_proj.get("action") == "modify":
+            routed = Path(str((blocked_proj.get("args") or {}).get("path")))
+            assert routed.is_relative_to(scratch_d), f"judge write escaped its scratch: {routed}"
+        else:
+            assert blocked_proj.get("action") == "block"
+        assert not (proj / "src" / "app.py").exists()
     finally:
         bus.close_and_checkpoint(db)
 
