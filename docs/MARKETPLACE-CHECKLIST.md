@@ -1,8 +1,9 @@
 # Marketplace Readiness Checklist
 
-Candidate: `hermes-swarm` `24.0.0` on branch `v25-production-readiness` (current branch head; see
-`git log -1` for the exact SHA). This checklist was updated after the V25.3/V25.4/V25.6 workstreams;
-version bumps and releases remain out of scope until the v25 gate.
+Candidate: `hermes-swarm` `24.0.0` on branch `v25-production-readiness` at commit `66c2e70`
+(current branch head). This checklist was updated after the V25.3/V25.4/V25.6 workstreams and
+re-verified against CI run `48940243523`; version bumps and releases remain out of scope until the
+v25 gate.
 
 Legend:
 
@@ -23,15 +24,15 @@ supports it.
 | 4 | Installer dry-run | **PASS** | `python scripts/install.py --dry-run` printed the plugin, desktop, and both skill targets; config was already enabled; exit `0`. |
 | 5 | Installer `--verify` after install | **PASS** | `test_v25_install_matrix.py` installs into a temp `--hermes-home`, then `--verify` exits `0` with matching SHA-256 manifest; the live user home remains older than this branch (expected drift). |
 | 6 | Uninstaller | **PASS** | `test_v25_install_matrix.py` uninstalls from a temp home (including read-only files) and re-runs idempotently; it does not delete `$HERMES_HOME/plugin-data/swarm-bus/`. |
-| 7 | Python test suite | **PASS** | CI run `48878797674` at `a51475f`: Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`. Local Windows `953 passed, 4 skipped` (`957 collected`). |
+| 7 | Python test suite | **PASS** | CI run `48940243523` at `66c2e70`: Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`. Local Windows `1057 passed, 11 skipped` (`1068 collected`). |
 | 8 | Test suite warnings | **PASS (one third-party warning)** | The final run has one third-party `StarletteDeprecationWarning` from `fastapi.testclient`/`httpx`; no project warning. |
 | 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks, exit `0`). |
 | 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 L, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK` (exit `0`). |
 | 11 | Desktop headless Chromium suite | **PASS** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including capacity/profile strip and windowed member grid. A real Desktop app mount remains unverified. |
 | 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
 | 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`). |
-| 14 | Full 101-question audit | **PASS (complete; gate red on 1 row)** | `101/101` answered across 13 domains at `3857258`. The gate over the 13 `final-*.json` packages is `records=101 passed=100 unresolved=1 blockers=1` with exit `1`: only OS-02 (P1, UNVERIFIED). INS-03/INS-06/INS-08 are PASS in `final-ins.json`. Completion is PASS; the release gate is not. |
-| 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48878797674` at `a51475f`: all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
+| 14 | Full 101-question audit | **PASS (complete; gate red on 1 row)** | `101/101` answered across 13 domains at `3857258`. The gate over the 13 `final-*.json` packages is `records=101 passed=99 unresolved=2 blockers=1` with exit `1`: only OS-02 (P1, UNVERIFIED); `ARCH-08` is the one non-blocking P2 FAIL. INS-03/INS-06/INS-08 are PASS in `final-ins.json`. Completion is PASS; the release gate is not. |
+| 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48940243523` at `66c2e70`: all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
 | 16 | Security policy | **PASS** | `SECURITY.md` states supported versions, private reporting, scope, exclusions, and handling. |
 | 17 | Private advisory channel reachable | **PASS (disabled, documented)** | `GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting` returns `{"enabled":false}`; `SECURITY.md` and `README.md` document the fallback public-issue channel. |
 | 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
@@ -65,10 +66,11 @@ supports it.
 The repository is **release-candidate ready on the tested evidence**: documentation, license,
 namespace separation, version lockstep, full unit/SSR/Chromium checks, install/uninstall/rollback,
 the 101-question audit, the 3-OS CI matrix, host-doctor, templates, and one live model-backed
-software scenario pass. Remaining UNVERIFIED rows are 3 (clean-profile cold install), 29
+software scenario pass. Remaining UNVERIFIED rows are 4 (clean-profile cold install), 29
 (dependency/supply-chain policy), 30 (v25 dossier regeneration), and 33 (marketplace listing); the
-release gate is separately red on 3 audit rows (INS-03 P0, INS-06 P1, OS-02 P1), so "ready" here
-means ready to keep testing, not ready to publish. The live lab found four P1 usability defects
+release gate is separately red on one blocking audit row (OS-02 P1, UNVERIFIED), with `ARCH-08` (P2)
+the one non-blocking FAIL, so "ready" here means ready to keep testing, not ready to publish. The
+live lab found four P1 usability defects
 (worktree path confusion, submit-without-verification, escape-latch recovery, orphan browser on
 stop); they are recorded in [v25/live-lab-report.md](v25/live-lab-report.md) and are not claimed as
 fixed.

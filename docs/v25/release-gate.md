@@ -27,8 +27,8 @@ python scripts/audit_score.py \
 ## Result after the severity-floor and installer fixes
 
 ```
-records=101 questions=101 passed=100 unresolved=1 blockers=1
-verdicts: FAIL=0, PASS=100, UNVERIFIED=1
+records=101 questions=101 passed=99 unresolved=2 blockers=1
+verdicts: FAIL=1, PASS=99, UNVERIFIED=1
 ...
 UNRESOLVED P0/P1
   [P1] OS-02 UNVERIFIED: APFS case-collision and TCC probes remain unmeasured
@@ -37,8 +37,8 @@ RESULT: FAIL
 
 The gate exits `1` on **one** row: `OS-02` (macOS APFS case-collision and TCC-protected paths). The
 earlier `INS-03` P0 and `INS-06`/`INS-08` P1 blockers are now PASS in `final-ins.json`; the gate still
-applies the bank severity floor, so any future downgrade is visible. Non-blocking FAILs: `ARCH-08`
-(P2).
+applies the bank severity floor, so any future downgrade is visible. The one non-blocking FAIL is
+`ARCH-08` (P2).
 
 | Question | Effective severity | Finding |
 |---|---|---|
@@ -53,7 +53,7 @@ TCC oracle. A macOS host (or a runner with APFS/TCC fixtures) is required to clo
 
 - It scores the packages above, not the historical `reverify*.json` evidence. The ledger remains the
   authoritative mapping from question to artifact.
-- It does not run the tests. CI run `48882721600` at `25d931e` is the current 3-OS test/install/doctor
-  evidence; local Windows at `a51475f` was `953 passed, 4 skipped` (`957 collected`).
+- It does not run the tests. CI run `48940243523` at `66c2e70` is the current 3-OS test/install/doctor
+  evidence; local Windows on the same tree was `1057 passed, 11 skipped` (`1068 collected`).
 - The live WSL2 lab is evidence for one scenario, not a release gate. Its four P1 usability defects
   are recorded in `docs/v25/live-lab-report.md`.
