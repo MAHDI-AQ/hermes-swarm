@@ -1,8 +1,8 @@
-# Architecture — `hermes-swarm` v24.0.0
+# Architecture — `hermes-swarm` v25.0.0
 
-> **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` · manifest `version: "24.0.0"` (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`.
+> **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` (module measurements) · manifest `version: "25.0.0"` after the release lockstep (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`.
 >
-> **v25 work-in-progress:** V25.1 plugin-only Primary fallback and V25.2 separation-of-concerns splits are implemented on the branch; `watchdog.py`/`event_hub.py`/`policies.py` are now 24/25/22-line facades over `_watchdog/`, `_hub/`, `_policies/`. Release version remains 24.0.0 until the v25 gate passes (currently `3` open audit rows — see `docs/v25/release-gate.md`).
+> **v25 status:** V25.1 plugin-only Primary fallback and V25.2 separation-of-concerns splits are implemented on the branch; `watchdog.py`/`event_hub.py`/`policies.py` are now 24/25/22-line facades over `_watchdog/`, `_hub/`, `_policies/`. The version is `25.0.0`; the release gate passes with one signed P1 exception (OS-02) — see `docs/v25/release-gate.md` and `docs/v25/exceptions.yaml`.
 
 `hermes-swarm` is a **100% plugin-only** multi-agent orchestration, verification, and mission-control system built directly atop the Hermes Agent plugin SDK and Hermes Desktop host extension APIs. It requires **zero edits to `hermes-agent` core** and maintains **zero runtime or import coupling to `antigravity-hermes-bridge`**.
 
@@ -44,7 +44,7 @@
 | `_hub/` | 5 | 2,694 | `live_stream` 1,009, `sidecar` 786, `core` 682, `__init__` 138, `telemetry` 79 |
 | `_policies/` | 6 | 1,713 | `capability` 643, `profiles` 601, `aliases` 171, `config` 156, `facade` 113, `__init__` 29 |
 
-**Largest modules:** `_hooks/pre_tool.py` `3,078`, `_bus/capacity.py` `2,814`, `_guard/shell_lex.py` `2,240`; next are `dashboard/auth.py` `1,335` and `_tools/spawn.py` `1,327`, and the remaining `128` modules are `<=1,273` L. The three split facades are `24`/`25`/`22` L. `plugin.yaml` (`208` L) declares `version: "24.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys.
+**Largest modules:** `_hooks/pre_tool.py` `3,078`, `_bus/capacity.py` `2,814`, `_guard/shell_lex.py` `2,240`; next are `dashboard/auth.py` `1,335` and `_tools/spawn.py` `1,327`, and the remaining `128` modules are `<=1,273` L. The three split facades are `24`/`25`/`22` L. `plugin.yaml` (`208` L) declares `version: "25.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys.
 
 #### 2.1.1 v25 work-in-progress (implemented, not released)
 
@@ -59,7 +59,7 @@
 
 The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L ceiling: `_hooks/pre_tool.py` (`3,078`), `_bus/capacity.py` (`2,814`) and `_guard/shell_lex.py` (`2,240`) are the v25 gate, capacity-governor and shell-lexer surfaces (see `docs/v25/audit-ledger.md` OS-07/GIT-02/REV-CAPACITY), not facade scaffolding. Behaviour and wire contracts are unchanged.
 
-**Desktop cockpit (`23` modules, `23,748` L):** `01-state` 1,473; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 411; overview `07a/07b/07c` 1,003/1,677/1,379; capacity `07d` 125; board `08` 675; members `09a/09b/09c` 1,299/917/1,166; graph `10a/10b` 1,764/1,545; `11-panel` 1,620; `12-styles` 1,154; `13-i18n` 1,022; `14-index` 170 (sums to `23,748`). `plugin.js` is `23,748` L / `1,017,171` characters (`wc -m`) / `1,025,775` bytes on disk, with the `24.0.0` version injected from `.hermes-package.json`.
+**Desktop cockpit (`23` modules, `23,748` L):** `01-state` 1,473; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 411; overview `07a/07b/07c` 1,003/1,677/1,379; capacity `07d` 125; board `08` 675; members `09a/09b/09c` 1,299/917/1,166; graph `10a/10b` 1,764/1,545; `11-panel` 1,620; `12-styles` 1,154; `13-i18n` 1,022; `14-index` 170 (sums to `23,748`). `plugin.js` is `23,748` L / `1,017,171` characters (`wc -m`) / `1,025,775` bytes on disk, with the `25.0.0` version injected from `.hermes-package.json`.
 
 **Skills, packaging & tests:** `161` L across `8` skill files; `3,692` L across `7` scripts (`install.py` 1,500, `rollback.py` 674, `uninstall.py` 671, `support_bundle.py` 356, `audit_score.py` 337, `check_tool_namespaces.py` 91, `_prereq.py` 63); `1,068` collected tests at `66c2e70` (last recorded run `1,057 passed, 11 skipped` locally on Windows; CI `1,055 passed, 13 skipped` on Windows, `1,050 / 18` on macOS and `1,049 / 19` on Linux in run `48940243523`), `surface.test.mjs` 2,472, `browser_verify.mjs` 4,733, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
 
@@ -92,7 +92,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 | `playbooks.py` | 273 | Isolated `playbooks.db` Reflexion rule store (`quarantined -> active -> demoted`), regex sanitizer |
 | `conftest.py` | 6 | Pytest root marker preventing `__init__.py` top-level test-package import collision |
 | **Python Subtotal (`20` files)** | **57,488** | *(`57,482` runtime LOC + `6` L `conftest.py`; `57,416` L dossier baseline)* |
-| `plugin.yaml` | 208 | Canonical manifest (`version: "24.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys) |
+| `plugin.yaml` | 208 | Canonical manifest (`version: "25.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys) |
 | `dashboard/manifest.json` | 4 | Gateway plugin router registration (`"api": "plugin_api.py"`) |
 
 #### 2.2.2 Desktop Cockpit (`packages/desktop/` — `14` JS modules -> `plugin.js`) — v23

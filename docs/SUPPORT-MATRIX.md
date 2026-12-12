@@ -2,9 +2,10 @@
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
 verification pass for this document was **2026-12-12** on branch `v25-production-readiness` at commit
-`66c2e70`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
-Releases for this repository is empty and the newest tag is `v21.0.0`, so there is nothing to
-download for it yet — install from a checkout.
+`66c2e70`, when the release version was frozen at `24.0.0`; the tree now carries the `25.0.0` release
+lockstep, and the runs recorded below were not re-executed after that bump. `25.0.0` is **not
+published**: GitHub Releases for this repository is empty and the newest tag is `v21.0.0`, so there is
+nothing to download for it yet — install from a checkout.
 
 Evidence is CI run **48940243523** at `66c2e70` (green on Windows, macOS, Linux, host-doctor and docs)
 plus a local Windows run on the same tree. That run recorded `1055 passed, 13 skipped` on Windows,
@@ -39,7 +40,7 @@ the `66c2e70` numbers as `66c2e70` numbers.
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `24.0.0` (source tree; no published release or tag) |
+| Hermes Swarm | `25.0.0` in the source tree (the verification pass ran and installed `24.0.0`; no published release or tag) |
 
 ## Support tiers
 
@@ -47,7 +48,7 @@ the `66c2e70` numbers as `66c2e70` numbers.
 |---|---|
 | **Supported** | Windows 11 x64 with Hermes Agent `1.0.0`, `PyYAML`, and a Python environment that can run the host; macOS and Linux x86_64 with the same Python/dependency set; WSL2 with its own `$HERMES_HOME`. The suite ran on Python `3.11` in CI on all three OSes; installer and helper scripts ran on `3.14.9`; the WSL2 live lab ran install, `--verify`, `doctor` and one model-backed swarm. macOS is supported with one known limitation: TCC-protected paths (`~/Documents`, `~/Library/...`, the TCC store) are **best effort**, because a hosted runner pre-grants Full Disk Access ([v25/os02-tcc-exception.md](v25/os02-tcc-exception.md)). |
 | **Best effort** | Windows 10; macOS Intel; Linux arm64; Python `3.12`–`3.13`; Hermes Agent versions `>=0.21.4` but below `1.0.0`. These are plausible but unverified here. |
-| **Unsupported** | Hermes Agent `<0.21.4` (the manifest requires `>=0.21.4`); a Python environment without `PyYAML`; releases below `24.0.0`. |
+| **Unsupported** | Hermes Agent `<0.21.4` (the manifest requires `>=0.21.4`); a Python environment without `PyYAML`; releases below `25.0.0`. |
 
 No minimum Python version is declared in `plugin.yaml`. Python `3.11` (test suite) and `3.14.9`
 (installer/helper scripts) are the only versions verified; do not infer support for other
@@ -102,7 +103,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 48940243523 at `66c2e70`: `1050 passed, 18 skipped` on macOS, `1049 passed, 19 skipped` on Linux. |
 | Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks) locally (Node 26.4.0) and in CI (Node 20). |
 | Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `66c2e70`. |
-| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 lines, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK`. |
+| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v25.0.0`, 23 modules, 23,748 lines, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK`. The pass built `v24.0.0`; the 25.0.0 lockstep bump rebuilt the same 23 modules with only the injected version changed (rerun on `2026-12-12`). |
 | Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including the capacity/profile strip and windowed member grid. A real Hermes Desktop app mount remains unverified. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |

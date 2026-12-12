@@ -106,6 +106,6 @@ By default: **nothing from this plugin**.
 
 ## Changes to this policy
 
-This document describes the current tree (`24.0.0`, `v25-production-readiness` branch). If a future
+This document describes the current tree (`25.0.0`, `v25-production-readiness` branch). If a future
 change adds telemetry, remote logging, or a new outbound integration, it must update this file in the
 same change.

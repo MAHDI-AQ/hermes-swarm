@@ -11,7 +11,7 @@ Keep it short; delete sections that do not apply.
 
 - [ ] The change stays inside `packages/`, `scripts/`, `docs/`, `.github/`, or root policy/docs files.
 - [ ] No `hermes-agent` core file and no `antigravity-hermes-bridge` file is modified or imported.
-- [ ] `packages/plugin/plugin.yaml` is still `24.0.0` (no version bump, no changelog rewrite for an
+- [ ] `packages/plugin/plugin.yaml` is still `25.0.0` (no version bump, no changelog rewrite for an
       unreleased branch).
 - [ ] If `packages/desktop/src/` changed, `node packages/desktop/build.mjs` was run and
       `packages/desktop/plugin.js` is in this diff.

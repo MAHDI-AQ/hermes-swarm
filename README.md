@@ -9,10 +9,11 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
-> **Status:** `24.0.0` is the version frozen in the source tree. It is **not published** —
-> there is no tag or GitHub Release for it yet (the newest tag is `v21.0.0`), so install from a
-> checkout. The `v25-production-readiness` branch contains unreleased work; the version remains
-> `24.0.0` until the v25 release gate passes; that gate is **in progress** and is not green.
+> **Status:** `25.0.0` is the version in the source tree. It is **not published** — there is no tag
+> or GitHub Release for it yet (the newest tag is `v21.0.0`), so install from a checkout. The
+> `v25-production-readiness` branch carries the 25.0.0 release lockstep; the v25 release gate passes
+> with one signed P1 exception (OS-02, macOS TCC-protected paths) recorded in
+> [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
 > The latest code evidence is CI run `48940243523` at head `66c2e70`, green on all five jobs
 > (Windows, macOS, Linux, host-doctor, docs).
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
@@ -205,7 +206,8 @@ pretend otherwise.
 
 ## Known limitations
 
-- **v25 is unreleased.** The branch contains v25 work behind a version freeze at `24.0.0`.
+- **v25 is staged, not published.** The tree carries `25.0.0`; there is no tag or GitHub Release for
+  it yet (the newest tag is `v21.0.0`), so install from a checkout.
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `66c2e70`; Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
@@ -280,7 +282,7 @@ CHANGELOG.md         Versioned release notes
 
 ## Versions
 
-`packages/plugin/plugin.yaml` is canonical (`24.0.0`). The desktop package manifest, bundled skill
+`packages/plugin/plugin.yaml` is canonical (`25.0.0`). The desktop package manifest, bundled skill
 frontmatter, and generated `plugin.js` must stay on the same version. `scripts/install.py --verify`
 checks the manifest, desktop package, and skill versions; it does not rewrite them.
 
