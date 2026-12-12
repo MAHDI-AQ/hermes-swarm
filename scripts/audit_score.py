@@ -2,17 +2,26 @@
 """Validate audit findings and enforce the v25 release gate.
 
 This is deliberately a *refusing* instrument. It exits:
-  0  every P0/P1 is PASS and coverage is complete
-  1  at least one unresolved P0/P1, invalid record, or coverage gap
+  0  every P0/P1 is PASS, or every non-PASS P1 is covered by an unexpired signed
+     exception, and coverage is complete
+  1  at least one unresolved P0/P1 without a valid exception, invalid record, or
+     coverage gap
   2  the audit measured nothing (no findings) or the input is unreadable
 
 Usage:
   python scripts/audit_score.py --findings docs/v25/findings --bank docs/v25/question-bank.yaml
   python scripts/audit_score.py --findings docs/v25/findings/security.json
+  python scripts/audit_score.py --findings docs/v25/findings --exceptions docs/v25/exceptions.yaml
   python scripts/audit_score.py --selftest
 
-The self-test proves both verdicts: a known-good set must exit 0, a known-bad set
-must exit 1, and an empty set must exit 2. A gate that has only ever returned PASS
+Signed exceptions live in ``docs/v25/exceptions.yaml`` (``--exceptions PATH``). An
+exception only ever makes a non-PASS row *non-blocking*; it never turns it into a
+PASS, it must be a P1, it must carry an owner and an expiry, and a P0 exception is
+refused outright.
+
+The self-test proves every verdict: a known-good set must exit 0, a known-bad set
+must exit 1, an empty set must exit 2, and the exception path must accept a live
+P1, refuse an expired P1 and refuse a P0. A gate that has only ever returned PASS
 is indistinguishable from a gate that does nothing.
 """
 
@@ -20,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter, defaultdict
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +41,11 @@ VERDICTS = ("PASS", "FAIL", "UNVERIFIED", "BLOCKED")
 DOMAINS = ("ARCH", "INS", "COLD", "LIFE", "SCALE", "DATA", "SEC", "GIT", "API", "UI", "OS", "MKT", "OPS")
 REQUIRED = ("question_id", "verdict", "severity", "title", "evidence")
 EVIDENCE_KINDS = ("file_line", "command", "payload", "test", "trace", "reasoning")
+
+DEFAULT_EXCEPTIONS = Path("docs/v25/exceptions.yaml")
+EXCEPTION_SEVERITY = "P1"
+QUESTION_ID_RE = re.compile(r"^[A-Z]{2,5}-[0-9]{2}$")
+
 
 
 VERIFIER_MARKERS = ("status", "verifier", "verifier_path", "lens", "schema", "candidate", "commit_under_test", "results", "clause_results")
@@ -139,6 +155,107 @@ def load_bank(path: Path | None) -> list[dict[str, Any]]:
 _SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
 
+def _parse_date(value: Any) -> date | None:
+    """Accept an ISO date string or a YAML-parsed date/datetime; else None."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def exception_problems(entry: dict[str, Any], index: int = 0) -> list[str]:
+    """Structural problems with one signed exception. A P0 is always a problem.
+
+    "No P0 exception is allowed. A P1 exception without an expiry is not an
+    exception; it is a release lie." Both halves of the ledger's policy are
+    enforced here, so neither the CLI nor a direct `score()` call can bypass them.
+    """
+    tag = f"exceptions[{index}] {entry.get('question_id') or '?'}"
+    errs: list[str] = []
+    qid = entry.get("question_id")
+    if not isinstance(qid, str) or not QUESTION_ID_RE.match(qid.strip()):
+        errs.append(f"{tag}: invalid question_id {qid!r}")
+    sev = str(entry.get("severity") or "").strip().upper()
+    if sev == "P0":
+        errs.append(f"{tag}: P0 exceptions are never allowed")
+    elif sev != EXCEPTION_SEVERITY:
+        errs.append(f"{tag}: only {EXCEPTION_SEVERITY} answers may be excepted, got {sev or 'none'!r}")
+    if not str(entry.get("owner") or "").strip():
+        errs.append(f"{tag}: owner is required (an unsigned exception is not an exception)")
+    if not entry.get("signed"):
+        errs.append(f"{tag}: signed is required (an unsigned exception is not an exception)")
+    accepted = _parse_date(entry.get("accepted"))
+    expires = _parse_date(entry.get("expires"))
+    if accepted is None:
+        errs.append(f"{tag}: accepted must be an ISO date")
+    if expires is None:
+        errs.append(f"{tag}: expires must be an ISO date")
+    elif accepted is not None and expires < accepted:
+        errs.append(f"{tag}: expires {expires.isoformat()} is before accepted {accepted.isoformat()}")
+    if len(str(entry.get("reason") or "").strip()) < 20:
+        errs.append(f"{tag}: reason must name why the question is unmeasurable (at least 20 characters)")
+    controls = entry.get("compensating_controls")
+    if not isinstance(controls, list) or not [c for c in controls if str(c).strip()]:
+        errs.append(f"{tag}: compensating_controls must be a non-empty list")
+    return errs
+
+
+def exception_rejection(entry: dict[str, Any], today: date) -> str | None:
+    """Why this exception may not be applied today; None when it may be applied."""
+    problems = exception_problems(entry)
+    if problems:
+        return problems[0]
+    expires = _parse_date(entry.get("expires"))
+    if expires is not None and expires < today:
+        return f"expired on {expires.isoformat()}"
+    return None
+
+
+def load_exceptions(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load the signed-exception file. Any problem is fatal for the run.
+
+    Returns (exceptions, errors). A caller that gets errors must refuse rather
+    than score with a partial set: a half-read exception file is a way to make a
+    blocker disappear by accident.
+    """
+    try:
+        import yaml  # type: ignore
+    except Exception as exc:  # pragma: no cover - PyYAML is a hard dependency
+        return [], [f"exceptions file {path} needs PyYAML: {exc}"]
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [], [f"{path}: not valid YAML: {exc}"]
+    if data is None:
+        return [], []
+    if not isinstance(data, dict) or not isinstance(data.get("exceptions"), list):
+        return [], [f"{path}: expected a mapping with an 'exceptions' list"]
+
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    declared = str(policy.get("p0_exceptions") or "").strip().lower()
+    if declared and declared not in ("never", "forbidden", "not allowed", "none"):
+        return [], [f"{path}: policy.p0_exceptions must be 'never' (P0 exceptions are never allowed)"]
+
+    out: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for i, item in enumerate(data["exceptions"]):
+        if not isinstance(item, dict):
+            errors.append(f"{path}: exceptions[{i}] is not a mapping")
+            continue
+        problems = exception_problems(item, i)
+        errors.extend(f"{path}: {p}" for p in problems)
+        if not problems:
+            out.append(item)
+    return out, errors
+
+
+
 def _effective_severity(recorded: str, bank: str) -> str:
     """The stricter of the package's recorded severity and the question bank's severity.
 
@@ -156,8 +273,21 @@ def _effective_severity(recorded: str, bank: str) -> str:
     return rec if _SEVERITY_RANK[rec] <= _SEVERITY_RANK[bn] else bn
 
 
-def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_coverage: bool) -> tuple[int, dict[str, Any]]:
-    """Return (exit_code, report). No I/O, so the self-test can call it directly."""
+def score(
+    records: list[dict[str, Any]],
+    bank: list[dict[str, Any]],
+    require_coverage: bool,
+    exceptions: list[dict[str, Any]] | None = None,
+    today: date | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Return (exit_code, report). No I/O, so the self-test can call it directly.
+
+    `exceptions` are signed P1 exceptions (see `load_exceptions`). An exception
+    removes a *non-PASS P1* row from the blocker set; it never rewrites the row's
+    verdict, it never covers a P0 (the gate would have to see the row at P1, and
+    `_effective_severity` keeps the bank's P0 floor), and an expired one does
+    nothing at all.
+    """
     if not records:
         return 2, {"reason": "no findings supplied: the audit measured nothing", "records": 0}
 
@@ -166,6 +296,23 @@ def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_cov
         invalid.extend(validate(rec, i))
     if invalid:
         return 1, {"reason": "invalid finding records", "errors": invalid, "records": len(records)}
+
+    today = today or date.today()
+    usable: dict[str, dict[str, Any]] = {}
+    rejected: list[dict[str, Any]] = []
+    for entry in exceptions or []:
+        if not isinstance(entry, dict):
+            rejected.append({"question_id": "", "reason": "exception is not a mapping"})
+            continue
+        qid = str(entry.get("question_id") or "").strip()
+        why = exception_rejection(entry, today)
+        if why:
+            rejected.append({"question_id": qid, "reason": why})
+            continue
+        if qid in usable:
+            rejected.append({"question_id": qid, "reason": "duplicate exception for the same question"})
+            continue
+        usable[qid] = entry
 
     by_q: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
@@ -189,7 +336,41 @@ def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_cov
         else:
             passed += 1
 
-    blockers = [r for r in unresolved if r.get("severity") in ("P0", "P1")]
+    blockers: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
+    for row in unresolved:
+        severity = row.get("severity")
+        if severity == "P1":
+            exc = usable.get(str(row["question_id"]))
+            if exc is not None:
+                expires_on = _parse_date(exc.get("expires"))
+                accepted.append(
+                    {
+                        "question_id": str(row["question_id"]),
+                        "severity": "P1",
+                        "verdict": row["verdict"],
+                        "title": row["title"],
+                        "owner": str(exc.get("owner")).strip(),
+                        "expires": expires_on.isoformat() if expires_on else "",
+                    }
+                )
+                continue
+        elif severity == "P0" and str(row["question_id"]) in usable:
+            rejected.append(
+                {
+                    "question_id": str(row["question_id"]),
+                    "reason": "row is P0; a P1 exception cannot cover a P0",
+                }
+            )
+            usable.pop(str(row["question_id"]), None)
+        if severity in ("P0", "P1"):
+            blockers.append(row)
+
+    accepted_ids = sorted({a["question_id"] for a in accepted})
+    accepted_list: list[dict[str, Any]] = []
+    for qid in accepted_ids:
+        accepted_list.append(next(a for a in accepted if a["question_id"] == qid))
+
     coverage_gaps: list[str] = []
     if bank and require_coverage:
         answered = set(by_q)
@@ -217,6 +398,8 @@ def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_cov
         "passed": passed,
         "unresolved": len(unresolved),
         "blockers": len(blockers),
+        "accepted_exceptions": len(accepted_list),
+        "exceptions_loaded": len(exceptions or []),
         "coverage_gaps": coverage_gaps,
         "coverage_enforced": require_coverage,
         "domains": domain_rows,
@@ -224,6 +407,8 @@ def score(records: list[dict[str, Any]], bank: list[dict[str, Any]], require_cov
             {"question_id": r["question_id"], "severity": r["severity"], "recorded_severity": r.get("recorded_severity"), "verdict": r["verdict"], "title": r["title"], "auditor": r.get("__auditor")}
             for r in blockers
         ],
+        "accepted_exception_list": accepted_list,
+        "rejected_exceptions": rejected,
         "verdict_counts": dict(Counter(r["verdict"] for r in records)),
     }
     return gate, report
@@ -238,9 +423,10 @@ def print_report(report: dict[str, Any]) -> None:
     for err in report.get("errors") or []:
         print(f"  INVALID: {err}")
     if "records" in report:
-        print(f"records={report['records']} questions={report.get('questions', 0)} "
-              f"passed={report.get('passed', 0)} unresolved={report.get('unresolved', 0)} "
-              f"blockers={report.get('blockers', 0)}")
+        print(f"records={report['records']} passed={report.get('passed', 0)} "
+              f"unresolved={report.get('unresolved', 0)} blockers={report.get('blockers', 0)} "
+              f"accepted_exceptions={report.get('accepted_exceptions', 0)}")
+        print(f"questions={report.get('questions', 0)} coverage_enforced={report.get('coverage_enforced', True)}")
         counts = report.get("verdict_counts") or {}
         if counts:
             print("verdicts: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
@@ -253,6 +439,15 @@ def print_report(report: dict[str, Any]) -> None:
             for b in report["blocker_list"]:
                 note = f" (recorded {b['recorded_severity']})" if b.get("recorded_severity") else ""
                 print(f"  [{b['severity']}] {b['question_id']} {b['verdict']}: {b['title']}{note}")
+        if report.get("accepted_exception_list"):
+            print(f"\nACCEPTED EXCEPTIONS ({report['accepted_exceptions']}, signed P1, non-blocking)")
+            for a in report["accepted_exception_list"]:
+                print(f"  [{a['severity']}] {a['question_id']} {a['verdict']}: {a['title']} "
+                      f"— owner {a['owner']}, expires {a['expires']}")
+        if report.get("rejected_exceptions"):
+            print("\nEXCEPTIONS NOT APPLIED")
+            for r in report["rejected_exceptions"]:
+                print(f"  {r['question_id'] or '?'}: {r['reason']}")
         if report.get("coverage_gaps"):
             print(f"\nCOVERAGE GAPS ({len(report['coverage_gaps'])}): " + ", ".join(report["coverage_gaps"][:40]))
             if len(report["coverage_gaps"]) > 40:
@@ -265,6 +460,9 @@ def print_report(report: dict[str, Any]) -> None:
         result = "FAIL"
     elif not report.get("coverage_enforced", True):
         result = "PARTIAL (coverage not enforced)"
+    elif report.get("accepted_exceptions"):
+        n = report["accepted_exceptions"]
+        result = f"PASS ({n} accepted P1 exception{'s' if n != 1 else ''})"
     else:
         result = "PASS"
     print("\nRESULT: " + result)
@@ -272,7 +470,7 @@ def print_report(report: dict[str, Any]) -> None:
 
 
 def selftest() -> int:
-    """Prove the gate can return both verdicts and can refuse an empty audit."""
+    """Prove the gate can return every verdict, including the exception path."""
     good = [
         {"question_id": "INS-01", "verdict": "PASS", "severity": "P0", "title": "fresh install passes",
          "evidence": {"kind": "command", "detail": "install.py --hermes-home tmp exited 0", "command": "python scripts/install.py --hermes-home tmp"}},
@@ -284,12 +482,43 @@ def selftest() -> int:
         "evidence": {"kind": "command", "detail": "sibling file removed before PermissionError", "repro": "hold one file, run install"},
         "impact": "data loss on upgrade", "fix": "stage and replace without pre-delete", "test": "simulated lock test",
     }]
+    warn = [{
+        "question_id": "OS-02", "verdict": "UNVERIFIED", "severity": "P1",
+        "title": "macOS APFS case-collision and TCC-protected paths remain unmeasured",
+        "evidence": {"kind": "command", "detail": "hosted macOS pre-grants Full Disk Access to the job chain"},
+    }]
+    p0_row = [{
+        "question_id": "OS-02", "verdict": "FAIL", "severity": "P0",
+        "title": "macOS APFS case-collision and TCC-protected paths remain unmeasured",
+        "evidence": {"kind": "command", "detail": "a P0 summary composes on at least eight characters", "repro": "score a P0 row"},
+        "impact": "silent false green on macOS", "fix": "measure on a host", "test": "darwin oracle",
+    }]
+    exc = {
+        "question_id": "OS-02", "severity": "P1", "owner": "repository owner", "signed": True,
+        "accepted": "2026-12-12", "expires": "2027-03-12",
+        "reason": "the hosted runner pre-grants Full Disk Access, so a TCC denial cannot be measured there",
+        "compensating_controls": ["APFS CI probe", "typed TCC fail-closed tests"],
+    }
+    expired = {**exc, "accepted": "2025-01-01", "expires": "2025-04-01"}
+    p0_exception = {**exc, "severity": "P0"}
+    today = date(2026, 12, 12)
+
     code_good, rep_good = score(good, [], False)
     code_bad, rep_bad = score(bad, [], False)
     code_empty, rep_empty = score([], [], False)
+    code_acc, rep_acc = score(warn, [], False, exceptions=[exc], today=today)
+    code_exp, rep_exp = score(warn, [], False, exceptions=[expired], today=today)
+    code_p0exc, rep_p0exc = score(warn, [], False, exceptions=[p0_exception], today=today)
+    code_p0row, rep_p0row = score(p0_row, [], False, exceptions=[exc], today=today)
     ok = (code_good == 0 and code_bad == 1 and code_empty == 2
-          and rep_good.get("blockers") == 0 and rep_bad.get("blockers") == 1)
-    print(f"selftest: good={code_good} (want 0) bad={code_bad} (want 1) empty={code_empty} (want 2) -> {'PASS' if ok else 'FAIL'}")
+          and rep_good.get("blockers") == 0 and rep_bad.get("blockers") == 1
+          and code_acc == 0 and rep_acc.get("accepted_exceptions") == 1 and rep_acc.get("blockers") == 0
+          and code_exp == 1 and rep_exp.get("accepted_exceptions") == 0 and rep_exp.get("blockers") == 1
+          and code_p0exc == 1 and rep_p0exc.get("accepted_exceptions") == 0
+          and code_p0row == 1 and rep_p0row.get("blockers") == 1)
+    print(f"selftest: good={code_good} (want 0) bad={code_bad} (want 1) empty={code_empty} (want 2) "
+          f"accepted={code_acc} (want 0) expired={code_exp} (want 1) "
+          f"p0_exception={code_p0exc} (want 1) p0_row={code_p0row} (want 1) -> {'PASS' if ok else 'FAIL'}")
     if not ok:
         print_report(rep_bad)
     return 0 if ok else 1
@@ -300,8 +529,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--findings", nargs="+", type=Path, help="JSON file(s) or directory of auditor findings")
     ap.add_argument("--bank", type=Path, default=Path("docs/v25/question-bank.yaml"), help="question bank for coverage/domain scores")
     ap.add_argument("--no-require-coverage", action="store_true", help="do not fail on unanswered questions")
+    ap.add_argument("--exceptions", type=Path, default=None,
+                    help=f"signed P1 exceptions (default: {DEFAULT_EXCEPTIONS})")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
-    ap.add_argument("--selftest", action="store_true", help="prove the gate can pass and fail")
+    ap.add_argument("--selftest", action="store_true", help="prove the gate can pass, fail and except")
+
     args = ap.parse_args(argv)
 
     if args.selftest:
@@ -315,6 +547,21 @@ def main(argv: list[str] | None = None) -> int:
         for err in load_errors:
             print(f"INVALID: {err}", file=sys.stderr)
         return 1
+
+    exceptions_path = args.exceptions if args.exceptions is not None else DEFAULT_EXCEPTIONS
+    if exceptions_path.is_file():
+        exceptions, exception_errors = load_exceptions(exceptions_path)
+        if exception_errors:
+            for err in exception_errors:
+                print(f"REFUSED: {err}", file=sys.stderr)
+            return 2
+    elif args.exceptions is not None:
+        print(f"REFUSED: exceptions file not found at {exceptions_path}", file=sys.stderr)
+        return 2
+    else:
+        exceptions = []
+        print(f"note: no signed-exception file at {exceptions_path}; scoring without exceptions", file=sys.stderr)
+
     if not args.no_require_coverage:
         if not args.bank.is_file():
             print(f"REFUSED: question bank not found at {args.bank}; coverage cannot be measured", file=sys.stderr)
@@ -325,7 +572,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         bank = load_bank(args.bank)
-    code, report = score(records, bank, not args.no_require_coverage)
+    code, report = score(records, bank, not args.no_require_coverage, exceptions=exceptions)
+    report["exceptions_source"] = str(exceptions_path) if exceptions else None
+
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:

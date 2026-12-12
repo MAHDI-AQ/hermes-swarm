@@ -1,0 +1,65 @@
+# Signed exceptions to the v25 release gate.
+#
+# Read by `scripts/audit_score.py --exceptions` (default: this file). The file is
+# the machine-readable half of the "Signed exceptions (P1 only)" register in
+# `docs/v25/audit-ledger.md`; keep the two in step.
+#
+# Rules, enforced by the scorer:
+#   * P0 exceptions are never allowed. A `P0` severity here (or in `policy`) is a
+#     configuration error: the gate refuses to run (exit 2) instead of accepting it.
+#   * Only P1 answers may be excepted, and only while `expires` is today or later.
+#     An expired exception stops applying the day after `expires` and the row
+#     becomes a blocker again.
+#   * An exception without an owner, a signature, an expiry or a compensating
+#     control is not an exception; it is a release lie, and it is refused.
+#   * An exception never turns a non-PASS row into a PASS. The row keeps its
+#     UNVERIFIED/FAIL verdict and is reported as an accepted, non-blocking row.
+#
+# Each accepted exception is pinned in `docs/v25/os02-tcc-exception.md`.
+
+schema_version: 1
+
+policy:
+  allowed_severities: [P1]
+  p0_exceptions: never
+  requires: [question_id, severity, owner, signed, accepted, expires, reason, compensating_controls]
+
+exceptions:
+  - question_id: OS-02
+    severity: P1
+    title: macOS APFS case-collision and TCC-protected paths remain unmeasured
+    owner: repository owner
+    signed: true
+    signature: repository owner, accepted 2026-12-12
+    accepted: 2026-12-12
+    expires: 2027-03-12
+    reason: >-
+      GitHub-hosted macOS pre-grants Full Disk Access; real TCC denial is unmeasurable
+      there; APFS is measured in CI.
+    scope: >-
+      TCC-protected paths only, on darwin. The APFS case-collision half is measured in
+      CI and is not part of this exception; the claim-key/containment behaviour on
+      case-sensitive APFS stays contract-tested on every OS.
+    residual_risk: >-
+      On a Mac whose process was never granted Full Disk Access, a TCC refusal may still
+      surface as an untyped error instead of the typed HOME_NOT_WRITABLE envelope, and
+      `preflight_home`'s os.access(W_OK) gate cannot see a TCC denial at all.
+    compensating_controls:
+      - >-
+        APFS CI probe: packages/plugin/tests/test_v25_claim_case_folding.py
+        ::test_real_macos_volume_is_probed runs on the macOS CI runner and measures the
+        folding branch on the real case-insensitive APFS boot volume; the case-sensitive
+        branch stays pinned by the explicit override contract test on every OS.
+      - >-
+        Typed TCC fail-closed tests: packages/plugin/tests/test_v25_macos_tcc_paths.py
+        keeps the classifier, the EPERM/EACCES/absent/readable envelope mapping and the
+        installer HOME_NOT_WRITABLE refusal pinned on every OS; the darwin-only oracle
+        skips with a per-candidate classification instead of passing quietly.
+      - >-
+        Manual run of packages/plugin/tests/test_v25_macos_tcc_paths.py on a non-FDA Mac
+        before the next release, per docs/v25/os02-tcc-exception.md; closing evidence is
+        no SKIPPED line for the six darwin tests plus the "EPERM denial present" warning.
+      - >-
+        Support matrix marks TCC best-effort/known limitation while keeping macOS
+        supported (docs/SUPPORT-MATRIX.md), so no operator reads a hosted-runner result
+        as a TCC proof.

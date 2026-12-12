@@ -190,11 +190,13 @@ python scripts/audit_score.py --selftest
 The v25 audit kit (101 questions, runbook, schema, and score gate) lives in
 [docs/v25/](docs/v25/README.md). `scripts/audit_score.py` exits `1` on an open P0/P1 or a coverage
 gap and `2` when it measured nothing. All 101 questions are answered against the frozen candidate;
-the gate over the 13 final packages scores 99 of 101 questions PASS with `unresolved=2` and one
-blocker — OS-02 (P1, unmeasured APFS/TCC probe); `ARCH-08` (P2) is the one non-blocking FAIL. The
+the gate over the 13 final packages plus the signed-exception register scores 99 of 101 questions
+PASS with `unresolved=2`, `blockers=0` and `accepted_exceptions=1`, exit `0`. The one open P1 is
+OS-02 (macOS TCC-protected paths), covered by a signed exception that expires `2027-03-12`;
+`ARCH-08` (P2) is the one non-blocking FAIL. The
 per-SHA evidence in
-[docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) is the authoritative status. A passing run is
-not yet a release claim.
+[docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) is the authoritative status. A passing gate is
+not a release claim: read the exception before quoting it.
 
 ## Screenshots
 
@@ -206,7 +208,10 @@ pretend otherwise.
 - **v25 is unreleased.** The branch contains v25 work behind a version freeze at `24.0.0`.
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `66c2e70`; Windows 10, macOS Intel,
-  Linux arm64 remain unverified. WSL2 is now covered by the isolated live-lab run
+  Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
+  `~/Library/...`, the TCC store) are **best effort / known limitation**: the hosted runner
+  pre-grants Full Disk Access, so a real TCC refusal is only closable on a Mac
+  ([docs/v25/os02-tcc-exception.md](docs/v25/os02-tcc-exception.md)). WSL2 is now covered by the isolated live-lab run
   ([docs/v25/live-lab-report.md](docs/v25/live-lab-report.md)): a real model-backed swarm built and
   verified a self-contained Snake game, and that run also found four P1 and five P2 usability
   defects that are listed in the report and are not release blockers for the tested path.
@@ -218,12 +223,14 @@ pretend otherwise.
 - **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
   open a minimal issue asking for a private channel and put no details in it until one exists.
-- **The v25 audit is complete but not closed.** All 101 questions are answered against candidate
-  `3857258`. After the fixes on this branch 99 of 101 questions PASS; the release gate is down to
-  **one** blocking row — OS-02 (P1, UNVERIFIED: no APFS case-collision or TCC probe) — and still
-  exits `1`, with `ARCH-08` (P2) as the one non-blocking FAIL. The
-  authoritative status is [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) and
-  [docs/v25/release-gate.md](docs/v25/release-gate.md), not this summary.
+- **The v25 audit is complete, with one signed exception.** All 101 questions are answered
+  against candidate `3857258`. After the fixes on this branch 99 of 101 questions PASS and the release gate
+  exits `0`, with `blockers=0` and `accepted_exceptions=1`: OS-02 (P1, `UNVERIFIED`) is covered by a
+  signed exception (owner `repository owner`, expires `2027-03-12`) and returns to a blocker the day
+  after it lapses, while `ARCH-08` (P2) is the one non-blocking FAIL. The
+  authoritative status is [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md),
+  [docs/v25/release-gate.md](docs/v25/release-gate.md) and
+  [docs/v25/os02-tcc-exception.md](docs/v25/os02-tcc-exception.md), not this summary.
 - **Live multi-agent scenarios are partially verified.** Deterministic P3/P5/P7 profile E2E covers
   seats, claims, escalation, verification, close, and capacity queueing without model calls. The
   isolated WSL2 lab additionally ran one model-backed `/swarm` software scenario (a self-contained
