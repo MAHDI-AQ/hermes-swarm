@@ -207,18 +207,31 @@ class Outcome:
         parts = [*self.failed_checks, *(f"{k}: {v}" for k, v in self.violations.items())]
         return "; ".join(parts)
 
-    def evidence_detail(self) -> str:
-        payload = {
-            "scenario": self.number,
-            "title": self.title,
-            "plan_row": self.row,
-            "metrics": self.metrics.as_dict(),
-            "checks": [{"name": n, "ok": ok, "detail": d} for n, ok, d in self.checks],
-            "survival": self.survival_detail,
-            "production_gaps": self.gaps,
-            "notes": self.notes,
-        }
-        return json.dumps(payload, sort_keys=True)[:7900]
+    def evidence_detail(self, limit: int = 7900) -> str:
+        """Valid JSON under *limit* characters — shrink the checks before truncating the string."""
+
+        def _payload(detail_cap: int | None) -> dict[str, Any]:
+            if detail_cap is None:
+                checks: Any = {"checks_omitted": len(self.checks), "checks_failed": len(self.failed_checks)}
+            else:
+                checks = [{"name": n, "ok": ok, "detail": d[:detail_cap]} for n, ok, d in self.checks]
+            return {
+                "scenario": self.number,
+                "title": self.title,
+                "plan_row": self.row,
+                "metrics": self.metrics.as_dict(),
+                "checks": checks,
+                "survival": self.survival_detail,
+                "production_gaps": self.gaps,
+                "notes": self.notes,
+            }
+
+        for detail_cap in (600, 120, 0, None):
+            text = json.dumps(_payload(detail_cap), sort_keys=True)
+            if len(text) <= limit:
+                return text
+        return json.dumps(_payload(None), sort_keys=True)[:limit]
+
 
     def title_for_finding(self) -> str:
         state = "holds" if self.passed else "regressed"

@@ -1,4 +1,9 @@
-"""The ten Wave 4 rows, in plan order, each with its own module and row label."""
+"""The fifteen plan rows, in row order, each with its own module and row label.
+
+Rows 1–10 are the v26 Wave 4 table; rows 11–15 are the v27 Wave 5 expansion (judge ground truth,
+priority wakes and blinding, time-travel fork + repo lock + campaigns, tool/skill/MCP inheritance
+and honest git failures, CLI-only parity).
+"""
 
 from __future__ import annotations
 
@@ -15,6 +20,11 @@ from . import (
     s08_non_git_undo,
     s09_partial_harvest,
     s10_phone_remote_cockpit,
+    s11_judge_ground_truth,
+    s12_priority_steer_and_blinding,
+    s13_time_travel_lock_campaign,
+    s14_inheritance_port_and_honest_commit,
+    s15_cli_only_steering,
 )
 
 SCENARIOS: tuple[Scenario, ...] = (
@@ -100,6 +110,48 @@ SCENARIOS: tuple[Scenario, ...] = (
         kind="git",
         run=s10_phone_remote_cockpit.run,
         profile="P5",
+    ),
+    Scenario(
+        number=11,
+        title="The verifier tests the unmerged candidate and a semantic conflict is caught before landing",
+        row="VER-01 + VER-02 judge ground truth (inspection worktree at the candidate, combined-tree oracle blocks the land)",
+        kind="git",
+        run=s11_judge_ground_truth.run,
+        profile="P7",
+        strict_close=True,
+    ),
+    Scenario(
+        number=12,
+        title="One early steer survives thirty info posts and a blinded critic cannot read the maker",
+        row="CTX-05 + CTX-08 priority wake and blinded review (steer rendered and obeyed, maker rationale withheld)",
+        kind="git",
+        run=s12_priority_steer_and_blinding.run,
+        profile="P5",
+    ),
+    Scenario(
+        number=13,
+        title="A fork branches from the historical commit, the repo lock collides atomically, and two rounds advance",
+        row="SILENT-06 + LIFE2-02 + SILENT-04 time-travel fork, same-repo atomic lock, autonomous round 2",
+        kind="git",
+        run=s13_time_travel_lock_campaign.run,
+        profile="P5",
+    ),
+    Scenario(
+        number=14,
+        title="A child inherits skills and MCP servers with a port lease, and a failed git commit fails honestly",
+        row="TOOL-01 + TOOL-06 + PROJ-08 toolset/MCP inheritance, per-lane SWARM_PORT, honest commit failure",
+        kind="git",
+        run=s14_inheritance_port_and_honest_commit.run,
+        profile="P5",
+    ),
+    Scenario(
+        number=15,
+        title="Goal correction, approval and reply all run from a terminal with zero Desktop dependency",
+        row="UX-03 + UX-05 + UX-06 CLI-only /swarm-goal, approve and reply (no cockpit, no HTTP)",
+        kind="git",
+        run=s15_cli_only_steering.run,
+        profile="P5",
+        strict_close=True,
     ),
 )
 
