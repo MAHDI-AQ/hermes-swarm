@@ -289,6 +289,18 @@ _PROVIDER_UNAVAILABLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: MOD-05: a context-window overflow is a *shape* problem, not a task failure. It must never
+#: burn ``step.attempt``: the lane re-dispatches after the host compacts its transcript, or the
+#: step is reshaped (split) when its own packet is what no longer fits.
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"context[_ ](?:length|window)[_ ]?(?:exceeded|overflow|limit|error)"
+    r"|maximum context length|context window (?:is|exceeded|too)|prompt is too long"
+    r"|too many tokens|reduce the length of the messages|input (?:is )?too long"
+    r"|exceeds? (?:the )?(?:model'?s )?context|contextoverflow|contextwindowexceeded"
+    r"|string too long|request too large",
+    re.IGNORECASE,
+)
+
 
 def classify_provider_outage(exc: Any) -> dict[str, Any] | None:
     """Classify *exc* as a provider/infrastructure outage, else ``None``.
@@ -310,6 +322,17 @@ def classify_provider_outage(exc: Any) -> dict[str, Any] | None:
         raw_status = getattr(exc, "status_code", None) or getattr(exc, "status", None) or getattr(exc, "code", None)
         status = int(raw_status or 0)
     kind = ""
+    if _CONTEXT_OVERFLOW_RE.search(blob):
+        # Checked first: a 400 "context length exceeded" must never be read as an auth error.
+        return {
+            "kind": "context_window_exceeded",
+            "status": status or 400,
+            "reason": text.strip()[:240] or "context window exceeded",
+            "burns_attempt": False,
+            "park": "paused_context",
+            "resume": "auto_compact",
+            "action": "compact_or_reshape",
+        }
     if _PROVIDER_UNREACHABLE_RE.search(blob) or (status == 0 and "ConnectionRefusedError" in blob):
         kind = "provider_unreachable"
     elif status == 401 or _PROVIDER_AUTH_RE.search(blob):
@@ -340,6 +363,281 @@ def classify_provider_outage(exc: Any) -> dict[str, Any] | None:
 def is_provider_outage(exc: Any) -> bool:
     """True when *exc* is a provider/infrastructure outage rather than a task failure."""
     return classify_provider_outage(exc) is not None
+
+
+def _load_bus_module() -> Any:
+    """Resolve the plugin bus facade lazily (bare or package import mode), never at import time."""
+    for name in (
+        f"{_PLUGIN_PKG}.bus" if _PLUGIN_PKG else "",
+        "hermes_swarm.bus",
+        "swarm_bus_test_pkg.bus",
+        "bus",
+    ):
+        if not name:
+            continue
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+        try:
+            return importlib.import_module(name)
+        except Exception:
+            continue
+    return None
+
+
+#: A step that already burned a retry, or whose own context payload is this large, is reshaped
+#: (split) instead of re-sent — compaction alone would reproduce the same oversized turn.
+_CONTEXT_OVERFLOW_RESHAPE_CHARS = 120_000
+_CONTEXT_OVERFLOW_RESHAPE_ATTEMPT = 2
+
+
+def context_overflow_recovery(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    exc: Any,
+    *,
+    bus_mod: Any = None,
+    actor_session: str = "",
+    payload_chars: int = 0,
+) -> dict[str, Any]:
+    """MOD-05: decide and apply the recovery for a ``ContextWindowExceeded`` turn.
+
+    A one-off overflow on a young attempt is a *context* problem: the host compacts and the lane
+    re-dispatches, so the attempt counter is untouched. A second overflow (or a step whose own
+    packet is already huge) is a *shape* problem: ``reshape_step_for_failure`` splits the step.
+    Never raises; returns ``{"ok", "action", "burns_attempt", "next", ...}``.
+    """
+    classified = classify_provider_outage(exc)
+    if not classified or classified.get("kind") != "context_window_exceeded":
+        return {
+            "ok": False,
+            "action": "none",
+            "burns_attempt": False,
+            "reason": "not a context-window overflow",
+        }
+    bus = bus_mod if bus_mod is not None else _load_bus_module()
+    step: dict[str, Any] = {}
+    attempt = 1
+    packet_chars = int(payload_chars or 0)
+    if conn is not None and scope_id and int(step_id or 0) > 0:
+        try:
+            row = conn.execute(
+                "SELECT * FROM steps WHERE scope_id = ? AND step_id = ?",
+                (scope_id, int(step_id)),
+            ).fetchone()
+            step = dict(row) if row is not None else {}
+            attempt = max(1, int(step.get("attempt") or 1))
+            if not packet_chars:
+                packet_chars = len(str(step.get("work_packet_json") or ""))
+        except Exception as exc_row:
+            logger.debug("context_overflow_recovery step read failed: %s", exc_row)
+    oversized = packet_chars >= _CONTEXT_OVERFLOW_RESHAPE_CHARS
+    reshape = bool(oversized or attempt >= _CONTEXT_OVERFLOW_RESHAPE_ATTEMPT)
+    out: dict[str, Any] = {
+        "ok": True,
+        "kind": "context_window_exceeded",
+        "status": classified.get("status") or 400,
+        "burns_attempt": False,
+        "attempt": attempt,
+        "payload_chars": packet_chars,
+        "reason": classified.get("reason") or "",
+    }
+    if reshape and bus is not None and callable(getattr(bus, "reshape_step_for_failure", None)) and int(step_id or 0) > 0:
+        try:
+            res = bus.reshape_step_for_failure(
+                conn,
+                scope_id,
+                int(step_id),
+                reason=f"context window exceeded on attempt {attempt}",
+                actor_session=actor_session or "",
+            )
+            out["action"] = "reshape"
+            out["reshape"] = res
+            out["next"] = (
+                "The step was split so each child fits the model window; dispatch the new "
+                "child steps and let the host compaction handle the transcript."
+            )
+            return out
+        except Exception as exc_reshape:
+            logger.debug("reshape_step_for_failure failed (%s): %s", scope_id, exc_reshape)
+    out["action"] = "compact"
+    out["next"] = (
+        "Do not retry with the same payload: the host compacts this transcript on the next turn "
+        "and the lane re-dispatches automatically. If it recurs, split the step via hive_task."
+    )
+    return out
+
+
+# ── MOD-09: provider switches must not carry the previous provider's thinking blocks ──
+#
+# Anthropic-style ``thinking`` blocks (and Gemini ``thought_signature``/OpenAI ``reasoning``
+# payloads) are signed by the provider that produced them. Replaying them to a different
+# provider is either rejected outright or silently degrades the turn, so a switch strips them
+# from the transcript and rebuilds the warm child instead of mutating a live agent in place.
+
+_THINKING_MESSAGE_KEYS: tuple[str, ...] = (
+    "thinking",
+    "thinking_blocks",
+    "reasoning",
+    "reasoning_content",
+    "reasoning_details",
+    "signature",
+    "thought_signature",
+    "anthropic_signature",
+)
+_THINKING_CONTENT_TYPES: frozenset[str] = frozenset({"thinking", "redacted_thinking", "reasoning", "thought"})
+
+
+def _provider_family(provider: str) -> str:
+    raw = str(provider or "").strip().lower()
+    if not raw:
+        return ""
+    for family, markers in (
+        ("anthropic", ("anthropic", "claude")),
+        ("openai", ("openai", "azure", "gpt")),
+        ("google", ("google", "gemini", "vertex")),
+        ("deepseek", ("deepseek",)),
+        ("xai", ("xai", "grok")),
+        ("local", ("ollama", "llama.cpp", "lmstudio", "vllm", "local", "custom")),
+    ):
+        if any(m in raw for m in markers):
+            return family
+    return raw.split("/", 1)[0]
+
+
+def provider_switch_requires_rebuild(
+    member: dict[str, Any] | None,
+    *,
+    model: str = "",
+    provider: str = "",
+) -> bool:
+    """True when a warm member's model/provider moved, so its live agent must be rebuilt."""
+    row = member or {}
+    prev_model = str(row.get("model") or "").strip()
+    prev_provider = str(row.get("provider") or "").strip()
+    new_model = str(model or "").strip()
+    new_provider = str(provider or "").strip() or prev_provider
+    if new_model and new_model != prev_model:
+        return True
+    if new_provider and prev_provider and new_provider != prev_provider:
+        return True
+    return bool(
+        new_provider
+        and prev_provider
+        and _provider_family(new_provider) != _provider_family(prev_provider)
+    )
+
+
+def strip_provider_thinking_blocks(
+    history: Any,
+    *,
+    from_provider: str = "",
+    to_provider: str = "",
+) -> tuple[Any, int]:
+    """Return ``(history, removed)`` with provider-signed thinking blocks stripped.
+
+    Only acts on a genuine provider move (both providers known and different families): the same
+    provider keeps its signed blocks, which are part of the KV-cache prefix (CTX-02).
+    """
+    fam_from, fam_to = _provider_family(from_provider), _provider_family(to_provider)
+    if not fam_from or not fam_to or fam_from == fam_to:
+        return history, 0
+    if not isinstance(history, list):
+        return history, 0
+    removed = 0
+    cleaned: list[Any] = []
+    for msg in history:
+        if not isinstance(msg, dict):
+            cleaned.append(msg)
+            continue
+        item = dict(msg)
+        for key in _THINKING_MESSAGE_KEYS:
+            if key in item:
+                item.pop(key, None)
+                removed += 1
+        content = item.get("content")
+        if isinstance(content, list):
+            kept = []
+            for block in content:
+                if isinstance(block, dict) and str(block.get("type") or "").strip().lower() in _THINKING_CONTENT_TYPES:
+                    removed += 1
+                    continue
+                if isinstance(block, dict) and set(block.keys()) <= {"signature", "type"}:
+                    removed += 1
+                    continue
+                kept.append(block)
+            if kept != content:
+                item["content"] = kept
+        cleaned.append(item)
+    return cleaned, removed
+
+
+def apply_provider_switch(
+    child: Any,
+    *,
+    model: str = "",
+    provider: str = "",
+    from_provider: str = "",
+) -> dict[str, Any]:
+    """Move a warm child onto a new model/provider and drop incompatible thinking blocks.
+
+    The host rebuilds its client from ``child.model``/``child.provider`` on the next turn, so
+    updating those two attributes *is* the rebuild; the transcript surgery keeps the history
+    replayable. Never raises.
+    """
+    out: dict[str, Any] = {"ok": False, "model_changed": False, "provider_changed": False, "thinking_blocks_removed": 0}
+    if child is None:
+        return out
+    new_model = str(model or "").strip()
+    new_provider = str(provider or "").strip()
+    prev_provider = str(from_provider or getattr(child, "provider", "") or "").strip()
+    try:
+        if new_model and str(getattr(child, "model", "") or "").strip() != new_model:
+            child.model = new_model
+            out["model_changed"] = True
+        if new_provider and str(getattr(child, "provider", "") or "").strip() != new_provider:
+            child.provider = new_provider
+            out["provider_changed"] = True
+        for attr in ("messages", "_delegate_continue_history"):
+            history = getattr(child, attr, None)
+            stripped, removed = strip_provider_thinking_blocks(
+                history, from_provider=prev_provider, to_provider=new_provider or prev_provider
+            )
+            if removed and stripped is not None:
+                try:
+                    setattr(child, attr, stripped)
+                except Exception:
+                    pass
+                out["thinking_blocks_removed"] += int(removed)
+        out["ok"] = True
+        return out
+    except Exception as exc:
+        logger.debug("apply_provider_switch failed: %s", exc)
+        out["error"] = str(exc)
+        return out
+
+
+def apply_provider_switch_to_runner(
+    scope_id: str,
+    child_session: str,
+    *,
+    model: str = "",
+    provider: str = "",
+    from_provider: str = "",
+) -> dict[str, Any]:
+    """Apply a model/provider switch to a live warm child registered by ``cancel_steer``."""
+    try:
+        from . import cancel_steer as _cs
+    except Exception:
+        return {"ok": False, "error": "cancel_steer unavailable"}
+    runners = getattr(_cs, "_ACTIVE_RUNNERS", None) or {}
+    key = (str(scope_id), str(child_session))
+    entry = runners.get(key)
+    agent = (entry or {}).get("agent")
+    if agent is None:
+        return {"ok": False, "reason": "no_live_child"}
+    return apply_provider_switch(agent, model=model, provider=provider, from_provider=from_provider)
 
 
 def _resolve_reasoning_effort(
@@ -885,19 +1183,29 @@ def _build_child_kwargs(
     subagent_id: str | None = None,
     session_id: str | None = None,
     expect_endpoint: tuple[str, str] | None = None,
+    max_tokens: int | None = None,
+    max_iterations: int | None = None,
+    max_step_turns: int | None = None,
 ) -> dict[str, Any]:
     """Keyword-only argument dict matching agent.subagents.results._build_child_preserving_parent_tools."""
+    iterations = int(max_iterations) if max_iterations else _resolve_child_max_iterations(parent_agent)
+    if max_step_turns and int(max_step_turns) > 0:
+        iterations = min(iterations, int(max_step_turns))
     kw: dict[str, Any] = {
         "task_index": 0,
         "goal": goal,
         "context": context,
         "toolsets": list(toolsets) if toolsets else None,
         "model": model,
-        "max_iterations": _resolve_child_max_iterations(parent_agent),
+        "max_iterations": max(1, iterations),
         "task_count": 1,
         "parent_agent": parent_agent,
         "role": role or "leaf",
     }
+    # MOD-06: a per-response cap is only forwarded when the host builder declares it, so no
+    # stray kwarg can break a child build on an older host.
+    if max_tokens and int(max_tokens) > 0:
+        kw["max_tokens"] = int(max_tokens)
     if override_provider:
         kw["override_provider"] = override_provider
     if override_reasoning_effort:

@@ -39,7 +39,7 @@ EXPECTED_PROP_COUNTS = {
     "hive_artifact": 18,
     "hive_task": 23,
     "hive_review": 20,
-    "hive_scope": 42,
+    "hive_scope": 43,
     "hive_spawn": 19,
 }
 
@@ -53,6 +53,7 @@ EXPECTED_ACTIONS = {
     "hive_task": {
         "dag", "claim", "split", "plan_steps", "cancel", "reparent",
         "skip", "requeue", "lease", "checkpoint", "adopt_winner",
+        "pause_step", "resume_step",
     },
     "hive_review": {"open", "critique", "vote", "resolve", "status"},
     "hive_scope": {
@@ -117,7 +118,11 @@ def test_cold_chat_schema_budget_preserves_every_action_and_property():
 
     all_chars = len(json.dumps(schemas.ALL_SCHEMAS))
     leaf_chars = len(json.dumps(schemas.LEAF_SCHEMAS))
-    assert all_chars <= 12_000, f"ALL_SCHEMAS diet regressed: {all_chars} chars"
+    # Ceiling raised by 400 chars in Wave 3.4 for two genuinely new capabilities, not prose:
+    # TOPO-07 ``pause_step``/``resume_step`` actions on hive_task and TOPO-10's ``workflow``
+    # property on hive_scope. The token ceilings below are the real cold-chat contract and did
+    # not move; a further bump needs a new capability to justify it.
+    assert all_chars <= 12_400, f"ALL_SCHEMAS diet regressed: {all_chars} chars"
     assert all_chars / 4.0 <= 4600, f"ALL_SCHEMAS exceeds 4,600 tok: {all_chars / 4.0:.1f}"
     assert leaf_chars / 4.0 <= 500, f"swarm-leaf exceeds 500 tok: {leaf_chars / 4.0:.1f}"
 

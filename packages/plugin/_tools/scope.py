@@ -131,6 +131,11 @@ def _open_scope_impl(
         vision_anchor["goal"], vision_anchor["constraints"], vision_anchor["acceptance"], explicit_domain, ctx
     )
     loop_spec: dict[str, Any] = {"tier": tier, "domain_profile": eff_domain}
+    requested_workflow = _t._text(args.get("workflow"), "workflow", limit=64).strip().lower()
+    if requested_workflow:
+        # TOPO-10: the workflow is the scope's declared DAG shape, so it is recorded on the
+        # scope the moment it opens — a later launch/reopen plans from the same template.
+        loop_spec["workflow"] = requested_workflow
     if workstream:
         loop_spec["workstream"] = workstream
     if tree_cap > 0:
@@ -1024,10 +1029,50 @@ def _scope_action_launch(
     mod = _profiles_mod()
     team: dict[str, Any] = {}
     plan: dict[str, Any] = {"planned": False, "created_step_ids": []}
-    if mod is not None:
+    workflow_name = _t._text(args.get("workflow"), "workflow", limit=64).strip().lower()
+    if not workflow_name:
+        # TOPO-10: a workflow recorded at `open`/`reopen` is the scope's declared DAG shape. An
+        # explicit launch argument wins, otherwise plan from what the scope already declares — the
+        # two entry points must not disagree about the template.
+        _lp_launch = _t._driver._json_loads((_t._bus.scope_get(conn, scope_id) or {}).get("loop_spec_json"), {})
+        if isinstance(_lp_launch, dict):
+            workflow_name = str(_lp_launch.get("workflow") or "").strip().lower()
+    workflow_record: dict[str, Any] = {}
+    if workflow_name:
+        # TOPO-10: an explicit workflow replaces the preset's generic lane fan-out — the
+        # template is the DAG, the profile only sizes the seats.
+        wf_plan = _workflow_launch_plan(
+            conn,
+            scope_id,
+            workflow_name,
+            goal=goal,
+            paths=paths,
+            project_root=project_root,
+            session_id=session_id,
+            steps_before=steps_before,
+        )
+        if not wf_plan.get("ok"):
+            known = _tool_workflow_names(project_root)
+            return _t._fail(
+                str(wf_plan.get("error") or "workflow could not be planned"),
+                error_code="unknown_workflow",
+                scope_id=scope_id,
+                known_workflows=known,
+                next=(
+                    "Call hive_scope(action='launch', goal=..., workflow='"
+                    + (known[0] if known else "tdd")
+                    + "') with one of: "
+                    + ", ".join(known)
+                    + ", or drop .swarm/workflows/<name>.yaml in the repo and retry."
+                ),
+            )
+        team = dict(wf_plan.get("team") or {})
+        plan = dict(wf_plan.get("plan") or plan)
+        workflow_record = dict(wf_plan.get("workflow") or {})
+    elif mod is not None:
         with contextlib.suppress(Exception):
             team = dict(mod.auto_team_plan(str(choice.get("profile") or mod.DEFAULT_PROFILE)) or {})
-    if auto_team and team and steps_before == 0:
+    if auto_team and team and steps_before == 0 and not workflow_name:
         lanes = [dict(lane) for lane in team.get("lanes") or []]
         judges = [dict(judge) for judge in team.get("judges") or []]
         subtasks: list[dict[str, Any]] = []
@@ -1171,6 +1216,7 @@ def _scope_action_launch(
         plan=plan,
         dispatch=dispatch,
         auto_team=bool(auto_team),
+        **({"workflow": workflow_record} if workflow_record else {}),
         **( {"reused_existing": True} if reused else {}),
         **repo_info,
         next=(
@@ -1179,6 +1225,112 @@ def _scope_action_launch(
             else "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
         ),
     )
+
+
+
+def _workflow_launch_plan(
+    conn: Any,
+    scope_id: str,
+    name: str,
+    *,
+    goal: str,
+    paths: list[str],
+    project_root: str,
+    session_id: str = "",
+    steps_before: int = 0,
+) -> dict[str, Any]:
+    """Plan a ``hive_scope(action='launch', workflow=...)`` from a declarative template (TOPO-10).
+
+    The template owns the DAG shape (lanes, roles, dependencies, race groups); the launch only
+    adds the goal and the caller's paths. A repository's ``.swarm/workflows/<name>.yaml`` wins
+    over a built-in of the same name. Planning happens once per scope: a re-launch reuses the
+    steps that already exist instead of duplicating the template.
+    """
+    load_fn = getattr(_t._bus, "load_workflow", None)
+    if not callable(load_fn):
+        return {"ok": False, "error": "workflow templates unavailable in this bus build"}
+    template = load_fn(name, project_root=project_root)
+    if not template:
+        catalog_fn = getattr(_t._bus, "workflow_catalog", None)
+        names: list[str] = []
+        with contextlib.suppress(Exception):
+            names = [str(row.get("name") or "") for row in (catalog_fn(project_root=project_root) or []) if row.get("name")]
+        return {
+            "ok": False,
+            "error": f"unknown workflow {name!r}",
+            "known_workflows": names,
+        }
+    subs_fn = getattr(_t._bus, "workflow_subtasks", None)
+    subtasks = subs_fn(template, goal=goal, paths=paths) if callable(subs_fn) else []
+    plan: dict[str, Any] = {"planned": False, "created_step_ids": [], "workflow": template["name"], "steps": []}
+    if steps_before == 0 and subtasks:
+        plan_fn = getattr(_t._bus, "plan_steps", None)
+        if callable(plan_fn):
+            res = plan_fn(
+                conn,
+                scope_id,
+                subtasks,
+                actor_session=str(session_id or ""),
+                default_role="coder",
+                kind="lane",
+                wave_num=1,
+            )
+            plan.update(
+                {
+                    "planned": bool(res.get("ok")),
+                    "created_step_ids": list(res.get("created_step_ids") or []),
+                    "error": ("" if res.get("ok") else str(res.get("error") or "plan_steps refused")),
+                }
+            )
+        else:
+            plan["error"] = "plan_steps unavailable in this bus build"
+        if not plan.get("planned"):
+            return {
+                "ok": False,
+                "error": f"workflow {name!r} could not be planned: {plan.get('error') or 'no steps created'}",
+            }
+    lanes: list[dict[str, Any]] = []
+    judges: list[dict[str, Any]] = []
+    for step in template.get("steps") or []:
+        row = {"name": step["name"], "role": step["role"]}
+        is_judge = False
+        with contextlib.suppress(Exception):
+            is_judge = bool(_t._driver.resolve_role_profile(step["role"]).can_judge)
+        (judges if is_judge else lanes).append(row)
+    plan["steps"] = [step["name"] for step in template.get("steps") or []]
+    first_fn = getattr(_t._bus, "workflow_first_turn", None)
+    first = dict(first_fn(template) or {}) if callable(first_fn) else {}
+    return {
+        "ok": True,
+        "plan": plan,
+        "team": {
+            "profile": None,
+            "topology": str(template.get("topology") or "flat"),
+            "seats": len(template.get("steps") or []),
+            "lanes": lanes,
+            "judges": judges,
+            "first_turn": first,
+        },
+        "workflow": {
+            "name": template["name"],
+            "title": template.get("title") or template["name"],
+            "summary": template.get("summary") or "",
+            "topology": str(template.get("topology") or "flat"),
+            "source": template.get("source") or "builtin",
+            "steps": [step["name"] for step in template.get("steps") or []],
+            "planned_step_ids": list(plan.get("created_step_ids") or []),
+        },
+    }
+
+
+def _tool_workflow_names(project_root: str = "") -> list[str]:
+    """Names offered by a refusal message (built-ins plus the repo's own workflow files)."""
+    catalog_fn = getattr(_t._bus, "workflow_catalog", None)
+    if not callable(catalog_fn):
+        return []
+    with contextlib.suppress(Exception):
+        return [str(row.get("name") or "") for row in (catalog_fn(project_root=project_root) or []) if row.get("name")]
+    return []
 
 
 def _scope_resize_authorized(conn: Any, scope_id: str, session_id: str) -> tuple[bool, str]:
@@ -1732,6 +1884,21 @@ def _hive_scope_body(
                 (json.dumps(lp, ensure_ascii=False), scope_id),
             ),
         )
+        # TOPO-07: the step-level half of a suspension is persisted too, so a suspend/resume
+        # round trip survives a restart and restores every open lane it parked (mark_spec=False
+        # because the loop_spec write above already carries the suspension flags).
+        paused_steps: list[int] = []
+        resumed_steps: list[dict[str, Any]] = []
+        pause_fn = getattr(_t._bus, "scope_pause", None)
+        resume_fn = getattr(_t._bus, "scope_resume", None)
+        if is_susp and callable(pause_fn):
+            with contextlib.suppress(Exception):
+                p_res = pause_fn(conn, scope_id, reason=reason, actor_session=canon_caller or session_id, mark_spec=False)
+                paused_steps = [int(x) for x in (p_res.get("paused_step_ids") or [])]
+        elif not is_susp and callable(resume_fn):
+            with contextlib.suppress(Exception):
+                r_res = resume_fn(conn, scope_id, reason=reason, actor_session=canon_caller or session_id, mark_spec=False)
+                resumed_steps = list(r_res.get("resumed_steps") or [])
         mute_fn = getattr(_t._bus, "scope_set_watchdog_muted", None)
         if callable(mute_fn):
             with contextlib.suppress(Exception):
@@ -1748,6 +1915,8 @@ def _hive_scope_body(
             suspended=is_susp,
             primary_unlocked=is_susp,
             state=st_cur,
+            paused_step_ids=paused_steps,
+            resumed_steps=resumed_steps,
         )
 
     if action == "audit_verify":
@@ -1915,6 +2084,27 @@ def _hive_scope_body(
             )
             if not is_auth:
                 return _t._fail("only the scope owner or coordinator may integrate worktrees", error_code="unauthorized")
+        # TOPO-06: a child scope has no ``project_root`` integration of its own. Its lanes already
+        # merged onto the parent's integrate branch, and the parent is the only scope allowed to
+        # land that tree — integrating here would mutate project_root underneath sibling lanes.
+        plan_fn = getattr(_t._bus, "scope_integrate_plan", None)
+        plan = plan_fn(conn, scope_id) if callable(plan_fn) else {}
+        if isinstance(plan, dict) and str(plan.get("target") or "") == "parent_integrate":
+            return _t._ok(
+                action="integrate",
+                scope_id=scope_id,
+                integrated=False,
+                deferred=True,
+                integrate_target="parent_integrate",
+                parent_scope_id=str(plan.get("parent_scope_id") or ""),
+                mutates_project_root=False,
+                siblings=list(plan.get("siblings") or []),
+                reason=str(plan.get("reason") or ""),
+                next=(
+                    "Child scope: its lanes are on the parent's integrate branch. Close this scope and let "
+                    "the parent (@coordinator) integrate; project_root is never written from here."
+                ),
+            )
         int_fn = getattr(_t._driver, "integrate_scope_worktrees", None)
         if not callable(int_fn):
             return _t._fail("integrate_scope_worktrees unavailable")
@@ -2185,6 +2375,22 @@ def _hive_scope_body(
         return _scope_action_ack_root_changes(tctx, action, scope_id, session_id=session_id, **kwargs)
 
     if action == "close":
+        # TOPO-07: a parked step is non-terminal but invisible to the close gate's own status
+        # scan, so a close must refuse by name instead of closing over a lane the coordinator
+        # explicitly postponed.
+        paused_fn = getattr(_t._bus, "paused_step_ids", None)
+        paused_ids = list(paused_fn(conn, scope_id) or []) if callable(paused_fn) else []
+        if paused_ids and not _t._parse_bool(args.get("force"), False):
+            return _t._fail(
+                f"scope {scope_id!r} has paused step(s) {paused_ids}",
+                error_code="paused_steps",
+                scope_id=scope_id,
+                paused_step_ids=paused_ids,
+                next=(
+                    "Resume them with hive_task(action='resume_step', task=#{id}) / "
+                    "hive_scope(action='resume'), or pass force=True to abandon them."
+                ),
+            )
         res_raw = _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
         _scope_sync_catalog_verified(conn, res_raw)
         return res_raw
@@ -2196,5 +2402,5 @@ def _hive_scope_body(
 
     return _t._fail(
         "action must be one of: open, launch, resize, status, suspend, resume, retire, cancel, close, reopen, "
-        "ack_root_changes, history, inspect_archive"
+        "integrate, fork, ack_root_changes, history, inspect_archive"
     )

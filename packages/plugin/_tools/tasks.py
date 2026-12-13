@@ -322,7 +322,10 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
     args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
     action = _t._text(args.get("action"), "action", limit=32).strip().lower()
     if not action:
-        return _t._fail("action is required", next="Pass action='dag'|'claim'|'split'|'lease'|'checkpoint'.")
+        return _t._fail(
+            "action is required",
+            next="Pass action='dag'|'claim'|'split'|'pause_step'|'resume_step'|'lease'|'checkpoint'.",
+        )
     scope_row = _t._bus.scope_get(conn, scope_id) or {}
     canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
     caller_name = _t._caller_name(conn, scope_id, session_id)
@@ -1045,6 +1048,69 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         _t._driver.signal_board_event()
         return _t._ok(scope_id=scope_id, action="plan_steps", planned=created_planned, count=len(created_planned))
 
+    if action in ("pause_step", "resume_step"):
+        # TOPO-07: park/un-park a single lane. The record lives in SQLite (steps.status +
+        # work_packet_json.pause), so a pause survives a restart and the runner/watchdog skip
+        # the lane instead of reviving or retrying it.
+        is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+        if session_id and not is_owner_or_coord:
+            return _t._fail(f"Only @coordinator or scope owner may {action} tasks.", error_code="unauthorized")
+        task_ref = args.get("task") if args.get("task") is not None else args.get("step_id")
+        target_sid = _t._resolve_step_id_ref(conn, scope_id, task_ref)
+        if target_sid <= 0:
+            return _t._fail(
+                f"task {task_ref!r} not found in scope {scope_id!r}",
+                next="Call hive_task(action='dag') to inspect task IDs.",
+            )
+        reason_p = _t._text(args.get("summary") or args.get("reason"), "reason", limit=2000).strip()
+        actor = canon_caller or session_id
+        fn = getattr(_t._bus, "step_pause" if action == "pause_step" else "step_resume", None)
+        if not callable(fn):
+            return _t._fail(f"{action} unavailable in this bus build")
+        res_p = fn(conn, scope_id, target_sid, reason=reason_p, actor_session=actor)
+        if not isinstance(res_p, dict) or not res_p.get("ok", True):
+            return _t._fail(
+                str((res_p or {}).get("error") or f"{action} failed"),
+                error_code="pause_refused",
+                scope_id=scope_id,
+                step_id=target_sid,
+                next=(
+                    "A terminal step cannot be paused; inspect it with hive_task(action='dag') "
+                    "and pause an open lane instead."
+                ),
+            )
+        _t._driver.signal_board_event()
+        paused_ids_fn = getattr(_t._bus, "paused_step_ids", None)
+        paused_now = list(paused_ids_fn(conn, scope_id) or []) if callable(paused_ids_fn) else []
+        if action == "pause_step":
+            return _t._ok(
+                scope_id=scope_id,
+                action="pause_step",
+                step_id=target_sid,
+                status=str(res_p.get("status") or ""),
+                from_status=str(res_p.get("from_status") or ""),
+                changed=not bool(res_p.get("already")),
+                paused_step_ids=paused_now,
+                next=(
+                    "Plan the prerequisite with hive_task(action='plan_steps', steps=[...]), rewire it with "
+                    f"hive_task(action='reparent', task=#{target_sid}, depends_on=[...]), then "
+                    f"hive_task(action='resume_step', task=#{target_sid})."
+                ),
+            )
+        return _t._ok(
+            scope_id=scope_id,
+            action="resume_step",
+            step_id=target_sid,
+            status=str(res_p.get("status") or ""),
+            resumed=bool(res_p.get("resumed")),
+            paused_step_ids=paused_now,
+            next=(
+                "The lane is live again; it will be woken on its next turn."
+                if res_p.get("resumed")
+                else "That step was not paused; nothing changed."
+            ),
+        )
+
     if action in ("cancel", "reparent", "skip", "requeue"):
         is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
         if session_id and not is_owner_or_coord:
@@ -1204,4 +1270,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         _t._driver.signal_board_event()
         return _t._ok(scope_id=scope_id, action="requeue", step_id=target_sid, status="pending", max_attempts=new_max, recovered_orphan=is_step_orphaned)
 
-    return _t._fail("action must be one of: dag, claim, split, plan_steps, lease, checkpoint, adopt_winner, cancel, reparent, skip, requeue")
+    return _t._fail(
+        "action must be one of: dag, claim, split, plan_steps, lease, checkpoint, adopt_winner, cancel, reparent, "
+        "skip, requeue, pause_step, resume_step"
+    )

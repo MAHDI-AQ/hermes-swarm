@@ -446,6 +446,12 @@ def _hive_spawn_batch(
             }
             if res.get("waiting_on"):
                 row["waiting_on"] = res["waiting_on"]
+            if res.get("port_lease"):
+                row["port_lease"] = res["port_lease"]
+            if res.get("inherited_mcp"):
+                row["inherited_mcp"] = list(res["inherited_mcp"])
+            if res.get("dropped_toolsets"):
+                row["dropped_toolsets"] = list(res["dropped_toolsets"])
             (skipped if res.get("deduped") else spawned).append(row)
         else:
             errors.append(
@@ -482,7 +488,10 @@ def _hive_spawn_batch(
     )
 
 def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
-    args = _t._unwrap_args(args)
+    try:
+        args = _t._unwrap_args(args, strict=True)
+    except ValueError as exc:
+        return _t._fail(str(exc), error_code="invalid_param")
     # Single source of truth for the child-turn concurrency cap: publish the runner semaphore's
     # value before any spawn so the advertised limits can never drift from what is enforced.
     _reconcile_children_max(kwargs.get("ctx") or _t.get_ctx())
@@ -678,6 +687,53 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
     spawn_allowed_paths = list(allowed_paths) if eff.can_write else []
     if eff.can_write and spawn_allowed_paths and scratch_dir and scratch_dir not in spawn_allowed_paths:
         spawn_allowed_paths.append(scratch_dir)
+
+    # ── Wave 3.4A (TOOL-06): a dev-server port lease per lane ─────────────────
+    # A writer that starts a dev server binds the pair leased to its lane; a judge verifying a web
+    # app is handed the exact localhost URL of the candidate lane instead of guessing.
+    port_lease: dict[str, Any] = {}
+    port_lease_verify = False
+    if eff.can_write and not _t._driver.is_coordinator_role(profile.name):
+        with contextlib.suppress(Exception):
+            port_lease = dict(_t.allocate_lane_port(scope_id, lane_name) or {})
+    elif profile.can_judge:
+        target_lane = str(
+            args.get("verify_of_lane") or args.get("target") or args.get("verify_of") or ""
+        ).strip().lstrip("@")
+        if not target_lane:
+            tgt_step = _t._int(args.get("verify_of_step"), 0, low=0) or _t._int(args.get("target_step_id"), 0, low=0)
+            if tgt_step > 0:
+                trow = _t._driver._step_fetch(conn, scope_id, int(tgt_step)) or {}
+                target_lane = str(trow.get("lane_key") or trow.get("name") or "").strip().lstrip("@")
+        if target_lane:
+            with contextlib.suppress(Exception):
+                port_lease = dict(_t.lane_port_lease(scope_id, target_lane) or {})
+                port_lease_verify = bool(port_lease)
+
+    # ── Wave 3.4A (TOOL-05): multimodal image handoff for vision roles ───────
+    # Only paths are persisted; the data URLs are built at launch time in the runner so the bus
+    # never stores megabytes of base64 per step.
+    image_paths: list[str] = []
+    image_hints: list[str] = []
+    image_skipped: list[dict[str, Any]] = []
+    raw_images = (
+        args.get("images")
+        if args.get("images") is not None
+        else (
+            args.get("attachments")
+            if args.get("attachments") is not None
+            else (args.get("image") or args.get("screenshot") or args.get("screenshots") or args.get("screenshot_path"))
+        )
+    )
+    if raw_images:
+        try:
+            with contextlib.suppress(Exception):
+                handoff = _t.image_handoff_blocks(raw_images, profile=profile)
+                image_paths = list(handoff.get("paths") or [])
+                image_hints = list(handoff.get("hints") or [])
+                image_skipped = list(handoff.get("skipped") or [])
+        except ValueError:
+            image_skipped = [{"reason": "unparsable attachments"}]
 
     sc_state = str(scope_row.get("state") or "").strip().lower()
     if sc_state in ("closed", "cancelled"):
@@ -1112,6 +1168,10 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 **({"worktree_path": wt_info["worktree_path"], "branch_name": wt_info["branch_name"], "base_sha": wt_info.get("base_sha", "")} if wt_info else {}),
                 **({"judge_worktree": True, "review_tree": {"candidate_sha": wt_info.get("candidate_sha", ""), "base_sha": wt_info.get("base_sha", "")}} if (wt_info and wt_info.get("judge_worktree")) else {}),
                 **({"allow_dep_install": True} if allow_dep_install else {}),
+                **({"port_lease": port_lease} if port_lease else {}),
+                **({"verify_port_lease": True} if port_lease_verify else {}),
+                **({"image_attachments": image_paths} if image_paths else {}),
+                **({"image_hints": image_hints} if image_hints else {}),
             },
         )
         if max_attempts_arg > 0:
@@ -1155,6 +1215,9 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         spawn_overrides["allowed_paths"] = spawn_allowed_paths
     if model_tier:
         spawn_overrides["model_tier"] = model_tier
+    max_tokens_arg = _t._int(args.get("max_tokens"), 0, low=0)
+    if max_tokens_arg:
+        spawn_overrides["max_tokens"] = max_tokens_arg
     if read_only is not None:
         spawn_overrides["read_only"] = read_only
     if workstream:
@@ -1189,6 +1252,13 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             retry_pkt["base_sha"] = wt_info.get("base_sha", "")
             if wt_info.get("judge_worktree"):
                 retry_pkt["judge_worktree"] = True
+        if port_lease:
+            retry_pkt["port_lease"] = port_lease
+            if port_lease_verify:
+                retry_pkt["verify_port_lease"] = True
+        if image_paths:
+            retry_pkt["image_attachments"] = image_paths
+            retry_pkt["image_hints"] = image_hints
         if retry_pkt:
             with contextlib.suppress(Exception):
                 _t._driver._update_step_packet(conn, scope_id, int(step_id), retry_pkt)
@@ -1294,6 +1364,10 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                     {"capacity_agent_id": cap_mod.agent_key(scope_id, step_id)},
                 )
     res = _t._driver.spawn_step(ctx, conn, scope_id, step_id, **spawn_overrides)
+    if isinstance(res, dict) and not res.get("ok") and port_lease and not port_lease_verify:
+        # The lease belonged to a launch that never happened; free it for the retry.
+        with contextlib.suppress(Exception):
+            _t.release_lane_port(scope_id, lane_name)
     if isinstance(res, dict) and res.get("ok"):
         wt_cs = str(res.get("child_session") or "").strip()
         if wt_cs and step_id > 0 and eff.can_write and spawn_allowed_paths:
@@ -1376,6 +1450,24 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 slim["waiting_on"] = res["waiting_on"]
         if race_group:
             slim["race_group"] = race_group
+        if port_lease:
+            slim["port_lease"] = {
+                "port": int(port_lease.get("port") or 0),
+                "extra": int(port_lease.get("extra") or 0),
+                "url": str(port_lease.get("url") or ""),
+            }
+        if image_paths:
+            slim["image_attachments"] = list(image_paths)
+        if image_skipped:
+            slim["image_skipped"] = list(image_skipped)
+        # TOOL-01/TOOL-08: tell the caller which parent MCP servers came along and which were
+        # dropped, instead of leaving inheritance invisible.
+        inherited_mcp = list(res.get("inherited_mcp") or [])
+        dropped_toolsets = list(res.get("dropped_toolsets") or [])
+        if inherited_mcp:
+            slim["inherited_mcp"] = inherited_mcp
+        if dropped_toolsets:
+            slim["dropped_toolsets"] = dropped_toolsets
         if wt_info:
             slim["worktree_path"] = wt_info["worktree_path"]
             slim["branch_name"] = wt_info["branch_name"]

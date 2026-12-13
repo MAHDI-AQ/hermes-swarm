@@ -91,6 +91,241 @@ def step_list(conn: sqlite3.Connection, scope_id: str, *, status: str | None = N
     sql = "SELECT * FROM steps WHERE scope_id=?" + (" AND status=?" if status else "") + " ORDER BY step_id ASC"
     return [dict(r) for r in conn.execute(sql, [scope_id, status] if status else [scope_id]).fetchall()]
 
+
+#: TOPO-07: a step the coordinator has parked. It is deliberately *not* terminal (so the scope
+#: cannot close or digest past it) and it is invisible to readiness/claims until resumed. The
+#: status it had when it was parked lives in ``work_packet_json["pause"]["from_status"]``, so a
+#: pause -> insert prerequisite -> resume round trip restores the lane losslessly.
+STEP_PAUSED = "paused"
+
+#: Statuses a paused step may be restored to. Anything else (a corrupted packet) falls back to
+#: ``pending`` — the safe restart point, never a silently ``done`` step.
+_STEP_RESUMABLE_STATUSES = ("pending", "active", "waiting", "blocked")
+
+
+def _step_pause_record(step: dict[str, Any] | None) -> dict[str, Any]:
+    """The persisted pause record for a step row (``{}`` when it was never paused)."""
+    pkt = _b._parse_meta((step or {}).get("work_packet_json"))
+    raw = pkt.get("pause") if isinstance(pkt, dict) else None
+    return raw if isinstance(raw, dict) else {}
+
+
+def step_is_paused(step: dict[str, Any] | None) -> bool:
+    """True when *step* is parked (status ``paused`` or an active pause record).
+
+    Consulted by ``_runner/outer_loop.py`` before it auto-chains, retries or closes, by
+    ``_bus.steps_dag.step_claim_ready``/``_bus.steps.step_ready`` (a paused step is never
+    ready) and by the watchdog's stranded-step set, which only revives ``pending``/
+    ``active``/``waiting`` lanes.
+    """
+    if not isinstance(step, dict):
+        return False
+    if str(step.get("status") or "").strip().lower() == STEP_PAUSED:
+        return True
+    return bool(_step_pause_record(step).get("active"))
+
+
+def paused_step_ids(conn: sqlite3.Connection, scope_id: str) -> list[int]:
+    """Step ids parked in *scope_id* (SQLite is the only source of truth for a pause)."""
+    if not scope_id:
+        return []
+    rows = conn.execute(
+        "SELECT step_id, status, work_packet_json FROM steps WHERE scope_id=? AND status=? ORDER BY step_id ASC",
+        (scope_id, STEP_PAUSED),
+    ).fetchall()
+    return [int(r["step_id"]) for r in rows]
+
+
+def _pause_step_tx(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step: dict[str, Any],
+    *,
+    reason: str = "",
+    actor_session: str = "",
+    scope_wide: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Park one step inside an open transaction: record its prior status, release its claims.
+
+    Shared by :func:`step_pause` and ``scope_ops.scope_pause`` so a scope-wide pause and a
+    single ``hive_task(action='pause_step')`` persist the exact same record.
+    """
+    st = str(step.get("status") or "").strip().lower()
+    sid_i = int(step.get("step_id") or 0)
+    pause = _step_pause_record(step)
+    if pause.get("active") or st == STEP_PAUSED:
+        return {"ok": True, "already": True, "step_id": sid_i, "status": STEP_PAUSED, "from_status": str(pause.get("from_status") or "pending")}
+    if st in ("done", "skipped"):
+        return {"ok": False, "error": f"step #{sid_i} is already terminal ({st}); nothing to pause", "step_id": sid_i, "status": st}
+    ts = float(now if now is not None else _b._now())
+    pkt = _b._parse_meta(step.get("work_packet_json"))
+    if not isinstance(pkt, dict):
+        pkt = {}
+    history = pkt.get("pause_history")
+    hist = list(history) if isinstance(history, list) else []
+    record = {
+        "active": True,
+        "from_status": st if st in _STEP_RESUMABLE_STATUSES else "pending",
+        "paused_ts": ts,
+        "paused_by": str(actor_session or "")[:128],
+        "reason": str(reason or "").strip()[:900],
+        "scope_wide": bool(scope_wide),
+    }
+    pkt["pause"] = record
+    pkt["pause_history"] = (hist + [dict(record)])[-20:]
+    conn.execute(
+        "UPDATE steps SET status=?, work_packet_json=? WHERE scope_id=? AND step_id=?",
+        (STEP_PAUSED, json.dumps(pkt, ensure_ascii=False), scope_id, sid_i),
+    )
+    # A parked lane must not keep the paths it was writing: the prerequisite the coordinator
+    # inserts next (see ``step_reparent``) has to be able to claim them.
+    rel_rows = conn.execute(
+        "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND holder_session=?",
+        (scope_id, f"step:{sid_i}"),
+    ).fetchall()
+    if rel_rows:
+        conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, f"step:{sid_i}"))
+        for rr in rel_rows:
+            _b._log_claim_history(
+                conn, scope_id, str(rr["item"]), holder_session=f"step:{sid_i}", action="release",
+                actor_session=actor_session or "step_pause", lease_gen=int(rr["lease_gen"] or 1), ts=ts,
+                expires_ts=float(rr["expires_ts"] or 0.0),
+            )
+    _sync_fn = getattr(_b, "_sync_member_roster_after_step_stop_tx", None)
+    if callable(_sync_fn):
+        _sync_fn(conn, scope_id, str(step.get("child_session") or ""), ts)
+    return {
+        "ok": True,
+        "already": False,
+        "step_id": sid_i,
+        "status": STEP_PAUSED,
+        "from_status": record["from_status"],
+        "paused_ts": ts,
+        "released_claims": len(rel_rows),
+    }
+
+
+def _resume_step_tx(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step: dict[str, Any],
+    *,
+    actor_session: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Restore one parked step to the status it had before it was paused (open transaction)."""
+    sid_i = int(step.get("step_id") or 0)
+    st = str(step.get("status") or "").strip().lower()
+    pause = _step_pause_record(step)
+    if st != STEP_PAUSED and not pause.get("active"):
+        return {"ok": True, "already": True, "step_id": sid_i, "status": st, "resumed": False}
+    restore = str(pause.get("from_status") or "pending").strip().lower()
+    if restore not in _STEP_RESUMABLE_STATUSES:
+        restore = "pending"
+    if restore == "active" and not str(step.get("child_session") or "").strip():
+        restore = "pending"
+    ts = float(now if now is not None else _b._now())
+    pkt = _b._parse_meta(step.get("work_packet_json"))
+    if not isinstance(pkt, dict):
+        pkt = {}
+    record = dict(pause) if pause else {"from_status": restore}
+    record.update({"active": False, "resumed_ts": ts, "resumed_by": str(actor_session or "")[:128], "restored_status": restore})
+    pkt["pause"] = record
+    # ``ended_ts`` stays untouched: a resumed step that was active (or a retry) must not look
+    # terminal, and a resumed pending step was never terminal in the first place.
+    set_sql = "UPDATE steps SET status=?, work_packet_json=?, ended_ts=NULL WHERE scope_id=? AND step_id=?"
+    conn.execute(set_sql, (restore, json.dumps(pkt, ensure_ascii=False), scope_id, sid_i))
+    cs = str(step.get("child_session") or "").strip()
+    if cs and restore in ("active", "pending", "waiting"):
+        # Re-arm the same persistent teammate instead of spawning a replacement: a pause is a
+        # sequencing change, not a lost lane.
+        conn.execute(
+            "UPDATE roster SET state=?, pending_wake=1, stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=? AND state!='retired'",
+            (_b.STATE_WAITING, ts, scope_id, cs),
+        )
+    return {"ok": True, "already": False, "step_id": sid_i, "status": restore, "from_status": record.get("from_status"), "resumed": True, "child_session": cs}
+
+
+def step_pause(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    *,
+    reason: str = "",
+    actor_session: str = "",
+) -> dict[str, Any]:
+    """Park one step in SQLite (``hive_task(action='pause_step')``, TOPO-07).
+
+    The step keeps its row, its attempt and its ``child_session``; only its status changes
+    (``paused``) plus a ``pause`` record in the work packet. Because paused is non-terminal, a
+    scope cannot close or digest over it, and because it is not ``pending`` no claim or spawn
+    path will pick it up. ``step_resume`` puts the exact prior status back.
+    """
+    if not scope_id or int(step_id or 0) <= 0:
+        return {"ok": False, "error": "scope_id and valid step_id are required"}
+    sid_i = int(step_id)
+
+    def _op() -> dict[str, Any]:
+        st = step_get(conn, scope_id, sid_i)
+        if st is None:
+            return {"ok": False, "error": f"step #{sid_i} not found in scope {scope_id!r}"}
+        res = _pause_step_tx(conn, scope_id, st, reason=reason, actor_session=actor_session)
+        if res.get("ok"):
+            res["step"] = step_get(conn, scope_id, sid_i)
+        return res
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("ok") and not res.get("already"):
+        scope = _b.scope_get(conn, scope_id) or {}
+        _b._publish_scope_event(
+            conn,
+            "step.paused",
+            root_swarm_id=str(scope.get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            session_id=str(actor_session or ""),
+            payload={"step_id": sid_i, "from_status": res.get("from_status"), "reason": str(reason or "")[:200]},
+        )
+    return res
+
+
+def step_resume(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    *,
+    reason: str = "",
+    actor_session: str = "",
+) -> dict[str, Any]:
+    """Un-park a step and restore its prior status (``hive_task(action='resume_step')``, TOPO-07)."""
+    if not scope_id or int(step_id or 0) <= 0:
+        return {"ok": False, "error": "scope_id and valid step_id are required"}
+    sid_i = int(step_id)
+
+    def _op() -> dict[str, Any]:
+        st = step_get(conn, scope_id, sid_i)
+        if st is None:
+            return {"ok": False, "error": f"step #{sid_i} not found in scope {scope_id!r}"}
+        res = _resume_step_tx(conn, scope_id, st, actor_session=actor_session)
+        if res.get("ok"):
+            res["step"] = step_get(conn, scope_id, sid_i)
+            if reason:
+                res["reason"] = str(reason)[:400]
+        return res
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("ok") and res.get("resumed"):
+        scope = _b.scope_get(conn, scope_id) or {}
+        _b._publish_scope_event(
+            conn,
+            "step.resumed",
+            root_swarm_id=str(scope.get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            session_id=str(actor_session or ""),
+            payload={"step_id": sid_i, "status": res.get("status")},
+        )
+    return res
+
 def step_for_session(conn: sqlite3.Connection, scope_id: str, child_session: str) -> dict[str, Any] | None:
     m = _b.member_row(conn, scope_id, child_session)
     canon = m["child_session"] if m else child_session
@@ -532,6 +767,12 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
         step = step_get(conn, scope_id, step_id)
         if step is None:
             raise ValueError(f"no step {step_id} in scope {scope_id!r}")
+        if step_is_paused(step):
+            # TOPO-07: a parked lane must be resumed first, or its delta would land under a
+            # sequencing the coordinator explicitly postponed.
+            raise ValueError(
+                f"step #{step_id} is paused; call hive_task(action='resume_step', task='#{step_id}') before submitting"
+            )
         raw = (status or "done").strip().lower()
         is_needs_info = raw in ("needs_info", "need_info", "needs-info")
         norm = "waiting" if is_needs_info else ("done" if raw in _b.DONE_STATUSES else ("failed" if raw in _b.FAILED_STATUSES else (raw if raw in ("waiting", "blocked", "skipped") else "")))

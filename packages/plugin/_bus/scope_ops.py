@@ -260,7 +260,9 @@ def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
         if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
             return False
         steps = _b.step_list(conn, scope_id)
-        if any(s["status"] in ("pending", "active", "waiting", "failed", "blocked") for s in steps) or any(
+        # TOPO-07: a paused step is deliberately non-terminal — a digest must not be claimed over
+        # work the coordinator postponed.
+        if any(s["status"] in ("pending", "active", "waiting", "paused", "failed", "blocked") for s in steps) or any(
                 s["status"] != "skipped" and not _b.gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps):
             return False
         wave_sig = [[int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1)] for s in steps]
@@ -515,3 +517,243 @@ def pod_set_paused(conn: sqlite3.Connection, scope_id: str, pod_label: str, paus
     if res.get("ok"):
         _b.event_append(conn, scope_id, "pod.paused" if paused else "pod.resumed", payload={"pod_label": lbl, "paused": bool(paused)})
     return res
+
+def scope_is_paused(conn: sqlite3.Connection, scope_id: str) -> bool:
+    """True when the scope itself is suspended (TOPO-07), read from SQLite only.
+
+    The suspension lives in ``scopes.loop_spec_json["suspended"]`` — the field
+    ``_hooks.session_maps.is_scope_suspended`` already consults — so a paused swarm survives a
+    restart instead of relying on the in-process ``_SUSPENDED_SCOPES`` map.
+    """
+    if not scope_id:
+        return False
+    scope = _b.scope_get(conn, scope_id)
+    if scope is None:
+        return False
+    if str(scope.get("state") or "").strip().lower() == "suspended":
+        return True
+    spec = _b._parse_meta(scope.get("loop_spec_json"))
+    return bool(spec.get("suspended")) if isinstance(spec, dict) else False
+
+
+def scope_pause(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    reason: str = "",
+    actor_session: str = "",
+    pause_open_steps: bool = True,
+    mark_spec: bool = True,
+) -> dict[str, Any]:
+    """Suspend a scope and park its open steps in one SQLite transaction (TOPO-07).
+
+    * every ``pending``/``active``/``waiting`` step is parked through
+      ``_bus.steps._pause_step_tx`` and tagged ``scope_wide=True``, so :func:`scope_resume`
+      can restore exactly the steps this pause took and nothing the coordinator parked itself;
+    * the suspension flag goes into ``loop_spec_json`` so hooks, the runner and the watchdog read
+      it back from the database rather than from process memory.
+    """
+    if not scope_id:
+        return {"ok": False, "error": "scope_id is required"}
+    pause_step_fn = getattr(_b, "_pause_step_tx", None)
+    now = _b._now()
+    paused_ids: list[int] = []
+
+    def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None:
+            return {"ok": False, "error": f"no such scope {scope_id!r}"}
+        if str(scope.get("state") or "").strip().lower() == "closed" or scope.get("closed_ts"):
+            return {"ok": False, "error": f"scope {scope_id!r} is closed; nothing to pause"}
+        # TOPO-07 precedence: the suspension flag is written here unconditionally. A caller that
+        # already persisted its own ``loop_spec_json`` (``mark_spec=False``, e.g. the
+        # ``hive_scope(action='suspend')`` path) only loses the extra reason/actor fields — it can
+        # never leave steps parked while ``scope_is_paused`` still reads False, which would let a
+        # step-level pause win the runner's precedence check.
+        spec = _b._parse_meta(scope.get("loop_spec_json"))
+        if not isinstance(spec, dict):
+            spec = {}
+        spec["suspended"] = True
+        spec["suspended_ts"] = now
+        if mark_spec:
+            if reason:
+                spec["suspend_reason"] = str(reason).strip()[:900]
+            if actor_session:
+                spec["suspended_by"] = str(actor_session)[:128]
+        conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id))
+        if pause_open_steps and callable(pause_step_fn):
+            rows = conn.execute(
+                "SELECT * FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting') ORDER BY step_id ASC",
+                (scope_id,),
+            ).fetchall()
+            for row in rows:
+                res = pause_step_fn(
+                    conn, scope_id, dict(row), reason=reason, actor_session=actor_session,
+                    scope_wide=True, now=now,
+                )
+                if res.get("ok") and not res.get("already"):
+                    paused_ids.append(int(res.get("step_id") or 0))
+        return {
+            "ok": True,
+            "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "paused": True,
+            "paused_step_ids": paused_ids,
+        }
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("ok"):
+        _b._publish_scope_event(
+            conn,
+            "scope.paused",
+            root_swarm_id=str(res.get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            session_id=str(actor_session or ""),
+            payload={"paused_step_ids": paused_ids, "reason": str(reason or "")[:200]},
+        )
+    res.pop("root_swarm_id", None)
+    return res
+
+
+def scope_resume(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    reason: str = "",
+    actor_session: str = "",
+    resume_paused_steps: bool = True,
+    mark_spec: bool = True,
+) -> dict[str, Any]:
+    """Clear a scope suspension and restore every step this pause parked (TOPO-07)."""
+    if not scope_id:
+        return {"ok": False, "error": "scope_id is required"}
+    resume_step_fn = getattr(_b, "_resume_step_tx", None)
+    now = _b._now()
+    resumed: list[dict[str, Any]] = []
+
+    def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None:
+            return {"ok": False, "error": f"no such scope {scope_id!r}"}
+        # TOPO-07 precedence: clearing the flag is unconditional for the same reason the pause
+        # writes it unconditionally — a resumed scope must never keep reading as suspended, and a
+        # caller that wrote its own loop_spec first must not be able to desynchronise the two.
+        spec = _b._parse_meta(scope.get("loop_spec_json"))
+        if not isinstance(spec, dict):
+            spec = {}
+        spec["suspended"] = False
+        spec["resumed_ts"] = now
+        if mark_spec and reason:
+            spec["resume_reason"] = str(reason).strip()[:900]
+        conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id))
+        if resume_paused_steps and callable(resume_step_fn):
+            rows = conn.execute(
+                "SELECT * FROM steps WHERE scope_id=? AND status=? ORDER BY step_id ASC",
+                (scope_id, _b.STEP_PAUSED),
+            ).fetchall()
+            for row in rows:
+                st = dict(row)
+                rec = _b._step_pause_record(st)
+                if not rec.get("scope_wide"):
+                    # A lane the coordinator parked by hand stays parked: resume only what
+                    # this scope pause took, so an operator's sequencing survives the resume.
+                    continue
+                res = resume_step_fn(conn, scope_id, st, actor_session=actor_session, now=now)
+                if res.get("resumed"):
+                    resumed.append({"step_id": int(res.get("step_id") or 0), "status": str(res.get("status") or "")})
+        return {
+            "ok": True,
+            "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "suspended": False,
+            "resumed_steps": resumed,
+        }
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("ok"):
+        _b._publish_scope_event(
+            conn,
+            "scope.resumed",
+            root_swarm_id=str(res.get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            session_id=str(actor_session or ""),
+            payload={"resumed_steps": resumed},
+        )
+    res.pop("root_swarm_id", None)
+    return res
+
+
+def scope_integrate_plan(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """Where a scope's lane branches must land (TOPO-06).
+
+    A child scope never integrates into ``project_root``: its lanes merge onto the *parent*
+    scope's integrate branch, because ``project_root`` is the parent's own integration target
+    and a child writing there would mutate the tree underneath sibling parent lanes that are
+    still running. Only a root scope owns the final ``project_root`` merge, and only once its
+    child scopes are closed (``blocked_by_open_children``).
+
+    The bus answers the topology question (which scope id owns the integrate branch, whether
+    ``project_root`` may be touched); naming the branch/worktree stays in
+    ``_runner/worktrees_git.py`` so one slug function produces every branch name.
+    """
+    scope = _b.scope_get(conn, scope_id)
+    if scope is None:
+        return {"ok": False, "error": "scope_not_found", "scope_id": scope_id}
+    parent_id = str(scope.get("parent_scope_id") or "").strip()
+    open_children = [
+        str(r["scope_id"])
+        for r in conn.execute(
+            "SELECT scope_id FROM scopes WHERE parent_scope_id=? AND state!='closed' AND closed_ts IS NULL ORDER BY created_ts ASC",
+            (scope_id,),
+        ).fetchall()
+    ]
+    if parent_id:
+        parent = _b.scope_get(conn, parent_id) or {}
+        live_lanes = conn.execute(
+            "SELECT COUNT(*) AS n FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting', 'paused')",
+            (parent_id,),
+        ).fetchone()
+        return {
+            "ok": True,
+            "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "depth": int(scope.get("depth") or 0),
+            "parent_scope_id": parent_id,
+            "parent_step_id": int(scope.get("parent_step_id") or 0),
+            "integrate_scope_id": parent_id,
+            "target": "parent_integrate",
+            "mutates_project_root": False,
+            "parent_live_lanes": int((live_lanes or {})["n"] if live_lanes is not None else 0),
+            "parent_state": str(parent.get("state") or ""),
+            "siblings": [
+                str(r["scope_id"])
+                for r in conn.execute(
+                    "SELECT scope_id FROM scopes WHERE parent_scope_id=? AND scope_id!=? AND state!='closed' AND closed_ts IS NULL ORDER BY created_ts ASC",
+                    (parent_id, scope_id),
+                ).fetchall()
+            ],
+            "reason": (
+                "child scope: lanes merge onto the parent integrate branch; project_root is the "
+                "parent's integration target and must not be mutated underneath sibling lanes"
+            ),
+        }
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+        "depth": int(scope.get("depth") or 0),
+        "parent_scope_id": "",
+        "parent_step_id": 0,
+        "integrate_scope_id": scope_id,
+        "target": "own_integrate",
+        "mutates_project_root": True,
+        "parent_live_lanes": 0,
+        "open_children": open_children,
+        "blocked_by_open_children": bool(open_children),
+        "reason": (
+            "root scope: lanes merge onto this scope's integrate branch and the verified combined tree "
+            "is the only thing allowed to land on project_root"
+            + (" (waiting for child scopes to close first)" if open_children else "")
+        ),
+    }
+

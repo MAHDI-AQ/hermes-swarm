@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import importlib, importlib.util
-import contextlib, hashlib, inspect, json, logging, os, re, subprocess, sys, threading, time
+import ast, base64, contextlib, hashlib, inspect, json, logging, os, re, socket, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any
 
@@ -407,7 +407,12 @@ def _open_tool_ctx(
     kwargs: dict[str, Any] | None = None,
 ):
     """Resolve args, partitioned bus connection, scope, and caller identity with automatic cleanup."""
-    args = _unwrap_args(raw_args)
+    try:
+        args = _unwrap_args(raw_args, strict=True)
+    except ValueError as exc:
+        # MOD-02: a malformed argument envelope becomes a typed refusal, never a raised handler.
+        yield _ToolCtx(args={}, ctx=(kwargs or {}).get("ctx") or get_ctx(), error=_fail(str(exc)))
+        return
     tctx = _ToolCtx(args=args, ctx=(kwargs or {}).get("ctx") or get_ctx())
     try:
         try:
@@ -600,45 +605,117 @@ def _classify_error(error: str) -> tuple[str, bool]:
             return code, retryable
     return "rejected", False
 
+#: FRIC-02: a recoverable refusal always names the exact next call. The table is keyed by the
+#: typed ``error_code`` so a caller (or a model) never has to guess how to unblock itself; an
+#: explicit ``next=`` in ``_fail(...)`` always wins over these defaults.
+_NEXT_HINTS: dict[str, str] = {
+    "no_scope": "Call hive_spawn(name='coordinator', role='coordinator', brief=...) or /swarm <goal> to open a scope first.",
+    "coordinator_required": "Spawn @coordinator first: hive_spawn(name='coordinator', role='coordinator', brief=...).",
+    "unauthorized": "Post the request to your @coordinator via hive_post(to='coordinator', message=...).",
+    "missing_param": "Resend the call with every required field filled in (see the tool schema).",
+    "invalid_param": "Correct the named field and resend the same call.",
+    "not_found": "List the current ids with hive_inbox() or hive_task(action='list'), then retry with a valid id.",
+    "conflict": "Pick a distinct name or release the claim via hive_task(action='claim_release'), then retry.",
+    "scope_closed": "Reopen it with hive_scope(action='reopen', reason=...) or start a new swarm.",
+    "bus_busy": "Retry the same call in a few seconds; concurrent writers hold the SQLite write lock.",
+    "bus_unavailable": "Check HERMES_HOME and the plugin-data/swarm-bus directory, then retry.",
+    "timeout": "Retry the same call; if it repeats, split the work into smaller steps.",
+    "internal_error": "Read the error text, fix the invalid argument or state, and retry once.",
+    "evidence_required": "Run the acceptance command and pass evidence=['<command> (exit 0)'] to hive_submit.",
+    "verification_required": "Have a separate verifier record a PASS, then close the scope.",
+    "budget_exceeded": "Raise the cap with hive_scope(action='budget', ...) or finish with the work you already have.",
+    "depth_limit": "Route the work through your parent @coordinator instead of spawning deeper.",
+    "rejected": "Read the error text and resend a corrected call.",
+}
+
 def _fail(error: str, **extra: Any) -> str:
-    """Uniform actionable error payload: {ok: False, error, error_code, retryable, hint, ...}."""
+    """Uniform actionable error payload: {ok: False, error, error_code, retryable, hint, next, ...}."""
     clean = _scrub(error)
     payload: dict[str, Any] = {"ok": False, "error": clean, **extra}
     code, retryable = _classify_error(clean)
     payload.setdefault("error_code", code)
     payload.setdefault("retryable", retryable)
+    explicit_next = extra.get("next")
+    if not (isinstance(explicit_next, str) and explicit_next.strip()):
+        default_next = _NEXT_HINTS.get(code) or (
+            "Retry the same call shortly." if retryable else ""
+        )
+        if default_next:
+            payload["next"] = default_next
     if "hint" not in payload:
-        nxt = extra.get("next")
+        nxt = payload.get("next")
         if isinstance(nxt, str) and nxt.strip():
             payload["hint"] = nxt.strip()
         elif retryable:
             payload["hint"] = "Transient condition; retry the same call shortly."
     return json.dumps(payload)
 
-def _unwrap_args(raw_args: Any) -> dict[str, Any]:
-    """Unwrap accidental {"arguments": {...}} or {"input": {...}} tool wrapper payloads."""
-    if isinstance(raw_args, str):
+#: Lenient literal decoding: strict JSON first, then Python literals (single quotes, True/None),
+#: then a de-fenced copy (a model sometimes wraps arguments in ```json ... ```).
+_FENCE_RE = re.compile(r"^\s*```(?:json|python|py)?\s*(.*?)\s*```\s*$", re.DOTALL)
+
+
+def _loads_lenient(raw: Any) -> Any:
+    """Decode JSON or Python-repr text into a value; ``None`` when nothing parses."""
+    if not isinstance(raw, str):
+        return raw
+    text = raw.strip()
+    if not text:
+        return None
+    match = _FENCE_RE.match(text)
+    if match:
+        text = match.group(1).strip()
+    for loader in (json.loads, ast.literal_eval):
         try:
-            parsed = json.loads(raw_args)
-            if isinstance(parsed, dict):
-                raw_args = parsed
+            return loader(text)
         except Exception:
+            continue
+    return None
+
+
+def _unwrap_args(raw_args: Any, *, strict: bool = False) -> dict[str, Any]:
+    """Unwrap accidental {"arguments": {...}} / {"input": {...}} wrappers, JSON or Python-repr.
+
+    MOD-02: with ``strict=True`` a malformed payload is never silently replaced by ``{}`` — the
+    caller gets a typed ``ValueError`` that quotes the first characters it could not parse. A
+    non-strict caller (a hook or an old handler that cannot return a typed refusal) keeps the
+    empty mapping but the parse failure is logged, so it is never invisible.
+    """
+    if isinstance(raw_args, str):
+        parsed = _loads_lenient(raw_args)
+        if isinstance(parsed, dict):
+            raw_args = parsed
+        elif not raw_args.strip():
             return {}
+        elif strict:
+            raise ValueError(
+                f"arguments must be a JSON object (got text starting {raw_args.strip()[:40]!r}); "
+                "pass a JSON object such as {\"role\": \"coder\", \"brief\": \"...\"}"
+            )
+        else:
+            logger.warning("tool arguments did not parse as JSON/Python: %r", raw_args.strip()[:120])
+            return {}
+    if raw_args is None:
+        return {}
     if not isinstance(raw_args, dict):
+        if strict:
+            raise ValueError(
+                f"arguments must be a JSON object, got {type(raw_args).__name__}; "
+                "pass {\"role\": \"coder\", \"brief\": \"...\"}"
+            )
+        logger.warning("tool arguments had type %s, expected object", type(raw_args).__name__)
         return {}
     wrap_keys = ("arguments", "input", "args", "params")
     for wrap_key in wrap_keys:
         inner = raw_args.get(wrap_key)
         if isinstance(inner, str):
-            try:
-                inner = json.loads(inner)
-            except Exception:
-                inner = None
+            inner_parsed = _loads_lenient(inner)
+            inner = inner_parsed if isinstance(inner_parsed, dict) else None
         if isinstance(inner, dict) and inner and set(raw_args.keys()) <= set(wrap_keys):
             return dict(inner)
     return dict(raw_args)
 
-def _parse_bool(value: Any, default: bool | None = None) -> bool | None:
+def _parse_bool(value: Any, default: bool | None = None, *, field: str = "value") -> bool | None:
     if value is None:
         return default
     if isinstance(value, bool):
@@ -647,11 +724,11 @@ def _parse_bool(value: Any, default: bool | None = None) -> bool | None:
         return bool(value)
     if isinstance(value, str):
         low = value.strip().lower()
-        if low in ("true", "1", "yes", "on"):
+        if low in ("true", "1", "1.0", "yes", "y", "on"):
             return True
-        if low in ("false", "0", "no", "off", ""):
+        if low in ("false", "0", "0.0", "no", "n", "off", ""):
             return False
-        raise ValueError(f"expected boolean, got {value!r}")
+        raise ValueError(f"{field} must be a boolean (got {value!r}); pass true or false")
     return bool(value)
 
 def _text(value: Any, field: str, *, limit: int | None = None) -> str:
@@ -665,10 +742,44 @@ def _text(value: Any, field: str, *, limit: int | None = None) -> str:
         raise ValueError(f"{field} must be a string, got {type(value).__name__}")
     return value[:limit] if limit else value
 
-def _int(value: Any, default: int, *, low: int | None = None, high: int | None = None) -> int:
-    try:
+def _int(
+    value: Any,
+    default: int,
+    *,
+    low: int | None = None,
+    high: int | None = None,
+    field: str = "value",
+    strict: bool = False,
+) -> int:
+    """Coerce an int from ints, floats, float strings (``"3.0"``), ``"1,000"`` and ``"8k"``.
+
+    MOD-02: a non-empty value that cannot be understood raises a typed ``ValueError`` when
+    ``strict=True``; otherwise the caller's default is kept (never a silent ``0`` for a
+    non-numeric string).
+    """
+    out: int | None = None
+    if isinstance(value, bool):
         out = int(value)
-    except (TypeError, ValueError):
+    elif isinstance(value, int):
+        out = value
+    elif isinstance(value, float):
+        out = int(value)
+    elif value is not None:
+        text = str(value).strip().replace(",", "").replace("_", "")
+        if text:
+            mult = 1
+            for suffix, factor in (("k", 1_000), ("m", 1_000_000)):
+                if text.lower().endswith(suffix) and text[:-1].strip():
+                    mult = factor
+                    text = text[:-1].strip()
+                    break
+            try:
+                out = int(float(text) * mult)
+            except (TypeError, ValueError, OverflowError):
+                out = None
+    if out is None:
+        if strict and value not in (None, ""):
+            raise ValueError(f"{field} must be an integer (got {value!r}); pass {field}=3")
         out = default
     if low is not None:
         out = max(low, out)
@@ -676,24 +787,70 @@ def _int(value: Any, default: int, *, low: int | None = None, high: int | None =
         out = min(high, out)
     return out
 
-def _str_list(value: Any) -> list[str]:
+_PATH_KEYS: tuple[str, ...] = ("path", "file", "filename", "glob", "item", "pattern", "name", "target")
+
+def _str_list(value: Any, *, field: str = "paths") -> list[str]:
+    """Coerce paths/attachments/fields into a clean list of strings (MOD-02).
+
+    Recovers every shape a model actually sends: a JSON array, a Python-repr list
+    (``"['a.py']"``), a list of objects (``[{'path': 'a.py'}]``), a single object, a
+    comma/newline-separated string, or numbers in a list. A genuinely unusable payload raises a
+    typed ``ValueError`` naming the field and the expected spelling — never a silent ``[]``.
+    """
     if value is None:
         return []
     if isinstance(value, str):
         s = value.strip()
         if not s:
             return []
-        if s.startswith("[") and s.endswith("]"):
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, list):
-                    return [str(x).strip() for x in parsed if str(x).strip()]
-            except Exception:
-                pass
-        return [part.strip() for part in s.split(",") if part.strip()]
-    if isinstance(value, (list, tuple)):
-        return [str(x).strip() for x in value if str(x).strip()]
-    raise ValueError(f"expected list of strings, got {type(value).__name__}")
+        if s[0] in "[{" and s[-1] in "]}":
+            parsed = _loads_lenient(s)
+            if isinstance(parsed, (list, tuple, dict)):
+                return _str_list(parsed, field=field)
+            raise ValueError(
+                f"{field} looks like a JSON/Python list but does not parse; pass {field}=['src/a.py']"
+            )
+        return [part.strip() for part in re.split(r"[,\n]", s) if part.strip()]
+    if isinstance(value, dict):
+        for key in _PATH_KEYS:
+            if key in value and str(value.get(key) or "").strip():
+                return [str(value[key]).strip()]
+        raise ValueError(
+            f"{field} entries must be strings or objects with a 'path' key (got keys {sorted(value)[:6]}); "
+            f"pass {field}=['src/a.py']"
+        )
+    if isinstance(value, (list, tuple, set)):
+        out: list[str] = []
+        for item in value:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                text = item.strip()
+            elif isinstance(item, bool):
+                text = "true" if item else "false"
+            elif isinstance(item, (int, float)):
+                text = str(item)
+            elif isinstance(item, dict):
+                picked = next(
+                    (str(item[k]).strip() for k in _PATH_KEYS if str(item.get(k) or "").strip()),
+                    "",
+                )
+                if not picked:
+                    raise ValueError(
+                        f"{field} entries must be strings or objects with a 'path' key "
+                        f"(got keys {sorted(item)[:6]}); pass {field}=['src/a.py']"
+                    )
+                text = picked
+            else:
+                raise ValueError(
+                    f"{field} entries must be strings (got {type(item).__name__}); pass {field}=['src/a.py']"
+                )
+            if text and text not in out:
+                out.append(text)
+        return out
+    raise ValueError(
+        f"{field} must be a list of strings (got {type(value).__name__}); pass {field}=['src/a.py']"
+    )
 
 def _guess_attachment_kind(path_obj: Path) -> str:
     ext = path_obj.suffix.lower()
@@ -1116,33 +1273,261 @@ def _resolve_step_id_ref(conn: Any, scope_id: str, ref: Any) -> int:
         return int(clean)
     return 0
 
-def _parse_json_dict_arg(raw: Any) -> dict[str, Any]:
+def _parse_json_dict_arg(raw: Any, *, field: str = "object") -> dict[str, Any]:
+    """Parse an object argument from a dict, JSON string or Python-repr string (MOD-02)."""
     if raw is None or raw == "":
         return {}
     if isinstance(raw, dict):
         return dict(raw)
+    if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], dict):
+        return dict(raw[0])
     if isinstance(raw, str):
         s = raw.strip()
         if s.startswith("{"):
-            with contextlib.suppress(Exception):
-                val = json.loads(s)
-                if isinstance(val, dict):
-                    return val
-    return {}
+            val = _loads_lenient(s)
+            if isinstance(val, dict):
+                return val
+        raise ValueError(
+            f"{field} must be a JSON object (got {s[:60]!r}); pass {field}={{'type': 'object'}}"
+        )
+    raise ValueError(f"{field} must be a JSON object, got {type(raw).__name__}")
 
-def _parse_json_list_arg(raw: Any) -> list[Any]:
+def _parse_json_list_arg(raw: Any, *, field: str = "list") -> list[Any]:
+    """Parse a list argument from a list, JSON string or Python-repr string (MOD-02)."""
     if raw is None or raw == "":
         return []
     if isinstance(raw, (list, tuple)):
         return list(raw)
+    if isinstance(raw, dict):
+        return [raw]
     if isinstance(raw, str):
         s = raw.strip()
         if s.startswith("["):
-            with contextlib.suppress(Exception):
-                val = json.loads(s)
-                if isinstance(val, list):
-                    return val
-    return [raw] if str(raw).strip() else []
+            val = _loads_lenient(s)
+            if isinstance(val, list):
+                return list(val)
+            raise ValueError(f"{field} looks like a list but does not parse; pass {field}=['a', 'b']")
+        return [raw] if s else []
+    raise ValueError(f"{field} must be a list, got {type(raw).__name__}")
+
+
+# ── TOOL-06: collision-free per-lane dev-server port leases ───────────────────
+#
+# Two lanes that both start ``npm run dev`` must never fight over 3000, and a verifier has to
+# know exactly which URL belongs to the lane under review. Each lane is leased a pair
+# (``SWARM_PORT`` + ``SWARM_PORT_EXTRA``) verified free by a real loopback bind, exported into
+# the child environment and rendered in its work packet.
+_PORT_LEASE_BASE = 47000
+_PORT_LEASE_SPAN = 1000
+_PORT_LEASE_HOST = "127.0.0.1"
+_PORT_LEASE_LOCK = threading.Lock()
+_LANE_PORT_LEASES: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _port_is_free(port: int, *, host: str = _PORT_LEASE_HOST) -> bool:
+    """True when a loopback bind on *port* succeeds right now (no live listener)."""
+    try:
+        target = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not (1 <= target <= 65535):
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with contextlib.suppress(Exception):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, target))
+        except OSError:
+            return False
+    return True
+
+
+def _port_in_use_by_lease(port: int) -> bool:
+    return any(int(lease.get("port") or 0) == int(port) or int(lease.get("extra") or 0) == int(port)
+               for lease in _LANE_PORT_LEASES.values())
+
+
+def _lane_lease_key(scope_id: str, lane_key: str) -> tuple[str, str]:
+    return (str(scope_id or "").strip(), str(lane_key or "").strip().lstrip("@").lower())
+
+
+def lane_port_lease(scope_id: str, lane_key: str) -> dict[str, Any] | None:
+    """Return the live lease for one lane (``None`` when it was never leased/released)."""
+    with _PORT_LEASE_LOCK:
+        lease = _LANE_PORT_LEASES.get(_lane_lease_key(scope_id, lane_key))
+        return dict(lease) if lease else None
+
+
+def allocate_lane_port(
+    scope_id: str,
+    lane_key: str,
+    *,
+    host: str = _PORT_LEASE_HOST,
+    span: int = _PORT_LEASE_SPAN,
+) -> dict[str, Any]:
+    """Lease a free ``(port, port+1)`` pair for one lane; idempotent per lane.
+
+    The starting offset is a stable hash of scope+lane, so the same lane keeps the same ports
+    across a compacted session (a restarted dev server rebinds where the packet says), and a
+    second lane walks forward until it finds a free pair. ``SWARM_PORT`` from the environment is
+    honoured when it is free, so a container/host can pin the base range.
+    """
+    key = _lane_lease_key(scope_id, lane_key)
+    with _PORT_LEASE_LOCK:
+        # Drop leases nobody released (a scope closed without a retire hook): a lease is only a
+        # hint and a process-local map must not grow forever.
+        _cutoff = time.time() - 43_200.0
+        for _stale in [k for k, v in _LANE_PORT_LEASES.items() if float(v.get("leased_ts") or 0) < _cutoff]:
+            _LANE_PORT_LEASES.pop(_stale, None)
+        existing = _LANE_PORT_LEASES.get(key)
+        if existing and _port_is_free(existing.get("port") or 0) and _port_is_free(existing.get("extra") or 0):
+            return dict(existing)
+        seed = int(hashlib.sha256(f"{key[0]}|{key[1]}".encode("utf-8", "replace")).hexdigest()[:8], 16)
+        candidates: list[int] = []
+        env_port = str(os.environ.get("SWARM_PORT") or "").strip()
+        if env_port.isdigit() and int(env_port) >= 1024:
+            candidates.append(int(env_port))
+        start = _PORT_LEASE_BASE + (seed % max(1, int(span or _PORT_LEASE_SPAN)))
+        for offset in range(max(1, int(span or _PORT_LEASE_SPAN))):
+            candidates.append(_PORT_LEASE_BASE + ((start - _PORT_LEASE_BASE + offset) % max(1, span)))
+        chosen = 0
+        for cand in candidates:
+            if _port_in_use_by_lease(cand):
+                continue
+            if _port_is_free(cand, host=host) and _port_is_free(cand + 1, host=host):
+                chosen = cand
+                break
+        if not chosen:
+            return {}
+        lease = {
+            "port": int(chosen),
+            "extra": int(chosen + 1),
+            "host": str(host or _PORT_LEASE_HOST),
+            "url": f"http://{host or _PORT_LEASE_HOST}:{chosen}",
+            "scope_id": key[0],
+            "lane_key": key[1],
+            "pid": os.getpid(),
+            "leased_ts": time.time(),
+        }
+        _LANE_PORT_LEASES[key] = dict(lease)
+        return lease
+
+
+def release_lane_port(scope_id: str, lane_key: str) -> bool:
+    """Drop one lane's lease (safe to call twice / for an unknown lane)."""
+    with _PORT_LEASE_LOCK:
+        return _LANE_PORT_LEASES.pop(_lane_lease_key(scope_id, lane_key), None) is not None
+
+
+def release_scope_port_leases(scope_id: str) -> int:
+    """Drop every lease of a scope at close/retire time; returns how many were released."""
+    sc = str(scope_id or "").strip()
+    with _PORT_LEASE_LOCK:
+        keys = [k for k in _LANE_PORT_LEASES if k[0] == sc]
+        for k in keys:
+            _LANE_PORT_LEASES.pop(k, None)
+    return len(keys)
+
+
+def reset_port_leases_for_tests() -> None:
+    with _PORT_LEASE_LOCK:
+        _LANE_PORT_LEASES.clear()
+
+
+# ── TOOL-05: inline multimodal image handoff for vision roles ─────────────────
+
+_IMAGE_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_MULTIMODAL_MAX_IMAGE_BYTES = 4 * 1024 * 1024
+_MULTIMODAL_MAX_TOTAL_BYTES = 12 * 1024 * 1024
+_MULTIMODAL_MAX_IMAGES = 4
+
+
+def profile_supports_vision(profile: Any) -> bool:
+    """True when a role profile carries the host ``vision`` toolset."""
+    toolsets: Any = ()
+    if isinstance(profile, dict):
+        toolsets = profile.get("allowed_toolsets") or ()
+    elif profile is not None:
+        toolsets = getattr(profile, "allowed_toolsets", ()) or ()
+    return any(str(t).strip().lower() == "vision" for t in toolsets) if toolsets else False
+
+
+def image_handoff_blocks(
+    paths: Any,
+    *,
+    profile: Any = None,
+    max_images: int = _MULTIMODAL_MAX_IMAGES,
+    max_bytes: int = _MULTIMODAL_MAX_IMAGE_BYTES,
+    total_bytes: int = _MULTIMODAL_MAX_TOTAL_BYTES,
+) -> dict[str, Any]:
+    """Build inline multimodal image blocks plus the ``vision_analyze`` fallback hint.
+
+    Only for a vision-capable role: each existing image file (png/jpeg/webp/gif) of at most
+    ``max_bytes`` is base64-encoded as a data URL, capped in count and total size. Oversized,
+    missing or non-image paths are reported in ``skipped`` instead of silently dropped, and a
+    per-path ``vision_analyze(image_path=...)`` hint is always included so a host without
+    inline-image support still inspects the artifact.
+    """
+    out: dict[str, Any] = {"images": [], "paths": [], "hints": [], "skipped": []}
+    if not profile_supports_vision(profile):
+        out["skipped"].append({"reason": "role_has_no_vision_toolset"})
+        return out
+    try:
+        candidates = _str_list(paths, field="attachments")
+    except ValueError as exc:
+        out["skipped"].append({"reason": str(exc)})
+        return out
+    used = 0
+    for raw in candidates:
+        hint = f"vision_analyze(image_path={raw!r})"
+        if hint not in out["hints"]:
+            out["hints"].append(hint)
+        if len(out["images"]) >= max(0, int(max_images or 0)):
+            out["skipped"].append({"path": raw, "reason": "image_cap_reached"})
+            continue
+        try:
+            path_obj = Path(raw).expanduser()
+        except Exception:
+            out["skipped"].append({"path": raw, "reason": "invalid_path"})
+            continue
+        mime = _IMAGE_MIME.get(path_obj.suffix.lower())
+        if not mime:
+            out["skipped"].append({"path": raw, "reason": "not_an_image"})
+            continue
+        try:
+            if not path_obj.is_file():
+                out["skipped"].append({"path": raw, "reason": "missing_file"})
+                continue
+            size = int(path_obj.stat().st_size or 0)
+            if size <= 0:
+                out["skipped"].append({"path": raw, "reason": "empty_file"})
+                continue
+            if size > max_bytes:
+                out["skipped"].append({"path": raw, "reason": "too_large", "bytes": size})
+                continue
+            if used + size > total_bytes:
+                out["skipped"].append({"path": raw, "reason": "total_image_budget_exceeded", "bytes": size})
+                continue
+            data = path_obj.read_bytes()
+        except OSError as exc:
+            out["skipped"].append({"path": raw, "reason": f"read_error: {exc}"})
+            continue
+        used += size
+        out["images"].append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
+                "path": str(path_obj),
+            }
+        )
+        out["paths"].append(str(path_obj))
+    return out
 
 _CONTRACT_TYPE_CHECKS: dict[str, tuple[type, ...]] = {
     "string": (str,),

@@ -473,6 +473,164 @@ def wake_fact_subscribers(
     return woken_ids
 
 
+def _scope_suspended(conn: Any, scope: dict | None, scope_id: str = "") -> bool:
+    """True when *scope* is suspended at the scope level (TOPO-07).
+
+    Read from the row the caller already has (``state`` or ``loop_spec_json["suspended"]``) and
+    then, as a belt-and-braces re-read, from ``_bus.scope_is_paused``. Row-first ordering matters:
+    the scope flag is the *precedence* signal for the runner and the close gate, so it must not
+    depend on a facade lookup that a differently-built bus could omit.
+    """
+    row = scope or {}
+    if str(row.get("state") or "").strip().lower() == "suspended":
+        return True
+    spec = _json_loads(row.get("loop_spec_json"), {})
+    if isinstance(spec, dict) and bool(spec.get("suspended")):
+        return True
+    fn = getattr(_bus, "scope_is_paused", None)
+    if callable(fn) and scope_id:
+        try:
+            return bool(fn(conn, scope_id))
+        except Exception:
+            return False
+    return False
+
+
+def _is_p3_pocket(scope: dict) -> bool:
+    """True for the flat pocket preset (TOPO-08 / FRIC-10).
+
+    A ``P3`` scope (or a ``C`` tier that never recorded a profile) has one builder and one
+    verifier and no coordinator seat, so the builder's submit can chain straight into the
+    verifier and the verifier's PASS can close the scope — three turns, no orchestration turn.
+    """
+    spec = _json_loads(scope.get("loop_spec_json"), {})
+    profile = str((spec or {}).get("profile") or "").strip().upper() if isinstance(spec, dict) else ""
+    if profile:
+        return profile == "P3"
+    return str(scope.get("tier") or "").strip().upper() == "C"
+
+
+def _step_worktree(conn: Any, scope_id: str, step: dict, packet: dict) -> tuple[str, str]:
+    """``(worktree_path, branch_name)`` the step actually wrote in (packet first, roster second)."""
+    wt_path = str(packet.get("worktree_path") or "").strip()
+    branch = str(packet.get("branch_name") or "").strip()
+    if not wt_path and step.get("child_session"):
+        member = _bus.member_row(conn, scope_id, str(step["child_session"]))
+        wt_path = str((member or {}).get("worktree_path") or "").strip()
+    return wt_path, branch
+
+
+def _p3_autochain_verifier(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    step: dict,
+    packet: dict,
+    *,
+    step_id: int,
+    attempt: int,
+) -> dict | None:
+    """TOPO-08 / FRIC-10: dispatch the pocket verifier on the builder's own tree.
+
+    Returns the completed-turn payload when a verifier was created and spawned, else ``None``
+    so the caller continues with its normal flow. The verifier is bound to the builder's
+    worktree and branch (``verify_of_step`` also makes the judge workspace binder point at it),
+    so it tests the candidate tree rather than a stale ``project_root``.
+    """
+    scope_id = str(scope.get("scope_id") or "")
+    coder_sid = str(step.get("child_session") or "")
+    lane = str(step.get("lane_key") or step.get("name") or f"step-{step_id}")
+    wt_path, branch = _step_worktree(conn, scope_id, step, packet)
+    acceptance = str(step.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
+    extra: dict[str, Any] = {
+        "verify_of_step": int(step_id),
+        "target_step_id": int(step_id),
+        "verify_of_attempt": int(attempt),
+        "coder_session": coder_sid,
+        "p3_autochain": True,
+        "pocket_turns": 3,
+    }
+    if wt_path:
+        extra["verify_worktree_path"] = wt_path
+        extra["worktree_path"] = wt_path
+    if branch:
+        extra["verify_branch"] = branch
+    v_step_id = _create_step(
+        conn,
+        scope_id,
+        name=f"verify-{lane}",
+        role_profile="verifier",
+        objective=(
+            f"Independently verify step {step_id} ({lane}) attempt {attempt} in the builder's own "
+            "worktree: run the acceptance command, read the diff, and submit PASS or FAIL."
+        ),
+        acceptance_cmd=acceptance,
+        lane_key=f"verify-{lane}-a{attempt}",
+        extra_packet=extra,
+    )
+    if int(v_step_id or 0) <= 0:
+        return None
+    spawn_res = spawn_step(ctx, conn, scope_id, int(v_step_id))
+    return {
+        "ok": True,
+        "action": "p3_spawned_verifier",
+        "scope_id": scope_id,
+        "verified_step_id": int(step_id),
+        "verifier_step_id": int(v_step_id),
+        "verify_worktree_path": wt_path,
+        "verify_branch": branch,
+        "pocket_profile": "P3",
+        "turns_used": 2,
+        "spawn": spawn_res,
+    }
+
+
+def _p3_finalize_verified_close(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    *,
+    verified_step_id: int,
+    verdict_text: str = "",
+) -> dict | None:
+    """Close a pocket scope once its verifier recorded PASS (TOPO-08)."""
+    scope_id = str(scope.get("scope_id") or "")
+    close_fn = getattr(_bus, "scope_close", None)
+    if not callable(close_fn):
+        return None
+    paused_ids_fn = getattr(_bus, "paused_step_ids", None)
+    if callable(paused_ids_fn):
+        with contextlib.suppress(Exception):
+            if paused_ids_fn(conn, scope_id):
+                # TOPO-07: a parked lane still owns unfinished work; a PASS elsewhere cannot
+                # close the scope past it.
+                return None
+    if _scope_suspended(conn, scope, scope_id):
+        # TOPO-07 precedence: a suspended scope is not closed by a verdict that landed before the
+        # pause was applied — the resume decides, so operator intent always outranks the loop.
+        return None
+    summary = f"P3 pocket verified: step #{verified_step_id} passed independent verification."
+    if verdict_text:
+        summary = f"{summary} {_clip(verdict_text, 200)}"
+    try:
+        res = close_fn(conn, scope_id, "verifier", summary=summary[:400])
+    except Exception as exc:
+        logger.debug("p3 verified close skipped: %s", exc)
+        return None
+    if not isinstance(res, dict) or not res.get("closed"):
+        return None
+    return {
+        "ok": True,
+        "action": "p3_verified_close",
+        "scope_id": scope_id,
+        "verified_step_id": int(verified_step_id),
+        "scope_ids": list(res.get("scope_ids") or []),
+        "closed_by": str(res.get("closed_by") or "verifier"),
+        "turns_used": 3,
+        "pocket_profile": "P3",
+    }
+
+
 def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     """Deterministic Python outer loop driven by subagent_stop / hive_submit."""
     scope = _bus.scope_get(conn, scope_id)
@@ -484,6 +642,17 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     step = _step_fetch(conn, scope_id, step_id)
     if not step:
         return {"ok": False, "error": f"step {step_id} not found"}
+
+    # TOPO-07: a parked step — or any step of a suspended scope — is not driven by the runner.
+    # Nothing is retried, auto-chained, escalated or closed until a resume lands in SQLite.
+    # Scope-level precedence is decided from the scope row this call already fetched, so a step
+    # that is *also* parked can never report ``step_paused`` for a suspended scope, whatever order
+    # the caller persisted its suspension flag in.
+    if _scope_suspended(conn, scope, scope_id):
+        return {"ok": True, "action": "noop", "reason": "scope_paused", "scope_id": scope_id, "step_id": int(step_id)}
+    paused_fn = getattr(_bus, "step_is_paused", None)
+    if callable(paused_fn) and paused_fn(step):
+        return {"ok": True, "action": "noop", "reason": "step_paused", "scope_id": scope_id, "step_id": int(step_id)}
 
     # 0a. Level-3 closure: answer a Primary-rung question from prior context when the Primary has
     # no active turn; only genuine ambiguity mints a level-4 decision card with a recommended default.
@@ -702,6 +871,26 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 "spawn": spawn_res,
             }
 
+    # 1c. TOPO-08 / FRIC-10 — the P3 three-turn pocket. A builder that finishes without a
+    #     verifier on its own tree gets one automatically (turn 2); that verifier's PASS closes
+    #     the scope (turn 3, below). No coordinator turn sits between them.
+    if (
+        _is_p3_pocket(scope)
+        and eff_step.can_write
+        and not is_coordinator_role(role)
+        and not step_prof.can_judge
+        and step_prof.name != "refinery"
+        and status == "done"
+        and not packet.get("verify_of_step")
+        and not packet.get("p3_autochain")
+        and _has_delta_for(conn, scope_id, step_id, attempt)
+        and not _has_open_escalation(step)
+        and not _has_verifier_for(conn, scope_id, step_id, attempt)
+    ):
+        p3_res = _p3_autochain_verifier(ctx, conn, scope, step, packet, step_id=int(step_id), attempt=int(attempt))
+        if p3_res is not None:
+            return p3_res
+
     # 2. Verifier/auditor completed or crashed -> handle crash replacement, PASS, or FAIL (retry / 2-Fail Freeze)
     if step_prof.can_judge:
         target_step_id = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
@@ -788,6 +977,14 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     failure_delta=reason or "Previous verifier attempt failed.",
                     attempt_hint=target_attempt,
                 )
+            if _is_p3_pocket(scope) and status == "done" and "PASS" in verdict_val:
+                # Turn 3 of the pocket: an independent PASS on the builder's own tree is the
+                # whole close condition, so finalize without waking the coordinator.
+                p3_closed = _p3_finalize_verified_close(
+                    ctx, conn, scope, verified_step_id=target_step_id, verdict_text=reason
+                )
+                if p3_closed is not None:
+                    return p3_closed
 
     # 2a-race. Read-only race_group winner cancels sibling racers cleanly
     rg_name = str(step.get("race_group") or packet.get("race_group") or "").strip()

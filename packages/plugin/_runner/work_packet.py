@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import inspect
 import json
 import os
@@ -977,6 +978,70 @@ def _blinded_builder_scope(conn: Any, scope_id: str, step_dict: dict, packet: di
     return out
 
 
+def _fact_line(item: dict[str, Any]) -> str:
+    """Render one fact as ``- [namespace] key: value`` (value clipped to 140 chars)."""
+    ns = str(item.get("namespace") or "workspace").strip() or "workspace"
+    key = str(item.get("key") or "").strip()
+    raw_val = item.get("value")
+    if raw_val is None:
+        raw_val = item.get("value_json")
+    parsed: Any = raw_val
+    if isinstance(raw_val, str):
+        with contextlib.suppress(Exception):
+            parsed = json.loads(raw_val)
+    if isinstance(parsed, str):
+        val_txt = parsed
+    elif parsed is not None:
+        val_txt = json.dumps(parsed, ensure_ascii=False)
+    else:
+        val_txt = str(raw_val or "")
+    val_txt = " ".join(str(val_txt).split())
+    if len(val_txt) > 140:
+        val_txt = val_txt[:137] + "..."
+    return f"- [{ns}] {key}: {val_txt}" if val_txt else f"- [{ns}] {key}"
+
+
+def _fact_query_for_packet(
+    objective: str,
+    allowed_paths: Any = None,
+    review_paths: Any = None,
+    *,
+    limit_terms: int = 12,
+) -> str:
+    """CTX-06: the keyword query used to rank memory for this step.
+
+    The step's own objective plus the concrete path segments it owns are the strongest signal
+    for which facts matter; stopwords and one-character tokens only add noise to an FTS AND/OR
+    query, so they are dropped.
+    """
+    terms: list[str] = []
+
+    def _add(raw: Any) -> None:
+        for tok in re.findall(r"[A-Za-z0-9_.-]{3,}", str(raw or "")):
+            low = tok.strip(".-_").lower()
+            if len(low) < 3 or low in _FACT_STOPWORDS or low in terms:
+                continue
+            terms.append(low)
+
+    _add(objective)
+    for raw_p in (*(allowed_paths or ()), *(review_paths or ())):
+        for part in re.split(r"[\\/]", str(raw_p or "")):
+            if part and any(ch in part for ch in "*?[]"):
+                continue
+            _add(part)
+    return " ".join(terms[: max(1, int(limit_terms or 12))])
+
+
+_FACT_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "into", "your", "you", "all",
+        "any", "are", "not", "but", "use", "using", "run", "add", "fix", "make", "new",
+        "step", "task", "work", "lane", "file", "files", "code", "then", "when", "must",
+        "should", "src", "tests", "test", "docs", "py",
+    }
+)
+
+
 def _compact_packet_facts(
     conn: Any,
     scope_id: str,
@@ -986,8 +1051,14 @@ def _compact_packet_facts(
     exclude_handles: set[str] | None = None,
     exclude_rationale: bool = False,
     stats: dict[str, Any] | None = None,
+    query: str = "",
 ) -> list[str]:
-    """Return up to `limit` newest distinct active hive_memory facts as compact strings.
+    """Return up to `limit` active hive_memory facts as compact strings.
+
+    CTX-06: with a *query* (derived from the step objective + owned paths) facts are ranked by
+    ``facts_fts`` relevance instead of raw recency, so a lane reads the facts that actually
+    describe its files/commands; a miss or an FTS5-less build falls back to newest-first (and the
+    fallback is logged, never silent).
 
     CTX-08: with ``exclude_rationale`` the maker's own *reasoning/decision* memory is withheld
     (their contract/command/schema/env facts still reach a blinded judge, because those are
@@ -1000,26 +1071,44 @@ def _compact_packet_facts(
     ex_sessions = {str(s).strip() for s in (exclude_sessions or set()) if str(s).strip()}
     ex_handles = {str(h).strip().lstrip("@").lower() for h in (exclude_handles or set()) if str(h).strip()}
     hidden = 0
-    try:
-        rows = conn.execute(
-            "SELECT namespace, key, value_json, kind, author_session, author_name FROM facts "
-            "WHERE scope_id = ? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT ?",
-            (scope_id, max(limit * 3, 24)),
-        ).fetchall()
-    except Exception:
-        return []
+    q = " ".join(str(query or "").split())
+    rows: list[dict[str, Any]] = []
+    used_fts = False
+    if q:
+        search_fn = getattr(_bus, "fact_search", None)
+        if callable(search_fn):
+            try:
+                res = search_fn(conn, scope_id, query=q, limit=max(limit * 3, 24), max_tokens=2600)
+                if isinstance(res, dict) and res.get("ok"):
+                    rows = [dict(r) for r in (res.get("facts") or []) if isinstance(r, dict)]
+                    used_fts = bool(res.get("used_fts5"))
+            except Exception as exc:
+                logger.warning("facts_fts ranking failed for %s (%s); using recency order", scope_id, exc)
+        if isinstance(stats, dict):
+            stats["facts_query"] = q
+            stats["facts_used_fts"] = used_fts
+    if not rows:
+        try:
+            raw_rows = conn.execute(
+                "SELECT namespace, key, value_json, kind, author_session, author_name FROM facts "
+                "WHERE scope_id = ? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT ?",
+                (scope_id, max(limit * 3, 24)),
+            ).fetchall()
+            rows = [dict(r) for r in raw_rows]
+        except Exception:
+            return []
     for r in rows:
-        ns = str(r["namespace"] or "workspace").strip() or "workspace"
-        k = str(r["key"] or "").strip()
+        ns = str(r.get("namespace") or "workspace").strip() or "workspace"
+        k = str(r.get("key") or "").strip()
         if not k:
             continue
         if exclude_rationale:
-            author_sess = str(r["author_session"] or "").strip()
-            author_name = str(r["author_name"] or "").strip().lstrip("@").lower()
+            author_sess = str(r.get("author_session") or "").strip()
+            author_name = str(r.get("author_name") or "").strip().lstrip("@").lower()
             by_maker = bool(
                 (author_sess and author_sess in ex_sessions) or (author_name and author_name in ex_handles)
             )
-            kind = str(r["kind"] or "").strip().lower()
+            kind = str(r.get("kind") or "").strip().lower()
             if by_maker and (kind == "decision" or _RATIONALE_FACT_RE.search(f"{ns} {k}")):
                 hidden += 1
                 continue
@@ -1027,27 +1116,12 @@ def _compact_packet_facts(
         if dedup_k in seen_keys:
             continue
         seen_keys.add(dedup_k)
-        raw_vj = r["value_json"]
-        parsed: Any = None
-        if isinstance(raw_vj, str):
-            with contextlib.suppress(Exception):
-                parsed = json.loads(raw_vj)
-        else:
-            parsed = raw_vj
-        if isinstance(parsed, str):
-            val_txt = parsed
-        elif parsed is not None:
-            val_txt = json.dumps(parsed, ensure_ascii=False)
-        else:
-            val_txt = str(raw_vj or "")
-        val_txt = " ".join(val_txt.split())
-        if len(val_txt) > 140:
-            val_txt = val_txt[:137] + "..."
-        out.append(f"- [{ns}] {k}: {val_txt}" if val_txt else f"- [{ns}] {k}")
+        out.append(_fact_line(r))
         if len(out) >= limit:
             break
     if isinstance(stats, dict):
         stats["hidden_facts"] = hidden
+        stats["facts_matched"] = len(rows)
     return out
 
 
@@ -1152,6 +1226,623 @@ def _compact_workspace_tree(
     except Exception:
         return entries
     return entries
+
+
+# ── Wave 3.4A (TOPO-03): upstream predecessor digest ─────────────────────────
+#
+# A synthesizer that wakes with only its own objective is blind to the 12 shards that just
+# finished. The digest renders each prerequisite's id/role/outcome/summary and its key
+# artifacts, budget-capped, so a fan-in step starts from what the shards actually produced.
+
+_UPSTREAM_DIGEST_MAX_CHARS = 2600
+_UPSTREAM_DIGEST_MAX_PREDECESSORS = 8
+
+
+def _step_artifacts_brief(conn: Any, scope_id: str, step_id: int, *, limit: int = 3) -> list[str]:
+    """``#id name [paths]`` for the newest artifacts a predecessor produced."""
+    out: list[str] = []
+    try:
+        rows = conn.execute(
+            "SELECT id, name, meta_json, uri FROM artifacts WHERE scope_id = ? AND step_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (scope_id, int(step_id), max(1, int(limit) + 2)),
+        ).fetchall()
+    except Exception:
+        return out
+    for raw in rows:
+        row = dict(raw)
+        meta = _json_loads(row.get("meta_json"), {})
+        paths = meta.get("paths") or meta.get("files") or []
+        if isinstance(paths, str):
+            paths = [paths]
+        label = str(row.get("name") or "artifact")
+        path_txt = ", ".join(str(p) for p in list(paths)[:2]) if paths else str(row.get("uri") or "")
+        if not path_txt and meta.get("path"):
+            path_txt = str(meta.get("path"))
+        out.append(f"#{int(row.get('id') or 0)} {label}" + (f" [{path_txt}]" if path_txt else ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _step_outcome_summary(conn: Any, scope_id: str, step: dict, *, blinded: bool = False, limit: int = 200) -> str:
+    """One-line outcome for a predecessor: verdict/evidence summary, else its last post.
+
+    A blinded judge gets no maker prose — for it the digest is ids, roles, outcomes and paths.
+    """
+    sid = int(step.get("step_id") or 0)
+    if sid <= 0 or blinded:
+        return ""
+    summary = ""
+    try:
+        row = conn.execute(
+            "SELECT body, meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? "
+            "AND name = 'submit' ORDER BY id DESC LIMIT 1",
+            (scope_id, sid),
+        ).fetchone()
+        if row is not None:
+            meta = _json_loads(dict(row).get("meta_json"), {})
+            body = " ".join(str(dict(row).get("body") or "").split())
+            if body:
+                summary = body
+            status = str(meta.get("status") or "").strip()
+            if status and summary.lower().startswith(status.lower()):
+                summary = summary[len(status):].lstrip(" :-")
+    except Exception:
+        summary = ""
+    if not summary:
+        try:
+            row = conn.execute(
+                "SELECT body, meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? "
+                "AND type IN ('verdict', 'report', 'delta', 'context_pack') ORDER BY id DESC LIMIT 1",
+                (scope_id, sid),
+            ).fetchone()
+            if row is not None:
+                meta = _json_loads(dict(row).get("meta_json"), {})
+                body = " ".join(str(dict(row).get("body") or "").split())
+                if body:
+                    summary = body
+                elif meta.get("summary"):
+                    summary = " ".join(str(meta.get("summary")).split())
+                verdict = str(meta.get("verdict") or meta.get("outcome") or "").strip()
+                if verdict and not summary.lower().startswith(verdict.lower()):
+                    summary = f"{verdict}: {summary}".strip(": ")
+        except Exception:
+            summary = ""
+    if not summary:
+        cs = str(step.get("child_session") or "").strip()
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT body FROM messages WHERE scope_id = ? AND sender_session = ? "
+                "AND kind IN ('info', 'verdict') ORDER BY id DESC LIMIT 1",
+                (scope_id, cs),
+            ).fetchone()
+            if row is not None:
+                summary = " ".join(str(dict(row).get("body") or "").split())
+    return _clip(summary, max(40, int(limit or 200)))
+
+
+def upstream_predecessor_digest(
+    conn: Any,
+    scope_id: str,
+    step: dict,
+    *,
+    blinded: bool = False,
+    budget_chars: int = _UPSTREAM_DIGEST_MAX_CHARS,
+    max_predecessors: int = _UPSTREAM_DIGEST_MAX_PREDECESSORS,
+) -> list[str]:
+    """TOPO-03: render the steps this step depends on as an ``Upstream predecessor digest``.
+
+    Returns ``[]`` for a root step. Each line names the predecessor's id, lane/role, status,
+    attempt, a concise outcome and its key artifact ids/paths; the whole block is clipped to
+    ``budget_chars`` and an explicit omission count is appended instead of silently truncating.
+    """
+    if not isinstance(step, dict) or conn is None or not scope_id:
+        return []
+    deps_expr = _load_depends_on_expr(step.get("depends_on_json"))
+    dep_ids = _dep_step_ids(deps_expr)
+    if not dep_ids:
+        return []
+    limit = max(1, int(max_predecessors or _UPSTREAM_DIGEST_MAX_PREDECESSORS))
+    shown: list[str] = []
+    omitted = 0
+    for dep_id in dep_ids:
+        if len(shown) >= limit:
+            omitted += 1
+            continue
+        row = _step_fetch(conn, scope_id, dep_id)
+        if not row:
+            shown.append(f"-#{dep_id} (missing from this scope)")
+            continue
+        lane = str(row.get("lane_key") or row.get("name") or row.get("role_profile") or f"step-{dep_id}")
+        role = str(row.get("role_profile") or "coder")
+        status = str(row.get("status") or "pending")
+        attempt = max(1, int(row.get("attempt") or 1))
+        max_attempts = max(1, int(row.get("max_attempts") or 1))
+        line = f"-#{int(row.get('step_id') or dep_id)} @{lane.lstrip('@')} ({role}) — {status}"
+        if attempt > 1 or max_attempts > 1:
+            line += f" (attempt {attempt}/{max_attempts})"
+        summary = _step_outcome_summary(conn, scope_id, row, blinded=blinded)
+        if summary:
+            line += f": {summary}"
+        artifacts = _step_artifacts_brief(conn, scope_id, int(row.get("step_id") or dep_id))
+        if artifacts:
+            line += f"; artifacts: {', '.join(artifacts)}"
+        shown.append(line)
+    if not shown:
+        return []
+    header = f"Upstream predecessor digest ({len(dep_ids)} prerequisite(s), oldest first):"
+    block: list[str] = [header, *shown]
+    if omitted:
+        block.append(f"(+{omitted} more predecessor(s) omitted — call hive_task(action='list') for the full graph)")
+    text = "\n".join(block)
+    clip = max(120, int(budget_chars or _UPSTREAM_DIGEST_MAX_CHARS))
+    if len(text) > clip:
+        text = text[: max(0, clip - 3)].rstrip() + "..."
+    return [text]
+
+
+# ── Wave 3.4A (TOPO-02): blinded best-of-N race comparison ───────────────────
+#
+# A race panel (``race_group``) is judged by an independent lane that must NOT know which model,
+# prompt or lane produced each candidate: only the code, its diff and its oracle exit status. The
+# labels are A/B/C in step order, so a judge's "Candidate B" is unambiguous.
+
+_RACE_LABELS: tuple[str, ...] = ("A", "B", "C", "D", "E", "F", "G", "H")
+_RACE_ORACLE_ARTIFACT_TYPES = ("evidence", "oracle", "verdict", "report")
+_RACE_EXIT_RE = re.compile(r"(?:exit(?:ed)?(?:\s+code)?|returncode|rc)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
+
+
+def _candidate_oracle_status(conn: Any, scope_id: str, step_id: int) -> dict[str, Any]:
+    """Best-effort oracle result for one race candidate (``pass``/``fail``/``unknown``)."""
+    out: dict[str, Any] = {"status": "unknown", "detail": "", "artifact_id": 0}
+    try:
+        rows = conn.execute(
+            "SELECT id, name, body, meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? "
+            f"AND type IN ({','.join('?' for _ in _RACE_ORACLE_ARTIFACT_TYPES)}) ORDER BY id DESC LIMIT 3",
+            (scope_id, int(step_id), *_RACE_ORACLE_ARTIFACT_TYPES),
+        ).fetchall()
+    except Exception:
+        return out
+    for raw in rows:
+        row = dict(raw)
+        meta = _json_loads(row.get("meta_json"), {})
+        rc: Any = meta.get("returncode", meta.get("exit_code", meta.get("rc")))
+        if rc is None:
+            match = _RACE_EXIT_RE.search(str(row.get("body") or ""))
+            if match:
+                rc = match.group(1)
+        detail = str(meta.get("command") or meta.get("cmd") or row.get("name") or "").strip()
+        if rc is not None:
+            with contextlib.suppress(Exception):
+                code = int(rc)
+                out.update(
+                    {
+                        "status": "pass" if code == 0 else "fail",
+                        "detail": (f"{detail} (exit {code})" if detail else f"exit {code}"),
+                        "artifact_id": int(row.get("id") or 0),
+                    }
+                )
+                return out
+        verdict = str(meta.get("verdict") or meta.get("outcome") or "").strip().lower()
+        if verdict:
+            out.update(
+                {
+                    "status": "pass" if verdict in ("pass", "ok", "done", "verified") else "fail",
+                    "detail": detail or verdict,
+                    "artifact_id": int(row.get("id") or 0),
+                }
+            )
+            return out
+    return out
+
+
+def race_candidates(
+    conn: Any,
+    scope_id: str,
+    group: str = "",
+    *,
+    step: dict | None = None,
+    max_candidates: int = 4,
+) -> list[dict[str, Any]]:
+    """Resolve the submitted candidates of one ``race_group`` in step order (labels A/B/C)."""
+    race_group = str(group or "").strip()
+    if not race_group and isinstance(step, dict):
+        race_group = str((_json_loads(step.get("work_packet_json"), {}) or {}).get("race_group") or "").strip()
+    if not race_group or conn is None or not scope_id:
+        return []
+    out: list[dict[str, Any]] = []
+    for row in sorted(_steps_in_scope(conn, scope_id) or [], key=lambda r: int(r.get("step_id") or 0)):
+        pkt = _json_loads(row.get("work_packet_json"), {})
+        row_group = str(row.get("race_group") or pkt.get("race_group") or "").strip()
+        if row_group != race_group:
+            continue
+        branch = str(pkt.get("branch_name") or "").strip()
+        wt = str(pkt.get("worktree_path") or "").strip()
+        cand = _rev_commit(wt, "HEAD") if (wt and os.path.isdir(wt)) else ""
+        if not cand and branch:
+            root = _packet_project_root(_bus.scope_get(conn, scope_id) or {}, pkt)
+            cand = _rev_commit(root, branch)
+        if not cand and str(row.get("status") or "") not in ("done", "active", "waiting"):
+            continue
+        oracle = _candidate_oracle_status(conn, scope_id, int(row.get("step_id") or 0))
+        out.append(
+            {
+                "label": _RACE_LABELS[len(out)] if len(out) < len(_RACE_LABELS) else f"#{len(out) + 1}",
+                "step_id": int(row.get("step_id") or 0),
+                "lane_key": str(row.get("lane_key") or row.get("name") or "").lstrip("@"),
+                "status": str(row.get("status") or ""),
+                "branch": branch,
+                "base_sha": str(pkt.get("base_sha") or row.get("git_base_sha") or "").strip(),
+                "candidate_sha": cand,
+                "worktree_path": wt,
+                "oracle": oracle,
+            }
+        )
+        if len(out) >= max(1, int(max_candidates or 4)):
+            break
+    return out
+
+
+def compile_race_comparison(
+    conn: Any,
+    scope_id: str,
+    step: dict | int | str = "",
+    *,
+    group: str = "",
+    budget_chars: int = 0,
+    max_candidates: int = 4,
+) -> str:
+    """TOPO-02: a blinded ``Candidate A/B/C`` brief for a best-of-N race judge.
+
+    Each candidate is presented anonymously with its diff stat, a bounded unified diff and the
+    oracle exit status; lane names and model identities are withheld, and the candidate order is
+    step order (never score order) so the panel cannot infer the winner from presentation.
+    """
+    step_dict: dict | None = None
+    group_name = str(group or "").strip()
+    if isinstance(step, int):
+        step_dict = _step_fetch(conn, scope_id, step)
+    elif isinstance(step, dict):
+        step_dict = dict(step)
+    elif isinstance(step, str):
+        group_name = group_name or step.strip()
+    scope = _bus.scope_get(conn, scope_id) or {}
+    pkt = _json_loads((step_dict or {}).get("work_packet_json"), {})
+    root = _packet_project_root(scope, pkt) or str(pkt.get("cwd") or "").strip()
+    cands = race_candidates(conn, scope_id, group_name, step=step_dict, max_candidates=max_candidates)
+    if not cands:
+        return (
+            "Blinded race comparison: no submitted candidates for this race_group yet. "
+            "Wait for the panel's lanes to finish, then re-open this brief."
+        )
+    per_budget = max(
+        _JUDGE_DIFF_MIN_CHARS,
+        int(budget_chars or _judge_diff_budget({"model": pkt.get("model") or pkt.get("judge_model")}))
+        // max(1, len(cands)),
+    )
+    lines: list[str] = [
+        f"Blinded race comparison ({len(cands)} candidates, labels are anonymous):",
+        "Judge only the code, the diff and the oracle result. Candidate order is step order and "
+        "carries no meaning; do not try to identify a lane or a model.",
+    ]
+    for cand in cands:
+        oracle = cand.get("oracle") or {}
+        lines.append(
+            f"\nCandidate {cand['label']}:\n"
+            f"- Base SHA: {cand.get('base_sha') or '(unknown)'}\n"
+            f"- Candidate SHA: {cand.get('candidate_sha') or '(unknown)'}\n"
+            f"- Oracle: {str(oracle.get('status') or 'unknown').upper()}"
+            + (f" — {oracle.get('detail')}" if oracle.get("detail") else "")
+        )
+        if cand.get("base_sha") and cand.get("candidate_sha") and cand["base_sha"] != cand["candidate_sha"]:
+            diff_text, meta = bounded_unified_diff(
+                root, cand["base_sha"], cand["candidate_sha"], budget_chars=per_budget
+            )
+            if meta.get("stat"):
+                lines.append("Diff stat:\n" + str(meta["stat"]))
+            if diff_text:
+                lines.append("Unified diff (bounded):\n```diff\n" + diff_text + "\n```")
+                if meta.get("clipped"):
+                    lines.append(
+                        f"[Diff clipped to {len(diff_text)} chars"
+                        + (f"; {int(meta.get('omitted_files') or 0)} file(s) omitted" if meta.get("omitted_files") else "")
+                        + ". Inspect the candidate tree directly for the rest.]"
+                    )
+    lines.append(
+        "\nVerdict contract: submit hive_submit(outcome='pass'|'fail', "
+        "verdict_data={'winner': 'Candidate A'|'Candidate B'|'reject_all', "
+        "'reason': '...'}, summary=...) — the winner label selects the branch to adopt."
+    )
+    return "\n".join(lines)
+
+
+def race_winner_step_id(verdict_data: Any, candidates: list[dict[str, Any]]) -> int:
+    """Map a judge's ``winner`` label onto a candidate ``step_id`` (0 = no winner/reject_all)."""
+    data = verdict_data if isinstance(verdict_data, dict) else {}
+    raw = data.get("winner_step_id")
+    if raw is not None:
+        with contextlib.suppress(Exception):
+            wid = int(raw)
+            if any(int(c.get("step_id") or 0) == wid for c in candidates):
+                return wid
+    label = str(data.get("winner") or data.get("adopt") or "").strip()
+    low = label.lower().replace("candidate", "").replace("cand", "").strip(" _-#:")
+    if low in ("", "none", "reject_all", "reject", "no_winner", "tie"):
+        return 0
+    for cand in candidates:
+        if low == str(cand.get("label") or "").strip().lower():
+            return int(cand.get("step_id") or 0)
+    for cand in candidates:
+        lane = str(cand.get("lane_key") or "").strip().lower()
+        if lane and low.lstrip("@") == lane:
+            return int(cand.get("step_id") or 0)
+    with contextlib.suppress(Exception):
+        wid = int(low)
+        if any(int(c.get("step_id") or 0) == wid for c in candidates):
+            return wid
+    return 0
+
+
+def race_cleanup_plan(
+    candidates: list[dict[str, Any]],
+    winner_step_id: int,
+    *,
+    scope_id: str = "",
+) -> dict[str, Any]:
+    """Which ``swarm/<scope>/<lane>`` branches to keep and which losing branches to delete."""
+    winner = int(winner_step_id or 0)
+    keep = next((c for c in candidates if int(c.get("step_id") or 0) == winner), None)
+    losers = [c for c in candidates if int(c.get("step_id") or 0) != winner]
+    return {
+        "winner": keep,
+        "losers": losers,
+        "delete_branches": [str(c.get("branch") or "") for c in losers if str(c.get("branch") or "").startswith("swarm/")],
+        "keep_branches": [str(keep.get("branch") or "")] if keep and keep.get("branch") else [],
+        "scope_id": str(scope_id or ""),
+    }
+
+
+def cleanup_race_loser_branches(root: str, plan: dict[str, Any], *, delete: bool = True) -> dict[str, Any]:
+    """Delete the losing race branches after their work is archived (never the winner's)."""
+    out: dict[str, Any] = {"ok": True, "deleted": [], "skipped": [], "errors": []}
+    if not isinstance(plan, dict):
+        return {**out, "ok": False, "errors": ["invalid plan"]}
+    for branch in plan.get("delete_branches") or []:
+        name = str(branch or "").strip()
+        if not name.startswith("swarm/") or not root or not os.path.isdir(root):
+            out["skipped"].append(name)
+            continue
+        if not delete:
+            out["skipped"].append(name)
+            continue
+        mod = _git_module()
+        runner = getattr(mod, "_run_git", None) if mod is not None else None
+        if not callable(runner):
+            out["errors"].append(f"{name}: git helper unavailable")
+            continue
+        try:
+            proc = runner(root, ["branch", "-D", name], timeout=_GIT_CAPTURE_TIMEOUT_S)
+        except Exception as exc:
+            out["errors"].append(f"{name}: {exc}")
+            continue
+        if int(getattr(proc, "returncode", 1) or 0) == 0:
+            out["deleted"].append(name)
+        else:
+            tail = str(getattr(proc, "stderr", "") or "").strip()[:160]
+            out["errors"].append(f"{name}: {tail or 'git branch -D failed'}")
+    out["ok"] = not out["errors"]
+    return out
+
+
+#: CTX-04: one QA taxonomy, referenced (never restated) everywhere a prompt talks about gates.
+#: The same tier names reach a coordinator and a judge, so "Tier 2" always means the identical
+#: independent integrated review instead of two slightly different ladders.
+_QA_TIERS: tuple[str, ...] = (
+    "Tier 1 — author check: the writing lane runs this step's own acceptance/evidence command on its worktree before hive_submit.",
+    "Tier 2 — independent integrated review: a separate verifier/critic/breaker runs checks on the integrated candidate tree and records a PASS verdict (the author's own summary is never the gate).",
+    "Tier 3 — human/decision: an unresolved product trade-off or ambiguous requirement escalates to Primary via hive_post(to='primary', decision=True).",
+)
+
+
+def _qa_taxonomy_block(audience: str) -> str:
+    """The single ``QA taxonomy`` block rendered once into a coordinator or judge packet."""
+    return (
+        f"QA taxonomy ({audience}; the same three tiers everywhere):\n"
+        + "\n".join(f"- {tier}" for tier in _QA_TIERS)
+        + "\n- A PASS means the named check actually ran on the candidate tree; \"looks right\" is not a gate."
+    )
+
+
+_BUS_PLAYBOOKS_CACHE: Any = None
+
+
+def _bus_playbooks_module() -> Any:
+    """Resolve ``_bus/playbooks.py`` (the repo_toolchain half) lazily, package or bare mode."""
+    global _BUS_PLAYBOOKS_CACHE
+    if _BUS_PLAYBOOKS_CACHE is not None:
+        return _BUS_PLAYBOOKS_CACHE
+    pkg = (__package__ or "").rpartition(".")[0]
+    names = [f"{pkg}._bus.playbooks" if pkg else "", "hermes_swarm._bus.playbooks", "_bus.playbooks"]
+    for name in names:
+        if not name:
+            continue
+        try:
+            _BUS_PLAYBOOKS_CACHE = importlib.import_module(name)
+            return _BUS_PLAYBOOKS_CACHE
+        except Exception:
+            continue
+    return None
+
+
+def _playbook_memory_lines(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    scope: dict,
+    packet: dict,
+    *,
+    cur_db_file: str = "",
+    is_blinded: bool = False,
+) -> list[str]:
+    """CTX-07: verified repo toolchain facts + opt-in Reflexion rules for this step.
+
+    The returned rule ids are persisted on the step packet so a later verdict can record the
+    rule's outcome (the Reflexion loop's second half). A blinded judge gets neither: rules are
+    guidance written by other lanes, which is exactly the maker voice it must not see.
+    """
+    if is_blinded:
+        return []
+    lines: list[str] = []
+    pb_db = ""
+    with contextlib.suppress(Exception):
+        res_pb = getattr(_playbooks, "resolve_playbooks_db_path", None)
+        bus_root_fn = getattr(_bus, "swarm_bus_root", None) or getattr(_bus, "bus_root", None)
+        b_root_val: Any = None
+        if callable(bus_root_fn):
+            try:
+                b_root_val = bus_root_fn(cur_db_file) if cur_db_file else bus_root_fn()
+            except TypeError:
+                b_root_val = bus_root_fn()
+        if callable(res_pb):
+            pb_db = str(res_pb(b_root_val))
+        elif b_root_val is not None:
+            pb_db = str(Path(b_root_val) / "playbooks.db")
+        elif callable(getattr(_playbooks, "default_playbooks_db_path", None)):
+            pb_db = str(_playbooks.default_playbooks_db_path())
+    # A verified close teaches the repository's real package manager/test command; it is a fact
+    # about this workspace, so it is shown even when the opt-in *guidance* rail is off.
+    with contextlib.suppress(Exception):
+        pb_mod = _bus_playbooks_module()
+        lookup_fn = getattr(pb_mod, "lookup_repo_toolchain", None)
+        key_fn = getattr(pb_mod, "repo_key_for", None)
+        project_root = _packet_project_root(scope, packet)
+        if pb_db and callable(lookup_fn) and callable(key_fn) and project_root:
+            facts = lookup_fn(pb_db, str(key_fn(project_root) or ""))
+            if isinstance(facts, dict):
+                bits = [
+                    f"{label}: {facts.get(field)}"
+                    for field, label in (
+                        ("package_manager", "package manager"),
+                        ("test_cmd", "test command"),
+                        ("build_layout", "layout"),
+                    )
+                    if str(facts.get(field) or "").strip()
+                ]
+                if bits:
+                    lines.append(
+                        "Verified repo toolchain (from a previously verified close of this repo):\n- "
+                        + "; ".join(bits)
+                    )
+    if not (_runtime_cfg_flag(None, "playbooks_opt_in", False) and _playbooks is not None and pb_db):
+        return lines
+    rule_ids: list[int] = []
+    with contextlib.suppress(Exception):
+        dom_pb = str(scope.get("domain_pack") or scope.get("domain_profile") or "general").strip()
+        sel_fn = getattr(_playbooks, "select_active_rules", None)
+        san_fn = getattr(_playbooks, "sanitize_playbook_guidance", None)
+        if callable(sel_fn):
+            rules = list(sel_fn(pb_db, dom_pb, stack_tags=None, max_rules=3, max_tokens=120) or [])
+            bullets: list[str] = []
+            for r_pb in rules[:3]:
+                rid = int(r_pb.get("rule_id") or 0) if isinstance(r_pb, dict) else 0
+                g_txt = str((r_pb.get("guidance") if isinstance(r_pb, dict) else r_pb) or "").strip()
+                if callable(san_fn):
+                    san_res = san_fn(g_txt)
+                    if isinstance(san_res, tuple) and len(san_res) >= 2:
+                        g_txt = str(san_res[1] or "").strip() if bool(san_res[0]) else ""
+                    else:
+                        g_txt = str(san_res or "").strip()
+                if g_txt:
+                    bullets.append(f"- {g_txt[:150]}")
+                    if rid > 0:
+                        rule_ids.append(rid)
+            if bullets:
+                lines.append("Opt-in playbook tips (verified on earlier runs):\n" + "\n".join(bullets))
+    if rule_ids and conn is not None and int(step_id or 0) > 0:
+        with contextlib.suppress(Exception):
+            row = _step_fetch(conn, scope_id, int(step_id)) or {}
+            prev = _json_loads(row.get("work_packet_json"), {}).get("playbook_rule_ids")
+            merged = list(dict.fromkeys([*(prev or []), *rule_ids]))
+            if merged != (prev or []):
+                _update_step_packet(conn, scope_id, int(step_id), {"playbook_rule_ids": merged})
+    return lines
+
+
+def _provisioning_lines(packet: dict | None, project_root: str = "") -> list[str]:
+    """PROJ-02/07/09/10: what the provisioner did to this lane, in the worker's own words.
+
+    Only fields the provisioner actually recorded are rendered, so an ordinary single-repo lane
+    sees no extra prose. Paths are repo-relative (or a basename) because a lane is never taught an
+    absolute spelling it may not write.
+    """
+    pkt = packet if isinstance(packet, dict) else {}
+    lines: list[str] = []
+
+    def _rel(raw: str) -> str:
+        p = str(raw or "").strip().replace("\\", "/")
+        if not p:
+            return ""
+        if project_root and p.lower().startswith(str(project_root).replace("\\", "/").rstrip("/").lower() + "/"):
+            return p[len(str(project_root).replace("\\", "/").rstrip("/")) + 1:]
+        return p if not os.path.isabs(p) else os.path.basename(p)
+
+    pre_dirty = pkt.get("pre_dirty")
+    if isinstance(pre_dirty, dict) and pre_dirty.get("files"):
+        files = [_rel(str(f)) for f in (pre_dirty.get("files") or []) if str(f).strip()]
+        count = int(pre_dirty.get("count") or len(files))
+        base = str(pre_dirty.get("baseline_commit") or "")[:12]
+        ref = str(pre_dirty.get("ref") or "")
+        how = f" committed as a `{pre_dirty.get('label') or 'human:external'}` baseline"
+        if base:
+            how += f" ({base}{f', {ref}' if ref else ''})"
+        lines.append(
+            f"- Human edits already present: {count} uncommitted tracked file(s) were copied into your tree and{how}. "
+            "They belong to the human until you change them — an untouched copy is never staged under your name. "
+            f"Paths: {', '.join(files[:8])}{' …' if len(files) > 8 else ''}"
+        )
+    nested = pkt.get("nested_repos")
+    if isinstance(nested, list) and nested:
+        rels = [str((n or {}).get("rel") or _rel(str((n or {}).get("path") or ""))) for n in nested if isinstance(n, dict)]
+        rels = [r for r in rels if r]
+        if rels:
+            mine = _rel(str(pkt.get("provisioning_repo") or "")) or ""
+            where = f" (this lane is provisioned from `{mine}`)" if mine and mine not in ("", ".") else ""
+            lines.append(
+                f"- Umbrella folder: it holds {len(rels)} nested repositories ({', '.join(rels[:6])}){where}. "
+                "Only the repository your paths belong to is provisioned here; a sibling repository is a separate lane, not a path to edit."
+            )
+    hydration = pkt.get("hydration")
+    if isinstance(hydration, dict):
+        linked = [str(x) for x in (hydration.get("linked") or []) if str(x).strip()]
+        shared = hydration.get("shared") if isinstance(hydration.get("shared"), dict) else {}
+        bits: list[str] = []
+        if linked:
+            bits.append(f"linked {', '.join(linked[:8])} into this worktree (do not delete or reinstall them)")
+        if shared:
+            bits.append("shared caches: " + ", ".join(f"{k}={os.path.basename(str(v))}" for k, v in list(shared.items())[:4]))
+        if bits:
+            lines.append("- Dependencies: " + "; ".join(bits) + ". They are build caches, never deliverables — keep them out of your diff.")
+    if pkt.get("unborn_head"):
+        lines.append(
+            "- Unborn HEAD: the project repository had no commit, so a shared baseline root commit was minted for this lane. "
+            "Commit normally; never rewrite that baseline."
+        )
+    include = pkt.get("worktreeinclude")
+    if isinstance(include, dict):
+        copied = [str(x) for x in (include.get("copied") or []) if str(x).strip()]
+        proto = [str(x) for x in (include.get("protected_test_env") or []) if str(x).strip()]
+        refused = [str(x) for x in (include.get("refused") or []) if str(x).strip()]
+        if copied or proto or refused:
+            parts: list[str] = []
+            if copied:
+                parts.append(f"copied {', '.join(copied[:6])}")
+            if proto:
+                parts.append(f"copied read-only test env {', '.join(proto[:4])} (usable, never committed)")
+            if refused:
+                parts.append(f"refused secret-shaped {', '.join(refused[:4])}")
+            lines.append("- `.worktreeinclude`: " + "; ".join(parts) + ".")
+    return lines
 
 
 def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
@@ -1301,8 +1992,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "How your sub-swarm works:\n"
             "- Split domain work across focused specialists via hive_spawn(name, role, brief, paths, workstream) "
             "with disjoint paths (or hive_task for structured sub-tasks) so two writers never edit the same file.\n"
-            "- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call "
-            "(one hive_spawn per tool call; avoid batching multiple entries inside a single tool_call).\n"
+            "- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call: "
+            "launch a wave in one hive_spawn(workers=[...]) call; do not wrap multiple separate hive_spawn calls "
+            "inside a single tool_call envelope.\n"
             f"- Keep your focus on domain integration, contracts, and unblocking specialists — leave {impl_noun} to specialists.\n"
             "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
@@ -1323,15 +2015,17 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "- Split independent work across focused single-role specialists via hive_spawn(name, role, brief, paths, workstream) "
             "with disjoint paths (or hive_task for dependencies) so two writers never edit the same file. Pass complete, self-contained briefs.\n"
             "- Launch fast: keep any initial contract or spec concise (about 4 KB at most; delegate deep architecture to an "
-            "`architect` or `planner`) and start the whole first wave in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call "
-            "(one hive_spawn per tool call; avoid batching multiple entries inside a single tool_call).\n"
+            "`architect` or `planner`) and start the whole first wave in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call: "
+            "launch a wave in one hive_spawn(workers=[...]) call; do not wrap multiple separate hive_spawn calls "
+            "inside a single tool_call envelope.\n"
             "- On large or multi-domain builds, delegate with Coordinator Helpers to keep context crisp: launch `planner` for specs/DAGs, "
             "`secretary` for board/artifact digests, or nested domain `lead` sub-swarms via hive_scope(action='open', parent_scope_id=..., parent_step_id=...) -> hive_spawn(scope_id=child_id, role='lead', ...).\n"
             f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to specialists.\n"
             "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
             "or submits finished work.\n"
-            "- Independent QA is required before closing writer deliverables: have a separate verifier/breaker/critic record PASS (or converge a hive_review), "
+            "- Independent QA is required before closing writer deliverables: follow the QA taxonomy below "
+            "(Tier 1 author check → Tier 2 independent judge PASS → Tier 3 human escalation), "
             "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
             "- Shut down any temporary background servers or browsers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
             "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
@@ -1411,8 +2105,57 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(f"Scratch directory: {scratch_dir}")
     if out_of_scope:
         lines.append(f"Out of scope: {out_of_scope}")
+    # Wave 3.4A (TOOL-06): a lane that starts a dev server binds the ONE port pair it was leased,
+    # and a verifier is told the exact localhost URL of the tree it is judging.
+    port_lease = packet.get("port_lease") if isinstance(packet.get("port_lease"), dict) else {}
+    if port_lease.get("port"):
+        verify_lease = bool(packet.get("verify_port_lease"))
+        _port = int(port_lease.get("port") or 0)
+        _extra = int(port_lease.get("extra") or _port + 1)
+        _url = str(port_lease.get("url") or f"http://127.0.0.1:{_port}")
+        lines.append(
+            f"- Dev-server port lease: SWARM_PORT={_port} (extra SWARM_PORT_EXTRA={_extra}). "
+            "Bind only to 127.0.0.1 on that port; never hardcode 3000/8000 or kill another lane's server."
+            + (f" Verify the candidate app at {_url}." if verify_lease else "")
+        )
+    # Wave 3.4A (MOD-06): a $0.00 local/custom endpoint still needs a bounded turn budget.
+    with contextlib.suppress(Exception):
+        _limits = getattr(_policies, "resolve_runaway_limits", None)
+        if callable(_limits):
+            _lim = dict(_limits() or {})
+            _turns = int(_lim.get("max_step_turns") or 0)
+            _tokens = int(_lim.get("max_tokens_default") or 0)
+            _free_fn = getattr(_policies, "is_free_endpoint", None)
+            if _tokens > 0 and not (
+                callable(_free_fn) and _free_fn(packet.get("provider"), packet.get("model"))
+            ):
+                # A priced cloud model keeps the host's own token default; only a free local/custom
+                # route is told about the per-response cap actually applied to it.
+                _tokens = 0
+            if _turns > 0 or _tokens > 0:
+                _parts = []
+                if _turns > 0:
+                    _parts.append(f"at most {_turns} turns")
+                if _tokens > 0:
+                    _parts.append(f"{_tokens} tokens per response")
+                lines.append(
+                    "- Runaway protection: " + " and ".join(_parts)
+                    + ". If you reach the budget, call hive_submit(outcome='blocked', summary=...) with what you have."
+                )
     if acceptance_cmd:
         lines.append(f"Checks: {acceptance_cmd}")
+    # Wave 3.4A (TOOL-05): image attachments travel with the assignment as paths + an explicit
+    # vision_analyze hint; a vision-capable host also receives inline blocks at launch.
+    image_paths_pkt = packet.get("image_attachments") or []
+    image_hints_pkt = packet.get("image_hints") or []
+    if image_paths_pkt:
+        img_lines = ["Attached images (inspect every one before judging or submitting):"]
+        img_lines.extend(f"- {p}" for p in list(image_paths_pkt)[:6])
+        if image_hints_pkt:
+            img_lines.append("- Tools: " + "; ".join(str(h) for h in list(image_hints_pkt)[:6]))
+        else:
+            img_lines.append("- Tools: vision_analyze(image_path=...) for each image above.")
+        lines.append("\n".join(img_lines))
     # Wave 1.4: the checks that actually exist in this repo, from the scope's 200 ms preflight
     # manifest (persisted at scope open). Bounded to 8 commands and read-only here — a packet
     # compile never probes the host, so a verifier stops burning turns discovering that
@@ -1421,6 +2164,26 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         oracle_lines = _bus.oracle_packet_lines(conn, scope_id)
         if oracle_lines:
             lines.append("\n".join(oracle_lines))
+    # Wave 3.4A (TOPO-03): a fan-in/synthesizer step starts from what its prerequisites actually
+    # produced (ids, roles, outcomes, artifact paths), budget-capped — never empty-handed.
+    with contextlib.suppress(Exception):
+        upstream_lines = upstream_predecessor_digest(conn, scope_id, step_dict, blinded=is_blinded)
+        if upstream_lines:
+            lines.append("\n".join(upstream_lines))
+    # Wave 3.4A (TOPO-02): a race judge reviews anonymized Candidate A/B/C briefs instead of the
+    # lane it happened to be spawned next to.
+    with contextlib.suppress(Exception):
+        race_group_pkt = str(packet.get("race_group") or step_dict.get("race_group") or "").strip()
+        if race_group_pkt and (profile.can_judge or bool(packet.get("race_judge"))):
+            race_brief = compile_race_comparison(
+                conn,
+                scope_id,
+                step_dict,
+                group=race_group_pkt,
+                budget_chars=_judge_diff_budget(packet),
+            )
+            if race_brief:
+                lines.append(race_brief)
     # Wave 2.1 (VER-01/VER-06/CTX-09): a judge gets the exact Base/Candidate SHAs, a bounded
     # unified diff and an automatic test-tamper banner — never a bare path list, and never a
     # silent review of a stale project_root.
@@ -1445,6 +2208,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(f"Prior feedback:\n{retry_brief or failure_delta}")
     if context_ptrs:
         lines.append("Shared notes:\n" + "\n".join(f"- {ptr}" for ptr in context_ptrs))
+    fact_query = _fact_query_for_packet(objective, allowed_paths, review_paths)
     fact_lines = _compact_packet_facts(
         conn,
         scope_id,
@@ -1453,6 +2217,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         exclude_handles=blinded_scope.get("handles") if is_blinded else None,
         exclude_rationale=is_blinded,
         stats=fact_stats,
+        query=fact_query,
     )
     if fact_lines:
         lines.append("Active hive_memory facts:\n" + "\n".join(fact_lines))
@@ -1461,42 +2226,20 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             f"(blinded review: {int(fact_stats['hidden_facts'])} rationale/decision fact(s) written by the "
             "maker of this work were withheld; contract, command and schema facts are kept.)"
         )
-    if not is_blinded and _runtime_cfg_flag(None, "playbooks_opt_in", False) and _playbooks is not None:
-        with contextlib.suppress(Exception):
-            res_pb = getattr(_playbooks, "resolve_playbooks_db_path", None)
-            bus_root_fn = getattr(_bus, "swarm_bus_root", None) or getattr(_bus, "bus_root", None)
-            b_root_val: Any = None
-            if callable(bus_root_fn):
-                try:
-                    b_root_val = bus_root_fn(cur_db_file) if cur_db_file else bus_root_fn()
-                except TypeError:
-                    b_root_val = bus_root_fn()
-            if callable(res_pb):
-                pb_db = str(res_pb(b_root_val))
-            elif b_root_val is not None:
-                pb_db = str(Path(b_root_val) / "playbooks.db")
-            elif callable(getattr(_playbooks, "default_playbooks_db_path", None)):
-                pb_db = str(_playbooks.default_playbooks_db_path())
-            else:
-                pb_db = ""
-            dom_pb = str(scope.get("domain_pack") or scope.get("domain_profile") or "general").strip()
-            sel_fn = getattr(_playbooks, "select_active_rules", None)
-            san_fn = getattr(_playbooks, "sanitize_playbook_guidance", None)
-            if pb_db and callable(sel_fn):
-                rules = list(sel_fn(pb_db, dom_pb, stack_tags=None, max_rules=3, max_tokens=120) or [])
-                pb_bullets: list[str] = []
-                for r_pb in rules[:3]:
-                    g_txt = str((r_pb.get("guidance") if isinstance(r_pb, dict) else r_pb) or "").strip()
-                    if callable(san_fn):
-                        san_res = san_fn(g_txt)
-                        if isinstance(san_res, tuple) and len(san_res) >= 2:
-                            g_txt = str(san_res[1] or "").strip() if bool(san_res[0]) else ""
-                        else:
-                            g_txt = str(san_res or "").strip()
-                    if g_txt:
-                        pb_bullets.append(f"- {g_txt[:150]}")
-                if pb_bullets:
-                    lines.append("Opt-in playbook tips:\n" + "\n".join(pb_bullets))
+    # CTX-07: verified repo toolchain facts + opt-in Reflexion rules, with the injected rule ids
+    # persisted on the step so a verdict can close the loop (record_rule_outcome).
+    with contextlib.suppress(Exception):
+        pb_lines = _playbook_memory_lines(
+            conn,
+            scope_id,
+            step_id,
+            scope,
+            packet,
+            cur_db_file=str(cur_db_file or ""),
+            is_blinded=is_blinded,
+        )
+        if pb_lines:
+            lines.extend(pb_lines)
     # v21.0.0 role-specific speed & ergonomics guidance
     wt_pkt = str(packet.get("worktree_path") or "").strip()
     if eff.can_write and wt_pkt:
@@ -1511,6 +2254,8 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "Never write outside it; write the same relative path inside the worktree. "
             "hive_submit auto-commits & enqueues your worktree branch cleanly (no manual git commit ceremony required)."
         )
+        # PROJ-02/07/09/10: provisioning facts the lane would otherwise have to guess at.
+        lines.extend(_provisioning_lines(packet, project_root_pkt))
     if profile.name in ("verifier", "critic", "auditor"):
         lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")
     if profile.name in ("auditor", "researcher"):
@@ -1530,7 +2275,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
             "Coordinator scaling & lifecycle rules:\n"
-            "- Use 3-Tier QA (Tier 1 targeted author check -> hive_scope(action='integrate') -> Tier 2 single integrated verifier/critic gate), pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.\n"
+            "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.\n"
             "- On Wave 1, record host runtime paths (Python/Node/Playwright) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns creating venvs.\n"
             "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
             "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
@@ -1544,6 +2289,12 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "Verification & inspection discipline:\n"
             "- Cross-implementation & non-preset checks: test fresh user-constructed edge cases and cross-module parity directly instead of trusting preset fixtures alone.\n"
             "- Whenever screenshot or image artifacts exist (type='screenshot' or image/*), inspect them with vision_analyze before judging; never submit a blind PASS without visual inspection."
+        )
+    if is_coordinator_role(profile.name) or profile.can_judge:
+        lines.append(
+            _qa_taxonomy_block(
+                "coordinator" if is_coordinator_role(profile.name) else f"{profile.name} judge"
+            )
         )
 
     text = "\n\n".join(lines)

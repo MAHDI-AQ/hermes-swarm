@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
+import sys
+import threading
 import time
 import uuid
 from typing import Any
@@ -45,7 +48,9 @@ from .hermes_bridge import (
     _subagent_lifecycle_attr,
     _suppress_post_tool_call_hook,
     _with_parent_disabled_toolsets,
+    apply_provider_switch_to_runner,
     bind_scope_owner,
+    provider_switch_requires_rebuild,
     remember_scope_owner,
 )
 from .work_packet import (
@@ -66,6 +71,179 @@ from .worktrees_handback import bind_judge_workspace
 from .cancel_steer import _ensure_watchdog_started
 from .child_turn import _submit_persistent_child_turn
 from . import proc_tree as _proc_tree
+
+
+def _load_tools_common() -> Any:
+    """Resolve ``_tools/common.py`` lazily (the multimodal block builder lives there)."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    for name in (f"{pkg}._tools.common" if pkg else "", "hermes_swarm._tools.common", "_tools.common"):
+        if not name:
+            continue
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+        try:
+            return importlib.import_module(name)
+        except Exception:
+            continue
+    return None
+
+
+def _image_launch_blocks(paths: Any, profile: Any, toolsets: Any) -> list[dict[str, Any]]:
+    """TOOL-05: inline image blocks for a vision-capable lane (empty when unsupported)."""
+    if not paths:
+        return []
+    if not any(str(t).strip().lower() == "vision" for t in (toolsets or ())):
+        return []
+    mod = _load_tools_common()
+    fn = getattr(mod, "image_handoff_blocks", None) if mod is not None else None
+    if not callable(fn):
+        return []
+    try:
+        res = fn(paths, profile=profile)
+    except Exception:
+        return []
+    return list(res.get("images") or []) if isinstance(res, dict) else []
+
+
+def _spawn_runaway_limits(ctx: Any) -> dict[str, int]:
+    """MOD-06: resolve the launch's token/turn ceilings (never raises)."""
+    fn = getattr(_policies, "resolve_runaway_limits", None)
+    if callable(fn):
+        try:
+            return dict(fn(ctx=ctx) or {})
+        except Exception as exc:
+            logger.debug("resolve_runaway_limits failed: %s", exc)
+    return {}
+
+
+def _mcp_toolset_name(name: Any) -> bool:
+    fn = getattr(_policies, "is_mcp_toolset", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return bool(fn(name))
+    return str(name or "").strip().lower().startswith(("mcp-", "mcp__", "mcp."))
+
+
+def _toolsets_report(
+    toolsets: Any,
+    parent_enabled: Any,
+    profile: Any,
+    explicit_toolsets: Any,
+) -> dict[str, list[str]]:
+    """TOOL-01/TOOL-08: what MCP reach came along and what was dropped, for the spawn report."""
+    inherited = [str(t) for t in (toolsets or ()) if _mcp_toolset_name(t)]
+    dropped: list[str] = []
+    fn = getattr(_policies, "dropped_parent_toolsets", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            dropped = [str(t) for t in (fn(profile, parent_enabled, explicit_toolsets=explicit_toolsets) or ())]
+    return {"inherited_mcp": inherited, "dropped_toolsets": dropped}
+
+
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_THREADS: dict[str, threading.Thread] = {}
+
+
+def _prewarm_enabled(ctx: Any) -> bool:
+    raw = str(os.environ.get("HERMES_SWARM_WORKTREE_PREWARM") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return _driver_flag(ctx, "worktree_prewarm", True)
+
+
+def _driver_flag(ctx: Any, key: str, default: bool) -> bool:
+    if ctx is not None and hasattr(ctx, "get_config"):
+        for k in (key, f"swarm_{key}"):
+            with contextlib.suppress(Exception):
+                val = ctx.get_config(k)
+                if val is not None:
+                    return bool(val)
+    fn = getattr(_policies, "_runtime_cfg_flag", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return bool(fn(ctx, key, default))
+    return bool(default)
+
+
+def prewarm_next_worktree(
+    ctx: Any,
+    conn: Any,
+    scope_id: str,
+    scope: dict[str, Any],
+    *,
+    project_root: str,
+    bus_root: str,
+    current_lane: str = "",
+) -> str:
+    """FRIC-08: provision ONE upcoming lane worktree in the background while this launch runs.
+
+    Git worktree creation plus dependency hydration is the slowest part of a wave's first lane.
+    Pre-warming the next pending worktree-isolated lane means its real spawn finds an existing
+    directory and reuses it (``provision_worker_worktree`` is deterministic per lane), so a wave
+    starts seconds sooner. One in-flight prewarm per scope; never raises, never blocks the caller.
+    """
+    if not project_root or not bus_root or not conn or not scope_id:
+        return ""
+    if not _prewarm_enabled(ctx):
+        return ""
+    lane = ""
+    lane_paths: list[str] = []
+    try:
+        rows = conn.execute(
+            "SELECT step_id, name, lane_key, work_packet_json FROM steps "
+            "WHERE scope_id = ? AND status = 'pending' ORDER BY step_id ASC LIMIT 12",
+            (scope_id,),
+        ).fetchall()
+    except Exception:
+        return ""
+    for raw in rows:
+        row = dict(raw)
+        cand_lane = str(row.get("lane_key") or row.get("name") or "").strip()
+        if not cand_lane or cand_lane.lower() == str(current_lane or "").strip().lower():
+            continue
+        pkt = _json_loads(row.get("work_packet_json"), {})
+        if str(pkt.get("worktree_path") or "").strip():
+            continue
+        if str(pkt.get("isolation") or pkt.get("isolation_mode") or "").strip().lower() not in ("worktree", "auto", ""):
+            continue
+        if bool(pkt.get("read_only")):
+            continue
+        lane = cand_lane
+        # PROJ-09: the lane's declared paths let an umbrella folder resolve to the nested
+        # repository the lane actually writes, so prewarm provisions the same tree the spawn will
+        # reuse instead of guessing (or refusing on the ambiguous umbrella).
+        lane_paths = [str(p) for p in (pkt.get("allowed_paths") or pkt.get("review_paths") or []) if str(p).strip()]
+        break
+    if not lane:
+        return ""
+    with _PREWARM_LOCK:
+        running = _PREWARM_THREADS.get(scope_id)
+        if running is not None and running.is_alive():
+            return ""
+        def _run() -> None:
+            with contextlib.suppress(Exception):
+                # conn is deliberately not forwarded: this thread owns no connection and SQLite
+                # connections are thread-bound. Git refs are the durable record of the tree.
+                provision_worker_worktree(project_root, bus_root, scope_id, lane, lane_paths=lane_paths)
+        thread = threading.Thread(
+            target=_run,
+            name=f"swarm-prewarm-{scope_id}-{lane}"[:60],
+            daemon=True,
+        )
+        _PREWARM_THREADS[scope_id] = thread
+        thread.start()
+    return lane
+
+
+def wait_for_prewarm(scope_id: str, timeout: float = 30.0) -> bool:
+    """Join one scope's prewarm thread (tests/diagnostics); True when it finished in time."""
+    with _PREWARM_LOCK:
+        thread = _PREWARM_THREADS.get(scope_id)
+    if thread is None:
+        return True
+    thread.join(timeout=max(0.01, float(timeout)))
+    return not thread.is_alive()
 
 
 def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: Any) -> dict:
@@ -341,7 +519,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         and wt_proj_sp
     ):
         bus_root_sp = os.path.dirname(os.path.abspath(cur_db_sp)) if cur_db_sp else str(_path_utils.swarm_bus_root())
-        wt_res = provision_worker_worktree(wt_proj_sp, bus_root_sp, scope_id, lane_key)
+        # PROJ-09/PROJ-07: hand the lane's declared paths to the provisioner so an umbrella folder
+        # resolves to the nested repository this lane writes, and the connection so the
+        # ``human:external`` baseline is recorded as a workspace fact as well as a git ref.
+        wt_lane_paths = [str(p) for p in (raw_allowed or allowed_paths or []) if str(p).strip()]
+        wt_res = provision_worker_worktree(
+            wt_proj_sp, bus_root_sp, scope_id, lane_key,
+            lane_paths=wt_lane_paths, conn=conn,
+        )
         if wt_res.get("ok") and wt_res.get("worktree_path"):
             wt_path_sp = str(wt_res["worktree_path"])
             wt_branch_sp = str(wt_res.get("branch_name") or "")
@@ -354,6 +539,26 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             if wt_res.get("base_sha"):
                 pkt_updates["base_sha"] = str(wt_res["base_sha"])
                 packet["base_sha"] = str(wt_res["base_sha"])
+            # PROJ-02/07/09/10: keep the provisioning provenance on the packet so the worker is
+            # told about copied human edits, nested repository roots and hydrated dependency trees
+            # instead of discovering them by accident.
+            for prov_key in ("provisioning_repo", "nested_repos", "hydration", "pre_dirty", "unborn_head", "shadow_git", "worktreeinclude"):
+                prov_val = wt_res.get(prov_key)
+                if prov_val:
+                    pkt_updates[prov_key] = prov_val
+                    packet[prov_key] = prov_val
+        # FRIC-08: pre-warm the next pending lane's worktree while this launch runs, so the next
+        # hive_spawn in the wave finds it already provisioned.
+        with contextlib.suppress(Exception):
+            prewarm_next_worktree(
+                ctx,
+                conn,
+                scope_id,
+                scope,
+                project_root=wt_proj_sp,
+                bus_root=bus_root_sp,
+                current_lane=lane_key,
+            )
 
     # Wave 2.1 (VER-01): a read-only judge (verifier/critic/security/breaker/auditor) inspects the
     # submitted candidate tree, never the stale project_root. One shared binding
@@ -394,6 +599,13 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         child_env["SWARM_WORKSPACE_ROOT"] = wt_path_sp
     if scratch_dir:
         child_env["SWARM_LANE_SCRATCH"] = scratch_dir
+    # Wave 3.4A (TOOL-06): the lane's leased dev-server ports travel into the child environment so
+    # a dev server, a browser and a verifier all agree on one URL.
+    port_lease_sp = packet.get("port_lease") if isinstance(packet.get("port_lease"), dict) else {}
+    if port_lease_sp.get("port"):
+        child_env["SWARM_PORT"] = str(int(port_lease_sp.get("port") or 0))
+        child_env["SWARM_PORT_EXTRA"] = str(int(port_lease_sp.get("extra") or (int(port_lease_sp.get("port") or 0) + 1)))
+        child_env["SWARM_DEV_URL"] = str(port_lease_sp.get("url") or f"http://127.0.0.1:{child_env['SWARM_PORT']}")
     if child_env and packet.get("env") != child_env:
         pkt_updates["env"] = dict(child_env)
         packet["env"] = dict(child_env)
@@ -540,6 +752,19 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     explicit_ts = overrides["toolsets"] if ("toolsets" in overrides and overrides["toolsets"] is not None) else packet.get("toolsets")
     toolsets = resolve_child_toolsets(profile, parent_enabled, explicit_toolsets=explicit_ts)
     disallowed_mcp = disallowed_parent_mcp_toolsets(parent_enabled, profile, explicit_toolsets=explicit_ts)
+    # TOOL-01/TOOL-08 report + MOD-06 ceilings for this launch.
+    toolset_report = _toolsets_report(toolsets, parent_enabled, profile, explicit_ts)
+    runaway_limits = _spawn_runaway_limits(ctx)
+    # MOD-06: cap a per-response answer only on a free local/custom route (a priced model keeps
+    # its host default) unless the caller passed an explicit max_tokens.
+    try:
+        explicit_tokens = max(0, int(overrides.get("max_tokens") or 0))
+    except (TypeError, ValueError):
+        explicit_tokens = 0
+    token_cap_fn = getattr(_policies, "effective_max_tokens", None)
+    token_cap = explicit_tokens or (
+        int(token_cap_fn(provider, model, runaway_limits) or 0) if callable(token_cap_fn) else 0
+    )
 
     work_packet = compile_work_packet(conn, scope_id, step)
     goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
@@ -549,6 +774,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     tag_prefix = f"[{scope_id}#{step_id}]"
     tagged_goal = goal_text if goal_text.startswith(tag_prefix) else f"{tag_prefix} {goal_text}"
     next_attempt = max(1, int(step.get("attempt") or 1))
+    multimodal_images = _image_launch_blocks(packet.get("image_attachments"), profile, toolsets)
 
     launch_spec = {
         "goal": tagged_goal,
@@ -571,6 +797,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         # packet. A launcher that cannot honour these still gets them through the metadata below.
         **({"cwd": wt_path_sp} if wt_path_sp else {}),
         **({"env": dict(child_env)} if child_env else {}),
+        **({"images": multimodal_images} if multimodal_images else {}),
     }
 
     if ctx is None:
@@ -585,6 +812,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             "allowed_toolsets": list(toolsets),
             "bound_claims": bound_claims,
             "launch_spec": launch_spec,
+            **toolset_report,
         }
 
     launch_errors: list[str] = []
@@ -618,6 +846,24 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             if list(toolsets) != prev_ts:
                 update_cols.append("toolsets_json = ?")
                 update_vals.append(json.dumps(list(toolsets)))
+        # Wave 3.4A (MOD-09): a model/provider switch on a warm lane rebuilds the live child
+        # (dropping the previous provider's signed thinking blocks) and records the new route so
+        # the next wake builds with it.
+        switch_info: dict[str, Any] = {}
+        if provider_switch_requires_rebuild(res_row, model=str(model or ""), provider=str(provider or "")):
+            switch_info = apply_provider_switch_to_runner(
+                scope_id,
+                existing_cs,
+                model=str(model or ""),
+                provider=str(provider or ""),
+                from_provider=str(res_row.get("provider") or ""),
+            )
+            if str(model or "").strip() and str(res_row.get("model") or "").strip() != str(model).strip():
+                update_cols.append("model = ?")
+                update_vals.append(str(model).strip())
+            if str(provider or "").strip() and str(res_row.get("provider") or "").strip() != str(provider).strip():
+                update_cols.append("provider = ?")
+                update_vals.append(str(provider).strip())
         if update_cols:
             _db_write(
                 conn,
@@ -674,6 +920,24 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         )
         cmd_hdr = str(packet.get("acceptance_cmd") or step.get("evidence_cmd") or "").strip()
         ws_note = f" | workstream: {workstream}" if workstream else ""
+        switch_note = ""
+        if switch_info and (switch_info.get("model_changed") or switch_info.get("provider_changed")):
+            switch_note = (
+                f"\nModel route: now {model or '(unchanged)'}"
+                + (f" on {provider}" if provider else "")
+                + (
+                    f"; {int(switch_info.get('thinking_blocks_removed') or 0)} previous-provider thinking block(s) "
+                    "were dropped from your history."
+                    if switch_info.get("thinking_blocks_removed")
+                    else "."
+                )
+            )
+        port_note = ""
+        if isinstance(packet.get("port_lease"), dict) and packet["port_lease"].get("port"):
+            port_note = (
+                f"\nDev-server ports: SWARM_PORT={int(packet['port_lease']['port'])} "
+                f"(SWARM_PORT_EXTRA={int(packet['port_lease'].get('extra') or 0)})."
+            )
         wake_prompt = (
             f"Updated assignment (@{lane_key}, {profile.name}{ws_note}):\n"
             f"{goal_text}\n"
@@ -681,6 +945,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             + wt_note
             + (f"\nScratch directory: {scratch_dir}" if scratch_dir else "")
             + (f"\nChecks: {cmd_hdr}" if cmd_hdr else "")
+            + switch_note
+            + port_note
         )
         from . import wake_steer as _ws
         wres = _ws.wake_teammate(
@@ -706,6 +972,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             "role_profile": profile.name,
             "lane_key": lane_key,
             "wake": wres,
+            **toolset_report,
+            **({"provider_switch": switch_info} if switch_info else {}),
         }
 
     if existing_member is not None:
@@ -850,6 +1118,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                             override_service_tier=service_tier,
                             disabled_toolsets=disallowed_mcp or None,
                             role=profile.hermes_role,
+                            max_tokens=int(token_cap or 0) or None,
+                            max_step_turns=int(runaway_limits.get("max_step_turns") or 0) or None,
                         )
                     )
                     _promote_direct_hive_tools(
@@ -857,6 +1127,11 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         role_profile=profile.name,
                         allowed_toolsets=list(toolsets),
                     )
+                    if multimodal_images:
+                        # TOOL-05: a host that builds image content reads this hook; a host that
+                        # does not still got the paths + vision_analyze hints in the packet.
+                        with contextlib.suppress(Exception):
+                            child.pending_images = list(multimodal_images)
                 child_sid = str(getattr(child, "session_id", "") or "")
                 subagent_id = str(getattr(child, "_subagent_id", "") or "")
                 if child_sid:
@@ -943,6 +1218,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         "lane_key": lane_key,
                         "allowed_toolsets": list(toolsets),
                         "bound_claims": bound_claims,
+                        **toolset_report,
                     }
                 _rollback_path_a()
                 launch_errors.append(f"persistent_runner: {dispatch.get('error') or 'failed'}")
@@ -976,6 +1252,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 # as cwd and export these variables into the child's environment.
                 **({"cwd": wt_path_sp, "workspace_root": wt_path_sp} if wt_path_sp else {}),
                 **({"env": dict(child_env)} if child_env else {}),
+                **({"images": multimodal_images} if multimodal_images else {}),
             },
         )
 
@@ -1054,6 +1331,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "lane_key": lane_key,
                 "allowed_toolsets": list(toolsets),
                 "bound_claims": bound_claims,
+                **toolset_report,
             }
         except lifecycle_err_cls as exc:
             logger.debug("subagent_lifecycle.launch fallback (%s): %s", scope_id, exc)
@@ -1119,6 +1397,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     "allowed_toolsets": list(toolsets),
                     "bound_claims": bound_claims,
                     "delegate_result": parsed or raw,
+                    **toolset_report,
                 }
         except Exception as exc:
             launch_errors.append(f"delegate_task: {exc}")

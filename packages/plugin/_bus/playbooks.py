@@ -19,9 +19,11 @@ without a bound facade; the bus root/path helpers are resolved lazily.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -117,6 +119,65 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+def _reflexion_module() -> Any:
+    """Resolve the top-level ``playbooks.py`` (the Reflexion guidance store) lazily."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    for name in (f"{pkg}.playbooks" if pkg else "", "hermes_swarm.playbooks", "playbooks"):
+        if not name:
+            continue
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+        try:
+            return importlib.import_module(name)
+        except Exception:
+            continue
+    return None
+
+
+def ensure_rules_schema(conn: sqlite3.Connection) -> bool:
+    """Create the Reflexion ``playbook_rules`` table beside ``repo_toolchain`` (idempotent).
+
+    Both halves live in one ``playbooks.db``: opening the toolchain half must not leave a DB where
+    a later ``promote_eligible_rules`` fails with "no such table" just because facts were written
+    first. Returns True when the rules schema is present.
+    """
+    mod = _reflexion_module()
+    fn = getattr(mod, "ensure_playbooks_schema", None) if mod is not None else None
+    if callable(fn):
+        try:
+            fn(conn)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def promote_reflexion_rules(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    bus_root: str | os.PathLike[str] | None = None,
+) -> int:
+    """Promote quarantined Reflexion rules that have earned promotion (CTX-07).
+
+    Called from a verified ``scope_close`` (through :func:`promote_on_verified_close`): a rule that
+    succeeded twice becomes active alongside the repo toolchain facts, closing the learning loop
+    instead of leaving every rule permanently quarantined.
+    """
+    mod = _reflexion_module()
+    promote_fn = getattr(mod, "promote_eligible_rules", None) if mod is not None else None
+    if not callable(promote_fn):
+        return 0
+    target = Path(db_path) if db_path is not None else resolve_db_path(bus_root)
+    try:
+        if not target.parent.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+        ensure_rules_schema(connect(target))
+        return int(promote_fn(str(target)) or 0)
+    except Exception:
+        return 0
+
+
 def connect(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
     """Open (and migrate) the playbooks database, creating parent directories."""
     target = Path(db_path) if db_path is not None else resolve_db_path()
@@ -127,6 +188,7 @@ def connect(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Connection
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
     ensure_schema(conn)
+    ensure_rules_schema(conn)
     return conn
 
 
@@ -316,6 +378,43 @@ def lookup_repo_toolchain(target: Any, repo_key: str) -> dict[str, Any] | None:
                 pass
 
 
+def record_injected_rule_outcomes(
+    db_path: str | os.PathLike[str] | None = None,
+    rule_ids: Any = None,
+    *,
+    regressed: bool = False,
+    bus_root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Record verdict outcomes for the rules a packet injected into a step (CTX-07, second half).
+
+    ``rule_ids`` is the ``playbook_rule_ids`` list persisted on the step packet by
+    ``compile_work_packet``. A PASS counts as a success run (feeding promotion), a FAIL as a
+    regression (two regressions demote the rule). Never raises.
+    """
+    mod = _reflexion_module()
+    record_fn = getattr(mod, "record_rule_outcome", None) if mod is not None else None
+    if not callable(record_fn):
+        return {"ok": False, "error": "playbooks module unavailable", "recorded": 0}
+    try:
+        ids = [int(r) for r in (rule_ids or []) if int(r or 0) > 0]
+    except (TypeError, ValueError):
+        ids = []
+    if not ids:
+        return {"ok": True, "recorded": 0, "rules": []}
+    target = Path(db_path) if db_path is not None else resolve_db_path(bus_root)
+    out: dict[str, Any] = {"ok": True, "recorded": 0, "rules": [], "errors": []}
+    for rid in dict.fromkeys(ids):
+        try:
+            res = record_fn(str(target), int(rid), regressed=bool(regressed))
+            out["rules"].append(res)
+            if isinstance(res, dict) and res.get("ok"):
+                out["recorded"] += 1
+        except Exception as exc:
+            out["errors"].append(f"#{rid}: {exc}")
+    out["ok"] = not out["errors"]
+    return out
+
+
 def promote_on_verified_close(
     project_root: str | os.PathLike[str] | None,
     *,
@@ -332,4 +431,14 @@ def promote_on_verified_close(
         return None
     target = db_path if db_path is not None else resolve_db_path(bus_root)
     res = record_repo_toolchain(target, facts, source_scope_id=scope_id, verified=True)
-    return {"ok": bool(res.get("ok")), "path": str(target), **facts, **res}
+    # CTX-07: a verified close is the promotion gate for *both* halves of playbooks.db — repo
+    # facts and the Reflexion rules that earned a second success — so verified guidance activates
+    # alongside the toolchain instead of staying quarantined forever.
+    promoted_rules = promote_reflexion_rules(target)
+    return {
+        "ok": bool(res.get("ok")),
+        "path": str(target),
+        "promoted_rules": promoted_rules,
+        **facts,
+        **res,
+    }

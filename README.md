@@ -21,9 +21,12 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
 >
 > **`v27` is in progress on the `v27-engine-perfection` branch, not released.** Wave 1 and Wave 2 are recorded,
-> and Wave 3 has landed three of its segments — 3.1 (wake inbox + post-compaction re-arm), 3.2 (cold-chat token
-> diet) and 3.3 (tool/harness universality). Wave 3.4 and the `hive_spawn` toolset-inheritance report are still
-> open. [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) is the authoritative status for that
+> and Wave 3 has landed its four segments — 3.1 (wake inbox + post-compaction re-arm), 3.2 (cold-chat token
+> diet), 3.3 (tool/harness universality) and 3.4 (topologies, project shapes, workflows, packet/model
+> resilience, including the `hive_spawn` toolset-inheritance report). What 3.4 still defers is named in the log:
+> the `FRIC-03/04/05/07` friction fixes and the live caller that would let the `MOD-05` overflow classifier
+> reshape a step mid-turn.
+> [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) is the authoritative status for that
 > branch: every landed claim names the command that produced it, and nothing is checked off on intent. The
 > released version above stays `26.0.0` until a v27 tag is cut.
 
