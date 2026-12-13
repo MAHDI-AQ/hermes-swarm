@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .state import _bus, _json_loads, _path_utils
+from .state import _bus, _json_loads, _path_utils, logger
 
 
 _SECRET_INCLUDE_RE = re.compile(r"(?:^|[\\/])(?:\.env(?:\.|$)|\.git(?:[\\/]|$)|.*(?:secret|credential|private_key).*|\S+\.(?:pem|key|pfx|p12)$)", re.IGNORECASE)
@@ -67,6 +67,90 @@ _HANDBACK_SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pyc
 
 
 _HANDBACK_DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+
+#: PROJ-08: a single unignored file above this size is never auto-committed. Generated
+#: datasets/binaries belong in .gitignore or in ``hive_artifact`` (CAS), not in git history.
+MAX_SINGLE_FILE_COMMIT_BYTES = 25 * 1024 * 1024
+
+#: PROJ-08: notebooks above this size get their base64 cell outputs stripped before staging.
+NOTEBOOK_OUTPUT_STRIP_BYTES = 1 * 1024 * 1024
+
+
+def _run_git_scaled(
+    cwd: str | os.PathLike[str],
+    args: list[str],
+    *,
+    timeout: int = 20,
+    input_data: str | bytes | None = None,
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    """Run git, retrying once with a larger timeout for big trees/diffs (PROJ-08).
+
+    ``git status``/``add``/``diff`` can exceed the default 20 s on a large worktree. The
+    retry is bounded so a genuinely hung command still raises ``TimeoutExpired`` for the
+    caller to surface as a typed commit failure.
+    """
+    try:
+        return _run_git(cwd, args, timeout=timeout, input_data=input_data, text=text)
+    except subprocess.TimeoutExpired:
+        return _run_git(
+            cwd,
+            args,
+            timeout=int(min(300, max(120, timeout * 4))),
+            input_data=input_data,
+            text=text,
+        )
+
+
+def _strip_oversized_notebook_outputs(
+    wt_abs: str,
+    rel: str,
+    *,
+    max_bytes: int = NOTEBOOK_OUTPUT_STRIP_BYTES,
+) -> str:
+    """Strip cell outputs from an oversized ``.ipynb`` before staging (PROJ-08).
+
+    A base64 screenshot pasted into a notebook is the usual reason a commit blows past a
+    repo's file-size limit. Clearing ``outputs`` keeps the code and markdown the worker
+    wrote; returns a note when rewritten and ``""`` when the notebook was left alone.
+    Never raises: a malformed notebook is committed exactly as the worker wrote it.
+    """
+    path = os.path.join(wt_abs, rel)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return ""
+    if size <= max_bytes:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            nb = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+        return ""
+    stripped = 0
+    for cell in nb["cells"]:
+        if not isinstance(cell, dict) or str(cell.get("cell_type") or "") != "code":
+            continue
+        outputs = cell.get("outputs")
+        if isinstance(outputs, list) and outputs:
+            stripped += len(outputs)
+            cell["outputs"] = []
+        if cell.get("execution_count") is not None:
+            cell["execution_count"] = None
+    if not stripped:
+        return ""
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(nb, ensure_ascii=False, indent=1) + "\n")
+        new_size = os.path.getsize(path)
+    except (OSError, ValueError) as exc:
+        return f"notebook {rel}: could not rewrite after stripping outputs ({exc})"
+    return (
+        f"notebook {rel}: stripped {stripped} oversized cell output(s) before commit "
+        f"({size} -> {new_size} bytes)"
+    )
 
 
 def _classify_handback_kind(ext: str) -> str:
@@ -538,9 +622,19 @@ def _has_reparse_inside_worktree(wt_abs: str, rel: str) -> bool:
 
 
 def _stage_and_commit_worktree(worktree_path: str, commit_msg: str) -> tuple[bool, str, bool]:
-    """Stage filtered non-junction, non-secret, non-ignored paths and commit cleanly, checking returncodes."""
+    """Stage filtered non-junction, non-secret, non-ignored paths and commit cleanly, checking returncodes.
+
+    Every failure is reported as ``(False, reason, False)`` — git timeouts on status/add/diff,
+    an oversized single file (PROJ-08) and hook/lock rejections all surface as ``commit_failed``
+    instead of silently leaving the lane's work uncommitted.
+    """
     wt_abs = str(_path_utils.norm_abs_path(worktree_path))
-    st_proc = _run_git(wt_abs, ["status", "--porcelain=v1", "-z", "-uall"], text=False)
+    try:
+        st_proc = _run_git_scaled(wt_abs, ["status", "--porcelain=v1", "-z", "-uall"], text=False)
+    except subprocess.TimeoutExpired:
+        return False, "git status timed out (the worktree is very large or the index is locked)", False
+    except OSError as exc:
+        return False, f"git status could not start: {exc}"[:300], False
     if st_proc.returncode != 0:
         err = (st_proc.stderr or st_proc.stdout or b"git status failed").decode("utf-8", errors="replace").strip()
         return False, err[:300], False
@@ -602,18 +696,64 @@ def _stage_and_commit_worktree(worktree_path: str, commit_msg: str) -> tuple[boo
     if not paths_to_stage:
         return True, "", False
 
+    # PROJ-08: refuse a single oversized binary/dataset before staging it.
+    oversized: list[str] = []
+    for rel in paths_to_stage:
+        try:
+            size = os.path.getsize(os.path.join(wt_abs, rel))
+        except OSError:
+            continue
+        if size > MAX_SINGLE_FILE_COMMIT_BYTES:
+            oversized.append(f"{rel} ({size / (1024 * 1024):.1f} MiB)")
+    if oversized:
+        limit_mib = MAX_SINGLE_FILE_COMMIT_BYTES // (1024 * 1024)
+        return (
+            False,
+            (
+                f"refusing to commit oversized file(s) over {limit_mib} MiB: "
+                + ", ".join(oversized[:5])
+                + (" …" if len(oversized) > 5 else "")
+                + f". Add generated data/binaries to .gitignore or publish them with hive_artifact "
+                f"(nothing over {limit_mib} MiB is auto-committed)."
+            )[:600],
+            False,
+        )
+
+    # PROJ-08: an oversized notebook is usually a base64 image pasted into a cell — strip the
+    # outputs so the code the worker wrote can still land.
+    for rel in paths_to_stage:
+        if rel.lower().endswith(".ipynb"):
+            note = _strip_oversized_notebook_outputs(wt_abs, rel)
+            if note:
+                logger.warning("swarm worktree commit: %s", note)
+
     nul_payload = ("\x00".join(paths_to_stage) + "\x00").encode("utf-8")
-    add_proc = _run_git(
-        wt_abs,
-        ["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        input_data=nul_payload,
-        text=False,
-    )
+    try:
+        add_proc = _run_git_scaled(
+            wt_abs,
+            ["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            timeout=int(min(300, max(30, 10 + len(paths_to_stage)))),
+            input_data=nul_payload,
+            text=False,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            False,
+            f"git add timed out while staging {len(paths_to_stage)} path(s) (a huge file or a locked index)",
+            False,
+        )
+    except OSError as exc:
+        return False, f"git add could not start: {exc}"[:300], False
     if add_proc.returncode != 0:
         err = (add_proc.stderr or add_proc.stdout or b"git add failed").decode("utf-8", errors="replace").strip()
         return False, err[:300], False
 
-    cached_chk = _run_git(wt_abs, ["diff", "--cached", "--quiet"])
+    try:
+        cached_chk = _run_git_scaled(wt_abs, ["diff", "--cached", "--quiet"], timeout=30)
+    except subprocess.TimeoutExpired:
+        return False, "git diff --cached timed out (the staged diff is too large to verify)", False
+    except OSError as exc:
+        return False, f"git diff could not start: {exc}"[:300], False
     if cached_chk.returncode == 0:
         return True, "", False
 

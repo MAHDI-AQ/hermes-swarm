@@ -62,6 +62,7 @@ from .work_packet import (
     compile_work_packet,
 )
 from .worktrees_git import _remove_single_worktree, provision_worker_worktree
+from .worktrees_handback import bind_judge_workspace
 from .cancel_steer import _ensure_watchdog_started
 from .child_turn import _submit_persistent_child_turn
 from . import proc_tree as _proc_tree
@@ -354,6 +355,31 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 pkt_updates["base_sha"] = str(wt_res["base_sha"])
                 packet["base_sha"] = str(wt_res["base_sha"])
 
+    # Wave 2.1 (VER-01): a read-only judge (verifier/critic/security/breaker/auditor) inspects the
+    # submitted candidate tree, never the stale project_root. One shared binding
+    # (``bind_judge_workspace``) resolves the tree under review, provisions/refreshes the detached
+    # inspection worktree and hands back the packet/env updates this launcher already honours.
+    # The updates below carry the worktree as ``cwd``/``env``/``worktree_path``, which is what the
+    # cold launch reads, so no extra local is needed here.
+    if profile.can_judge and not eff.can_write and wt_proj_sp and (not wt_path_sp or packet.get("judge_worktree")):
+        bus_root_j = os.path.dirname(os.path.abspath(cur_db_sp)) if cur_db_sp else str(_path_utils.swarm_bus_root())
+        judge_bind = bind_judge_workspace(
+            conn,
+            scope_id,
+            lane_key=lane_key,
+            profile=profile,
+            step=step,
+            packet=packet,
+            project_root=wt_proj_sp,
+            bus_root=bus_root_j,
+        )
+        if judge_bind.get("ok") and judge_bind.get("worktree_path"):
+            judge_updates = dict(judge_bind.get("pkt_updates") or {})
+            wt_path_sp = str(judge_bind["worktree_path"])
+            if judge_updates:
+                pkt_updates.update(judge_updates)
+                packet.update(judge_updates)
+
     # Wave 1.1: a worktree-isolated child works *in* its worktree and is told so through the
     # environment, so relative paths, workspace discovery and `$SWARM_WORKSPACE_ROOT` all agree
     # with the containment rule the guard enforces.
@@ -388,6 +414,20 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if pkt_updates:
         _update_step_packet(conn, scope_id, step_id, pkt_updates)
         step = _step_fetch(conn, scope_id, step_id) or step
+    # VER-06: pin the base commit the lane branched from, so a judge's brief can name the exact
+    # Base SHA from the step row (not only from the packet copy).
+    base_for_step = str(packet.get("base_sha") or "").strip()
+    if base_for_step and not str(step.get("git_base_sha") or "").strip():
+        with contextlib.suppress(Exception):
+            _db_write(
+                conn,
+                lambda _sha=base_for_step: conn.execute(
+                    "UPDATE steps SET git_base_sha = ? WHERE scope_id = ? AND step_id = ?",
+                    (_sha, scope_id, int(step_id)),
+                ),
+            )
+            step = dict(step)
+            step["git_base_sha"] = base_for_step
 
     # Find-or-Spawn check BEFORE budget_check so reusing an existing teammate works at member cap
     existing_member: dict[str, Any] | None = None
@@ -586,6 +626,35 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     (*update_vals, scope_id, existing_cs),
                 ),
             )
+        # Wave 2.1 (VER-01): a woken judge must inspect the *current* candidate tree, not the tree
+        # it happened to be bound to at spawn time and never the stale project_root.
+        judge_wt = ""
+        judge_cand = ""
+        if profile.can_judge and not eff.can_write and wt_proj_sp and not eff.can_write:
+            bus_root_w = os.path.dirname(os.path.abspath(cur_db_sp)) if cur_db_sp else str(_path_utils.swarm_bus_root())
+            judge_bind = bind_judge_workspace(
+                conn,
+                scope_id,
+                lane_key=lane_key,
+                profile=profile,
+                step=step,
+                packet=packet,
+                project_root=wt_proj_sp,
+                bus_root=bus_root_w,
+            )
+            if judge_bind.get("ok") and judge_bind.get("worktree_path"):
+                judge_wt = str(judge_bind["worktree_path"])
+                judge_cand = str(judge_bind.get("candidate_sha") or "")
+                with contextlib.suppress(Exception):
+                    _update_step_packet(conn, scope_id, int(step_id), dict(judge_bind.get("pkt_updates") or {}))
+                with contextlib.suppress(Exception):
+                    _db_write(
+                        conn,
+                        lambda _wt=judge_wt, _sid=existing_cs: conn.execute(
+                            "UPDATE roster SET worktree_path = ? WHERE scope_id = ? AND child_session = ?",
+                            (_wt, scope_id, _sid),
+                        ),
+                    )
         scope_note = (
             f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}"
             if (eff.can_write and allowed_paths)
@@ -594,7 +663,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         wt_note = (
             f"\nWorktree: write under {wt_path_sp}; the project root is read-only."
             if (eff.can_write and wt_path_sp)
-            else ""
+            else (
+                f"\nInspection worktree: {judge_wt}"
+                + (f" (detached at {judge_cand[:12]})" if judge_cand else "")
+                + "; read files and run checks there (pass cwd=... or `cd` first) — the project root is "
+                "not your candidate tree."
+                if judge_wt
+                else ""
+            )
         )
         cmd_hdr = str(packet.get("acceptance_cmd") or step.get("evidence_cmd") or "").strip()
         ws_note = f" | workstream: {workstream}" if workstream else ""

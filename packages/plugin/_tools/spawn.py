@@ -1046,6 +1046,38 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 cand_wt = _t._driver.provision_worker_worktree(wt_proj, _t._bus_root_for_conn(conn), scope_id, lane_name, **prov_kw)
                 if isinstance(cand_wt, dict) and cand_wt.get("mode") == "worktree" and cand_wt.get("worktree_path"):
                     wt_info = cand_wt
+    # Wave 2.1 (VER-01): a read-only judge gets a detached inspection worktree at the tree under
+    # review, hydrated for real test runs, instead of a launch pointed at the stale project_root.
+    # The shared binding also covers warm/wake paths (_runner.spawn); doing it here means the step
+    # packet already carries the path when the launcher reads it.
+    if (created_here or adopted_step) and profile.can_judge and not eff.can_write and not _t._driver.is_coordinator_role(profile.name):
+        bind_fn = getattr(_t._driver, "bind_judge_workspace", None)
+        if callable(bind_fn):
+            with contextlib.suppress(Exception):
+                target_arg = int(args.get("verify_of_step") or args.get("target_step_id") or 0)
+                jb = bind_fn(
+                    conn,
+                    scope_id,
+                    lane_key=lane_name,
+                    profile=profile,
+                    packet={
+                        "objective": objective,
+                        "project_root": lp_proj,
+                        "verify_of_step": target_arg,
+                        "target_step_id": target_arg,
+                    },
+                    project_root=lp_proj or lp_cwd,
+                    bus_root=_t._bus_root_for_conn(conn),
+                    target_step_id=target_arg,
+                )
+                if isinstance(jb, dict) and jb.get("worktree_path"):
+                    wt_info = {
+                        "worktree_path": jb["worktree_path"],
+                        "branch_name": "",
+                        "base_sha": str(jb.get("base_sha") or ""),
+                        "judge_worktree": True,
+                        "candidate_sha": str(jb.get("candidate_sha") or ""),
+                    }
     if created_here:
         if profile.can_judge:
             req_verdict = False
@@ -1078,6 +1110,7 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 **({"contract_schema": contract_schema_arg} if contract_schema_arg else {}),
                 **({"required_fields": required_fields_arg} if required_fields_arg else {}),
                 **({"worktree_path": wt_info["worktree_path"], "branch_name": wt_info["branch_name"], "base_sha": wt_info.get("base_sha", "")} if wt_info else {}),
+                **({"judge_worktree": True, "review_tree": {"candidate_sha": wt_info.get("candidate_sha", ""), "base_sha": wt_info.get("base_sha", "")}} if (wt_info and wt_info.get("judge_worktree")) else {}),
                 **({"allow_dep_install": True} if allow_dep_install else {}),
             },
         )
@@ -1154,6 +1187,8 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             retry_pkt["worktree_path"] = wt_info["worktree_path"]
             retry_pkt["branch_name"] = wt_info["branch_name"]
             retry_pkt["base_sha"] = wt_info.get("base_sha", "")
+            if wt_info.get("judge_worktree"):
+                retry_pkt["judge_worktree"] = True
         if retry_pkt:
             with contextlib.suppress(Exception):
                 _t._driver._update_step_packet(conn, scope_id, int(step_id), retry_pkt)

@@ -27,13 +27,14 @@ from .telemetry_budget import (
 )
 
 
-_NON_EVIDENCE_SHELL_VERBS = frozenset(
+#: VER-03: the canonical anti-gaming classifier lives on the bus (``is_non_evidence_cmd``);
+#: this fallback only keeps the hook fail-safe if the bus module cannot be imported.
+_NON_EVIDENCE_SHELL_FALLBACK_VERBS = frozenset(
     {
         "ls", "dir", "find", "wc", "head", "tail", "cat", "sed", "grep", "rg", "pwd", "echo", "date",
         "mkdir", "rm", "cp", "mv", "chmod", "chown", "netstat", "ps", "which", "where", "env", "cd",
         "pushd", "popd", "stat", "file", "du", "df", "tree", "type", "more", "less", "sort", "uniq",
-        "basename", "dirname", "realpath", "readlink", "true", "false", "get-childitem", "gci",
-        "get-content", "gc", "select-string", "sls", "measure-object", "select-object", "format-table", "out-string",
+        "basename", "dirname", "realpath", "readlink", "true", "false", "printf",
     }
 )
 
@@ -430,6 +431,18 @@ def _extract_terminal_exit_code(result: Any, status: str = "") -> int | None:
 
 
 def _is_non_evidence_shell_cmd(cmd: str) -> bool:
+    """True when a terminal command can never count as verification evidence (VER-03).
+
+    Delegates to the bus classifier (single source of truth: version/help/collect-only/
+    dry-run probes, read-only shell verbs and trivial inline prints). The local fallback
+    keeps the hook fail-open if the bus module is unavailable.
+    """
+    bus_fn = getattr(_rs._bus_mod(), "is_non_evidence_cmd", None)
+    if callable(bus_fn):
+        try:
+            return bool(bus_fn(cmd))
+        except Exception as exc:
+            logger.debug("is_non_evidence_cmd fell back to the local verb list: %s", exc)
     text = str(cmd or "").strip()
     if not text:
         return True
@@ -439,9 +452,11 @@ def _is_non_evidence_shell_cmd(cmd: str) -> bool:
         return True
     verb = toks[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
     verb = re.sub(r"\.(?:exe|cmd|bat)$", "", verb)
-    if verb in _NON_EVIDENCE_SHELL_VERBS:
+    if verb in _NON_EVIDENCE_SHELL_FALLBACK_VERBS:
         return True
     if verb == "git" and len(toks) > 1 and toks[1].lower() in ("status", "diff", "log", "show", "branch", "rev-parse"):
+        return True
+    if re.search(r"(?:^|\s)(?:--version|-V|--help|-h|--collect-only|--co|--dry-run)(?:\s|$)", text):
         return True
     return False
 
