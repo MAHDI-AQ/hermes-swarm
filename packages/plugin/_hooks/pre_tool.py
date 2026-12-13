@@ -2365,6 +2365,51 @@ def _conn_db_file(conn: Any) -> str:
     return ""
 
 
+def _mint_judge_report_scratch(
+    conn: Any,
+    *,
+    scope_id: str,
+    step: Mapping[str, Any] | None,
+    role: str,
+    owner_session: str = "",
+) -> list[Path]:
+    """Create (and return) the confined scratch dir a read-only judge's report can be routed to.
+
+    A lane's scratch normally arrives in its work packet, or from the caller's own session
+    scratch tree. A non-git lane has no worktree, and a scope opened without packets (or a host
+    whose session scratch is not resolvable, as in SwarmBench's stand-in) has neither — so the
+    judge's report had nowhere to go and the write was refused as a plain role error. The plugin
+    owns the per-owner/per-scope scratch tree, so it mints exactly that directory: never a
+    caller-supplied path, and still confined to the swarm bus by ``scratch_root_for_owner``.
+    """
+    scope_key = str(scope_id or "").strip()
+    if not scope_key:
+        return []
+    bus_m = _rs._bus_mod()
+    fn = getattr(bus_m, "scratch_root_for_owner", None)
+    if not callable(fn):
+        return []
+    lane = str((step or {}).get("name") or role or "judge").strip()
+    db_file = _conn_db_file(conn) or None
+    for base in (str(owner_session or "").strip(), ""):
+        try:
+            raw = fn(base, scope_key, lane, base_db_path=db_file)
+        except Exception:
+            continue
+        cand = str(raw or "").strip()
+        if not cand:
+            continue
+        path = Path(_ig._from_msys_drive_path(cand))
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        dirs = list(_ig._realpath_variants(path))
+        if dirs:
+            return dirs
+    return []
+
+
 def _register_routed_verifier_artifact(
     conn: Any,
     *,
@@ -3609,6 +3654,29 @@ def _on_pre_tool_call(
                     eff = _policies.resolve_effective_write_policy(profile, allowed_paths=allowed_paths or None, read_only=read_only_flag)
                 scratch_dir = _rs._step_scratch_dir(step, eff.write_paths)
                 own_scratch_dirs = _ig._caller_own_scratch_dirs(canon_sid, coords, step, member, write_paths=eff.write_paths)
+                # A read-only judge (verifier/critic/security) writes its QA report or screenshot
+                # into the project root by habit. Instead of a role error, route that write into
+                # the judge's own scratch and publish it as a room-scoped CAS artifact. A non-git
+                # lane has no worktree, and a packet with no ``scratch_dir`` (or a stand-in host
+                # with no session scratch) leaves no scratch at all, so the plugin mints the
+                # per-owner/per-scope directory it owns rather than refusing the report: the
+                # target is still inside the swarm bus, never the caller's project root.
+                judge_report_write = bool(not eff.can_write and getattr(profile, "can_judge", False))
+                wants_report = any(
+                    e["name"] in _VIRTUAL_WRITE_TOOLS and not e["is_shell"] and not e["is_exec"]
+                    for e in entry_checks
+                )
+                if judge_report_write and wants_report and not (scratch_dir or own_scratch_dirs):
+                    minted = _mint_judge_report_scratch(
+                        conn,
+                        scope_id=scope_id,
+                        step=step,
+                        role=canon_role,
+                        owner_session=str((scope or {}).get("owner_session") or ""),
+                    )
+                    if minted:
+                        own_scratch_dirs = minted
+                judge_scratch_route = bool(judge_report_write and (scratch_dir or own_scratch_dirs))
                 allow_scratch_only = (
                     not _policies.is_coordinator_role(canon_role)
                     and bool(
@@ -3627,12 +3695,7 @@ def _on_pre_tool_call(
                 restricted_paths = tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",))
                 is_clamped = bool(getattr(eff, "clamped", False) or (_policies.is_coordinator_role(canon_role) and not eff.read_only and restricted_paths))
                 git_clamped = bool(restricted_paths or read_only_flag)
-                # A read-only judge (verifier/critic/security) writes its QA report or screenshot
-                # into the project root by habit. Instead of a role error, route that write into
-                # the judge's own scratch and publish it as a room-scoped CAS artifact.
-                judge_scratch_route = bool(
-                    not eff.can_write and getattr(profile, "can_judge", False) and (scratch_dir or own_scratch_dirs)
-                )
+
                 virtual_rewrites: dict[int, dict[str, Any]] = {}
                 # Wave 2.3 (f): a project root that moved or vanished mid-run cannot be
                 # verified or landed, so mutations pause (paused_workspace_missing) instead of

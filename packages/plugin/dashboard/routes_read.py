@@ -13,6 +13,35 @@ from . import auth as _auth
 from .auth import Request, Response
 
 
+def _archive_viewer_or_error(
+    request: Any,
+    viewer: str,
+    stored_session: str,
+    response: Any,
+    *,
+    board: Any,
+) -> tuple[str, tuple[str, ...], dict[str, Any] | None]:
+    """Identity for the archive read surface: the *authenticated* session is authoritative.
+
+    ``GET /swarms`` and ``GET /swarms/detail`` are reads of the owner's history. A cockpit that
+    outlived its session (a restart, a second browser, a phone) still carries the routed owner's
+    id in ``viewer`` while the gateway stamped a fresh session on the request, so the strict
+    viewer/authenticated equality check refused the read with ``403`` even though
+    ``hive_scope(action='history')`` answered the same caller. A claimed viewer is not
+    authorization for a read, so it is dropped for this route and ``archive_owner_check``
+    decides on the host-attested identity: an unrouted Primary is served, and a routed leaf
+    worker (or another session's owner) is still refused before any catalog row is read.
+    """
+    auth_session = str(_auth._authenticated_session(request) or "").strip()
+    claimed = str(viewer or "").strip()
+    if auth_session and claimed and claimed != auth_session:
+        viewer = ""
+    stored = str(stored_session or "").strip()
+    if auth_session and stored and stored != auth_session and not _auth._same_lineage_owner(auth_session, stored):
+        stored_session = ""
+    return _auth._resolve_viewer_or_error(request, viewer, stored_session, response, board=board)
+
+
 def _state_table_columns(state: sqlite3.Connection, table: str) -> set[str]:
     try:
         return _auth._table_columns(state, table)
@@ -1553,7 +1582,7 @@ def swarms(
 ) -> dict[str, Any]:
     """List archived root swarms for this repository (default) or every repository."""
     board = _auth._board_state()
-    eff_viewer, _aliases, err_payload = _auth._resolve_viewer_or_error(
+    eff_viewer, _aliases, err_payload = _archive_viewer_or_error(
         request, viewer, stored_session, response, board=board
     )
     if err_payload is not None:
@@ -1645,7 +1674,7 @@ def swarms_detail(
     catalog or archive is touched.
     """
     board = _auth._board_state()
-    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+    eff_viewer, aliases, err_payload = _archive_viewer_or_error(
         request, viewer, stored_session, response, board=board
     )
     if err_payload is not None:

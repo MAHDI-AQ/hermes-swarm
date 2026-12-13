@@ -147,12 +147,36 @@ def _preimport_host_tools() -> None:
 _preimport_host_tools()
 
 
-def _is_agent_path(path: str, roots: tuple[str, ...]) -> bool:
-    normalized = _norm(path)
+# Third-party install trees a discovered checkout drags along. A hermes-agent root owns
+# its own interpreter, so every dependency imported through that root (``fastapi``,
+# ``starlette``, ``pydantic``, pytest plugins…) reports a ``__file__`` under
+# ``<root>/venv/Lib/site-packages`` or ``<root>/venv/lib/python3.X/site-packages``.
+# Those modules are shared class identities for the whole process: dropping one and
+# letting it re-import yields a *second* ``FastAPI``/``APIRouter`` class set, and an app
+# or router built from the first set then rejects the other's (``include_router`` fails
+# or the route answers 404/500). Only the checkout's own packages capture home/state, so
+# only those may be forgotten.
+_THIRD_PARTY_DIRS = ("site-packages", "dist-packages")
+
+
+def _is_third_party_normalized(normalized: str) -> bool:
+    """True for a path inside a ``site-packages``/``dist-packages`` install tree."""
+    parts = normalized.replace("\\", "/").split("/")
+    return any(part.lower() in _THIRD_PARTY_DIRS for part in parts)
+
+
+def _is_agent_normalized(normalized: str, roots: tuple[str, ...]) -> bool:
+    """Classify an already-normalized path as belonging to an hermes-agent checkout."""
+    if _is_third_party_normalized(normalized):
+        return False
     for root in roots:
         if normalized == root or normalized.startswith(root + os.sep):
             return True
     return False
+
+
+def _is_agent_path(path: str, roots: tuple[str, ...]) -> bool:
+    return _is_agent_normalized(_norm(path), roots)
 
 
 def _is_agent_module(mod: Any, roots: tuple[str, ...]) -> bool:
@@ -300,6 +324,10 @@ def _drop_new_agent_modules(before_keys: frozenset[str], roots: tuple[str, ...])
     Their import-time home/state must not answer for the next test: whichever test
     imports them first would otherwise decide ``HERMES_HOME`` for the whole session.
     Existing references stay valid; only the ``sys.modules`` entry is dropped.
+
+    Third-party modules imported *through* the checkout (anything under
+    ``site-packages``/``dist-packages``) are deliberately kept: re-importing one hands a
+    later test a second class set, which breaks every object built from the first one.
     """
     for name in set(sys.modules) - before_keys:
         mod = sys.modules.get(name)

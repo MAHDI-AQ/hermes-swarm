@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import inspect
 import json
@@ -164,7 +165,11 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 response=response,
             )
 
-        body = str(payload.get("body") or "").strip()
+        # `body` is the canonical field, but a cockpit's compose box serializes the text as
+        # `text`/`message`; a room message must not be refused as empty for that spelling.
+        body = str(
+            payload.get("body") or payload.get("text") or payload.get("message") or ""
+        ).strip()
 
         if action in ("pause_pod", "resume_pod"):
             pod_label = str(payload.get("pod_label") or payload.get("pod") or "").strip()[:120]
@@ -403,7 +408,8 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
         wake_flag = True if action in ("wake", "resume", "nudge") else (False if action == "pause" else bool(payload.get("wake", True)))
         reply_to_seq = payload.get("reply_to_seq")
 
-        if not to:
+        room_wide = not to
+        if room_wide and action != "say":
             return _auth._error_payload(
                 "invalid_request", "to is required (a role name or session id)", response=response
             )
@@ -429,6 +435,78 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             return _auth._error_payload(
                 "invalid_request", f"body exceeds {_auth.SAY_MAX_CHARS} chars", response=response
             )
+
+        if room_wide:
+            # A room-wide say names no lane: it is the owner speaking into the room, which is
+            # exactly what a phone/remote cockpit's compose box does. Post to the room scope
+            # itself (``to_session=''``) instead of demanding a recipient the human cannot
+            # know, and wake nothing — no member session is addressed.
+            room_atts = _attachments._resolve_say_attachments(
+                conn,
+                bus_mod,
+                root_id=root_id,
+                scope_id=target_scope,
+                raw_attachments=payload.get("attachments"),
+                db_file=bus_path,
+                owner_session=resolved_owner or root_owner,
+                is_legacy=is_legacy,
+            )
+            room_kwargs: dict[str, Any] = {"to_session": ""}
+            try:
+                pm_params = inspect.signature(bus_mod.post_msg).parameters
+                if room_atts and "attachments" in pm_params:
+                    room_kwargs["attachments"] = room_atts
+            except Exception:
+                pass
+            room_msg_id = bus_mod.post_msg(
+                conn,
+                target_scope,
+                say_actor,
+                "primary",
+                canonical_kind,
+                body,
+                **room_kwargs,
+            )
+            raw_room_id = int(room_msg_id)
+            room_seq = int(getattr(room_msg_id, "board_seq", 0) or 0)
+            if room_seq <= 0 and hasattr(board, "board_head_seq_for_root"):
+                with contextlib.suppress(Exception):
+                    room_seq = int(board.board_head_seq_for_root(conn, root_id) or 0)
+            if room_seq <= 0:
+                room_seq = raw_room_id
+            _auth._signal_board_event()
+            _auth._audit(
+                {
+                    "action": action,
+                    "room": root_id,
+                    "scope_id": target_scope,
+                    "viewer": eff_viewer,
+                    "to": "",
+                    "kind": canonical_kind,
+                    "chars": len(body),
+                    "room_wide": True,
+                    "attachments": len(room_atts),
+                }
+            )
+            return {
+                "ok": True,
+                "message_id": raw_room_id,
+                "db_id": raw_room_id,
+                "seq": room_seq,
+                "swarm": root_id,
+                "room": root_id,
+                "scope_id": target_scope,
+                "to": "",
+                "to_label": "",
+                "kind": canonical_kind,
+                "woke": False,
+                "resumed": False,
+                "nudged": False,
+                "member_state": "",
+                "resolved": False,
+                "attachments": room_atts,
+                "room_wide": True,
+            }
 
         has_tip = "tip_session_id" in _auth._table_columns(conn, "roster")
         tip_match = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
