@@ -28,6 +28,7 @@ Nothing here raises: every failure is reported in the returned dict.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import itertools
 import os
 import re
@@ -585,15 +586,36 @@ def kill_lane_processes(
 # own tool backends, so a plugin cannot wrap the tool entry point without touching core. The
 # plugin-owned seam is process creation itself: while at least one lane turn is running, the
 # lane's worker thread is bound to (scope, session) and every ``subprocess.Popen`` created
-# from that thread (or from the process at large while exactly one lane runs) is registered.
-# The binding ends when the turn ends, which is the unregistration boundary cancel needs.
+# from that thread — or from anything it hands its context to — is registered.
+#
+# TOOL-07: attribution is *evidence only*. Three sources, in order: the lease bound to this
+# thread, the lane ContextVar (which asyncio tasks and executor hops inherit), and the
+# ``HERMES_SWARM_LANE_ID`` env marker. The old last resort — "this process has exactly one
+# active lane, so a spawn from any thread must be its" — is gone: it attributed a cron job, a
+# watchdog sweep or a second plugin's subprocess to whichever lane happened to be alone,
+# and a cancel/retire then killed an unrelated process tree (or adopted it into the lane's
+# worktree accounting). An unattributable spawn is now simply not registered.
 _CAPTURE_LOCK = threading.RLock()
 _CAPTURE_ACTIVE = False
 _ORIG_POPEN_INIT: Any = None
-_LANE_BINDING = threading.local()  # .leases: list[str]
+#: The ``Popen.__init__`` wrapper *this* module installed, so arming can be verified against the
+#: live callable instead of a flag a sibling module copy may have invalidated (TOOL-07).
+_CAPTURE_WRAPPER: Any = None
+_LANE_BINDING = threading.local()  # .leases: list[str], .cv_tokens: list[contextvars.Token]
 _CAPTURE_SUSPEND = threading.local()  # .depth: int
 _ACTIVE_LANES: dict[str, dict[str, Any]] = {}
 _LEASE_SEQ = itertools.count(1)
+
+
+def _lane_context() -> contextvars.ContextVar[tuple[tuple[str, str], ...]]:
+    """The lane ContextVar (created once per module, tolerant of a reloaded module)."""
+    global _LANE_CONTEXT
+    if _LANE_CONTEXT is None:
+        _LANE_CONTEXT = contextvars.ContextVar("hermes_swarm_lane_context", default=())
+    return _LANE_CONTEXT
+
+
+_LANE_CONTEXT: contextvars.ContextVar[tuple[tuple[str, str], ...]] | None = None
 #: Upper bound on how long one lane lease may stay open (a turn that never reached its finally).
 MAX_LANE_LEASE_S = 6 * 3600.0
 CAPTURE_ENV_FLAG = "HERMES_SWARM_PROC_CAPTURE"
@@ -634,20 +656,53 @@ def _spawn_label(args: Any, kwargs: Any = None) -> str:
         return ""
 
 
+def _context_lane() -> tuple[str, str] | None:
+    """The lane carried by the current context / task (set by ``begin_lane_run``)."""
+    try:
+        stack = _lane_context().get()
+    except Exception:
+        return None
+    if not stack:
+        return None
+    scope_id, session_id = stack[-1]
+    scope_id, session_id = str(scope_id or ""), str(session_id or "")
+    if not scope_id:
+        return None
+    return scope_id, session_id
+
+
+def _env_lane() -> tuple[str, str] | None:
+    """The lane this *process* was started for (``HERMES_SWARM_LANE_ID=<scope>:<session>``)."""
+    try:
+        raw = str(os.environ.get(LANE_ID_ENV, "") or "").strip()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    scope_id, _, session_id = raw.partition(":")
+    scope_id = scope_id.strip()
+    if not scope_id:
+        return None
+    return scope_id, session_id.strip()
+
+
 def _bound_lane() -> tuple[str, str] | None:
-    """The lane this thread's spawns belong to, or None when it cannot be attributed."""
+    """The lane this thread's spawns belong to, or None when it cannot be attributed.
+
+    TOOL-07: only positive evidence attributes a process. ``len(_ACTIVE_LANES) == 1`` is *not*
+    evidence — it is a guess that turns any unrelated subprocess in the host process into lane
+    work the moment a single lane is running.
+    """
     stack = list(getattr(_LANE_BINDING, "leases", []) or [])
     with _CAPTURE_LOCK:
         for lease in reversed(stack):
             rec = _ACTIVE_LANES.get(lease)
             if rec:
                 return str(rec.get("scope_id") or ""), str(rec.get("session_id") or "")
-        # A single lane in this process is unambiguous even off the run thread (tool executors
-        # and gateway helpers spawn from their own threads). Two live lanes are never guessed at.
-        if len(_ACTIVE_LANES) == 1:
-            rec = next(iter(_ACTIVE_LANES.values()))
-            return str(rec.get("scope_id") or ""), str(rec.get("session_id") or "")
-    return None
+    ctx = _context_lane()
+    if ctx is not None:
+        return ctx
+    return _env_lane()
 
 
 def _note_spawn(pid: int, label: str = "", lane: tuple[str, str] | None = None) -> None:
@@ -669,12 +724,27 @@ def _note_spawn(pid: int, label: str = "", lane: tuple[str, str] | None = None) 
 
 
 def _install_spawn_capture() -> bool:
-    """Patch ``subprocess.Popen`` to attribute lane spawns (no-op when disabled or patched)."""
-    global _CAPTURE_ACTIVE, _ORIG_POPEN_INIT
+    """Patch ``subprocess.Popen`` to attribute lane spawns (no-op when disabled or patched).
+
+    TOOL-07 removal note: attribution can no longer fall back to "this process has exactly one
+    lane, so the spawn must be its", so the patch has to be *actually live* whenever a lease is
+    open. Cheap bookkeeping is not proof: the plugin is loaded under more than one package alias
+    in a test/install matrix, and each copy owns ``_ORIG_POPEN_INIT``. A copy that uninstalls
+    restores the original ``Popen.__init__`` underneath a sibling copy that still believes it is
+    installed — which used to be masked by the single-lane guess and left every later spawn
+    unattributed. The identity of the live callable is the only reliable answer, so re-arm on top
+    of whatever is live now instead of trusting the flag.
+    """
+    global _CAPTURE_ACTIVE, _ORIG_POPEN_INIT, _CAPTURE_WRAPPER
     with _CAPTURE_LOCK:
-        if _ORIG_POPEN_INIT is not None or not _capture_enabled():
+        if not _capture_enabled():
             return False
-        orig = subprocess.Popen.__init__
+        live = subprocess.Popen.__init__
+        if live is _CAPTURE_WRAPPER:
+            # Our wrapper is the live one; only the flag needs re-stating.
+            _CAPTURE_ACTIVE = True
+            return False
+        orig = live
 
         def _capturing_init(self, *args, **kwargs):
             lane = None
@@ -699,19 +769,26 @@ def _install_spawn_capture() -> bool:
                 pass
 
         _ORIG_POPEN_INIT = orig
+        _CAPTURE_WRAPPER = _capturing_init
         try:
             subprocess.Popen.__init__ = _capturing_init
         except Exception:
             _ORIG_POPEN_INIT = None
+            _CAPTURE_WRAPPER = None
             return False
         _CAPTURE_ACTIVE = True
         return True
 
 
 def _uninstall_spawn_capture() -> None:
+    """Drop our patch, but only when our wrapper is still the live one.
+
+    A copy that already lost the patch to a sibling copy must not overwrite whatever is live
+    now: restoring *our* captured original there would silently disable a wrapper we do not own.
+    """
     global _CAPTURE_ACTIVE, _ORIG_POPEN_INIT
     with _CAPTURE_LOCK:
-        if _ORIG_POPEN_INIT is not None:
+        if _ORIG_POPEN_INIT is not None and subprocess.Popen.__init__ is _CAPTURE_WRAPPER:
             with contextlib.suppress(Exception):
                 subprocess.Popen.__init__ = _ORIG_POPEN_INIT
         _ORIG_POPEN_INIT = None
@@ -760,6 +837,14 @@ def begin_lane_run(
         stack = []
         _LANE_BINDING.leases = stack
     stack.append(lease)
+    # TOOL-07: carry the same identity in a ContextVar, so an asyncio task or an executor hop
+    # spawned from this turn still attributes its subprocesses to this lane.
+    toks = getattr(_LANE_BINDING, "cv_tokens", None)
+    if not isinstance(toks, list):
+        toks = []
+        _LANE_BINDING.cv_tokens = toks
+    with contextlib.suppress(Exception):
+        toks.append(_lane_context().set((*_lane_context().get(), (rec["scope_id"], rec["session_id"]))))
     _install_spawn_capture()
     return lease
 
@@ -785,6 +870,10 @@ def end_lane_run(scope_id: str, session_id: str, *, lease: str = "") -> dict[str
             stack.remove(key)
         if not _ACTIVE_LANES:
             _uninstall_spawn_capture()
+    toks = getattr(_LANE_BINDING, "cv_tokens", None)
+    if isinstance(toks, list) and toks:
+        with contextlib.suppress(Exception):
+            _lane_context().reset(toks.pop())
     pruned = 0
     with _LOCK:
         bucket = _LANE_PROCESSES.get((sid, cs)) or {}
@@ -815,6 +904,9 @@ def reset_process_registry_for_tests() -> None:
     with _CAPTURE_LOCK:
         _ACTIVE_LANES.clear()
         _LANE_BINDING.leases = []
+        with contextlib.suppress(Exception):
+            _LANE_BINDING.cv_tokens = []
+            _lane_context().set(())
         _uninstall_spawn_capture()
     with _LOCK:
         _LANE_PROCESSES.clear()

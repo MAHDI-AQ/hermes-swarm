@@ -430,6 +430,80 @@ def _extract_terminal_exit_code(result: Any, status: str = "") -> int | None:
     return None
 
 
+#: TOOL-04: token segments that name a *verification* action on a non-shell tool.
+#: A structured verifier (a browser assertion run, an MCP test-runner, an inline test script)
+#: produces real evidence without ever shelling out; the old evidence path only recorded
+#: ``terminal`` calls, so such a lane's proof was invisible and its step could never gate.
+_STRUCTURED_VERIFY_SEGMENTS = frozenset(
+    {
+        "verify", "validate", "check", "test", "tests", "lint", "typecheck", "audit",
+        "probe", "scan", "eval", "evaluate", "assert", "smoke", "spec", "suite",
+    }
+)
+_STRUCTURED_VERIFY_EXCLUDE = frozenset(
+    {"process_manage", "run_job", "browser_vault", "tool_search", "tool_describe", "tool_call"}
+)
+
+
+#: Markers that make an inline script a *verification* run rather than a print/experiment.
+_VERIFICATION_CODE_MARKERS = (
+    "assert", "pytest", "unittest", "expect(", "expect ", "toequal", "to_be", "assert_eq",
+    "check(", "verify", "validate", "fail(", "exit(1", "test_",
+)
+
+
+def _looks_like_verification_code(code: Any) -> bool:
+    """True when inline code asserts/executes a suite instead of just printing something."""
+    text = str(code or "").lower()
+    if not text.strip():
+        return False
+    return any(marker in text for marker in _VERIFICATION_CODE_MARKERS)
+
+
+def _is_structured_verification_entry(em: Mapping[str, Any]) -> bool:
+    """True when one non-shell tool call is itself a verification run (TOOL-04).
+
+    Mutating calls never count (an edit proves nothing about the tree it just changed), a bare
+    ``browser_click`` or ``print(...)`` script is not proof, and a tool that merely *sounds* like
+    a check must still be proven read-only by its own posture.
+    """
+    name = str(em.get("name") or "").strip().lower()
+    if not name or name in _STRUCTURED_VERIFY_EXCLUDE:
+        return False
+    if em.get("is_write") or em.get("is_mut_term"):
+        return False
+    if name == "execute_code":
+        # Non-mutating is necessary, not sufficient: the script must assert something.
+        return _looks_like_verification_code(_rs._args_dict(em.get("args")).get("code"))
+    if name == "browser_exec":
+        return True  # browser_exec runs a scripted scenario (assertions/console checks)
+    segs = set(_policies.tool_name_segments(name))
+    if not (segs & _STRUCTURED_VERIFY_SEGMENTS):
+        return False
+    posture = em.get("posture")
+    if posture is None:
+        posture = _policies.classify_tool_posture(name)
+    return bool(getattr(posture, "read_only", False))
+
+
+def _structured_evidence_label(name: str, args: Any) -> str:
+    """A stable, greppable evidence signature for a non-shell verification call.
+
+    Shaped like a command so the existing ``evidence_cmd`` matching and the board's ``command``
+    column keep working: ``[tool] browser_exec <args-sha>``. The digest makes two different
+    assertion runs distinguishable while an identical retry stays recognisable.
+    """
+    payload = _rs._args_dict(args)
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8", "replace")).hexdigest()[:12]
+    hint = ""
+    for key in ("command", "cmd", "url", "script", "step", "path"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            hint = " " + _rs._flat(val, 80)
+            break
+    return f"[tool] {name}{hint} {digest}".strip()[:400]
+
+
 def _is_non_evidence_shell_cmd(cmd: str) -> bool:
     """True when a terminal command can never count as verification evidence (VER-03).
 
@@ -515,7 +589,9 @@ def _on_post_tool_call(
             e_name = en or tool_name
             e_args = ea if (tool_name == "tool_call" and e_name != "tool_call") else (ea if ea is not None else args)
             e_term = e_name == "terminal"
-            e_write = e_name in _rs.WRITE_TOOLS
+            # TOOL-03: one policy predicate decides "write" for host, MCP and plugin tools alike,
+            # so a file-mutating MCP call invalidates evidence and counts as churn like an edit.
+            e_write = _policies.is_workspace_write_entry({"name": e_name, "args": e_args})
             e_shell = e_name in _rs._SHELL_TOOLS
             e_exec = e_name == "execute_code"
             e_mut_term = _ig._is_mutating_execute_code(e_args) if e_exec else (e_shell and _ig._is_mutating_terminal(e_args))
@@ -539,7 +615,8 @@ def _on_post_tool_call(
 
         primary = entry_meta[-1] if entry_meta else {
             "name": tool_name, "args": args, "is_term": tool_name == "terminal",
-            "is_write": tool_name in _rs.WRITE_TOOLS, "is_shell": tool_name in _rs._SHELL_TOOLS,
+            "is_write": _policies.is_workspace_write_entry({"name": tool_name, "args": args}),
+            "is_shell": tool_name in _rs._SHELL_TOOLS,
             "is_exec": tool_name == "execute_code", "is_mut_term": False, "cmd": "", "term_rc": None,
         }
         resolved_tool = primary["name"]
@@ -674,7 +751,11 @@ def _on_post_tool_call(
                             "Do NOT re-read or rm the file — use patch(path=..., old_string=..., new_string=...) to update existing files cleanly.",
                         )
 
-        mut_or_term_entries = [em for em in entry_meta if (em["is_term"] or em["is_write"] or em["is_mut_term"])]
+        mut_or_term_entries = [
+            em
+            for em in entry_meta
+            if (em["is_term"] or em["is_write"] or em["is_mut_term"] or _is_structured_verification_entry(em))
+        ]
         if not session_id or not is_swarm or not mut_or_term_entries:
             return
 
@@ -759,6 +840,26 @@ def _on_post_tool_call(
                                 {
                                     "scope_id": scope_id, "step_id": step_id, "attempt": attempt,
                                     "session_id": canon_sid, "command": em["cmd"], "returncode": rc, "git_tree_sha": tree_sha,
+                                },
+                            )
+                    continue
+                # TOOL-04: a structured verifier (browser assertion, non-mutating execute_code test
+                # run, read-only MCP test-runner) is evidence too. It is recorded against the same
+                # git_tree_sha as a shell run, so VER-04 invalidation still binds the proof to the
+                # exact tree that was checked — a lane without a shell is no longer unverifiable.
+                if _is_structured_verification_entry(em) and not _result_is_error(em["name"], result, status, em["term_rc"]):
+                    ev_fn = getattr(_rs._bus_mod(), "evidence_record", None)
+                    if callable(ev_fn):
+                        label = _structured_evidence_label(str(em["name"]), em["args"])
+                        try:
+                            ev_fn(conn, scope_id, step_id, attempt, canon_sid, label, 0, tree_sha)
+                        except Exception as exc:
+                            logger.warning("structured evidence buffered after error: %s", exc)
+                            _buffer_pending_evidence(
+                                canon_sid,
+                                {
+                                    "scope_id": scope_id, "step_id": step_id, "attempt": attempt,
+                                    "session_id": canon_sid, "command": label, "returncode": 0, "git_tree_sha": tree_sha,
                                 },
                             )
         finally:

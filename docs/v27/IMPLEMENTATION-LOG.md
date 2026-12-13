@@ -3,7 +3,9 @@
 The only place where v27 work is recorded. A row is filled from a command that ran in this tree, or it
 stays empty. Wave 1 is recorded from its CI run. Wave 2 is recorded from its three landed segments
 (**2A**, **2B**, **2C**), a green local suite and the CI run that covers 2A/2B; the 2C segment is
-local-only until a CI run covers its commit, and that gap is named in the row instead of hidden.
+local-only until a CI run covers its commit, and that gap is named in the row instead of hidden. Wave 3 is
+recorded the same way, from its three landed segments (**3.1**, **3.2**, **3.3**); **3.4** and the
+`hive_spawn` toolset-inheritance report are still open and are marked as pending rather than assumed.
 
 Plan, wave definitions and invariants: [`README.md`](README.md) ·
 [`docs/consultation/v27.md`](../consultation/v27.md) · [`docs/ROADMAP.md`](../ROADMAP.md).
@@ -18,7 +20,7 @@ honest value until then. `Status` is one of `not recorded` (no evidence row yet)
 |---|---|---|---|---|---|---|
 | **1** | Test-suite acceleration and deterministic foundation (`SIMP-09`, `FRIC-08`, `G4`) | `wave-1` | `packages/plugin/tests/conftest.py`, `packages/plugin/tests/_gitkit.py`, `packages/plugin/tests/test_v27_wave1_test_foundation.py`, `packages/plugin/_runner/worktrees_git.py`, 10 test modules migrated to the golden-repo template | `python -m pytest packages/plugin/tests -q --tb=short` → `1343 passed, 21 skipped in 459.00s` (Windows CI) / `1337 passed, 27 skipped` (Linux) / `1338 passed, 26 skipped` (macOS) | run [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) @ `2f502a2` — 5/5 jobs success | done |
 | **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b`, `wave-2c`, `wave-2c-2` | `packages/plugin/_bus/verification.py`, `_bus/profiles.py`, `_bus/reviews.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `_tools/messaging.py`, `_oracles/builtins.py`, `_oracles/visual.py` (new), `_policies/config.py`, `domain_packs.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py`, `tests/test_v27_wave2c_blinding_quorum.py` (new), `tests/test_v27_wave2c_domain_visual_oracles.py` (new), `tests/swarmbench/scenarios/s04_non_git_knowledge.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `...test_v27_wave2b_ground_truth.py` → `51 passed`; `...test_v27_wave2c_blinding_quorum.py` → `14 passed`; `...test_v27_wave2c_domain_visual_oracles.py` → `22 passed`; the five `test_v27_*` files together → `111 passed in 30.82s`; `pytest packages/plugin/tests/swarmbench` → `15 passed in 55.07s`; full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1443 passed, 17 skipped, 2 deselected in 540.95s` | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success, covers **2A/2B** (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux); **2C is local only** — no CI run covers the 2C commit yet | done |
-| **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) | unassigned | — | — | — | not recorded |
+| **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) — landed segments **3.1** (`CTX-05`, `CTX-03`), **3.2** (`CTX-01`, `CTX-10`, `FRIC-01`), **3.3** (`TOOL-01`–`TOOL-04`, `TOOL-07`, `TOOL-09`, `TOOL-10`) | `wave-3.1`, `wave-3.2`, `wave-3.3` | `packages/plugin/schemas.py`, `packages/plugin/__init__.py`, `packages/plugin/_hooks/pre_llm.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_policies/profiles.py`, `_policies/capability.py`, `_guard/storage_paths.py`, `_runner/wake_steer.py`, `_runner/cancel_steer.py`, `_runner/proc_tree.py`, `_runner/host_adapter.py` (new), `tests/test_v27_wave31_ax.py` (new), `tests/test_v27_wave32_cold_chat_diet.py` (new), `tests/test_v27_wave3_tool_universality.py` (new), `tests/test_v12_flagship_ade.py`, `tests/test_v24_wave0_nondeferred_primary.py`, `tests/test_v25_arch_fixes.py`, `tests/test_v25_plugin_only_core.py`, `tests/test_v25_policies_facade.py`, `tests/test_v80_hardening.py`, `tests/conftest.py` | `pytest .../test_v27_wave31_ax.py` → `6 passed`; `...test_v27_wave32_cold_chat_diet.py` → `7 passed`; `...test_v27_wave3_tool_universality.py` → `62 passed`; the three together → `75 passed in 9.28s`; per-file sweep of all 111 modules → 110 exit `0`, 1 is the pre-existing `test_api06_events_*` SSE hang (its other 11 tests pass); full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1520 passed, 15 skipped, 2 deselected in 562.97s` | local only — no CI run covers these three commits yet; the branch was pushed without a run id, and CI executes the two SSE cases that hang locally | in progress |
 | **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | unassigned | — | — | — | not recorded |
 | **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release | unassigned | — | — | — | not recorded |
 
@@ -178,20 +180,113 @@ no CI run of its own yet.
 
 ### Wave 3 — agent experience
 
-- [ ] Priority-directive wake inbox with watermark rule (no steer evicted by chatter)
-- [ ] Post-compaction re-arm of step, role, workspace, `allowed_paths`, acceptance/evidence commands
-- [ ] Contradictory batching bullets and duplicated QA taxonomy unified in the work packet
-- [ ] `facts_fts`-ranked memory; `playbooks.db` Reflexion loop closed
-- [ ] Cold-chat token diet: trimmed schemas, `defer="never"` only on `hive_scope`, lazy lexers
-- [ ] `skills` and parent `mcp-*` toolsets inherited; `inherited_mcp` / `dropped_toolsets` in spawn output
-- [ ] Segmented MCP read classification; policy-based workspace-write detection; structured-tool evidence
-- [ ] Multimodal image handoff; per-lane port leases; exact process attribution; hung-thread release; `host_adapter`
-- [ ] Map-reduce fan-in digest; race comparison packet; child-scope integration; pause/resume step persistence
-- [ ] Workflow templates and the `P3` three-turn path
-- [ ] Unborn `HEAD`, pre-dirty trees, nested subrepos, polyglot hydration
-- [ ] Resilient argument parsing, reasoning heartbeat budget, context-window classification, token ceilings, live model switch
+Landed in three segments: **3.1** (`CTX-05`, `CTX-03`), **3.2** (`CTX-01`, `CTX-10`, `FRIC-01`) and **3.3**
+(`TOOL-01`, `TOOL-02`, `TOOL-03`, `TOOL-04`, `TOOL-07`, `TOOL-09`, `TOOL-10`). Everything a v27 `TOOL`/`CTX`/
+`FRIC` row asks for that is **not** in those three segments belongs to **3.4**, which has not started: its
+bullets stay unchecked below, and the two partially-landed bullets are split so the missing half is named
+instead of implied.
 
-Evidence: —
+- [x] Priority-directive wake inbox with watermark rule (no steer evicted by chatter) — `render_wake_inbox`,
+      `_is_priority_directive`, `_wake_owner_sessions` (`_runner/wake_steer.py`) render every steer /
+      `need_decision` / `contract` / `verdict` and every direct owner order in full and chronologically, fill
+      the rest of the 20-message cap with the newest `info` chatter, and append an explicit omitted-count line;
+      the wake advances `last_wake_seq` only over ids it actually rendered, and stops below any directive it
+      could not render — `test_wave31_early_steer_survives_thirty_info_posts`,
+      `test_wave31_steer_buried_mid_stream_is_never_skipped`,
+      `test_wave31_direct_owner_info_outranks_peer_chatter`,
+      `test_wave31_watermark_tracks_rendered_messages_only`,
+      `test_wave31_render_wake_inbox_renders_every_directive_past_cap`
+- [x] Post-compaction re-arm of step, role, workspace, `allowed_paths`, acceptance/evidence commands —
+      `_compaction_worker_rearm_lines` (`_hooks/pre_llm.py`) re-injects active step id/status/attempt, role,
+      worktree vs workspace root, allowed paths, acceptance/evidence command and packet/scope constraints, placed
+      before plan and claims so a long plan cannot truncate it; `test_wave31_compacted_worker_reloads_paths`
+- [ ] Contradictory batching bullets and duplicated QA taxonomy unified in the work packet — **pending (3.4)**
+- [ ] `facts_fts`-ranked memory; `playbooks.db` Reflexion loop closed — **pending (3.4)**
+- [x] Cold-chat token diet: trimmed schemas, `defer="never"` only on `hive_scope`, lazy lexers — `schemas.py`
+      keeps every tool, action and property while dropping descriptions a name already implies (helper-built
+      string/integer/boolean/object/array types so no dict is aliased), `EAGER_HIVE_TOOL_NAMES` (`__init__.py`)
+      is the single eager door and `_cold_boot_has_bus_state` skips boot reconciliation when no
+      `sessions/*/swarm.db` exists; `test_cold_chat_schema_budget_preserves_every_action_and_property`,
+      `test_cold_chat_schema_preconditions_still_hold`,
+      `test_register_keeps_only_hive_scope_eager_when_host_supports_defer`,
+      `test_register_still_registers_all_nine_on_legacy_host`,
+      `test_cold_boot_skips_reconcile_when_no_partition_dbs`,
+      `test_cold_boot_reconciles_when_a_partition_db_exists`,
+      `test_cold_boot_reconciles_under_explicit_db_override`
+- [x] `skills` and parent `mcp-*` toolsets inherited — every `RoleProfile` carries `skills`, a parent's live
+      `mcp-*` servers follow the child by default, and only an explicit `toolsets=[...]` narrows them
+      (`resolve_child_toolsets`, `inherited_mcp_toolsets`, `disallowed_parent_mcp_toolsets`,
+      `_policies/profiles.py`); `test_every_role_profile_ships_the_skills_toolset`,
+      `test_parent_mcp_servers_are_inherited_by_default`, `test_explicit_toolsets_is_the_only_mcp_restriction`
+- [ ] `inherited_mcp` / `dropped_toolsets` in spawn output — **pending**: the values are computed
+      (`toolset_inheritance_report`) and carried on `EffectiveCapabilities.inherited_mcp` /
+      `dropped_toolsets`, and `test_spawn_report_and_capabilities_carry_the_inheritance` pins them, but **no
+      `hive_*` tool returns them yet** — wiring the report into the `hive_spawn` result is the remaining step,
+      so a lane missing a server is still diagnosed from the board rather than from the spawn response.
+- [x] Segmented MCP read classification; policy-based workspace-write detection; structured-tool evidence —
+      `tool_name_segments` / `tool_verb_verdict` classify `mcp__jira__jql_search` as a read while a mutating
+      segment outranks a read segment and `readOnlyHint` outranks both; `is_workspace_write_entry` +
+      `workspace_write_targets` (`_policies/capability.py`) is the one write predicate consulted by
+      `_hooks/pre_tool.py`, `_hooks/post_tool.py` and `_guard/storage_paths.py`, so an MCP file writer is
+      claim-checked, virtualized into the lane and invalidates evidence like a host edit; a non-shell verifier
+      (browser run, asserting `execute_code`, read-only MCP test runner) records evidence bound to
+      `git_tree_sha`; `test_read_verb_segments_classify_read_only`,
+      `test_mutating_segment_outranks_read_segment`, `test_readonly_hint_beats_the_tool_name`,
+      `test_workspace_write_names_stay_in_lockstep_with_the_hook_set`,
+      `test_structured_writers_are_write_entries`, `test_mcp_and_plugin_file_writers_are_write_entries`,
+      `test_workspace_write_targets_extracts_real_paths`,
+      `test_guard_and_hooks_consult_the_same_predicate`,
+      `test_pre_tool_claim_targets_cover_mcp_writer_keys`,
+      `test_mcp_writes_are_virtualized_into_the_lane`, `test_structured_verification_classification`,
+      `test_structured_evidence_label_is_stable_and_specific`,
+      `test_non_shell_verification_records_git_tree_bound_evidence`
+- [x] Exact process attribution; hung-thread release; `host_adapter` — a spawn is attributed to a lane only on
+      positive evidence (thread lease, lane `ContextVar`, `HERMES_SWARM_LANE_ID` marker) and the
+      "exactly one lane is running" guess is gone (`_runner/proc_tree.py`); a cancelled runner thread still
+      wedged after `HUNG_THREAD_DETACH_S` is detached, its leaf slot and roster row released and the lane
+      reported as `abandoned_threads` (`_runner/cancel_steer.py`); `_runner/host_adapter.py` declares the whole
+      host surface once behind five seams with a signature guard, so a host rename degrades one capability
+      instead of raising inside a cancel path; `test_single_active_lane_never_attributes_another_thread`,
+      `test_context_var_and_env_marker_attribute_a_lane`,
+      `test_cancelled_stuck_thread_is_detached_and_releases_slot`,
+      `test_host_adapter_declares_the_whole_surface`,
+      `test_signature_guard_refuses_drifted_host_callables`,
+      `test_tool_registry_seam_reads_the_live_registry`,
+      `test_daemon_executor_seam_falls_back_cleanly`, `test_toolset_expander_is_declared_on_the_seam`
+- [ ] Multimodal image handoff; per-lane port leases — **pending (3.4)**
+- [ ] Map-reduce fan-in digest; race comparison packet; child-scope integration; pause/resume step persistence
+      — **pending (3.4)**
+- [ ] Workflow templates and the `P3` three-turn path — **pending (3.4)**
+- [ ] Unborn `HEAD`, pre-dirty trees, nested subrepos, polyglot hydration — **pending (3.4)**
+- [ ] Resilient argument parsing, reasoning heartbeat budget, context-window classification, token ceilings, live model switch — **pending (3.4)**
+
+Evidence: `python -m pytest packages/plugin/tests/test_v27_wave31_ax.py -q` → `6 passed`; `.../test_v27_wave32_cold_chat_diet.py -q`
+→ `7 passed`; `.../test_v27_wave3_tool_universality.py -q` → `62 passed`; the three files together →
+`75 passed in 9.28s`. Full suite
+(`python -m pytest packages/plugin/tests -q --tb=short` with the two local SSE cases deselected) →
+`1520 passed, 15 skipped, 2 deselected in 562.97s`. Full-suite parity is also measured per file so one hang
+cannot hide a failure: 110 of the 111 `packages/plugin/tests/test_*.py` modules exit `0`, and the single
+non-zero module is `test_v25_api_residuals.py`, whose 11 other tests pass (`11 passed, 2 deselected`) while its
+two `test_api06_events_*` `?viewer=` SSE cases hang — the same two cases hang on the `02a22c3` baseline
+worktree (`timeout 70 pytest … -k api06_events` → exit `124`, no output), so they are a pre-existing local
+Windows hang, not a Wave 3 regression. The same command on a `02a22c3` worktree (this host, this
+interpreter, today) reports `9 failed, 1436 passed, 15 skipped, 2 deselected in 692.13s`: seven
+`test_v25_os_process_registry.py` attribution cases plus
+`test_v90_concurrent_hive_spawn_optin_and_cold_pre_verify` fail **in the whole-suite run** while each file
+passes on its own, so the cross-module defect is pre-existing and latent, not introduced by Wave 3. It is a
+stale `Popen.__init__` capture patch: the plugin is loaded under more than one package alias, a copy that
+uninstalls restores the original callable underneath a sibling that still believes it is armed, and TOOL-07
+(which correctly removed the "exactly one lane is running" guess) turned that into
+`spawn_capture_active() is True` with an empty registry for every later lane. `_install_spawn_capture` now
+verifies the identity of the live `Popen.__init__` and re-arms on top of it, `_uninstall_spawn_capture`
+restores only when its own wrapper is live, the test conftest resets the lane `ContextVar` between tests, and
+`test_spawn_capture_rearms_after_a_sibling_copy_restores_popen` pins the behaviour; post-fix the same command
+reports `1520 passed, 15 skipped, 2 deselected` with **0 failures** (`1520 = 1436 + 9 + 75`). The ninth
+baseline failure, `test_v25_policies_facade::test_role_profile_objects_round_trip_through_capability_code`,
+fails inside the baseline *worktree* even when run alone (path-derived project root), so it is a worktree
+artifact and not evidence about either tree. Local platform and interpreter: Windows, Python 3.11.15
+(`hermes-agent` venv). No CI run covers these commits yet; CI runs the two deselected cases and has never hung
+on them.
 
 ### Wave 4 — lifecycle, CLI parity and Cockpit
 

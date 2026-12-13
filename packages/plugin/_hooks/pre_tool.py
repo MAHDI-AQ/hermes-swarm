@@ -2227,6 +2227,32 @@ def _virtual_relative_operand(raw: str, base_cwd: str, project_root: str) -> str
     return joined
 
 
+def _mut_or_policy_targets(
+    tool_name: str,
+    args: Any,
+    *,
+    is_write: bool,
+    is_exec: bool,
+    is_shell: bool,
+    scratch_dir: str = "",
+) -> list[str]:
+    """Write targets for one call, with a policy fallback for MCP/plugin file writers (TOOL-03).
+
+    The host extractor knows the structured editors' keys (``path``/``file_path``/``target``); an
+    MCP server may spell the same target ``local_path`` or ``output_path``. Without the fallback a
+    legitimate MCP write is refused as an "unverifiable target" instead of being claim-checked.
+    """
+    targets = list(
+        _ig._mut_target_paths(
+            tool_name, args, is_write_tool=is_write, is_exec_code=is_exec, scratch_dir=scratch_dir
+        )
+    )
+    if is_write and not targets and not is_shell:
+        with contextlib.suppress(Exception):
+            targets = list(_policies.workspace_write_targets(tool_name, args))
+    return targets
+
+
 def _virtualize_structured_entry(
     entry: dict[str, Any],
     *,
@@ -2247,13 +2273,19 @@ def _virtualize_structured_entry(
     """
     tool = str(entry.get("name") or "")
     args = entry.get("args_dict")
-    if tool not in _VIRTUAL_STRUCTURED_TOOLS or not isinstance(args, Mapping):
+    if not isinstance(args, Mapping):
+        return ""
+    structured = tool in _VIRTUAL_STRUCTURED_TOOLS
+    # TOOL-03: a third-party (MCP/plugin) file writer is mapped into the lane exactly like a
+    # host editor when it names a workspace target — otherwise `mcp__fs__write_file(path=...)`
+    # writes into the shared project root while the lane's worktree silently misses the change.
+    if not structured and not (entry.get("is_write") and _policies.is_workspace_write_entry(entry)):
         return ""
     scratch_list = [str(s) for s in (scratch_dirs or ()) if str(s or "").strip()]
     lane_root = (scratch_list[0] if (redirect_scratch and scratch_list) else str(worktree_root or "")).strip()
     if not lane_root or not str(project_root or "").strip():
         return ""
-    is_write = tool in _VIRTUAL_WRITE_TOOLS
+    is_write = bool(entry.get("is_write")) or tool in _VIRTUAL_WRITE_TOOLS
     where = "scratch directory" if redirect_scratch else "worktree"
 
     def _map_one(raw: str) -> tuple[str, str]:
@@ -3080,28 +3112,35 @@ def _tool_metadata_for(tool_name: str, call_metadata: Any = None) -> Any:
     return _TOOL_METADATA.get(name)
 
 
+def _host_adapter_module() -> Any:
+    """TOOL-10: the host adapter seam, loaded lazily (hooks must stay cheap)."""
+    try:
+        from .._runner import host_adapter as _ha  # type: ignore[import-not-found]
+
+        return _ha
+    except Exception:
+        try:  # bare (path-loaded) import mode
+            import host_adapter as _ha  # type: ignore[no-redef]
+
+            return _ha
+        except Exception:
+            return None
+
+
 def _host_advertised_tool_names() -> set[str]:
     """Names the live host currently exposes (its tool registry), when importable.
 
     The static ``HOST_BUILTIN_TOOL_NAMES`` set is a floor, not a ceiling: a host release
     that adds ``notes_v2`` must not start failing closed on a tool it itself advertises.
+    ``ToolRegistry`` is the seam over that registry (TOOL-10) — the hook never imports
+    ``tools.registry`` itself.
     """
-    names: set[str] = set()
+    mod = _host_adapter_module()
+    if mod is None:
+        return set()
     with contextlib.suppress(Exception):
-        import importlib
-
-        mod = sys.modules.get("tools.registry")
-        if mod is None:
-            mod = importlib.import_module("tools.registry")
-        registry = getattr(mod, "registry", None)
-        getter = getattr(registry, "get_all_entries", None)
-        if callable(getter):
-            names = {
-                str(getattr(entry, "name", "") or "").strip()
-                for entry in (getter() or [])
-                if str(getattr(entry, "name", "") or "").strip()
-            }
-    return names
+        return set(mod.host_adapter().tool_registry.advertised_tool_names() or ())
+    return set()
 
 
 def _classify_entry_posture(entry: dict[str, Any], *, call_metadata: Any = None, known: Any = None) -> Any:
@@ -3368,7 +3407,10 @@ def _on_pre_tool_call(
             for w_name, w_args in wrapped_calls:
                 if w_name.startswith("hive_") or w_name == "tool_call":
                     continue
-                w_write = w_name in _rs.WRITE_TOOLS
+                # TOOL-03: a mutating MCP/plugin call that names a file target is a write for
+                # every guard below (bus-tamper, storage isolation, memory pollution, installed
+                # plugin/skill protection) — not only the host's structured editors.
+                w_write = _policies.is_workspace_write_entry({"name": w_name, "args": w_args})
                 w_shell = w_name in _rs._SHELL_TOOLS
                 w_exec = w_name == "execute_code"
                 w_cmd = _ig._terminal_command(w_args) if w_shell else ""
@@ -3476,7 +3518,8 @@ def _on_pre_tool_call(
                 {
                     "name": wn, "args": wa, "args_dict": w_args_d, "shell_args": w_shell_args, "cmd": w_cmd,
                     "call_index": call_idx if tool_name == "tool_call" else -1,
-                    "is_delegate": wn == "delegate_task", "is_write": wn in _rs.WRITE_TOOLS,
+                    "is_delegate": wn == "delegate_task",
+                    "is_write": _policies.is_workspace_write_entry({"name": wn, "args": w_args_d or wa}),
                     "is_shell": w_shell, "is_exec": w_exec, "is_mut_shell": w_mut_shell, "git_mut": w_git_mut,
                     "script_dispatch": w_script, "git_unknown": w_git_unknown, "opaque_shell": w_opaque,
                     "is_browser": wn == "browser_exec" or wn.startswith("browser_"),
@@ -3790,7 +3833,7 @@ def _on_pre_tool_call(
                         )
                 for e in entry_checks:
                     wn = e["name"]
-                    if wn in _VIRTUAL_STRUCTURED_TOOLS and not e["is_shell"] and not e["is_exec"]:
+                    if (wn in _VIRTUAL_STRUCTURED_TOOLS or e["is_write"]) and not e["is_shell"] and not e["is_exec"]:
                         # Wave 1.1 chroot mapping: project_root/<rel> -> lane/<rel> for reads and
                         # writes, with the mapped target re-checked for symlink/ADS escapes and the
                         # caller's writable paths. Shell strings are deliberately never rewritten.
@@ -3801,7 +3844,7 @@ def _on_pre_tool_call(
                             worktree_root=wt_raw,
                             scratch_dirs=own_scratch_dirs or ((Path(scratch_dir),) if scratch_dir else ()),
                             allowed_patterns=tuple(eff.write_paths),
-                            redirect_scratch=bool(judge_scratch_route and wn in _VIRTUAL_WRITE_TOOLS),
+                            redirect_scratch=bool(judge_scratch_route and (wn in _VIRTUAL_WRITE_TOOLS or e["is_write"])),
                             base_cwd=_v_base,
                             map_relative=bool(judge_inspection and not eff.can_write),
                         )
@@ -3872,7 +3915,11 @@ def _on_pre_tool_call(
                     base_cwd = _ig._session_or_process_cwd(e["args_dict"]) or _ig._session_or_process_cwd(eff_args)
                     eff_cwd = _ig._extract_shell_cd(e["cmd"], base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
                     cd_target = eff_cwd if eff_cwd != base_cwd else ""
-                    targets = _ig._mut_target_paths(wn, e["shell_args"] if e["is_shell"] else e["args_dict"], is_write_tool=e["is_write"], is_exec_code=e["is_exec"], scratch_dir=scratch_dir)
+                    targets = _mut_or_policy_targets(
+                        wn, e["shell_args"] if e["is_shell"] else e["args_dict"],
+                        is_write=e["is_write"], is_exec=e["is_exec"], is_shell=e["is_shell"],
+                        scratch_dir=scratch_dir,
+                    )
                     if e["git_mut"] and e.get("git_targets"):
                         # `git -C <dir>/GIT_DIR ... add|checkout <pathspec>` has no shell write
                         # target; the resolver already produced the real pathspecs.
@@ -4138,7 +4185,13 @@ def _on_pre_tool_call(
             for e in entry_checks:
                 if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
                     continue
-                items.extend(_ig._mut_target_paths(e["name"], e["shell_args"] if e["is_shell"] else e["args_dict"], is_write_tool=e["is_write"], is_exec_code=e["is_exec"], scratch_dir=items_scratch))
+                items.extend(
+                    _mut_or_policy_targets(
+                        e["name"], e["shell_args"] if e["is_shell"] else e["args_dict"],
+                        is_write=e["is_write"], is_exec=e["is_exec"], is_shell=e["is_shell"],
+                        scratch_dir=items_scratch,
+                    )
+                )
             items.extend(git_claim_targets)
             items = list(dict.fromkeys(items))
             if not items:

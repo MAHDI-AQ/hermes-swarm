@@ -19,6 +19,13 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > with one signed P1 exception (OS-02, macOS TCC-protected paths) recorded in
 > [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
+>
+> **`v27` is in progress on the `v27-engine-perfection` branch, not released.** Wave 1 and Wave 2 are recorded,
+> and Wave 3 has landed three of its segments — 3.1 (wake inbox + post-compaction re-arm), 3.2 (cold-chat token
+> diet) and 3.3 (tool/harness universality). Wave 3.4 and the `hive_spawn` toolset-inheritance report are still
+> open. [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) is the authoritative status for that
+> branch: every landed claim names the command that produced it, and nothing is checked off on intent. The
+> released version above stays `26.0.0` until a v27 tag is cut.
 
 ---
 

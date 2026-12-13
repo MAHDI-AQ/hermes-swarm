@@ -65,8 +65,184 @@ from .state import (
     signal_board_event,
 )
 from . import proc_tree as _proc_tree
+from . import host_adapter as _host_adapter
 from .runtime_kv import _persist_pending_wake_payload
-from .hermes_bridge import _get_pool_cls, _lazy_hermes_attr
+from .hermes_bridge import _get_pool_cls
+
+
+def _host_seams() -> Any:
+    """TOOL-10: the host adapter's interfaces (never a direct host import)."""
+    return _host_adapter.host_adapter()
+
+
+# ── TOOL-09: hung-thread detachment ───────────────────────────────────────────
+#
+# A cancelled worker thread can be wedged inside synchronous C/HTTP I/O (a blocking socket
+# read, a `subprocess.communicate()` on a child that ignores SIGTERM, a DNS lookup). No amount
+# of cooperative signalling unwedges it: the thread stays registered as a live runner, holds
+# its leaf admission slot and its roster row, and because `_ACTIVE_RUNNERS` still has the key
+# the scope can never close and a retry can never be admitted — the swarm "hangs" on a lane
+# that is provably doing nothing. After the grace window the honest move is to detach: mark
+# the thread abandoned, free its slot and roster row, and let retry/close proceed. The thread
+# may still be running; it is no longer *ours to wait for*.
+HUNG_THREAD_DETACH_S = 10.0
+
+#: (scope_id, child_session) -> abandonment record for threads we stopped waiting on.
+_ABANDONED_THREADS: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _alive_thread_idents() -> set[int]:
+    out: set[int] = set()
+    with contextlib.suppress(Exception):
+        for th in threading.enumerate():
+            ident = getattr(th, "ident", None)
+            if ident is not None:
+                out.add(int(ident))
+    return out
+
+
+def abandoned_threads() -> dict[str, dict[str, Any]]:
+    """Abandonment records keyed ``"scope/session"`` (runtime health surface)."""
+    with _RUNNERS_LOCK:
+        return {f"{sc}/{cs}": dict(rec) for (sc, cs), rec in _ABANDONED_THREADS.items()}
+
+
+def clear_abandoned_threads(scope_id: str = "") -> int:
+    """Drop abandonment records (a scope close, or test teardown)."""
+    sid = str(scope_id or "")
+    with _RUNNERS_LOCK:
+        keys = [k for k in _ABANDONED_THREADS if not sid or k[0] == sid]
+        for k in keys:
+            _ABANDONED_THREADS.pop(k, None)
+    return len(keys)
+
+
+def detach_stuck_runner_threads(
+    scope_id: str = "",
+    *,
+    child_session: str = "",
+    stuck_s: float = HUNG_THREAD_DETACH_S,
+    release_slot: bool = True,
+    now: Any = None,
+) -> dict[str, Any]:
+    """Detach cancelled runner threads that never came back, freeing slot + roster row.
+
+    Only a thread that (a) was actually cancelled, (b) is still alive, (c) is not the caller and
+    (d) has been stuck for at least *stuck_s* is detached. An uncancelled lane that is merely
+    slow is never touched — this is a *stuck after cancel* boundary, not a turn timeout.
+    """
+    sid = str(scope_id or "")
+    cs_filter = str(child_session or "")
+    ts_now = float(now if now is not None else time.time())
+    me = threading.get_ident()
+    alive = _alive_thread_idents()
+    detached: list[dict[str, Any]] = []
+    with _RUNNERS_LOCK:
+        candidates = [
+            (key, rec)
+            for key, rec in list(_ACTIVE_RUNNERS.items())
+            if (not sid or key[0] == sid) and (not cs_filter or key[1] == cs_filter)
+        ]
+    for key, rec in candidates:
+        started = float(rec.get("cancel_requested_ts") or 0.0)
+        if not started or rec.get("cancel_event") is None:
+            continue
+        if (ts_now - started) < max(0.0, float(stuck_s)):
+            continue
+        ident = rec.get("thread_ident")
+        if ident is None:
+            continue  # never observed the run thread: nothing we can prove is stuck
+        if int(ident) == int(me) or int(ident) not in alive:
+            continue
+        with _RUNNERS_LOCK:
+            cur = _ACTIVE_RUNNERS.get(key)
+            if cur is not rec:
+                continue  # overtaken by a retry/other turn
+            _ACTIVE_RUNNERS.pop(key, None)
+            cur["agent"] = None
+            cur["exiting"] = True
+            record = {
+                "scope_id": key[0],
+                "child_session": key[1],
+                "thread_ident": int(ident),
+                "thread_name": str(rec.get("thread_name") or ""),
+                "run_token": int(rec.get("run_token") or 0),
+                "cancel_requested_ts": started,
+                "detached_ts": ts_now,
+                "stuck_s": round(max(0.0, ts_now - started), 3),
+                "slot_released": False,
+                "roster_released": False,
+            }
+            _ABANDONED_THREADS[key] = record
+        if release_slot:
+            with contextlib.suppress(Exception):
+                _LEAF_CONCURRENCY_SEM.release()
+            record["slot_released"] = True
+        record["roster_released"] = _release_abandoned_roster(key[0], key[1])
+        detached.append(record)
+        logger.warning(
+            "detached stuck runner thread %s (%s) after %.1fs stuck post-cancel",
+            record["thread_ident"], f"{key[0]}/{key[1]}", record["stuck_s"],
+        )
+    return {"detached": detached, "count": len(detached)}
+
+
+def _release_abandoned_roster(scope_id: str, child_session: str) -> bool:
+    """Park an abandoned lane's roster row so retry/close is admitted immediately."""
+    if not (scope_id and child_session):
+        return False
+    conn = None
+    must_close = False
+    try:
+        conn, must_close = _connect_for_scope(_db_for_scope_or_conn(scope_id=scope_id))
+        park_fn = getattr(_bus, "roster_park", None)
+        if not callable(park_fn):
+            return False
+        park_fn(
+            conn,
+            scope_id,
+            child_session,
+            release_claims=True,
+            next_state=str(getattr(_bus, "STATE_ERROR", "error")),
+            summary="runner thread detached after cancel (stuck in blocking I/O)",
+        )
+        return True
+    except Exception as exc:
+        logger.debug("abandoned roster release skipped for %s/%s: %s", scope_id, child_session, exc)
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                _bus.claim_release_all_for_session(conn, scope_id, child_session)
+        if must_close and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _schedule_stuck_thread_detach(
+    scope_id: str,
+    child_session: str,
+    *,
+    run_token: int = 0,
+    delay_s: float = HUNG_THREAD_DETACH_S,
+) -> None:
+    """Timer that detaches this turn's thread if it is still stuck *delay_s* after cancel."""
+    scope_id, child_session = str(scope_id or ""), str(child_session or "")
+    if not (scope_id and child_session):
+        return
+
+    def _fire() -> None:
+        if _SHUTTING_DOWN:
+            return
+        with _RUNNERS_LOCK:
+            rec = _ACTIVE_RUNNERS.get((scope_id, child_session))
+            same_turn = bool(rec is not None and int(rec.get("run_token") or 0) == int(run_token or 0))
+        if same_turn:
+            detach_stuck_runner_threads(scope_id, child_session=child_session, stuck_s=0.0)
+
+    tm = threading.Timer(max(0.05, float(delay_s)), _fire)
+    tm.daemon = True
+    tm.start()
 
 
 def _get_executor(ctx: Any = None) -> Any:
@@ -82,7 +258,7 @@ def _get_executor(ctx: Any = None) -> Any:
         if _SHUTTING_DOWN:
             return None
         if _PLUGIN_EXECUTOR is None:
-            pool_cls = _get_pool_cls()
+            pool_cls = _host_seams().daemon_executor.pool_class(fallback=_get_pool_cls)
             set_scalar("_PLUGIN_EXECUTOR_CAP", want_workers)
             try:
                 _pool = pool_cls(max_workers=want_workers, thread_name_prefix="hermes-swarm")
@@ -110,6 +286,7 @@ def reset_runtime_for_start() -> None:
     with _RUNNERS_LOCK:
         _LAUNCHING.clear()
         _CANCEL_REPORTS.clear()
+        _ABANDONED_THREADS.clear()
     _proc_tree.reset_process_registry_for_tests()
 
 
@@ -155,12 +332,17 @@ def register_active_child(
     key = (str(scope_id), str(child_session))
     with _RUNNERS_LOCK:
         _INTENTIONAL_CANCELS.pop(key, None)
+        _ABANDONED_THREADS.pop(key, None)
         _ACTIVE_RUNNERS[key] = {
             "agent": child_agent,
             "subagent_id": str(subagent_id or ""),
             "cancel_event": threading.Event(),
             "run_token": tok,
             "exiting": False,
+            # TOOL-09: the thread that owns this turn, so a cancel can tell "slow" from "wedged".
+            "thread_ident": threading.get_ident(),
+            "thread_name": str(getattr(threading.current_thread(), "name", "") or ""),
+            "cancel_requested_ts": 0.0,
         }
         _IN_FLIGHT_STEERS.setdefault(key, set())
     return tok
@@ -214,8 +396,8 @@ def steer_or_wake_active_runner(
     child = rec.get("agent") if rec else None
     sid_ref = str((rec or {}).get("subagent_id") or subagent_id or "")
     if child is None and sid_ref:
-        active_map = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents")
-        active_lock = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents_lock")
+        active_map = _host_seams().child_runner.active_subagents()
+        active_lock = _host_seams().child_runner.active_subagents_lock()
         if isinstance(active_map, dict):
             if active_lock is not None:
                 with active_lock:
@@ -247,7 +429,7 @@ def steer_or_wake_active_runner(
                     txt_map.pop(next(iter(txt_map)), None)
         return ok
     if sid_ref:
-        steer_fn = _lazy_hermes_attr("agent.subagents.registry", "steer_subagent")
+        steer_fn = _host_seams().child_runner.steer_subagent()
         if callable(steer_fn):
             with contextlib.suppress(Exception):
                 return bool(steer_fn(sid_ref, text, owner_session_id=None))
@@ -277,8 +459,8 @@ def _is_live_in_runtime(
         if key in _QUEUED_WAKES:
             return True, None
     if subagent_id:
-        active_map = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents")
-        active_lock = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents_lock")
+        active_map = _host_seams().child_runner.active_subagents()
+        active_lock = _host_seams().child_runner.active_subagents_lock()
         if isinstance(active_map, dict):
             if active_lock is not None:
                 with active_lock:
@@ -554,6 +736,9 @@ def lane_cancel_status(scope_id: str) -> dict[str, Any]:
         "lane_pids": {f"{k[0]}/{k[1]}": v for k, v in procs.items()},
         "orphan_pids": orphans,
         "kill_survivors": survivors,
+        # TOOL-09: lanes whose cancelled thread was detached. Reported (not enforced): the thread
+        # is blocked in I/O and no longer owned by the swarm, and close must not wait on it.
+        "abandoned_threads": sorted(k for k in abandoned_threads() if k.startswith(f"{scope_id}/")),
         "safe_to_delete": not runners and not procs and not survivors and not orphans,
         "report": report,
     }
@@ -569,15 +754,17 @@ def _interrupt_live_runner(
     ev = rec.get("cancel_event")
     if ev is not None:
         ev.set()
+    if not float(rec.get("cancel_requested_ts") or 0.0):
+        rec["cancel_requested_ts"] = time.time()
     agent = rec.get("agent")
     sub_id = str(rec.get("subagent_id") or "")
     if agent is not None:
-        hard_int = _lazy_hermes_attr("agent.interrupt_control", "request_hard_interrupt")
+        hard_int = _host_seams().child_runner.request_hard_interrupt()
         if callable(hard_int):
             with contextlib.suppress(Exception):
                 hard_int(agent, reason, tool_reason=reason)
     if sub_id:
-        int_sub = _lazy_hermes_attr("agent.subagents.registry", "interrupt_subagent")
+        int_sub = _host_seams().child_runner.interrupt_subagent()
         if callable(int_sub):
             with contextlib.suppress(Exception):
                 int_sub(sub_id)
@@ -616,6 +803,7 @@ def cancel_active_runner(
     *,
     kill_tree: bool = False,
     grace_s: float = 0.0,
+    detach_stuck_s: float = HUNG_THREAD_DETACH_S,
 ) -> bool:
     """Cancel any queued wake, cooldown timer, or running child agent for (scope_id, child_session)."""
     key = (str(scope_id), str(child_session))
@@ -631,7 +819,15 @@ def cancel_active_runner(
         signalled = True
         rec.setdefault("scope_id", str(scope_id))
         rec.setdefault("child_session", str(child_session))
+        tok = int(rec.get("run_token") or 0)
         _interrupt_live_runner(rec, reason, kill_tree=kill_tree, grace_s=grace_s)
+        # TOOL-09: a cooperative cancel cannot unwedge a thread blocked in C/HTTP I/O. If this
+        # turn's thread is still registered after the grace window it is detached, so the slot
+        # and roster row come back and close/retry is not held hostage by a dead turn.
+        if detach_stuck_s is not None and float(detach_stuck_s) >= 0.0:
+            _schedule_stuck_thread_detach(
+                scope_id, child_session, run_token=tok, delay_s=float(detach_stuck_s)
+            )
     return signalled
 
 
@@ -709,6 +905,9 @@ def cancel_scope_runners(
     kill_report: dict[str, Any] = {}
     with _RUNNERS_LOCK:
         still_registered = sorted({cs for (sc, cs) in _ACTIVE_RUNNERS if sc == str(scope_id)})
+    # TOOL-09: any *previously* cancelled turn whose thread is provably still wedged is detached
+    # here, so this close/cancel is not blocked by a thread we already stopped waiting for.
+    stuck_report = detach_stuck_runner_threads(scope_id, stuck_s=HUNG_THREAD_DETACH_S)
     if kill_tree:
         kill_report = _proc_tree.kill_lane_processes(
             scope_id,
@@ -725,6 +924,7 @@ def cancel_scope_runners(
             "cancelled_while_running": bool(still_registered),
             "kill": kill_report,
             "enforced": bool(kill_tree),
+            "abandoned": list(stuck_report.get("detached") or []),
         }
     if still_registered:
         logger.warning(
@@ -901,8 +1101,8 @@ def get_runtime_liveness_snapshot() -> dict[str, set[Any]]:
     launching = launching_sessions()
 
     subagent_registry_active: set[str] = set()
-    active_map = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents")
-    active_lock = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents_lock")
+    active_map = _host_seams().child_runner.active_subagents()
+    active_lock = _host_seams().child_runner.active_subagents_lock()
     if isinstance(active_map, dict):
         try:
             if active_lock is not None:
@@ -920,6 +1120,9 @@ def get_runtime_liveness_snapshot() -> dict[str, set[Any]]:
         "cooldown_timers": cooldown_timers,
         "subagent_registry_active": subagent_registry_active,
         "launching": launching,
+        # TOOL-09 runtime health: lanes whose cancelled thread we stopped waiting for. They are
+        # *not* live, so a board/watchdog sweep must not treat them as running work.
+        "abandoned_threads": set(abandoned_threads().keys()),
     }
 
 

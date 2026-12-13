@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import json
 import os
 import posixpath
 import re
@@ -63,6 +64,8 @@ class EffectiveCapabilities:
     scratch_dir: str = ""
     isolation_mode: str = "auto"
     toolsets: tuple[str, ...] = ()
+    inherited_mcp: tuple[str, ...] = ()
+    dropped_toolsets: tuple[str, ...] = ()
     clamped: bool = False
 
     def can_publish_path(self, candidate: str, *, project_roots: Any = None) -> bool:
@@ -380,13 +383,99 @@ def intersect_toolsets(
     return tuple(t for t in req if t in expanded)
 
 
+# ── TOOL-01: parent MCP toolset inheritance ───────────────────────────────────
+#
+# A spawned lane is a *worker*, not a hermetically sealed process: the user armed the
+# parent session with MCP servers (Jira, Cloudflare, a KB, Playwright) precisely so the
+# work could reach them. Dropping every ``mcp-*`` toolset at the spawn boundary made a
+# teammate rediscover the task without the tools the parent was given, and a lane that
+# cannot call ``mcp__jira__jql_search`` cannot do the research it was spawned for.
+#
+# Inheritance is therefore the default. Restriction happens at exactly one place: an
+# explicit ``toolsets=[...]`` on the step/spawn, which is the caller saying "only these".
+# Mutation safety is not lost by inheriting — ``pre_tool`` classifies every MCP tool
+# (unknown tools default to mutating) and refuses/approves mutating MCP calls for a
+# read-only judge, so a judge inherits *read* reach without inheriting write reach.
+
+#: ``mcp-foo``, ``mcp__foo``, ``mcp.foo`` — every spelling the host/MCP bridges emit.
+MCP_TOOLSET_RE = re.compile(r"^mcp(?:[-_.]|__)", re.IGNORECASE)
+
+
+def is_mcp_toolset(name: Any) -> bool:
+    """True for an MCP server toolset name (``mcp-*`` / ``mcp__*`` / ``mcp.*``)."""
+    return bool(MCP_TOOLSET_RE.match(str(name or "").strip()))
+
+
+def parent_mcp_toolsets(parent_toolsets: Any) -> tuple[str, ...]:
+    """The parent's MCP toolsets, in their original order, de-duplicated."""
+    parent = _config._coerce_str_tuple(parent_toolsets)
+    return tuple(dict.fromkeys(t for t in parent if is_mcp_toolset(t)))
+
+
+def inherited_mcp_toolsets(
+    profile: RoleProfile | str,
+    parent_toolsets: Any,
+    *,
+    explicit_toolsets: Any = None,
+) -> tuple[str, ...]:
+    """Parent MCP toolsets the child inherits (all of them unless explicitly restricted)."""
+    mcp_parent = parent_mcp_toolsets(parent_toolsets)
+    if not mcp_parent:
+        return ()
+    explicit = _config._coerce_str_tuple(explicit_toolsets)
+    if explicit:
+        allowed = {t.lower() for t in explicit}
+        return tuple(t for t in mcp_parent if t.lower() in allowed)
+    return tuple(mcp_parent)
+
+
+def dropped_parent_toolsets(
+    profile: RoleProfile | str,
+    parent_toolsets: Any,
+    *,
+    explicit_toolsets: Any = None,
+) -> tuple[str, ...]:
+    """Parent toolsets the child does **not** receive, so a spawn report can explain why."""
+    parent = _config._coerce_str_tuple(parent_toolsets)
+    if not parent:
+        return ()
+    prof = profile if isinstance(profile, _profiles.RoleProfile) else _profiles.resolve_role_profile(str(profile or ""))
+    effective = set(resolve_child_toolsets(prof, parent_toolsets=parent, explicit_toolsets=explicit_toolsets))
+    banned = {"delegate_task"} if prof.can_manage else {"delegate_task", "swarm-manage"}
+    out = [t for t in parent if t not in effective and t.lower() not in {b.lower() for b in banned}]
+    return tuple(dict.fromkeys(out))
+
+
+def toolset_inheritance_report(
+    profile: RoleProfile | str,
+    parent_toolsets: Any = None,
+    *,
+    explicit_toolsets: Any = None,
+) -> dict[str, list[str]]:
+    """Resolve one spawn's toolset inheritance for the ``hive_spawn`` output.
+
+    ``inherited_mcp`` is the parent MCP reach the child actually got; ``dropped_toolsets``
+    is everything the parent had that the child did not — both are reported so a lane that
+    is missing a server can be diagnosed from the spawn result instead of by guessing.
+    """
+    prof = profile if isinstance(profile, _profiles.RoleProfile) else _profiles.resolve_role_profile(str(profile or ""))
+    toolsets = resolve_child_toolsets(prof, parent_toolsets=parent_toolsets, explicit_toolsets=explicit_toolsets)
+    return {
+        "toolsets": list(toolsets),
+        "inherited_mcp": [t for t in toolsets if is_mcp_toolset(t)],
+        "dropped_toolsets": list(
+            dropped_parent_toolsets(prof, parent_toolsets, explicit_toolsets=explicit_toolsets)
+        ),
+    }
+
+
 def resolve_child_toolsets(
     profile: RoleProfile | str,
     parent_toolsets: Any = None,
     *,
     explicit_toolsets: Any = None,
 ) -> tuple[str, ...]:
-    """Narrow child toolsets to profile.allowed_toolsets (or explicit_toolsets) + required swarm toolsets."""
+    """Narrow child toolsets to profile.allowed_toolsets (or explicit_toolsets) + inherited MCP + swarm toolsets."""
     prof = profile if isinstance(profile, _profiles.RoleProfile) else _profiles.resolve_role_profile(str(profile or ""))
     req_swarm = ("swarm-leaf", "swarm-collab", "swarm-manage") if prof.can_manage else ("swarm-leaf", "swarm-collab")
     banned = {"delegate_task"} if prof.can_manage else {"delegate_task", "swarm-manage"}
@@ -404,7 +493,14 @@ def resolve_child_toolsets(
 
     if parent is not None:
         narrowed = [t for t in intersect_toolsets(prof.allowed_toolsets, parent) if t not in banned]
-        merged = [t for t in (*narrowed, *req_swarm) if t not in banned]
+        # TOOL-01: `skills` is a read-only discovery baseline (skills_list/skill_view). A parent
+        # session that predates the toolset name, or whose own list is narrow, must not make the
+        # child blind to the user's skill library — only an explicit toolsets=[...] may.
+        if _profiles._REQUIRED_SKILLS_TOOLSET not in narrowed:
+            narrowed.insert(len(narrowed), _profiles._REQUIRED_SKILLS_TOOLSET)
+        # TOOL-01: MCP servers the parent is running follow the child unless restricted above.
+        inherited_mcp = [t for t in parent_mcp_toolsets(parent) if t not in narrowed and t not in banned]
+        merged = [t for t in (*narrowed, *inherited_mcp, *req_swarm) if t not in banned]
         return tuple(dict.fromkeys(merged))
 
     base = [t for t in (*prof.allowed_toolsets, *req_swarm) if t not in banned]
@@ -417,18 +513,21 @@ def disallowed_parent_mcp_toolsets(
     *,
     explicit_toolsets: Any = None,
 ) -> tuple[str, ...]:
-    """Return parent mcp-*/mcp__* toolsets not explicitly requested by role profile or step explicit_toolsets."""
+    """Parent MCP toolsets to disable on the child — only under an explicit ``toolsets=[...]``.
+
+    TOOL-01 flipped the default from *drop* to *inherit*: with no explicit restriction the
+    child keeps every parent MCP server (and ``pre_tool`` keeps gating mutations), so this
+    returns ``()``. The function stays because it is the child launcher's ``disabled_toolsets``
+    input: it now names exactly the servers an explicit restriction excluded.
+    """
     parent = _config._coerce_str_tuple(parent_toolsets)
     if not parent:
         return ()
-    prof = profile if isinstance(profile, _profiles.RoleProfile) else _profiles.resolve_role_profile(str(profile or ""))
-    allowed = {t.lower() for t in (*prof.allowed_toolsets, *_config._coerce_str_tuple(explicit_toolsets))}
-    out: list[str] = []
-    for raw in parent:
-        low = raw.lower()
-        if (low.startswith("mcp-") or low.startswith("mcp__")) and low not in allowed:
-            out.append(raw)
-    return tuple(dict.fromkeys(out))
+    explicit = _config._coerce_str_tuple(explicit_toolsets)
+    if not explicit:
+        return ()
+    allowed = {t.lower() for t in explicit}
+    return tuple(dict.fromkeys(t for t in parent if is_mcp_toolset(t) and t.lower() not in allowed))
 
 
 def _concrete_dir_from_pattern(raw_pat: str, project_roots: tuple[str, ...]) -> list[str]:
@@ -599,6 +698,8 @@ def resolve_effective_capabilities(
         scratch_dir=str(scratch_dir or "").strip(),
         isolation_mode=iso,
         toolsets=toolsets,
+        inherited_mcp=tuple(t for t in toolsets if is_mcp_toolset(t)),
+        dropped_toolsets=dropped_parent_toolsets(prof, parent_toolsets, explicit_toolsets=explicit_toolsets),
         clamped=bool(eff_write.clamped),
     )
 
@@ -645,6 +746,80 @@ HOST_BUILTIN_TOOL_NAMES = frozenset(
 
 #: A strict read-only verb allowlist: an unknown tool may prove itself harmless by name.
 READ_ONLY_TOOL_VERB_PREFIXES: tuple[str, ...] = ("get_", "list_", "read_", "search_")
+
+#: TOOL-02: read verbs matched on ``_`` / ``__`` token boundaries *anywhere* in a name.
+#:
+#: MCP server tools are namespaced ``mcp__<server>__<verb>_<noun>`` (or a connector's
+#: ``<server>_<verb>_<noun>``), so the verb is rarely at the front and a prefix test missed
+#: ``mcp__jira__jql_search`` and ``cloudflare_search_docs`` — both of which are pure reads
+#: that then demanded a Tier-3 approval just to search. Segment matching looks at every
+#: token, which is the spelling the MCP spec actually produces.
+READ_ONLY_TOOL_VERB_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "get", "list", "read", "search", "find", "fetch", "describe", "inspect", "query",
+        "view", "show", "count", "lookup", "resolve", "head", "peek", "exists", "stat",
+    }
+)
+
+#: TOOL-02: a mutating token anywhere in the name outranks a read token.
+#:
+#: ``search_and_replace``, ``get_or_create_issue`` and ``list_then_delete`` all contain a
+#: read verb; only the strongest token in the name may decide, and the safe direction is
+#: *mutating* (a misclassified write is a security bug, a misclassified read is friction).
+MUTATING_TOOL_VERB_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "create", "add", "update", "delete", "remove", "write", "edit", "upload", "post",
+        "put", "patch", "set", "insert", "upsert", "move", "rename", "copy", "publish",
+        "send", "run", "exec", "execute", "apply", "merge", "commit", "push", "deploy",
+        "trigger", "drop", "clear", "purge", "revoke", "grant", "install", "uninstall",
+        "save", "append", "mkdir", "touch", "replace",
+    }
+)
+
+#: ``run_query`` / ``exec_search`` read: a runner token followed by a read noun is a read.
+#: ``run_tests`` / ``exec_lint`` belong here too — a verifier's whole job is executing them.
+_TOOL_RUNNER_SEGMENTS: frozenset[str] = frozenset({"run", "exec", "execute"})
+_TOOL_RUNNER_READ_NOUNS: frozenset[str] = frozenset(
+    {
+        "query", "read", "search", "get", "list", "fetch", "find", "select",
+        "test", "tests", "lint", "check", "verify", "validate", "audit", "probe", "scan",
+    }
+)
+
+_TOOL_SEGMENT_SPLIT_RE = re.compile(r"_+")
+
+
+def tool_name_segments(tool_name: str) -> tuple[str, ...]:
+    """Split a tool name on ``_`` / ``__`` boundaries (``mcp__jira__jql_search`` → 4 tokens)."""
+    raw = str(tool_name or "").strip().lower()
+    if not raw:
+        return ()
+    return tuple(seg for seg in _TOOL_SEGMENT_SPLIT_RE.split(raw) if seg)
+
+
+def tool_verb_verdict(tool_name: str) -> tuple[str, str]:
+    """Classify a name by its strongest token segment: ``("read"|"mutating"|"", token)``.
+
+    A mutating token vetoes the whole name (``get_or_create_issue`` is a write); a runner token
+    followed by a read noun is a read (``run_query``, ``run_tests``). An empty verdict means the
+    name proves nothing either way and the caller may fall back to its own prefix allowlist.
+    """
+    segs = tool_name_segments(tool_name)
+    for i, seg in enumerate(segs):
+        if seg in _TOOL_RUNNER_SEGMENTS and i + 1 < len(segs) and segs[i + 1] in _TOOL_RUNNER_READ_NOUNS:
+            return "read", segs[i + 1]
+        if seg in MUTATING_TOOL_VERB_SEGMENTS:
+            return "mutating", seg
+    for seg in segs:
+        if seg in READ_ONLY_TOOL_VERB_SEGMENTS:
+            return "read", seg
+    return "", ""
+
+
+def tool_name_read_verb(tool_name: str) -> str:
+    """Return the read verb a tool name proves (``"search"``), or ``""`` when it proves none."""
+    kind, token = tool_verb_verdict(tool_name)
+    return token if kind == "read" else ""
 
 #: Third-party / server-namespaced tool spellings (MCP servers, connector bridges).
 _THIRD_PARTY_TOOL_RE = re.compile(
@@ -750,8 +925,34 @@ def classify_tool_posture(
             reason=f"'{name}' declares readOnlyHint=True",
             third_party=third_party,
         )
+    if hint is False:
+        # The tool declares itself mutating: a read-sounding name cannot override its own metadata.
+        return ToolPosture(
+            kind="mutating",
+            rule="swarm:unknown-tool:mutating-hint",
+            reason=f"'{name}' declares readOnlyHint=False",
+            third_party=third_party,
+        )
     low = name.lower()
     tail = low.rsplit("__", 1)[-1] if "__" in low else low
+    # TOOL-02: token-segment verbs anywhere on `_`/`__` boundaries (mcp__jira__jql_search).
+    verdict, verb = tool_verb_verdict(low)
+    if verdict == "mutating":
+        # Same rule key as the default denial on purpose: callers (and approvals) key on it, and
+        # the verb only sharpens the human-readable reason.
+        return ToolPosture(
+            kind="mutating",
+            rule="swarm:unknown-tool:mutating",
+            reason=f"'{name}' has the mutating verb segment '{verb}'",
+            third_party=third_party,
+        )
+    if verdict == "read":
+        return ToolPosture(
+            kind="read_only",
+            rule="swarm:unknown-tool:readonly-segment",
+            reason=f"'{name}' has the read-only verb segment '{verb}'",
+            third_party=third_party,
+        )
     for prefix in READ_ONLY_TOOL_VERB_PREFIXES:
         if low.startswith(prefix) or tail.startswith(prefix):
             return ToolPosture(
@@ -769,6 +970,134 @@ def classify_tool_posture(
         ),
         third_party=third_party,
     )
+
+
+# ── TOOL-03: one write predicate for every file-mutating tool ─────────────────
+#
+# "Is this a write?" used to be `tool_name in WRITE_TOOLS` — an exact-name test keyed on the
+# host's structured file tools. Every other writer was invisible to claims, to the lane
+# chroot virtualization, and to evidence invalidation: ``mcp__fs__write_file``,
+# ``mcp__github__update_file`` or a plugin's ``cloudflare_upload_asset`` could land in the
+# project root and leave a stale "verified" verdict standing. The predicate below is the
+# single authority the hooks consult, so those three behaviours cannot drift apart.
+
+#: Structured writers the host itself ships (lockstep with ``_hooks.state.WRITE_TOOLS``,
+#: enforced by a test: the plugin must reason about the same set in both places).
+WORKSPACE_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "write_file", "edit_file", "multi_edit", "apply_patch", "create_file",
+        "notebook_edit", "str_replace", "patch", "move_file", "copy_file", "delete_file",
+    }
+)
+
+#: Argument keys that carry a workspace file target on host, MCP and plugin tools.
+WORKSPACE_PATH_ARG_KEYS: tuple[str, ...] = (
+    "file_path", "path", "filepath", "target_path", "target_file", "output_path",
+    "output_file", "destination", "dest", "source_path", "notebook_path",
+    "local_path", "upload_path", "save_path",
+)
+
+#: Shell tools mutate through a command string, not through a path argument: they keep their
+#: own (much stronger) classifier and must never be re-labelled here.
+WORKSPACE_SHELL_TOOL_NAMES: frozenset[str] = frozenset({"terminal", "bash", "execute_code", "process_manage"})
+
+_HTTP_URL_RE = re.compile(r"^(?:https?|wss?|ftp|data|mailto):", re.IGNORECASE)
+
+
+def _looks_like_workspace_path(raw: Any) -> bool:
+    """True for a string that names a file location rather than an opaque identifier.
+
+    Deliberately conservative: a bare word (``"main"``, ``"owner"``) is an identifier on most
+    MCP servers, while a path has a separator, a drive/UNC prefix, a file extension, or is
+    rooted (``./`` / ``../``). URLs are not workspace paths.
+    """
+    txt = str(raw or "").strip().strip("'\"")
+    if not txt or len(txt) > 4096 or "\x00" in txt:
+        return False
+    if _HTTP_URL_RE.match(txt):
+        return False
+    if txt in (".", "..", "/", "\\", "~"):
+        return True
+    if any(ch in txt for ch in ("/", "\\")):
+        return True
+    base = txt.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    return bool(_VIRTUAL_FILE_EXT_RE.search(base.lower()))
+
+
+def _coerce_args_mapping(args: Any) -> Mapping[str, Any]:
+    """Best-effort mapping view of a tool's arguments (dict, JSON string, or nothing)."""
+    if isinstance(args, Mapping):
+        return args
+    if isinstance(args, str) and args.strip().startswith("{"):
+        try:
+            parsed = json.loads(args)
+        except Exception:
+            return {}
+        return parsed if isinstance(parsed, Mapping) else {}
+    return {}
+
+
+def workspace_write_targets(tool_name: str, args: Any) -> tuple[str, ...]:
+    """File targets a (possibly third-party) write call names, for claims and invalidation."""
+    payload = _coerce_args_mapping(args)
+    out: list[str] = []
+    for key in WORKSPACE_PATH_ARG_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and _looks_like_workspace_path(val):
+            out.append(val.strip())
+    for key in ("paths", "files", "edits"):
+        val = payload.get(key)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str) and _looks_like_workspace_path(item):
+                    out.append(item.strip())
+                elif isinstance(item, Mapping):
+                    inner = item.get("file_path") or item.get("path")
+                    if isinstance(inner, str) and _looks_like_workspace_path(inner):
+                        out.append(inner.strip())
+    _ = tool_name  # kept for signature parity with the call sites that pass a name
+    return tuple(dict.fromkeys(out))
+
+
+def is_workspace_write_entry(
+    entry: Any,
+    *,
+    metadata: Any = None,
+    known_names: Any = None,
+    for_tool: str = "",
+) -> bool:
+    """True when one tool call can write a workspace file.
+
+    Accepts an entry mapping (``{"name": ..., "args"/"args_dict": ...}``), a tool name string,
+    or an object with ``name``/``args``. Structured host writers are always writes; shell tools
+    never are (their own classifier owns them); a third-party/MCP tool is a write when it is
+    *not* proven read-only **and** names a concrete file target.
+    """
+    name = ""
+    args: Any = None
+    if isinstance(entry, str):
+        name = entry
+        args = {"__no_args__": True}
+    elif isinstance(entry, Mapping):
+        name = str(entry.get("name") or entry.get("tool_name") or for_tool or "")
+        args = entry.get("args_dict") if entry.get("args_dict") is not None else entry.get("args")
+    else:
+        name = str(getattr(entry, "name", "") or getattr(entry, "tool_name", "") or for_tool or "")
+        args = getattr(entry, "args_dict", None) if getattr(entry, "args_dict", None) is not None else getattr(entry, "args", None)
+    name = str(name or "").strip()
+    if not name:
+        return False
+    low = name.lower()
+    if low in WORKSPACE_WRITE_TOOL_NAMES:
+        return True
+    if low in WORKSPACE_SHELL_TOOL_NAMES or low.startswith("hive_") or low == "tool_call":
+        return False
+    if not isinstance(args, Mapping):
+        return False
+    posture = classify_tool_posture(name, metadata=metadata, known_names=known_names)
+    if posture.kind == "known" or posture.read_only:
+        return False
+    return bool(workspace_write_targets(name, args))
 
 
 # ── Wave 2.3: dynamic packet context budget ───────────────────────────────────

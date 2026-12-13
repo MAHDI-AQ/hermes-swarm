@@ -60,13 +60,16 @@ REQUIRED_SYMBOLS = (
 )
 
 
-def test_facade_is_thin_and_submodules_are_bounded():
+def test_facade_is_thin_and_submodules_are_cohesive():
     facade_lines = len((PLUGIN_DIR / "policies.py").read_text(encoding="utf-8").splitlines())
     assert facade_lines <= 150, f"policies.py facade is {facade_lines} lines (cap 150)"
+    # v27 §0.1 retracts the old "no module over 1,100 lines" rule: modules are organized by
+    # cohesive domain ownership, never by an arbitrary line-count ceiling (an LLM agent that must
+    # hit a number starts deleting safety checks). What still matters is that every submodule is a
+    # real, importable unit that documents the one domain it owns.
     for mod in POLICIES_PKG:
         path = Path(mod.__file__)
-        lines = len(path.read_text(encoding="utf-8").splitlines())
-        assert lines <= 1100, f"{path.name} is {lines} lines (cap 1100)"
+        assert (mod.__doc__ or "").strip(), f"{path.name} lost its domain docstring"
     assert [Path(m.__file__).name for m in POLICIES_PKG] == [
         "profiles.py",
         "aliases.py",
@@ -250,6 +253,7 @@ def test_private_helpers_keep_their_behavior():
     assert policies.resolve_child_toolsets("coordinator") == (
         "swarm-leaf",
         "swarm-collab",
+        "skills",
         "swarm-manage",
         "file",
         "terminal",

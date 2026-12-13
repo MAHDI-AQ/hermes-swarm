@@ -668,6 +668,120 @@ def _on_pre_llm_call(
         return None
 
 
+def _compaction_worker_rearm_lines(
+    conn: Any, scope_id: str, sid: str, member: Any, scope: Any, bus_m: Any
+) -> list[str]:
+    """CTX-03: the exact lane contract a compacted teammate must not lose.
+
+    A compacted worker wakes up with a summary and no memory of *where* it works or *what*
+    proves the work is done. Re-injecting the active step id, role, worktree / workspace
+    root, allowed paths, acceptance/evidence command, and step constraints turns
+    post-compaction amnesia into a single cheap paragraph.
+    """
+    bits: list[str] = []
+    try:
+        step = None
+        step_fn = getattr(bus_m, "step_for_session", None)
+        if callable(step_fn):
+            with contextlib.suppress(Exception):
+                step = step_fn(conn, scope_id, sid)
+        if not step:
+            with contextlib.suppress(Exception):
+                row = conn.execute(
+                    "SELECT * FROM steps WHERE scope_id=? AND child_session=? "
+                    "ORDER BY (status='active') DESC, (status='waiting') DESC, step_id DESC LIMIT 1",
+                    (scope_id, str((member or {}).get("child_session") or sid)),
+                ).fetchone()
+                step = dict(row) if row is not None else None
+        packet: dict[str, Any] = {}
+        if step:
+            with contextlib.suppress(Exception):
+                raw_pkt = step.get("work_packet_json")
+                packet = json.loads(raw_pkt) if isinstance(raw_pkt, str) else (raw_pkt or {})
+            if not isinstance(packet, dict):
+                packet = {}
+        vision: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            raw_vis = (scope or {}).get("vision_anchor_json")
+            vision = json.loads(raw_vis) if isinstance(raw_vis, str) else (raw_vis or {})
+        if not isinstance(vision, dict):
+            vision = {}
+        loop_spec: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            raw_loop = (scope or {}).get("loop_spec_json")
+            loop_spec = json.loads(raw_loop) if isinstance(raw_loop, str) else (raw_loop or {})
+        if not isinstance(loop_spec, dict):
+            loop_spec = {}
+
+        role_name = str((member or {}).get("role_name") or "").strip()
+        role_profile = str((member or {}).get("role_profile") or (step or {}).get("role_profile") or "").strip()
+        if role_name or role_profile:
+            bits.append(
+                "role: " + (f"@{role_name}" if role_name else "") + (f" ({role_profile})" if role_profile else "")
+            )
+        if step:
+            lane = str(step.get("lane_key") or step.get("name") or step.get("step_id") or "").strip()
+            bits.append(
+                f"active step: #{int(step.get('step_id') or 0)} "
+                f"({_rs._flat(lane, 64)}) status={step.get('status') or 'active'} "
+                f"attempt {int(step.get('attempt') or 1)}/{int(step.get('max_attempts') or 1)}"
+            )
+            step_name = str(step.get("name") or "").strip()
+            if step_name and step_name != lane:
+                bits.append(f"step name: {_rs._flat(step_name, 96)}")
+            objective = str(packet.get("objective") or packet.get("brief") or "").strip()
+            if objective:
+                bits.append(f"objective: {_rs._flat(objective, 320)}")
+        worktree = str((member or {}).get("worktree_path") or packet.get("worktree_path") or "").strip()
+        if not worktree:
+            worktree = str(
+                (member or {}).get("workspace_root")
+                or packet.get("workspace_root")
+                or packet.get("cwd")
+                or packet.get("project_root")
+                or loop_spec.get("project_root")
+                or ""
+            ).strip()
+        if worktree:
+            wt_field = str((member or {}).get("worktree_path") or packet.get("worktree_path") or "").strip()
+            label = "worktree" if wt_field else "workspace root"
+            bits.append(f"{label}: {_rs._flat(worktree, 240)}")
+        allowed_raw = (member or {}).get("allowed_paths_json")
+        allowed: Any = []
+        if isinstance(allowed_raw, str):
+            with contextlib.suppress(Exception):
+                allowed = json.loads(allowed_raw)
+        elif isinstance(allowed_raw, (list, tuple)):
+            allowed = list(allowed_raw)
+        if not allowed:
+            allowed = packet.get("allowed_paths") or []
+        if isinstance(allowed, (list, tuple)) and allowed:
+            allowed_txt = ", ".join(str(p).strip() for p in allowed if str(p).strip())[:400]
+            if allowed_txt:
+                bits.append(f"allowed paths: {allowed_txt}")
+        evidence = str((step or {}).get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
+        if evidence:
+            bits.append(f"acceptance/evidence cmd: {_rs._flat(evidence, 240)}")
+        constraints = str(packet.get("out_of_scope") or "").strip()
+        if constraints:
+            bits.append(f"constraints: {_rs._flat(constraints, 400)}")
+        scope_constraints = str(vision.get("constraints") or "").strip()
+        if scope_constraints and scope_constraints != constraints:
+            bits.append(f"scope constraints: {_rs._flat(scope_constraints, 400)}")
+        acceptance = str(vision.get("acceptance") or "").strip()
+        if acceptance and acceptance != evidence:
+            bits.append(f"acceptance criteria: {_rs._flat(acceptance, 320)}")
+    except Exception as exc:
+        logger.debug("compaction worker re-arm block skipped (%s / %s): %s", scope_id, sid, exc)
+        return []
+    if bits:
+        bits.append(
+            "Work only inside that workspace, re-read the lane's files before editing, and bind "
+            "verification evidence to this step before `hive_submit`."
+        )
+    return bits
+
+
 def _on_post_compaction(
     *,
     session_id: str = "",
@@ -760,6 +874,12 @@ def _on_post_compaction(
                 goal = _rs._flat(anchor.get("goal") or anchor.get("objective") or "", 640)
                 if goal:
                     parts.append(f"goal: {goal}")
+
+                worker_bits = _compaction_worker_rearm_lines(conn, scope_id, sid, member, scope, bus_m)
+                if worker_bits:
+                    # Placed before plan/claims so a long plan can never truncate the exact
+                    # paths and acceptance command the worker needs after compaction.
+                    parts.append("worker re-arm: " + " · ".join(worker_bits))
 
                 plan_raw = scope.get("plan_json") or "{}"
                 try:

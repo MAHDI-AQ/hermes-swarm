@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import inspect
+import os
 import re
 import sys
 from collections.abc import Mapping
@@ -108,6 +109,49 @@ def _supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in candidates.items() if name in params}
 
 
+# Cold-chat token diet (v27 FRIC-01): only the single cold entry door stays a direct tool;
+# the other eight hive_* schemas defer behind the host's tool bridge (swarmed children still
+# receive direct hive_* schemas from the host, and an armed Primary reaches them by name).
+EAGER_HIVE_TOOL_NAMES = frozenset({"hive_scope"})
+
+_BUS_PARTITION_DB = "swarm.db"
+
+
+def _cold_boot_has_bus_state() -> bool:
+    """True when on-disk swarm state exists, so boot reconciliation can find something.
+
+    A cold, non-swarm chat must not pay a SQLite open for nothing: with no partition DB at
+    ``<bus root>/sessions/*/swarm.db`` there is no scope to reconcile and no watchdog to arm.
+    An explicit DB override (single-DB mode, tests) keeps the previous behaviour untouched.
+    """
+    try:
+        if _rs._explicit_db_override():
+            return True
+    except Exception:
+        return True
+    try:
+        if not _rs._is_default_open():
+            # A test/live host swapped the connection opener: reconcile as before.
+            return True
+    except Exception:
+        return True
+    try:
+        root_fn = getattr(_bus, "swarm_bus_root", None)
+        root = Path(str(root_fn())) if callable(root_fn) else None
+    except Exception:
+        return True
+    if root is None:
+        return True
+    try:
+        with os.scandir(root / "sessions") as entries:
+            return any(
+                entry.is_dir() and os.path.isfile(os.path.join(entry.path, _BUS_PARTITION_DB))
+                for entry in entries
+            )
+    except OSError:
+        return False
+
+
 def register(ctx: Any) -> None:
     """Register the 9 hive_* tools, 18 lifecycle/gate hooks, prompt section, provider, slash commands, skills, and teardown."""
     rt = _rs._rt
@@ -135,7 +179,8 @@ def register(ctx: Any) -> None:
     if hasattr(_tools, "set_ctx"):
         _tools.set_ctx(ctx)
     _rs._apply_config(ctx)
-    reconciled_n = _rs._reconcile_on_boot()
+    boot_has_state = _cold_boot_has_bus_state()
+    reconciled_n = _rs._reconcile_on_boot() if boot_has_state else 0
     try:
         wd = _rs._watchdog()
         if wd is not None:
@@ -146,7 +191,7 @@ def register(ctx: Any) -> None:
             override = _rs._explicit_db_override()
             if override:
                 has_open = _rs._has_open_scopes_ro(override)
-            else:
+            elif boot_has_state:
                 active_fn = getattr(_bus, "lineage_active_roots", None)
                 if callable(active_fn):
                     try:
@@ -202,7 +247,9 @@ def register(ctx: Any) -> None:
                 continue
             seen_tools.add(name)
             reg_kw: dict[str, Any] = {"name": name, "toolset": toolset_name, "schema": schema, "handler": handler}
-            if supports_defer:
+            if supports_defer and name in EAGER_HIVE_TOOL_NAMES:
+                # Cold-chat diet (v27 FRIC-01): keep only the cold entry door eager; the other
+                # eight schemas stay deferrable so a non-swarm chat never pays for them.
                 reg_kw["defer"] = "never"
             ctx.register_tool(**reg_kw)
 

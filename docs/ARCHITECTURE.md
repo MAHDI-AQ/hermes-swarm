@@ -10,7 +10,7 @@
 
 ## 1. Executive Summary
 
-- **100% Plugin-Only Architecture:** All runtime orchestration runs inside `packages/plugin/` (`18` host hooks, `9` `hive_*` tools registered `defer="never"` so their schemas are eager, `6` slash commands, `2` skills, `1` `DelegationProvider`, `15` FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `packages/desktop/plugin.js` (`composer.top`, `composer.actions`, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
+- **100% Plugin-Only Architecture:** All runtime orchestration runs inside `packages/plugin/` (`18` host hooks, `9` `hive_*` tools — only the cold door `hive_scope` eager, the other eight deferrable — `6` slash commands, `2` skills, `1` `DelegationProvider`, `15` FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `packages/desktop/plugin.js` (`composer.top`, `composer.actions`, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
 - **3-Tier Execution & Delegation Model:**
   - **Tier 1 — `Vision-Only Primary`:** Once a swarm scope is open (and not `/swarm suspend`ed), the host `primary` session is hook-enforced read-only (`intent_guard.py` + `hooks.py`), keeping the user-facing agent focused on goals, pushback, and human approvals.
   - **Tier 2 — `@coordinator` + `@lead` Domain Pods:** `Tier A` (direct `Primary + 2–3` persistent teammates), `Tier B` (`Primary -> @coordinator + 3–5` specialists), and `Tier C` (fractal `Primary -> @coordinator -> @lead` child scopes -> leaf teams).
@@ -92,7 +92,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 | `__init__.py` | 769 | Thin facade (`register(ctx)`), skill frontmatter parser, `300+` compatibility re-exports |
 | `domain_packs.py` | 575 | `11` built-in `DomainPack`s + custom YAML pack loader, workstream taxonomy, verification oracles |
 | `path_utils.py` | 388 | Leaf OS path normalization, NTFS ADS/trailing-junk & reparse/junction checks, `load_sibling_module`, nonneg clamps |
-| `schemas.py` | 409 | `ALL_SCHEMAS` (`9` eager `hive_*` schemas registered `defer="never"`: `15,197` chars / `3,799.25` est. tokens) |
+| `schemas.py` | 421 | `ALL_SCHEMAS` (`9` `hive_*` schemas: `10,838` chars / `2,709.5` est. tokens; only `hive_scope` — `2,267` chars — is eager at `defer="never"`) |
 | `legacy_v6_migrate.py` | 378 | Lazy v6 -> v7/v8 schema migration loaded only when legacy tables/triggers exist |
 | `commands.py` | 327 | `6` slash command handlers (`/swarm`, `/swarm-status`, `/swarm-goal`, `/swarm-pause`, `/swarm-resume`, `/swarm-replay`) |
 | `playbooks.py` | 273 | Isolated `playbooks.db` Reflexion rule store (`quarantined -> active -> demoted`), regex sanitizer |
@@ -135,7 +135,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 [User / Hermes Host]
    ├─ Slash cmds (/swarm*) + Opt-in classifier ──▶ runtime_state.py + commands.py
    ├─ 18 Host Hooks + B1-SEC / Intent / Tier-3  ──▶ hooks.py + intent_guard.py + policies.py
-   ├─ 9 hive_* Tools (eager, defer="never"; 3,799 tok) ──▶ tools.py + schemas.py
+   ├─ 9 hive_* Tools (hive_scope eager; 8 deferred; 2,710 tok) ──▶ tools.py + schemas.py
    │
    ▼
 [Persistence & Coordination Bus (<HERMES_HOME>/plugin-data/swarm-bus/)]
@@ -163,7 +163,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
    - `pre_tool_call` runs envelope unwrapping, blast-radius budget checks, loop-entropy breaker (`>=3`), `B1-SEC` role-as-tool rewrite (`hive_spawn`), Layer-3 opt-in gating, unconditional storage/memory/skill isolation (`CS-1`), `delegate_task` bans, Tier-3 action checks (`pending_external_actions`), Vision-Only Primary enforcement, `EffectiveCapabilities` (`ROLE_PROFILES` + `B3` judge read-only isolation + worktree/scratch confinement + oracle anti-tamper), and `claims` conflict checks.
    - `post_tool_call` tracks `transform_terminal_output` exit codes, records/invalidates `git_tree_sha`-bound `evidence`, and runs `pre_verify` stop checks on mutating builder/verifier turns.
 3. **9 `hive_*` Tools & Eager Schemas (`schemas.py`, `tools.py`):**
-   - `register()` feature-detects the host: when `ctx.register_tool` accepts a `defer` parameter it passes `defer="never"` for all `9` tools (`__init__.py:194-212`), so the host does **not** hide them behind `tool_search` — the schemas are eager and resident in every request's tool list. Measured cold footprint: `15,197` chars / `3,799.25` est. tokens at 4 chars/token. Per toolset: `swarm-leaf` (`hive_submit`) `1,812` chars (`453.0` est. tok), `swarm-collab` (`hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`) `8,423` (`2,105.75`), `swarm-manage` (`hive_scope`, `hive_spawn`) `4,962` (`1,240.5`).
+   - `register()` feature-detects the host: when `ctx.register_tool` accepts a `defer` parameter it passes `defer="never"` for **one** tool only — `hive_scope`, the cold entry door (`EAGER_HIVE_TOOL_NAMES` in `__init__.py`) — and leaves the other eight deferrable, so a non-swarm chat never pays for eight schemas it cannot use while an armed Primary still reaches every tool by name (v27 Wave 3.2 cold-chat diet). Measured cold footprint of all nine schemas: `10,838` chars / `2,709.5` est. tokens at 4 chars/token, of which the eager door is `2,267` chars / `566.75` est. tokens. Per toolset: `swarm-leaf` (`hive_submit`) `976` chars (`244.0` est. tok), `swarm-collab` (`hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`) `5,611` (`1,402.75`), `swarm-manage` (`hive_scope`, `hive_spawn`) `4,251` (`1,062.75`).
    - On a host whose `register_tool` has no `defer` parameter, the plugin registers normally, records that fact (`_hooks._set_host_tool_defer_support`, `_hooks/pre_llm.py:862-865`), and adds a `<=400`-char prompt section telling Primary to reach `hive_*` in one hop instead of calling `tool_search` first (`__init__.py:217-219`; section at `_hooks/pre_llm.py:945`, hint text at `:855-880`). The schemas are Loose-In either way.
    - `tools.py` implements Loose-In / Strict-Out execution: argument unwrapping/aliasing, partitioned DB routing, `B5` attachment/path confinement, and non-raising JSON envelopes (`_ok` / `_fail` with scrubbed paths and typed `error_code`s).
 4. **Storage, Bus, DAG, Claims & Playbooks (`store_schema.py`, `bus.py`, `playbooks.py`, `legacy_v6_migrate.py`):**
@@ -209,7 +209,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
   2. [`01-runtime-hooks-and-guards.md`](architecture/01-runtime-hooks-and-guards.md) — Runtime lifecycle, `18` hooks, opt-in/cold isolation, `intent_guard.py`, `policies.py`, `commands.py`.
   3. [`02-storage-bus-dag-claims.md`](architecture/02-storage-bus-dag-claims.md) — `SCHEMA_VERSION = 8` (`21` base tables + `facts_fts`), `session_lineage.db`, `playbooks.db`, CAS blobs, DAG, claims, `audit_chain`.
   4. [`03-execution-runner-worktrees-watchdog.md`](architecture/03-execution-runner-worktrees-watchdog.md) — `PersistentRunner`, `state.db` resume, steer/tail-drain, AIMD, Git worktrees/merge queue, `watchdog.py`, `DomainPack`s, `EventHub`.
-  5. [`04-tools-schemas-and-skills.md`](architecture/04-tools-schemas-and-skills.md) — `9` `hive_*` tools, eager schemas (`defer="never"`, `3,799.25` est. tok), `B5` attachment confinement, `C1`/`B4`/`E1–E3`/`D1–D2`, `2` skills + `6` references.
+  5. [`04-tools-schemas-and-skills.md`](architecture/04-tools-schemas-and-skills.md) — `9` `hive_*` tools, trimmed schemas (only `hive_scope` eager at `defer="never"`; `2,709.5` est. tok for all nine), `B5` attachment confinement, `C1`/`B4`/`E1–E3`/`D1–D2`, `2` skills + `6` references.
   6. [`05-board-api-transport-telemetry.md`](architecture/05-board-api-transport-telemetry.md) — `board_state.py`, `plugin_api.py`, WS/SSE/Desktop bridge push architecture, `LIVE_TELEMETRY` ⋈ `state.db`, `/flamegraph`, `/replay`/`/fork`.
   7. [`06-desktop-cockpit-packaging-tests.md`](architecture/06-desktop-cockpit-packaging-tests.md) — `packages/desktop` (`22` modules -> `plugin.js`), `64x64` mascots, EN/AR i18n, `scripts/install.py`, live gateway E2E.
   8. [`07-capacity-and-residency.md`](architecture/07-capacity-and-residency.md) — host-reported capacity governor, queue/park/residency, control/verify reservations, deadlock avoidance.

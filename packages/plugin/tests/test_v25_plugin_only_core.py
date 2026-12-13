@@ -213,8 +213,10 @@ def test_defer_aware_host_keeps_never_defer_and_gets_no_fallback(v25_env):
 
     assert _registered_names(ctx) == EXPECTED_HIVE_TOOLS
     assert len(ctx.tools) == 9
-    for entry in ctx.tools:
-        assert entry["defer"] == "never", entry["name"]
+    # v27 Wave 3.2 cold-chat diet: the cold entry door stays eager, the rest defer.
+    eager = {entry["name"] for entry in ctx.tools if entry["defer"] == "never"}
+    assert eager == {"hive_scope"}
+    assert {entry["name"] for entry in ctx.tools} - eager == EXPECTED_HIVE_TOOLS - {"hive_scope"}
 
     # No fallback section when the host supports defer=never.
     assert HOST_DEFER_SECTION not in ctx.prompt_sections
