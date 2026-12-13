@@ -8,11 +8,17 @@
 > retries, the `needs_info` loop, executable `DomainPack` oracles and headless visual QA). CI run
 > [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) is green (5/5
 > jobs) and covers 2A/2B; the 2C commit is verified by the full local suite and has no CI run of its own
-> yet. Every Wave 2 exit condition now has an evidence line, and the three deliberate caveats (late-veto
-> review window, `needs_info` as a note artifact, command-evidence bypass) are written down next to it.
-> Waves 3–5 are not started. Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the
-> annotated `v26.0.0` tag (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md)
-> — if a wave is not recorded there with its command and output, it did not happen.
+> yet. Wave 3 is `done` in segments **3.1–3.4** (wake inbox, cold-chat diet, tool universality, topologies,
+> project shapes, workflows, packet/model resilience); CI run
+> [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440) is green (5/5 jobs)
+> for 3.1–3.3 and the 3.4 commit is verified locally. Wave 4 is **done locally** and not yet covered by CI:
+> the full suite on this host (Python 3.11.15, the two local `?viewer=` SSE cases deselected) reports
+> `5 failed, 1642 passed, 17 skipped`, and the same command on a `c38fd4c` worktree reports `6 failed,
+> 1584 passed, 17 skipped` — **zero new failures**, the five remaining ones are a pre-existing
+> order-dependent gate/security family that passes per-module and is green in CI. Wave 5 is not started.
+> Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the annotated `v26.0.0` tag
+> (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not
+> recorded there with its command and output, it did not happen.
 
 **Source plan:** [`docs/consultation/v27.md`](../consultation/v27.md) — the external consultant's
 `v27.0` master engineering specification. It turns the 120 findings from

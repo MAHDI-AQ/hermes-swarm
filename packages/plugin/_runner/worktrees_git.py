@@ -964,6 +964,63 @@ def _record_human_baseline(repo: str, scope_id: str, info: dict[str, Any], *, co
     return out
 
 
+def worktree_base_sha(project_root: str, *candidates: Any) -> str:
+    """Resolve the real 40-hex commit a lane worktree must branch from (SILENT-06).
+
+    A recorded historical base (fork, resume, retried launch) wins over ``HEAD``: a fork that
+    branched from today's tip would re-run the work the fork was created to redo. Candidates are
+    ignored unless they are a full 40-hex commit id (a 16-hex tree fingerprint or a short sha is
+    never a base), and the project's current ``HEAD`` is the last resort.
+    """
+    for cand in candidates:
+        txt = str(cand or "").strip().lower()
+        if len(txt) == 40 and all(ch in "0123456789abcdef" for ch in txt):
+            return txt
+    root = str(project_root or "").strip()
+    if not root or not os.path.isdir(root):
+        return ""
+    try:
+        proc = _run_git(root, ["rev-parse", "HEAD"])
+    except Exception:
+        return ""
+    txt = (proc.stdout or "").strip().lower()
+    if proc.returncode == 0 and len(txt) == 40 and all(ch in "0123456789abcdef" for ch in txt):
+        return txt
+    return ""
+
+
+def _register_worktree_row(
+    conn: Any,
+    scope_id: str,
+    wt_path: str,
+    branch_name: str,
+    base_sha: str,
+    bus_root: Any,
+    *,
+    step_id: int = 0,
+) -> None:
+    """Record a provisioned worktree in the ``worktrees`` table (SILENT-02), never raising."""
+    if conn is None or not str(scope_id or "").strip() or not str(wt_path or "").strip():
+        return
+    try:
+        reg = getattr(_bus, "worktree_register", None)
+        if not callable(reg):
+            return
+        reg(
+            conn,
+            str(scope_id),
+            str(wt_path),
+            step_id=int(step_id or 0),
+            lane_key="",
+            branch_name=str(branch_name or ""),
+            base_sha=str(base_sha or ""),
+            bus_root=str(bus_root or ""),
+            status="active",
+        )
+    except Exception as exc:  # pragma: no cover - bookkeeping must never fail a provisioning
+        logger.debug("worktree row registration skipped: %s", exc)
+
+
 def provision_worker_worktree(
     project_root: str | os.PathLike[str],
     bus_root: str | os.PathLike[str],
@@ -974,6 +1031,7 @@ def provision_worker_worktree(
     allow_dep_install: bool = False,
     lane_paths: Any = (),
     conn: Any = None,
+    step_id: int = 0,
 ) -> dict[str, Any]:
     """Provision a native git worktree under `<bus_root>/worktrees/<scope>/<lane>` or `<bus_root>/wt/<hash>`.
 
@@ -1085,6 +1143,9 @@ def provision_worker_worktree(
                     "reason": f"submodule init failed: {submodule_info.get('error')}",
                     "submodules": submodule_info,
                 }
+            _register_worktree_row(
+                conn, scope_id, wt_dir.replace("\\", "/"), branch_name, resolved_base, bus_root, step_id=step_id
+            )
             return {
                 "ok": True,
                 "mode": "worktree",
@@ -1171,6 +1232,9 @@ def provision_worker_worktree(
             else {}
         ),
     }
+    _register_worktree_row(
+        conn, scope_id, wt_dir.replace("\\", "/"), branch_name, resolved_base, bus_root, step_id=step_id
+    )
     return out
 
 

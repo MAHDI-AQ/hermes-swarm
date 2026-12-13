@@ -108,6 +108,12 @@ _STATS: dict[str, Any] = {
     "degraded": False,
     "stale_lock_reclaims": 0,
     "undelivered_nudges": 0,
+    # v27 Wave 4A guards (LIFE2-07, SILENT-05, SILENT-04, LIFE2-09).
+    "workspace_missing_paused": 0,
+    "paused_pod_scopes": 0,
+    "last_paused_pod": {},
+    "campaign_epoch_advanced": 0,
+    "branch_gc": {},
 }
 
 

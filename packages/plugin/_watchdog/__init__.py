@@ -4,7 +4,9 @@ Each concern the v24 monolithic module owned now lives in exactly one cohesive
 sibling:
 
 * ``state``     - module globals, thresholds/config, locks, budget persistence
-* ``discovery`` - live runtime/activity snapshots, partitioned roots, legacy-root exclusion
+* ``discovery`` - live runtime/activity snapshots, partitioned roots, legacy-root exclusion,
+                  and the per-scope eligibility guards (LIFE2-07 vanished root, SILENT-05
+                  paused pods, SILENT-04 campaign epoch advancement)
 * ``sweep``     - S1-S5 stall heuristics, ``_run_scope`` and ``run_once``
 * ``nudges``    - bounded nudge ladder, human-mute ceiling, escalation routing/text
 * ``retention`` - hourly retention pass and passive WAL checkpoint policy

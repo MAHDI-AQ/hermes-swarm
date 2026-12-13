@@ -372,7 +372,9 @@ def test_status_digest_surfaces_a_pending_human_decision(ux_env):
     digest = ctx.commands["swarm"]["fn"]("status", session_id=sid)
     assert "nothing right now" not in digest, digest
     assert "1 decision" in digest and "drop Python 3.10" in digest, digest
-    assert "Swarm panel" in digest and "answer" in digest.lower(), digest
+    # UX-05: the CLI is a first-class surface — no "open Desktop" dead end.
+    assert "/swarm reply" in digest and "Desktop" not in digest, digest
+    assert "answer" in digest.lower(), digest
     _assert_no_plumbing(digest, "/swarm status with a human escalation")
 
     board = ctx.commands["swarm"]["fn"]("status --verbose", session_id=sid)

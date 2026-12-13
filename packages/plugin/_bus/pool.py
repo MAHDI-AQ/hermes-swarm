@@ -6,6 +6,11 @@ import collections, ctypes, hashlib, json, logging, os, random, re, sqlite3, sub
 from pathlib import Path
 from typing import Any
 
+try:  # POSIX only: Windows has no ``resource`` module (guarded import, never a hard dep).
+    import resource as _resource
+except ImportError:  # pragma: no cover - Windows
+    _resource = None
+
 from ._ref import bus_ref as _b
 
 _log = logging.getLogger("hermes_swarm.bus")
@@ -126,6 +131,9 @@ class _SwarmConnection(sqlite3.Connection):
 
 
 _SQLITE_HAS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
+# `_POOL_MAX_PER_THREAD` is the legacy per-thread bound. The enforced ceiling is now the
+# process-wide `pool_max_conns()` below (SILENT-09); the constant stays for the changelog and
+# any external reader, but no code paths branch on it.
 _POOL, _POOL_MAX_PER_THREAD, _INIT_LOCK, _INIT_ATTEMPTS, _TX_ATTEMPTS = threading.local(), 2, threading.Lock(), 6, 16
 _INITIALIZED: dict[str, tuple[int, ...]] = {}
 _GLOBAL_POOL_LOCK = threading.Lock()
@@ -135,6 +143,33 @@ _TX_CONN_LOCKS_GUARD = threading.Lock()
 _TX_CONN_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
 _TX_RAW_CONN_LOCKS: dict[int, threading.RLock] = {}
 _TX_RAW_CONN_REFS: dict[int, int] = {}
+
+# SILENT-09: the pool is bounded per-thread *and* process-wide.
+# Before this, a thread that touched many partition databases kept only `_POOL_MAX_PER_THREAD`
+# handles and every extra open leaked its file descriptor to the GC (which never runs for a
+# thread that died abruptly), so a long-lived gateway grew FDs with the number of partitions it
+# had ever read. The cap below is the process-wide ceiling; the FD soft cap keeps the pool at
+# ~50% of RLIMIT_NOFILE so it can never eat the process descriptor budget.
+_POOL_MAX_CONNS_DEFAULT = 64
+_POOL_MAX_CONNS_FLOOR = 8
+_POOL_MAX_CONNS_ENV = "SWARM_POOL_MAX_CONNS"
+_POOL_FD_SOFT_RATIO = 2
+
+# Per-connection in-use guard. A pooled handle is owned by exactly one thread's pool (a
+# "hold"); a caller inside `_run_immediate` or a pool-hit validation adds a "busy" mark. A
+# handle is only ever closed when both are zero and no transaction is open on it, so eviction
+# can never yank a connection out from under a live caller.
+_CONN_GUARD_LOCK = threading.Lock()
+_CONN_POOL_REFS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_CONN_BUSY: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+
+# Global LRU ledger (id(conn) -> (db key, weakref)) used to hold the process-wide cap.
+# The per-key WeakSet registry above stays the authoritative "what is pooled" set that
+# `close_all` walks; the ledger may be trimmed without untracking a live handle.
+_GLOBAL_POOL_ORDER: collections.OrderedDict[int, tuple[str, weakref.ref]] = collections.OrderedDict()
+_POOL_EVICTED, _POOL_CLOSED = 0, 0
+
+_SHUTDOWN_LOCK, _SHUTDOWN = threading.Lock(), False
 
 _GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), {}
 
@@ -285,8 +320,11 @@ def invalidate_git_sha_cache(cwd: str = "") -> None:
         if cwd:
             _GIT_SHA_CACHE.pop(cwd, None)
             _GIT_SHA_CACHE.pop(os.path.normcase(os.path.abspath(cwd)), None)
+            _GIT_COMMIT_CACHE.pop(cwd, None)
+            _GIT_COMMIT_CACHE.pop(os.path.normcase(os.path.abspath(cwd)), None)
         else:
             _GIT_SHA_CACHE.clear()
+            _GIT_COMMIT_CACHE.clear()
 
 def compute_git_tree_sha(cwd: str = "") -> str:
     """Canonical repo state hash (HEAD + porcelain + diff HEAD + stat mtime/size); '' if not a git repo."""
@@ -330,6 +368,48 @@ def compute_git_tree_sha(cwd: str = "") -> str:
             _GIT_SHA_CACHE.clear()
         _GIT_SHA_CACHE[key] = (now, index_mtime, digest)
     return digest
+
+
+#: SILENT-06: the 16-hex ``tree_fingerprint`` above is a *dirty-state* digest, not a commit. Forks,
+#: replays and worktree provisioning need the real 40-hex HEAD so a counterfactual branches from
+#: the historical code, not from "whatever HEAD is now". Short TTL: HEAD flips on commit, and the
+#: tree digest already invalidates on index churn.
+_GIT_COMMIT_TTL_S = 1.5
+_GIT_COMMIT_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def compute_git_commit_sha(cwd: str = "") -> str:
+    """Real 40-hex HEAD commit SHA of *cwd* ('' when not a git repo / unborn HEAD).
+
+    Cached for ``_GIT_COMMIT_TTL_S`` seconds so a burst of artifact writes does not shell out per
+    row; ``invalidate_git_sha_cache`` clears it alongside the tree fingerprint.
+    """
+    work = cwd or os.getcwd()
+    key = os.path.normcase(os.path.abspath(work))
+    now = time.monotonic()
+    with _GIT_SHA_LOCK:
+        hit = _GIT_COMMIT_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < _GIT_COMMIT_TTL_S:
+            return hit[1]
+    sha = ""
+    try:
+        res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", work, "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+        if res.returncode == 0:
+            cand = (res.stdout or "").strip().splitlines()
+            first = cand[0].strip().lower() if cand else ""
+            if re.fullmatch(r"[0-9a-f]{40}", first):
+                sha = first
+    except Exception:
+        sha = ""
+    with _GIT_SHA_LOCK:
+        if len(_GIT_COMMIT_CACHE) >= 64:
+            _GIT_COMMIT_CACHE.clear()
+        _GIT_COMMIT_CACHE[key] = (now, sha)
+    return sha
+
 
 def _pool_map() -> collections.OrderedDict[str, sqlite3.Connection]:
     conns = getattr(_POOL, "conns", None)
@@ -408,6 +488,255 @@ def _release_idle_snapshot(conn: sqlite3.Connection) -> None:
         except sqlite3.Error:
             pass
 
+
+def _fd_soft_cap() -> int:
+    """Half of the POSIX ``RLIMIT_NOFILE`` soft limit, floored at 8; 0 when unknowable."""
+    if _resource is None:
+        return 0
+    getrlimit = getattr(_resource, "getrlimit", None)
+    limit_nofile = getattr(_resource, "RLIMIT_NOFILE", None)
+    if getrlimit is None or limit_nofile is None:
+        return 0
+    try:
+        soft = int(getrlimit(limit_nofile)[0])
+    except Exception:
+        return 0
+    if soft <= 0:
+        return 0
+    return max(_POOL_MAX_CONNS_FLOOR, soft // _POOL_FD_SOFT_RATIO)
+
+
+def _configured_pool_cap() -> int:
+    """``SWARM_POOL_MAX_CONNS`` (default 64), floored at 8 so the pool never self-starves."""
+    raw = os.environ.get(_POOL_MAX_CONNS_ENV, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            val = 0
+        if val > 0:
+            return max(_POOL_MAX_CONNS_FLOOR, val)
+    return _POOL_MAX_CONNS_DEFAULT
+
+
+def pool_max_conns() -> int:
+    """Effective process-wide ceiling on pooled connections.
+
+    The configured cap (``SWARM_POOL_MAX_CONNS``, default 64, floor 8) clamped by ~50% of the
+    POSIX FD soft limit. On Windows there is no ``resource`` module, so the configured cap is
+    also the FD soft cap and the pool is bounded by configuration alone.
+    """
+    configured, fd_cap = _configured_pool_cap(), _fd_soft_cap()
+    return configured if fd_cap <= 0 else max(_POOL_MAX_CONNS_FLOOR, min(configured, fd_cap))
+
+
+def _conn_hold(conn: sqlite3.Connection) -> None:
+    """Record that a pool owns `conn` (blocks closing it while any pool still holds it)."""
+    with _CONN_GUARD_LOCK:
+        try:
+            _CONN_POOL_REFS[conn] = int(_CONN_POOL_REFS.get(conn, 0)) + 1
+        except TypeError:
+            pass  # plain sqlite3.Connection: not weakref-able, guard degrades to GC
+
+
+def _conn_unhold(conn: sqlite3.Connection) -> None:
+    with _CONN_GUARD_LOCK:
+        try:
+            refs = int(_CONN_POOL_REFS.get(conn, 0)) - 1
+            if refs > 0:
+                _CONN_POOL_REFS[conn] = refs
+            else:
+                _CONN_POOL_REFS.pop(conn, None)
+        except TypeError:
+            pass
+
+
+def _conn_busy_enter(conn: sqlite3.Connection) -> None:
+    """Mark `conn` as in use right now so an evicting thread never closes it mid-call."""
+    with _CONN_GUARD_LOCK:
+        try:
+            _CONN_BUSY[conn] = int(_CONN_BUSY.get(conn, 0)) + 1
+        except TypeError:
+            pass
+
+
+def _conn_busy_leave(conn: sqlite3.Connection) -> None:
+    with _CONN_GUARD_LOCK:
+        try:
+            busy = int(_CONN_BUSY.get(conn, 0)) - 1
+            if busy > 0:
+                _CONN_BUSY[conn] = busy
+            else:
+                _CONN_BUSY.pop(conn, None)
+        except TypeError:
+            pass
+
+
+def _tx_open_on(conn: sqlite3.Connection) -> bool:
+    """Return True while any thread is inside a ``_run_immediate`` scope on `conn`."""
+    cid = id(conn)
+    with _TX_LOCK:
+        return any(key[0] == cid for key in _TX_DEPTH)
+
+
+def _conn_is_idle(conn: sqlite3.Connection) -> bool:
+    """True when no pool holds `conn`, no caller is inside it and no transaction is open."""
+    with _CONN_GUARD_LOCK:
+        try:
+            if int(_CONN_POOL_REFS.get(conn, 0)) or int(_CONN_BUSY.get(conn, 0)):
+                return False
+        except TypeError:
+            return False
+    return not _tx_open_on(conn)
+
+
+def _forget_tx_conn_lock(conn: sqlite3.Connection) -> None:
+    """Unregister the transaction lock bookkeeping for a connection about to be closed."""
+    with _TX_CONN_LOCKS_GUARD:
+        try:
+            _TX_CONN_LOCKS.pop(conn, None)
+        except TypeError:
+            pass
+        cid = id(conn)
+        if not _TX_RAW_CONN_REFS.get(cid):
+            _TX_RAW_CONN_LOCKS.pop(cid, None)
+            _TX_RAW_CONN_REFS.pop(cid, None)
+
+
+def _prune_global_order_locked() -> None:
+    for oid in [oid for oid, (_key, ref) in _GLOBAL_POOL_ORDER.items() if ref() is None]:
+        _GLOBAL_POOL_ORDER.pop(oid, None)
+
+
+def _registry_add(key: str, conn: sqlite3.Connection) -> None:
+    """Track `conn` as a live pooled handle and refresh its global LRU position."""
+    with _GLOBAL_POOL_LOCK:
+        reg = _GLOBAL_POOL_REGISTRY.get(key)
+        if reg is None:
+            reg = _GLOBAL_POOL_REGISTRY[key] = weakref.WeakSet()
+        reg.add(conn)
+        oid = id(conn)
+        _GLOBAL_POOL_ORDER.pop(oid, None)
+        _GLOBAL_POOL_ORDER[oid] = (key, weakref.ref(conn))
+
+
+def _registry_drop(key: str, conn: sqlite3.Connection) -> None:
+    with _GLOBAL_POOL_LOCK:
+        reg = _GLOBAL_POOL_REGISTRY.get(key)
+        if reg is not None:
+            try:
+                reg.discard(conn)
+            except TypeError:
+                pass
+            if not reg:
+                _GLOBAL_POOL_REGISTRY.pop(key, None)
+        entry = _GLOBAL_POOL_ORDER.get(id(conn))
+        if entry is None or entry[1]() is conn:
+            _GLOBAL_POOL_ORDER.pop(id(conn), None)
+
+
+def _global_open_count() -> int:
+    """Live pooled handles across every thread (weakrefs pruned as it goes)."""
+    total = 0
+    with _GLOBAL_POOL_LOCK:
+        for key in list(_GLOBAL_POOL_REGISTRY):
+            reg = _GLOBAL_POOL_REGISTRY.get(key)
+            if reg is None:
+                continue
+            live = [c for c in list(reg) if c is not None]
+            if live:
+                total += len(live)
+            else:
+                _GLOBAL_POOL_REGISTRY.pop(key, None)
+    return total
+
+
+def _dispose_pooled_conn(conn: sqlite3.Connection, key: str | None = None, *, force: bool = False) -> bool:
+    """Close an unpooled handle when it is idle; otherwise leave it to its last holder's GC."""
+    global _POOL_CLOSED
+    if not force and not _conn_is_idle(conn):
+        return False
+    if key:
+        _registry_drop(key, conn)
+    _forget_tx_conn_lock(conn)
+    try:
+        conn.close()
+    except Exception:
+        return False
+    # Marked so a pool that still maps this handle (its owner is another thread) stops
+    # counting it as an open descriptor before that thread's next connect() rebuilds it.
+    try:
+        setattr(conn, "_hsw_disposed", True)
+    except Exception:
+        pass
+    with _GLOBAL_POOL_LOCK:
+        _POOL_CLOSED += 1
+    return True
+
+
+def _unpool_conn(pool: collections.OrderedDict, key: str, *, force: bool = False, evicted: bool = False) -> bool:
+    """Drop one entry from a thread's pool, release its guard, and close it when idle."""
+    global _POOL_EVICTED
+    conn = pool.pop(key, None)
+    if conn is None:
+        return False
+    _conn_unhold(conn)
+    if evicted:
+        with _GLOBAL_POOL_LOCK:
+            _POOL_EVICTED += 1
+    _dispose_pooled_conn(conn, key, force=force)
+    return True
+
+
+def _enforce_pool_cap(pool: collections.OrderedDict) -> None:
+    """Hold the caller's pool and the process-wide ledger inside ``pool_max_conns()``.
+
+    Local overflow is closed: this thread owns the handle and is not inside a transaction on
+    it, so the guard proves it unused. Foreign overflow is only dropped from the LRU ledger --
+    another thread's handle is never closed from here; it falls to that thread's own cap or to
+    ``close_all()``.
+    """
+    cap = pool_max_conns()
+    while len(pool) > cap:
+        _unpool_conn(pool, next(iter(pool)), evicted=True)
+    with _GLOBAL_POOL_LOCK:
+        _prune_global_order_locked()
+        if len(_GLOBAL_POOL_ORDER) <= cap:
+            return
+        entries = list(_GLOBAL_POOL_ORDER.items())
+    for oid, (okey, oref) in entries:
+        with _GLOBAL_POOL_LOCK:
+            if len(_GLOBAL_POOL_ORDER) <= cap:
+                return
+            conn = oref()
+            if conn is None:
+                _GLOBAL_POOL_ORDER.pop(oid, None)
+                continue
+            if pool.get(okey) is conn:
+                continue  # ours: bounded by the local loop above
+            _GLOBAL_POOL_ORDER.pop(oid, None)
+
+
+def _rearm_pool_after_shutdown() -> None:
+    """Clear the post-shutdown flag and forget the dead generation's local pool entries.
+
+    ``close_all`` already closed every handle it knew about, so this only drops references
+    (and their guard entries); nothing is closed or double-counted here.
+    """
+    global _SHUTDOWN
+    with _SHUTDOWN_LOCK:
+        if not _SHUTDOWN:
+            return
+        _SHUTDOWN = False
+    pool = _pool_map()
+    for key in list(pool.keys()):
+        conn = pool.pop(key, None)
+        if conn is None:
+            continue
+        _conn_unhold(conn)
+        _registry_drop(key, conn)
+
+
 def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = False, pooled: bool = True) -> sqlite3.Connection:
     """Open or return thread-local pooled SQLite connection (bypasses :memory:, read_only, or pooled=False)."""
     target = os.fspath(path) if path is not None else db_path()
@@ -424,25 +753,38 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
         _tag_conn_key(conn, f"mem:{id(conn)}")
         return conn
     key, pool = _pool_key(target), _pool_map()
+    if pooled and _SHUTDOWN:
+        # close_all()/shutdown() ran: never hand out a handle from the dead generation.
+        _rearm_pool_after_shutdown()
     if pooled and (cached := pool.get(key)) is not None:
         cached_sig = _INITIALIZED.get(key)
         try:
             cur_sig = _db_schema_sig(cached, target) if not is_uri else None
         except Exception:
             cur_sig = (-1,)
+        usable = False
         if cur_sig is None or cached_sig == cur_sig:
+            _conn_busy_enter(cached)
             try:
                 _release_idle_snapshot(cached)
                 cached.execute("PRAGMA busy_timeout=15000")
                 cached.execute("SELECT 1 FROM scopes LIMIT 1").fetchone()
-                pool.move_to_end(key)
-                _tag_conn_key(cached, key)
-                return cached
+                usable = True
             except (sqlite3.ProgrammingError, sqlite3.OperationalError):
-                pass
+                usable = False
+            finally:
+                _conn_busy_leave(cached)
+        if usable:
+            pool.move_to_end(key)
+            _tag_conn_key(cached, key)
+            _registry_add(key, cached)
+            return cached
+        # Stale or broken handle: drop the pool entry and rebuild. Never close() here -- the
+        # caller may still be holding it and only the schema signature check disagreed, so the
+        # reference is dropped and its last holder (or GC) finishes the handle.
         pool.pop(key, None)
-        # Do not close the evicted connection: another caller may still hold it.
-        # Dropping the pool reference is enough; GC closes it when the last user releases it.
+        _conn_unhold(cached)
+        _registry_drop(key, cached)
     if not is_uri:
         Path(target).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target, check_same_thread=False, timeout=15.0, uri=is_uri, factory=_SwarmConnection)
@@ -463,17 +805,11 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
         conn.close()
         raise
     if pooled:
+        _conn_hold(conn)
         pool[key] = conn
         pool.move_to_end(key)
-        with _GLOBAL_POOL_LOCK:
-            reg = _GLOBAL_POOL_REGISTRY.setdefault(key, weakref.WeakSet())
-            reg.add(conn)
-        while len(pool) > _POOL_MAX_PER_THREAD:
-            _evk, evict_conn = pool.popitem(last=False)
-            try:
-                evict_conn.close()
-            except Exception:
-                pass
+        _registry_add(key, conn)
+        _enforce_pool_cap(pool)
     return conn
 
 def close_pooled(path: str | os.PathLike[str] | None = None, *, exclude: Any = None) -> None:
@@ -481,14 +817,9 @@ def close_pooled(path: str | os.PathLike[str] | None = None, *, exclude: Any = N
     pool = _pool_map()
     keys = list(pool.keys()) if path is None else [_pool_key(path)]
     for key in keys:
-        conn = pool.get(key)
-        if conn is None or conn is exclude:
+        if exclude is not None and pool.get(key) is exclude:
             continue
-        pool.pop(key, None)
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _unpool_conn(pool, key, force=True)
 
 
 def _close_pooled_everywhere(
@@ -497,34 +828,78 @@ def _close_pooled_everywhere(
     exclude: Any = None,
     include_current_thread: bool = False,
 ) -> None:
-    """Close pooled connections across threads for path, leaving the caller's thread and one active conn alone."""
-    current_ids = {id(c) for c in _pool_map().values()}
-    if include_current_thread:
+    """Close pooled connections for path (or all), from any thread.
+
+    Handles reachable only through another thread's pool are closed too: that thread's next
+    ``connect()`` fails validation and rebuilds, which is how partition purge/vacuum frees a
+    file on Windows. The pool lists are snapshotted under the lock and closed after releasing
+    it, so a slow ``sqlite3.close()`` can never hold up another thread's ``connect()``.
+    """
+    pool = _pool_map()
+    current_ids = {id(c) for c in pool.values()}
+    # A per-path close always reaches this thread's pooled handle: purge/vacuum callers need
+    # the file's descriptor gone before they delete or compact it.
+    if include_current_thread or path is not None:
         close_pooled(path, exclude=exclude)
     with _GLOBAL_POOL_LOCK:
         if path is None:
-            targets = list(_GLOBAL_POOL_REGISTRY.items())
+            targets = [(k, list(ws)) for k, ws in _GLOBAL_POOL_REGISTRY.items() if ws]
             _GLOBAL_POOL_REGISTRY.clear()
+            _GLOBAL_POOL_ORDER.clear()
         else:
             key = _pool_key(path)
             ws = _GLOBAL_POOL_REGISTRY.pop(key, None)
-            targets = [(key, ws)] if ws is not None else []
-    for _k, ws in targets:
-        if ws is None:
-            continue
-        for c in list(ws):
-            if c is exclude or id(c) in current_ids:
+            conns = list(ws) if ws else []
+            targets = [(key, conns)] if conns else []
+            for conn in conns:
+                entry = _GLOBAL_POOL_ORDER.get(id(conn))
+                if entry is not None and entry[1]() is conn:
+                    _GLOBAL_POOL_ORDER.pop(id(conn), None)
+    for key, conns in targets:
+        for conn in conns:
+            if conn is exclude or id(conn) in current_ids:
                 continue
-            try:
-                c.close()
-            except Exception:
-                pass
+            _dispose_pooled_conn(conn, key, force=True)
 
 
 def close_all() -> None:
-    """Close all pooled DB connections across threads and the pooled session_lineage writer."""
+    """Close every pooled connection from any thread, plus the pooled session_lineage writer.
+
+    Safe from a thread that never opened a handle, safe to call twice, and it never closes a
+    handle while holding the pool lock. Sets the shutdown flag so a ``connect()`` racing with
+    or following shutdown opens a fresh generation instead of returning a closed handle.
+    """
+    global _SHUTDOWN
+    with _SHUTDOWN_LOCK:
+        _SHUTDOWN = True
     _close_pooled_everywhere(None, include_current_thread=True)
-    _b.close_lineage_writer()
+    try:
+        _b.close_lineage_writer()
+    except Exception:
+        pass
+
+
+def _pool_open_local() -> int:
+    """Pooled handles this thread still holds that no shutdown has closed behind its back."""
+    return sum(1 for conn in _pool_map().values() if not getattr(conn, "_hsw_disposed", False))
+
+
+def pool_stats() -> dict[str, Any]:
+    """Pool health: open handles, caps, and the eviction/close counters."""
+    cap = pool_max_conns()
+    fd_cap = _fd_soft_cap()
+    with _GLOBAL_POOL_LOCK:
+        evicted, closed, shutdown_flag = _POOL_EVICTED, _POOL_CLOSED, _SHUTDOWN
+    return {
+        "open": _pool_open_local(),
+        "open_global": _global_open_count(),
+        "max": cap,
+        "configured_max": _configured_pool_cap(),
+        "fd_soft_cap": fd_cap if fd_cap > 0 else cap,
+        "evicted": evicted,
+        "closed": closed,
+        "shutdown": bool(shutdown_flag),
+    }
 
 
 shutdown = close_all
@@ -593,7 +968,11 @@ def _run_immediate(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMP
     # pick a random winner. The lock is re-entrant, so nested cross-connection writes to the
     # same file from the same thread still work; different database files never share a lock.
     with _admit_lock(_conn_db_key(conn)):
-        return _run_immediate_locked(conn, fn, attempts)
+        _conn_busy_enter(conn)
+        try:
+            return _run_immediate_locked(conn, fn, attempts)
+        finally:
+            _conn_busy_leave(conn)
 
 
 def _run_immediate_locked(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMPTS) -> Any:

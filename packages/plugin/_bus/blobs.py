@@ -545,6 +545,15 @@ def _worktree_is_confined(wt_path: Path, bus_root: Path) -> bool:
         return False
 
 
+def _abs_worktree_path(bus_root: Path, stored: Any) -> Path:
+    """Resolve a stored worktree path that may be bus-relative (LIFE2-10) to an absolute one."""
+    raw = str(stored or "").strip()
+    if not raw:
+        return Path("")
+    p = Path(raw)
+    return p if p.is_absolute() else Path(bus_root) / p
+
+
 def _branch_merged(repo: str, branch: str, base: str) -> bool:
     """True only when git positively reports ``branch`` merged into ``base``/HEAD."""
     if not (repo and branch):
@@ -598,11 +607,12 @@ def _prune_partition_worktrees(
     removed = 0
     kept = 0
     cleaned_ids: list[int] = []
+    scope_of: dict[int, str] = {}
     for r in rows:
         wt_path = str(r["wt_path"] or "").strip()
         if not wt_path:
             continue
-        path = Path(wt_path)
+        path = _abs_worktree_path(bus_root, wt_path)
         if not _worktree_is_confined(path, bus_root):
             kept += 1
             continue
@@ -628,24 +638,51 @@ def _prune_partition_worktrees(
             continue
         removed += 1
         cleaned_ids.append(int(r["id"] or 0))
+        scope_of[int(r["id"] or 0)] = str(r["scope_id"] or "")
     if cleaned_ids:
         # Record the removal so a later fsck does not mistake an intentional tier-1 prune for damage.
+        # SILENT-02: route through the shared lifecycle helper so the row write and its event agree.
+        mark = getattr(_b, "worktree_mark_cleaned", None)
         rw: sqlite3.Connection | None = None
-        try:
-            rw = sqlite3.connect(str(part_db), timeout=5.0)
-            rw.executemany(
-                "UPDATE worktrees SET status='cleaned', cleaned_ts=COALESCE(cleaned_ts, ?) WHERE id=?",
-                [(time.time(), wid) for wid in cleaned_ids if wid > 0],
-            )
-            rw.commit()
-        except sqlite3.Error:
-            pass
-        finally:
-            if rw is not None:
-                try:
-                    rw.close()
-                except Exception:
-                    pass
+        done: set[int] = set()
+        if callable(mark):
+            try:
+                rw = sqlite3.connect(str(part_db), timeout=5.0)
+                rw.row_factory = sqlite3.Row
+                for wid in cleaned_ids:
+                    if wid > 0:
+                        try:
+                            mark(rw, str(scope_of.get(wid) or ""), wt_id=wid, bus_root=str(bus_root))
+                            done.add(wid)
+                        except Exception:
+                            continue
+                rw.commit()
+            except sqlite3.Error:
+                pass
+            finally:
+                if rw is not None:
+                    try:
+                        rw.close()
+                    except Exception:
+                        pass
+        leftover = [wid for wid in cleaned_ids if wid > 0 and wid not in done]
+        if leftover:
+            rw = None
+            try:
+                rw = sqlite3.connect(str(part_db), timeout=5.0)
+                rw.executemany(
+                    "UPDATE worktrees SET status='cleaned', cleaned_ts=COALESCE(cleaned_ts, ?) WHERE id=?",
+                    [(time.time(), wid) for wid in leftover],
+                )
+                rw.commit()
+            except sqlite3.Error:
+                pass
+            finally:
+                if rw is not None:
+                    try:
+                        rw.close()
+                    except Exception:
+                        pass
     return removed, kept
 
 
@@ -926,7 +963,7 @@ def rematerialize_worktree(
     wt_path = str(row["wt_path"] or "").strip()
     if not wt_path:
         return {"ok": False, "rematerialized": False, "error": "worktree row has no path"}
-    path = Path(wt_path)
+    path = _abs_worktree_path(base_dir, wt_path)
     if not _worktree_is_confined(path, base_dir):
         return {"ok": False, "rematerialized": False, "error": "worktree path is outside <bus_root>/wt"}
     if path.exists():
@@ -957,6 +994,21 @@ def rematerialize_worktree(
     if proc.returncode != 0:
         stderr = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:240]
         return {"ok": False, "rematerialized": False, "error": stderr or "git worktree add failed"}
+    # SILENT-02: a re-materialized checkout is live again, so the row must stop claiming "missing".
+    reg = getattr(_b, "worktree_register", None)
+    if callable(reg):
+        try:
+            reg(
+                conn,
+                str(row["scope_id"]),
+                str(path),
+                branch_name=str(row["branch_name"] or ""),
+                base_sha=str(row["base_sha"] or ""),
+                bus_root=str(base_dir),
+                status="active",
+            )
+        except Exception:
+            pass
     return {"ok": True, "rematerialized": True, "wt_path": str(path), "ref": ref}
 
 
@@ -1034,6 +1086,7 @@ def retention_pass(
     worktrees_kept = 0
     vacuumed = 0
     kept_alive = 0
+    kept_no_host = 0
     pinned_kept = 0
     tombstoned = 0
     host_store = "absent"
@@ -1104,10 +1157,15 @@ def retention_pass(
                     partitions_deleted += 1
                     tombstoned += 1
                 continue
-            # Host store absent/unreadable: keep the pre-v9 age rule so an isolated profile or a
-            # machine without a state.db still reclaims space (nothing to prove a session exists).
-            if _purge_partition(part_dir, part_db, base_db, roots, conn):
-                partitions_deleted += 1
+            # Host store absent/unreadable: keep the partition (LIFE2-05). A relocated
+            # ``HERMES_HOME``, an isolated profile or a copied bus can make ``state.db``
+            # unresolvable while the parent chat is still alive; age alone is not evidence that
+            # the session is gone, and deleting the capsule would destroy live prompt data. Only
+            # the non-destructive blob prune still runs.
+            kept_no_host += 1
+            blobs_deleted += _prune_partition_blobs(part_db, part_dir, cutoff)
+            if time.monotonic() < deadline and _vacuum_db(part_db):
+                vacuumed += 1
 
     # 2. Prune closed-scope events & claim_history older than cutoff in the live/central DB (NEVER touch audit_chain!)
     ref_shas: set[str] = set()
@@ -1191,6 +1249,7 @@ def retention_pass(
         "worktrees_kept": worktrees_kept,
         "vacuumed": vacuumed,
         "kept_alive": kept_alive,
+        "kept_no_host_store": kept_no_host,
         "pinned_kept": pinned_kept,
         "tombstoned": tombstoned,
         "host_store": host_store,

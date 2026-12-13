@@ -617,13 +617,46 @@ const reconcileStateData = (prev, next) => {
   return out
 }
 
-const mergeStatePatch = (prev, patch) => {
+/** Board sequence a payload announces (`0` when it carries none). */
+const stateBoardSeq = data => Number((data && (data.board_head_seq ?? data.head_seq)) || 0) || 0
+
+/** Numeric revision when `rev` is numeric (`'12'`, `'r12'`), else null for opaque revision strings. */
+const numericStateRev = rev => {
+  const s = String(rev === undefined || rev === null ? '' : rev).trim().replace(/^r/i, '')
+  return /^\d+$/.test(s) ? Number(s) : null
+}
+
+/**
+ * OBS-02 — patch ordering. WS patches, SSE refetches and the HTTP refetch can interleave, so an
+ * older `board_head_seq`/`rev` arriving after a newer one used to REWIND the cockpit (a stale
+ * roster, a lost board message, an outdated `needs_you`). A patch is only applied when it is at
+ * least as new as what we hold:
+ *   - `board_head_seq` (or legacy `head_seq`) is the primary ordering key;
+ *   - numeric `rev` breaks ties when the patch carries no sequence;
+ *   - a patch announcing nothing (a slice-only patch) is always applied.
+ */
+export const compareStatePatchOrder = (prev, patch) => {
+  if (!prev || typeof prev !== 'object' || !patch || typeof patch !== 'object' || !patch.data) return 'apply'
+  const prevSeq = stateBoardSeq(prev)
+  const patchSeq = stateBoardSeq(patch.data) || Number(patch.board_head_seq ?? patch.head_seq ?? 0) || 0
+  if (patchSeq > 0 && prevSeq > 0 && patchSeq < prevSeq) return 'stale'
+  if (patchSeq > 0) return 'apply'
+  const prevRev = numericStateRev(patch.prev_rev ?? prev.rev)
+  const nextRev = numericStateRev(patch.rev)
+  if (prevRev !== null && nextRev !== null && nextRev < prevRev) return 'stale'
+  return 'apply'
+}
+
+export const mergeStatePatch = (prev, patch) => {
   if (!prev || typeof prev !== 'object' || !prev.ok || !patch || !patch.data) return null
   if (patch.data.plugin_version) setLivePluginVersion(patch.data.plugin_version)
   const prevRoot = getRootSwarmId(prev)
   const patchRoot = getRootSwarmId(patch.data)
   if (prevRoot && patchRoot && prevRoot !== patchRoot) return null
   if (Boolean((prev.status || {}).closed) && patch.data.status && patch.data.status.closed === false) return null
+  // An out-of-order patch is dropped without refetching: the newer state is already on screen and a
+  // refetch would race the same stale snapshot straight back in.
+  if (compareStatePatchOrder(prev, patch) === 'stale') return prev
   const merged = {
     ...prev,
     ...(patch.data || {}),
@@ -631,6 +664,8 @@ const mergeStatePatch = (prev, patch) => {
     live_rev: patch.live_rev ?? prev.live_rev,
     slice_revs: patch.slice_revs || prev.slice_revs
   }
+  const mergedSeq = Math.max(stateBoardSeq(prev), stateBoardSeq(patch.data), Number(patch.board_head_seq ?? patch.head_seq ?? 0) || 0)
+  if (mergedSeq > 0) merged.board_head_seq = mergedSeq
   if (Array.isArray(merged.members) && Array.isArray(prev.members) && merged.members !== prev.members) {
     merged.members = reuseArrayItems(prev.members, merged.members, m => String(m.session || m.name || ''))
   }

@@ -631,6 +631,310 @@ def _p3_finalize_verified_close(
     }
 
 
+# ---------------------------------------------------------------------------
+# SILENT-04: autonomous multi-round campaigns
+#
+# ``hive_scope(action="campaign_next_epoch")`` lives in the tool layer, but the work it does
+# is three bus primitives: ``epoch_close`` -> ``check_epoch_breakers`` -> (pause | ``epoch_start``).
+# The outer loop calls those primitives directly, so a converged round rolls over into the next
+# one without an operator turn or a coordinator prompt. Every helper here is defensive: the
+# runner hook must never raise, and a scope with no campaign must behave exactly as before.
+# ---------------------------------------------------------------------------
+
+#: Event-ledger type recording what the loop did to a campaign round.
+CAMPAIGN_ROUND_EVENT = "campaign_round_advanced"
+
+
+def _campaign_epoch_row(conn: Any, campaign_id: str, epoch_num: int) -> dict | None:
+    """Return the ``epochs`` row for *epoch_num*, or ``None`` when it never materialised."""
+    if not campaign_id or int(epoch_num or 0) <= 0:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT * FROM epochs WHERE campaign_id = ? AND epoch_num = ? LIMIT 1",
+            (str(campaign_id), int(epoch_num)),
+        ).fetchone()
+    except Exception:
+        return None
+    return dict(row) if row is not None else None
+
+
+#: A same-tick tie is only trusted for a step the current round can own (SILENT-04). ``time.time()``
+#: can return the *same* value for tens of milliseconds (measured on this host: 2000 consecutive
+#: reads were identical), so a lane submitted right after ``epoch_start`` ties with the epoch and a
+#: strict ``ended_ts > started_ts`` test made the round fence flake. The tie is resolved by step
+#: creation order instead of by clock: a step counts only if its id is newer than the last step any
+#: round already consumed, which a *duplicate* hook call for the previous round's step never is.
+_ROUND_TIE_SLACK_S = 0.1
+_ROUND_ACCOUNTED_KV = "campaign_round_last_step"
+
+
+def _campaign_round_accounted_step(conn: Any, scope_id: str) -> int:
+    """Highest ``step_id`` a previous round already advanced on (0 when nothing was recorded)."""
+    try:
+        return int(_bus.runtime_kv_get(conn, scope_id, _ROUND_ACCOUNTED_KV, default=0) or 0)
+    except Exception:
+        return 0
+
+
+def _campaign_round_mark_accounted(conn: Any, scope_id: str, steps: list[dict]) -> None:
+    """Record the newest step this round consumed, so its duplicate hook calls stay no-ops."""
+    ids = []
+    for step in steps or []:
+        try:
+            ids.append(int(step.get("step_id") or 0))
+        except (TypeError, ValueError):
+            continue
+    top = max([i for i in ids if i > 0] or [0])
+    if top <= 0 or not str(scope_id or "").strip():
+        return
+    with contextlib.suppress(Exception):
+        _bus.runtime_kv_set(conn, scope_id, _ROUND_ACCOUNTED_KV, top)
+
+
+def _campaign_round_has_new_work(conn: Any, campaign_id: str, epoch_num: int, steps: list[dict], scope_id: str = "") -> bool:
+    """True when this round's steps finished *after* the open epoch started.
+
+    This is the loop's own idempotency fence: ``on_step_completed`` is reached more than once
+    for the same terminal step (``subagent_stop`` and ``hive_submit`` both land here), so a
+    round may be closed and advanced exactly once. An epoch that is already closed, or one
+    whose steps all ended before it started, has been accounted for already.
+    """
+    row = _campaign_epoch_row(conn, campaign_id, epoch_num)
+    if row is None:
+        return True  # epoch 0 -> ``epoch_start`` still has to open round 1
+    if str(row.get("state") or "active").strip().lower() != "active":
+        return False
+    started = float(row.get("started_ts") or 0.0)
+    if started <= 0.0:
+        return True
+    accounted = _campaign_round_accounted_step(conn, str(scope_id or row.get("scope_id") or ""))
+    for step in steps or []:
+        try:
+            ended = float(step.get("ended_ts") or 0.0)
+            step_id = int(step.get("step_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ended > started:
+            return True
+        # Same clock tick as the epoch start: only a step this round can own counts.
+        if step_id > accounted and (ended + _ROUND_TIE_SLACK_S) >= started:
+            return True
+    return False
+
+
+def _campaign_round_gap(conn: Any, scope_id: str, steps: list[dict]) -> str:
+    """Convergence probe: ``""`` when the round converged, else the reason it has not."""
+    for step in steps or []:
+        label = str(step.get("lane_key") or step.get("name") or step.get("step_id") or "")
+        if _has_open_escalation(step):
+            return f"open escalation on {label}"
+        state = str(step.get("status") or "").strip().lower()
+        if state not in ("done", "skipped"):
+            return f"{label} is {state or 'unknown'}"
+        if state == "skipped" or is_coordinator_role(str(step.get("role_profile") or "")):
+            continue
+        gate = getattr(_bus, "gate_eval", None)
+        if not callable(gate):
+            continue
+        try:
+            checked = gate(conn, scope_id, int(step.get("step_id") or 0)) or {}
+        except Exception as exc:
+            logger.debug("campaign gate_eval skipped for step %s: %s", step.get("step_id"), exc)
+            continue
+        if not checked.get("ok"):
+            return f"{label} unverified"
+    return ""
+
+
+def _campaign_round_digest(
+    conn: Any,
+    camp: dict,
+    *,
+    epoch_num: int,
+    next_epoch: int,
+    headline: str,
+    reason: str = "",
+    scope_digest: str = "",
+) -> str:
+    """Compose the ``morning_digest`` an operator reads after an autonomous round."""
+    cid = str(camp.get("campaign_id") or "")
+    goal = _clip(str(camp.get("goal") or ""), 300)
+    max_ep = int(camp.get("max_epochs") or 0)
+    cap_label = "unlimited" if max_ep <= 0 else str(max_ep)
+    total_cost = float(camp.get("total_cost_usd") or 0.0)
+    max_cost = float(camp.get("max_cost_usd") or 0.0)
+    cost_budget = f"${max_cost:.2f}" if max_cost > 0 else "uncapped"
+    lines = [
+        f"# Campaign round {max(1, int(epoch_num or 0))} — {goal or cid}",
+        f"- **Campaign:** `{cid}` | **Mode:** `{camp.get('mode') or 'bounded'}` | "
+        f"**Epochs:** {max(0, int(epoch_num or 0))} / {cap_label}",
+        f"- **Cost:** ${total_cost:.2f} / {cost_budget}",
+        f"- **Outcome:** {headline}" + (f" — {_clip(str(reason), 400)}" if reason else ""),
+    ]
+    if int(next_epoch or 0) > int(epoch_num or 0):
+        lines.append(f"- **Next round:** epoch {int(next_epoch)} started automatically by the outer loop.")
+    bl_fn = getattr(_bus, "backlog_list", None)
+    if callable(bl_fn):
+        pending: list[dict] = []
+        with contextlib.suppress(Exception):
+            pending = [b for b in (bl_fn(conn, cid, status="pending", limit=6) or []) if isinstance(b, dict)]
+        titles = [str(b.get("title") or "")[:120] for b in pending if b.get("title")]
+        if titles:
+            lines.append("- **Backlog:** " + "; ".join(titles))
+    if scope_digest:
+        lines.extend(["", "## Round digest", _clip(str(scope_digest), 2000)])
+    return _clip("\n".join(lines), 4000)
+
+
+def _campaign_round_complete(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    steps: list[dict],
+    *,
+    scope_digest: str = "",
+) -> dict | None:
+    """SILENT-04: advance an ACTIVE campaign one round once this round converged.
+
+    Mirrors ``hive_scope(action="campaign_next_epoch")``: close the round's epoch, evaluate the
+    deterministic circuit breakers (plus the cost and epoch caps), then either stop the campaign
+    with a stored ``morning_digest`` or open the next epoch and store the digest.
+
+    Returns ``None`` for a scope with no active campaign, which is every single-round scope -
+    those keep the pre-SILENT-04 code path byte for byte.
+    """
+    scope_id = str(scope.get("scope_id") or "")
+    camp_for = getattr(_bus, "campaign_for_scope", None)
+    if not scope_id or not callable(camp_for):
+        return None
+    camp = camp_for(conn, scope_id) or {}
+    if not isinstance(camp, dict) or not camp:
+        return None
+    if str(camp.get("state") or "").strip().lower() != "active":
+        return None
+    cid = str(camp.get("campaign_id") or "").strip()
+    if not cid:
+        return None
+    owner_scope = str(camp.get("scope_id") or "").strip()
+    if owner_scope and owner_scope != scope_id:
+        # The campaign belongs to another scope in this tree; that scope's own round closes it.
+        return None
+    cur_ep = int(camp.get("current_epoch") or 0)
+    if not _campaign_round_has_new_work(conn, cid, cur_ep, steps, scope_id):
+        return {"ok": True, "action": "campaign_round_already_advanced", "campaign_id": cid, "epoch": cur_ep}
+    gap = _campaign_round_gap(conn, scope_id, steps)
+    if gap:
+        # Not converged (open escalation / unverified lane): the campaign keeps its state and the
+        # normal retry/verify flow owns the round. Nothing is written.
+        return {"ok": True, "action": "campaign_round_waiting", "campaign_id": cid, "epoch": cur_ep, "reason": gap}
+
+    if not scope_digest:
+        with contextlib.suppress(Exception):
+            scope_digest = _compile_scope_digest(conn, scope, steps)
+
+    ep_close = getattr(_bus, "epoch_close", None)
+    if callable(ep_close):
+        with contextlib.suppress(Exception):
+            ep_close(
+                conn, cid, cur_ep,
+                state="passed", outcome="round_complete", summary=_clip(str(scope_digest or "Round completed."), 2000),
+            )
+
+    closed = getattr(_bus, "campaign_get", None)
+    fresh = closed(conn, cid) if callable(closed) else None
+    camp_now = fresh if isinstance(fresh, dict) and fresh else camp
+    total_cost = float(camp_now.get("total_cost_usd") or 0.0)
+    max_cost = float(camp_now.get("max_cost_usd") or 0.0)
+    max_ep = int(camp_now.get("max_epochs") or 0)
+
+    breakers: list[str] = []
+    brk: dict = {}
+    brk_fn = getattr(_bus, "check_epoch_breakers", None)
+    if callable(brk_fn):
+        with contextlib.suppress(Exception):
+            brk = brk_fn(conn, cid) or {}
+    with contextlib.suppress(Exception):
+        breakers.extend(str(x) for x in (brk.get("breakers") or []) if str(x))
+    cap_state = ""
+    if max_cost > 0 and total_cost >= max_cost:
+        breakers.append("cost_cap")
+        cap_state = "paused"
+    if max_ep > 0 and cur_ep >= max_ep:
+        breakers.append("epoch_cap")
+        cap_state = cap_state or "completed"
+    breakers = list(dict.fromkeys(breakers))
+    next_ep = cur_ep + 1
+    upd = getattr(_bus, "campaign_update", None)
+
+    if breakers:
+        state = cap_state or str((brk or {}).get("recommended_state") or "").strip().lower()
+        if state not in ("paused", "completed", "converged", "cancelled"):
+            state = "paused"
+        reason = ", ".join(breakers)
+        digest = _campaign_round_digest(
+            conn, camp_now,
+            epoch_num=cur_ep, next_epoch=cur_ep,
+            headline=f"round converged; campaign {state} ({reason})",
+            reason=reason, scope_digest=scope_digest,
+        )
+        if callable(upd):
+            with contextlib.suppress(Exception):
+                upd(conn, cid, state=state, morning_digest=digest)
+        _campaign_round_mark_accounted(conn, scope_id, steps)
+        _notify_parent(ctx, scope, digest)
+        signal_board_event()
+        return {
+            "ok": True,
+            "action": "campaign_round_stopped",
+            "campaign_id": cid,
+            "epoch": cur_ep,
+            "state": state,
+            "breakers": breakers,
+            "digest": digest,
+        }
+
+    digest = _campaign_round_digest(
+        conn, camp_now,
+        epoch_num=cur_ep, next_epoch=next_ep,
+        headline="round converged; advancing to the next epoch",
+        scope_digest=scope_digest,
+    )
+    ep_start = getattr(_bus, "epoch_start", None)
+    started: dict = {}
+    if callable(ep_start):
+        with contextlib.suppress(Exception):
+            started = ep_start(
+                conn, cid,
+                scope_id=scope_id,
+                coordinator_session=str(scope.get("owner_session") or ""),
+            ) or {}
+    if callable(upd):
+        with contextlib.suppress(Exception):
+            upd(conn, cid, morning_digest=digest)
+    _campaign_round_mark_accounted(conn, scope_id, steps)
+    next_ep = int((started or {}).get("epoch_num") or next_ep)
+    ev_add = getattr(_bus, "event_append", None)
+    if callable(ev_add):
+        with contextlib.suppress(Exception):
+            ev_add(
+                conn, scope_id, CAMPAIGN_ROUND_EVENT,
+                epoch_num=cur_ep, actor="outer_loop",
+                payload={"campaign_id": cid, "closed_epoch": cur_ep, "next_epoch": next_ep},
+            )
+    _notify_parent(ctx, scope, digest)
+    signal_board_event()
+    return {
+        "ok": True,
+        "action": "campaign_round_advanced",
+        "campaign_id": cid,
+        "epoch": cur_ep,
+        "next_epoch": next_ep,
+        "state": "active",
+        "digest": digest,
+    }
+
+
 def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     """Deterministic Python outer loop driven by subagent_stop / hive_submit."""
     scope = _bus.scope_get(conn, scope_id)
@@ -1229,6 +1533,13 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     "spawn": spawn_res,
                 }
 
+        # SILENT-04: the round converged. An active campaign for this scope rolls over into its
+        # next epoch here (or stops with a stored morning digest when a cap/breaker says so),
+        # before the digest is claimed, so a duplicate hook call cannot drop the round.
+        campaign_res: dict | None = None
+        with contextlib.suppress(Exception):
+            campaign_res = _campaign_round_complete(ctx, conn, scope, steps)
+
         claim_dig_fn = getattr(_bus, "scope_claim_digest", None)
         claimed_digest = bool(claim_dig_fn(conn, scope_id)) if callable(claim_dig_fn) else True
         if not claimed_digest:
@@ -1237,6 +1548,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 "action": "noop",
                 "reason": "digest_or_refinery_already_claimed",
                 "scope_id": scope_id,
+                **({"campaign": campaign_res} if campaign_res else {}),
             }
 
         digest = _compile_scope_digest(conn, scope, steps)
@@ -1281,6 +1593,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             "action": "scope_digest_ready",
             "scope_id": scope_id,
             "digest": digest,
+            **({"campaign": campaign_res} if campaign_res else {}),
         }
 
     ready = _bus.step_ready(conn, scope_id) if hasattr(_bus, "step_ready") else []

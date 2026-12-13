@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import collections
 import os
+import shutil
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -242,6 +244,295 @@ def _maybe_retention_pass(conn: sqlite3.Connection) -> None:
             repair_fn(conn, bus_root=eff_root, limit=8)
         except Exception as exc:
             _state._log.debug("watchdog worktree repair skipped: %s", exc)
+    # LIFE2-09: the worktrees are gone, so the lane/integrate branches they held are the only
+    # remaining record of a finished swarm. Delete just the ones git reports fully merged.
+    maybe_gc_merged_swarm_branches(conn)
+
+
+# ---------------------------------------------------------------------------
+# LIFE2-09: GC merged ``refs/heads/swarm/*`` branches after Tier-2 retention
+# ---------------------------------------------------------------------------
+#: Tier-2 retention is the hourly tick; the branch sweep itself is throttled per DB so a
+#: 10s watchdog poll never turns into 10s of ``git for-each-ref`` work.
+BRANCH_GC_INTERVAL_S = 3600.0
+BRANCH_GC_MAX_ROOTS = 8
+BRANCH_GC_TIMEOUT_S = 10.0
+SWARM_BRANCH_PREFIX = "swarm/"
+#: Only this many refs are considered per repo per pass (a 50-swarm repo has ~100).
+BRANCH_GC_MAX_REFS = 400
+_LAST_BRANCH_GC: collections.OrderedDict[str, float] = collections.OrderedDict()
+_GC_ROOT_KEYS = ("project_root", "repo_root", "cwd", "workspace", "root_dir")
+
+
+def _reset_branch_gc_throttle() -> None:
+    """Drop the per-DB branch-GC throttle anchors (test isolation, watchdog stop)."""
+    with _state._STATE_LOCK:
+        _LAST_BRANCH_GC.clear()
+
+
+def git_available() -> bool:
+    """True when a ``git`` executable is on PATH (the GC degrades to a no-op otherwise)."""
+    return bool(shutil.which("git"))
+
+
+def _run_git(root: str, args: list[str], *, timeout: float = BRANCH_GC_TIMEOUT_S) -> subprocess.CompletedProcess[str] | None:
+    """Run one bounded, non-interactive git command; ``None`` on any spawn/timeout failure."""
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            timeout=float(timeout),
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _git_base_branch(root: str, base: str = "") -> str:
+    """Resolve the branch lane work merges into: explicit ``base``, else the checked-out HEAD."""
+    if str(base or "").strip():
+        return str(base).strip()
+    proc = _run_git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if proc is not None and proc.returncode == 0:
+        name = str(proc.stdout or "").strip()
+        if name:
+            return name
+    for cand in ("main", "master"):
+        probe = _run_git(root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{cand}"])
+        if probe is not None and probe.returncode == 0 and str(probe.stdout or "").strip():
+            return cand
+    return ""
+
+
+def _checked_out_branches(root: str) -> set[str]:
+    """Branches currently checked out in the repo or any of its worktrees (never deleted)."""
+    proc = _run_git(root, ["worktree", "list", "--porcelain"])
+    out: set[str] = set()
+    if proc is None or proc.returncode != 0:
+        return out
+    for line in str(proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("branch refs/heads/"):
+            out.add(line[len("branch refs/heads/"):].strip())
+    return out
+
+
+def _branch_tip_ts(root: str, branch: str) -> float:
+    """Committer timestamp of the branch tip (0.0 when unknown)."""
+    proc = _run_git(root, ["log", "-1", "--format=%ct", branch, "--"])
+    if proc is None or proc.returncode != 0:
+        return 0.0
+    try:
+        return float(str(proc.stdout or "").strip() or 0.0)
+    except ValueError:
+        return 0.0
+
+
+def gc_merged_swarm_branches(
+    root: str | os.PathLike[str],
+    *,
+    base: str = "",
+    min_age_s: float = 0.0,
+    now: float | None = None,
+    exclude: tuple[str, ...] = (),
+    delete: bool = True,
+) -> dict[str, Any]:
+    """Delete ``refs/heads/swarm/*`` branches git reports fully merged into the base branch.
+
+    Three independent guards keep this safe: a ref is only considered when it lives under
+    ``refs/heads/swarm/``, it is skipped when checked out in any worktree, and the merge test is
+    ``git merge-base --is-ancestor <ref> <base>`` (``git branch -d`` then re-checks it). Ref
+    names outside ``swarm/`` are never touched, an unmerged lane branch is *kept* as the only
+    record of work that never landed, and every per-branch failure is swallowed and reported.
+    """
+    eff_now = float(now) if now is not None else time.time()
+    out: dict[str, Any] = {
+        "ok": True,
+        "root": str(root or ""),
+        "base": "",
+        "deleted": [],
+        "count": 0,
+        "kept_unmerged": [],
+        "kept_checked_out": [],
+        "kept_young": [],
+        "skipped": [],
+        "errors": [],
+    }
+    root_s = str(root or "").strip()
+    if not root_s or not os.path.isdir(root_s):
+        out["ok"] = False
+        out["skipped"].append("root_missing")
+        return out
+    if not git_available():
+        out["ok"] = False
+        out["skipped"].append("git_unavailable")
+        return out
+    base_br = _git_base_branch(root_s, base)
+    if not base_br:
+        out["ok"] = False
+        out["skipped"].append("no_base_branch")
+        return out
+    if not base_br.startswith(SWARM_BRANCH_PREFIX):
+        out["base"] = base_br
+    else:  # a swarm/ ref is never a base: that would delete sibling lanes wholesale
+        out["ok"] = False
+        out["skipped"].append("base_is_swarm_branch")
+        return out
+    refs_proc = _run_git(root_s, ["for-each-ref", "--format=%(refname:short)", f"refs/heads/{SWARM_BRANCH_PREFIX}"])
+    if refs_proc is None or refs_proc.returncode != 0:
+        out["ok"] = False
+        out["errors"].append("for-each-ref failed")
+        return out
+    refs = [ln.strip() for ln in str(refs_proc.stdout or "").splitlines() if ln.strip()]
+    checked_out = _checked_out_branches(root_s)
+    for ref in refs[:BRANCH_GC_MAX_REFS]:
+        if not ref.startswith(SWARM_BRANCH_PREFIX):
+            out["skipped"].append(ref)
+            continue
+        if ref == base_br or ref in exclude:
+            out["skipped"].append(ref)
+            continue
+        if ref in checked_out:
+            out["kept_checked_out"].append(ref)
+            continue
+        tip_ts = _branch_tip_ts(root_s, ref)
+        if min_age_s > 0.0 and tip_ts > 0.0 and (eff_now - tip_ts) < float(min_age_s):
+            out["kept_young"].append(ref)
+            continue
+        anc = _run_git(root_s, ["merge-base", "--is-ancestor", ref, base_br])
+        if anc is None:
+            out["errors"].append(f"{ref}: merge-base failed")
+            continue
+        if anc.returncode != 0:
+            out["kept_unmerged"].append(ref)
+            continue
+        if not delete:
+            out["skipped"].append(ref)
+            continue
+        # ``-d`` (never ``-D``): git refuses again if the branch is not fully merged.
+        dele = _run_git(root_s, ["branch", "-d", ref])
+        if dele is not None and dele.returncode == 0:
+            out["deleted"].append(ref)
+        else:
+            err = str(getattr(dele, "stderr", "") or "").strip()[:160] if dele is not None else "git branch -d failed"
+            out["errors"].append(f"{ref}: {err or 'git branch -d failed'}")
+    out["count"] = len(out["deleted"])
+    out["ok"] = not out["errors"]
+    return out
+
+
+def _gc_project_roots(conn: sqlite3.Connection, *, limit: int = BRANCH_GC_MAX_ROOTS) -> list[str]:
+    """Distinct project roots recorded by this partition's scopes (most recent first)."""
+    roots: list[str] = []
+    seen: set[str] = set()
+    try:
+        rows = conn.execute(
+            "SELECT loop_spec_json, vision_anchor_json FROM scopes ORDER BY created_ts DESC LIMIT 400"
+        ).fetchall()
+    except sqlite3.Error:
+        return roots
+    for row in rows:
+        try:
+            row_d = dict(row)
+        except (TypeError, ValueError):
+            continue
+        found = ""
+        for raw in (row_d.get("loop_spec_json"), row_d.get("vision_anchor_json")):
+            obj = _state._parse_json_obj(raw)
+            for key in _GC_ROOT_KEYS:
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    found = val.strip()
+                    break
+            if found:
+                break
+        if not found:
+            continue
+        try:
+            key = os.path.normcase(os.path.abspath(found))
+        except (OSError, ValueError):
+            key = found
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(found)
+        if len(roots) >= max(1, int(limit)):
+            break
+    return roots
+
+
+def maybe_gc_merged_swarm_branches(
+    conn: sqlite3.Connection | None,
+    *,
+    now: float | None = None,
+    force: bool = False,
+    min_age_s: float | None = None,
+    max_roots: int = BRANCH_GC_MAX_ROOTS,
+) -> dict[str, Any]:
+    """Hourly LIFE2-09 pass: GC merged ``swarm/*`` branches of every recorded project root.
+
+    Runs on the same tick as Tier-2 retention (after the worktrees were pruned), throttled per
+    database so the 10s poll never pays for it. ``min_age_s`` defaults to the configured
+    retention window, so a branch that merged moments ago survives until it ages out. Never
+    raises: every root/branch failure is reported in the returned dict.
+    """
+    out: dict[str, Any] = {"ok": True, "skipped": "", "roots": [], "deleted": 0, "branches": [], "reports": []}
+    try:
+        if conn is None:
+            out["skipped"] = "no_conn"
+            return out
+        # Throttle before anything else: the 10s poll must not even resolve git on most ticks.
+        db_file = _conn_main_db_file(conn)
+        db_key = os.path.normcase(os.path.abspath(db_file)) if db_file else ""
+        mono_now = time.monotonic()
+        with _state._STATE_LOCK:
+            last = _LAST_BRANCH_GC.get(db_key)
+            if not force and last is not None and (mono_now - float(last)) < BRANCH_GC_INTERVAL_S:
+                out["skipped"] = "throttled"
+                return out
+        if not git_available():
+            out["skipped"] = "git_unavailable"
+            return out
+        b = _state._bus()
+        days = 14
+        day_fn = getattr(b, "set_retention_days", None) if b is not None else None
+        if callable(day_fn):
+            try:
+                days = int(day_fn(getattr(b, "_RETENTION_DAYS", None)))
+            except Exception:  # noqa: BLE001
+                days = 14
+        if int(days) <= 0 and min_age_s is None:
+            # Retention disabled: nothing is old enough to be Tier-2 eligible.
+            out["skipped"] = "retention_disabled"
+            return out
+        eff_age = float(min_age_s) if min_age_s is not None else float(max(0, int(days))) * 86400.0
+        with _state._STATE_LOCK:
+            _LAST_BRANCH_GC[db_key] = mono_now
+            _LAST_BRANCH_GC.move_to_end(db_key)
+            while len(_LAST_BRANCH_GC) > 64:
+                _LAST_BRANCH_GC.popitem(last=False)
+        roots = _gc_project_roots(conn, limit=max_roots)
+        out["roots"] = list(roots)
+        for root in roots:
+            if not os.path.isdir(root):
+                out["reports"].append({"ok": False, "root": root, "skipped": ["root_missing"], "count": 0})
+                continue
+            rep = gc_merged_swarm_branches(root, min_age_s=eff_age, now=now)
+            out["reports"].append(rep)
+            out["deleted"] += int(rep.get("count") or 0)
+            out["branches"].extend(rep.get("deleted") or [])
+        out["ok"] = all(bool((r or {}).get("ok", True)) for r in out["reports"])
+        with _state._STATE_LOCK:
+            _state._STATS["branch_gc"] = dict(out)
+        if out["deleted"]:
+            _state._log.info("watchdog GC'd %d merged swarm branch(es)", out["deleted"])
+        return out
+    except Exception as exc:  # noqa: BLE001 - retention must never kill the sweep
+        _state._log.debug("watchdog swarm branch GC skipped: %s", exc)
+        out["ok"] = False
+        out["skipped"] = f"error:{exc}"
+        return out
 
 
 def _maybe_idle_retention_pass(db_path: str | os.PathLike[str] | None = None) -> None:

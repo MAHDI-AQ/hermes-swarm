@@ -299,8 +299,20 @@ def _assert_owner_generation(
         )
 
 
+def _note_submit_rejection(conn: Any, scope_id: str) -> None:
+    """OBS-09: count a refused submission so the board's perf row shows submit friction."""
+    if conn is None or not str(scope_id or "").strip():
+        return
+    metric = getattr(_t._bus, "record_scope_metric", None)
+    if not callable(metric):
+        return
+    with contextlib.suppress(Exception):
+        metric(conn, scope_id, "submit_rejections")
+
+
 def _audit_stale_owner(conn: Any, scope_id: str, step_id: int, canon_caller: str, err: _StaleOwner) -> None:
     """Record the refusal so the board/audit trail shows a rejected generation."""
+    _note_submit_rejection(conn, scope_id)
     now = time.time()
     with contextlib.suppress(Exception):
         _t._bus.audit_append(
@@ -744,6 +756,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         if verdict_val != "NEEDS_INFO":
             contract_errs = _validate_contract_requirements(args, packet, structured_payload=structured_bundle)
             if contract_errs:
+                _note_submit_rejection(conn, scope_id)
                 return _t._fail(
                     "Submission does not satisfy declarative step contract: " + "; ".join(contract_errs),
                     error_code="contract_incomplete",

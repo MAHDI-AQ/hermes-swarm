@@ -186,7 +186,19 @@ def _launch_warm_reassignment(
         reprovisioned = False
         if iso_eff in ("worktree", "auto") and ws_root and hasattr(_t._driver, "provision_worker_worktree"):
             with contextlib.suppress(Exception):
-                cand_wt = _t._driver.provision_worker_worktree(ws_root, _t._bus_root_for_conn(conn), scope_id, lane_name)
+                # SILENT-06: re-provisioning a deleted lane tree starts from the base that lane
+                # recorded (fork/resume/retry), not from today's HEAD.
+                base_fn = getattr(_t._driver, "worktree_base_sha", None)
+                warm_base = ""
+                if callable(base_fn):
+                    with contextlib.suppress(Exception):
+                        warm_base = str(base_fn(ws_root, wt_base_sha, prev_pkt.get("base_sha")) or "")
+                warm_kw: dict[str, Any] = {"conn": conn}
+                if warm_base:
+                    warm_kw["base_sha"] = warm_base
+                cand_wt = _t._driver.provision_worker_worktree(
+                    ws_root, _t._bus_root_for_conn(conn), scope_id, lane_name, **warm_kw
+                )
                 if isinstance(cand_wt, dict) and cand_wt.get("mode") == "worktree" and cand_wt.get("worktree_path"):
                     wt_path = str(cand_wt["worktree_path"]).strip()
                     wt_branch = str(cand_wt.get("branch_name") or "").strip()

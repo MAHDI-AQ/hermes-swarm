@@ -742,10 +742,19 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
 def mark_steer_delivered(conn: sqlite3.Connection, scope_id: str, msg_ids: list[int]) -> int:
     if not msg_ids:
         return 0
-    return int(_b._run_immediate(conn, lambda: int(conn.execute(
+    n = int(_b._run_immediate(conn, lambda: int(conn.execute(
         f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?) WHERE scope_id=? AND kind='steer' AND id IN ({','.join('?' * len(msg_ids))})",
         (_b._now(), scope_id, *[int(x) for x in msg_ids]),
     ).rowcount or 0)))
+    if n:
+        # OBS-09: every steer that actually reached a lane is the "human steering worked" metric.
+        metric = getattr(_b, "record_scope_metric", None)
+        if callable(metric):
+            try:
+                metric(conn, scope_id, "steers_delivered", inc=float(n))
+            except Exception:
+                pass
+    return n
 
 def unread_mentions_for(conn: sqlite3.Connection, scope_id: str, session_id: str, *, after_seq: int = 0, include_broadcast: bool = False) -> list[dict[str, Any]]:
     """Return unread direct/@mention messages for session_id (excludes @all unless include_broadcast=True)."""

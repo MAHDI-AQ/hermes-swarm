@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import importlib
 import inspect
 import os
@@ -21,6 +22,68 @@ from .state import (
 # silent skip (or a traceback). ``dependency_status()`` exposes the same fact.
 _YAML_DEP_REPORTED = False
 _YAML_STATUS = "unknown"
+# SILENT-01: a malformed config.yaml must be *visible* (status + line/column + telemetry),
+# never a silent ``return {}`` that leaves the plugin on defaults with no explanation.
+_YAML_PARSE_ERROR: dict[str, Any] | None = None
+
+#: Bounded ring of swallowed-but-reportable internal errors (SILENT-01 telemetry). These are the
+#: spots that used to ``pass``/``return {}``; the counter is surfaced by ``/state`` and the
+#: support bundle so a silent failure becomes an observable one.
+_INTERNAL_WARNINGS_MAX = 200
+_INTERNAL_WARNING_RECENT: collections.deque[dict[str, Any]] = collections.deque(maxlen=_INTERNAL_WARNINGS_MAX)
+_INTERNAL_WARNING_COUNTS: dict[str, int] = {}
+_INTERNAL_WARNING_LAST: dict[str, dict[str, Any]] = {}
+
+
+def record_internal_warning(area: str, code: str, detail: str = "") -> dict[str, Any]:
+    """Record a non-fatal internal error (SILENT-01); never raises, never floods.
+
+    ``area`` names the subsystem (``config``, ``fork``, ``lineage``, ``packets``, ``fts`` …),
+    ``code`` the machine-readable reason, ``detail`` a short human hint. Returns the recorded
+    entry so callers can hand it back in their own payload.
+    """
+    rec = {
+        "area": str(area or "internal")[:48],
+        "code": str(code or "unknown")[:64],
+        "detail": str(detail or "")[:400],
+        "ts": time.time(),
+        "count": 0,
+    }
+    key = f"{rec['area']}:{rec['code']}"
+    try:
+        _INTERNAL_WARNING_COUNTS[key] = int(_INTERNAL_WARNING_COUNTS.get(key, 0)) + 1
+        rec["count"] = _INTERNAL_WARNING_COUNTS[key]
+        _INTERNAL_WARNING_LAST[key] = dict(rec)
+        _INTERNAL_WARNING_RECENT.append(rec)
+    except Exception:
+        pass
+    return rec
+
+
+def internal_warnings() -> dict[str, Any]:
+    """Snapshot of recorded internal warnings for ``/state`` and the support bundle."""
+    counts = dict(_INTERNAL_WARNING_COUNTS)
+    return {
+        "count": int(sum(counts.values())),
+        "by_area": dict(counts),
+        "recent": [dict(x) for x in list(_INTERNAL_WARNING_RECENT)[-20:]],
+        "last": {k: dict(v) for k, v in _INTERNAL_WARNING_LAST.items()},
+    }
+
+
+def reset_internal_warnings() -> None:
+    """Test/doctor hook: clear the warning ring and the YAML parse-error state."""
+    global _YAML_PARSE_ERROR
+    _INTERNAL_WARNING_COUNTS.clear()
+    _INTERNAL_WARNING_LAST.clear()
+    _INTERNAL_WARNING_RECENT.clear()
+    _YAML_PARSE_ERROR = None
+
+
+def yaml_parse_error() -> dict[str, Any] | None:
+    """The last ``config.yaml`` syntax error (line/column/problem), or ``None``."""
+    return dict(_YAML_PARSE_ERROR) if _YAML_PARSE_ERROR else None
+
 
 
 def _missing_yaml_payload() -> dict[str, Any]:
@@ -70,7 +133,14 @@ def _warn_missing_yaml(exc: BaseException) -> None:
 
 def dependency_status() -> dict[str, Any]:
     """Structured optional-dependency state for /state and the support bundle."""
-    return {"pyyaml": _YAML_STATUS}
+    warn = internal_warnings()
+    return {
+        "pyyaml": _YAML_STATUS,
+        # SILENT-01: a malformed config.yaml is a first-class, explainable state.
+        "config_parse_error": yaml_parse_error(),
+        "internal_warnings": int(warn.get("count") or 0),
+        "internal_warning_keys": sorted((warn.get("by_area") or {}).keys()),
+    }
 
 
 def _get_activation_mode() -> str:
@@ -89,12 +159,18 @@ def get_runtime_config(*, refresh: bool = False) -> dict[str, Any]:
 
 def _read_yaml_plugin_overrides() -> dict[str, Any]:
     """Read optional plugins.hermes-swarm(.config) overrides from HERMES_HOME/config.yaml."""
+    global _YAML_PARSE_ERROR
     cfg_path = _hermes_home_dir() / "config.yaml"
     try:
         if not cfg_path.is_file():
+            # Nothing to parse is not a failure: report ok so /state does not show "unknown" forever.
+            _record_yaml_status("ok")
+            _YAML_PARSE_ERROR = None
             return {}
         raw = cfg_path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
+    except Exception as exc:
+        _record_yaml_status("read_error")
+        record_internal_warning("config", "config_read_error", f"{cfg_path}: {type(exc).__name__}")
         return {}
     try:
         import yaml  # type: ignore
@@ -103,12 +179,41 @@ def _read_yaml_plugin_overrides() -> dict[str, Any]:
         if "hermes-swarm" in raw:
             _warn_missing_yaml(exc)
         return {}
-    _record_yaml_status("ok")
     try:
         data = yaml.safe_load(raw) or {}
-    except Exception:
+    except Exception as exc:
+        # SILENT-01: honest parse status. A malformed config.yaml keeps safe defaults, but the
+        # line/column, the reason, and an internal-warning counter are all recorded so
+        # /swarm status, /state and the support bundle can explain *why* overrides are ignored.
+        mark = getattr(exc, "problem_mark", None)
+        line = int(getattr(mark, "line", 0) or 0) + 1
+        column = int(getattr(mark, "column", 0) or 0) + 1
+        problem = str(getattr(exc, "problem", "") or "").strip() or type(exc).__name__
+        _record_yaml_status("parse_error")
+        _YAML_PARSE_ERROR = {
+            "path": str(cfg_path),
+            "line": line,
+            "column": column,
+            "problem": problem[:300],
+            "error_code": "config_parse_error",
+        }
+        record_internal_warning("config", "yaml_parse_error", f"line {line} col {column}: {problem}")
+        try:
+            logger.warning(
+                "hermes-swarm config: config.yaml is not valid YAML at line %s, column %s (%s); "
+                "plugin overrides are ignored and defaults are in use",
+                line,
+                column,
+                problem[:200],
+                extra={**logs.correlation_fields(), "swarm_error_code": "config_parse_error"},
+            )
+        except Exception:
+            pass
         return {}
+    _record_yaml_status("ok")
+    _YAML_PARSE_ERROR = None
     if not isinstance(data, Mapping):
+        record_internal_warning("config", "yaml_not_mapping", f"top-level {type(data).__name__} at {cfg_path}")
         return {}
     plugins = data.get("plugins")
     if isinstance(plugins, Mapping):
