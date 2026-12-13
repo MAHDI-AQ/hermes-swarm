@@ -1,0 +1,79 @@
+{
+  "audit_id": "v27-2026-12-13",
+  "auditor": "swarmbench",
+  "commit": "57624997602ba9b501ad0a469b1664c196990496",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-15",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 15 holds: Goal correction, approval and reply all run from a terminal with zero Desktop dependency",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"no ctx.rest / ctx.socket\", \"name\": \"ctx_has_no_rest_surface\", \"ok\": true}, {\"detail\": \"[\\n  \\\"swarm\\\",\\n  \\\"swarm-goal\\\",\\n  \\\"swarm-pause\\\",\\n  \\\"swarm-replay\\\",\\n  \\\"swarm-resume\\\",\\n  \\\"swarm-status\\\"\\n]\", \"name\": \"swarm_command_registered\", \"ok\": true}, {\"detail\": \"[\\n  \\\"swarm\\\",\\n  \\\"swarm-goal\\\",\\n  \\\"swarm-pause\\\",\\n  \\\"swarm-replay\\\",\\n  \\\"swarm-resume\\\",\\n  \\\"swarm-status\\\"\\n]\", \"name\": \"swarm_goal_command_registered\", \"ok\": true}, {\"detail\": \"Course corrected \\u2014 the team is working to the new goal\\n  goal        Ship the new onboarding flow with a tour\\n  kept        1 finished task(s) still count\\n  replanned   5 unstarted task(s) cancelled; @coordinator is planning the rest\\n  told        pinned [Course Correction] steer \\u00b7 0 lane(s) woken\\n \", \"name\": \"course_correction_acknowledged\", \"ok\": true}, {\"detail\": \"Course corrected \\u2014 the team is working to the new goal\\n  goal        Ship the new onboarding flow with a tour\\n  kept        1 finished task(s) still count\\n  replanned   5 unstarted task(s) cancelled; @coordinator is planning the rest\\n  told        pinned [Course Correction] steer \\u00b7 0 lane(s) woken\\n \", \"name\": \"course_correction_names_the_new_goal\", \"ok\": true}, {\"detail\": \"Course corrected \\u2014 the team is working to the new goal\\n  goal        Ship the new onboarding flow with a tour\\n  kept        1 finished task(s) still count\\n  replanned   5 unstarted task(s) cancelled; @coordinator is planning the rest\\n  told        pinned [Course Correction] steer \\u00b7 0 lane(s) woken\\n  /swarm status shows the new plan.\", \"name\": \"course_correction_says_what_it_kept\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"goal_change_alone_opens_no_campaign\", \"ok\": true}, {\"detail\": \"{\\n  \\\"acceptance\\\": \\\"\\\",\\n  \\\"constraints\\\": \\\"\\\",\\n  \\\"course_corrections\\\": [\\n    {\\n      \\\"by\\\": \\\"bench-primary-5116-64997\\\",\\n      \\\"goal\\\": \\\"Ship the new onboarding flow with a tour\\\",\\n      \\\"previous_goal\\\": \\\"Ship the old checkout flow\\\",\\n      \\\"reason\\\": \\\"\\\",\\n      \\\"ts\\\": 1797199265.276159\\n    }\\n  ],\\n  \\\"goal\\\": \\\"Sh\", \"name\": \"vision_anchor_rewritten\", \"ok\": true}, {\"detail\": \"{\\n  \\\"acceptance\\\": \\\"\\\",\\n  \\\"constraints\\\": \\\"\\\",\\n  \\\"course_corrections\\\": [\\n    {\\n      \\\"by\\\": \\\"bench-primary-5116-64997\\\",\\n      \\\"goal\\\": \\\"Ship the new onboarding flow with a tour\\\",\\n      \\\"previous_goal\\\": \\\"Shi\", \"name\": \"anchor_records_the_previous_goal\", \"ok\": true}, {\"detail\": \"{\\n  \\\"1\\\": \\\"skipped\\\",\\n  \\\"2\\\": \\\"skipped\\\",\\n  \\\"3\\\": \\\"skipped\\\",\\n  \\\"4\\\": \\\"pending\\\",\\n  \\\"5\\\": \\\"done\\\",\\n  \\\"6\\\": \\\"skipped\\\",\\n  \\\"7\\\": \\\"skipped\\\"\\n}\", \"name\": \"finished_work_is_kept\", \"ok\": true}, {\"detail\": \"{\\n  \\\"1\\\": \\\"skipped\\\",\\n  \\\"2\\\": \\\"skipped\\\",\\n  \\\"3\\\": \\\"skipped\\\",\\n  \\\"4\\\": \\\"pending\\\",\\n  \\\"5\\\": \\\"done\\\",\\n  \\\"6\\\": \\\"skipped\\\",\\n  \\\"7\\\": \\\"skipped\\\"\\n}\", \"name\": \"unstarted_work_is_replanned\", \"ok\": true}, {\"detail\": \"{\\n  \\\"body\\\": \\\"[Course Correction] The goal changed mid-flight \\\\u2014 new goal:\\\\nShip the new onboarding flow with a tour\\\\n\\\\nPrevious goal (context only, no longer the target):\\\\nShip the old checkout flow\\\\n\\\\nKept (already done, still counts): #5 landing-page\\\\nCancelled (not started, will be replanned)\", \"name\": \"one_pinned_course_correction_steer\", \"ok\": true}, {\"detail\": \"Approval granted \\u00b7 #1\\n  request     terminal \\u00b7 push to main\\n  the waiting lane is unblocked \\u00b7 /swarm status shows progress\", \"name\": \"approval_granted_from_cli\", \"ok\": true}, {\"detail\": \"<sqlite3.Row object at 0x00000273AC2907C0>\", \"name\": \"approval_row_is_approved\", \"ok\": true}, {\"detail\": \"{\\n  \\\"actor_session\\\": \\\"host-cli-operator\\\",\\n  \\\"approval_id\\\": 1,\\n  \\\"reason\\\": \\\"approve from the CLI\\\",\\n  \\\"role\\\": \\\"human\\\",\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-15-0\\\",\\n  \\\"status\\\": \\\"approved\\\",\\n  \\\"ts\\\": 1797199265.2901855\\n}\", \"name\": \"approval_carries_an_operator_receipt\", \"ok\": true}, {\"detail\": \"{\\n  \\\"audience\\\": \\\"human\\\",\\n  \\\"board_seq\\\": 3,\\n  \\\"holder\\\": \\\"owner\\\",\\n  \\\"level\\\": 4,\\n  \\\"message_id\\\": 3,\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-15-0\\\",\\n  \\\"state\\\": \\\"open\\\",\\n  \\\"step_id\\\": 0\\n}\", \"name\": \"needs_you_posted\", \"ok\": true}, {\"detail\": \"Decision answered \\u00b7 #3\\n  answer      Keep 3.10 for now, ship the notes.\\n  @bench-primary-5116-64997 is awake again \\u00b7 /swarm status shows progress\", \"name\": \"reply_answered_from_cli\", \"ok\": true}, {\"detail\": \"null\", \"name\": \"needs_you_is_clear_after_reply\", \"ok\": true}, {\"detail\": \"{\\n  \\\"resolved_by\\\": \\\"bench-primary-5116-64997\\\",\\n  \\\"resolved_ts\\\": 1797199265.3304389\\n}\", \"name\": \"question_row_is_resolved\", \"ok\": true}, {\"detail\": \"{\\n  \\\"answer\\\": \\\"SQLite, keep it simple.\\\",\\n  \\\"asked_by\\\": \\\"bench-primary-5116-64997\\\",\\n  \\\"board_seq\\\": 5,\\n  \\\"message_id\\\": 5,\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-15-0\\\"\\n}\", \"name\": \"plain_primary_reply_resolves_needs_you\", \"ok\": true}, {\"detail\": \"Course corrected \\u2014 the team is working to the new goal\\n  goal        Ship the new onboarding flow with a tour\\n  kept        1 finished task(s) still count\\n  replanned   5 unstarted task(s) cancelled; @coordinator is planning the rest\\n  told        pinned [Course Correction] steer \\u00b7 0 lane(s) woken\\n  /swarm status shows the new plan.\\nApproval granted \\u00b7 #1\\n  request     terminal \\u00b7 push to main\\n  the\", \"name\": \"no_desktop_dead_ends\", \"ok\": true}, {\"detail\": \"[\\n  \\\"hive_scope\\\"\\n]\", \"name\": \"no_http_route_was_used\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"no_desktop_module_loaded\", \"ok\": true}, {\"detail\": \"{\\n  \\\"approve\\\": 122,\\n  \\\"plain-reply\\\": 159,\\n  \\\"reply\\\": 145,\\n  \\\"swarm-goal\\\": 334\\n}\", \"name\": \"every_action_answered_typed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-15-0\\\",\\n  \\\"step_id\\\": 5,\\n  \\\"target_step_id\\\": 5,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"independent_verdict_recorded\", \"ok\": true}, {\"detail\": \"verifier-1@sw-bench-cenario-15-0\", \"name\": \"verifier_session_bound\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.2255, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"cli\": {\"dispatched\": [\"hive_scope\"], \"outputs\": {\"approve\": 122, \"plain-reply\": 159, \"reply\": 145, \"swarm-goal\": 334}}, \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"ux03\": {\"anchor_goal\": \"Ship the new onboarding flow with a tour\", \"pinned\": 1}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"UX-03 + UX-05 + UX-06 CLI-only /swarm-goal, approve and reply (no cockpit, no HTTP)\", \"production_gaps\": [], \"scenario\": 15, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-15-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Goal correction, approval and reply all run from a terminal with zero Desktop dependency\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_15"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 15,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.2255,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "ux03": {
+          "anchor_goal": "Ship the new onboarding flow with a tour",
+          "pinned": 1
+        },
+        "cli": {
+          "outputs": {
+            "swarm-goal": 334,
+            "approve": 122,
+            "reply": 145,
+            "plain-reply": 159
+          },
+          "dispatched": [
+            "hive_scope"
+          ]
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "UX-03 + UX-05 + UX-06 CLI-only /swarm-goal, approve and reply (no cockpit, no HTTP)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 27,
+      "checks_passed": 27
+    }
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "audit_id": "v27-2026-12-13",
+  "auditor": "swarmbench",
+  "commit": "57624997602ba9b501ad0a469b1664c196990496",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 05 holds: Closed swarm stays browsable from a fresh session after the host prunes its rows",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:html index.html\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 1581.7,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 2,\\n  \\\"handback_files\\\": [\\n    {\\n      \\\"artifact_id\\\": 3,\\n      \\\"mime\\\": \\\"text/html\\\",\\n      \\\"mtime\\\"\", \"name\": \"submit_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-05-0\\\",\\n  \\\"step_id\\\": 2,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": true,\\n  \\\"apply_method\\\": \\\"ff-only\\\",\\n  \\\"close_summary\\\": {\\n    \\\"base_sha\\\": \\\"475266e849f6\\\",\\n    \\\"changed_paths\\\": [\\n      {\\n        \\\"added\\\": 1,\\n        \\\"deleted\\\": 1,\\n        \\\"path\\\": \\\"index.html\\\"\\n      }\\n    ],\\n    \\\"changed_total\\\": 1,\\n    \\\"checks\\\": [\\n      {\\n        \\\"cmd\\\": \\\"oracle:html index.html\\\",\\n        \\\"exit_code\\\": 0,\\n        \\\"ok\\\": true\\n      }\\n    ],\\n    \\\"checks_failed\\\": 0,\\n    \\\"chec\", \"name\": \"close_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"verified\\\": true\\n}\", \"name\": \"close_verified\", \"ok\": true}, {\"detail\": \"verdicts=3\", \"name\": \"capsule_has_verdict\", \"ok\": true}, {\"detail\": \"rows=6\", \"name\": \"host_rows_pruned\", \"ok\": true}, {\"detail\": \"roster=3\", \"name\": \"roster_rows_still_present_for_audit\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"history\\\",\\n  \\\"count\\\": 1,\\n  \\\"ok\\\": true,\\n  \\\"repo\\\": \\\"current\\\",\\n  \\\"repo_label\\\": \\\"repo\\\",\\n  \\\"repo_root\\\": \\\"c:\\\\\\\\users\\\\\\\\mahdi\\\\\\\\appdata\\\\\\\\local\\\\\\\\temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytest-5541\\\\\\\\test_scenario_scenario_05_0\\\\\\\\bench\\\\\\\\scenario-05\\\\\\\\repo\\\",\\n  \\\"role\\\": \\\"unknown\\\",\\n  \\\"swarms\\\": [\\n    {\\n      \\\"available\\\": \", \"name\": \"history_ok\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"available\\\": true,\\n    \\\"closed_at\\\": \\\"2026-12-13T22:00:13.385727Z\\\",\\n    \\\"closed_ts\\\": 1797199213.3857272,\\n    \\\"cost_usd\\\": 0.04,\\n    \\\"created_at\\\": \\\"2026-12-13T22:00:08.454657Z\\\",\\n    \\\"created_ts\\\": 1797199208.4546573,\\n    \\\"git_base_sha\\\": \\\"475266e849f61bb510c42d59ed4c4acf7ef658a3\\\",\\n    \\\"git_landed_sha\\\": \\\"\\\",\\n    \\\"goal\\\": \\\"Show the counter as 1 in index.html\\\",\\n    \\\"integrate_branch\\\": \\\"swarm/sw-be\", \"name\": \"history_row_found\", \"ok\": true}, {\"detail\": \"{\\n  \\\"available\\\": true,\\n  \\\"closed_at\\\": \\\"2026-12-13T22:00:13.385727Z\\\",\\n  \\\"closed_ts\\\": 1797199213.3857272,\\n  \\\"cost_usd\\\": 0.04,\\n  \\\"created_at\\\": \\\"2026-12-13T22:00:08.454657Z\\\",\\n  \\\"created_ts\\\": 1797199208.4546573,\\n  \\\"git_base_sha\\\": \\\"475266e849f61bb510c42d59ed4c4acf7ef658a3\\\",\\n  \\\"git_landed_sha\\\": \\\"\\\",\\n  \\\"goal\", \"name\": \"history_summary_intact\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cost_usd\\\": 0.04\\n}\", \"name\": \"history_cost_intact\", \"ok\": true}, {\"detail\": \"{\\n  \\\"steps_total\\\": 2\\n}\", \"name\": \"history_steps_intact\", \"ok\": true}, {\"detail\": \"verdicts read from the close capsule, not the live store\", \"name\": \"history_verdicts_intact\", \"ok\": true}, {\"detail\": \"200 {\\n  \\\"count\\\": 1,\\n  \\\"generated_at\\\": \\\"2026-12-14T01:00:14+03:00\\\",\\n  \\\"ok\\\": true,\\n  \\\"repo\\\": \\\"current\\\",\\n  \\\"repo_label\\\": \\\"repo\\\",\\n  \\\"repo_root\\\": \\\"c:\\\\\\\\users\\\\\\\\mahdi\\\\\\\\appdata\\\\\\\\local\\\\\\\\temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytes\", \"name\": \"swarms_route_ok_for_owner\", \"ok\": true}, {\"detail\": \"{\\n  \\\"count\\\": 1,\\n  \\\"generated_at\\\": \\\"2026-12-14T01:00:14+03:00\\\",\\n  \\\"ok\\\": true,\\n  \\\"repo\\\": \\\"current\\\",\\n  \\\"repo_label\\\": \\\"repo\\\",\\n  \\\"repo_root\\\": \\\"c:\\\\\\\\users\\\\\\\\mahdi\\\\\\\\appdata\\\\\\\\local\\\\\\\\temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytest-5541\\\\\\\\test_scenario_scenario_05_0\\\\\\\\bench\\\\\\\\scenario-05\\\\\\\\repo\\\",\\n  \\\"role\\\": \\\"unknown\\\",\\n  \\\"swarms\\\": [\\n    {\\n      \\\"available\\\": true,\\n      \\\"closed_at\\\": \\\"2026-12-13T22:00:13.385727Z\\\",\\n      \\\"closed_ts\\\": 1\", \"name\": \"swarms_route_lists_archived_swarm\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 1.381, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"fresh_session_swarms_status\": 200, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Cross-session archive and prune (verdicts, cost, summary, steps survive at 100%)\", \"production_gaps\": [], \"scenario\": 5, \"survival\": {\"capsule\": true, \"cost\": true, \"fresh_session\": \"bench-fresh-session-5\", \"history_row\": true, \"pruned_host_rows\": 6, \"steps\": true, \"summary\": true, \"verdicts\": true}, \"title\": \"Closed swarm stays browsable from a fresh session after the host prunes its rows\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_05"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 5,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 1.381,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "fresh_session_swarms_status": 200
+      }
+    },
+    "extras": {
+      "plan_row": "Cross-session archive and prune (verdicts, cost, summary, steps survive at 100%)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 15,
+      "checks_passed": 15
+    }
+  }
+}

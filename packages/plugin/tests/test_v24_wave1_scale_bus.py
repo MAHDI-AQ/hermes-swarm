@@ -298,8 +298,22 @@ def test_runtime_kv_round_trip_and_survives_reconnect(tmp_path: Path):
         c2.close()
 
 
-def test_retention_pass_gc_preserves_live_recent_referenced_and_audit_chain(tmp_path: Path):
-    """retention_pass deletes expired closed partitions, old closed events/claims & orphan blobs while keeping live data & audit_chain."""
+def _make_host_state_db(path: Path, session_ids: set[str] | None = None) -> None:
+    """Create a minimal host ``state.db`` with the tables ``retention_pass`` reads."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    host = sqlite3.connect(str(path))
+    try:
+        host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT)")
+        host.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
+        for sid in sorted(session_ids or set()):
+            host.execute("INSERT INTO sessions (id, model) VALUES (?, 'gpt-5')", (str(sid),))
+        host.commit()
+    finally:
+        host.close()
+
+
+def test_retention_pass_gc_preserves_live_recent_referenced_and_audit_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """retention_pass purges an expired closed partition (readable host store, sessions gone) while keeping live data, recent partitions, referenced blobs and audit_chain."""
     bus_root = tmp_path / "swarm-bus"
     central_db = bus_root / "swarm_bus.db"
     now = time.time()
@@ -312,6 +326,12 @@ def test_retention_pass_gc_preserves_live_recent_referenced_and_audit_chain(tmp_
     assert disabled_res == {"ok": True, "skipped": "disabled"}
 
     bus.set_retention_days(14)
+
+    # The host session store is readable and holds none of this swarm's owner/tip sessions
+    # ("Delete chat"): only that evidence lets tier 2 purge a closed partition (LIFE2-05).
+    host_home = tmp_path / "hermes-home"
+    _make_host_state_db(host_home / "state.db", {"unrelated-session"})
+    monkeypatch.setenv("HERMES_HOME", str(host_home))
 
     # 2. Partition A: expired closed partition (should be DELETED + pruned from lineage).
     exp_db = bus.db_path_for_owner("owner-expired", central_db)
@@ -413,7 +433,10 @@ def test_retention_pass_gc_preserves_live_recent_referenced_and_audit_chain(tmp_
         # Run retention_pass (first call runs; immediate second call without force is throttled).
         res = bus.retention_pass(conn, max_budget_ms=500.0, bus_root=bus_root, force=False)
         assert res["ok"] is True
+        assert res["host_store"] == "readable"
         assert res["partitions_deleted"] == 1
+        assert res["tombstoned"] == 1
+        assert res["kept_no_host_store"] == 0
         assert res["events_pruned"] >= 1
         assert res["claims_pruned"] >= 1
         assert res["blobs_deleted"] == 1
@@ -451,6 +474,75 @@ def test_retention_pass_gc_preserves_live_recent_referenced_and_audit_chain(tmp_
         assert ver["broken_seq"] is None
     finally:
         conn.close()
+
+
+def test_retention_pass_keeps_expired_partition_when_host_store_is_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """LIFE2-05: an unresolvable host ``state.db`` is never evidence that the parent chat is gone.
+
+    Deleting a closed partition on age alone destroyed live prompt data whenever the store moved
+    (isolated profile, relocated ``HERMES_HOME``, machine-migration copy of the bus). The partition
+    and its close capsule must survive; only the non-destructive ledger prune still runs.
+    """
+    bus_root = tmp_path / "swarm-bus"
+    central_db = bus_root / "swarm_bus.db"
+    now = time.time()
+    old_ts = now - (20 * 86400.0)
+
+    # No ``state.db`` in any candidate location (HERMES_HOME points at a non-existent profile).
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home-absent"))
+    assert not (tmp_path / "hermes-home-absent" / "state.db").exists()
+    bus.set_retention_days(14)
+
+    part_db = bus.db_path_for_owner("owner-absent", central_db)
+    part_dir = part_db.parent
+    c_part = bus.connect(part_db, pooled=True)
+    bus.scope_open(c_part, root_swarm_id="sw-absent", owner_session="owner-absent")
+    bus.scope_close(c_part, "sw-absent", summary="done before the host store moved", closed_by="owner-absent")
+    c_part.execute("UPDATE scopes SET closed_ts=?, created_ts=? WHERE scope_id='sw-absent'", (old_ts, old_ts - 100.0))
+    c_part.commit()
+    bus.close_pooled(part_db)
+    assert bus.lineage_resolve("owner-absent", base_db_path=central_db) is not None
+
+    conn = bus.connect(central_db, pooled=False)
+    try:
+        bus.scope_open(conn, root_swarm_id="sw-central-old", owner_session="owner-absent")
+        bus.scope_close(conn, "sw-central-old", summary="done", closed_by="owner-absent")
+        bus.event_append(conn, "sw-central-old", "step.done", actor="w1", payload={"k": 1})
+        bus.claim_upsert(conn, "sw-central-old", "a.py", "w1")
+        bus.audit_append(conn, "sw-central-old", actor_session="w1", event_type="retention.audit", decision="allow", ts=old_ts)
+        conn.execute("UPDATE scopes SET closed_ts=?, created_ts=? WHERE scope_id='sw-central-old'", (old_ts, old_ts))
+        conn.execute("UPDATE events SET ts=? WHERE scope_id='sw-central-old'", (old_ts,))
+        conn.execute("UPDATE claim_history SET ts=? WHERE scope_id='sw-central-old'", (old_ts,))
+        conn.commit()
+
+        res = bus.retention_pass(conn, max_budget_ms=500.0, bus_root=bus_root, force=True)
+        assert res["ok"] is True
+        assert res["host_store"] == "absent"
+        assert res["partitions_deleted"] == 0
+        assert res["kept_no_host_store"] == 1
+        assert res["tombstoned"] == 0
+
+        # The expired partition, its database and its lineage row all survive age alone.
+        assert part_dir.is_dir() and part_db.is_file()
+        assert bus.lineage_resolve("owner-absent", base_db_path=central_db) is not None
+
+        # The age-based prune of closed ledger rows still happens.
+        assert res["events_pruned"] >= 1
+        assert res["claims_pruned"] >= 1
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE scope_id='sw-central-old'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM claim_history WHERE scope_id='sw-central-old'").fetchone()[0] == 0
+        ver = bus.audit_verify(conn)
+        assert ver["verified"] is True
+        assert ver["total_chain_entries"] == 1
+    finally:
+        conn.close()
+
+    cap_conn = bus.connect(part_db, pooled=False)
+    try:
+        assert bus.scope_close_capsule(cap_conn, "sw-absent")["summary"] == "done before the host store moved"
+    finally:
+        cap_conn.close()
+        bus.close_pooled(part_db)
 
 
 def test_watchdog_passive_wal_checkpoint_uses_passive_never_truncate_and_throttles(tmp_path: Path):

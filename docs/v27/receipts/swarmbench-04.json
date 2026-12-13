@@ -1,0 +1,71 @@
+{
+  "audit_id": "v27-2026-12-13",
+  "auditor": "swarmbench",
+  "commit": "57624997602ba9b501ad0a469b1664c196990496",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-04",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 04 holds: P5 knowledge synthesis in a non-git folder via shadow git and a routed verifier report",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"project root has no .git\", \"name\": \"non_git_root\", \"ok\": true}, {\"detail\": \"{\\n  \\\"created\\\": true,\\n  \\\"error\\\": \\\"\\\",\\n  \\\"git_dir\\\": \\\"C:\\\\\\\\Users\\\\\\\\mahdi\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytest-5541\\\\\\\\test_scenario_scenario_04_0\\\\\\\\bench\\\\\\\\scenario-04\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\swarm-bus\\\\\\\\shadow-git\\\\\\\\knowledge-pre\\\",\\n  \\\"head\\\": \\\"bfd9d1c33c3306d738625874856f1c70c755a64e\\\",\\n  \\\"ok\\\": true\", \"name\": \"shadow_repo_ready\", \"ok\": true}, {\"detail\": \"C:\\\\Users\\\\mahdi\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-mahdi\\\\pytest-5541\\\\test_scenario_scenario_04_0\\\\bench\\\\scenario-04\\\\hermes_home\\\\plugin-data\\\\swarm-bus\\\\shadow-git\\\\knowledge-pre\", \"name\": \"shadow_is_not_the_project\", \"ok\": true}, {\"detail\": \"{\\n  \\\"created\\\": true,\\n  \\\"error\\\": \\\"\\\",\\n  \\\"ok\\\": true,\\n  \\\"prepared_directly\\\": null\\n}\", \"name\": \"shadow_created_by_product\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"\\\",\\n  \\\"ok\\\": true,\\n  \\\"sha\\\": \\\"bfd9d1c33c3306d738625874856f1c70c755a64e\\\",\\n  \\\"tree\\\": \\\"8781f9fdeb2c294475fda00931193d9821996f0d\\\"\\n}\", \"name\": \"shadow_snapshot_has_tree\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"spawn\\\",\\n    \\\"name\\\": \\\"coordinator\\\",\\n    \\\"ok\\\": true,\\n    \\\"role\\\": \\\"coordinator\\\",\\n    \\\"step_id\\\": 4\\n  },\\n  \\\"domain\\\": \\\"research\\\",\\n  \\\"estimate\\\": null,\\n  \\\"goal\\\": \\\"Synthesize the research notes into notes.md from sources.md\\\",\\n  \\\"next\\\": \\\"Turn 1 is dispatched; end your turn cleanly and let t\", \"name\": \"launch_ok_in_non_git\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 501,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"C:\\\\\\\\Users\\\\\\\\mahdi\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytest-5541\\\\\\\\test_scenario_scenario_04_0\\\\\\\\bench\\\\\\\\scenario-04\\\\\\\\notes\\\\\\\\notes.md\\\"\\n}\", \"name\": \"synthesis_write_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"\\\",\\n  \\\"head\\\": \\\"bfd9d1c33c3306d738625874856f1c70c755a64e\\\",\\n  \\\"ok\\\": true,\\n  \\\"paths\\\": {\\n    \\\"notes.md\\\": \\\"1797199206643210900:501\\\"\\n  }\\n}\", \"name\": \"shadow_sees_delta\", \"ok\": true}, {\"detail\": \"{\\n  \\\"domain_pack\\\": \\\"\\\",\\n  \\\"files\\\": {\\n    \\\"markdown\\\": [\\n      \\\"notes.md\\\"\\n    ]\\n  },\\n  \\\"include_console\\\": true,\\n  \\\"kinds\\\": [\\n    \\\"markdown\\\"\\n  ],\\n  \\\"label\\\": \\\"oracle:markdown notes.md\\\",\\n  \\\"missing\\\": [],\\n  \\\"oracle_type\\\": \\\"builtin\\\",\\n  \\\"pack_checks\\\": [],\\n  \\\"paths\\\": {\\n    \\\"markdown\\\": [\\n      \\\"C:\\\\\\\\Users\\\\\\\\mahd\", \"name\": \"doc_oracle_planned\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checks\\\": [\\n    {\\n      \\\"check\\\": \\\"utf8\\\",\\n      \\\"detail\\\": \\\"\\\",\\n      \\\"file\\\": \\\"notes.md\\\",\\n      \\\"kind\\\": \\\"markdown\\\",\\n      \\\"ok\\\": true\\n    },\\n    {\\n      \\\"check\\\": \\\"non_empty\\\",\\n      \\\"detail\\\": \\\"\\\",\\n      \\\"file\\\": \\\"notes.md\\\",\\n      \\\"kind\\\": \\\"markdown\\\",\\n      \\\"ok\\\": true\\n    },\\n    {\\n      \\\"check\\\": \\\"required_headings\\\",\\n      \\\"detail\\\": \\\"\\\",\\n      \\\"file\\\": \\\"notes.md\\\",\\n      \\\"kind\\\": \\\"markdown\\\",\\n      \\\"ok\\\": tru\", \"name\": \"doc_oracle_passes\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 416,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"C:\\\\\\\\Users\\\\\\\\mahdi\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytest-5541\\\\\\\\test_scenario_scenario_04_0\\\\\\\\bench\\\\\\\\scenario-04\\\\\\\\notes\\\\\\\\appendix.md\\\"\\n}\", \"name\": \"second_lane_write_ok\", \"ok\": true}, {\"detail\": \"appendix.md added\", \"name\": \"second_lane_submit\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 3,\\n    \\\"command\\\": \\\"oracle:markdown notes.md\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 0.7,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 3,\\n  \\\"message_id\\\": 3,\\n  \\\"next\\\": \\\"End your turn now to wait for review or follow-up updates.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-04-0\\\",\\n  \\\"status\\\": \\\"done\\\",\\n  \\\"step_id\\\": 1\\n}\", \"name\": \"submit_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"artifact_id\\\": 3,\\n  \\\"command\\\": \\\"oracle:markdown notes.md\\\",\\n  \\\"degraded\\\": false,\\n  \\\"elapsed_ms\\\": 0.7,\\n  \\\"oracle_type\\\": \\\"builtin\\\",\\n  \\\"returncode\\\": 0\\n}\", \"name\": \"submit_auto_verified_doc\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 42,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"C:\\\\\\\\Users\\\\\\\\mahdi\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytest-5541\\\\\\\\test_scenario_scenario_04_0\\\\\\\\bench\\\\\\\\scenario-04\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\swarm-bus\\\\\\\\sessions\\\\\\\\owner\\\\\\\\scratch\\\\\\\\sw-bench-cenario-04-0\\\\\\\\verification-report.md\\\"\\n}\", \"name\": \"judge_report_write_ok\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"id\\\": 5,\\n    \\\"name\\\": \\\"verification-report.md\\\",\\n    \\\"type\\\": \\\"file\\\"\\n  }\\n]\", \"name\": \"report_routed_to_cas_artifact\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checks\\\": [\\n    {\\n      \\\"check\\\": \\\"utf8\\\",\\n      \\\"detail\\\": \\\"\\\",\\n      \\\"file\\\": \\\"notes.md\\\",\\n      \\\"kind\\\": \\\"markdown\\\",\\n      \\\"ok\\\": true\\n    },\\n    {\\n      \\\"check\\\": \\\"non_empty\\\",\\n      \\\"detail\\\": \\\"\\\",\\n      \\\"file\\\": \\\"notes.md\\\",\\n      \\\"kind\\\": \\\"markdown\\\",\\n      \\\"ok\\\": true\\n    },\\n    {\\n      \\\"check\\\": \\\"require\", \"name\": \"judge_ran_own_oracle\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-04-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 7, \"cold_start_s\": 0.2886, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"report_artifacts\": [{\"id\": 5, \"name\": \"verification-report.md\", \"type\": \"file\"}]}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Knowledge synthesis (P5, non-git folder: shadow git, CAS report, doc oracle)\", \"production_gaps\": [], \"scenario\": 4, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-04-0\"], \"steps\": true, \"summary\": true}, \"title\": \"P5 knowledge synthesis in a non-git folder via shadow git and a routed verifier report\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_04"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 4,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 7,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.2886,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "report_artifacts": [
+          {
+            "id": 5,
+            "name": "verification-report.md",
+            "type": "file"
+          }
+        ],
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Knowledge synthesis (P5, non-git folder: shadow git, CAS report, doc oracle)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 19,
+      "checks_passed": 19
+    }
+  }
+}

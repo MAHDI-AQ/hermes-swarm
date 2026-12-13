@@ -1,0 +1,73 @@
+{
+  "audit_id": "v27-2026-12-13",
+  "auditor": "swarmbench",
+  "commit": "57624997602ba9b501ad0a469b1664c196990496",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-10",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 10 holds: Phone-remote cockpit serves a small board API v3 payload, accepts /say, refuses strangers",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 37.9,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 2,\\n  \\\"merge_queue\\\": {\\n    \\\"integrate_branch\\\": \\\"swarm/sw-bench-cenario-10-0/integrate\\\",\\n    \\\"int\", \"name\": \"submit_ok\", \"ok\": true}, {\"detail\": \"v=3\", \"name\": \"board_api_v3\", \"ok\": true}, {\"detail\": \"{\\n  \\\"breadcrumbs\\\": [\\n    {\\n      \\\"attempt\\\": 1,\\n      \\\"depth\\\": 0,\\n      \\\"label\\\": \\\"Primary\\\",\\n      \\\"max_attempts\\\": 1,\\n      \\\"scope_id\\\": \\\"sw-bench-cenario-10-0\\\",\\n      \\\"state\\\": \\\"open\\\",\\n      \\\"tier\\\": \\\"B\\\"\\n    }\\n  ],\\n  \\\"closed_by\\\": null,\\n  \\\"closed_ts\\\": null,\\n  \\\"cost_usd\\\": 0.02,\\n  \\\"created_ts\\\": 1797199233.\", \"name\": \"scope_visible\", \"ok\": true}, {\"detail\": \"{\\n  \\\"members\\\": 2,\\n  \\\"overview\\\": 16,\\n  \\\"scopes_tree\\\": 1\\n}\", \"name\": \"workstreams_present\", \"ok\": true}, {\"detail\": \"32145 bytes at board_limit=20\", \"name\": \"phone_sized_payload\", \"ok\": true}, {\"detail\": \"null\", \"name\": \"needs_you_false\", \"ok\": true}, {\"detail\": \"200\", \"name\": \"state_route_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"active_scope\\\": {\\n    \\\"breadcrumbs\\\": [\\n      {\\n        \\\"attempt\\\": 1,\\n        \\\"depth\\\": 0,\\n        \\\"label\\\": \\\"Primary\\\",\\n        \\\"max_attempts\\\": 1,\\n        \\\"scope_id\\\": \\\"sw-bench-cenario-10-0\\\",\\n       \", \"name\": \"route_payload_matches_projection\", \"ok\": true}, {\"detail\": \"200 {\\n  \\\"count\\\": 1,\\n  \\\"generated_at\\\": \\\"2026-12-14T01:00:34+03:00\\\",\\n  \\\"ok\\\": true,\\n  \\\"repo\\\": \\\"current\\\",\\n  \\\"repo_label\\\": \\\"repo\\\",\\n  \\\"repo_root\\\": \\\"c:\\\\\\\\users\\\\\\\\mahdi\\\\\\\\appdata\\\\\\\\local\\\\\\\\temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytes\", \"name\": \"swarms_route_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"count\\\": 1,\\n  \\\"generated_at\\\": \\\"2026-12-14T01:00:34+03:00\\\",\\n  \\\"ok\\\": true,\\n  \\\"repo\\\": \\\"current\\\",\\n  \\\"repo_label\\\": \\\"repo\\\",\\n  \\\"repo_root\\\": \\\"c:\\\\\\\\users\\\\\\\\mahdi\\\\\\\\appdata\\\\\\\\local\\\\\\\\temp\\\\\\\\pytest-of-mahdi\\\\\\\\pytes\", \"name\": \"current_swarm_listed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"attachments\\\": [],\\n  \\\"db_id\\\": 3,\\n  \\\"kind\\\": \\\"steer\\\",\\n  \\\"member_state\\\": \\\"\\\",\\n  \\\"message_id\\\": 3,\\n  \\\"nudged\\\": false,\\n  \\\"ok\\\": true,\\n  \\\"resolved\\\": false,\\n  \\\"resumed\\\": false,\\n  \\\"room\\\": \\\"sw-bench-cenario-1\", \"name\": \"say_route_ok\", \"ok\": true}, {\"detail\": \"the posted message is in the next state payload\", \"name\": \"phone_message_in_feed\", \"ok\": true}, {\"detail\": \"403\", \"name\": \"unauthenticated_viewer_refused\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-10-0\\\",\\n  \\\"step_id\\\": 1,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}], \"metrics\": {\"child_turns\": 4, \"cold_start_s\": 0.4712, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"gate_refused\": \"scope has non-terminal or unverified steps\", \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"phone\": {\"feed_has_message\": true, \"say_status\": 200, \"state_bytes\": 32145, \"state_route_status\": 200}, \"state_bytes\": 32145, \"state_route_status\": 200}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"close gate refused a clean close (correct governance: unfinished plan lanes); teardown force-closed verified: scope has non-terminal or unverified steps\"], \"plan_row\": \"Phone-remote cockpit (board v3 under 96 KB, feed round-trip, auth refusal)\", \"production_gaps\": [], \"scenario\": 10, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-10-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Phone-remote cockpit serves a small board API v3 payload, accepts /say, refuses strangers\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_10"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 10,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 4,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.4712,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "state_bytes": 32145,
+        "state_route_status": 200,
+        "phone": {
+          "state_bytes": 32145,
+          "feed_has_message": true,
+          "state_route_status": 200,
+          "say_status": 200
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true,
+          "gate_refused": "scope has non-terminal or unverified steps"
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Phone-remote cockpit (board v3 under 96 KB, feed round-trip, auth refusal)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 14,
+      "checks_passed": 14
+    }
+  }
+}

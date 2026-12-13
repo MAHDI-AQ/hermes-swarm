@@ -3,12 +3,12 @@
 The bench does not invent a second reporting format: a scenario result is one *finding*
 in the audit vocabulary the release gate already parses — ``audit_id`` / ``auditor`` /
 ``commit`` / ``domain`` / ``findings[]`` — where ``question_id`` is the scenario number
-(``BENCH-01`` … ``BENCH-10``), ``verdict`` is ``PASS``/``FAIL`` and ``severity`` marks
+(``BENCH-01`` … ``BENCH-15``), ``verdict`` is ``PASS``/``FAIL`` and ``severity`` marks
 the gate weight.
 
 Two schema deltas are deliberate and asserted by the suite (``test_swarmbench.py``):
 
-1. ``audit_id`` accepts ``v26-…`` (the audit schema is pinned to ``v25-``);
+1. ``audit_id`` accepts ``v26-…`` / ``v27-…`` (the audit schema is pinned to ``v25-``);
 2. ``auditor`` accepts ``swarmbench`` so a bench record is never mistaken for a human
    auditor's package.
 
@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -28,6 +29,11 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 AUDIT_SCHEMA_PATH = REPO_ROOT / "docs" / "v25" / "finding.schema.json"
 DOMAIN = "OPS"
 AUDITOR = "swarmbench"
+#: The release line these records belong to. ``SWARMBENCH_AUDIT_PREFIX`` lets a later release
+#: archive receipts without editing code, exactly like ``SWARMBENCH_COMMIT``.
+AUDIT_PREFIX = "v27"
+MAX_SCENARIO = 15
+
 
 
 def repo_commit() -> str:
@@ -56,14 +62,23 @@ def extended_schema() -> dict[str, Any]:
     """The audit schema with exactly the two documented deltas applied."""
     schema = json.loads(AUDIT_SCHEMA_PATH.read_text(encoding="utf-8"))
     props = schema["properties"]
-    props["audit_id"] = {"type": "string", "pattern": "^v(25|26)-[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+    props["audit_id"] = {"type": "string", "pattern": "^v(25|26|27)-[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
     props["auditor"] = {"type": "string", "enum": [*props["auditor"]["enum"], AUDITOR]}
     return schema
 
 
-def audit_id(stamp: str | None = None) -> str:
-    """``v26-YYYY-MM-DD``: the audit id pattern, one bench run per day/commit."""
-    return f"v26-{stamp or '2026-12-12'}"
+def audit_id(stamp: str | None = None, *, prefix: str | None = None) -> str:
+    """``v27-YYYY-MM-DD``: the audit id pattern, one bench run per day/commit.
+
+    The default stamp is the run's own UTC date (``SWARMBENCH_STAMP`` overrides it), matching the
+    receipt's ``generated_at``, so a record never claims to be from a day it was not measured on.
+    """
+    line = (prefix or os.environ.get("SWARMBENCH_AUDIT_PREFIX") or AUDIT_PREFIX).strip().lstrip("-")
+    if not line.startswith("v"):
+        line = f"v{line}"
+    day = (stamp or os.environ.get("SWARMBENCH_STAMP") or time.strftime("%Y-%m-%d", time.gmtime())).strip()
+    return f"{line}-{day}"
+
 
 
 def finding_item(
@@ -143,7 +158,7 @@ def record_metrics_schema() -> dict[str, Any]:
         "type": "object",
         "required": ["scenario", "metrics"],
         "properties": {
-            "scenario": {"type": "integer", "minimum": 1, "maximum": 10},
+            "scenario": {"type": "integer", "minimum": 1, "maximum": MAX_SCENARIO},
             "metrics": {
                 "type": "object",
                 "required": [
