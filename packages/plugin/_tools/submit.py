@@ -1,7 +1,7 @@
 """Swarm tools submodule: submit."""
 from __future__ import annotations
 
-import contextlib, json, os, re, time
+import contextlib, json, os, re, subprocess, time
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +175,10 @@ def _validate_contract_requirements(
     for k in ("verdict_data", "structured_output"):
         d_val = _t._parse_json_dict_arg(args.get(k))
         if d_val:
+            # MOD-10: keep the container key itself as well as flattening its inner keys, so a
+            # step declaring ``required_fields: ["verdict_data"]`` (or ``["structured_output"]``)
+            # is satisfiable; previously the wrapper was dropped and the contract could never pass.
+            merged[k] = d_val
             merged.update(d_val)
     for k in ("checks", "artifacts_produced", "files", "files_changed", "evidence", "evidence_refs", "attachments", "summary", "verdict", "outcome", "status"):
         if k in args and args[k] is not None and args[k] != "":
@@ -373,6 +377,133 @@ def _find_prior_submit(
     return None
 
 
+class _WorktreeCommitError(Exception):
+    """A lane commit/integration failure that must fail ``hive_submit`` instead of being swallowed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        next_step: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.next_step = next_step
+        self.details: dict[str, Any] = dict(details or {})
+
+
+def _commit_remediation(
+    state: str,
+    *,
+    lane: str,
+    wt_path: str,
+    proj_root: str,
+    error: str,
+) -> str:
+    """Exact ``next=`` copy for a worktree commit/integration failure (PROJ-08)."""
+    wt = wt_path.replace("\\", "/") or "<worktree>"
+    repo_disp = proj_root.replace("\\", "/") or "<repo>"
+    if state == "repo_lock_stale":
+        return (
+            f"Another git process holds the lock on {repo_disp}. "
+            "Wait for it to finish (or delete a stale .git/index.lock), then call "
+            "hive_submit(outcome='done') again — your worktree edits are untouched."
+        )
+    if "timed out" in error.lower():
+        return (
+            f"The git commit for lane '{lane}' timed out (a pre-commit hook may be hanging). "
+            f"Run `git -C {wt} status` and `git -C {wt} commit -m <message>` yourself, fix whatever "
+            "blocks the hook, then call hive_submit(outcome='done') again."
+        )
+    return (
+        f"Inspect `git -C {wt} status` and `git -C {wt} commit -m <message>` for lane '{lane}', resolve "
+        "the reported git error (a rejected hook, an index lock, or an oversized/generated file that "
+        "belongs in .gitignore or hive_artifact), then call hive_submit(outcome='done') again. "
+        "Nothing was recorded as done, so the resubmit is safe."
+    )
+
+
+def _land_worktree_commit(
+    conn: Any,
+    scope_id: str,
+    step: dict[str, Any],
+    *,
+    session_id: str = "",
+    canon_caller: str = "",
+) -> dict[str, Any] | None:
+    """Commit the caller's lane worktree and enqueue it for integration (PROJ-08).
+
+    Returns the merge-queue result, or ``None`` when the step has no lane worktree. Raises
+    ``_WorktreeCommitError`` for a timeout, ``commit_failed``, ``repo_lock_stale`` or ``error``
+    so ``hive_submit`` fails typed *before* the step is recorded done — a commit failure must
+    never look like a successful handback.
+    """
+    step_pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
+    if not isinstance(step_pkt, dict):
+        step_pkt = {}
+    wt_member = _t._bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
+    wt_path = str((wt_member or {}).get("worktree_path") or step_pkt.get("worktree_path") or "").strip()
+    wt_branch = str(step_pkt.get("branch_name") or "").strip()
+    proj_root = str(step_pkt.get("project_root") or _t._scope_project_root(conn, scope_id) or "").strip()
+    if not (wt_path and wt_branch and proj_root and hasattr(_t._driver, "enqueue_and_rebase_worktree")):
+        return None
+    step_id = int(step.get("step_id") or 0)
+    lane = str(step.get("lane_key") or step.get("name") or canon_caller or session_id or f"step-{step_id}")
+    try:
+        res = _t._driver.enqueue_and_rebase_worktree(
+            conn,
+            scope_id,
+            step_id,
+            lane,
+            wt_branch,
+            wt_path,
+            proj_root,
+            _t._bus_root_for_conn(conn),
+            base_sha=str(step_pkt.get("base_sha") or ""),
+        )
+    except subprocess.TimeoutExpired as exc:
+        err = f"git commit/status/add timed out for lane '{lane}': {exc}"
+        raise _WorktreeCommitError(
+            err,
+            error_code="worktree_commit_failed",
+            next_step=_commit_remediation("timeout", lane=lane, wt_path=wt_path, proj_root=proj_root, error=err),
+            details={"state": "timeout", "lane": lane, "worktree_path": wt_path, "branch_name": wt_branch},
+        ) from exc
+    except Exception as exc:
+        err = f"enqueue_and_rebase_worktree raised for lane '{lane}': {exc}"
+        raise _WorktreeCommitError(
+            err,
+            error_code="worktree_commit_failed",
+            next_step=_commit_remediation("error", lane=lane, wt_path=wt_path, proj_root=proj_root, error=err),
+            details={"state": "error", "lane": lane, "worktree_path": wt_path, "branch_name": wt_branch},
+        ) from exc
+    out = res if isinstance(res, dict) else {}
+    state = str(out.get("state") or "").strip().lower()
+    # ``conflict`` is a handled handback (refinery repairs it); only a failed commit, a stale repo
+    # lock or a hard error means the lane's work did not land.
+    if state in ("commit_failed", "repo_lock_stale", "error") or str(out.get("error_code") or "").strip().lower() in (
+        "commit_failed",
+        "repo_lock_stale",
+    ):
+        err = str(out.get("error") or out.get("reason") or f"worktree commit failed for lane '{lane}'").strip()
+        raise _WorktreeCommitError(
+            err[:1600] or f"worktree commit failed for lane '{lane}'",
+            error_code="worktree_commit_failed",
+            next_step=_commit_remediation(state or "error", lane=lane, wt_path=wt_path, proj_root=proj_root, error=err),
+            details={
+                "state": state or "error",
+                "queue_id": int(out.get("queue_id") or 0),
+                "lane": lane,
+                "worktree_path": wt_path,
+                "branch_name": wt_branch,
+                "integrate_branch": str(out.get("integrate_branch") or ""),
+            },
+        )
+    return out or None
+
+
 def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     with _t._open_tool_ctx(
         args,
@@ -525,12 +656,29 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     if structured_output:
         structured_bundle["structured_output"] = structured_output
     status_hint = {"completed": "done", "complete": "done", "ok": "done", "success": "done"}.get(raw_status, raw_status or "done")
+    merge_q_res: dict[str, Any] | None = None
     if (
         status_hint == "done"
         and not raw_verdict
         and not judge_without_own_step
         and not (step_prof.can_judge or caller_is_judge)
     ):
+        # PROJ-08: land the lane commit BEFORE the replay short-circuit and BEFORE step_submit.
+        # A timeout / commit_failed / repo_lock_stale / error must surface as a typed failure:
+        # step 1227-1242 used to swallow it with logger.warning and still return ok.
+        try:
+            merge_q_res = _land_worktree_commit(
+                conn, scope_id, step, session_id=session_id, canon_caller=canon_caller
+            )
+        except _WorktreeCommitError as exc:
+            return _t._fail(
+                str(exc),
+                error_code=exc.error_code,
+                scope_id=scope_id,
+                step_id=step_id,
+                next=exc.next_step,
+                **exc.details,
+            )
         # LIFE-05: an identical replay of an already-recorded submission returns the prior result
         # (same message id/board_seq), skips attachment/artifact re-writes, and never appends a
         # second completion message to the board.
@@ -546,6 +694,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 board_seq=prior["board_seq"],
                 artifact_id=prior["artifact_id"],
                 idempotent_replay=True,
+                **({"merge_queue": merge_q_res} if merge_q_res else {}),
                 note="Replay of an already-recorded submission for this step/attempt; no new board message was posted.",
                 next="End your turn now to wait for review or follow-up updates.",
             )
@@ -1178,11 +1327,20 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             and step_eff.can_write
             and not caller_is_coord
         ):
+            runner_miss = bool(isinstance(gate, dict) and gate.get("runner_evidence_required"))
+            code_kw = {"error_code": "evidence_not_verification"} if runner_miss else {}
             return _t._fail(
                 str(gate.get("reason") or "missing valid exit=0 evidence"),
+                **code_kw,
                 scope_id=scope_id,
                 step_id=step_id,
-                next="Run verification checks after your latest edits and retry hive_submit.",
+                next=(
+                    "No recognized test/build/typecheck/lint run covers this tree. Run one (for example "
+                    "`pytest -q`, `npm test`, `tsc --noEmit` or your project's lint/build command) and retry "
+                    "hive_submit — version/help/collect-only/dry-run probes do not count as evidence."
+                    if runner_miss
+                    else "Run verification checks after your latest edits and retry hive_submit."
+                ),
             )
 
     if status_norm == "done":
@@ -1206,12 +1364,10 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 with contextlib.suppress(Exception):
                     _t._bus.claim_release_all(conn, scope_id, sid_rel)
 
-    merge_q_res: dict[str, Any] | None = None
     handback_files: list[dict[str, Any]] = []
     if status_norm == "done":
         wt_member = _t._bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
         wt_path = str((wt_member or {}).get("worktree_path") or step_pkt.get("worktree_path") or "").strip()
-        wt_branch = str(step_pkt.get("branch_name") or "").strip()
         proj_root_wt = str(step_pkt.get("project_root") or _t._scope_project_root(conn, scope_id) or "").strip()
         if wt_path and hasattr(_t._driver, "collect_worktree_handback_files"):
             with contextlib.suppress(Exception):
@@ -1224,22 +1380,6 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     float(step.get("started_ts") or 0.0),
                     project_root=proj_root_wt,
                 )
-        if wt_path and wt_branch and hasattr(_t._driver, "enqueue_and_rebase_worktree"):
-            if proj_root_wt:
-                try:
-                    merge_q_res = _t._driver.enqueue_and_rebase_worktree(
-                        conn,
-                        scope_id,
-                        step_id,
-                        str(step.get("lane_key") or step.get("name") or caller_lbl or f"step-{step_id}"),
-                        wt_branch,
-                        wt_path,
-                        proj_root_wt,
-                        _t._bus_root_for_conn(conn),
-                        base_sha=str(step_pkt.get("base_sha") or ""),
-                    )
-                except Exception as mq_exc:
-                    _t.logger.warning("enqueue_and_rebase_worktree failed: %s", mq_exc)
 
     _t._driver.signal_board_event()
     _wake_coordinator_on_leaf_submit(

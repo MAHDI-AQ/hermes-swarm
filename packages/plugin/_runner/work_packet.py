@@ -21,6 +21,7 @@ from .state import (
     _partition_owner_for_conn,
     _path_utils,
     _playbooks,
+    _policies,
     _publish_lifecycle_event,
     _runtime_cfg_flag,
     get_role_profile,
@@ -385,6 +386,458 @@ def _sanitized_repo_paths(paths: Any, project_root: str) -> list[Any]:
     return [
         _sanitized_repo_text(p, project_root) if isinstance(p, str) else p for p in paths
     ]
+
+
+# ── Wave 2.1 (VER-01/VER-06/CTX-09): ground-truth review brief ────────────────
+# A judge must review the tree that actually holds the change. Everything below resolves that
+# tree once (``resolve_review_tree``) so the launch binding, the packet brief and the diff all
+# agree on the same base/candidate SHAs, and renders a bounded unified diff plus an automatic
+# test-tamper warning instead of a bare path list.
+
+_JUDGE_DIFF_MAX_CHARS = 24_000
+_JUDGE_DIFF_MIN_CHARS = 2_000
+_JUDGE_STAT_MAX_CHARS = 1_600
+_JUDGE_CLIP_NOTE_FILES = 6
+_GIT_CAPTURE_TIMEOUT_S = 25
+_GIT_DIFF_TIMEOUT_S = 45
+
+_TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|specs?)/"
+    r"|(?:^|/)(?:test_[^/]+|[^/]+_test\.[A-Za-z0-9]+|[^/]+\.(?:spec|test)\.[A-Za-z0-9]+)$",
+    re.IGNORECASE,
+)
+_TEST_DEF_REMOVED_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+test_\w*|^\s*(?:it|test|describe)\s*\(|^\s*func\s+Test[A-Za-z0-9_]*\s*\("
+)
+_TEST_ASSERT_REMOVED_RE = re.compile(
+    r"(?:^|[^\w.])assert\b|self\.assert\w+\(|expect\s*\(|assert_(?:eq|ne)!|t\.(?:Error|Fatal)\("
+)
+_TEST_WEAKENING_RE = re.compile(
+    r"@pytest\.mark\.(?:skip|skipif|xfail)|pytest\.(?:skip|xfail)\s*\(|@unittest\.skip"
+    r"|\.skip\s*\(|\.only\s*\(|(?:^|[^\w])(?:fit|xit|fdescribe|xdescribe)\s*\("
+    r"|#\[ignore\]|#\[cfg\(test\)\]\s*$|t\.Skip\s*\(|@Ignore\b",
+    re.IGNORECASE,
+)
+
+
+def _git_module() -> Any:
+    """The plugin's git helpers, loaded lazily so packet compilation never imports git early."""
+    try:
+        from . import worktrees_git as mod
+    except Exception:
+        try:
+            import importlib
+
+            mod = importlib.import_module("_runner.worktrees_git")
+        except Exception:
+            return None
+    return mod
+
+
+def _git_out(cwd: str, args: list[str], *, timeout: int = _GIT_CAPTURE_TIMEOUT_S) -> str:
+    """Run one read-only git command and return stdout (``""`` on any failure)."""
+    mod = _git_module()
+    runner = getattr(mod, "_run_git", None) if mod is not None else None
+    if not callable(runner) or not cwd or not os.path.isdir(cwd):
+        return ""
+    try:
+        proc = runner(cwd, args, timeout=timeout)
+    except Exception:
+        return ""
+    if int(getattr(proc, "returncode", 1) or 0) != 0:
+        return ""
+    return str(getattr(proc, "stdout", "") or "")
+
+
+def _wt_slug(value: str, fallback: str = "scope") -> str:
+    mod = _git_module()
+    slug_fn = getattr(mod, "_safe_wt_slug", None) if mod is not None else None
+    if callable(slug_fn):
+        try:
+            return str(slug_fn(value, fallback))
+        except Exception:
+            pass
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(value or "").strip())
+    return cleaned.strip("_-") or fallback
+
+
+def _is_git_work_tree(cwd: str) -> bool:
+    return _git_out(cwd, ["rev-parse", "--is-inside-work-tree"], timeout=10).strip().lower() == "true"
+
+
+def _rev_commit(cwd: str, ref: str) -> str:
+    """Resolve *ref* (branch, SHA or ``HEAD``) to a full commit SHA; ``""`` when unknown."""
+    raw = str(ref or "").strip()
+    if not raw or not cwd or not os.path.isdir(cwd):
+        return ""
+    return _git_out(cwd, ["rev-parse", "--verify", "--quiet", f"{raw}^{{commit}}"], timeout=10).strip()
+
+
+def _current_branch(cwd: str) -> str:
+    name = _git_out(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10).strip()
+    return "" if name in ("", "HEAD") else name
+
+
+def _merge_base(cwd: str, rev: str) -> str:
+    return _git_out(cwd, ["merge-base", "HEAD", str(rev or "HEAD")], timeout=10).strip()
+
+
+def _packet_project_root(scope: dict | None, packet: dict | None) -> str:
+    pkt = packet or {}
+    loop_spec = _json_loads((scope or {}).get("loop_spec_json"), {})
+    return (
+        str(pkt.get("project_root") or "").strip()
+        or str((loop_spec or {}).get("project_root") or "").strip()
+    )
+
+
+def resolve_review_tree(
+    conn: Any,
+    scope_id: str,
+    step: Any = None,
+    packet: dict | None = None,
+    *,
+    project_root: str = "",
+) -> dict[str, Any]:
+    """Resolve the exact git tree a judge must inspect for this verdict target.
+
+    Order: the explicit target step's submitted lane commit → the scope's combined
+    ``swarm/<scope>/integrate`` branch → the newest lane branch in the scope → ``project_root``
+    HEAD. Only the last fallback is project_root, and it is labelled ``kind='project_root'`` so
+    the packet can warn that no candidate tree exists. Never raises.
+    """
+    out: dict[str, Any] = {
+        "kind": "none",
+        "project_root": "",
+        "base_sha": "",
+        "candidate_sha": "",
+        "branch": "",
+        "target_step_id": 0,
+        "worktree_path": "",
+        "integrate_branch": "",
+        "reason": "",
+    }
+    try:
+        step_row = _step_fetch(conn, scope_id, step) if isinstance(step, int) else dict(step or {})
+        pkt = dict(packet if packet is not None else _json_loads((step_row or {}).get("work_packet_json"), {}))
+        scope = _bus.scope_get(conn, scope_id) or {}
+        root = str(project_root or "").strip() or _packet_project_root(scope, pkt)
+        out["project_root"] = root
+        if not root or not os.path.isdir(root):
+            out["reason"] = "no project root"
+            return out
+        if not _is_git_work_tree(root):
+            # A non-git project has no commit to pin. shadow_git keeps the pre-image, but a
+            # read-only inspector still reads the live files, so the packet says so explicitly.
+            out["kind"] = "shadow"
+            out["reason"] = "project root is not a git work tree"
+            return out
+
+        integrate_branch = str(pkt.get("verify_integrate_branch") or "").strip() or (
+            f"swarm/{_wt_slug(scope_id)}/integrate"
+        )
+        out["integrate_branch"] = integrate_branch
+        target_id = int(pkt.get("verify_of_step") or pkt.get("target_step_id") or 0)
+        out["target_step_id"] = target_id
+        loop_base = str((_json_loads(scope.get("loop_spec_json"), {}) or {}).get("base_sha") or "").strip()
+        own_step_id = int((step_row or {}).get("step_id") or 0) if isinstance(step_row, dict) else 0
+
+        # 1. the explicit target lane: its live worktree HEAD, else its recorded branch.
+        target = _step_fetch(conn, scope_id, target_id) if target_id > 0 else None
+        if target is not None:
+            t_pkt = _json_loads(target.get("work_packet_json"), {})
+            wt = str(t_pkt.get("worktree_path") or "").strip()
+            if not wt:
+                cs = str(target.get("child_session") or "").strip()
+                if cs:
+                    member = _bus.member_row(conn, scope_id, cs) or {}
+                    wt = str(member.get("worktree_path") or "").strip()
+            branch = str(t_pkt.get("branch_name") or "").strip()
+            cand = _rev_commit(wt, "HEAD") if (wt and os.path.isdir(wt)) else ""
+            if not branch and cand:
+                branch = _current_branch(wt)
+            if not cand and branch:
+                cand = _rev_commit(root, branch)
+            if cand:
+                base = str(t_pkt.get("base_sha") or target.get("git_base_sha") or "").strip()
+                out.update(
+                    {
+                        "kind": "lane",
+                        "candidate_sha": cand,
+                        "base_sha": base or _merge_base(root, cand),
+                        "branch": branch,
+                        "worktree_path": wt,
+                    }
+                )
+                return out
+
+        # 2. combined work: the integrate branch is what a "verify the whole thing" judge reviews.
+        int_sha = _rev_commit(root, integrate_branch)
+        if int_sha:
+            base = str(pkt.get("base_sha") or (step_row or {}).get("git_base_sha") or loop_base or "").strip()
+            out.update(
+                {
+                    "kind": "integrate",
+                    "candidate_sha": int_sha,
+                    "base_sha": base or _merge_base(root, int_sha),
+                    "branch": integrate_branch,
+                }
+            )
+            return out
+
+        # 3. newest submitted lane branch in this scope (a judge dispatched without a target).
+        for row in sorted(_steps_in_scope(conn, scope_id) or [], key=lambda r: int(r.get("step_id") or 0), reverse=True):
+            sid = int(row.get("step_id") or 0)
+            if sid == own_step_id or sid == 0:
+                continue
+            r_pkt = _json_loads(row.get("work_packet_json"), {})
+            branch = str(r_pkt.get("branch_name") or "").strip()
+            cand = _rev_commit(root, branch) if branch else ""
+            if not cand:
+                continue
+            out.update(
+                {
+                    "kind": "lane",
+                    "candidate_sha": cand,
+                    "base_sha": str(r_pkt.get("base_sha") or row.get("git_base_sha") or "").strip()
+                    or _merge_base(root, cand),
+                    "branch": branch,
+                    "target_step_id": sid,
+                }
+            )
+            return out
+
+        # 4. nothing submitted yet: project_root HEAD is all there is, and it is labelled.
+        head = _rev_commit(root, "HEAD")
+        out.update(
+            {
+                "kind": "project_root" if head else "none",
+                "candidate_sha": head,
+                "base_sha": str(
+                    pkt.get("base_sha") or (step_row or {}).get("git_base_sha") or loop_base or ""
+                ).strip(),
+                "reason": "no submitted candidate tree in this scope",
+            }
+        )
+        return out
+    except Exception as exc:  # never break packet compilation or a spawn on review resolution
+        logger.debug("resolve_review_tree failed (%s): %s", scope_id, exc)
+        out["reason"] = f"resolution error: {exc}"
+        return out
+
+
+def is_test_path(path: str) -> bool:
+    """True for a path a test suite would collect (``test_*``, ``*_test.*``, ``tests/**``, ...)."""
+    rel = str(path or "").strip().replace("\\", "/").lstrip("./")
+    return bool(rel) and bool(_TEST_PATH_RE.search(rel))
+
+
+def test_integrity_findings(diff_text: str, *, limit: int = 8) -> list[str]:
+    """Scan a unified diff for weakened tests: deleted cases/assertions, added skips and ``.only``.
+
+    Returns human-readable findings (empty when nothing looks tampered with). This is a *banner*,
+    not a verdict: a judge still decides whether a deleted assertion is legitimate.
+    """
+    findings: list[str] = []
+    per_file: dict[str, dict[str, int]] = {}
+    weakened: list[str] = []
+    deleted_files: list[str] = []
+    header_path = ""
+    cur_path = ""
+    for raw_line in str(diff_text or "").splitlines():
+        line = raw_line
+        if line.startswith("diff --git "):
+            match = re.match(r"diff --git a/(.+?) b/(.+)$", line)
+            header_path = match.group(2).strip() if match else ""
+            cur_path = header_path
+            continue
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                if header_path and is_test_path(header_path):
+                    deleted_files.append(header_path)
+                cur_path = ""
+            else:
+                cur_path = target[2:] if target.startswith("b/") else target
+            continue
+        if not cur_path or not is_test_path(cur_path):
+            continue
+        stats = per_file.setdefault(cur_path, {"tests": 0, "asserts": 0})
+        if line.startswith("+") and not line.startswith("+++"):
+            body = line[1:]
+            match_w = _TEST_WEAKENING_RE.search(body)
+            if match_w:
+                token = body.strip()[:80]
+                if token and token not in weakened:
+                    weakened.append(f"{cur_path}: added `{token}`")
+        elif line.startswith("-") and not line.startswith("---"):
+            body = line[1:]
+            if _TEST_DEF_REMOVED_RE.search(body):
+                stats["tests"] += 1
+            elif _TEST_ASSERT_REMOVED_RE.search(body):
+                stats["asserts"] += 1
+    for path, stats in per_file.items():
+        if stats["tests"]:
+            findings.append(f"{path}: {stats['tests']} test case(s) deleted")
+        if stats["asserts"]:
+            findings.append(f"{path}: {stats['asserts']} assertion(s) deleted")
+    for path in deleted_files:
+        findings.append(f"{path}: whole test file deleted")
+    findings.extend(weakened)
+    return findings[: max(1, int(limit or 8))]
+
+
+def _judge_diff_budget(packet: dict | None) -> int:
+    """Dynamic unified-diff budget so a 32k model never overflows on a review packet."""
+    model = str((packet or {}).get("model") or (packet or {}).get("judge_model") or "").strip()
+    section = _JUDGE_DIFF_MAX_CHARS
+    budget_fn = getattr(_policies, "packet_context_budget", None)
+    if callable(budget_fn):
+        try:
+            section = int(dict(budget_fn(model)).get("section_chars") or section)
+        except Exception:
+            section = _JUDGE_DIFF_MAX_CHARS
+    return max(_JUDGE_DIFF_MIN_CHARS, min(_JUDGE_DIFF_MAX_CHARS, section))
+
+
+def bounded_unified_diff(
+    root: str,
+    base_sha: str,
+    candidate_sha: str,
+    *,
+    budget_chars: int = _JUDGE_DIFF_MAX_CHARS,
+) -> tuple[str, dict[str, Any]]:
+    """``git diff --stat`` + a char-bounded unified diff; reports what was omitted when clipped."""
+    meta: dict[str, Any] = {
+        "files": 0,
+        "insertions": 0,
+        "deletions": 0,
+        "clipped": False,
+        "omitted_files": 0,
+        "stat": "",
+    }
+    base, cand = str(base_sha or "").strip(), str(candidate_sha or "").strip()
+    if not root or not base or not cand or base == cand:
+        return "", meta
+    numstat = _git_out(root, ["diff", "--numstat", "--no-color", f"{base}..{cand}"], timeout=_GIT_CAPTURE_TIMEOUT_S)
+    files = 0
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        if parts[0].isdigit() and parts[1].isdigit():
+            meta["insertions"] += int(parts[0])
+            meta["deletions"] += int(parts[1])
+        files += 1
+    meta["files"] = files
+    stat = _git_out(root, ["diff", "--stat", "--no-color", f"{base}..{cand}"], timeout=_GIT_CAPTURE_TIMEOUT_S)
+    meta["stat"] = stat[: _JUDGE_STAT_MAX_CHARS].strip()
+    raw = _git_out(root, ["diff", "-U2", "--no-color", "--no-ext-diff", f"{base}..{cand}"], timeout=_GIT_DIFF_TIMEOUT_S)
+    if not raw:
+        return "", meta
+    limit = max(_JUDGE_DIFF_MIN_CHARS, int(budget_chars or _JUDGE_DIFF_MAX_CHARS))
+    if len(raw) <= limit:
+        return raw, meta
+    kept = raw[:limit].rstrip()
+    # Never end the brief mid-hunk header: cut back to the last complete hunk/file boundary.
+    for marker in ("\ndiff --git ", "\n@@ "):
+        cut = kept.rfind(marker)
+        if cut > limit // 2:
+            kept = kept[:cut].rstrip()
+            break
+    meta["clipped"] = True
+    kept_files = kept.count("diff --git ")
+    meta["omitted_files"] = max(0, files - kept_files)
+    return kept, meta
+
+
+def _judge_review_lines(
+    conn: Any,
+    scope_id: str,
+    scope: dict,
+    step_dict: dict,
+    packet: dict,
+    *,
+    project_root: str = "",
+    worktree_path: str = "",
+    budget_chars: int = 0,
+) -> list[str]:
+    """The ``Review brief`` block: Base/Candidate SHA, bounded unified diff, test-tamper banner."""
+    tree = resolve_review_tree(conn, scope_id, step_dict, packet, project_root=project_root)
+    base = str(tree.get("base_sha") or "")
+    cand = str(tree.get("candidate_sha") or "")
+    kind = str(tree.get("kind") or "none")
+    lines: list[str] = [
+        "Review brief (ground truth):",
+        f"- Base SHA: {base or '(unknown)'}",
+        f"- Candidate SHA: {cand or '(unknown)'}",
+    ]
+    if kind == "lane":
+        lines.append(
+            f"- Tree under review: submitted lane branch {tree.get('branch') or '(detached)'} "
+            "(the work as the writer left it, not project_root)"
+        )
+    elif kind == "integrate":
+        lines.append(f"- Tree under review: combined integrate branch {tree.get('branch')}")
+    elif kind == "project_root":
+        lines.append(
+            "- [GROUND-TRUTH WARNING] No submitted candidate tree was found for this review; the "
+            "tree under review is project_root HEAD. A PASS here cannot prove the change is committed."
+        )
+    elif kind == "shadow":
+        lines.append(
+            "- [GROUND-TRUTH WARNING] This project is not a git repository, so there is no commit SHA "
+            "to pin. Inspect the files you were given directly and say what you inspected."
+        )
+    if worktree_path:
+        sha_hint = f" at {(cand or '')[:12]}" if cand else ""
+        lines.append(
+            f"- Inspection worktree: {worktree_path}{sha_hint} (detached; exported as SWARM_WORKSPACE_ROOT). "
+            "Read every path and run every check there (pass cwd=... or `cd` into it first — a bare shell "
+            "command starts in the session cwd, not here). A project-root spelling of a file resolves to "
+            "its twin inside this tree."
+        )
+    if base and cand and base != cand:
+        diff_text, meta = bounded_unified_diff(
+            str(tree.get("project_root") or project_root),
+            base,
+            cand,
+            budget_chars=budget_chars or _JUDGE_DIFF_MAX_CHARS,
+        )
+        if meta.get("files"):
+            lines.append(
+                f"Diff summary: {meta['files']} file(s) changed, +{meta['insertions']} -{meta['deletions']}"
+            )
+        if meta.get("stat"):
+            lines.append("Diff stat:\n" + str(meta["stat"]))
+        if diff_text:
+            lines.append("Unified diff (bounded):\n```diff\n" + diff_text + "\n```")
+            if meta.get("clipped"):
+                omitted = int(meta.get("omitted_files") or 0)
+                lines.append(
+                    f"[Diff clipped to {len(diff_text)} chars"
+                    + (f"; {omitted} of {meta['files']} file(s) omitted" if omitted else "")
+                    + f". Run `git diff {base}..{cand} -- <path>` inside your inspection worktree for the rest.]"
+                )
+        # The tamper scan always reads the WHOLE change (a -U0 diff), never just the clipped brief,
+        # so a weakened test further down the diff is still called out.
+        scan_text = _git_out(
+            str(tree.get("project_root") or project_root),
+            ["diff", "-U0", "--no-color", f"{base}..{cand}"],
+            timeout=_GIT_DIFF_TIMEOUT_S,
+        )
+        findings = test_integrity_findings((scan_text or diff_text)[:500_000])
+        if findings:
+            banner = ["[TEST INTEGRITY WARNING] This diff changes tests in a way that can hide regressions:"]
+            banner.extend(f"- {item}" for item in findings)
+            banner.append(
+                "- Confirm each change is legitimate (a renamed/removed obsolete case) before submitting PASS; "
+                "deleted assertions or new skips that dodge the requirement are a FAIL."
+            )
+            lines.append("\n".join(banner))
+    elif cand and base and base == cand:
+        lines.append("- Diff: the candidate tree is identical to its base commit (no change to review).")
+    return lines
 
 
 def _lane_scratch_dir(
@@ -804,6 +1257,26 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         oracle_lines = _bus.oracle_packet_lines(conn, scope_id)
         if oracle_lines:
             lines.append("\n".join(oracle_lines))
+    # Wave 2.1 (VER-01/VER-06/CTX-09): a judge gets the exact Base/Candidate SHAs, a bounded
+    # unified diff and an automatic test-tamper banner — never a bare path list, and never a
+    # silent review of a stale project_root.
+    if profile.can_judge:
+        with contextlib.suppress(Exception):
+            judge_wt = ""
+            if packet.get("judge_worktree"):
+                judge_wt = str(packet.get("worktree_path") or "").strip()
+            review_lines = _judge_review_lines(
+                conn,
+                scope_id,
+                scope,
+                step_dict,
+                packet,
+                project_root=project_root_pkt,
+                worktree_path=judge_wt,
+                budget_chars=_judge_diff_budget(packet),
+            )
+            if review_lines:
+                lines.append("\n".join(review_lines))
     if failure_delta:
         lines.append(f"Prior feedback:\n{failure_delta}")
     if context_ptrs:

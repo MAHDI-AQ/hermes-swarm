@@ -535,7 +535,322 @@ def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, 
         return v == "PASS"
     return False
 
-_CD_PREFIX_RE = re.compile(r"^\s*(?:cd(?:\s+/d)?|pushd|Set-Location)\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))\s*(?:&&|;)\s*", re.IGNORECASE)
+# ── VER-03: anti-gaming evidence classification (single source of truth) ─────
+#
+# Evidence is a trust boundary. A command that only reports a tool's version, prints
+# its help, discovers tests without running them, does a dry run, or prints a constant
+# proves nothing about the code under review, so it may never become PASS evidence.
+# Both the post_tool recorder and ``gate_eval`` use the classifiers below; nothing
+# else may re-implement them.
+
+#: Shell verbs that never produce verification evidence on their own.
+NON_EVIDENCE_SHELL_VERBS = frozenset(
+    {
+        "ls", "dir", "find", "wc", "head", "tail", "cat", "sed", "grep", "rg", "pwd", "echo", "date",
+        "mkdir", "rm", "cp", "mv", "chmod", "chown", "netstat", "ps", "which", "where", "env", "cd",
+        "pushd", "popd", "stat", "file", "du", "df", "tree", "type", "more", "less", "sort", "uniq",
+        "basename", "dirname", "realpath", "readlink", "true", "false", "get-childitem", "gci",
+        "get-content", "gc", "select-string", "sls", "measure-object", "select-object", "format-table",
+        "out-string", "printf", "write-output", "write-host", "set", "export", "unset", "sleep",
+    }
+)
+
+#: Flags that turn a command into a probe rather than a run.
+NON_EVIDENCE_FLAGS = frozenset(
+    {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run", "--dryrun"}
+)
+
+#: Verbs whose ``-v`` means "print a version", never "be verbose about a real run".
+_VERSION_FLAG_VERBS = frozenset(
+    {
+        "python", "python2", "python3", "py", "pip", "pip3", "node", "nodejs", "npm", "npx", "pnpm",
+        "yarn", "bun", "git", "docker", "podman", "java", "javac", "go", "cargo", "rustc", "dotnet",
+        "swift", "swiftc", "php", "perl", "ruby", "make", "cmake", "tsc", "deno", "zig",
+    }
+)
+
+#: Verbs that can execute an inline program (``-c`` / ``-e`` / ``-p`` / ``--eval``).
+_INLINE_VERBS = frozenset(
+    {"python", "python2", "python3", "py", "node", "nodejs", "deno", "bun", "bash", "sh", "zsh", "pwsh", "powershell", "perl", "ruby", "php"}
+)
+
+_INLINE_FLAGS = ("--eval=", "--print=")
+_INLINE_TAGS = frozenset({"-c", "-e", "-p", "--eval", "--print"})
+
+#: Recognized test / build / typecheck / lint runners (VER-03).
+VERIFICATION_RUNNER_VERBS = frozenset(
+    {
+        "pytest", "py.test", "tox", "nox", "unittest", "nosetests",
+        "jest", "vitest", "mocha", "ava", "karma", "playwright", "cypress", "newman", "k6",
+        "tsc", "eslint", "ruff", "flake8", "pylint", "mypy", "pyright", "pyre", "black", "isort",
+        "prettier", "stylelint", "biome", "oxlint", "shellcheck", "hadolint", "yamllint",
+        "markdownlint", "bandit", "safety", "pip-audit", "golangci-lint", "staticcheck",
+        "govulncheck", "errcheck", "clippy",
+        "ctest", "rspec", "phpunit", "phpstan", "psalm",
+        "go", "cargo", "dotnet", "mvn", "mvnw", "gradle", "gradlew", "make", "cmake", "bazel",
+        "bazelisk", "swift", "xcodebuild", "msbuild", "mix", "rake", "zig", "terraform",
+        "ansible-lint", "npm", "npx", "pnpm", "yarn", "bun", "deno", "node", "python", "python2",
+        "python3", "py", "poetry", "uv", "hatch", "pdm", "pipenv", "composer", "flutter", "dart",
+    }
+)
+
+#: Sub-commands that make a multi-purpose tool a verification run.
+_RUNNER_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "go": frozenset({"test", "build", "vet"}),
+    "cargo": frozenset({"test", "build", "check", "clippy", "nextest", "bench", "doc"}),
+    "dotnet": frozenset({"test", "build"}),
+    "mvn": frozenset({"test", "verify", "build", "check", "compile", "package"}),
+    "mvnw": frozenset({"test", "verify", "build", "check", "compile", "package"}),
+    "gradle": frozenset({"test", "verify", "build", "check", "compile"}),
+    "gradlew": frozenset({"test", "verify", "build", "check", "compile"}),
+    "bazel": frozenset({"test", "build", "check"}),
+    "bazelisk": frozenset({"test", "build", "check"}),
+    "swift": frozenset({"test", "build"}),
+    "xcodebuild": frozenset({"test", "build", "analyze"}),
+    "msbuild": frozenset({"build", "test"}),
+    "mix": frozenset({"test", "compile", "credo", "dialyzer"}),
+    "rake": frozenset({"test", "spec"}),
+    "zig": frozenset({"build", "test"}),
+    "terraform": frozenset({"validate", "plan", "test"}),
+    "flutter": frozenset({"test", "analyze", "build"}),
+    "dart": frozenset({"test", "analyze", "compile"}),
+    "deno": frozenset({"test", "check", "lint", "task"}),
+    "karma": frozenset({"start", "run"}),
+}
+
+#: ``npm run <script>`` / ``yarn <script>`` style script names that count as a check.
+_RUNNER_SCRIPTS = frozenset(
+    {"test", "tests", "tst", "build", "lint", "typecheck", "type-check", "check", "verify",
+     "test:unit", "test:ci", "test:all", "e2e", "coverage"}
+)
+
+#: Script names that are a real check only when invoked through ``run`` (``npm run ci``), never bare
+#: (``npm ci`` just installs dependencies).
+_RUN_ONLY_SCRIPTS = frozenset({"ci"})
+
+#: ``python -m <module>`` / ``<runner> run <cmd>`` inner runners.
+_WRAPPED_RUNNERS = frozenset(
+    {"pytest", "unittest", "tox", "nox", "mypy", "ruff", "pyright", "compileall", "flake8", "pylint",
+     "jest", "vitest", "tsc", "eslint", "mocha", "playwright", "cypress", "build", "make", "coverage"}
+)
+
+_TRIVIAL_PRINT_RE = re.compile(
+    r"^(?:print|console\.(?:log|info|debug|warn|error)|process\.stdout\.write|sys\.stdout\.write|stdout\.write)\s*\(",
+    re.IGNORECASE,
+)
+_NON_TRIVIAL_INLINE_RE = re.compile(
+    r"\b(?:import|require|assert|def|class|await|yield|raise|open|subprocess|fetch|request|"
+    r"read_text|readFileSync|writeFileSync|test|unittest|pytest|json\.loads?|os\.|sys\.)\b",
+    re.IGNORECASE,
+)
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n\r]")
+_SHELL_TOKEN_RE = re.compile(r"""([^\s"']+)|"([^"]*)"|'([^']*)'""")
+_CMD_PREFIX_VERBS = frozenset({"env", "sudo", "time", "command", "builtin", "nohup", "exec", "eval", "{", "(", "!", "then", "do"})
+
+#: Segments that only position or configure the shell (``cd repo && pytest -q``,
+#: ``set -o pipefail; pytest -q``) are skipped, not judged.
+_NAVIGATION_VERBS = frozenset(
+    {"cd", "pushd", "popd", "set-location", "push-location", "pop-location", "set", "export", "unset", "sleep"}
+)
+
+
+def _shell_segments(text: str) -> list[str]:
+    return [seg.strip() for seg in _SHELL_SEGMENT_SPLIT_RE.split(str(text or "")) if seg.strip()]
+
+
+def _shell_tokens(segment: str) -> list[str]:
+    out: list[str] = []
+    for m in _SHELL_TOKEN_RE.finditer(str(segment or "")):
+        tok = m.group(1) or m.group(2) or m.group(3) or ""
+        if tok:
+            out.append(tok)
+    return out
+
+
+def _cmd_verb_and_args(tokens: list[str]) -> tuple[str, list[str]]:
+    """Split a token list into ``(verb, args)``, skipping assignments and shell prefixes."""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if not tok:
+            idx += 1
+            continue
+        if tok in _CMD_PREFIX_VERBS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return "", []
+    raw = tokens[idx].strip("\"'")
+    verb = re.sub(r"\.(?:exe|cmd|bat)$", "", raw.replace("\\", "/").rsplit("/", 1)[-1].lower())
+    return verb, tokens[idx + 1 :]
+
+
+def _inline_payload(verb: str, args: list[str]) -> str | None:
+    """Inline program text when *verb* runs one (``python -c ...``), else ``None``."""
+    if verb not in _INLINE_VERBS:
+        return None
+    for i, tok in enumerate(args):
+        cleaned = tok.strip("\"'")
+        for pref in _INLINE_FLAGS:
+            if cleaned.startswith(pref):
+                return cleaned[len(pref) :]
+        if cleaned in _INLINE_TAGS and i + 1 < len(args):
+            return args[i + 1]
+        if cleaned in _INLINE_TAGS:
+            return ""
+    return None
+
+
+def _inline_payload_is_trivial(payload: str) -> bool:
+    """True for a print/console.log-only inline program (no imports, assertions or I/O)."""
+    text = str(payload or "").strip()
+    if not text:
+        return True
+    if _NON_TRIVIAL_INLINE_RE.search(text):
+        return False
+    statements = [s.strip() for s in re.split(r"[;\n\r]", text) if s.strip()]
+    return bool(statements) and all(_TRIVIAL_PRINT_RE.match(s) for s in statements)
+
+
+def is_non_evidence_cmd(cmd: str) -> bool:
+    """True when *cmd* can never be verification evidence (VER-03).
+
+    Rejects read-only shell verbs, version/help/collection/dry-run probes and trivial
+    inline prints (``python -c "print(1)"``, ``node -e "console.log(1)"``). The post_tool
+    recorder skips these so they never become PASS evidence, and ``gate_eval`` treats any
+    that slipped into the store as invalid.
+    """
+    text = str(cmd or "").strip()
+    if not text:
+        return True
+    segments = _shell_segments(text)
+    if not segments:
+        return True
+    # Probes and trivial inline prints disqualify the whole command, wherever they sit.
+    for seg in segments:
+        seg_toks = [t.strip("\"'") for t in _shell_tokens(seg)]
+        for tok in seg_toks:
+            if tok in NON_EVIDENCE_FLAGS:
+                return True
+    substantive: tuple[str, list[str]] | None = None
+    first_verb = ""
+    for seg in segments:
+        verb_s, args_s = _cmd_verb_and_args(_shell_tokens(seg))
+        if not verb_s:
+            continue
+        if not first_verb:
+            first_verb = verb_s
+        if verb_s in _NAVIGATION_VERBS:
+            continue
+        substantive = (verb_s, args_s)
+        break
+    if substantive is None:
+        return True
+    verb, args = substantive
+    if verb in NON_EVIDENCE_SHELL_VERBS:
+        return True
+    if verb in ("git",) and args and args[0].strip("\"'").lower() in (
+        "status", "diff", "log", "show", "branch", "rev-parse", "config", "remote", "describe",
+    ):
+        return True
+    if "-v" in [t.strip("\"'") for t in _shell_tokens(segments[0])] and first_verb in _VERSION_FLAG_VERBS:
+        return True
+    payload = _inline_payload(verb, args)
+    if payload is not None and _inline_payload_is_trivial(payload):
+        return True
+    return False
+
+
+def is_verification_runner_cmd(cmd: str) -> bool:
+    """True when *cmd* invokes a recognized test/build/typecheck/lint runner (VER-03).
+
+    ``cd <dir> && ...`` prefixes are honored (the last segment is the real command), so a
+    worker's ``cd packages/plugin && pytest -q`` still counts as a test run.
+    """
+    text = str(cmd or "").strip()
+    if not text:
+        return False
+    segments = _shell_segments(text)
+    if not segments:
+        return False
+    # The proof lives in the last segment that actually runs something recognizable.
+    for seg in reversed(segments):
+        verb, args = _cmd_verb_and_args(_shell_tokens(seg))
+        if not verb:
+            continue
+        if verb in ("cd", "pushd", "popd", "set-location", "export", "set", "unset"):
+            continue
+        if _verb_is_runner(verb, args):
+            return True
+    return False
+
+
+def _verb_is_runner(verb: str, raw_args: list[str]) -> bool:
+    args = [a.strip("\"'") for a in raw_args]
+    if verb not in VERIFICATION_RUNNER_VERBS:
+        return False
+    if verb in _RUNNER_SUBCOMMANDS:
+        if verb == "deno" and args and args[0] == "task":
+            return True
+        sub = next((a for a in args if not a.startswith("-")), "")
+        return sub.lower() in _RUNNER_SUBCOMMANDS[verb]
+    if verb in ("npm", "pnpm", "yarn", "bun"):
+        sub = next((a for a in args if not a.startswith("-")), "")
+        low = sub.lower()
+        if low in _RUNNER_SCRIPTS:
+            return True
+        if low == "run":
+            rest = [a for a in args if a != sub and not a.startswith("-")]
+            return bool(rest) and (rest[0].lower() in _RUNNER_SCRIPTS or rest[0].lower() in _RUN_ONLY_SCRIPTS)
+        return False
+    if verb == "npx":
+        rest = [a for a in args if not a.startswith("-")]
+        return bool(rest) and rest[0].lower() in _WRAPPED_RUNNERS
+    if verb in ("poetry", "uv", "hatch", "pdm", "pipenv"):
+        rest = [a for a in args if not a.startswith("-")]
+        if not rest:
+            return False
+        if rest[0].lower() == "run":
+            rest = rest[1:]
+        return bool(rest) and rest[0].lower() in _WRAPPED_RUNNERS
+    if verb == "composer":
+        rest = [a for a in args if not a.startswith("-")]
+        return bool(rest) and (rest[0].lower() in ("test", "run-script") or rest[0].lower() in _RUNNER_SCRIPTS)
+    if verb == "cmake":
+        return "--build" in args or (bool(args) and args[0].lower() in ("--build", "-b"))
+    if verb == "make":
+        return True
+    if verb in ("python", "python2", "python3", "py"):
+        if "-m" in args:
+            idx = args.index("-m")
+            return idx + 1 < len(args) and args[idx + 1].lower().split(".")[0] in _WRAPPED_RUNNERS
+        payload = _inline_payload(verb, args)
+        if payload is not None:
+            # A real inline program (imports/assertions) executes; a bare print does not, and
+            # ``is_non_evidence_cmd`` already rejects the trivial ones.
+            return not _inline_payload_is_trivial(payload)
+        return any(a.lower().endswith((".py", ".pyw")) for a in args)
+    if verb in ("node", "nodejs"):
+        if "--test" in args or "--test-only" in args:
+            return True
+        payload = _inline_payload(verb, args)
+        if payload is not None:
+            return not _inline_payload_is_trivial(payload)
+        return any(a.lower().endswith((".js", ".mjs", ".cjs", ".ts")) for a in args)
+    if verb == "black" or verb == "isort":
+        return any(a in ("--check", "--diff", "--check-only") for a in args) or not args
+    if verb == "prettier":
+        return any(a in ("--check", "-c", "--list-different") for a in args)
+    return True
+
+
+def is_verification_evidence_cmd(cmd: str) -> bool:
+    """A real verification run: a recognized runner that is not a probe (VER-03)."""
+    return is_verification_runner_cmd(cmd) and not is_non_evidence_cmd(cmd)
+
+
+_CD_PREFIX_RE = re.compile(r"^\s*(?:cd(?:\s+/d)?|pushd|Set-Location)\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))\s*(?:&&|\|\||;|$)", re.IGNORECASE)
 
 _TAIL_PIPE_RE = re.compile(r"\s*\|\s*(?:tail|head|Select-Object)\b.*$", re.IGNORECASE)
 
@@ -644,10 +959,17 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
     need_raw, evidence_ok, ev_reason = (step.get("evidence_cmd") or "").strip(), True, ""
     step_prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or ""))
     is_ro_no_cmd = (not step_prof.allow_write_by_default) and (not need_raw)
+    # VER-03 anti-gaming: an undeclared acceptance command on a writer step cannot be proven by a
+    # probe. Whenever the step actually recorded evidence, at least one row must be a recognized
+    # test/build/typecheck/lint runner (or a passing auto-oracle artifact from ``_oracles/glue.py``);
+    # version/help/collect-only/dry-run probes and trivial inline prints never count. Steps with no
+    # evidence rows keep the historical lenient default here and are still caught by the close-time
+    # ``require_delta_evidence`` rule, so digests never regress to "no evidence at all is fine".
+    runner_required = bool(not need_raw and _is_writer_profile(step_prof) and ev_rows)
     # Opt-in fail-closed rule (close gate): a step that produced a delta wrote files, so it always needs
     # exit=0 evidence even when it declares no acceptance command and no evidence rows were recorded yet.
     delta_needs_evidence = bool(delta_present and require_delta_evidence and not is_ro_no_cmd)
-    if need_raw or delta_needs_evidence or (ev_rows and not is_ro_no_cmd):
+    if need_raw or runner_required or delta_needs_evidence or (ev_rows and not is_ro_no_cmd):
         evidence_ok = False
         latest_by_cmd: dict[tuple[str, str], sqlite3.Row] = {}
         for r in ev_rows:
@@ -662,17 +984,26 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
                 continue
             if expected_sha and (r["git_tree_sha"] or "").strip() != expected_sha:
                 continue
+            if runner_required and not meta.get("auto_run") and not is_verification_evidence_cmd(
+                str(meta.get("command") or "")
+            ):
+                continue
             evidence_ok = True
             break
         if not evidence_ok:
             ev_reason = f"missing valid exit=0 evidence for attempt {attempt}" + (f" matching tree {expected_sha[:8]}" if expected_sha else "")
+            if runner_required and ev_rows:
+                ev_reason += (
+                    " — no recognized test/build/typecheck/lint runner or passing oracle artifact covers this tree"
+                )
     verdict_ok = _has_valid_verdict(conn, scope_id, step, attempt) if int(step["requires_verdict"] or 0) else True
     verdict_reason = "" if verdict_ok else f"missing PASS verdict for attempt {attempt}"
     reasons = [x for x in (ev_reason, verdict_reason) if x]
     return {"ok": evidence_ok and verdict_ok, "step_id": int(step_id), "attempt": attempt, "status": step["status"],
             "evidence_ok": evidence_ok, "verdict_ok": verdict_ok, "expected_tree_sha": expected_sha,
-            "delta_present": delta_present, "evidence_required": bool(need_raw or delta_needs_evidence or (ev_rows and not is_ro_no_cmd)),
-            "evidence_declared": bool(need_raw or (ev_rows and not is_ro_no_cmd)),
+            "delta_present": delta_present, "evidence_required": bool(need_raw or runner_required or delta_needs_evidence or (ev_rows and not is_ro_no_cmd)),
+            "evidence_declared": bool(need_raw or runner_required or (ev_rows and not is_ro_no_cmd)),
+            "runner_evidence_required": runner_required,
             "reason": "; ".join(reasons) if reasons else "verified"}
 
 

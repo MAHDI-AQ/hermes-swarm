@@ -2205,6 +2205,28 @@ def _virtual_patch_headers(
     return "".join(out), mapped, ""
 
 
+def _virtual_relative_operand(raw: str, base_cwd: str, project_root: str) -> str | None:
+    """Resolve a *relative* operand against the session cwd into a project-root spelling.
+
+    A read-only judge runs with the host session cwd (usually the project root), so a bare
+    ``src/foo.py`` names a project-root file. Returning that absolute spelling lets the caller map
+    it into the judge's inspection worktree instead of silently reading the stale tree. ``None``
+    means "leave this operand alone" (absolute, outside the project root, or escaping via ``..``).
+    """
+    txt = _virtual_clean(raw)
+    if not txt or os.path.isabs(txt):
+        return None
+    base = _virtual_clean(base_cwd)
+    if not base or not os.path.isdir(base):
+        return None
+    if _virtual_rel_inside(base, project_root) is None:
+        return None
+    joined = os.path.normpath(os.path.join(base, txt)).replace("\\", "/")
+    if _virtual_rel_inside(joined, project_root) is None:
+        return None
+    return joined
+
+
 def _virtualize_structured_entry(
     entry: dict[str, Any],
     *,
@@ -2214,6 +2236,7 @@ def _virtualize_structured_entry(
     allowed_patterns: Iterable[str] = (),
     redirect_scratch: bool = False,
     base_cwd: str = "",
+    map_relative: bool = False,
 ) -> str:
     """Map one structured file call's project_root paths into the caller's sandbox.
 
@@ -2235,7 +2258,12 @@ def _virtualize_structured_entry(
 
     def _map_one(raw: str) -> tuple[str, str]:
         """Map one project-root spelling to its in-lane twin; ``("", reason)`` refuses."""
-        rel = _virtual_rel_inside(raw, project_root)
+        probe = raw
+        if map_relative and not is_write:
+            resolved = _virtual_relative_operand(raw, base_cwd, project_root)
+            if resolved:
+                probe = resolved
+        rel = _virtual_rel_inside(probe, project_root)
         if rel is None:
             return "", ""  # relative, already in the lane, or outside project_root
         dest = _virtual_join(lane_root, rel)
@@ -3641,6 +3669,12 @@ def _on_pre_tool_call(
                         if isinstance(_lp, Mapping):
                             project_root = str(_lp.get("project_root") or _lp.get("cwd") or "").strip()
                 wt_raw = str((member or {}).get("worktree_path") or "").strip()
+                # Wave 2.1 (VER-01): a read-only judge's inspection worktree comes from its step
+                # packet when the roster row is not written yet (spawn in flight) — the packet is
+                # the authoritative binding, and it points at the candidate commit, not project_root.
+                judge_inspection = bool(step_pkt.get("judge_worktree"))
+                if not wt_raw and judge_inspection:
+                    wt_raw = str(step_pkt.get("worktree_path") or "").strip()
                 res_caps_fn = getattr(_policies, "resolve_effective_capabilities", None)
                 if callable(res_caps_fn):
                     eff = res_caps_fn(
@@ -3722,6 +3756,38 @@ def _on_pre_tool_call(
                             why=f"Role '{canon_role}' is read-only, so it cannot run it.",
                         ),
                     )
+                # Wave 2.1 (VER-01): a judge inspecting the candidate tree must never execute the
+                # suite against the stale project root. Running code is refused when its effective
+                # cwd is outside the inspection worktree, with the exact in-tree spelling.
+                if judge_inspection and wt_raw and bool(getattr(eff, "read_only", False)):
+                    for e in entry_checks:
+                        if not e["is_shell"] or e["is_exec"]:
+                            continue
+                        if not (e.get("script_dispatch") or e.get("is_mut_shell")):
+                            continue
+                        cwd_try = _ig._session_or_process_cwd(e["args_dict"]) or _ig._session_or_process_cwd(eff_args)
+                        cd_try = _ig._extract_shell_cd(
+                            str(e["cmd"] or ""),
+                            base_cwd=cwd_try,
+                            project_root=project_root,
+                            scratch_dir=scratch_dir,
+                        ) or cwd_try
+                        if not cd_try:
+                            continue
+                        in_tree = any(
+                            cv == d or cv.is_relative_to(d)
+                            for cv in _ig._realpath_variants(Path(_ig._from_msys_drive_path(cd_try)))
+                            for d in _ig._realpath_variants(Path(_ig._from_msys_drive_path(wt_raw)))
+                        )
+                        if in_tree:
+                            continue
+                        return _block_pre_tool_call(
+                            session_id, coords, e["name"],
+                            f"[swarm] Judge inspection tree is {wt_raw!r}: `{str(e['cmd'] or '')[:90]}` would run "
+                            "code against the stale project root, not the candidate commit. Run it inside your "
+                            f"inspection worktree (`cd {wt_raw} && ...` or terminal(cwd={wt_raw!r})), which holds "
+                            "the tree under review.",
+                        )
                 for e in entry_checks:
                     wn = e["name"]
                     if wn in _VIRTUAL_STRUCTURED_TOOLS and not e["is_shell"] and not e["is_exec"]:
@@ -3737,6 +3803,7 @@ def _on_pre_tool_call(
                             allowed_patterns=tuple(eff.write_paths),
                             redirect_scratch=bool(judge_scratch_route and wn in _VIRTUAL_WRITE_TOOLS),
                             base_cwd=_v_base,
+                            map_relative=bool(judge_inspection and not eff.can_write),
                         )
                         if _v_reason:
                             return _block_pre_tool_call(session_id, coords, wn, _v_reason)

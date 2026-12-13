@@ -1,10 +1,14 @@
 # v27 — engine perfection
 
-> **Status: in progress.** Documentation is aligned and the plan is active; **no wave has recorded
-> evidence yet and no result is claimed here.** Branch `v27-engine-perfection` was cut from `4d85bad`,
-> which sits on the annotated `v26.0.0` tag (`5e80efb`). Results live only in
-> [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there with its command and
-> output, it did not happen.
+> **Status: in progress.** Wave 1 is recorded as `done` — CI run
+> [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) at `2f502a2`,
+> 5/5 jobs green. Wave 2 landed as segments **2A** (`VER-01`, `VER-02`, `VER-06`, `CTX-09`) and **2B**
+> (`VER-03`, `PROJ-08`, `MOD-10`) with a green local suite and **CI pending**; four of its exit-condition
+> lines (blind isolation, quorum/veto, profile verification modes, `needs_info`; executable `DomainPack`
+> oracles and `require_visual_qa` screenshots) are still open. Waves 3–5 are not started. Branch
+> `v27-engine-perfection` was cut from `4d85bad`, which sits on the annotated `v26.0.0` tag (`5e80efb`).
+> Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there
+> with its command and output, it did not happen.
 
 **Source plan:** [`docs/consultation/v27.md`](../consultation/v27.md) — the external consultant's
 `v27.0` master engineering specification. It turns the 120 findings from
@@ -55,6 +59,9 @@ IDs; the wave text and `file:line` detail are in the [source plan](../consultati
 | **3** | Agent experience (AX): tools, topology, context, models, friction | `TOOL-01`–`TOOL-10`, `TOPO-02/03/06/07/08/10`, `PROJ-02/05/07/09/10`, `MOD-02/04/05/06/09`, `CTX-01`–`CTX-07`, `CTX-10`, `FRIC-01`–`FRIC-10`, `SILENT-03` | Every builder inherits skills and parent `mcp-*` toolsets safely, receives diffs/`base_sha`/port leases, never loses a human `steer` behind chatter, regains its paths after compaction, and runs a `P3` fix in a 3-turn loop |
 | **4** | Lifecycle integrity, silent-bug elimination, CLI parity, Cockpit perfection | `SILENT-01`–`SILENT-09` (incl. `SILENT-06` time travel), `LIFE2-02/03/05/07/08/09/10`, `UX-01`–`UX-10`, `OBS-02`–`OBS-10`, `SIMP-03`, `SIMP-07` | No silent config/fork/lock bug remains, campaigns advance rounds autonomously, every Desktop action is reachable from CLI/SSH (`reply`, `approve`, `reject`, `fork`, `retire`, `/swarm-goal`), Arabic RTL and Settings are wired, and Cockpit tabs are error-bounded |
 | **5** | `SwarmBench` expansion, CI gate parity, clean `v27.0.0` release | bench rows 11–15 covering Waves 1–4 behaviour; `.github/workflows/ci.yml`; release docs | Five new end-to-end scenarios (rows 11–15) are green, tagged-run receipts are archived under `docs/v27/receipts/`, CI runs the browser and namespace checks, and every document agrees with the tagged commit before the annotated `v27.0.0` tag |
+
+Recorded so far: Wave 1 `done` (CI `49091393606`); Wave 2 `in progress` (2A/2B landed, local suite green,
+CI pending). Rows and evidence: [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 
 ## Read order
 
