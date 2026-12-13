@@ -29,6 +29,12 @@
 > **Measured LOC trade-off:** the v23 monoliths totalled `57,488` L. Wave 3 cut the largest module from `9,103` L to `1,816` L and removed the import cycles, but facades, re-export tables, and module scaffolding added **+10,267 L net (+17.9%)**. The consultation's `-8,500` LOC projection was **not** met; coupling and blast radius fell, raw LOC did not. Recorded as a deliberate, measured trade-off rather than claimed as a reduction.
 >
 > **Against the v24 baseline (`67,755` L / `109` modules) the branch adds `+18,121` L (`+26.7%`) over `+24` modules.** Only `+2,387` L net of that is the three facade splits (`_watchdog/` `3,034` + `_hub/` `2,694` + `_policies/` `1,713` = `7,441` L against `5,054` L of former monoliths); the rest is v25 gate, capacity-governor, lexer and dashboard-auth work. The v24 "every module `<=1,100` L" ceiling does **not** hold at `cf2d47e` — see the three outliers below.
+>
+> **v27 retraction:** that `<=1,100` L ceiling was a v24 rule and is **retracted** as of v27 — see the
+> standing constraints in [`docs/ROADMAP.md`](ROADMAP.md), which replace it with cohesive domain ownership
+> and permit a shared helper only when duplicate copies of a rule have diverged. The measurements above
+> stay as the historical v25 record; module length is no longer a constraint, gate, or review criterion
+> anywhere in this repository.
 
 | Package | Files | LOC | Module map (LOC) |
 |---|---:|---:|---|
@@ -57,7 +63,7 @@
 | Tests | 317 collected | 1,068 collected at `66c2e70`; last recorded run `1,057 passed, 11 skipped` locally on Windows and CI `1,055 passed, 13 skipped` (Windows), `1,050 / 18` (macOS), `1,049 / 19` (Linux) in run `48940243523` | — |
 | Role aliases | documented 104 | **111** (measured; docs corrected) | — |
 
-The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L ceiling: `_hooks/pre_tool.py` (`3,078`), `_bus/capacity.py` (`2,814`) and `_guard/shell_lex.py` (`2,240`) are the v25 gate, capacity-governor and shell-lexer surfaces (see `docs/v25/audit-ledger.md` OS-07/GIT-02/REV-CAPACITY), not facade scaffolding. Behaviour and wire contracts are unchanged.
+The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L ceiling: `_hooks/pre_tool.py` (`3,078`), `_bus/capacity.py` (`2,814`) and `_guard/shell_lex.py` (`2,240`) are the v25 gate, capacity-governor and shell-lexer surfaces (see `docs/v25/audit-ledger.md` OS-07/GIT-02/REV-CAPACITY), not facade scaffolding. Behaviour and wire contracts are unchanged. *(That ceiling is retracted as of v27 — see §2.1 above and [`docs/ROADMAP.md`](ROADMAP.md); this paragraph is kept as the v25 record.)*
 
 **Desktop cockpit (`23` modules, `23,748` L):** `01-state` 1,473; `02-formatters` 319; mascot `03a/03b/03c` 634/1,727/801; `04-markdown` 847; telemetry `05a/05b` 887/1,133; `06-transport` 411; overview `07a/07b/07c` 1,003/1,677/1,379; capacity `07d` 125; board `08` 675; members `09a/09b/09c` 1,299/917/1,166; graph `10a/10b` 1,764/1,545; `11-panel` 1,620; `12-styles` 1,154; `13-i18n` 1,022; `14-index` 170 (sums to `23,748`). `plugin.js` is `23,748` L / `1,017,171` characters (`wc -m`) / `1,025,775` bytes on disk, with the `25.0.0` version injected from `.hermes-package.json`.
 

@@ -8,10 +8,13 @@
    ``HERMES_SESSION_ID``) from leaking into isolated test runs unless a test
    explicitly sets them.
 3. Restores the process-global state a test can leak into the next one: the
-   environment, cwd, ``sys.path``, the plugin's runtime singleton (``_PLUGIN_CTX``,
-   tool/watchdog contexts and the RAM caches behind them), and modules imported
-   from an ``hermes-agent`` checkout while a test had ``HERMES_HOME`` pointed at a
-   throwaway profile.
+   environment (including ``HERMES_HOME`` / ``HERMES_SWARM_DB_PATH``), cwd,
+   ``sys.path``, the plugin's runtime singleton (``_PLUGIN_CTX``, tool/watchdog
+   contexts and the RAM caches behind them), the shared ``RuntimeState`` dataclass
+   (``runtime_config``, ``known_cold_sessions``, ``suspended_scopes``, …), the
+   runner's lane registry + ``subprocess.Popen`` capture patch, ``EVENT_HUB``
+   subscribers, the SQLite pool, and modules imported from an ``hermes-agent``
+   checkout while a test had ``HERMES_HOME`` pointed at a throwaway profile.
 
 Why (3) matters: tests that exercise the live host import ``hermes_cli.plugins``,
 ``agent.title_generator`` and ``agent.tool_snapshot`` under ``HERMES_HOME=tmp``.
@@ -23,13 +26,23 @@ whose ``HERMES_HOME``/DB are gone) left by dozens of fixtures — poisoned
 ``init.register()``/``_apply_config()`` in a later test. Both made whole-file runs
 order-dependent while each test passed in isolation. Fixtures that own this state
 should still clean up; this autouse fixture makes forgetting them harmless.
+
+The ordering rule this enforces: **a test observes only what it (or a
+fixture it asked for) created.** Anything a test mutates is snapshotted before it
+runs and restored afterwards, so a test passes alone, in a file, in the full
+suite, and under ``pytest -n auto`` (each xdist worker is its own process, so all
+of this state is already per-worker).
 """
 
 from __future__ import annotations
 
 import contextlib
+import copy
+import dataclasses
 import os
+import subprocess
 import sys
+from collections import deque
 from typing import Any
 
 import pytest
@@ -206,6 +219,255 @@ def _restore_collection(live: Any, saved: Any) -> None:
         elif isinstance(live, set) and isinstance(saved, set):
             live.clear()
             live.update(saved)
+
+
+def _clone_mapping_of_dicts(value: Any) -> Any:
+    """Clone ``{key: {inner...}}`` registries one level deep (locks/process records stay shared-safe)."""
+    try:
+        if isinstance(value, dict) and all(isinstance(v, dict) for v in value.values()):
+            return {k: dict(v) for k, v in value.items()}
+    except Exception:
+        return _clone_value(value)
+    return _clone_value(value)
+
+
+def _clone_value(value: Any) -> Any:
+    """Shallow-copy a mutable runtime container, preserving its concrete type.
+
+    ``copy.copy`` keeps an ``OrderedDict`` ordered and a ``deque`` bounded; locks,
+    modules, timers and other opaque objects return ``None`` (restored by identity).
+    """
+    try:
+        if isinstance(value, (dict, list, set, deque)):
+            return copy.copy(value)
+    except Exception:
+        return None
+    return None
+
+
+def _restore_value(live: Any, saved: Any) -> None:
+    """Put *saved* back into the live container object (identity is preserved for aliases)."""
+    with contextlib.suppress(Exception):
+        if isinstance(live, dict) and isinstance(saved, dict):
+            live.clear()
+            live.update(saved)
+        elif isinstance(live, list) and isinstance(saved, list):
+            live[:] = saved
+        elif isinstance(live, set) and isinstance(saved, set):
+            live.clear()
+            live.update(saved)
+        elif isinstance(live, deque) and isinstance(saved, deque):
+            live.clear()
+            live.extend(saved)
+
+
+def _plugin_module(suffix: str) -> tuple[str, Any]:
+    """Resolve a plugin submodule in either import mode (``<pkg>.suffix`` or bare ``suffix``)."""
+    for pkg in _PLUGIN_PKGS:
+        name = f"{pkg}.{suffix}"
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return name, mod
+    mod = sys.modules.get(suffix)
+    if mod is not None and getattr(mod, "__file__", None):
+        return suffix, mod
+    return "", None
+
+
+# Modules whose module-level globals are process-wide runtime state: the runner's
+# lane registry and the ``subprocess.Popen`` capture patch installed by
+# ``_install_spawn_capture``. A test that spawns a lane (or a hook that does) could
+# leave both behind; the next test then attributes its own spawns to a dead lane,
+# or keeps a patched ``Popen`` after the module that owns it is forgotten.
+_PLUGIN_GLOBAL_MODULES = (
+    (
+        "_runner.proc_tree",
+        ("_ACTIVE_LANES", "_LANE_PROCESSES", "_CAPTURE_ACTIVE", "_ORIG_POPEN_INIT", "@lane_binding"),
+    ),
+)
+
+
+def _snapshot_plugin_globals() -> dict[str, dict[str, tuple[Any, Any]]]:
+    snap: dict[str, dict[str, tuple[Any, Any]]] = {}
+    for suffix, attrs in _PLUGIN_GLOBAL_MODULES:
+        modname, mod = _plugin_module(suffix)
+        if mod is not None:
+            saved: dict[str, tuple[Any, Any]] = {}
+            for attr in attrs:
+                if attr == "@lane_binding":
+                    # ``_LANE_BINDING`` is a thread-local lease stack: a test that opened a
+                    # lane turn on the pytest thread leaves the lease pinned there forever.
+                    binding = getattr(mod, "_LANE_BINDING", None)
+                    leases = getattr(binding, "leases", None) if binding is not None else None
+                    if isinstance(leases, list):
+                        saved[attr] = (leases, list(leases))
+                    continue
+                if hasattr(mod, attr):
+                    raw = getattr(mod, attr)
+                    saved[attr] = (raw, _clone_mapping_of_dicts(raw))
+            snap[modname] = saved
+    return snap
+
+
+def _restore_plugin_globals(snap: dict[str, dict[str, tuple[Any, Any]]]) -> None:
+    for modname, saved in snap.items():
+        mod = sys.modules.get(modname)
+        if mod is None:
+            continue
+        for attr, (raw, cloned) in saved.items():
+            if attr == "@lane_binding":
+                with contextlib.suppress(Exception):
+                    setattr(mod._LANE_BINDING, "leases", list(raw))
+                continue
+            live = getattr(mod, attr, None)
+            if cloned is not None and live is not None and isinstance(live, type(cloned)):
+                _restore_value(live, cloned)
+            elif live is not raw:
+                with contextlib.suppress(Exception):
+                    setattr(mod, attr, raw)
+
+
+def _restore_popen(popen_init: Any) -> None:
+    """Put ``subprocess.Popen.__init__`` back to the exact pre-test object.
+
+    The lane-attribution patch is a *process-global* wrapper, but it is installed
+    per plugin module identity (the package alias ``swarm_bus_test_pkg``, the
+    ``plugin`` package, and any temp-installed copy each own ``_ORIG_POPEN_INIT``).
+    Uninstalling module-by-module can therefore leave a nested wrapper behind whose
+    owner believes it is not installed — the next lane lease then never re-arms and
+    every spawn goes unattributed. Restoring the one captured object is order-safe:
+    no wrapper survives a teardown that did not exist before the test.
+    """
+    if popen_init is None:
+        return
+    with contextlib.suppress(Exception):
+        if subprocess.Popen.__init__ is not popen_init:
+            subprocess.Popen.__init__ = popen_init
+
+
+def _snapshot_runtime_state() -> dict[str, Any] | None:
+    """Snapshot the shared ``RuntimeState`` singleton that every facade aliases.
+
+    ``_RUNTIME_CONFIG``, ``_KNOWN_COLD_SESSIONS``, ``_SUSPENDED_SCOPES``,
+    ``_BUDGET_FROZEN_SCOPES`` and the rest of the RAM caches live on one dataclass
+    instance shared by every alias in every submodule, so a test that mutates one
+    (a ``/swarm`` config refresh, a cold-session probe, a suspend) changes what the
+    next test observes for the same session/scope ids.
+    """
+    state_name, state = _plugin_module("_hooks.state")
+    rt = getattr(state, "_rt", None) if state is not None else None
+    if rt is None:
+        return None
+    if dataclasses.is_dataclass(rt):
+        names = [f.name for f in dataclasses.fields(rt)]
+    else:  # pragma: no cover - RuntimeState is a dataclass
+        names = list(vars(rt))
+    fields: dict[str, tuple[Any, Any]] = {}
+    for name in names:
+        if not hasattr(rt, name):
+            continue
+        value = getattr(rt, name)
+        fields[name] = (value, _clone_value(value))
+    return {"module": state_name, "rt": rt, "fields": fields}
+
+
+def _restore_runtime_state(snap: dict[str, Any] | None) -> None:
+    if not snap:
+        return
+    rt = getattr(sys.modules.get(snap["module"]), "_rt", None)
+    if rt is None:
+        rt = snap["rt"]
+    for name, (raw, cloned) in snap["fields"].items():
+        live = getattr(rt, name, None)
+        if cloned is not None and live is not None and isinstance(live, type(cloned)):
+            _restore_value(live, cloned)
+        elif live is not raw:
+            with contextlib.suppress(Exception):
+                setattr(rt, name, raw)
+
+
+#: ``EVENT_HUB`` is built in the shared live-stream box; the core module and the
+#: facade re-export the same object, so any of them may be the module that owns it.
+_HUB_MODULES = ("_hub.live_stream", "_hub.core", "event_hub")
+
+
+def _snapshot_hub() -> dict[str, Any] | None:
+    """Snapshot ``EVENT_HUB`` subscriber registries (async queues + sync callbacks)."""
+    for suffix in _HUB_MODULES:
+        modname, mod = _plugin_module(suffix)
+        hub = getattr(mod, "EVENT_HUB", None) if mod is not None else None
+        if hub is None:
+            continue
+        lock = getattr(hub, "_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
+        try:
+            with cm:
+                return {
+                    "module": modname,
+                    "subs": dict(getattr(hub, "_subs", {}) or {}),
+                    "sync_subs": dict(getattr(hub, "_sync_subs", {}) or {}),
+                }
+        except Exception:
+            return None
+    return None
+
+
+def _restore_hub(snap: dict[str, Any] | None) -> None:
+    if not snap:
+        return
+    hub = getattr(sys.modules.get(snap["module"]), "EVENT_HUB", None)
+    if hub is None:
+        return
+    lock = getattr(hub, "_lock", None)
+    cm = lock if lock is not None else contextlib.nullcontext()
+    try:
+        with cm:
+            for attr, key in (("_subs", "subs"), ("_sync_subs", "sync_subs")):
+                live = getattr(hub, attr, None)
+                if isinstance(live, dict):
+                    live.clear()
+                    live.update(snap[key])
+    except Exception:
+        pass
+
+
+def _snapshot_pool() -> dict[str, Any] | None:
+    """Snapshot the thread-local SQLite connection pool (``_bus.pool._POOL``)."""
+    modname, mod = _plugin_module("_bus.pool")
+    if mod is not None:
+        pool = getattr(mod, "_POOL", None)
+        conns = getattr(pool, "conns", None) if pool is not None else None
+        return {
+            "module": modname,
+            # An absent thread-local map means "no pooled handle yet", not "unavailable":
+            # the test that opens the first connection must still have it closed.
+            "conns": dict(conns) if isinstance(conns, dict) else {},
+        }
+    return None
+
+
+def _restore_pool(snap: dict[str, Any] | None) -> None:
+    """Close and forget connections this test added; never touch a pre-test handle.
+
+    A handle that predates the test may be owned by a wider-scoped fixture, so it is
+    left alone. A handle the test opened is closed here: on Windows an open SQLite
+    handle pins the temp directory the next test (or teardown) wants to delete.
+    """
+    if not snap:
+        return
+    mod = sys.modules.get(snap["module"])
+    pool = getattr(mod, "_POOL", None) if mod is not None else None
+    conns = getattr(pool, "conns", None)
+    if not isinstance(conns, dict):
+        return
+    saved = snap["conns"]
+    for key in [k for k in list(conns) if k not in saved]:
+        conn = conns.pop(key, None)
+        with contextlib.suppress(Exception):
+            conn.close()
+    for key, conn in saved.items():
+        if key not in conns:
+            conns[key] = conn
 
 
 def _snapshot_runtime() -> dict[str, Any]:
@@ -385,12 +647,17 @@ def _snapshot_process() -> dict[str, Any]:
         "cwd": os.getcwd(),
         "path": list(sys.path),
         "module_keys": frozenset(sys.modules),
+        "popen_init": subprocess.Popen.__init__,
         "critical_modules": {
             name: sys.modules[name]
             for name in _CRITICAL_HOST_MODULES
             if name in sys.modules
         },
         "runtime": _snapshot_runtime(),
+        "rt_state": _snapshot_runtime_state(),
+        "plugin_globals": _snapshot_plugin_globals(),
+        "hub": _snapshot_hub(),
+        "pool": _snapshot_pool(),
     }
 
 
@@ -403,6 +670,11 @@ def _restore_process(snap: dict[str, Any]) -> None:
         lambda: _restore_critical_modules(snap.get("critical_modules", {})),
         lambda: _drop_new_agent_modules(snap["module_keys"], snap["roots"]),
         lambda: _restore_runtime(snap["runtime"]),
+        lambda: _restore_runtime_state(snap.get("rt_state")),
+        lambda: _restore_popen(snap.get("popen_init")),
+        lambda: _restore_plugin_globals(snap.get("plugin_globals") or {}),
+        lambda: _restore_hub(snap.get("hub")),
+        lambda: _restore_pool(snap.get("pool")),
         lambda: _restore_sys_path(snap["path"], snap["roots"]),
     ):
         with contextlib.suppress(Exception):

@@ -868,9 +868,17 @@ def _registered_worktree_for_branch(repo_root: str, branch_name: str) -> str:
     return ""
 
 
+def _has_gitmodules(repo_root: str | os.PathLike[str]) -> bool:
+    """True when *repo_root* declares submodules — the only reason to spawn ``git submodule``."""
+    try:
+        return os.path.isfile(os.path.join(os.fspath(repo_root), ".gitmodules"))
+    except (TypeError, OSError, ValueError):
+        return False
+
+
 def _submodule_paths(repo_root: str | os.PathLike[str]) -> tuple[bool, list[str]]:
     """Return ``(has_gitmodules, uninitialised_paths)`` for *repo_root*."""
-    if not os.path.isfile(os.path.join(str(repo_root), ".gitmodules")):
+    if not _has_gitmodules(repo_root):
         return False, []
     missing: list[str] = []
     with contextlib.suppress(Exception):
@@ -890,8 +898,14 @@ def _ensure_submodules(repo_root: str | os.PathLike[str], *, timeout: int = 180)
     Repos without ``.gitmodules`` are a no-op. Local file-protocol remotes are enabled for
     this one command so vendored/relative submodules initialise without a global config flip.
     """
+    if not _has_gitmodules(repo_root):
+        # No `.gitmodules` => nothing to initialise, so never spawn `git submodule status`
+        # or `git submodule update` (1.2-1.9 s per worktree spawn on Windows). This is the
+        # common case for every ordinary repository: the whole cost of touching a worktree
+        # stays in `git worktree add`, not in a no-op submodule probe.
+        return {"ok": True, "submodules": False, "initialised": []}
     has_gitmod, missing = _submodule_paths(repo_root)
-    if not has_gitmod:
+    if not has_gitmod:  # pragma: no cover - _has_gitmodules already answered
         return {"ok": True, "submodules": False, "initialised": []}
     proc = _run_git(
         repo_root,

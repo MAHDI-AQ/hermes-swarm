@@ -1,0 +1,74 @@
+# v27 — engine perfection
+
+> **Status: in progress.** Documentation is aligned and the plan is active; **no wave has recorded
+> evidence yet and no result is claimed here.** Branch `v27-engine-perfection` was cut from `4d85bad`,
+> which sits on the annotated `v26.0.0` tag (`5e80efb`). Results live only in
+> [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there with its command and
+> output, it did not happen.
+
+**Source plan:** [`docs/consultation/v27.md`](../consultation/v27.md) — the external consultant's
+`v27.0` master engineering specification. It turns the 120 findings from
+[`docs/v27-discovery/`](../v27-discovery/README.md) into five waves, implements **every actionable
+finding**, and protects the 20 `SOLID` items from the discovery scorecard.
+
+**Horizon and gate:** [`docs/ROADMAP.md`](../ROADMAP.md) carries the v27.0 row and the standing
+constraints that outrank any feature in this plan.
+
+---
+
+## Hard invariants
+
+A wave that breaks any row is rejected regardless of what it buys. These hold for all five waves.
+
+| Invariant | What it means | Oracle |
+|---|---|---|
+| **Exactly nine public tools** | `PUBLIC_HIVE_TOOL_NAMES` stays `hive_scope`, `hive_spawn`, `hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`, `hive_submit`. New capability is an `action` enum value, a gateway route under `/api/plugins/hermes-swarm/`, or a `/swarm <subcommand>` — never a tenth tool. | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` |
+| **100% plugin-only** | Zero edits to `hermes-agent` core, zero import of or coupling to `antigravity-hermes-bridge`. Host capability is feature-detected with a stock-host fallback. | `git ls-files` (no core/bridge files); import scan under `packages/` |
+| **Additive persistence only (`9 → 10`)** | `SCHEMA_VERSION` moves `9 → 10` through idempotent `CREATE TABLE IF NOT EXISTS` / `_apply_additive_columns` in `store_schema.py`; `LINEAGE_SCHEMA_VERSION` stays `2`. Every v25/v26 database upgrades in place with zero data loss. Board API stays `"v": 3` and only gains keys. | Re-apply the migration on a `v9` fixture twice; byte-identical rows; older cockpit payload still renders |
+| **The 20 `SOLID` surfaces stay solid** | No regression of `TOPO-04`, `TOPO-09`, `PROJ-01`, `PROJ-03`, `PROJ-04`, `MOD-01`, `MOD-03`, `MOD-07`, `MOD-08`, `CTX-02`, `FRIC-06`, `VER-04`, `UX-04`, `SILENT-10`, `LIFE2-01`, `LIFE2-04`, `LIFE2-06`, `OBS-01`, `OBS-08`, `SIMP-06`. Each keeps its current behaviour and its existing test. | The discovery classification in [`summary-scorecard.json`](../v27-discovery/summary-scorecard.json), re-checked per wave |
+
+Also unchanged from v26, and equally non-negotiable: fail-safe handlers (never raise; return
+`{"ok": false, "error": …}`), hooks that are no-ops without a swarm, independent read-only verdicts, no
+self-approval, human-only `needs_you`, append-only open-scope messages, and read-only `?mode=ro` GET
+routes.
+
+### Retracted: line-count quotas
+
+There is **no LOC quota and no module-size ceiling** in v27. The v24-era `<=1,100` L rule is retracted in
+[`docs/ROADMAP.md`](../ROADMAP.md) and replaced by cohesive domain ownership. Do not split
+`pre_tool.py`, `scope_lifecycle.py`, `capacity.py` or `shell_lex.py` to reduce a line count, and do not
+plan a wave around "delete N lines". A shared helper is extracted only when duplicate copies of the same
+rule have diverged and cause behavioral difference.
+
+---
+
+## Wave map
+
+The order is fixed: a wave starts only after the previous wave's row in
+[`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) carries its evidence. Findings IDs are the discovery
+IDs; the wave text and `file:line` detail are in the [source plan](../consultation/v27.md).
+
+| Wave | Theme | Findings in scope | Exit condition |
+|---|---|---|---|
+| **1** | Test-suite acceleration and deterministic foundation | `SIMP-09`, `FRIC-08`, report 4 `G4` | The full `pytest` run is fast enough to run after every wave instead of timing out, the suite is order-independent serially and under `pytest -n auto`, and worktree creation no longer probes submodules when `.gitmodules` is absent |
+| **2** | Ground-truth verification and anti-gaming | `VER-01`–`VER-10`, `CTX-08`, `CTX-09`, `PROJ-06`, `PROJ-08`, `MOD-10`, `TOPO-05`, `SILENT-03` | `verified` means the judge inspected and executed the real candidate or integrated tree (never a stale `project_root`), combined multi-lane merges are tested before `project_root` moves, judges receive base SHA + bounded unified diff, and worktree commit failures fail honestly |
+| **3** | Agent experience (AX): tools, topology, context, models, friction | `TOOL-01`–`TOOL-10`, `TOPO-02/03/06/07/08/10`, `PROJ-02/05/07/09/10`, `MOD-02/04/05/06/09`, `CTX-01`–`CTX-07`, `CTX-10`, `FRIC-01`–`FRIC-10`, `SILENT-03` | Every builder inherits skills and parent `mcp-*` toolsets safely, receives diffs/`base_sha`/port leases, never loses a human `steer` behind chatter, regains its paths after compaction, and runs a `P3` fix in a 3-turn loop |
+| **4** | Lifecycle integrity, silent-bug elimination, CLI parity, Cockpit perfection | `SILENT-01`–`SILENT-09` (incl. `SILENT-06` time travel), `LIFE2-02/03/05/07/08/09/10`, `UX-01`–`UX-10`, `OBS-02`–`OBS-10`, `SIMP-03`, `SIMP-07` | No silent config/fork/lock bug remains, campaigns advance rounds autonomously, every Desktop action is reachable from CLI/SSH (`reply`, `approve`, `reject`, `fork`, `retire`, `/swarm-goal`), Arabic RTL and Settings are wired, and Cockpit tabs are error-bounded |
+| **5** | `SwarmBench` expansion, CI gate parity, clean `v27.0.0` release | bench rows 11–15 covering Waves 1–4 behaviour; `.github/workflows/ci.yml`; release docs | Five new end-to-end scenarios (rows 11–15) are green, tagged-run receipts are archived under `docs/v27/receipts/`, CI runs the browser and namespace checks, and every document agrees with the tagged commit before the annotated `v27.0.0` tag |
+
+## Read order
+
+1. [`docs/ROADMAP.md`](../ROADMAP.md) — the horizon row and the standing constraints.
+2. [Source plan §0](../consultation/v27.md) — the core directives for the implementing agent.
+3. The wave you are about to build, plus its section in the [implementation log](IMPLEMENTATION-LOG.md).
+4. The four exit targets and stop conditions in the [v26 plan](../v26/AUTONOMIC-SWARM-PLAN.md) where they
+   still apply (all four quantitative targets and the fail-safe/governance rows carry forward; the module
+   ceiling does not).
+
+## Not in v27
+
+- A tenth public tool, any host-core edit, or any dependency on `antigravity-hermes-bridge`.
+- A schema rewrite or a Board API version bump. `SCHEMA_VERSION` moves `9 → 10`, additively; Board API
+  stays `"v": 3`.
+- Deleting features to save effort: half-wired capabilities are finished end-to-end instead.
+- Line-count work of any kind — splitting, inlining, or "reduce LOC" targets.
