@@ -1,3 +1,0 @@
-# Summary
-
-swarm-authored
