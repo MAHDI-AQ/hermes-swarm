@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -111,6 +112,29 @@ def test_records_roll_up_into_a_tagged_run_receipt(record_dir):
     assert len(list(target.glob("swarmbench-[0-9][0-9].json"))) == len(SCENARIOS)
 
 
+def test_records_carry_no_host_paths_or_usernames(record_dir):
+    """A record is committed, so it must describe the swarm, never the machine that ran it."""
+    import os
+
+    files = sorted(Path(record_dir).glob("swarmbench-[0-9][0-9].json"))
+    if not files:
+        pytest.skip("no records from this run")
+    names = [name.lower() for name in (os.environ.get("USERNAME"), os.environ.get("USER")) if name]
+    host_tokens = ("c:\\users", "c:/users", "/users/", "/home/", "appdata\\local\\temp", "appdata/local/temp")
+    offenders: dict[str, list[str]] = {}
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        lowered = text.lower()
+        found = [token for token in host_tokens if token in lowered]
+        found += [f"pytest-of-{name}" for name in names if f"pytest-of-{name}" in lowered]
+        if found:
+            offenders[path.name] = found
+    assert not offenders, f"host paths in this run's records: {offenders}"
+    # …and the labels are present, so the paths were redacted rather than simply absent.
+    labelled = sum(path.read_text(encoding="utf-8").count("<tmp>") for path in files)
+    assert labelled >= len(files), f"only {labelled} redacted temp paths across {len(files)} records"
+
+
 def test_wave5_rows_record_no_production_gaps(record_dir):
     """Rows 11-15 are v27 proof: a gap in one of them is a defect report, not a pass."""
     found: dict[int, list[str]] = {}
@@ -165,8 +189,12 @@ def test_archived_receipt_matches_the_committed_records():
             assert rec["findings"][0]["question_id"] == f"BENCH-{number:02d}", sidecar.name
 
 
-def test_partial_run_archives_no_receipt(tmp_path, capsys):
+def test_partial_run_archives_no_receipt(tmp_path, capsys, monkeypatch):
     """A spot check is not the whole-suite proof: a narrowed ``--only`` run writes no receipt."""
+    # ``runner.main`` roots its scratch tree at ``tempfile.gettempdir()`` (cached process-wide), which
+    # on a sandboxed host falls back to the *checkout* when the system temp refuses writes. Pin it to
+    # this test's directory so a narrowed run never leaves a ``swarmbench-run-*`` tree in the repo.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path), raising=False)
     target = tmp_path / "receipts"
     rc = bench_runner.main(["runner", "--only", "1", "--receipts", str(target)])
     assert rc == 0

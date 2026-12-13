@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import redact as redact_mod
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 AUDIT_SCHEMA_PATH = REPO_ROOT / "docs" / "v25" / "finding.schema.json"
 DOMAIN = "OPS"
@@ -148,8 +150,21 @@ def build_record(
         "scenario": scenario,
         "metrics": dict(metrics),
         **({"extras": dict(extras)} if extras else {}),
+        # Provenance for the privacy step below: which labels, which rule version. Machine-free
+        # by construction, so it cannot re-leak what the redaction removed.
+        "redaction": redact_mod.descriptor(),
     }
-    return record
+    return sanitize_record(record)
+
+
+def sanitize_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The one place a record becomes file-safe: redact every string it carries.
+
+    Called by :func:`build_record` (so an in-memory record already matches its file) and again by
+    :func:`write_record` (so a caller that built or edited a record by hand cannot commit a host
+    path). ``redact.redact_text`` is idempotent, so running it twice changes nothing.
+    """
+    return redact_mod.redact_payload(dict(record))
 
 
 def record_metrics_schema() -> dict[str, Any]:
@@ -218,5 +233,6 @@ def write_record(record: Mapping[str, Any], directory: Path | None = None) -> Pa
     target.mkdir(parents=True, exist_ok=True)
     scenario = int((record.get("swarmbench") or {}).get("scenario") or 0)
     path = target / f"swarmbench-{scenario:02d}.json"
-    path.write_text(json.dumps(record, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    payload = sanitize_record(record)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     return path

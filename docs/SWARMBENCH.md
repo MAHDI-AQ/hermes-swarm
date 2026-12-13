@@ -109,6 +109,41 @@ python3 packages/plugin/tests/swarmbench/runner.py \
 names the real tree). Re-running the command at tag time writes the `v27.0.0` receipt next to it;
 `test_records_roll_up_into_a_tagged_run_receipt` validates the same shape on every pytest run.
 
+### Receipt privacy: a committed record names the swarm, not the machine
+
+A record is committed, so it must not carry the machine that produced it. pytest's temp tree
+(`C:\Users\<name>\AppData\Local\Temp\pytest-of-<name>\…`) reaches worktree, oracle and board
+evidence, and the first Wave 5 receipt committed it verbatim — a privacy leak in a file that lives
+in git forever, and a receipt no other host can reproduce.
+
+`record.sanitize_record` now runs on **every** serialisation — `record.build_record` (so the
+in-memory copy already matches its file), `record.write_record` and `runner.write_receipt` —
+replacing each local root with a stable label and keeping the tail byte-for-byte:
+
+| found | written |
+|---|---|
+| `C:\Users\alice\AppData\Local\Temp\pytest-of-alice\pytest-7\bench\scenario-11\wt\ab12\app.js` | `<tmp>\pytest-of-<user>\pytest-7\bench\scenario-11\wt\ab12\app.js` |
+| `C:/Users/alice/projects/app.js`, `/home/alice/app.js`, `/Users/alice/app.js` | `<home>/…` |
+| ``git -C C:/Users/alice/…/wt/4938a status`` | ``git -C <tmp>/…/wt/4938a status`` |
+
+The rules are shape-based (`redact.py`), never "whatever `tempfile.gettempdir()` says here", and
+cover every encoding the evidence uses — native, forward-slash, JSON-doubled/quadrupled and MSYS.
+The trailing username is scrubbed exactly-case (`<user>`), so a project such as `MAHDI-AQ` is not
+mistaken for a person. That makes the step deterministic and idempotent: same evidence, same
+bytes, on any host and with any `TMPDIR`. Every record says which rules ran
+(`swarmbench.redaction = {version, home, temp, user}`).
+
+What it deliberately does **not** do: rewrite `pytest-7`/`scenario-11` run ids (they are evidence,
+not identity), touch hashes, scope ids, commands or relative paths, or relabel a temp directory
+that lives outside every known shape (`D:\scratch`) — that prefix names no person, and the
+username is still removed from it.
+
+Two modules keep it true: `test_receipt_redaction.py` pins the rule itself, both serialisation
+paths (a hand-built record and a receipt built from outcomes) and every archived receipt;
+`test_swarmbench.py::test_records_carry_no_host_paths_or_usernames` checks the fifteen records the
+live run just wrote — so a home path is a failing test, not a quiet commit.
+
+
 ## Metric definitions
 
 | # | Metric | Definition | Target |
@@ -136,8 +171,9 @@ Three rows exempt one metric **by design, and say so in the record**:
 
 The first ten-row run recorded eight production gaps instead of failing the suite outright.
 All eight are fixed, each with a regression test that drives the production code path, and the
-bench was rerun green afterwards: **22/22 tests pass** (the fifteen scenarios plus the record-schema,
-receipt, metric-gate, mock-model, plan-coverage and Wave 5 gap checks) and **no production gap is
+bench was rerun green afterwards: **46 tests pass** (the fifteen scenarios, the record-schema,
+receipt, metric-gate, mock-model, plan-coverage and Wave 5 gap checks, and the 21 receipt-privacy
+tests added in Wave 5A) and **no production gap is
 open on any row** — every record's `production_gaps` list is empty, and the five Wave 5 rows are
 additionally pinned to an empty list on every run. The field stays in the record shape so a future
 finding is reported rather than swallowed; a receipt's `suite.production_gaps_open` is per-run data
@@ -190,7 +226,7 @@ landed, the blocked lane named in the manifest, scope cancelled, `swarm.db` kept
 
 ### Wave 5 rows: measured result and what each one now pins
 
-Wave 5 run (all 15 rows, `22 passed`, receipt
+Wave 5 run (all 15 rows, `46 passed` after Wave 5A added the receipt-privacy tests, receipt
 `docs/v27/receipts/swarmbench-v27.0.0-wave5-<sha>.json`): **15/15 rows PASS, 0 production gaps**
 and 26–41 checks per row. Rows 11–15 are additionally pinned to an empty `production_gaps` list by
 `test_wave5_rows_record_no_production_gaps`, so a future regression on these five rows fails the
