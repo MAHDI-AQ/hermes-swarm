@@ -5,7 +5,10 @@ re-exports these names unchanged.
 """
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from . import aliases as _aliases
 
@@ -609,3 +612,125 @@ def is_leaf_role(role_profile: str) -> bool:
     if not key:
         return False
     return not resolve_role_profile(key).can_manage
+
+
+# ── MOD-06: runaway protection for $0.00 local/custom endpoints ───────────────
+#
+# A local/OpenAI-compatible endpoint bills nothing, so a looping lane costs no money and can
+# burn hours (and the host's single GPU) unchecked. Two ceilings bound one child turn:
+# ``max_tokens_default`` caps a single response (``max_tokens`` handed to the host builder) and
+# ``max_step_turns`` caps the child's tool/turn loop (``max_iterations``). ``0`` means
+# unlimited, so an operator who wants the old uncapped behaviour sets it explicitly.
+RUNAWAY_LIMIT_DEFAULTS: dict[str, int] = {
+    "max_tokens_default": 8192,
+    "max_step_turns": 60,
+}
+
+#: Environment overrides let an isolated test profile (or a one-off run) tune the ceiling
+#: without editing ``config.yaml``; the config key always wins over the environment.
+RUNAWAY_LIMIT_ENV: dict[str, str] = {
+    "max_tokens_default": "HERMES_SWARM_MAX_TOKENS",
+    "max_step_turns": "HERMES_SWARM_MAX_STEP_TURNS",
+}
+
+_UNLIMITED_LIMIT_TOKENS = frozenset({"", "0", "off", "none", "unlimited", "false", "no", "disable", "disabled"})
+
+
+def _coerce_limit(raw: Any, default: int) -> int:
+    """Coerce one runaway limit; ``0``/``off`` = unlimited, garbage keeps the shipped default."""
+    if raw is None or isinstance(raw, bool):
+        return int(default)
+    if isinstance(raw, (int, float)):
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError, OverflowError):
+            return int(default)
+    text = str(raw).strip().lower().replace(",", "").replace("_", "")
+    if text in _UNLIMITED_LIMIT_TOKENS:
+        return 0
+    mult = 1
+    for suffix, factor in (("k", 1_000), ("m", 1_000_000)):
+        if text.endswith(suffix) and text[:-1].strip():
+            mult = factor
+            text = text[:-1].strip()
+            break
+    try:
+        return max(0, int(float(text) * mult))
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+
+
+def resolve_runaway_limits(
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    ctx: Any = None,
+) -> dict[str, int]:
+    """Resolve ``max_tokens_default`` / ``max_step_turns`` for one child launch.
+
+    Precedence: explicit ``cfg`` mapping → ``ctx.get_config`` → environment → shipped default.
+    Never raises and never returns a negative ceiling; ``0`` means unlimited.
+    """
+    explicit = dict(cfg) if isinstance(cfg, Mapping) else {}
+    out: dict[str, int] = {}
+    for key, default in RUNAWAY_LIMIT_DEFAULTS.items():
+        raw: Any = explicit.get(key) if key in explicit else None
+        if raw is None and ctx is not None and hasattr(ctx, "get_config"):
+            for cfg_key in (key, f"swarm_{key}"):
+                try:
+                    cand = ctx.get_config(cfg_key)
+                except Exception:
+                    cand = None
+                if cand is not None:
+                    raw = cand
+                    break
+        if raw is None:
+            raw = os.environ.get(RUNAWAY_LIMIT_ENV.get(key, "")) or None
+        out[key] = _coerce_limit(raw, default)
+    return out
+
+
+#: Provider/model markers for a free (local or OpenAI-compatible custom) endpoint. A lane on one
+#: of these has no USD cost signal, so the per-response cap is what stops a runaway loop.
+_FREE_ENDPOINT_MARKERS: tuple[str, ...] = (
+    "local", "ollama", "llama.cpp", "llamacpp", "lmstudio", "lm-studio", "vllm",
+    "custom", "localhost", "127.0.0.1", "text-generation-webui", "koboldcpp",
+)
+
+
+def is_free_endpoint(provider: Any = "", model: Any = "") -> bool:
+    """True when *provider*/*model* names a local or custom ($0.00) endpoint."""
+    blob = f"{provider or ''} {model or ''}".strip().lower()
+    if not blob:
+        return False
+    return any(marker in blob for marker in _FREE_ENDPOINT_MARKERS)
+
+
+def effective_max_tokens(
+    provider: Any,
+    model: Any,
+    limits: Mapping[str, Any] | None = None,
+    *,
+    explicit: bool = False,
+) -> int:
+    """Per-response token cap to hand the host for this route (0 = let the host decide).
+
+    A priced cloud model keeps the host/provider default: silently clipping a 16k reasoning
+    answer would be a regression. A free local/custom route (or an operator who set the key
+    explicitly) gets ``max_tokens_default`` so a looping lane cannot run forever at $0.00.
+    """
+    cap = _coerce_limit((limits or {}).get("max_tokens_default"), RUNAWAY_LIMIT_DEFAULTS["max_tokens_default"])
+    if cap <= 0:
+        return 0
+    if explicit or is_free_endpoint(provider, model):
+        return cap
+    return 0
+
+
+def apply_turn_budget(max_iterations: int, limits: Mapping[str, Any] | None = None) -> int:
+    """Return ``max_iterations`` clamped down to ``max_step_turns`` (never raised)."""
+    try:
+        base = max(1, int(max_iterations or 1))
+    except (TypeError, ValueError):
+        base = 1
+    cap = _coerce_limit((limits or {}).get("max_step_turns"), RUNAWAY_LIMIT_DEFAULTS["max_step_turns"])
+    return min(base, cap) if cap > 0 else base

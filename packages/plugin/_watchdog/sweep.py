@@ -161,6 +161,18 @@ def _run_scope(
         return []
     if int(scope.get("watchdog_muted") or 0) == 1 or int(root_scope.get("watchdog_muted") or 0) == 1:
         return []
+    # TOPO-07: a suspended scope (or one under a suspended root) is deliberately parked by the
+    # operator. Nudging, requeueing or abandoning lanes there would fight the pause, so the
+    # watchdog stays out of the whole tree until a resume lands in SQLite.
+    paused_fn = getattr(b, "scope_is_paused", None)
+    if callable(paused_fn):
+        with contextlib.suppress(Exception):
+            if paused_fn(conn, scope_id):
+                return []
+            if root_id != scope_id and paused_fn(conn, root_id):
+                return []
+    if _discovery._scope_row_suspended(scope):
+        return []
     wd_get = getattr(b, "scope_watchdog_state_get", None)
     if callable(wd_get):
         with contextlib.suppress(Exception):

@@ -223,6 +223,7 @@ HIVE_TASK = {
                 "enum": [
                     "dag", "claim", "split", "plan_steps", "cancel", "reparent",
                     "skip", "requeue", "lease", "checkpoint", "adopt_winner",
+                    "pause_step", "resume_step",
                 ],
             },
             "filter": {"type": "string", "enum": ["ready", "mine", "all"]},
@@ -326,6 +327,7 @@ HIVE_SCOPE = {
             "campaign_id": _s(),
             "goal": _s(),
             "profile": {"type": "string", "description": "P3..P128 or 'auto'."},
+            "workflow": {"type": "string", "description": "Workflow template: tdd, bugfix-fast, security-audit, map-reduce, race-best-of-3, research-brief, or .swarm/workflows/<name>.yaml."},
             "auto_team": {"type": "boolean", "description": "'launch': plan DAG + dispatch turn 1 (default true)."},
             "converging": _b(),
             "apply": _b(),

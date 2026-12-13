@@ -17,7 +17,57 @@ from typing import Any
 
 from .facade import import_plugin_module as _import_plugin_module
 
-_ig = _import_plugin_module(__package__, "intent_guard")
+class _LazyModuleProxy:
+    """Resolve a heavy plugin module on first attribute use (FRIC-01).
+
+    ``pre_tool`` is imported into every chat, armed or not; importing ``intent_guard`` eagerly
+    pulls in the whole ``_guard`` lexer/AST package for a cold non-swarm session that will never
+    call a guard. The proxy keeps the old ``pre_tool._ig.<name>`` surface (tests and hooks
+    monkeypatch it) while loading the real module only when a name is actually touched.
+    """
+
+    __slots__ = ("_loader", "_module", "_overrides", "_lock")
+
+    def __init__(self, loader: Callable[[], Any]) -> None:
+        object.__setattr__(self, "_loader", loader)
+        object.__setattr__(self, "_module", None)
+        object.__setattr__(self, "_overrides", {})
+        object.__setattr__(self, "_lock", threading.Lock())
+
+    def _load(self) -> Any:
+        mod = object.__getattribute__(self, "_module")
+        if mod is not None:
+            return mod
+        with object.__getattribute__(self, "_lock"):
+            mod = object.__getattribute__(self, "_module")
+            if mod is None:
+                loader = object.__getattribute__(self, "_loader")
+                try:
+                    mod = loader()
+                except Exception:
+                    mod = None
+                object.__setattr__(self, "_module", mod)
+        return mod
+
+    def __getattr__(self, name: str) -> Any:
+        overrides = object.__getattribute__(self, "_overrides")
+        if name in overrides:
+            return overrides[name]
+        mod = self._load()
+        return getattr(mod, name) if mod is not None else None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__getattribute__(self, "_overrides")[name] = value
+
+    def __delattr__(self, name: str) -> None:
+        object.__getattribute__(self, "_overrides").pop(name, None)
+
+    def loaded(self) -> bool:
+        """True once the real module was imported (used by tests/diagnostics)."""
+        return object.__getattribute__(self, "_module") is not None
+
+
+_ig: Any = _LazyModuleProxy(lambda: _import_plugin_module(__package__, "intent_guard"))
 _policies = _import_plugin_module(__package__, "policies")
 _rs = _import_plugin_module(__package__, "runtime_state")
 from .opt_in import (

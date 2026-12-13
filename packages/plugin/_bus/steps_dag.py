@@ -662,3 +662,466 @@ def evaluate_step_edges(
             }
         return {"matched": False, "action": "none", "reason": "no_matching_edge"}
     return _b._run_immediate(conn, _op)
+
+# --------------------------------------------------------------------------- #
+# TOPO-10 — declarative workflow templates
+# --------------------------------------------------------------------------- #
+#
+# A workflow is a *reusable DAG shape*, not a team size: it says which lanes exist, what each
+# one is for and which lane has to finish before the next may start. ``hive_scope(action=
+# 'launch', workflow=<name>)`` plans it in one call, and a repository can override or extend the
+# built-ins by dropping ``.swarm/workflows/<name>.yaml`` next to the code.
+#
+# Template keys (all optional except ``steps``):
+#   name · title · summary · topology · first_turn · steps[]
+#   step keys: name · role · objective (``{goal}`` is substituted) · depends_on (names of
+#              earlier steps) or depends_on_indices (0-based) · paths · kind · race_group ·
+#              requires_verdict · evidence_cmd
+
+_WORKFLOW_BUILTINS: dict[str, dict[str, Any]] = {
+    "tdd": {
+        "title": "Test-first change",
+        "summary": "Write the failing test, make it pass, then clean up — one verifier closes it.",
+        "topology": "flat",
+        "steps": [
+            {
+                "name": "red",
+                "role": "coder",
+                "objective": "Write the smallest failing test that expresses this goal, run it, and record the red output: {goal}",
+                "evidence_cmd": "pytest -q",
+            },
+            {
+                "name": "green",
+                "role": "coder",
+                "objective": "Make the failing test pass with the minimum coherent production change: {goal}",
+                "depends_on": ["red"],
+                "evidence_cmd": "pytest -q",
+            },
+            {
+                "name": "refactor",
+                "role": "coder",
+                "objective": "Refactor the change without altering behaviour and re-run the tests you just added: {goal}",
+                "depends_on": ["green"],
+                "evidence_cmd": "pytest -q",
+            },
+            {
+                "name": "verify",
+                "role": "verifier",
+                "objective": "Independently run the new test and the surrounding suite, read the diff, and submit PASS or FAIL: {goal}",
+                "depends_on": ["green", "refactor"],
+                "requires_verdict": True,
+            },
+        ],
+    },
+    "bugfix-fast": {
+        "title": "Bugfix, reproduce first",
+        "summary": "A failing reproduction, one fix, one independent check — no exploration phase.",
+        "topology": "flat",
+        "steps": [
+            {
+                "name": "reproduce",
+                "role": "breaker",
+                "objective": "Reproduce the bug with a deterministic failing command or test and quote its output: {goal}",
+            },
+            {
+                "name": "fix",
+                "role": "coder",
+                "objective": "Fix the reproduced bug at its root cause, leaving the reproduction green: {goal}",
+                "depends_on": ["reproduce"],
+            },
+            {
+                "name": "verify",
+                "role": "verifier",
+                "objective": "Run the reproduction and the surrounding tests yourself, read the diff, and submit PASS or FAIL: {goal}",
+                "depends_on": ["fix"],
+                "requires_verdict": True,
+            },
+        ],
+    },
+    "security-audit": {
+        "title": "Threat model, scan, patch, audit",
+        "summary": "One model pass, one scan, a bounded patch, then an independent audit of the result.",
+        "topology": "flat",
+        "steps": [
+            {
+                "name": "threat-model",
+                "role": "security",
+                "objective": "Name the trust boundaries, data flows and concrete attack surfaces relevant to: {goal}",
+            },
+            {
+                "name": "scan",
+                "role": "security",
+                "objective": "Probe the identified surfaces for real exploitable issues and cite file:line evidence: {goal}",
+                "depends_on": ["threat-model"],
+            },
+            {
+                "name": "patch",
+                "role": "coder",
+                "objective": "Fix the confirmed findings with the smallest safe change and keep existing tests green: {goal}",
+                "depends_on": ["scan"],
+            },
+            {
+                "name": "audit",
+                "role": "auditor",
+                "objective": "Re-check every patched finding and any regression the patch introduced; submit PASS or FAIL: {goal}",
+                "depends_on": ["patch"],
+                "requires_verdict": True,
+            },
+        ],
+    },
+    "map-reduce": {
+        "title": "Parallel shards, one synthesis",
+        "summary": "Three disjoint shards fan out, one synthesizer reduces them, one verifier checks the result.",
+        "topology": "fan_in",
+        "steps": [
+            {
+                "name": "shard-1",
+                "role": "coder",
+                "objective": "First disjoint shard of the work; stay inside your allowed paths: {goal}",
+            },
+            {
+                "name": "shard-2",
+                "role": "coder",
+                "objective": "Second disjoint shard of the work; stay inside your allowed paths: {goal}",
+            },
+            {
+                "name": "shard-3",
+                "role": "coder",
+                "objective": "Third disjoint shard of the work; stay inside your allowed paths: {goal}",
+            },
+            {
+                "name": "reduce",
+                "role": "synthesizer",
+                "objective": "Reconcile the three shard deliverables into one coherent result, naming any conflict: {goal}",
+                "depends_on": ["shard-1", "shard-2", "shard-3"],
+            },
+            {
+                "name": "verify",
+                "role": "verifier",
+                "objective": "Verify the reduced result end to end and submit PASS or FAIL: {goal}",
+                "depends_on": ["reduce"],
+                "requires_verdict": True,
+            },
+        ],
+    },
+    "race-best-of-3": {
+        "title": "Best-of-three race",
+        "summary": "Three independent candidates on the same task, one blinded critic picks the winner.",
+        "topology": "race",
+        "steps": [
+            {
+                "name": "candidate-a",
+                "role": "coder",
+                "objective": "Implement the task independently; do not read the other candidates: {goal}",
+                "race_group": "best-of-3",
+            },
+            {
+                "name": "candidate-b",
+                "role": "coder",
+                "objective": "Implement the task independently; do not read the other candidates: {goal}",
+                "race_group": "best-of-3",
+            },
+            {
+                "name": "candidate-c",
+                "role": "coder",
+                "objective": "Implement the task independently; do not read the other candidates: {goal}",
+                "race_group": "best-of-3",
+            },
+            {
+                "name": "judge",
+                "role": "critic",
+                "objective": "Compare the candidates anonymously by diff and test result, then adopt exactly one winner: {goal}",
+                "depends_on": ["candidate-a", "candidate-b", "candidate-c"],
+                "requires_verdict": True,
+            },
+        ],
+    },
+    "research-brief": {
+        "title": "Research then brief",
+        "summary": "Gather sources, analyse them, then write the brief someone can act on.",
+        "topology": "flat",
+        "steps": [
+            {
+                "name": "gather",
+                "role": "librarian",
+                "objective": "Collect the primary sources and record what each one actually says: {goal}",
+            },
+            {
+                "name": "analyse",
+                "role": "researcher",
+                "objective": "Cross-check the sources, resolve contradictions and state the findings with evidence: {goal}",
+                "depends_on": ["gather"],
+            },
+            {
+                "name": "brief",
+                "role": "briefer",
+                "objective": "Write the decision-ready brief: recommendation first, evidence second, open questions last: {goal}",
+                "depends_on": ["analyse"],
+            },
+        ],
+    },
+}
+
+#: Names of the built-in templates, in the order the catalog renders them.
+WORKFLOW_NAMES: tuple[str, ...] = tuple(_WORKFLOW_BUILTINS)
+
+
+def _workflow_dirs(project_root: str = "", bus_root: str = "") -> list[str]:
+    """Directories a user workflow file may live in, most specific first."""
+    out: list[str] = []
+    for base in (project_root, bus_root):
+        clean = str(base or "").strip()
+        if not clean:
+            continue
+        path = os.path.join(clean, ".swarm", "workflows")
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def _read_workflow_file(path: str) -> Any:
+    """Parse a workflow file (YAML when PyYAML is importable, JSON always)."""
+    raw = ""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+    if not raw.strip():
+        return None
+    try:
+        import yaml  # noqa: PLC0415 - optional dependency, host ships it
+
+        return yaml.safe_load(raw)
+    except Exception:
+        pass
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _normalize_workflow(raw: Any, *, name: str = "", source: str = "builtin") -> dict[str, Any] | None:
+    """Validate a workflow definition and compile ``depends_on`` names into earlier indices.
+
+    Returns ``None`` for anything unusable (missing/empty ``steps``, a dependency on a later or
+    unknown step, a non-mapping step row): a launch must refuse an ambiguous shape instead of
+    planning a DAG that can never become ready.
+    """
+    if not isinstance(raw, dict):
+        return None
+    steps_raw = raw.get("steps")
+    if not isinstance(steps_raw, list) or not steps_raw:
+        return None
+    resolved_name = str(raw.get("name") or name or "").strip().lower()
+    if not resolved_name:
+        return None
+    steps: list[dict[str, Any]] = []
+    by_name: dict[str, int] = {}
+    for idx, item in enumerate(steps_raw):
+        if isinstance(item, str):
+            item = {"name": item}
+        if not isinstance(item, dict):
+            return None
+        sname = str(item.get("name") or item.get("lane_key") or f"step-{idx + 1}").strip()[:128]
+        if not sname or sname.lower() in by_name:
+            return None
+        role_raw = str(item.get("role") or item.get("role_profile") or "coder").strip().lower()
+        role = _b._policies.resolve_role_profile(role_raw).name
+        deps_idx = item.get("depends_on_indices")
+        resolved: list[int] = []
+        if isinstance(deps_idx, list):
+            for v in deps_idx:
+                if isinstance(v, bool) or not isinstance(v, int):
+                    return None
+                if v < 0 or v >= idx:
+                    return None
+                resolved.append(int(v))
+        deps_by_name = item.get("depends_on")
+        if isinstance(deps_by_name, (str, list, tuple)):
+            names = [deps_by_name] if isinstance(deps_by_name, str) else list(deps_by_name)
+            for dn in names:
+                key = str(dn or "").strip().lower()
+                if not key:
+                    continue
+                if key not in by_name or by_name[key] >= idx:
+                    return None
+                resolved.append(int(by_name[key]))
+        row: dict[str, Any] = {
+            "name": sname,
+            "role": role,
+            "objective": str(item.get("objective") or item.get("brief") or "").strip()[:4000],
+        }
+        if resolved:
+            row["depends_on_indices"] = list(dict.fromkeys(resolved))
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind:
+            row["kind"] = kind
+        race_group = str(item.get("race_group") or "").strip()[:128]
+        if race_group:
+            row["race_group"] = race_group
+        if item.get("requires_verdict"):
+            row["requires_verdict"] = True
+        ev = str(item.get("evidence_cmd") or item.get("acceptance_cmd") or "").strip()
+        if ev:
+            row["evidence_cmd"] = ev
+        paths_raw = item.get("paths") if item.get("paths") is not None else item.get("allowed_paths")
+        if isinstance(paths_raw, (str, list, tuple)):
+            paths_list = [paths_raw] if isinstance(paths_raw, str) else list(paths_raw)
+            clean_paths = [str(p).strip() for p in paths_list if str(p or "").strip()]
+            if clean_paths:
+                row["paths"] = clean_paths
+        by_name[sname.lower()] = idx
+        steps.append(row)
+    first = next((s for s in steps if not s.get("depends_on_indices")), steps[0])
+    return {
+        "name": resolved_name,
+        "title": str(raw.get("title") or resolved_name).strip()[:200],
+        "summary": str(raw.get("summary") or "").strip()[:600],
+        "topology": str(raw.get("topology") or "flat").strip()[:40],
+        "first_turn": str(raw.get("first_turn") or first["name"]).strip()[:128],
+        "steps": steps,
+        "source": source,
+    }
+
+
+def workflow_template(name: str) -> dict[str, Any] | None:
+    """A built-in template by name (``None`` when the name is unknown)."""
+    key = str(name or "").strip().lower()
+    raw = _WORKFLOW_BUILTINS.get(key)
+    if raw is None:
+        return None
+    return _normalize_workflow({**raw, "name": key}, name=key, source="builtin")
+
+
+def _user_workflow_files(dirs: list[str]) -> list[tuple[str, str]]:
+    """``[(name, path)]`` for every workflow file in *dirs* (nearest directory wins)."""
+    found: dict[str, str] = {}
+    for directory in dirs:
+        try:
+            entries = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            low = entry.lower()
+            for ext in (".yaml", ".yml", ".json"):
+                if low.endswith(ext):
+                    stem = entry[: -len(ext)].strip().lower()
+                    if stem and stem not in found:
+                        found[stem] = os.path.join(directory, entry)
+                    break
+    return sorted(found.items())
+
+
+def load_workflow(name: str, *, project_root: str = "", bus_root: str = "") -> dict[str, Any] | None:
+    """Resolve a workflow by name: ``.swarm/workflows/<name>.yaml`` first, built-ins second.
+
+    A repository file overrides a built-in of the same name, so a team can specialize ``tdd``
+    without renaming it. ``None`` means "unknown workflow" and the caller must refuse the launch.
+    """
+    key = str(name or "").strip().lower()
+    if not key:
+        return None
+    safe = "".join(ch for ch in key if ch.isalnum() or ch in "-_.") or ""
+    if safe and safe == key:
+        for _, path in _user_workflow_files(_workflow_dirs(project_root, bus_root)):
+            if os.path.splitext(os.path.basename(path))[0].strip().lower() == key:
+                raw = _read_workflow_file(path)
+                tpl = _normalize_workflow(raw, name=key, source=path.replace("\\", "/"))
+                if tpl is not None:
+                    return tpl
+    return workflow_template(key)
+
+
+def workflow_catalog(*, project_root: str = "", bus_root: str = "") -> list[dict[str, Any]]:
+    """Every selectable workflow: built-ins plus the repo's own files (with their source)."""
+    out: dict[str, dict[str, Any]] = {}
+    for key in WORKFLOW_NAMES:
+        tpl = workflow_template(key)
+        if tpl is not None:
+            out[key] = {
+                "name": tpl["name"],
+                "title": tpl["title"],
+                "summary": tpl["summary"],
+                "topology": tpl["topology"],
+                "steps": [s["name"] for s in tpl["steps"]],
+                "source": "builtin",
+            }
+    for stem, path in _user_workflow_files(_workflow_dirs(project_root, bus_root)):
+        tpl = _normalize_workflow(_read_workflow_file(path), name=stem, source=path.replace("\\", "/"))
+        if tpl is None:
+            continue
+        out[stem] = {
+            "name": tpl["name"],
+            "title": tpl["title"],
+            "summary": tpl["summary"],
+            "topology": tpl["topology"],
+            "steps": [s["name"] for s in tpl["steps"]],
+            "source": tpl["source"],
+        }
+    return [out[k] for k in sorted(out)]
+
+
+def _workflow_can_write(role: str) -> bool:
+    """True when *role* may write code (used to scope a launch's ``paths`` onto lanes)."""
+    try:
+        prof = _b._policies.resolve_role_profile(role)
+    except Exception:
+        return True
+    return not bool(getattr(prof, "can_judge", False))
+
+
+def workflow_subtasks(
+    template: dict[str, Any] | None,
+    *,
+    goal: str = "",
+    paths: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Compile a workflow template into the ``hive_task(action='plan_steps')`` subtask list."""
+    if not isinstance(template, dict):
+        return []
+    clean_goal = str(goal or "").strip()
+    clean_paths = [str(p).strip() for p in (paths or []) if str(p or "").strip()]
+    out: list[dict[str, Any]] = []
+    for step in template.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        objective = str(step.get("objective") or "")
+        if clean_goal and "{goal}" in objective:
+            objective = objective.replace("{goal}", clean_goal)
+        elif clean_goal and not objective:
+            objective = clean_goal
+        sub: dict[str, Any] = {
+            "name": step["name"],
+            "role": step["role"],
+            "kind": step.get("kind") or "lane",
+            "lane_key": step["name"],
+            "objective": objective,
+        }
+        if step.get("depends_on_indices"):
+            sub["depends_on_indices"] = list(step["depends_on_indices"])
+        if step.get("requires_verdict"):
+            sub["requires_verdict"] = True
+        if step.get("race_group"):
+            sub["race_group"] = step["race_group"]
+        if step.get("evidence_cmd"):
+            sub["evidence_cmd"] = step["evidence_cmd"]
+        lane_paths = [str(p) for p in (step.get("paths") or []) if str(p or "").strip()]
+        if not lane_paths and clean_paths and _workflow_can_write(step["role"]):
+            lane_paths = list(clean_paths)
+        if lane_paths:
+            sub["allowed_paths"] = lane_paths
+        out.append(sub)
+    return out
+
+
+def workflow_first_turn(template: dict[str, Any] | None) -> dict[str, Any]:
+    """The single lane a fused launch dispatches in turn 1 for *template*."""
+    if not isinstance(template, dict) or not template.get("steps"):
+        return {}
+    steps = [s for s in template["steps"] if isinstance(s, dict)]
+    if not steps:
+        return {}
+    wanted = str(template.get("first_turn") or "").strip().lower()
+    chosen = next((s for s in steps if str(s.get("name") or "").lower() == wanted), None)
+    if chosen is None:
+        chosen = next((s for s in steps if not s.get("depends_on_indices")), steps[0])
+    return {"name": chosen["name"], "role": chosen["role"], "reason": f"workflow {template.get('name')} first lane"}
+

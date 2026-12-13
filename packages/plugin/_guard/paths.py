@@ -676,3 +676,185 @@ def _matches_allowed_target(
                 return fnmatch.fnmatch(os.path.basename(t_norm), p_norm)
             return f"/{p_norm}/" in t_norm or t_norm.endswith(f"/{p_norm}")
     return False
+
+# --------------------------------------------------------------------------- #
+# PROJ-09 — nested sub-repositories under an umbrella folder
+# --------------------------------------------------------------------------- #
+#
+# ``~/work/acme-app`` is often *not* a repository: it holds ``frontend/.git`` and
+# ``backend/.git``. Provisioning, claims and commits then have to be attributed to the
+# sub-repository a path actually belongs to, instead of to the umbrella folder (which has no
+# HEAD, no index and no worktree). These helpers are the single source of that topology: the
+# worktree provisioner provisions from a sub-repo, packets can name them, and a path's owner
+# is decided here — never by a second, subtly different scan.
+
+#: Directories never descended into while looking for nested repositories (dependency and build
+#: trees, plus the ``.git`` directory itself).
+_NESTED_REPO_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        ".next",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        "target",
+        ".gradle",
+        ".cargo",
+    }
+)
+
+#: A nested ``.git`` deeper than this is almost always a dependency cache, not a project of the
+#: umbrella folder; the scan is bounded so a big tree cannot stall a spawn.
+NESTED_REPO_MAX_DEPTH = 2
+
+#: Hard cap on repositories reported for one umbrella folder.
+NESTED_REPO_MAX_COUNT = 32
+
+
+def _has_dot_git(path: str) -> bool:
+    """True when *path* looks like a repository root (``.git`` directory *or* worktree file)."""
+    dot = os.path.join(path, ".git")
+    try:
+        return os.path.isdir(dot) or os.path.isfile(dot)
+    except OSError:
+        return False
+
+
+def detect_nested_repo_roots(
+    root: str,
+    *,
+    max_depth: int = NESTED_REPO_MAX_DEPTH,
+    max_repos: int = NESTED_REPO_MAX_COUNT,
+) -> list[dict[str, Any]]:
+    """Nested repositories under *root*, breadth-first and depth-bounded (PROJ-09).
+
+    Returns ``[{"path": <abs>, "rel": "frontend", "git_dir": <abs>}]`` and never raises: an
+    unreadable directory is skipped, a symlink/reparse point is never followed, and the scan
+    stops at ``max_depth``/``max_repos`` so a huge umbrella folder costs nothing.
+    """
+    base = os.path.abspath(str(root or "").strip()) if str(root or "").strip() else ""
+    out: list[dict[str, Any]] = []
+    if not base or not os.path.isdir(base):
+        return out
+    frontier: list[tuple[str, int]] = [(base, 0)]
+    seen: set[str] = set()
+    while frontier and len(out) < max_repos:
+        current, depth = frontier.pop(0)
+        key = os.path.normcase(current)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            entries = sorted(os.listdir(current))
+        except OSError:
+            continue
+        for name in entries:
+            child = os.path.join(current, name)
+            if name in _NESTED_REPO_SKIP_DIRS:
+                continue
+            try:
+                if _path_utils.is_symlink_or_reparse(child) or not os.path.isdir(child):
+                    continue
+            except Exception:
+                continue
+            if _has_dot_git(child):
+                if os.path.normcase(child) == key:
+                    continue
+                out.append(
+                    {
+                        "path": child,
+                        "rel": os.path.relpath(child, base).replace("\\", "/"),
+                        "git_dir": os.path.join(child, ".git"),
+                    }
+                )
+                if len(out) >= max_repos:
+                    break
+                continue  # never look *inside* a repository for more of them
+            if depth + 1 < max(0, int(max_depth)):
+                frontier.append((child, depth + 1))
+    return out
+
+
+def nested_repo_root_for_path(path: str, repo_roots: Any) -> str:
+    """The nested repository root that *path* belongs to, or ``""`` (PROJ-09).
+
+    Longest match wins, so ``frontend/packages/ui/x.ts`` is attributed to the deepest repository
+    that contains it rather than to a parent repository's umbrella.
+    """
+    target = _fold(_norm_posix(str(path or "")))
+    if not target:
+        return ""
+    best = ""
+    for root in repo_roots or []:
+        cand = root.get("path") if isinstance(root, dict) else str(root or "")
+        cand_norm = _fold(_norm_posix(str(cand or "")))
+        if not cand_norm:
+            continue
+        if target == cand_norm or target.startswith(cand_norm + "/"):
+            if len(cand_norm) > len(_fold(_norm_posix(best))):
+                best = str(cand)
+    return best
+
+
+def umbrella_repo_target(
+    root: str,
+    lane_paths: Any = (),
+    *,
+    repo_roots: Any = None,
+    max_depth: int = NESTED_REPO_MAX_DEPTH,
+) -> dict[str, Any]:
+    """Decide which repository a lane rooted at *root* must be provisioned from (PROJ-09).
+
+    * ``root`` is a repository -> ``{"repo": root, "mode": "repo"}``;
+    * ``root`` is an umbrella folder with nested repositories -> the nested repo that contains
+      every declared lane path (or the only one there is), ``mode="nested"``, and the whole list
+      is returned so a packet can name them;
+    * more than one candidate and no path to disambiguate -> ``mode="ambiguous"`` with no repo,
+      because guessing would provision a worktree of the wrong project.
+    """
+    base = os.path.abspath(str(root or "").strip()) if str(root or "").strip() else ""
+    if not base or not os.path.isdir(base):
+        return {"repo": "", "mode": "missing", "repos": [], "reason": "project root missing"}
+    if _has_dot_git(base):
+        return {"repo": base, "mode": "repo", "repos": [], "reason": "project root is a repository"}
+    roots = list(repo_roots) if repo_roots is not None else detect_nested_repo_roots(base, max_depth=max_depth)
+    if not roots:
+        return {"repo": "", "mode": "no_repo", "repos": [], "reason": "not a repository and no nested repositories"}
+    wanted = [str(p or "").strip() for p in (lane_paths or []) if str(p or "").strip()]
+    if wanted:
+        owners = {nested_repo_root_for_path(p if os.path.isabs(p) else os.path.join(base, p), roots) for p in wanted}
+        owners.discard("")
+        if len(owners) == 1:
+            return {
+                "repo": owners.pop(),
+                "mode": "nested",
+                "repos": roots,
+                "reason": "umbrella folder: every declared path belongs to one nested repository",
+            }
+        if len(owners) > 1:
+            return {
+                "repo": "",
+                "mode": "ambiguous",
+                "repos": roots,
+                "reason": "umbrella folder: declared paths span several nested repositories; split the lane",
+            }
+    if len(roots) == 1:
+        return {
+            "repo": str(roots[0]["path"]),
+            "mode": "nested",
+            "repos": roots,
+            "reason": "umbrella folder with a single nested repository",
+        }
+    return {
+        "repo": "",
+        "mode": "ambiguous",
+        "repos": roots,
+        "reason": "umbrella folder with several nested repositories; pass project_root=<subrepo> or declare paths",
+    }
+

@@ -20,7 +20,7 @@ honest value until then. `Status` is one of `not recorded` (no evidence row yet)
 |---|---|---|---|---|---|---|
 | **1** | Test-suite acceleration and deterministic foundation (`SIMP-09`, `FRIC-08`, `G4`) | `wave-1` | `packages/plugin/tests/conftest.py`, `packages/plugin/tests/_gitkit.py`, `packages/plugin/tests/test_v27_wave1_test_foundation.py`, `packages/plugin/_runner/worktrees_git.py`, 10 test modules migrated to the golden-repo template | `python -m pytest packages/plugin/tests -q --tb=short` → `1343 passed, 21 skipped in 459.00s` (Windows CI) / `1337 passed, 27 skipped` (Linux) / `1338 passed, 26 skipped` (macOS) | run [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) @ `2f502a2` — 5/5 jobs success | done |
 | **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b`, `wave-2c`, `wave-2c-2` | `packages/plugin/_bus/verification.py`, `_bus/profiles.py`, `_bus/reviews.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `_tools/messaging.py`, `_oracles/builtins.py`, `_oracles/visual.py` (new), `_policies/config.py`, `domain_packs.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py`, `tests/test_v27_wave2c_blinding_quorum.py` (new), `tests/test_v27_wave2c_domain_visual_oracles.py` (new), `tests/swarmbench/scenarios/s04_non_git_knowledge.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `...test_v27_wave2b_ground_truth.py` → `51 passed`; `...test_v27_wave2c_blinding_quorum.py` → `14 passed`; `...test_v27_wave2c_domain_visual_oracles.py` → `22 passed`; the five `test_v27_*` files together → `111 passed in 30.82s`; `pytest packages/plugin/tests/swarmbench` → `15 passed in 55.07s`; full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1443 passed, 17 skipped, 2 deselected in 540.95s` | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success, covers **2A/2B** (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux); **2C is local only** — no CI run covers the 2C commit yet | done |
-| **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) — landed segments **3.1** (`CTX-05`, `CTX-03`), **3.2** (`CTX-01`, `CTX-10`, `FRIC-01`), **3.3** (`TOOL-01`–`TOOL-04`, `TOOL-07`, `TOOL-09`, `TOOL-10`) | `wave-3.1`, `wave-3.2`, `wave-3.3` | `packages/plugin/schemas.py`, `packages/plugin/__init__.py`, `packages/plugin/_hooks/pre_llm.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_policies/profiles.py`, `_policies/capability.py`, `_guard/storage_paths.py`, `_runner/wake_steer.py`, `_runner/cancel_steer.py`, `_runner/proc_tree.py`, `_runner/host_adapter.py` (new), `tests/test_v27_wave31_ax.py` (new), `tests/test_v27_wave32_cold_chat_diet.py` (new), `tests/test_v27_wave3_tool_universality.py` (new), `tests/test_v12_flagship_ade.py`, `tests/test_v24_wave0_nondeferred_primary.py`, `tests/test_v25_arch_fixes.py`, `tests/test_v25_plugin_only_core.py`, `tests/test_v25_policies_facade.py`, `tests/test_v80_hardening.py`, `tests/conftest.py` | `pytest .../test_v27_wave31_ax.py` → `6 passed`; `...test_v27_wave32_cold_chat_diet.py` → `7 passed`; `...test_v27_wave3_tool_universality.py` → `62 passed`; the three together → `75 passed in 9.28s`; per-file sweep of all 111 modules → 110 exit `0`, 1 is the pre-existing `test_api06_events_*` SSE hang (its other 11 tests pass); full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1520 passed, 15 skipped, 2 deselected in 562.97s` | local only — no CI run covers these three commits yet; the branch was pushed without a run id, and CI executes the two SSE cases that hang locally | in progress |
+| **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) — landed segments **3.1** (`CTX-05`, `CTX-03`), **3.2** (`CTX-01`, `CTX-10`, `FRIC-01`), **3.3** (`TOOL-01`–`TOOL-04`, `TOOL-07`, `TOOL-09`, `TOOL-10`), **3.4A** (`TOPO-02/03`, `TOOL-05/06`, `CTX-04/06/07`, `MOD-02/04/06/09`, `FRIC-02/08/09`, `MOD-05` classifier, `hive_spawn` toolset report) and **3.4B** (`TOPO-06/07/08/10`, `PROJ-02/07/09/10`) | `wave-3.1`, `wave-3.2`, `wave-3.3`, `wave-3.4a`, `wave-3.4b` | `packages/plugin/schemas.py`, `packages/plugin/__init__.py`, `packages/plugin/_hooks/pre_llm.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_policies/profiles.py`, `_policies/capability.py`, `_guard/storage_paths.py`, `_runner/wake_steer.py`, `_runner/cancel_steer.py`, `_runner/proc_tree.py`, `_runner/host_adapter.py` (new), `tests/test_v27_wave31_ax.py` (new), `tests/test_v27_wave32_cold_chat_diet.py` (new), `tests/test_v27_wave3_tool_universality.py` (new), `tests/test_v27_wave34a_resilience.py` (new), `tests/test_v27_wave34_topologies.py` (new), `_bus/scope_ops.py`, `_bus/steps.py`, `_bus/steps_dag.py`, `_bus/playbooks.py`, `_guard/paths.py`, `_runner/hermes_bridge.py`, `_runner/outer_loop.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_tools/common.py`, `_tools/scope.py`, `_tools/spawn.py`, `_tools/tasks.py`, `_watchdog/discovery.py`, `_watchdog/sweep.py`, `tests/test_v12_flagship_ade.py`, `tests/test_v24_wave0_nondeferred_primary.py`, `tests/test_v25_arch_fixes.py`, `tests/test_v25_plugin_only_core.py`, `tests/test_v25_policies_facade.py`, `tests/test_v80_hardening.py`, `tests/conftest.py` | `pytest .../test_v27_wave31_ax.py` → `6 passed`; `...test_v27_wave32_cold_chat_diet.py` → `7 passed`; `...test_v27_wave3_tool_universality.py` → `62 passed`; the three together → `75 passed in 9.28s`; per-file sweep of all 111 modules → 110 exit `0`, 1 is the pre-existing `test_api06_events_*` SSE hang (its other 11 tests pass); full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1520 passed, 15 skipped, 2 deselected in 562.97s`; **3.4** adds `pytest .../test_v27_wave34a_resilience.py` → `37 passed`, `...test_v27_wave34_topologies.py` → `33 passed`, `...test_v27_wave32_cold_chat_diet.py` → `7 passed` (schema discoverability + budget), and the full suite after 3.4 `pytest packages/plugin/tests -q` (two local SSE cases deselected, this host, Python 3.14.9 / pytest 9.2.0) → `26 failed, 1560 passed, 17 skipped, 2 deselected, 2 errors in 523.51s`, with the failure set diffed against a `17166c6` worktree run (`28 failed, 1488 passed, 17 skipped, 2 deselected, 2 errors in 564.89s`): **zero new failures**, and every one of the 26 also fails at `17166c6` (`1560 = 1488 + 70 new tests + 2 baseline-worktree artifacts`) | local only — no CI run covers these commits yet; the branch was pushed without a run id, and CI executes the two SSE cases that hang locally | in progress (3.1–3.4 landed; `FRIC-03/04/05/07` and the `MOD-05` live caller deferred, named in the Wave 3 evidence) |
 | **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | unassigned | — | — | — | not recorded |
 | **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release | unassigned | — | — | — | not recorded |
 
@@ -253,12 +253,120 @@ instead of implied.
       `test_signature_guard_refuses_drifted_host_callables`,
       `test_tool_registry_seam_reads_the_live_registry`,
       `test_daemon_executor_seam_falls_back_cleanly`, `test_toolset_expander_is_declared_on_the_seam`
-- [ ] Multimodal image handoff; per-lane port leases — **pending (3.4)**
-- [ ] Map-reduce fan-in digest; race comparison packet; child-scope integration; pause/resume step persistence
-      — **pending (3.4)**
-- [ ] Workflow templates and the `P3` three-turn path — **pending (3.4)**
-- [ ] Unborn `HEAD`, pre-dirty trees, nested subrepos, polyglot hydration — **pending (3.4)**
-- [ ] Resilient argument parsing, reasoning heartbeat budget, context-window classification, token ceilings, live model switch — **pending (3.4)**
+- [x] Multimodal image handoff; per-lane port leases — *3.4A*: `TOOL-05` renders image paths as vision
+      blocks for a vision-capable lane only and refuses them for a text-only model; `TOOL-06` leases one
+      port per lane idempotently, threads it into the launch spec env and releases it on retire —
+      `test_tool05_image_blocks_only_for_vision_and_capped`, `test_tool05_packet_renders_image_paths_and_hints`,
+      `test_tool06_port_leases_are_distinct_idempotent_and_releasable`, `test_tool06_lease_reaches_launch_spec_env`
+- [x] Map-reduce fan-in digest; race comparison packet; child-scope integration; pause/resume step persistence
+      — *3.4A/3.4B*: `TOPO-03` gives a fan-in step a budget-capped digest of what its prerequisites produced,
+      `TOPO-02` compares race candidates blinded and maps the winner to its branch, `TOPO-06` merges a child
+      scope onto the *parent* integrate branch (never `project_root`), and `TOPO-07` persists a step/scope
+      pause in SQLite so the runner, the close gate, the claim path and the watchdog all honour it —
+      `test_topology_upstream_digest_renders_outcome_and_artifacts`,
+      `test_topology_upstream_digest_is_budget_capped`,
+      `test_race_comparison_is_blinded_and_maps_winner_to_branch`,
+      `test_topo06_child_scope_integrate_targets_the_parent_branch`,
+      `test_topo06_child_lane_merges_onto_parent_integrate_worktree`,
+      `test_topo07_pause_persists_status_and_resume_restores_it`,
+      `test_topo07_pause_active_step_releases_claims_and_refuses_submit`,
+      `test_topo07_scope_pause_parks_open_steps_and_keeps_manual_parks`,
+      `test_topo07_runner_and_close_gate_honour_a_pause`,
+      `test_topo07_scope_pause_outranks_a_step_pause_for_every_lane`,
+      `test_topo07_pause_without_a_spec_write_still_reads_as_a_scope_pause`,
+      `test_topo07_a_suspended_scope_is_never_closed_by_a_late_verdict`,
+      `test_topo07_watchdog_does_not_revive_lanes_of_a_suspended_scope`
+- [x] Workflow templates and the `P3` three-turn path — *3.4B*: `TOPO-10` ships the six built-in templates
+      (`tdd`, `bugfix-fast`, `security-audit`, `map-reduce`, `race-best-of-3`, `research-brief`), a repo
+      `.swarm/workflows/<name>.yaml` override, and `hive_scope(action='launch', workflow=…)` — with the
+      template recorded at `open`/`reopen` being what a later launch without a `workflow=` argument plans, so
+      the two entry points cannot disagree about the DAG shape; `TOPO-08`
+      chains builder submit → verifier on the builder's own tree → verified close in three turns —
+      `test_topo10_builtin_catalog_is_complete_and_normalized`,
+      `test_topo10_workflow_subtasks_plan_a_runnable_dag`,
+      `test_topo10_repo_workflow_file_overrides_a_builtin`,
+      `test_topo10_broken_workflow_file_is_refused_not_guessed`,
+      `test_topo10_launch_plans_the_workflow_and_refuses_unknown_names`,
+      `test_topo10_a_workflow_declared_at_open_is_what_the_launch_plans`,
+      `test_topo08_p3_builder_submit_chains_a_verifier_on_its_tree`,
+      `test_topo08_p3_verifier_pass_finalizes_a_verified_close`,
+      `test_topo08_non_pocket_scopes_do_not_autochain`
+- [x] Unborn `HEAD`, pre-dirty trees, nested subrepos, polyglot hydration — *3.4B*: `PROJ-02` mints a shared
+      baseline root commit plus a `shadow_git` repo for an unborn `HEAD`, `PROJ-07` copies pre-launch tracked
+      edits in and records them as a `human:external` baseline (their fingerprints keep untouched copies out
+      of the lane's commit), `PROJ-09` resolves an umbrella folder to the nested repository a lane's paths
+      belong to, and `PROJ-10` junctions `node_modules`/`vendor`/`target`/`.gradle` and copies
+      `.worktreeinclude` test-env files read-only —
+      `test_proj02_unborn_head_gets_a_shared_baseline_and_shadow_repo`,
+      `test_proj07_pre_dirty_edits_ride_along_under_a_human_baseline`,
+      `test_proj07_clean_tree_records_no_baseline`,
+      `test_proj09_nested_repos_are_detected_and_resolved`,
+      `test_proj09_umbrella_lane_provisions_from_its_own_subrepo`,
+      `test_proj10_hydration_links_vendor_cargo_and_gradle_caches`,
+      `test_proj10_worktreeinclude_copies_test_env_readonly_and_refuses_secrets`,
+      `test_proj10_nested_repo_files_are_not_swallowed_by_the_parent_commit`,
+      `test_proj_provisioning_facts_reach_the_work_packet`
+- [x] Resilient argument parsing, reasoning heartbeat budget, context-window classification, token ceilings,
+      live model switch — *3.4A*: `MOD-02` coerces malformed ints/paths into typed errors instead of a crash,
+      `MOD-04` gives a thinking phase the long heartbeat, `MOD-05` classifies a `ContextWindowExceeded` turn
+      as non-attempt-burning and reshapes on recurrence, `MOD-06` resolves/clamps token and turn ceilings,
+      `MOD-09` strips stale thinking blocks on a provider switch and rebuilds a warm child —
+      `test_mod02_hive_spawn_refuses_malformed_arguments_with_a_typed_error`, `test_mod02_int_recovery`,
+      `test_mod02_int_rejects_garbage_loudly`, `test_mod02_path_list_recovery`,
+      `test_mod02_malformed_payloads_raise_typed_errors`, `test_mod04_thinking_phase_gets_the_long_heartbeat`,
+      `test_mod05_context_overflow_never_burns_an_attempt_and_reshapes_when_repeated`,
+      `test_mod06_limits_resolve_coerce_and_clamp`,
+      `test_mod09_thinking_blocks_stripped_only_on_provider_switch`,
+      `test_mod09_warm_child_rebuilt_on_model_or_provider_change`
+- [x] `hive_spawn` toolset-inheritance report; lazy `_guard` import — *3.4A*: a spawn response names the MCP
+      servers it inherited and the toolsets it dropped, so a lane missing a server is diagnosed from the
+      response instead of a mystery —
+      `test_spawn_report_carries_inherited_mcp_and_dropped_toolsets`, `test_intent_guard_is_loaded_lazily`
+- [x] Prewarm and stranded-lane revive — *3.3/3.4A*: `FRIC-08` provisions the next pending lane's worktree in
+      the background, `FRIC-09` revives a `waiting` step whose assignee is provably gone —
+      `test_fric08_prewarms_the_next_pending_lane`,
+      `test_fric09_revives_waiting_step_whose_lane_is_gone`,
+      `test_fric09_sweep_pass_reports_the_revived_step`
+- [x] One batching rule, one QA taxonomy, fact-ranked memory, Reflexion loop beside `repo_toolchain`,
+      exact next-`call` hints — *3.4A*: `CTX-04`, `CTX-06`, `CTX-07`, `FRIC-02` —
+      `test_ctx04_prompt_has_one_batching_rule_and_one_qa_taxonomy`,
+      `test_ctx06_memory_is_ranked_by_the_step_query`,
+      `test_ctx07_verified_close_promotes_rules_and_records_outcomes`,
+      `test_ctx07_unverified_close_teaches_nothing`,
+      `test_fric02_recoverable_failures_name_the_next_call`
+- [x] Pause is discoverable and its scope level wins: `hive_task(action='pause_step'|'resume_step')` and
+      `hive_scope(workflow=…)` are declared in the tool schemas (no earlier action dropped, budget test
+      updated), the runner and the P3 close gate answer `scope_paused` before `step_paused` for every lane of
+      a suspended scope, a `mark_spec=False` pause can no longer leave parked steps under a scope that reads
+      as live, the prompt hooks read the stored row rather than a stale in-process `_SUSPENDED_SCOPES` entry,
+      and the watchdog neither revives nor nudges a suspended tree —
+      `test_wave34_new_surface_is_discoverable_in_the_tool_schemas`,
+      `test_topo07_scope_pause_outranks_a_step_pause_for_every_lane`,
+      `test_topo07_pause_without_a_spec_write_still_reads_as_a_scope_pause`,
+      `test_topo07_hooks_read_the_scope_row_not_a_stale_in_process_map`,
+      `test_topo07_a_suspended_scope_is_never_closed_by_a_late_verdict`,
+      `test_topo07_watchdog_does_not_revive_lanes_of_a_suspended_scope`
+- [ ] **Deferred, on purpose:** `FRIC-03` (loop-entropy false positive on legitimate reruns), `FRIC-04`
+      (`_on_pre_verify` vs `hive_submit` double bounce), `FRIC-05` (opt-in classifier false negatives),
+      `FRIC-07` (coalesce multi-worker wakes to `@coordinator`) — and the live caller that would let
+      `MOD-05`'s `context_overflow_recovery` reshape a step mid-turn (`_runner/hermes_bridge.py` implements and
+      tests the classifier, but no child-turn exception path calls it yet). These are behaviour changes in the
+      turn loop, not additive surface, so they stay out of 3.4 rather than ship half-wired.
+
+Evidence: `python -m pytest packages/plugin/tests/test_v27_wave34a_resilience.py -q` → `37 passed`;
+`.../test_v27_wave34_topologies.py -q` → `33 passed`; both new files together → `70 passed in 10.35s`.
+Full suite (`python -m pytest packages/plugin/tests -q --tb=no -rf`, the two local SSE cases deselected, this
+host, Python 3.14.9 / pytest 9.2.0) → `26 failed, 1560 passed, 17 skipped, 2 deselected, 2 errors in 523.51s`.
+The same command on a `17166c6` worktree (same host, same interpreter, same deselects) → `28 failed,
+1488 passed, 17 skipped, 2 deselected, 2 errors in 564.89s`, and the two failure lists diffed to **zero new
+failures**: every one of the working tree's 26 also fails at `17166c6`. Two baseline-only failures
+(`test_v21_handback_integrate_domain_profile_campaign_and_noncode_evidence`,
+`test_nc13_warm_reassignment_preserves_and_reprovisions_worktree`) are worktree-path artifacts of the control
+tree — they pass on this tree both alone and in the whole-suite run — so they are not claimed as a 3.4 fix.
+The 26 are the *same* environment-level failures the `17166c6` baseline shows under Python 3.14.9 (shell
+classification, submit auto-oracles, submodule/worktree provisioning); the earlier `1520 passed` line above was
+measured under Python 3.11.15, which is why the totals differ without either tree regressing. `1560 = 1488 + 70`
+(new Wave 3.4 tests) `+ 2` (the two baseline-worktree artifacts).
 
 Evidence: `python -m pytest packages/plugin/tests/test_v27_wave31_ax.py -q` → `6 passed`; `.../test_v27_wave32_cold_chat_diet.py -q`
 → `7 passed`; `.../test_v27_wave3_tool_universality.py -q` → `62 passed`; the three files together →

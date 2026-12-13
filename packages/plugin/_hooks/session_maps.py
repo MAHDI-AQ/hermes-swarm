@@ -412,10 +412,6 @@ def is_scope_suspended(scope: Mapping[str, Any] | None) -> bool:
     if not scope:
         return False
     sc_id = str(scope.get("scope_id") or "").strip()
-    if sc_id:
-        with _OPT_IN_LOCK:
-            if _SUSPENDED_SCOPES.get(sc_id):
-                return True
     st = str(scope.get("state") or "").strip().lower()
     if st == "suspended":
         return True
@@ -424,8 +420,16 @@ def is_scope_suspended(scope: Mapping[str, Any] | None) -> bool:
         spec = json.loads(raw_spec) if isinstance(raw_spec, str) and raw_spec.strip() else (raw_spec if isinstance(raw_spec, Mapping) else {})
     except Exception:
         spec = {}
-    if isinstance(spec, Mapping) and (bool(spec.get("suspended")) or bool(spec.get("primary_unlocked"))):
-        return True
+    if isinstance(spec, Mapping) and ("suspended" in spec or "primary_unlocked" in spec):
+        # TOPO-07: the stored scope row is authoritative once it records an opinion. The in-process
+        # ``_SUSPENDED_SCOPES`` map stays a cache for rows that predate the persisted flag — it must
+        # never override a resume that landed in SQLite (or a pause that landed there and reached a
+        # process which never got the call).
+        return bool(spec.get("suspended")) or bool(spec.get("primary_unlocked"))
+    if sc_id:
+        with _OPT_IN_LOCK:
+            if _SUSPENDED_SCOPES.get(sc_id):
+                return True
     return False
 
 
