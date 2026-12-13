@@ -9,27 +9,29 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
-> **Status:** `26.0.0` is the current release, cut as the annotated tag
-> [`v26.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0) on the release commit. That
-> tagged tree is CI-green on all five jobs (Windows, macOS, Linux, host-doctor, docs), SwarmBench is
-> `15/15` green (ten scenarios plus five suite checks) and no production gap is open. There is **no
-> GitHub Release and no marketplace listing** — the tag is the artifact, so install from it
-> (`git checkout v26.0.0`) or from a checkout.
-> The previous release is the annotated tag `v25.0.0` on `v25-production-readiness`; its gate passes
-> with one signed P1 exception (OS-02, macOS TCC-protected paths) recorded in
-> [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
+> **Status:** `27.0.0` is the release candidate on branch `v27-engine-perfection`. The version is in
+> lockstep across `plugin.yaml`, both bundled skills, the desktop package manifest, the generated
+> `plugin.js` and every Python manifest-version fallback, and that tree is CI-green on all five jobs
+> (Windows, macOS, Linux, host-doctor, docs); SwarmBench is `15/15` with no production gap open. The
+> annotated `v27.0.0` tag is **not cut yet** — cutting it on this commit is the only remaining release
+> step. There is **no GitHub Release and no marketplace listing**, so install from a checkout (or from
+> the tag once it exists).
+> The current release is the annotated tag `v26.0.0`; the tag before it is `v25.0.0` on
+> `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02, macOS
+> TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
 >
-> **`v27` is in progress on the `v27-engine-perfection` branch, not released.** Wave 1 and Wave 2 are recorded,
-> and Wave 3 has landed its four segments — 3.1 (wake inbox + post-compaction re-arm), 3.2 (cold-chat token
-> diet), 3.3 (tool/harness universality) and 3.4 (topologies, project shapes, workflows, packet/model
-> resilience, including the `hive_spawn` toolset-inheritance report). What 3.4 still defers is named in the log:
-> the `FRIC-03/04/05/07` friction fixes and the live caller that would let the `MOD-05` overflow classifier
-> reshape a step mid-turn. That segment is green on CI (run
-> [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440), 5/5 jobs).
-> [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) is the authoritative status for that
-> branch: every landed claim names the command that produced it, and nothing is checked off on intent. The
-> released version above stays `26.0.0` until a v27 tag is cut.
+> **How v27 got here.** Five waves, all recorded in
+> [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) — that file is the authoritative
+> status: every landed claim names the command that produced it, and nothing is checked off on intent.
+> Wave 1 rebuilds the test foundation (golden-repo template, ordered suite, no submodule probe when
+> `.gitmodules` is absent); Wave 2 makes verification ground truth (judges inspect and execute the real
+> candidate or integrated tree, blinded review with strict quorum/veto, executable domain oracles);
+> Wave 3 is the agent-experience wave (wake inbox, cold-chat diet, tool/harness universality,
+> topologies, project shapes, packet and model resilience); Wave 4 is lifecycle and Cockpit parity
+> (silent-bug elimination, autonomous campaign rounds, CLI/SSH parity for every Desktop action, RTL and
+> settings); Wave 5 expands SwarmBench to fifteen rows, hardens receipt privacy, and adds the CI gates
+> that this branch now runs.
 
 ---
 
@@ -221,11 +223,13 @@ pretend otherwise.
 
 ## Known limitations
 
-- **v26.0.0 is tagged but not published.** The annotated tag `v26.0.0` marks the `26.0.0` release
-  commit ([tagged tree](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0)), and that tree is
-  CI-green on all five jobs with SwarmBench `15/15`. GitHub Releases and the marketplace listing are
-  still empty, so the tag is the artifact: install with `git checkout v26.0.0` or from a checkout.
-  `v25.0.0` is the previous tag.
+- **v27.0.0 is a release candidate and is not published.** Nothing is tagged or published for
+  `27.0.0` yet: the version, the docs and the CI gates are release-ready on `v27-engine-perfection`,
+  and the annotated `v27.0.0` tag is cut after that commit is reviewed. Until then the newest tag is
+  `v26.0.0` (CI-green on all five jobs with SwarmBench `15/15`) and `v25.0.0` is the tag before it.
+  GitHub Releases and the
+  marketplace listing are still empty, so a tag is the artifact: install with `git checkout <tag>` or
+  from a checkout.
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
@@ -235,12 +239,13 @@ pretend otherwise.
   ([docs/v25/live-lab-report.md](docs/v25/live-lab-report.md)): a real model-backed swarm built and
   verified a self-contained Snake game, and that run also found four P1 and five P2 usability
   defects that are listed in the report and are not release blockers for the tested path.
-- **CI coverage is green on all three OSes for the `v26.0.0` tag tree.** The five jobs run on the
-  tagged release commit (the `v25.0.0` tag evidence is run `48961535052` at `d13d2d5`).
-  `.github/workflows/ci.yml` runs a
-  Windows/macOS/Linux matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes
-  CLI, runs `hermes plugins doctor --ci`, and proves a broken manifest is rejected, and a `docs`
-  job for lockstep, counts and links. Read the
+- **CI coverage is green on all three OSes for the v27 release candidate** (run
+  `49172018320` at `07026e2`; the `v26.0.0` tag evidence is run `49063519352` at
+  `v25.1-invisible-plumbing`). `.github/workflows/ci.yml` runs a Windows/macOS/Linux matrix on
+  Python 3.11, plus a `host-doctor` job that installs the real Hermes CLI, runs
+  `hermes plugins doctor --ci`, and proves a broken manifest is rejected, a `desktop-browser` job
+  that mounts the real bundle in headless Chromium, and a `docs` job for lockstep, counts and links.
+  The matrix also runs `scripts/check_tool_namespaces.py`. Read the
   run ids in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
 - **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
@@ -302,7 +307,7 @@ CHANGELOG.md         Versioned release notes
 
 ## Versions
 
-`packages/plugin/plugin.yaml` is canonical (`26.0.0`). The desktop package manifest, bundled skill
+`packages/plugin/plugin.yaml` is canonical (`27.0.0`). The desktop package manifest, bundled skill
 frontmatter, and generated `plugin.js` must stay on the same version. `scripts/install.py --verify`
 checks the manifest, desktop package, and skill versions; it does not rewrite them.
 

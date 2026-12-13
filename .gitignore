@@ -7,6 +7,9 @@ __pycache__/
 # pytest base temp dirs when a run inherits the repo as its root
 pytest-of-*/
 .pytest-of-*/
+# SwarmBench scratch tree: `runner.main()` roots it at `tempfile.gettempdir()`, and a
+# sandboxed checkout resolves that back into the repository.
+swarmbench-run-*/
 .DS_Store
 swarm_bus.db*
 

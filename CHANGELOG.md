@@ -3,6 +3,74 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## [27.0.0] — Engine perfection: ground-truth verification, agent experience, lifecycle integrity and a fifteen-row SwarmBench
+
+**Release date:** 2026-12-14. **Status:** release candidate on branch `v27-engine-perfection`.
+Every document, the version lockstep and the CI gates are prepared on this commit; the annotated
+`v27.0.0` tag is cut on it, so **no tag and no GitHub Release exist for `27.0.0` yet** — `v26.0.0`
+remains the newest tag until that happens. CI run **49172018320** at `07026e2` is green on all five
+jobs (Windows, macOS, Linux, host-doctor, docs) with SwarmBench `15/15` and no production gap open.
+
+Release lockstep for the `v27-engine-perfection` branch, which was cut from `4d85bad` on the annotated
+`v26.0.0` tag. The version is `27.0.0` in `plugin.yaml`, `packages/desktop/.hermes-package.json`, both
+bundled skill frontmatters, the generated `plugin.js` (`PLUGIN_VERSION_FALLBACK`, rebuilt from 29
+modules), and every Python manifest-version fallback (`_policies/config.py`, `_bus/pool.py`,
+`_hooks/state.py`, `_board/room_auth.py`). All changes stay plugin-only: `hermes-agent` core is
+untouched, no core patch is required, and nothing imports `antigravity-hermes-bridge`. The
+persistence contract is unchanged — `SCHEMA_VERSION` stays `9`, `LINEAGE_SCHEMA_VERSION` stays `2`,
+Board API stays `"v": 3`, and every v25/v26 database opens in place with no migration step.
+
+- **Wave 1 — test foundation (`SIMP-09`, `FRIC-08`, report 4 `G4`; `conftest.py`, `_gitkit.py`,
+  `_runner/worktrees_git.py`):** the suite now runs from a golden-repo template instead of a real
+  checkout per test, is order-independent serially and under `pytest -n auto`, and worktree creation
+  no longer probes submodules when `.gitmodules` is absent. The full run is fast enough to be the
+  per-wave gate rather than a timed-out afterthought.
+- **Wave 2 — ground truth and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`,
+  `TOPO-05`, `SILENT-03`; `_bus/verification.py`, `_bus/reviews.py`, `_runner/worktrees_git.py`,
+  `_oracles/visual.py` (new)):** `verified` now means the judge inspected and executed the real
+  candidate — a detached inspection worktree at the coder's unmerged commit — never the stale
+  `project_root`; two lanes that pass alone but are semantically opposed are merged onto
+  `swarm/<scope>/integrate` and the scope oracle runs *inside* that tree before `project_root` moves,
+  with `integration_evidence` bound to the tree that was tested. Judges receive `base_sha` plus a
+  bounded unified diff, review is blinded for `@security`/`@breaker`/`@critic` with strict quorum and
+  veto, profile verification modes and structured retries are wired, `needs_info` answers level-3
+  questions from prior context, and domain packs can execute real oracles including headless visual QA.
+- **Wave 3 — agent experience (`TOOL-01`–`TOOL-10`, `TOPO-02/03/06/07/08/10`, `PROJ-02/05/07/09/10`,
+  `MOD-02/04/05/06/09`, `CTX-01`–`CTX-10`, `FRIC-01`–`FRIC-10`):** a wake inbox and post-compaction
+  re-arm keep a builder's paths and goal after compaction; the cold-chat path got a token diet so a
+  dormant session costs almost nothing; a spawned lane inherits the `skills` baseline and both parent
+  `mcp-*` servers (reported as `inherited_mcp`, never silently dropped) plus its own `SWARM_PORT`
+  lease; human `steer` can no longer be buried in chatter; topologies, project shapes and workflows
+  are exercised end-to-end, and the `MOD-05` overflow classifier plus packet/model resilience were
+  added. Deferrals are named in the log, not hidden: the `FRIC-03/04/05/07` friction fixes and the live
+  caller that would let the classifier reshape a step mid-turn.
+- **Wave 4 — lifecycle, CLI parity and Cockpit (`SILENT-01`–`SILENT-09`, `LIFE2-02/03/05/07/08/09/10`,
+  `UX-01`–`UX-10`, `OBS-02`–`OBS-10`, `SIMP-03/07`):** a malformed `config.yaml` is a typed
+  `parse_error` with line/column instead of a silent `{}`; a fork stores the historical 40-hex commit
+  and every worktree base resolves through it instead of branching from `HEAD`; same-repo dual tabs
+  take an atomic `workspace_locks` row; campaigns advance rounds autonomously, always store a digest,
+  honour cost/epoch caps and close the round fence by step order rather than a clock epsilon; paused
+  pods are never nudged; `EVENT_HUB` keeps `scope.*`/`escalation.*`/`board.post` and emits `resync`
+  under pressure; partition retention keeps a parent partition when the host store is unresolvable;
+  and every Desktop action (`reply`, `approve`, `reject`, `fork`, `retire`, `/swarm-goal`) is reachable
+  from the CLI/SSH path, with Arabic RTL, settings and per-tab error bounds in the cockpit.
+- **Wave 5 — SwarmBench 10 → 15, receipt privacy, CI parity (`tests/swarmbench/*`, `redact.py` (new),
+  `docs/v27/receipts/*`, `.github/workflows/ci.yml`):** five new end-to-end rows (11–15) prove judge
+  ground truth on a detached worktree, priority steer surviving thirty `info` posts with a blinded
+  critic, v1-sequence fork plus repo lock and a two-round campaign, skills/MCP inheritance with an
+  honest `worktree_commit_failed`, and CLI-only steering/approval/`needs_you` clearing with no desktop
+  module loaded. Receipts and records are redacted at serialisation (`<home>`/`<tmp>`/`<user>`, evidence
+  tails verbatim), so an archived receipt names no contributor and reproduces byte-identically on any
+  host. CI gained `scripts/check_tool_namespaces.py` on the matrix, a `desktop-browser` job that mounts
+  the real bundle in headless Chromium, `v27-*` branch triggers, and a host-doctor receipt that records
+  the real `hermes` version instead of `CLI missing`.
+- **Verification:** five CI jobs green (Windows, macOS, Linux, host-doctor, docs); SwarmBench `15/15`
+  with `production_gaps_open: 0`; desktop bundle rebuilt (`v27.0.0`, 29 modules, `node --check OK`),
+  SSR surface and headless browser checks pass; `install.py --dry-run/--verify` pass in a throwaway
+  `HERMES_HOME`. Per-run suite counts and run ids live in `docs/SUPPORT-MATRIX.md`; per-wave commands
+  and outputs live in `docs/v27/IMPLEMENTATION-LOG.md`, and the tagged-run receipts in
+  `docs/v27/receipts/`.
+
 ## [26.0.0] — Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and the SwarmBench suite
 
 **Release date:** 2026-12-13. **Status:** released as the annotated tag

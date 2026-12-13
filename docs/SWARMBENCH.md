@@ -6,6 +6,14 @@ does not ship (`docs/v26/AUTONOMIC-SWARM-PLAN.md`, "Quantitative exit targets").
 v26 Wave 4 table; rows 11–15 are the v27 Wave 5 expansion, and their tagged-run receipt is archived
 in `docs/v27/receipts/` so the proof outlives CI artifacts.
 
+**Release status (v27.0.0 release candidate):** all fifteen rows are green —
+`15/15 PASS`, `production_gaps_open: 0`, 26–41 checks per row — on the `27.0.0` tree, and the
+committed receipt is `docs/v27/receipts/swarmbench-v27.0.0-wave5-07026e2.json`. That receipt names
+the tag *line* `v27.0.0-wave5`, not a git tag: **no `v27.0.0` tag exists yet**, so `tag_commit` is
+empty and `git_describe` names the measured tree instead. The `v27.0.0` receipt is written at tag
+time with the same command below and lands beside this one: the pair is the audit trail (pre-tag
+proof, then tagged proof).
+
 ```bash
 python -m pytest packages/plugin/tests/swarmbench -q             # all fifteen rows
 python -m pytest packages/plugin/tests/swarmbench -q -k scenario_03
@@ -106,7 +114,8 @@ python3 packages/plugin/tests/swarmbench/runner.py \
 
 `docs/v27/receipts/swarmbench-v27.0.0-wave5-<sha>.json` is the Wave 5 receipt (tag name
 `v27.0.0-wave5`: the release tag does not exist yet, so `tag_commit` is empty and `git_describe`
-names the real tree). Re-running the command at tag time writes the `v27.0.0` receipt next to it;
+names the real tree). Re-running the command at tag time writes the `v27.0.0` receipt next to it
+with a non-empty `tag_commit`;
 `test_records_roll_up_into_a_tagged_run_receipt` validates the same shape on every pytest run.
 
 ### Receipt privacy: a committed record names the swarm, not the machine
