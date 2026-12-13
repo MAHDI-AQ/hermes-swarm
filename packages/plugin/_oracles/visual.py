@@ -1,0 +1,632 @@
+"""First-class visual QA oracle (VER-10 / VER-05 / SILENT-03).
+
+A web step is only "verified" when the page actually rendered: zero uncaught
+console/page errors, no failed resource loads, and a screenshot a human (or the
+Desktop compare lightbox) can look at. This module is the deterministic half of
+that promise and deliberately has **no third-party dependency of its own**:
+
+``playwright`` (Python)
+    Preferred when installed: real console levels (``console.error``), page
+    errors, request failures, before/after screenshots.
+``chrome-cli``
+    The Chrome/Chromium/Edge binary the host already has. Runs
+    ``--headless=new --screenshot --dump-dom --enable-logging=stderr``, which
+    reports uncaught page errors and failed resource loads on stderr. This
+    backend cannot tell ``console.error`` from ``console.log`` (Chrome logs both
+    at ``INFO:CONSOLE``), so it classifies *uncaught* errors and resource
+    failures only — documented, never silent.
+
+Neither backend available means **graceful skip**: ``ok=True`` with
+``skipped=True`` / ``degraded=True`` so a host without a browser is never
+blocked from submitting, and the caller can surface "visual QA unavailable"
+instead of inventing a pass.
+
+Targets are a local HTML file (``file://``) or a dev-server URL (``http(s)``
+whose socket must actually accept a connection first — a dead server is a skip,
+not a failure). Screenshots land in a scratch directory (``HERMES_SWARM_VISUAL_DIR``,
+else ``$HERMES_HOME/plugin-data/swarm-visual``, else a temp dir), never in the repo.
+
+Result metadata is attachment-shaped: ``base_url`` / ``prev_url`` carry the
+*previous* visual (an explicit before image URL, else the ``file://`` URI of the
+git-HEAD render), ``after_url`` is the page that was rendered, and ``attachment``
+is ready to post as an image attachment so Desktop ``LightboxVisualCompare``
+gets a before/after pair out of the box.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+from urllib.parse import urlparse
+
+#: Screenshot / page sizes; deterministic so before/after compare cleanly.
+VIEWPORT = (1280, 800)
+PAGE_SUFFIXES = (".html", ".htm")
+
+#: Chrome/Chromium/Edge names to look for on PATH, then in the usual install dirs.
+_BINARY_NAMES = (
+    "chrome", "chrome.exe", "chromium", "chromium-browser", "google-chrome",
+    "google-chrome-stable", "msedge", "msedge.exe", "brave", "brave-browser",
+)
+_BINARY_PATHS = (
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/snap/bin/chromium",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+
+#: An uncaught page/console error: what the visual gate fails on.
+_ERROR_RE = re.compile(
+    r"(?:Uncaught\s+[\w.]*(?:Error|Exception)?|TypeError|ReferenceError|SyntaxError"
+    r"|Refused to (?:execute|load|apply))",
+    re.IGNORECASE,
+)
+#: A failed resource load. Reported as a warning, not a gate failure: a dev server
+#: without network/CDN access must not fail an otherwise clean page (local asset
+#: existence is already covered by the HTML oracle).
+_RESOURCE_RE = re.compile(r"(?:Failed to load resource|net::ERR_(?!ABORTED))", re.IGNORECASE)
+_IGNORED_RESOURCES = ("favicon",)
+
+_SKIP_SCHEMES = ("data:", "about:", "blob:")
+
+
+# ---------------------------------------------------------------------------
+# backend detection
+# ---------------------------------------------------------------------------
+def _env(env: Mapping[str, str] | None) -> dict[str, str]:
+    return dict(os.environ if env is None else env)
+
+
+def _toolchain_entry(manifest: Any) -> dict[str, Any]:
+    if not isinstance(manifest, dict):
+        return {}
+    entry = manifest.get("toolchain")
+    return entry if isinstance(entry, dict) else manifest
+
+
+def _manifest_browser(manifest: Any) -> str:
+    entry = _toolchain_entry(manifest)
+    brow = entry.get("browser")
+    if isinstance(brow, dict):
+        path = str(brow.get("path") or "").strip()
+        if path:
+            return path
+    elif isinstance(brow, str) and brow.strip():
+        return brow.strip()
+    bins = entry.get("binaries")
+    if isinstance(bins, dict):
+        for key in ("chrome", "chromium", "browser", "playwright"):
+            val = str(bins.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _first_binary(manifest: Any, env: Mapping[str, str]) -> str:
+    """An existing Chromium-family binary, preferring the detected toolchain entry."""
+    for key in ("HERMES_SWARM_CHROME", "SWARM_CHROME", "CHROME_PATH", "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"):
+        cand = str(env.get(key) or "").strip()
+        if cand and Path(cand).exists():
+            return cand
+    probed = _manifest_browser(manifest)
+    if probed and Path(probed).exists():
+        return probed
+    for name in _BINARY_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    for cand in _BINARY_PATHS:
+        if Path(cand).exists():
+            return cand
+    return ""
+
+
+def _playwright_ready() -> bool:
+    try:
+        return importlib.util.find_spec("playwright") is not None
+    except Exception:
+        return False
+
+
+def detect(manifest: Any = None, *, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Which headless backend, if any, this host can actually use."""
+    env_map = _env(env)
+    backends: list[dict[str, str]] = []
+    if _playwright_ready():
+        backends.append({"backend": "playwright", "binary": ""})
+    binary = _first_binary(manifest, env_map)
+    if binary:
+        backends.append({"backend": "chrome-cli", "binary": binary})
+    if backends:
+        return {
+            "available": True,
+            "backend": backends[0]["backend"],
+            "binary": backends[0]["binary"],
+            "backends": backends,
+            "reason": "",
+        }
+    return {
+        "available": False,
+        "backend": "",
+        "binary": "",
+        "backends": [],
+        "reason": "no headless Chromium and no Playwright on this host",
+    }
+
+
+# ---------------------------------------------------------------------------
+# target resolution
+# ---------------------------------------------------------------------------
+def _is_http(text: str) -> bool:
+    return str(text or "").strip().lower().startswith(("http://", "https://"))
+
+
+def _http_alive(url: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
+    """A dev-server URL must actually accept a connection; otherwise it is a skip."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
+    except Exception as exc:
+        return False, f"unparseable URL: {exc}"
+    if not host:
+        return False, "URL has no host"
+    try:
+        with socket.create_connection((host, port), timeout=max(0.2, float(timeout_s))):
+            return True, ""
+    except OSError as exc:
+        return False, f"dev server {host}:{port} is not accepting connections ({exc.__class__.__name__})"
+
+
+def _dev_server_url(manifest: Any, env: Mapping[str, str]) -> str:
+    entry = _toolchain_entry(manifest)
+    for key in ("dev_url", "base_url", "url", "serve_url"):
+        cand = str(entry.get(key) or "").strip()
+        if _is_http(cand):
+            return cand
+    for key in ("SWARM_DEV_URL", "SWARM_URL", "SWARM_PORT"):
+        cand = str(env.get(key) or "").strip()
+        if _is_http(cand):
+            return cand
+        if key == "SWARM_PORT" and cand.isdigit():
+            return f"http://127.0.0.1:{int(cand)}"
+    return ""
+
+
+def _local_page(paths: Iterable[Any], cwd: str, root: str) -> str:
+    """The step's main page: the largest touched ``.html`` file (deterministic)."""
+    base = Path(str(root or cwd or os.getcwd()))
+    best: tuple[int, str] = (0, "")
+    for raw in paths or ():
+        text = str(raw or "").strip()
+        if not text.lower().endswith(PAGE_SUFFIXES):
+            continue
+        cand = Path(text) if os.path.isabs(text) else base / text
+        try:
+            if not cand.is_file():
+                continue
+            size = cand.stat().st_size
+        except OSError:
+            continue
+        if size >= best[0]:
+            best = (size, str(cand))
+    return best[1]
+
+
+def resolve_target(
+    target: Any = None,
+    *,
+    paths: Iterable[Any] = (),
+    url: str = "",
+    before_url: str = "",
+    cwd: str = "",
+    root: str = "",
+    manifest: Any = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Pick the page to render: explicit target → touched HTML → dev-server URL."""
+    env_map = _env(env)
+    kind, ref = "", ""
+    explicit = str(target or "").strip()
+    if explicit:
+        kind, ref = ("url" if _is_http(explicit) else "file"), explicit
+    if not ref and str(url or "").strip():
+        candidate = str(url).strip()
+        kind, ref = ("url" if _is_http(candidate) else "file"), candidate
+    if not ref:
+        page = _local_page(paths, cwd, root)
+        if page:
+            kind, ref = "file", page
+    if not ref:
+        dev = _dev_server_url(manifest, env_map)
+        if dev:
+            kind, ref = "url", dev
+    out: dict[str, Any] = {
+        "kind": kind, "ref": ref, "url": "", "path": "", "before_url": str(before_url or "").strip(),
+        "skipped": True, "reason": "",
+    }
+    if not ref:
+        out["reason"] = "no HTML file and no dev-server URL to render"
+        return out
+    if kind == "url":
+        if ref.lower().startswith(_SKIP_SCHEMES):
+            out["reason"] = f"unsupported URL scheme: {ref.split(':', 1)[0]}"
+            return out
+        alive, why = _http_alive(ref)
+        out["url"] = ref
+        if not alive:
+            out["reason"] = why
+            return out
+        out.update({"skipped": False, "reason": ""})
+        return out
+    path = Path(ref)
+    try:
+        path = path if path.is_absolute() else (Path(root or cwd or os.getcwd()) / path)
+        path = path.resolve()
+    except Exception:
+        pass
+    out["path"] = str(path)
+    out["url"] = path.as_uri()
+    if not path.is_file():
+        out["reason"] = f"HTML file not found: {path}"
+        return out
+    out.update({"skipped": False, "reason": ""})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# out dir / naming
+# ---------------------------------------------------------------------------
+def _out_dir(out_dir: str, env: Mapping[str, str]) -> Path:
+    """Screenshots go to an explicit dir, else plugin-data, else a user cache dir — never the repo."""
+    explicit = str(out_dir or "").strip() or str(env.get("HERMES_SWARM_VISUAL_DIR") or "").strip()
+    if explicit:
+        candidates = [Path(explicit)]
+    else:
+        home = str(env.get("HERMES_HOME") or "").strip()
+        candidates = []
+        if home:
+            candidates.append(Path(home) / "plugin-data" / "swarm-visual")
+        candidates.append(Path.home() / ".cache" / "hermes-swarm" / "visual-qa")
+        tmp = Path(tempfile.gettempdir())
+        # Never write screenshots into whatever directory the worker happens to be in
+        # (``tempfile.gettempdir()`` degrades to the cwd when TMPDIR is unset on Windows).
+        try:
+            if tmp.resolve() != Path.cwd().resolve() and tmp.name not in ("", "."):
+                candidates.append(tmp / "swarm-visual")
+        except OSError:
+            pass
+    for target in candidates:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            return target
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+def _slug(url: str) -> str:
+    stem = Path(urlparse(url).path or url).stem or "page"
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-.")[:40] or "page"
+    return f"{clean}-{hashlib.sha1(url.encode('utf-8', errors='replace')).hexdigest()[:8]}"
+
+
+# ---------------------------------------------------------------------------
+# renderers
+# ---------------------------------------------------------------------------
+def _console_errors(lines: Iterable[str]) -> tuple[list[str], list[str]]:
+    """``(errors, resource_warnings)`` from Chrome's stderr console log."""
+    errs: list[str] = []
+    warnings: list[str] = []
+    for raw in lines:
+        line = str(raw or "").strip()
+        if not line:
+            continue
+        if _RESOURCE_RE.search(line):
+            if not any(token in line for token in _IGNORED_RESOURCES):
+                warnings.append(line[-400:])
+            continue
+        if _ERROR_RE.search(line):
+            errs.append(line[-400:])
+    return errs, warnings
+
+
+def _run_chrome_cli(binary: str, url: str, shot: Path, *, timeout_s: float) -> dict[str, Any]:
+    """Headless Chrome screenshot + stderr console classification."""
+    profile = Path(tempfile.mkdtemp(prefix="swarm-browser-"))
+    argv = [
+        binary,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--hide-scrollbars",
+        "--force-device-scale-factor=1",
+        f"--window-size={VIEWPORT[0]},{VIEWPORT[1]}",
+        "--virtual-time-budget=3000",
+        "--enable-logging=stderr",
+        "--v=0",
+        f"--user-data-dir={profile}",
+        f"--screenshot={shot}",
+        "--dump-dom",
+        url,
+    ]
+    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "errors": "replace", "timeout": max(5.0, timeout_s)}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        res = subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "fatal": f"headless browser timed out after {timeout_s:g}s", "errors": [], "rc": 124, "dom": ""}
+    except Exception as exc:
+        return {"ok": False, "fatal": f"headless browser could not start: {exc}", "errors": [], "rc": 126, "dom": ""}
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+    stderr_lines = (res.stderr or "").splitlines()
+    dom = res.stdout or ""
+    fatal = ""
+    for line in stderr_lines:
+        if "Page load failed" in line:
+            fatal = line.strip()[-300:]
+            break
+    errors, resource_errors = _console_errors(stderr_lines)
+    rendered = shot.exists() and shot.stat().st_size > 0 and bool(dom.strip())
+    if fatal:
+        return {"ok": False, "fatal": fatal, "errors": errors, "resource_errors": resource_errors,
+                "rc": int(res.returncode or 0), "dom": dom[:2000]}
+    if not rendered:
+        return {"ok": False, "fatal": "the page produced no DOM/screenshot", "errors": errors,
+                "resource_errors": resource_errors, "rc": int(res.returncode or 0), "dom": dom[:2000]}
+    return {"ok": not errors, "fatal": "", "errors": errors, "resource_errors": resource_errors,
+            "rc": int(res.returncode or 0), "dom": dom[:2000]}
+
+
+def _run_playwright(url: str, shot: Path, *, timeout_s: float) -> dict[str, Any]:
+    """Playwright chromium: real console levels, page errors and failed requests."""
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+    except Exception as exc:  # pragma: no cover - import is guarded by detect()
+        return {"ok": False, "fatal": f"playwright unavailable: {exc}", "errors": [], "rc": 126, "dom": ""}
+    errors: list[str] = []
+    resource_errors: list[str] = []
+    dom = ""
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]})
+                page.on("console", lambda msg: errors.append(f"console.{msg.type}: {msg.text}"[:400])
+                        if getattr(msg, "type", "") == "error" else None)
+                page.on("pageerror", lambda exc: errors.append(f"Uncaught {exc}"[:400]))
+                page.on("requestfailed", lambda req: resource_errors.append(
+                    f"Failed to load resource: {req.url} ({getattr(req.failure, 'error_text', '')})"[:400])
+                        if not any(token in str(req.url) for token in _IGNORED_RESOURCES) else None)
+                page.goto(url, wait_until="load", timeout=int(max(5.0, timeout_s) * 1000))
+                page.screenshot(path=str(shot), full_page=True)
+                dom = page.content()[:2000]
+            finally:
+                browser.close()
+    except Exception as exc:
+        return {"ok": False, "fatal": f"playwright render failed: {exc}", "errors": errors,
+                "resource_errors": resource_errors, "rc": 126, "dom": dom}
+    return {"ok": not errors, "fatal": "", "errors": errors, "resource_errors": resource_errors, "rc": 0, "dom": dom}
+
+
+def _render(target: dict[str, Any], shot: Path, backends: list[dict[str, str]], *, timeout_s: float) -> dict[str, Any]:
+    """Try each detected backend in order; the first that renders wins."""
+    attempts: list[dict[str, Any]] = []
+    for entry in backends:
+        backend = str(entry.get("backend") or "")
+        if backend == "playwright":
+            res = _run_playwright(str(target.get("url") or ""), shot, timeout_s=timeout_s)
+        elif backend == "chrome-cli":
+            res = _run_chrome_cli(str(entry.get("binary") or ""), str(target.get("url") or ""), shot, timeout_s=timeout_s)
+        else:
+            continue
+        res["backend"] = backend
+        if res.get("ok") or res.get("errors"):
+            return res
+        attempts.append({"backend": backend, "fatal": res.get("fatal", "")})
+    last = attempts[-1] if attempts else {}
+    return {"ok": False, "fatal": str(last.get("fatal") or "no headless backend could render the page"),
+            "errors": [], "rc": 126, "dom": "", "backend": str(last.get("backend") or ""), "attempts": attempts}
+
+
+def _git_base_copy(root: str, path: str, dest: Path, *, timeout_s: float = 15.0) -> dict[str, Any]:
+    """``git show HEAD:<rel>`` into ``dest`` so the "before" visual is the real baseline."""
+    git = shutil.which("git")
+    work = str(root or "").strip()
+    if not git or not work or not os.path.isdir(work):
+        return {"ok": False, "reason": "no git available for a baseline render"}
+    try:
+        rel = Path(path).resolve().relative_to(Path(work).resolve()).as_posix()
+    except Exception:
+        return {"ok": False, "reason": "page lives outside the project root"}
+    try:
+        res = subprocess.run(
+            [git, "--no-optional-locks", "-c", "core.hooksPath=", "-C", work, "show", f"HEAD:{rel}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=max(3.0, timeout_s),
+        )
+    except Exception as exc:
+        return {"ok": False, "reason": f"git show failed: {exc.__class__.__name__}"}
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return {"ok": False, "reason": "page has no committed baseline (new or untracked file)"}
+    try:
+        dest.write_text(res.stdout, encoding="utf-8")
+    except Exception as exc:
+        return {"ok": False, "reason": f"could not write baseline copy: {exc}"}
+    return {"ok": True, "reason": "", "ref": f"git:HEAD:{rel}", "path": str(dest)}
+
+
+# ---------------------------------------------------------------------------
+# public entry point
+# ---------------------------------------------------------------------------
+def run_visual_qa(
+    target: Any = None,
+    *,
+    paths: Iterable[Any] = (),
+    url: str = "",
+    before_url: str = "",
+    cwd: str = "",
+    root: str = "",
+    manifest: Any = None,
+    out_dir: str = "",
+    timeout_s: float = 40.0,
+    render_before: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Render the step's page headlessly and return a pass/fail + attachment metadata.
+
+    Never raises: an absent browser, an unreachable dev server or a missing page
+    all return ``ok=True`` with ``skipped=True`` (degraded), because a host
+    without a browser must not block a submission. A *rendered* page with an
+    uncaught error returns ``ok=False`` and the error text.
+    """
+    started = time.monotonic()
+    env_map = _env(env)
+    base: dict[str, Any] = {
+        "ok": True, "skipped": True, "degraded": True, "available": False,
+        "backend": "", "binary": "", "url": "", "kind": "", "reason": "",
+        "errors": [], "resource_errors": [], "fatal": "", "console": [],
+        "screenshots": {"before": "", "after": ""},
+        "base_url": "", "prev_url": "", "after_url": "",
+        "before_source": "", "before_note": "",
+        "attachment": {}, "elapsed_ms": 0.0,
+    }
+    detected = detect(manifest, env=env_map)
+    base["available"] = bool(detected.get("available"))
+    base["backend"] = str(detected.get("backend") or "")
+    base["binary"] = str(detected.get("binary") or "")
+    if not detected.get("available"):
+        base["reason"] = str(detected.get("reason") or "no headless browser")
+        base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        return base
+    pick = resolve_target(target, paths=paths, url=url, before_url=before_url,
+                          cwd=cwd, root=root, manifest=manifest, env=env_map)
+    base.update({"kind": str(pick.get("kind") or ""), "url": str(pick.get("url") or ""),
+                 "after_url": str(pick.get("url") or "")})
+    if pick.get("skipped"):
+        base["reason"] = str(pick.get("reason") or "nothing to render")
+        base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        return base
+    dest_dir = _out_dir(out_dir, env_map)
+    slug = _slug(str(pick.get("url") or ""))
+    after_shot = dest_dir / f"{slug}-after.png"
+    before_shot = dest_dir / f"{slug}-before.png"
+    remaining = max(8.0, float(timeout_s or 40.0))
+    rendered = _render(pick, after_shot, list(detected.get("backends") or []), timeout_s=remaining)
+    base["backend"] = str(rendered.get("backend") or base["backend"])
+    base["errors"] = [str(e) for e in (rendered.get("errors") or [])][:20]
+    base["resource_errors"] = [str(e) for e in (rendered.get("resource_errors") or [])][:20]
+    base["fatal"] = str(rendered.get("fatal") or "")
+    base["skipped"] = False
+    base["degraded"] = False
+    base["ok"] = bool(rendered.get("ok")) and not base["fatal"]
+    if after_shot.exists() and after_shot.stat().st_size > 0:
+        base["screenshots"]["after"] = str(after_shot)
+
+    # Before visual: an explicit previous image/URL, else the committed baseline page.
+    explicit_before = str(pick.get("before_url") or "").strip()
+    if explicit_before:
+        base["base_url"] = explicit_before
+        base["prev_url"] = explicit_before
+        base["before_source"] = "explicit"
+    elif render_before and pick.get("kind") == "file" and pick.get("path"):
+        base["before_note"] = "rendered from the committed baseline; relative assets may differ from the working tree"
+        copy = _git_base_copy(str(root or cwd or ""), str(pick["path"]),
+                              dest_dir / f"{slug}-before.html")
+        if copy.get("ok"):
+            base["before_source"] = str(copy.get("ref") or "git:HEAD")
+            before_render = _render(
+                {"kind": "file", "url": Path(str(copy["path"])).as_uri(), "path": str(copy["path"])},
+                before_shot, list(detected.get("backends") or []), timeout_s=remaining,
+            )
+            if before_shot.exists() and before_shot.stat().st_size > 0:
+                base["screenshots"]["before"] = str(before_shot)
+                base["base_url"] = before_shot.as_uri()
+                base["prev_url"] = before_shot.as_uri()
+            elif before_render.get("fatal"):
+                base["before_note"] = str(before_render.get("fatal"))
+        else:
+            base["before_note"] = str(copy.get("reason") or "")
+    base["attachment"] = attachment_meta(base)
+    base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+    return base
+
+
+def attachment_meta(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Attachment metadata for the after screenshot, including the compare pair URLs.
+
+    ``base_url`` / ``prev_url`` are what Desktop ``LightboxVisualCompare`` reads as
+    the "before" side; ``after_url`` names the page that was rendered.
+    """
+    shots = result.get("screenshots") or {}
+    after = str((shots or {}).get("after") or "")
+    before = str((shots or {}).get("before") or "")
+    if not after:
+        return {}
+    name = Path(after).name
+    meta: dict[str, Any] = {
+        "name": name,
+        "kind": "image",
+        "mime": "image/png",
+        "path": after,
+        "after_path": after,
+        "before_path": before,
+        "url": str(result.get("url") or ""),
+        "after_url": str(result.get("after_url") or result.get("url") or ""),
+        "base_url": str(result.get("base_url") or ""),
+        "prev_url": str(result.get("prev_url") or result.get("base_url") or ""),
+        "before_source": str(result.get("before_source") or ""),
+        "backend": str(result.get("backend") or ""),
+        "errors": int(len(result.get("errors") or [])),
+    }
+    return {k: v for k, v in meta.items() if v not in ("", None)}
+
+
+def summary_line(result: Mapping[str, Any]) -> str:
+    """One deterministic line for a packet/check detail."""
+    if result.get("skipped"):
+        return f"skipped ({result.get('reason') or 'no target'})"
+    errors = list(result.get("errors") or [])
+    if result.get("fatal"):
+        return f"failed: {result['fatal']}"
+    if errors:
+        return f"{len(errors)} console/page error(s): " + "; ".join(errors[:3])
+    shots = result.get("screenshots") or {}
+    parts = ["0 console/page errors", f"backend={result.get('backend') or '?'}"]
+    warnings = list(result.get("resource_errors") or [])
+    if warnings:
+        parts.append(f"{len(warnings)} resource warning(s)")
+    if (shots or {}).get("after"):
+        parts.append(f"after={Path(str(shots['after'])).name}")
+    if (shots or {}).get("before"):
+        parts.append(f"before={Path(str(shots['before'])).name}")
+    return ", ".join(parts)
+
+
+def dump(result: Mapping[str, Any]) -> str:
+    """Compact JSON for logging without the (large) DOM capture."""
+    return json.dumps({k: v for k, v in dict(result).items() if k != "dom"}, ensure_ascii=False, default=str)

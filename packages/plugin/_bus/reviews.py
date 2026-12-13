@@ -141,6 +141,8 @@ def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *,
         visible_crs = all_crs
     need_approvals = max(1, int(quorum.get("approve") or quorum.get("k") or (len(reviewers) if reviewers else 1)))
     expected_n = max(need_approvals, int(quorum.get("of") or len(reviewers) or need_approvals))
+    approvals = sum(1 for v in cur_round_votes if str(v.get("decision") or "") == "approve")
+    changes = sum(1 for v in cur_round_votes if str(v.get("decision") or "") == "request_changes")
     return {
         "ok": True,
         "id": int(d["id"]),
@@ -152,6 +154,11 @@ def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *,
         "rubric": rubric,
         "reviewers": reviewers,
         "quorum": {"approve": need_approvals, "of": expected_n},
+        "approvals": approvals,
+        # TOPO-05: an unresolved request_changes/FAIL is a veto — the review cannot be
+        # called converged on ``{approve: 1, of: 2}`` while a second reviewer says no.
+        "unresolved_changes": changes,
+        "quorum_met": bool(approvals >= need_approvals and changes == 0),
         "blind": blind,
         "sealed": sealed,
         "round": cur_round,
@@ -343,9 +350,12 @@ def review_vote(
         approvals = sum(1 for v in cur_votes if v.get("decision") == "approve")
         changes = sum(1 for v in cur_votes if v.get("decision") == "request_changes")
         new_state = "open"
-        if approvals >= need_app:
+        # TOPO-05: a quorum of approvals is NOT convergence while another assigned reviewer
+        # holds an unresolved ``request_changes`` / FAIL. ``{approve: 1, of: 2}`` must not
+        # settle on one friendly PASS while the other reviewer's veto is on the board.
+        if approvals >= need_app and changes == 0:
             new_state = "converged"
-        elif changes > (expected_n - need_app) or len(cur_votes) >= expected_n:
+        elif changes > (expected_n - need_app) or len(cur_votes) >= expected_n or approvals >= need_app:
             new_state = "escalated" if cur_round >= max_rounds else "changes_requested"
         conn.execute(
             "UPDATE reviews SET votes_json=?, state=?, updated_ts=? WHERE id=?",
@@ -470,3 +480,99 @@ def review_list(conn: sqlite3.Connection, scope_id: str, *, viewer_session: str 
     external consumers and behaviour-pinned by ``tests/test_v25_arch08_dead_code.py``.
     """
     return list(review_status(conn, scope_id, viewer_session=viewer_session).get("reviews") or [])
+
+
+#: A review in one of these states is unfinished work: it blocks a verified close.
+REVIEW_OPEN_STATES = ("open", "changes_requested", "escalated")
+
+
+def _review_tree_scope_ids(conn: sqlite3.Connection, scope_id: str) -> list[str]:
+    """The scope plus every descendant (and, from a root, every scope of the swarm)."""
+    root = _b.scope_get(conn, scope_id)
+    if root is None:
+        return []
+    out: list[str] = [scope_id]
+    seen: set[str] = {scope_id}
+    try:
+        for d in _b._scope_descendants_bottom_up(conn, scope_id) or []:
+            sid = str((d or {}).get("scope_id") or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+    except Exception:
+        pass
+    if not str(root.get("parent_scope_id") or "").strip():
+        root_id = str(root.get("root_swarm_id") or scope_id).strip()
+        for r in conn.execute(
+            "SELECT scope_id FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC", (root_id,)
+        ).fetchall():
+            sid = str(r["scope_id"] or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+    return out
+
+
+def scope_review_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendants: bool = True) -> dict[str, Any]:
+    """TOPO-05 close gate: refuse while any review in the tree is still open.
+
+    An ``open`` review has not finished voting, ``changes_requested`` means a reviewer's
+    request is unanswered, and ``escalated`` means the review ran out of rounds — none of
+    those is a verified deliverable, so a close that reports ``verified=True`` while one
+    exists is a lie. ``force=True`` on the close path bypasses this gate by design (and the
+    close is then recorded unverified).
+    """
+    out: dict[str, Any] = {
+        "ok": True,
+        "scope_id": scope_id,
+        "scope_ids": [],
+        "open_reviews": [],
+        "reason": "",
+    }
+    if not scope_id:
+        return out
+    scopes = _review_tree_scope_ids(conn, scope_id) if include_descendants else [scope_id]
+    out["scope_ids"] = list(scopes)
+    if not scopes:
+        return out
+    ph = ",".join("?" * len(scopes))
+    rows = conn.execute(
+        f"SELECT id, scope_id, state, round, artifact_ref, quorum_json, votes_json"
+        f" FROM reviews WHERE scope_id IN ({ph}) ORDER BY id ASC",
+        tuple(scopes),
+    ).fetchall()
+    blockers: list[dict[str, Any]] = []
+    for r in rows:
+        state = str(r["state"] or "").strip().lower()
+        if state not in REVIEW_OPEN_STATES:
+            continue
+        votes = _b._decode_json_val(r["votes_json"])
+        rev_round = int(r["round"] or 1)
+        cur = [v for v in votes if isinstance(v, dict) and int(v.get("round") or rev_round) == rev_round] if isinstance(votes, list) else []
+        quorum = _b._parse_meta(r["quorum_json"])
+        need = max(1, int(quorum.get("approve") or quorum.get("k") or 1))
+        blockers.append(
+            {
+                "scope_id": str(r["scope_id"] or scope_id),
+                "review_id": int(r["id"]),
+                "state": state,
+                "round": rev_round,
+                "artifact_ref": str(r["artifact_ref"] or ""),
+                "approvals": sum(1 for v in cur if str(v.get("decision") or "") == "approve"),
+                "unresolved_changes": sum(1 for v in cur if str(v.get("decision") or "") == "request_changes"),
+                "quorum": int(need),
+            }
+        )
+    out["open_reviews"] = blockers
+    if blockers:
+        out["ok"] = False
+        out["reason"] = (
+            "review(s) still open: "
+            + "; ".join(
+                f"#{b['review_id']} in {b['scope_id']} is {b['state']} "
+                f"({b['approvals']}/{b['quorum']} approve, {b['unresolved_changes']} unresolved change request(s))"
+                for b in blockers[:6]
+            )
+        )
+    return out
+

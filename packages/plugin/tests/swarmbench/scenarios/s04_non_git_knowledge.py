@@ -9,6 +9,41 @@ from .base import Case, as_json
 
 NOTES = "# Topic\n\n- first point\n"
 SOURCES = "# Sources\n\n- https://example.invalid/a\n"
+#: A research-scope deliverable has to satisfy the auto-detected pack's executable knowledge
+#: oracle at submit time (citation count, resolvable reference list, contract sections). The
+#: fixture is a real synthesis of ``sources.md``, not a bare note, so the submit exercises the
+#: oracle instead of tripping it.
+SYNTHESIS = (
+    "# Topic\n\n"
+    "## Summary\n\n"
+    "The two key points hold across the cited sources [1][2][3].\n\n"
+    "## Method\n\n"
+    "Read sources.md and the three cited reports, then checked each claim against its source.\n\n"
+    "## Findings\n\n"
+    "- first point [1]\n"
+    "- second point, sourced from sources.md [2][3]\n\n"
+    "## Limitations\n\n"
+    "The corpus is three sources; no longitudinal data was available.\n\n"
+    "## References\n\n"
+    "1. https://example.invalid/a - primary report\n"
+    "2. https://example.invalid/b - secondary report\n"
+    "3. https://example.invalid/c - methodology note\n"
+)
+APPENDIX = (
+    "# Appendix - evidence log\n\n"
+    "## Summary\n\n"
+    "The appendix logs the three sources behind notes.md [1][2][3].\n\n"
+    "## Method\n\n"
+    "Each source was opened once and its claim recorded verbatim.\n\n"
+    "## Findings\n\n"
+    "All three sources support the two points in notes.md [1][2][3].\n\n"
+    "## Limitations\n\n"
+    "Quotes are excerpts, not full transcripts.\n\n"
+    "## References\n\n"
+    "1. https://example.invalid/a\n"
+    "2. https://example.invalid/b\n"
+    "3. https://example.invalid/c\n"
+)
 
 
 def run(room, case: Case) -> None:
@@ -41,11 +76,7 @@ def run(room, case: Case) -> None:
     case.check("launch_ok_in_non_git", bool(payload.get("ok")), as_json(payload)[:400])
 
     room.lane("coder-1", role="coder")
-    write = room.write(
-        "coder-1",
-        "notes.md",
-        "# Topic\n\n- first point\n- second point, sourced from sources.md\n\n## Synthesis\n\nBoth points hold.\n",
-    )
+    write = room.write("coder-1", "notes.md", SYNTHESIS)
     case.check("synthesis_write_ok", bool(write.get("ok")), as_json(write)[:300])
 
     # Shadow git sees the lane delta even though the folder is not a repository.
@@ -59,7 +90,7 @@ def run(room, case: Case) -> None:
     case.check("doc_oracle_passes", bool(result.get("ok")), as_json(result)[:400])
 
     room.lane("coder-2", paths=["appendix.md"])
-    app_index = room.write("coder-2", "appendix.md", "# Appendix\n\n- https://example.invalid/b (cited twice)\n")
+    app_index = room.write("coder-2", "appendix.md", APPENDIX)
     case.check("second_lane_write_ok", bool(app_index.get("ok")), as_json(app_index)[:300])
     case.check("second_lane_submit", bool(room.submit("coder-2", summary="added the appendix", files=["appendix.md"]).get("ok")), "appendix.md added")
 

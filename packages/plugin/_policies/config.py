@@ -155,3 +155,64 @@ def set_record_globs(globs: Any) -> None:
 def record_globs() -> tuple[str, ...]:
     """Active record-write globs (config override or the shipped minimal defaults)."""
     return _RECORD_GLOBS_OVERRIDE or _DEFAULT_RECORD_GLOBS
+
+
+# ---------------------------------------------------------------------------
+# runtime config readers (SILENT-03: a parsed key must have a real reader)
+# ---------------------------------------------------------------------------
+def _coerce_bool(raw: Any, default: bool) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return bool(default)
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on", "y"):
+        return True
+    if text in ("0", "false", "no", "off", "n"):
+        return False
+    return bool(default)
+
+
+def runtime_config_doc() -> dict[str, Any]:
+    """The live plugin config slice (``_hooks.state._RUNTIME_CONFIG``) or ``{}``.
+
+    Read out of ``sys.modules`` on purpose: ``_oracles``/policy readers sit below
+    ``_hooks`` in the import graph, and importing the hooks package from here would
+    invert the layering (and cost a cold-chat import). Absent state means the shipped
+    defaults, which is what a non-swarm session should see anyway.
+    """
+    import sys as _sys
+
+    fallback: dict[str, Any] | None = None
+    for name, mod in list(_sys.modules.items()):
+        if not (name == "state" or name.endswith(".state")):
+            continue
+        cfg = getattr(mod, "_RUNTIME_CONFIG", None)
+        if isinstance(cfg, dict):
+            if name.endswith("._hooks.state") or name == "_hooks.state":
+                return dict(cfg)
+            fallback = fallback or dict(cfg)
+    return fallback or {}
+
+
+def config_value(key: str, default: Any = None) -> Any:
+    """One live plugin setting, falling back to ``CONFIG_DEFAULTS`` and then ``default``."""
+    doc = runtime_config_doc()
+    if key in doc and doc[key] is not None:
+        return doc[key]
+    if key in CONFIG_DEFAULTS:
+        return CONFIG_DEFAULTS[key]
+    return default
+
+
+def require_visual_qa(default: bool | None = None) -> bool:
+    """Whether a web/HTML step must pass the visual QA oracle (``require_visual_qa``).
+
+    The config key is consumed by ``_oracles/builtins.py`` (via ``_oracles.visual``):
+    when it is true, an HTML/UI step's built-in oracle renders the page headlessly
+    and fails on uncaught console/page errors; when false, no visual check runs.
+    """
+    fallback = bool(CONFIG_DEFAULTS["require_visual_qa"] if default is None else default)
+    doc = runtime_config_doc()
+    raw = doc.get("require_visual_qa") if isinstance(doc, dict) else None
+    return _coerce_bool(raw, fallback) if raw is not None else fallback

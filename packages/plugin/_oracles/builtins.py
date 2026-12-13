@@ -30,12 +30,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 KIND_BY_EXT: dict[str, str] = {
     ".html": "html",
@@ -131,8 +132,16 @@ def build_plan(
     *,
     required_headings: Iterable[Any] = (),
     include_console: bool = True,
+    domain_pack: str = "",
+    pack_checks: Iterable[Any] = (),
+    visual: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Group existing files by oracle kind. Returns ``oracle_type='none'`` when nothing applies."""
+    """Group existing files by oracle kind. Returns ``oracle_type='none'`` when nothing applies.
+
+    ``domain_pack``/``pack_checks``/``visual`` are carried through for callers that
+    already know the step's DomainPack (the submit path resolves it from the scope's
+    ``oracle_manifest_json`` inside :func:`run_plan`, which is the authoritative read).
+    """
     base = _norm_root(root)
     grouped: dict[str, list[dict[str, str]]] = {}
     missing: list[str] = []
@@ -166,6 +175,9 @@ def build_plan(
             "unsupported": unsupported,
             "required_headings": [str(h) for h in (required_headings or ()) if str(h or "").strip()],
             "include_console": bool(include_console),
+            "domain_pack": str(domain_pack or "").strip(),
+            "pack_checks": [dict(c) if isinstance(c, dict) else {"id": str(c)} for c in (pack_checks or ())],
+            "visual": dict(visual) if isinstance(visual, dict) else {},
         }
     return {
         "oracle_type": "builtin",
@@ -177,6 +189,9 @@ def build_plan(
         "unsupported": unsupported,
         "required_headings": [str(h) for h in (required_headings or ()) if str(h or "").strip()],
         "include_console": bool(include_console),
+        "domain_pack": str(domain_pack or "").strip(),
+        "pack_checks": [dict(c) if isinstance(c, dict) else {"id": str(c)} for c in (pack_checks or ())],
+        "visual": dict(visual) if isinstance(visual, dict) else {},
     }
 
 
@@ -643,8 +658,674 @@ def _check_svg(abs_p: str) -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------------------
-# plan execution
+# DomainPack knowledge oracles (PROJ-06)
 # ---------------------------------------------------------------------------
+#: Kinds whose documents a pack's knowledge oracle reads.
+DOC_KINDS: tuple[str, ...] = ("markdown", "text")
+
+#: Shipped default for ``require_visual_qa`` (mirrors ``_policies.CONFIG_DEFAULTS``).
+CONFIG_VISUAL_QA_DEFAULT = True
+
+MAX_DOC_BYTES = 2 * 1024 * 1024
+MAX_DOC_FILES = 40
+
+#: Reference-list section titles, lower-cased (English + Arabic).
+_REF_HEADINGS = (
+    "references", "bibliography", "sources", "works cited", "authorities",
+    "citations", "المراجع", "المصادر",
+)
+
+_MD_FENCE_RE = re.compile(r"^```.*?^```", re.MULTILINE | re.DOTALL)
+_CITE_NUM_RE = re.compile(r"\[(\d{1,3}(?:\s*[,–—\-]\s*\d{1,3})*)\]")
+_FOOTNOTE_REF_RE = re.compile(r"\[\^[^\]\s]+\]")
+_AUTHOR_YEAR_RE = re.compile(
+    r"\((?:[A-Z][A-Za-z'’\-]+(?:\s+(?:et\s+al\.?|and|&)\s*(?:[A-Z][A-Za-z'’\-]+)?)?"
+    r"(?:\s*(?:,|&|and)\s*[A-Z][A-Za-z'’\-]+)*),?\s+(?:19|20)\d{2}[a-z]?"
+    r"(?:\s*[,;]\s*(?:19|20)\d{2}[a-z]?)*\)"
+)
+_DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
+_ARXIV_RE = re.compile(r"\barXiv:\s?\d{4}\.\d{4,5}(?:v\d+)?\b", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+", re.IGNORECASE)
+_ISBN_RE = re.compile(r"\bISBN(?:-1[03])?:?\s*[\dXx][\dXx\- ]{8,20}", re.IGNORECASE)
+_LOCAL_PATH_RE = re.compile(r"(?<![\w/:.\\])(?:\.{1,2}/)?[\w.\-]+/[\w.\-]+\.(?:md|markdown|txt|pdf|html?|csv|json|ya?ml|toml|docx?|ipynb|bib|tex)\b")
+_REF_ENTRY_RE = re.compile(r"^\s*(?:[-*+]\s+|\[\d{1,3}\]\s*|\d{1,3}[.)]\s+)")
+_TOTAL_LABELS = frozenset({
+    "total", "totals", "sum", "subtotal", "grand total", "overall", "all",
+    "合计", "总计", "المجموع", "الإجمالي", "الاجمالي",
+})
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _sibling_module(name: str, fallback: str) -> Any:
+    """Import a sibling plugin module lazily, tolerating the bare-file test harness.
+
+    Tries this subpackage first (``_oracles.visual``) and then the plugin package
+    (``domain_packs``, ``_policies.config``); the importer caches the result, so the
+    second call is a ``sys.modules`` hit.
+    """
+    from importlib import import_module
+
+    packages: list[str] = []
+    if __package__:
+        packages.append(__package__)
+        if "." in __package__:
+            packages.append(__package__.rsplit(".", 1)[0])
+    for package in packages:
+        try:
+            return import_module(f".{name}", package=package)
+        except Exception:
+            continue
+    return sys.modules.get(fallback)
+
+
+def domain_pack_module() -> Any:
+    """``domain_packs`` (the DomainPack manifests + ``oracle_specs``), or ``None``."""
+    return _sibling_module("domain_packs", "swarm_domain_packs")
+
+
+def _manifest_holders(manifest: Any) -> list[dict[str, Any]]:
+    doc = manifest if isinstance(manifest, dict) else {}
+    holders = [doc]
+    nested = doc.get("oracle_manifest")
+    if isinstance(nested, dict):
+        holders.append(nested)
+    return holders
+
+
+def manifest_domain_pack(manifest: Any) -> str:
+    """The DomainPack id persisted on the scope's ``oracle_manifest_json``."""
+    for holder in _manifest_holders(manifest):
+        for key in ("domain_pack", "domain", "pack_id"):
+            value = holder.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def resolve_pack_specs(manifest: Any = None, plan: Any = None) -> tuple[str, list[dict[str, Any]]]:
+    """``(pack_id, executable specs)`` for this run.
+
+    Order: an explicit ``oracle_specs``/``pack_checks`` override in the scope manifest
+    (or the plan) → the pack named by the scope manifest → nothing. Specs are always
+    normalized by ``domain_packs.oracle_specs``, so an unknown id cannot run.
+    """
+    plan_doc = plan if isinstance(plan, dict) else {}
+    override: Any = None
+    for holder in _manifest_holders(manifest):
+        for key in ("oracle_specs", "pack_checks", "oracle_checks"):
+            if isinstance(holder.get(key), (list, tuple)) and len(holder[key]):
+                override = holder[key]
+                break
+        if override is not None:
+            break
+    if override is None:
+        plan_specs = plan_doc.get("pack_checks")
+        if isinstance(plan_specs, (list, tuple)) and len(plan_specs):
+            override = plan_specs
+    pack_id = str(plan_doc.get("domain_pack") or "").strip() or manifest_domain_pack(manifest)
+    dp = domain_pack_module()
+    if dp is None:
+        return pack_id, []
+    if override is not None:
+        try:
+            return pack_id, list(dp.oracle_specs(override=override) or [])
+        except Exception:
+            return pack_id, []
+    if not pack_id or not callable(getattr(dp, "get_domain_pack", None)):
+        return pack_id, []
+    try:
+        pack = dp.get_domain_pack(pack_id) or {}
+        return str((pack or {}).get("id") or pack_id), list(dp.oracle_specs(pack) or [])
+    except Exception:
+        return pack_id, []
+
+
+def _doc_candidates(file_paths: dict[str, Any], base: Path) -> list[dict[str, Any]]:
+    """Readable document deliverables in the plan (bounded)."""
+    docs: list[dict[str, Any]] = []
+    for kind in DOC_KINDS:
+        for abs_p in file_paths.get(kind) or []:
+            path = Path(str(abs_p))
+            try:
+                if not path.is_file() or path.stat().st_size > MAX_DOC_BYTES:
+                    continue
+            except OSError:
+                continue
+            text = _decode_utf8(_read_bytes(str(path)))[0]
+            if not text.strip():
+                continue
+            try:
+                rel = path.resolve().relative_to(base).as_posix()
+            except Exception:
+                rel = path.as_posix()
+            docs.append({"path": str(path), "rel": rel, "text": text, "kind": kind})
+            if len(docs) >= MAX_DOC_FILES:
+                return docs
+    return docs
+
+
+def _strip_fences(text: str) -> str:
+    """Drop fenced code blocks so sample code never counts as a citation/table."""
+    return _MD_FENCE_RE.sub("", text or "")
+
+
+def _split_reference_section(text: str) -> tuple[str, str]:
+    """``(body, reference-section text)`` split at the first reference heading."""
+    lines = str(text or "").splitlines()
+    for idx, line in enumerate(lines):
+        match = _MD_HEADING_RE.match(line)
+        if not match:
+            continue
+        title = " ".join(match.group(1).strip().lower().split())
+        if not any(title == head or title.startswith(head + " ") or head in title for head in _REF_HEADINGS):
+            continue
+        level = len(line) - len(line.lstrip("#"))
+        body: list[str] = []
+        for nxt in lines[idx + 1:]:
+            inner = _MD_HEADING_RE.match(nxt)
+            if inner and len(nxt) - len(nxt.lstrip("#")) <= level:
+                break
+            body.append(nxt)
+        return "\n".join(lines[:idx]), "\n".join(body)
+    return str(text or ""), ""
+
+
+def citation_stats(text: str) -> dict[str, int]:
+    """Deterministic citation-marker counts for one document (body only, no reference list)."""
+    body, _refs = _split_reference_section(_strip_fences(text))
+    links = [m.group(1) for m in _MD_LINK_RE.finditer(body) if str(m.group(1) or "").lower().startswith(("http://", "https://"))]
+    numeric: set[int] = set()
+    for match in _CITE_NUM_RE.finditer(body):
+        numeric.update(int(n) for n in re.findall(r"\d+", match.group(1)))
+    footnotes = {m.group(0) for m in _FOOTNOTE_REF_RE.finditer(body)}
+    author_year = {m.group(0) for m in _AUTHOR_YEAR_RE.finditer(body)}
+    dois = {m.group(0).rstrip(".,;)") for m in _DOI_RE.finditer(body)}
+    arxiv = {m.group(0) for m in _ARXIV_RE.finditer(body)}
+    total = len(set(links)) + len(numeric) + len(footnotes) + len(author_year) + len(dois) + len(arxiv)
+    return {
+        "links": len(set(links)), "numeric": len(numeric), "footnotes": len(footnotes),
+        "author_year": len(author_year), "doi": len(dois), "arxiv": len(arxiv), "total": total,
+    }
+
+
+def _reference_entries(section: str) -> list[str]:
+    entries: list[str] = []
+    for line in str(section or "").splitlines():
+        if not line.strip():
+            continue
+        if line[:1].isspace() and entries:
+            entries[-1] = f"{entries[-1]} {line.strip()}"
+            continue
+        if _REF_ENTRY_RE.match(line) or not entries:
+            entries.append(line.strip())
+        else:
+            entries[-1] = f"{entries[-1]} {line.strip()}"
+    return [e for e in entries if e.strip()]
+
+
+def _reference_targets(entry: str) -> list[tuple[str, str]]:
+    """Resolvable targets inside one reference entry: url / doi / arxiv / isbn / path."""
+    targets: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(kind: str, value: str) -> None:
+        text = str(value or "").strip().rstrip(".,;)]")
+        if text and text not in seen:
+            seen.add(text)
+            targets.append((kind, text))
+
+    for match in _MD_LINK_RE.finditer(entry):
+        target = str(match.group(1) or "")
+        add("url" if target.lower().startswith(("http://", "https://")) else "path", target)
+    for match in _URL_RE.finditer(entry):
+        add("url", match.group(0))
+    for match in _DOI_RE.finditer(entry):
+        add("doi", match.group(0))
+    for match in _ARXIV_RE.finditer(entry):
+        add("arxiv", match.group(0))
+    if _ISBN_RE.search(entry):
+        add("isbn", _ISBN_RE.search(entry).group(0))
+    for match in _LOCAL_PATH_RE.finditer(entry):
+        add("path", match.group(0))
+    return targets
+
+
+def _target_state(kind: str, value: str, doc_dir: Path, root: Path) -> tuple[bool, str]:
+    """``(resolvable, note)`` — syntax for remote ids, existence for local paths.
+
+    Remote identifiers are never fetched (no third-party service, no network in a
+    verification path); a syntactically valid DOI/arXiv id/URL counts as resolvable.
+    """
+    if kind == "url":
+        parsed = urlparse(value)
+        host = str(parsed.hostname or "")
+        ok = parsed.scheme in ("http", "https") and bool(host) and ("." in host or host in ("localhost", "127.0.0.1"))
+        return ok, "" if ok else f"invalid URL {value!r}"
+    if kind == "doi":
+        return True, ""
+    if kind == "arxiv":
+        return True, ""
+    if kind == "isbn":
+        digits = re.sub(r"[^0-9Xx]", "", value)
+        ok = len(digits) in (10, 13)
+        return ok, "" if ok else f"invalid ISBN {value!r}"
+    candidate = value.lstrip("/")
+    for base in (doc_dir, root):
+        try:
+            if (base / candidate).exists():
+                return True, ""
+        except OSError:
+            continue
+    return False, value
+
+
+def _cells(line: str) -> list[str]:
+    text = str(line or "").strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", text)]
+
+
+def markdown_tables(text: str) -> list[dict[str, Any]]:
+    """Every GFM pipe table in a document: header, rows and the 1-based line."""
+    lines = _strip_fences(text).splitlines()
+    tables: list[dict[str, Any]] = []
+    idx = 0
+    while idx + 1 < len(lines):
+        if "|" in lines[idx] and _TABLE_SEP_RE.match(lines[idx + 1]):
+            header = _cells(lines[idx])
+            rows: list[list[str]] = []
+            cursor = idx + 2
+            while cursor < len(lines) and "|" in lines[cursor] and lines[cursor].strip():
+                rows.append(_cells(lines[cursor]))
+                cursor += 1
+            tables.append({"header": header, "rows": rows, "line": idx + 1})
+            idx = cursor
+            continue
+        idx += 1
+    return tables
+
+
+def _number(cell: str) -> float | None:
+    text = str(cell or "").strip().replace(",", "").replace(" ", "")
+    text = text.replace("\u00a0", "")
+    negative = text.startswith("(") and text.endswith(")")
+    text = text.strip("()")
+    for token in ("$", "€", "£", "¥", "%", "x", "X"):
+        text = text.replace(token, "")
+    if not text or text in ("-", "—", "–", "n/a", "N/A", "—"):
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return -value if negative else value
+
+
+def _is_total_row(cells: list[str]) -> bool:
+    if not cells:
+        return False
+    label = " ".join(cells[0].replace("*", "").replace("_", "").replace(":", "").split()).lower()
+    return label in _TOTAL_LABELS or label.startswith("total ") or label.startswith("sum ")
+
+
+def _table_problems(table: dict[str, Any]) -> list[str]:
+    header = list(table.get("header") or [])
+    rows = list(table.get("rows") or [])
+    problems: list[str] = []
+    width = len(header)
+    bad = [str(cursor + 1) for cursor, row in enumerate(rows) if len(row) != width]
+    if bad:
+        problems.append(f"line {table.get('line')}: {len(bad)} row(s) do not have {width} columns (rows {', '.join(bad[:3])})")
+    numeric_total: list[str] = []
+    for col, title in enumerate(header):
+        values: list[float] = []
+        total: float | None = None
+        has_total_row = False
+        for row in rows:
+            if col >= len(row):
+                continue
+            value = _number(row[col])
+            if _is_total_row(row):
+                has_total_row = True
+                if value is not None:
+                    total = value
+                continue
+            if value is not None:
+                values.append(value)
+        if not has_total_row or total is None or len(values) < 1:
+            continue
+        expected = sum(values)
+        tolerance = max(0.01, abs(total) * 0.005)
+        if abs(expected - total) > tolerance:
+            numeric_total.append(
+                f"column '{title}' totals {total:g} but its rows sum to {expected:g}"
+            )
+    if numeric_total:
+        problems.append(f"line {table.get('line')}: " + "; ".join(numeric_total[:3]))
+    return problems
+
+
+def _document_headings(text: str) -> list[str]:
+    headings = [m.group(1).strip() for m in _MD_HEADING_RE.finditer(text)]
+    headings.extend(
+        _html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip()
+        for m in _HTML_HEADING_RE.finditer(text)
+    )
+    return [h for h in headings if h]
+
+
+def _pack_check(name: str, ok: bool, detail: str, *, file: str = "", **extra: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {"kind": "pack", "file": file, "check": name, "ok": bool(ok), "detail": str(detail or "")}
+    for key, value in extra.items():
+        if value not in (None, "", [], {}):
+            entry[key] = value
+    return entry
+
+
+def _run_citations(spec: dict[str, Any], docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    minimum = max(1, int(spec.get("min_citations") or 1))
+    if not docs:
+        return [_pack_check("citation_count", True, "no document deliverable in this step (advisory)")]
+    stats = [(doc["rel"], citation_stats(doc["text"])) for doc in docs]
+    best = max((s["total"] for _rel, s in stats), default=0)
+    summary = ", ".join(f"{rel}={s['total']}" for rel, s in stats[:6])
+    ok = best >= minimum
+    detail = f"{summary} (minimum {minimum} citation marker(s) required)"
+    return [_pack_check("citation_count", ok, detail, minimum=minimum, found=best)]
+
+
+def _run_references(spec: dict[str, Any], docs: list[dict[str, Any]], base: Path) -> list[dict[str, Any]]:
+    """Reference-list format + resolution: every entry names a URL/DOI/arXiv id/ISBN/path."""
+    require_section = bool(spec.get("require_section", True))
+    check_resolution = bool(spec.get("check_resolution", True))
+    if not docs:
+        return [_pack_check("reference_format", True, "no document deliverable in this step (advisory)")]
+    passes: list[str] = []
+    failures: list[str] = []
+    sectionless: list[str] = []
+    resolution_failures: list[str] = []
+    marker_failures: list[str] = []
+    for doc in docs:
+        body, section = _split_reference_section(doc["text"])
+        entries = _reference_entries(section)
+        if not section.strip():
+            sectionless.append(doc["rel"])
+            if require_section:
+                continue
+            passes.append(f"{doc['rel']}: no reference list (not required by this pack)")
+            continue
+        if not entries:
+            failures.append(f"{doc['rel']}: reference section has no entries")
+            continue
+        unresolvable = [entry[:80] for entry in entries if not _reference_targets(entry)]
+        if unresolvable:
+            failures.append(
+                f"{doc['rel']}: {len(unresolvable)} reference entr(y/ies) name no URL, DOI, arXiv id, "
+                "ISBN or local path: " + "; ".join(unresolvable[:2])
+            )
+            continue
+        passes.append(f"{doc['rel']}: {len(entries)} reference entr(y/ies) carry a resolvable target")
+        if not check_resolution:
+            continue
+        for entry in entries:
+            for kind, value in _reference_targets(entry):
+                if kind != "path":
+                    continue
+                good, note = _target_state(kind, value, Path(doc["path"]).parent, base)
+                if not good:
+                    resolution_failures.append(f"{doc['rel']}: missing local reference {note}")
+        markers: set[int] = set()
+        for match in _CITE_NUM_RE.finditer(_strip_fences(body)):
+            markers.update(int(n) for n in re.findall(r"\d+", match.group(1)))
+        labels: set[int] = set()
+        for entry in entries:
+            head = _REF_ENTRY_RE.match(entry)
+            if head:
+                digits = re.findall(r"\d+", head.group(0))
+                if digits:
+                    labels.add(int(digits[0]))
+        missing = sorted(n for n in markers if labels and n not in labels)
+        if markers and labels and missing:
+            marker_failures.append(f"{doc['rel']}: citation marker(s) {missing[:5]} have no reference entry")
+    ok_format = bool(passes)
+    if ok_format:
+        detail = passes[0]
+    elif failures:
+        detail = failures[0]
+    elif sectionless:
+        detail = "no References/Bibliography/Sources section in: " + ", ".join(sectionless[:3])
+    else:
+        detail = "no reference entries found"
+    checks = [_pack_check("reference_format", ok_format, detail)]
+    if check_resolution:
+        problems = resolution_failures + marker_failures
+        ok_res = ok_format and not problems
+        checks.append(_pack_check(
+            "reference_resolution", ok_res,
+            "; ".join(problems[:3]) if problems else "local references exist and every numbered marker has an entry",
+        ))
+    return checks
+
+
+def _run_tables(spec: dict[str, Any], docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Markdown table shape + numeric total consistency (a wrong totals row is a real defect)."""
+    if not docs:
+        return [_pack_check("table_shape", True, "no document deliverable in this step (advisory)")]
+    minimum = max(0, int(spec.get("min_tables") or 0))
+    tables = [(doc["rel"], table) for doc in docs for table in markdown_tables(doc["text"])]
+    shape_problems: list[str] = []
+    numeric_problems: list[str] = []
+    for rel, table in tables:
+        for problem in _table_problems(table):
+            target = numeric_problems if "totals" in problem else shape_problems
+            target.append(f"{rel}: {problem}")
+    if shape_problems:
+        shape_detail = "; ".join(shape_problems[:3])
+    elif len(tables) < minimum:
+        shape_detail = f"{len(tables)} markdown table(s) found, at least {minimum} required"
+    else:
+        shape_detail = f"{len(tables)} markdown table(s) with consistent column counts"
+    checks = [_pack_check("table_shape", not shape_problems and len(tables) >= minimum, shape_detail)]
+    if bool(spec.get("check_totals", True)):
+        checks.append(_pack_check(
+            "table_numeric_consistency", not numeric_problems,
+            "; ".join(numeric_problems[:3]) if numeric_problems else "numeric total rows match their column sums",
+        ))
+    return checks
+
+
+def _run_sections(spec: dict[str, Any], docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Required contract sections: at least one deliverable document carries every heading."""
+    required = [str(h).strip() for h in (spec.get("headings") or []) if str(h or "").strip()]
+    if not required:
+        return []
+    if not docs:
+        return [_pack_check("required_sections", True, "no document deliverable in this step (advisory)")]
+    best_rel, best_missing = "", list(required)
+    for doc in docs:
+        headings = _document_headings(doc["text"])
+        missing = [head for head in required if not any(head.lower() in heading.lower() for heading in headings)]
+        if len(missing) < len(best_missing):
+            best_rel, best_missing = doc["rel"], missing
+        if not missing:
+            return [_pack_check(
+                "required_sections", True,
+                f"{doc['rel']} has all {len(required)} required section(s): " + ", ".join(required),
+                sections=required,
+            )]
+    return [_pack_check(
+        "required_sections", False,
+        f"{best_rel or 'document'}: missing required section(s): " + ", ".join(best_missing),
+        sections=required,
+    )]
+
+
+def run_pack_checks(
+    specs: Iterable[dict[str, Any]], docs: list[dict[str, Any]], base: Path,
+) -> list[dict[str, Any]]:
+    """Execute every declared knowledge oracle; an executor bug is advisory, never a failure."""
+    checks: list[dict[str, Any]] = []
+    for spec in specs or ():
+        sid = str((spec or {}).get("id") or "").strip().lower()
+        try:
+            if sid == "citations":
+                checks.extend(_run_citations(spec, docs))
+            elif sid == "references":
+                checks.extend(_run_references(spec, docs, base))
+            elif sid == "tables":
+                checks.extend(_run_tables(spec, docs))
+            elif sid == "sections":
+                checks.extend(_run_sections(spec, docs))
+        except Exception as exc:  # a crashed oracle must not fail a worker
+            checks.append(_pack_check(f"{sid}_advisory", True, f"advisory: oracle error: {exc}"[:300], degraded=True))
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# visual QA (VER-10 / VER-05 / SILENT-03)
+# ---------------------------------------------------------------------------
+def _as_bool(raw: Any, default: bool = True) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return bool(default)
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on", "y"):
+        return True
+    if text in ("0", "false", "no", "off", "n"):
+        return False
+    return bool(default)
+
+
+def _visual_module() -> Any:
+    return _sibling_module("visual", "swarm_oracles_visual")
+
+
+def visual_qa_gate(manifest: Any = None, override: Any = None) -> bool:
+    """Resolve ``require_visual_qa``: explicit override → scope manifest → live config."""
+    if override is not None:
+        return _as_bool(override, True)
+    for holder in _manifest_holders(manifest):
+        for key in ("require_visual_qa", "visual_qa"):
+            if holder.get(key) is not None:
+                return _as_bool(holder[key], True)
+    ctx = _sibling_module("_policies.config", "")
+    reader = getattr(ctx, "require_visual_qa", None) if ctx is not None else None
+    if callable(reader):
+        try:
+            return bool(reader())
+        except Exception:
+            pass
+    return bool(CONFIG_VISUAL_QA_DEFAULT)
+
+
+def _visual_target(file_paths: dict[str, Any], options: dict[str, Any]) -> str:
+    explicit = str(options.get("target") or options.get("page") or "").strip()
+    if explicit:
+        return explicit
+    pages = [str(p) for p in (file_paths.get("html") or []) if str(p or "").strip()]
+    if not pages:
+        return ""
+    def _size(path: str) -> int:
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+    return max(pages, key=_size)
+
+
+def run_visual_check(
+    plan: dict[str, Any],
+    manifest: Any,
+    file_paths: dict[str, Any],
+    base: Path,
+    *,
+    timeout_s: float = 30.0,
+    require: Any = None,
+    options: Any = None,
+) -> dict[str, Any]:
+    """Render the step's page once when visual QA applies and is configured on.
+
+    Returns ``{"checks": [...], "meta": {...}, "degraded": bool}``; a missing browser
+    or a dead dev server is a graceful skip (``ok=True``), never a blocked submit.
+    """
+    opts = dict(options) if isinstance(options, dict) else {}
+    if isinstance(plan.get("visual"), dict):
+        opts = {**plan["visual"], **opts}
+    target = _visual_target(file_paths, opts)
+    url = str(opts.get("url") or "").strip()
+    meta: dict[str, Any] = {"required": False, "skipped": True, "ok": True, "reason": "", "target": target}
+    if not target and not url:
+        meta["reason"] = "no web/HTML page in this step"
+        return {"checks": [], "meta": meta, "degraded": False}
+    gate = visual_qa_gate(manifest, require)
+    meta["required"] = bool(gate)
+    if not gate:
+        meta["reason"] = "require_visual_qa=false"
+        return {"checks": [], "meta": meta, "degraded": False}
+    vis = _visual_module()
+    if vis is None:
+        meta.update({"reason": "_oracles.visual unavailable", "degraded": True})
+        return {"checks": [], "meta": meta, "degraded": True}
+    try:
+        result = vis.run_visual_qa(
+            target or None,
+            paths=[str(p) for p in (file_paths.get("html") or [])],
+            url=url,
+            before_url=str(opts.get("before_url") or opts.get("prev_url") or ""),
+            root=str(base),
+            cwd=str(base),
+            manifest=manifest,
+            out_dir=str(opts.get("out_dir") or ""),
+            timeout_s=max(8.0, float(timeout_s)),
+        )
+    except Exception as exc:
+        meta.update({"reason": f"visual oracle error: {exc}"[:300], "degraded": True})
+        return {"checks": [], "meta": meta, "degraded": True}
+    shots = result.get("screenshots") or {}
+    meta = {
+        "required": True,
+        "ok": bool(result.get("ok")),
+        "skipped": bool(result.get("skipped")),
+        "degraded": bool(result.get("degraded")),
+        "backend": str(result.get("backend") or ""),
+        "url": str(result.get("url") or ""),
+        "reason": str(result.get("reason") or result.get("fatal") or ""),
+        "errors": list(result.get("errors") or [])[:5],
+        "resource_errors": list(result.get("resource_errors") or [])[:5],
+        "screenshots": {k: v for k, v in (shots or {}).items() if v},
+        "base_url": str(result.get("base_url") or ""),
+        "prev_url": str(result.get("prev_url") or ""),
+        "after_url": str(result.get("after_url") or ""),
+        "attachment": result.get("attachment") or {},
+    }
+    rel = ""
+    page = str(result.get("url") or "")
+    if page.startswith("file:"):
+        local = unquote(urlparse(page).path)
+        if re.match(r"^/[A-Za-z]:", local):
+            local = local[1:]
+        try:
+            rel = Path(local).resolve().relative_to(base).as_posix()
+        except Exception:
+            rel = Path(local).name
+    check = _pack_check(
+        "visual_qa", bool(result.get("ok")),
+        str(vis.summary_line(result))[:600],
+        file=rel or target,
+        backend=meta["backend"] or None,
+        base_url=meta["base_url"] or None,
+        prev_url=meta["prev_url"] or None,
+        screenshots=meta["screenshots"] or None,
+        skipped=True if meta["skipped"] else None,
+    )
+    check["kind"] = "html"
+    return {"checks": [check], "meta": meta, "degraded": bool(meta.get("degraded") or meta.get("skipped"))}
+
+
 def run_plan(
     plan: dict[str, Any],
     *,
@@ -653,8 +1334,20 @@ def run_plan(
     timeout_s: float = 120.0,
     node: str = "",
     browser: str = "",
+    domain_pack: str = "",
+    require_visual_qa: Any = None,
+    visual_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute a plan built by :func:`build_plan`; returns checks + a pass/fail verdict."""
+    """Execute a plan built by :func:`build_plan`; returns checks + a pass/fail verdict.
+
+    Beyond the per-extension checks, this is where the *declared* oracles run:
+
+    * the step's DomainPack knowledge oracles (citation count, reference
+      format/resolution, markdown table & numeric consistency, required contract
+      sections) resolved from the scope manifest's ``domain_pack`` (PROJ-06);
+    * the visual QA pass for a web/HTML step when ``require_visual_qa`` is on
+      (VER-10 / VER-05), with a graceful skip when the host has no browser.
+    """
     started = time.monotonic()
     deadline = started + max(5.0, float(timeout_s or 120.0))
     base = _norm_root(root)
@@ -729,6 +1422,32 @@ def run_plan(
                 degraded = True
                 _add(kind, rel, "unsupported", True, f"no built-in oracle for kind {kind!r}")
 
+    # --- DomainPack knowledge oracles (PROJ-06) --------------------------------
+    plan_doc = dict(plan) if isinstance(plan, dict) else {}
+    if str(domain_pack or "").strip():
+        plan_doc["domain_pack"] = str(domain_pack).strip()
+    pack_id, pack_specs = resolve_pack_specs(manifest, plan_doc)
+    pack_checks: list[dict[str, Any]] = []
+    if pack_specs:
+        docs = _doc_candidates(file_paths, base)
+        pack_checks = run_pack_checks(pack_specs, docs, base)
+        for entry in pack_checks:
+            checks.append(entry)
+            if entry.get("degraded"):
+                degraded = True
+
+    # --- Visual QA for a web/HTML step (VER-10 / VER-05 / SILENT-03) -----------
+    visual = run_visual_check(
+        plan, manifest, file_paths, base,
+        timeout_s=min(45.0, max(8.0, deadline - time.monotonic())),
+        require=require_visual_qa,
+        options=visual_options,
+    )
+    for entry in visual.get("checks") or []:
+        checks.append(entry)
+    if visual.get("degraded"):
+        degraded = True
+
     failures = [f"{c['file']}: {c['check']}: {c['detail']}" if c["detail"] else f"{c['file']}: {c['check']} failed"
                 for c in checks if not c["ok"]]
     return {
@@ -743,6 +1462,9 @@ def run_plan(
         "files_checked": sum(len(v) for v in file_paths.values()),
         "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
         "stderr_tail": _tail("\n".join(failures), lines=12),
+        "domain_pack": pack_id,
+        "pack_checks": [str(s.get("id") or "") for s in pack_specs],
+        "visual": visual.get("meta") or {},
     }
 
 

@@ -1,7 +1,7 @@
 """Swarm bus submodule: verification."""
 from __future__ import annotations
 
-import hashlib, json, os, re, sqlite3
+import contextlib, hashlib, json, os, re, sqlite3
 from typing import Any
 
 from ._ref import bus_ref as _b
@@ -428,12 +428,102 @@ def evidence_invalidate(conn: sqlite3.Connection, scope_id: str, step_id: int, a
         return count
     return int(_b._run_immediate(conn, _op))
 
+# ── VER-08: structured failure retries (numbered checks + falsifier at the top) ──
+
+
+def _retry_check_text(item: Any) -> str:
+    """One-line text for a failed check (dicts become ``"<name>: <detail>"``)."""
+    if isinstance(item, dict):
+        name = str(
+            item.get("check") or item.get("name") or item.get("id") or item.get("command") or item.get("cmd") or ""
+        ).strip()
+        detail = str(
+            item.get("detail")
+            or item.get("reason")
+            or item.get("error")
+            or item.get("stderr_tail")
+            or item.get("message")
+            or item.get("status")
+            or ""
+        ).strip()
+        text = f"{name}: {detail}" if name and detail else (name or detail)
+    else:
+        text = str(item or "")
+    return " ".join(text.split())[:400]
+
+
+def format_failed_checks(failed_checks: Any, *, limit: int = 12) -> str:
+    """A numbered checklist (``1. …`` / ``2. …``) of failed checks; ``""`` when empty.
+
+    ``verdict_data.failed_checks`` may be a list of strings, of dicts (``check``/``detail``)
+    or a single string; anything empty is dropped so a wake never opens with "1. " and no text.
+    """
+    items = failed_checks if isinstance(failed_checks, (list, tuple)) else ([failed_checks] if failed_checks else [])
+    lines: list[str] = []
+    for item in items:
+        text = _retry_check_text(item)
+        if not text:
+            continue
+        lines.append(f"{len(lines) + 1}. {text}")
+        if len(lines) >= max(1, int(limit or 12)):
+            break
+    return "\n".join(lines)
+
+
+def _checks_marked_failed(items: Any) -> list[Any]:
+    """Drop entries a judge already marked as passing (``verdict_data.checks`` is mixed)."""
+    seq = items if isinstance(items, (list, tuple)) else ([items] if items else [])
+    out: list[Any] = []
+    for item in seq:
+        if isinstance(item, dict):
+            status = str(item.get("status") or item.get("result") or item.get("outcome") or "").strip().lower()
+            if item.get("ok") is True or item.get("passed") is True or status in ("pass", "passed", "ok", "success"):
+                continue
+        out.append(item)
+    return out
+
+
+def format_retry_directives(
+    *,
+    failed_checks: Any = None,
+    falsifier: str = "",
+    summary: str = "",
+    feedback: str = "",
+) -> str:
+    """The retry brief placed at the TOP of a coder wake: numbered failures, then the falsifier.
+
+    Returns ``""`` when the judge supplied no structured failure, so an unstructured retry
+    keeps its legacy one-line ``failure_delta`` instead of an empty scaffold.
+    """
+    checks_txt = format_failed_checks(failed_checks)
+    fals_txt = " ".join(str(falsifier or "").split())[:800]
+    if not checks_txt and not fals_txt:
+        return ""
+    parts: list[str] = []
+    if checks_txt:
+        parts.append("Failed checks (fix every one):\n" + checks_txt)
+    if fals_txt:
+        parts.append("Falsifier to disprove:\n" + fals_txt)
+    tail = " ".join(str(summary or feedback or "").split())[:1200]
+    if tail:
+        parts.append("Judge's note: " + tail)
+    return "\n\n".join(parts)
+
+
 def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
-                   judge_session: str, verdict: str, body: str = "", evidence_refs: list[str] | None = None, *, standalone: bool = False) -> dict[str, Any]:
-    """Record PASS/FAIL verdict; allows dynamic can_judge roles while enforcing anti-self-judge and surfacing model-family parity."""
+                   judge_session: str, verdict: str, body: str = "", evidence_refs: list[str] | None = None, *,
+                   standalone: bool = False, verdict_data: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Record PASS/FAIL verdict; allows dynamic can_judge roles while enforcing anti-self-judge and surfacing model-family parity.
+
+    A FAIL that carries structured ``verdict_data`` (``failed_checks`` / ``falsifier``) is
+    stored with the numbered checklist and the falsifier at the TOP of the artifact body, so
+    the retry wake the outer loop builds from that body leads with what to fix instead of a
+    prose paragraph (VER-08).
+    """
     word = str(verdict or "").strip().upper()
     if word not in ("PASS", "FAIL") or not judge_session:
         raise ValueError("verdict (PASS|FAIL) and judge_session are required")
+    vdata = dict(verdict_data) if isinstance(verdict_data, dict) else {}
     def _op() -> dict[str, Any]:
         scope, step = _b.scope_get(conn, scope_id), _b.step_get(conn, scope_id, step_id)
         if scope is None or step is None:
@@ -477,6 +567,16 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
         judge_fam = _norm_model_family(str((jm.get("model") if jm else "") or ""))
         same_fam = bool(author_fam and judge_fam and author_fam == judge_fam)
         att = max(1, int(attempt or step["attempt"] or 1))
+        eff_body = str(body or word)
+        fail_brief = ""
+        if word == "FAIL":
+            fail_brief = format_retry_directives(
+                failed_checks=vdata.get("failed_checks") or _checks_marked_failed(vdata.get("checks")),
+                falsifier=str(vdata.get("falsifier") or ""),
+                summary=str(body or vdata.get("summary") or ""),
+            )
+            if fail_brief:
+                eff_body = fail_brief
         art_meta = {
             "verdict": word,
             "evidence_refs": list(evidence_refs or []),
@@ -486,7 +586,14 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             "self_verdict": self_verdict,
             "verifies": not self_verdict,
         }
-        art = _b.artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=(body or word)[:_b.MAX_ARTIFACT_BODY],
+        if vdata:
+            art_meta["verdict_data"] = vdata
+        fail_checks = vdata.get("failed_checks")
+        if isinstance(fail_checks, list) and fail_checks:
+            art_meta["failed_checks"] = [_retry_check_text(x) for x in fail_checks[:12]]
+        if vdata.get("falsifier"):
+            art_meta["falsifier"] = " ".join(str(vdata["falsifier"]).split())[:800]
+        art = _b.artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=eff_body[:_b.MAX_ARTIFACT_BODY],
                            meta=art_meta, step_id=int(step_id), attempt=att)
         msg_ref = _b.post_msg(conn, scope_id, canon, _b._resolve_sender_name(conn, scope_id, canon, scope=scope, member=jm), "verdict",
                            f"{word}: {(body or '').strip()}"[:_b.MAX_BODY], verdict_of_step=int(step_id), verdict_of_attempt=att)
@@ -499,8 +606,275 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
                 "verdict": word, "judge_session": canon, "artifact_id": int(art["id"]),
                 "message_id": int(msg_ref), "board_seq": msg_ref.board_seq,
                 "same_model_family": same_fam, "author_model_family": author_fam, "judge_model_family": judge_fam,
-                "self_verdict": self_verdict, "verifies": not self_verdict}
+                "self_verdict": self_verdict, "verifies": not self_verdict,
+                **({"retry_brief": fail_brief} if fail_brief else {})}
     return _b._run_immediate(conn, _op)
+
+# ── VER-09: the needs_info loop (judge asks -> builder answers -> judge resumes) ──
+#: Meta ``kind`` stamped on the note artifact that represents an open question.
+NEEDS_INFO_KIND = "needs_info"
+#: Artifact name prefix; the artifact type stays ``note`` because the store's
+#: ``ARTIFACT_TYPES`` allowlist is a schema contract, while ``kind`` carries the meaning.
+NEEDS_INFO_PREFIX = "needs_info:"
+
+
+def _needs_info_state_of(meta: dict[str, Any]) -> str:
+    return str(meta.get("state") or "open").strip().lower()
+
+
+def needs_info_pending(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any] | None:
+    """The newest OPEN needs_info artifact for *(scope, step)*, or ``None``.
+
+    This is what makes the loop a loop: the builder's next submit sees the open question and
+    the judge is woken with the answer instead of the question being lost in chat.
+    """
+    if not scope_id or int(step_id or 0) <= 0:
+        return None
+    rows = conn.execute(
+        "SELECT id, name, body, meta_json, attempt, producer_session FROM artifacts"
+        " WHERE scope_id=? AND step_id=? AND type='note' AND name LIKE ?"
+        " ORDER BY id DESC LIMIT 8",
+        (scope_id, int(step_id), NEEDS_INFO_PREFIX + "%"),
+    ).fetchall()
+    for r in rows:
+        meta = _b._parse_meta(r["meta_json"])
+        if str(meta.get("kind") or "") != NEEDS_INFO_KIND:
+            continue
+        if _needs_info_state_of(meta) != "open":
+            continue
+        return {
+            "artifact_id": int(r["id"]),
+            "step_id": int(step_id),
+            "attempt": int(r["attempt"] or 1),
+            "question": str(meta.get("question") or r["body"] or "").strip(),
+            "judge_session": str(meta.get("judge_session") or r["producer_session"] or "").strip(),
+            "builder_session": str(meta.get("builder_session") or "").strip(),
+            "asked_ts": float(meta.get("asked_ts") or 0.0),
+            "meta": meta,
+        }
+    return None
+
+
+def needs_info_open(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    judge_session: str,
+    question: str,
+    *,
+    attempt: int = 1,
+    builder_session: str = "",
+    builder_label: str = "",
+    judge_label: str = "",
+) -> dict[str, Any]:
+    """Record a judge's ``needs_info`` question and post it to the builder as a priority steer.
+
+    Returns the artifact id, the message/board refs and the resolved builder session so the
+    tool layer can wake the builder. Idempotent per (step, attempt): asking twice reuses the
+    open artifact and appends the new question instead of stacking duplicate loops.
+    """
+    q = " ".join(str(question or "").split())[:4000]
+    if not scope_id or int(step_id or 0) <= 0 or not str(judge_session or "").strip() or not q:
+        raise ValueError("scope_id, step_id, judge_session and question are required")
+
+    def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id) or {}
+        jm = _b.member_row(conn, scope_id, judge_session)
+        judge_canon = str(jm["child_session"]) if jm else str(judge_session).strip()
+        bm = _b.member_row(conn, scope_id, builder_session) if builder_session else None
+        builder_canon = (str(bm["child_session"]) if bm else str(builder_session or "")).strip()
+        b_label = (builder_label or (str(bm.get("role_name") or "") if bm else "")).strip()
+        j_label = (judge_label or (str(jm.get("role_name") or "") if jm else "")).strip() or "judge"
+        att = max(1, int(attempt or 1))
+        now = _b._now()
+        pending = needs_info_pending(conn, scope_id, step_id)
+        art_id = int((pending or {}).get("artifact_id") or 0)
+        created = art_id <= 0
+        if not created:
+            prev_meta = dict((pending or {}).get("meta") or {})
+            prev_meta.update(
+                {
+                    "question": q,
+                    "judge_session": judge_canon,
+                    "builder_session": builder_canon or str(prev_meta.get("builder_session") or ""),
+                    "asked_ts": now,
+                    "asks": int(prev_meta.get("asks") or 1) + 1,
+                }
+            )
+            conn.execute(
+                "UPDATE artifacts SET body=?, meta_json=? WHERE id=?",
+                (q[:_b.MAX_ARTIFACT_BODY], json.dumps(prev_meta, ensure_ascii=False), art_id),
+            )
+        else:
+            meta = {
+                "kind": NEEDS_INFO_KIND,
+                "state": "open",
+                "question": q,
+                "judge_session": judge_canon,
+                "judge_label": j_label,
+                "builder_session": builder_canon,
+                "builder_label": b_label,
+                "asked_ts": now,
+                "asks": 1,
+            }
+            art = _b.artifact_add(
+                conn,
+                scope_id,
+                judge_canon,
+                NEEDS_INFO_PREFIX + f"{int(step_id)}:{att}",
+                type_value="note",
+                body=q[:_b.MAX_ARTIFACT_BODY],
+                meta=meta,
+                step_id=int(step_id),
+                attempt=att,
+            )
+            art_id = int(art["id"])
+        body = (
+            f"[NEEDS INFO] @{j_label} cannot verify step #{int(step_id)} yet: {q}"
+            + (f"\n@{b_label}: answer this (hive_post to @{j_label} and re-submit) and verification resumes automatically." if b_label else "")
+        )
+        msg_ref = _b.post_msg(
+            conn,
+            scope_id,
+            judge_canon,
+            j_label,
+            "steer",
+            body[:_b.MAX_BODY],
+            to_session=builder_canon or None,
+            verdict_of_step=int(step_id),
+            verdict_of_attempt=att,
+            urgency="high",
+        )
+        msg_id, bseq = int(msg_ref), int(getattr(msg_ref, "board_seq", 0) or 0)
+        return {
+            "ok": True,
+            "scope_id": scope_id,
+            "step_id": int(step_id),
+            "attempt": att,
+            "artifact_id": art_id,
+            "question": q,
+            "judge_session": judge_canon,
+            "judge_label": j_label,
+            "builder_session": builder_canon,
+            "builder_label": b_label,
+            "message_id": int(msg_id or 0),
+            "board_seq": int(bseq or 0),
+            "created": created,
+            "scope_owner": str(scope.get("owner_session") or ""),
+        }
+
+    return _b._run_immediate(conn, _op)
+
+
+def needs_info_answer(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    *,
+    answer: str = "",
+    answerer_session: str = "",
+    answerer_label: str = "",
+) -> dict[str, Any]:
+    """Record the builder's answer, hand it to the judge and mark the question answered."""
+    if not scope_id or int(step_id or 0) <= 0:
+        raise ValueError("scope_id and step_id are required")
+
+    def _op() -> dict[str, Any]:
+        pending = needs_info_pending(conn, scope_id, step_id)
+        if pending is None:
+            return {"ok": False, "answered": False, "reason": "no open needs_info for this step"}
+        art_id = int(pending["artifact_id"])
+        ans = " ".join(str(answer or "").split())[:4000]
+        am = _b.member_row(conn, scope_id, answerer_session) if answerer_session else None
+        asker_canon = str(am["child_session"]) if am else str(answerer_session or "").strip()
+        a_label = (answerer_label or (str(am.get("role_name") or "") if am else "")).strip() or "builder"
+        judge_sess = str(pending.get("judge_session") or "").strip()
+        meta = dict(pending.get("meta") or {})
+        meta.update(
+            {
+                "state": "answered",
+                "answer": ans,
+                "answered_by": asker_canon,
+                "answered_ts": _b._now(),
+            }
+        )
+        conn.execute(
+            "UPDATE artifacts SET meta_json=? WHERE id=?",
+            (json.dumps(meta, ensure_ascii=False), art_id),
+        )
+        msg_id, bseq = 0, 0
+        if judge_sess:
+            body = (
+                f"[NEEDS INFO ANSWERED] @{a_label} answered step #{int(step_id)}: {ans or '(see the resubmitted work)'}\n"
+                "Re-inspect the candidate tree and submit your verdict."
+            )
+            msg_ref = _b.post_msg(
+                conn,
+                scope_id,
+                asker_canon or judge_sess,
+                a_label,
+                "steer",
+                body[:_b.MAX_BODY],
+                to_session=judge_sess,
+                verdict_of_step=int(step_id),
+                verdict_of_attempt=int(pending.get("attempt") or 1),
+                urgency="high",
+            )
+            msg_id, bseq = int(msg_ref), int(getattr(msg_ref, "board_seq", 0) or 0)
+        judge_step_id = 0
+        if judge_sess:
+            row = conn.execute(
+                "SELECT step_id, status FROM steps WHERE scope_id=? AND child_session=? ORDER BY step_id DESC LIMIT 1",
+                (scope_id, judge_sess),
+            ).fetchone()
+            if row is not None:
+                judge_step_id = int(row["step_id"] or 0)
+                if str(row["status"] or "").strip().lower() == "waiting":
+                    conn.execute(
+                        "UPDATE steps SET status='active' WHERE scope_id=? AND step_id=?",
+                        (scope_id, judge_step_id),
+                    )
+        return {
+            "ok": True,
+            "answered": True,
+            "scope_id": scope_id,
+            "step_id": int(step_id),
+            "artifact_id": art_id,
+            "question": str(pending.get("question") or ""),
+            "answer": ans,
+            "judge_session": judge_sess,
+            "judge_step_id": judge_step_id,
+            "message_id": int(msg_id or 0),
+            "board_seq": int(bseq or 0),
+        }
+
+    return _b._run_immediate(conn, _op)
+
+
+def needs_info_close(conn: sqlite3.Connection, scope_id: str, step_id: int, *, verdict: str = "") -> int:
+    """Mark answered needs_info artifacts closed once the judge finally voted."""
+    if not scope_id or int(step_id or 0) <= 0:
+        return 0
+    rows = conn.execute(
+        "SELECT id, meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND type='note' AND name LIKE ?"
+        " ORDER BY id DESC LIMIT 8",
+        (scope_id, int(step_id), NEEDS_INFO_PREFIX + "%"),
+    ).fetchall()
+    closed = 0
+    for r in rows:
+        meta = _b._parse_meta(r["meta_json"])
+        if str(meta.get("kind") or "") != NEEDS_INFO_KIND:
+            continue
+        state = _needs_info_state_of(meta)
+        if state not in ("open", "answered"):
+            continue
+        meta.update({"state": "closed", "closed_ts": _b._now()})
+        if verdict:
+            meta["verdict"] = str(verdict).strip().upper()
+        conn.execute("UPDATE artifacts SET meta_json=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), int(r["id"])))
+        closed += 1
+    return closed
+
 
 def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], attempt: int) -> bool:
     scope = _b.scope_get(conn, scope_id) or {}
@@ -1021,12 +1395,15 @@ def _scope_alias_set(conn: sqlite3.Connection, scope_ids: list[str], session_id:
     return acc
 
 
-def _step_independent_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
-    """Latest verdict for one (scope, step) attributable to an independent judge.
+def _independent_judge_verdicts(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], attempt: int = 0) -> list[dict[str, Any]]:
+    """Newest verdict per independent judge for one (scope, step[, attempt]).
 
-    Independent means: a different session/member from the step author and the scope owner,
-    holding a ``can_judge`` role. A verdict the author recorded about its own step (a
-    "self verdict") never counts, even when the author is itself a can_judge role.
+    Independent means: not the step author and not the scope owner, holding a ``can_judge``
+    role, and not a ``self_verdict``. The list is ordered newest first and holds at most one
+    row per judge — the judge's *latest* word is what counts, so a judge that PASSed and then
+    found a defect already FAILed. This is the single source of truth for both the
+    single-judge gate (:func:`_step_independent_verdict`) and the dual-judge quorum
+    (:func:`step_verification_requirement`).
     """
     scope = _b.scope_get(conn, scope_id) or {}
     root_id = str(scope.get("root_swarm_id") or scope_id).strip()
@@ -1036,11 +1413,13 @@ def _step_independent_verdict(conn: sqlite3.Connection, scope_id: str, step: dic
     author = str(step.get("child_session") or "").strip()
     author_aliases = _scope_alias_set(conn, alias_scopes, author) if author else set()
     rows = conn.execute(
-        "SELECT producer_session, meta_json, body FROM artifacts"
+        "SELECT producer_session, meta_json, body, attempt FROM artifacts"
         " WHERE scope_id=? AND step_id=? AND type='verdict'"
         " ORDER BY attempt DESC, version DESC, id DESC",
         (scope_id, int(step.get("step_id") or 0)),
     ).fetchall()
+    out: list[dict[str, Any]] = []
+    seen_judges: set[str] = set()
     for r in rows:
         prod = str(r["producer_session"] or "").strip()
         if not prod:
@@ -1062,15 +1441,202 @@ def _step_independent_verdict(conn: sqlite3.Connection, scope_id: str, step: dic
                 word = "PASS"
             elif body_up.startswith("FAIL"):
                 word = "FAIL"
-        if word:
-            return (word, prod, meta)
-    return None
+        if not word:
+            continue
+        judge_key = str((jm or {}).get("child_session") or prod).strip() or prod
+        if judge_key in seen_judges:
+            continue
+        seen_judges.add(judge_key)
+        out.append(
+            {
+                "session": prod,
+                "judge": judge_key,
+                "role": j_role,
+                "word": word,
+                "attempt": max(1, int(r["attempt"] or 1)),
+                "meta": meta,
+                "model_family": str(meta.get("judge_model_family") or ""),
+            }
+        )
+    return out
+
+
+def _step_independent_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+    """Latest verdict for one (scope, step) attributable to an independent judge.
+
+    Independent means: a different session/member from the step author and the scope owner,
+    holding a ``can_judge`` role. A verdict the author recorded about its own step (a
+    "self verdict") never counts, even when the author is itself a can_judge role.
+    """
+    found = _independent_judge_verdicts(conn, scope_id, step, int(step.get("attempt") or 1))
+    if not found:
+        return None
+    head = found[0]
+    return (str(head["word"]), str(head["session"]), dict(head["meta"]))
+
 
 
 def _step_latest_judge_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> tuple[str, str] | None:
     """Latest verdict for one (scope, step) attributable to a non-self judge; returns (word, judge_session)."""
     found = _step_independent_verdict(conn, scope_id, step)
     return (found[0], found[1]) if found is not None else None
+
+
+# ── VER-07: profile verification modes (single / lead / dual / cross) ────────
+#: Packet/step keys that mark a lane as high-risk explicitly.
+_HIGH_RISK_TRUE_KEYS = ("high_risk", "risky", "destructive", "mutating_sensitive")
+#: ``risk``/``risk_level``/``risk_tier`` values that mean "needs two judges".
+_HIGH_RISK_LEVELS = frozenset({"high", "critical", "severe", "p0", "high_risk", "tier_c"})
+#: Path fragments whose mutation is high-risk by convention (auth, money, secrets, infra).
+_HIGH_RISK_PATH_RE = re.compile(
+    r"(^|/)(auth|authn|authz|security|secrets?|crypto|keys?|payments?|billing|invoices?|"
+    r"migrations?|schema\.sql|infra|terraform|k8s|helm|deploy|\.github/workflows|dockerfile|"
+    r"docker-compose)\b",
+    re.IGNORECASE,
+)
+
+
+def _scope_loop_spec(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    scope = _b.scope_get(conn, scope_id) or {}
+    spec = _b._parse_meta(scope.get("loop_spec_json"))
+    return spec if isinstance(spec, dict) else {}
+
+
+_SEAT_PROFILE_MOD_SENTINEL = object()
+_SEAT_PROFILE_MOD_CACHE: Any = _SEAT_PROFILE_MOD_SENTINEL
+
+
+def _seat_profiles() -> Any:
+    """``_bus/profiles.py`` (the P-ladder presets), imported lazily; ``None`` when absent.
+
+    The ladder is not part of the ``bus`` facade (``_bus/__init__`` never registers it), so
+    the verification gates load it the same way ``_hooks/config.py`` does: package-relative
+    first, bare ``_bus.profiles`` second, and never raise.
+    """
+    global _SEAT_PROFILE_MOD_CACHE
+    if _SEAT_PROFILE_MOD_CACHE is _SEAT_PROFILE_MOD_SENTINEL:
+        import importlib
+
+        candidates: list[str] = []
+        if __package__:
+            candidates.append(f"{__package__.rsplit('.', 1)[0]}._bus.profiles")
+        candidates.append("_bus.profiles")
+        _SEAT_PROFILE_MOD_CACHE = None
+        for dotted in candidates:
+            try:
+                _SEAT_PROFILE_MOD_CACHE = importlib.import_module(dotted)
+                break
+            except Exception:
+                continue
+    return _SEAT_PROFILE_MOD_CACHE
+
+
+def scope_verification_dials(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """The swarm's verification contract for *scope_id* (profile preset or explicit mode).
+
+    Resolution order: an explicit ``loop_spec.verification`` dict, the scope's
+    ``loop_spec.profile`` preset, then the plugin default profile. A child scope inherits
+    its root's contract, so a sub-swarm cannot quietly downgrade a dual-judge programme.
+    """
+    fallback = {"mode": "single", "dual": False, "cross": False, "per_step": False, "required_judges": 1, "verifiers": 1}
+    mod = _seat_profiles()
+    contract_fn = getattr(mod, "verification_contract", None) if mod is not None else None
+    if not callable(contract_fn):
+        return fallback
+    candidates: list[Any] = []
+    seen: set[str] = set()
+    cur = str(scope_id or "").strip()
+    for _ in range(8):
+        if not cur or cur in seen:
+            break
+        seen.add(cur)
+        spec = _scope_loop_spec(conn, cur)
+        if isinstance(spec.get("verification"), dict):
+            candidates.append(spec["verification"])
+        if spec.get("profile"):
+            candidates.append(spec.get("profile"))
+        sc = _b.scope_get(conn, cur) or {}
+        cur = str(sc.get("parent_scope_id") or "").strip()
+    for cand in candidates:
+        try:
+            dials = dict(contract_fn(cand) or {})
+        except Exception:
+            continue
+        if dials:
+            return dials
+    try:
+        return dict(contract_fn(None) or fallback)
+    except Exception:
+        return fallback
+
+
+def _step_paths_for_risk(pkt: dict[str, Any], step: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for src in (pkt.get("allowed_paths"), step.get("allowed_paths"), pkt.get("paths")):
+        if isinstance(src, (list, tuple)):
+            out.extend(str(p or "") for p in src)
+    for key in ("path", "lane_key", "name"):
+        val = str(pkt.get(key) or step.get(key) or "").strip()
+        if val:
+            out.append(val)
+    return [p for p in out if p]
+
+
+def step_is_high_risk(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], *, mutating: bool = False) -> bool:
+    """True when a lane is explicitly high-risk or mutates a conventionally risky path."""
+    pkt = _b._parse_meta(step.get("work_packet_json"))
+    for key in _HIGH_RISK_TRUE_KEYS:
+        if pkt.get(key) is True or step.get(key) is True:
+            return True
+    for key in ("risk", "risk_level", "risk_tier", "tier"):
+        val = str(pkt.get(key) or step.get(key) or "").strip().lower()
+        if val in _HIGH_RISK_LEVELS:
+            return True
+    if mutating:
+        for path in _step_paths_for_risk(pkt, step):
+            if _HIGH_RISK_PATH_RE.search(path.replace("\\", "/")):
+                return True
+    return False
+
+
+def step_verification_requirement(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step: dict[str, Any],
+    *,
+    dials: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """How many DISTINCT independent judge PASSes this step owes before a close.
+
+    ``single``/``per_step_lead_review``/``per_step_cross_lead`` owe one. Every ``dual_*``
+    and ``cross_*`` profile owes two on a step that mutates the tree (or is flagged
+    high-risk); an unmutated read-only step never owes a second judge it cannot use.
+    A step packet may raise (never lower) the requirement with ``required_judges``.
+    """
+    d = dials if isinstance(dials, dict) and dials else scope_verification_dials(conn, scope_id)
+    pkt = _b._parse_meta(step.get("work_packet_json"))
+    prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or "coder").strip().lower())
+    attempt = max(1, int(step.get("attempt") or 1))
+    step_id = int(step.get("step_id") or 0)
+    mutating = bool(_is_writer_profile(prof) and step_id and _step_has_delta(conn, scope_id, step_id, attempt))
+    high_risk = step_is_high_risk(conn, scope_id, step, mutating=mutating or bool(_is_writer_profile(prof)))
+    mode = str(d.get("mode") or "single").strip().lower()
+    required = max(1, int(d.get("required_judges") or 1))
+    if bool(d.get("dual")) and (mutating or high_risk) and _is_writer_profile(prof):
+        required = max(2, required)
+    explicit = pkt.get("required_judges") if isinstance(pkt, dict) else None
+    if explicit is not None:
+        with contextlib.suppress(Exception):
+            required = max(required, min(4, int(explicit)))
+    return {
+        "mode": mode,
+        "dual": bool(d.get("dual")),
+        "cross": bool(d.get("cross")),
+        "required_judges": required,
+        "mutating": mutating,
+        "high_risk": high_risk,
+        "writer": bool(_is_writer_profile(prof)),
+    }
 
 
 def step_skip_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> dict[str, Any]:
@@ -1112,8 +1678,20 @@ def step_skip_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]
     }
 
 
-def step_qa_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], *, scope_review_ok: bool = False) -> dict[str, Any]:
-    """Per-step independent-verification gate: done writer step + delta needs its own exit=0 evidence and a non-self PASS verdict."""
+def step_qa_gate(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step: dict[str, Any],
+    *,
+    scope_review_ok: bool = False,
+    dials: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Per-step independent-verification gate: done writer step + delta needs its own exit=0 evidence and a non-self PASS verdict.
+
+    A ``dual_*``/``cross_*`` profile raises the bar: a mutating or high-risk step then owes
+    ``required_judges`` (>= 2) DISTINCT independent PASS verdicts for the current attempt, and
+    any independent FAIL for that attempt vetoes the step even when two judges said PASS.
+    """
     step_id = int(step.get("step_id") or 0)
     attempt = max(1, int(step.get("attempt") or 1))
     name = str(step.get("name") or step.get("lane_key") or f"step-{step_id}")
@@ -1137,30 +1715,67 @@ def step_qa_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], 
         return {**base, "ok": True, "applicable": False, "reasons": []}
     gate = gate_eval(conn, scope_id, step_id, require_delta_evidence=True)
     evidence_ok = bool(gate.get("evidence_ok"))
+    requirement = step_verification_requirement(conn, scope_id, step, dials=dials)
+    required = int(requirement.get("required_judges") or 1)
     verdict = _step_latest_judge_verdict(conn, scope_id, step)
     judge_session = ""
     verdict_ok = bool(scope_review_ok)
     verdict_word = ""
-    if not verdict_ok and verdict is not None:
+    judges_passed: list[str] = []
+    judges_failed: list[str] = []
+    if required >= 2:
+        fresh = [v for v in _independent_judge_verdicts(conn, scope_id, step) if int(v.get("attempt") or 1) >= attempt]
+        judges_passed = [str(v["session"]) for v in fresh if v["word"] == "PASS"]
+        judges_failed = [str(v["session"]) for v in fresh if v["word"] == "FAIL"]
+        verdict_ok = len(judges_passed) >= required and not judges_failed
+        judge_session = ",".join(judges_passed[:6])
+        if judges_failed:
+            verdict_word = "FAIL"
+    elif not verdict_ok and verdict is not None:
         verdict_word = verdict[0]
         verdict_ok = verdict[0] == "PASS"
         judge_session = verdict[1]
+        judges_passed = [verdict[1]] if verdict_ok else []
+        judges_failed = [verdict[1]] if verdict[0] == "FAIL" else []
     reasons: list[str] = []
     requires_verdict = int(step.get("requires_verdict") or 0) == 1
-    if not verdict_ok and requires_verdict:
+    if required >= 2 and not verdict_ok:
+        mode = str(requirement.get("mode") or "dual")
+        why = "high-risk" if requirement.get("high_risk") else "mutating"
+        if judges_failed:
+            reasons.append(
+                f"profile verification mode '{mode}' requires {required} distinct independent PASS verdicts for this "
+                f"{why} step, but an independent judge ({judges_failed[0]}) recorded FAIL for attempt {attempt}"
+            )
+        else:
+            got = ", ".join(judges_passed) or "none"
+            reasons.append(
+                f"profile verification mode '{mode}' requires {required} distinct independent PASS verdicts for this "
+                f"{why} step; {len(judges_passed)} recorded for attempt {attempt} (judges: {got})"
+            )
+    elif not verdict_ok and requires_verdict:
         reasons.append(f"step requires a PASS verdict for attempt {attempt} and none was recorded")
     elif not evidence_ok and not verdict_ok:
         if verdict_word:
             reasons.append(f"latest independent verdict for attempt {attempt} is {verdict_word} and no exit=0 evidence was recorded")
         else:
             reasons.append(f"missing exit=0 evidence and no PASS verdict from an independent judge for attempt {attempt}")
+    if required >= 2:
+        ok = bool(verdict_ok)
+    else:
+        ok = bool((evidence_ok or verdict_ok) and (verdict_ok or not requires_verdict))
     return {
         **base,
-        "ok": bool((evidence_ok or verdict_ok) and (verdict_ok or not requires_verdict)),
+        "ok": ok,
         "applicable": True,
         "evidence_ok": evidence_ok,
         "verdict_ok": verdict_ok,
         "judge_session": judge_session,
+        "judges_passed": judges_passed[:6],
+        "judges_failed": judges_failed[:6],
+        "verification_mode": str(requirement.get("mode") or ""),
+        "required_judges": required,
+        "high_risk": bool(requirement.get("high_risk")),
         "reasons": reasons,
     }
 
@@ -1169,9 +1784,20 @@ def scope_qa_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendant
     """Evaluate the independent-verification gate per (scope, step) across a scope tree.
 
     A PASS recorded for a step in one scope never verifies a step in another scope; a converged,
-    judge-approved review covers only the writer steps of the scope it belongs to.
+    judge-approved review covers only the writer steps of the scope it belongs to. TOPO-05: an
+    unfinished review (open / changes_requested / escalated) anywhere in the tree blocks the
+    close, because its veto is still unanswered.
     """
-    out: dict[str, Any] = {"ok": True, "scope_id": scope_id, "blocking_steps": [], "checked_steps": 0, "scope_ids": []}
+    out: dict[str, Any] = {
+        "ok": True,
+        "scope_id": scope_id,
+        "blocking_steps": [],
+        "checked_steps": 0,
+        "scope_ids": [],
+        "verification_mode": "",
+        "open_reviews": [],
+        "review_blockers": [],
+    }
     if not scope_id:
         return out
     root = _b.scope_get(conn, scope_id)
@@ -1179,14 +1805,17 @@ def scope_qa_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendant
         return {**out, "ok": False, "error": f"scope {scope_id!r} not found"}
     scopes = _collect_verification_tree_scopes(conn, scope_id) if include_descendants else [root]
     out["scope_ids"] = [str(sc.get("scope_id") or scope_id) for sc in scopes]
+    dials = scope_verification_dials(conn, scope_id)
+    out["verification_mode"] = str(dials.get("mode") or "single")
     for sc in scopes:
         sc_sid = str(sc.get("scope_id") or scope_id)
+        sc_dials = dials if sc_sid == scope_id else scope_verification_dials(conn, sc_sid)
         try:
             review_ok = bool(scope_verification_summary(conn, sc_sid, include_descendants=False).get("has_converged_review"))
         except Exception:
             review_ok = False
         for st in _b.step_list(conn, sc_sid):
-            res = step_qa_gate(conn, sc_sid, st, scope_review_ok=review_ok)
+            res = step_qa_gate(conn, sc_sid, st, scope_review_ok=review_ok, dials=sc_dials)
             if not res.get("applicable"):
                 continue
             out["checked_steps"] = int(out["checked_steps"]) + 1
@@ -1199,7 +1828,33 @@ def scope_qa_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendant
                     "evidence_ok": res.get("evidence_ok", False),
                     "verdict_ok": res.get("verdict_ok", False),
                     "skipped_writer": bool(res.get("skipped_writer")),
+                    "required_judges": int(res.get("required_judges") or 1),
+                    "judges_passed": list(res.get("judges_passed") or []),
+                    "verification_mode": str(res.get("verification_mode") or ""),
                     "reasons": list(res.get("reasons") or []),
                 })
+    review_gate_fn = getattr(_b, "scope_review_gate", None)
+    if callable(review_gate_fn):
+        try:
+            rgate = dict(review_gate_fn(conn, scope_id, include_descendants=include_descendants) or {})
+        except Exception:
+            rgate = {}
+        open_reviews = list(rgate.get("open_reviews") or [])
+        if open_reviews:
+            out["open_reviews"] = open_reviews
+            out["review_blockers"] = open_reviews
+            out["blocking_steps"].append(
+                {
+                    "scope_id": scope_id,
+                    "step_id": 0,
+                    "name": "unfinished-review",
+                    "attempt": 1,
+                    "evidence_ok": False,
+                    "verdict_ok": False,
+                    "skipped_writer": False,
+                    "reviews": open_reviews,
+                    "reasons": [str(rgate.get("reason") or "a review is still open")],
+                }
+            )
     out["ok"] = not out["blocking_steps"]
     return out
