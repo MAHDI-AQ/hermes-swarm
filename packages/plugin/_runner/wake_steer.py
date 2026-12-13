@@ -141,6 +141,124 @@ def _should_coalesce_recent_wake(
     return False
 
 
+_WAKE_INBOX_CAP = 20
+_DIRECTIVE_KINDS = frozenset({"steer", "need_decision", "contract", "verdict"})
+# A *directly addressed* message from the human/owner speaks with authority even when it is
+# posted as plain `info`; a coordinator's ordinary progress note stays chatter (its steers
+# and decisions already classify by kind above). Keeping this set owner-only is what stops
+# "everything the coordinator says" from disarming the display cap entirely.
+_DIRECTIVE_SENDER_NAMES = frozenset({"owner", "primary", "human", "user"})
+
+
+def _wake_owner_sessions(scope: Any) -> frozenset[str]:
+    """Owner/primary session ids that speak with directive authority in this scope."""
+    owners: set[str] = set()
+    for key in ("owner_session", "root_owner_session"):
+        val = str((scope or {}).get(key) or "").strip()
+        if val:
+            owners.add(val)
+    return frozenset(owners)
+
+
+def _is_priority_directive(msg: Any, *, owners: frozenset[str] = frozenset()) -> bool:
+    """True for a steer/decision/contract/verdict or a direct order from the owner."""
+    kind = str((msg or {}).get("kind") or "").strip().lower()
+    if kind in _DIRECTIVE_KINDS:
+        return True
+    if not str((msg or {}).get("to_session") or "").strip():
+        # A bare @mention inside a broadcast info body is chatter, not an order.
+        return False
+    sender = str((msg or {}).get("sender_session") or "").strip()
+    if sender and sender in owners:
+        return True
+    name = str((msg or {}).get("sender_name") or "").strip().lstrip("@").strip().lower()
+    return name in _DIRECTIVE_SENDER_NAMES
+
+
+def _format_wake_message(msg: Any, *, directive: bool = False) -> str:
+    """One rendered inbox line (sender, clipped body, attachment hints)."""
+    sender = msg.get("sender_name") or msg.get("sender_session")
+    snippet = _clip(str(msg.get("body") or ""), 2000)
+    att_notes: list[str] = []
+    atts = msg.get("attachments")
+    if isinstance(atts, list):
+        for att in atts:
+            if not isinstance(att, dict):
+                continue
+            akind = str(att.get("kind") or "file").lower()
+            apath = str(att.get("path") or "")
+            aname = str(att.get("name") or apath or "attachment")
+            hint = "inspect with vision_analyze" if akind in ("image", "screenshot", "visual_diff") else "inspect with read_file"
+            att_notes.append(f"[{akind}: {aname} ({apath}) — {hint}]" if apath else f"[{akind}: {aname}]")
+    att_suffix = (" " + " ".join(att_notes)) if att_notes else ""
+    if directive:
+        kind = str(msg.get("kind") or "steer").strip().lower() or "steer"
+        return f"[{kind}] @{sender}: {snippet}{att_suffix}"
+    return f"@{sender}: {snippet}{att_suffix}"
+
+
+def render_wake_inbox(
+    unread: list[dict[str, Any]],
+    *,
+    ticket: int = 0,
+    has_wake_body: bool = False,
+    owners: frozenset[str] = frozenset(),
+    cap: int = _WAKE_INBOX_CAP,
+) -> dict[str, Any]:
+    """Zero-loss wake inbox (CTX-05).
+
+    Priority directives are rendered in full and in chronological order; `info` chatter only
+    fills the space left under ``cap`` (newest first for selection, rendered chronologically).
+    Returns the rendered lines plus the exact ids that were rendered, so the caller can move
+    the watermark only over messages the teammate actually saw.
+    """
+    directives: list[dict[str, Any]] = []
+    chatter: list[dict[str, Any]] = []
+    for m in unread or []:
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        if _is_priority_directive(m, owners=owners):
+            directives.append(m)
+        else:
+            chatter.append(m)
+    directives.sort(key=lambda m: int(m.get("id") or 0))
+    chatter.sort(key=lambda m: int(m.get("id") or 0))
+    tkt = int(ticket or 0)
+
+    def _carried_by_wake_text(m: dict[str, Any]) -> bool:
+        # The ticket's body is already inside ``wakeup_text``; it is rendered, just not twice.
+        return bool(tkt > 0 and has_wake_body and int(m.get("id") or 0) == tkt)
+
+    rendered_ids: list[int] = []
+    directive_lines: list[str] = []
+    chatter_lines: list[str] = []
+    for m in directives:
+        rendered_ids.append(int(m.get("id") or 0))
+        if not _carried_by_wake_text(m):
+            directive_lines.append(_format_wake_message(m, directive=True))
+    slots = max(0, int(cap) - len(directives))
+    kept = chatter[-slots:] if slots else []
+    for m in kept:
+        rendered_ids.append(int(m.get("id") or 0))
+        if not _carried_by_wake_text(m):
+            chatter_lines.append(_format_wake_message(m))
+    omitted = len(chatter) - len(kept)
+    steer_ids = [
+        int(m.get("id") or 0)
+        for m in (*directives, *kept)
+        if str(m.get("kind") or "").strip().lower() == "steer" and m.get("id")
+    ]
+    return {
+        "directive_lines": directive_lines,
+        "chatter_lines": chatter_lines,
+        "rendered_ids": rendered_ids,
+        "steer_ids": steer_ids,
+        "directives": len(directives),
+        "info_rendered": len(kept),
+        "info_omitted": max(0, omitted),
+    }
+
+
 def wake_teammate(
     root_swarm_id: str,
     scope_id: str,
@@ -554,14 +672,30 @@ def wake_teammate(
         )
 
     unread = _bus.unread_mentions_for(c, m_scope_id, canon_sid, include_broadcast=False)
-    injected_steer_ids = [
+    wake_owners = _wake_owner_sessions(scope)
+    inbox_render = render_wake_inbox(
+        unread,
+        ticket=int(ticket or 0),
+        has_wake_body=bool((wakeup_text or "").strip()),
+        owners=wake_owners,
+    )
+    rendered_ids = {int(x) for x in inbox_render["rendered_ids"]}
+    injected_steer_ids = list(inbox_render["steer_ids"])
+    # CTX-05 watermark: a wake may only move ``last_wake_seq`` past messages it actually
+    # rendered. Directives are always rendered, so this floor is defensive, not decorative:
+    # if anything ever demotes a directive the watermark stops just below it instead of
+    # silently swallowing a human steer behind board chatter.
+    unrendered_directive_ids = [
         int(m["id"])
         for m in unread
-        if str(m.get("kind") or "").lower() == "steer" and m.get("id")
+        if m.get("id")
+        and int(m["id"]) not in rendered_ids
+        and _is_priority_directive(m, owners=wake_owners)
     ]
-    max_injected_seq = max(
-        [int(ticket or 0), *(int(m.get("id") or 0) for m in unread if m.get("id"))]
-    )
+    if unrendered_directive_ids:
+        max_injected_seq = max(0, min(unrendered_directive_ids) - 1)
+    else:
+        max_injected_seq = max(rendered_ids, default=0)
     session_has_history = bool(
         claimed.get("tip_session_id")
         or claimed.get("endpoint")
@@ -590,28 +724,21 @@ def wake_teammate(
     if wakeup_text:
         lines.append(wakeup_text)
     if unread:
-        extra: list[str] = []
-        tkt_int = int(ticket or 0)
-        has_wake_body = bool((wakeup_text or "").strip())
-        for m in unread[-20:]:
-            if tkt_int > 0 and has_wake_body and int(m.get("id") or 0) == tkt_int:
-                continue
-            sender = m.get("sender_name") or m.get("sender_session")
-            snippet = _clip(str(m.get("body") or ""), 2000)
-            att_notes: list[str] = []
-            atts = m.get("attachments")
-            if isinstance(atts, list):
-                for att in atts:
-                    if not isinstance(att, dict):
-                        continue
-                    akind = str(att.get("kind") or "file").lower()
-                    apath = str(att.get("path") or "")
-                    aname = str(att.get("name") or apath or "attachment")
-                    hint = "inspect with vision_analyze" if akind in ("image", "screenshot", "visual_diff") else "inspect with read_file"
-                    att_notes.append(f"[{akind}: {aname} ({apath}) — {hint}]" if apath else f"[{akind}: {aname}]")
-            att_suffix = (" " + " ".join(att_notes)) if att_notes else ""
-            extra.append(f"@{sender}: {snippet}{att_suffix}")
-        lines.append("Unread messages:\n" + "\n".join(extra))
+        # CTX-05: directives (steer / need_decision / contract / direct owner order) are
+        # rendered in full, chronologically; `info` chatter only fills whatever is left of
+        # the display cap, so a wall of progress notes can never bury a human steer.
+        if inbox_render["directive_lines"]:
+            lines.append(
+                "Priority directives (obey these before anything else):\n"
+                + "\n".join(inbox_render["directive_lines"])
+            )
+        unread_lines = list(inbox_render["chatter_lines"])
+        if inbox_render["info_omitted"]:
+            unread_lines.append(
+                f"(+{inbox_render['info_omitted']} older info posts omitted — call hive_inbox to read)"
+            )
+        if unread_lines:
+            lines.append("Unread messages:\n" + "\n".join(unread_lines))
     full_wake_msg = "\n\n".join(lines)
 
     p_agent = _resolve_live_parent_agent(ctx, root_id)

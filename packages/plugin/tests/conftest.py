@@ -299,8 +299,9 @@ def _snapshot_plugin_globals() -> dict[str, dict[str, tuple[Any, Any]]]:
                     # lane turn on the pytest thread leaves the lease pinned there forever.
                     binding = getattr(mod, "_LANE_BINDING", None)
                     leases = getattr(binding, "leases", None) if binding is not None else None
+                    toks = getattr(binding, "cv_tokens", None) if binding is not None else None
                     if isinstance(leases, list):
-                        saved[attr] = (leases, list(leases))
+                        saved[attr] = (leases, (list(leases), list(toks) if isinstance(toks, list) else None))
                     continue
                 if hasattr(mod, attr):
                     raw = getattr(mod, attr)
@@ -316,8 +317,16 @@ def _restore_plugin_globals(snap: dict[str, dict[str, tuple[Any, Any]]]) -> None
             continue
         for attr, (raw, cloned) in saved.items():
             if attr == "@lane_binding":
+                lease_stack, tok_stack = cloned if isinstance(cloned, tuple) else (None, None)
                 with contextlib.suppress(Exception):
-                    setattr(mod._LANE_BINDING, "leases", list(raw))
+                    setattr(mod._LANE_BINDING, "leases", list(lease_stack or []))
+                with contextlib.suppress(Exception):
+                    setattr(mod._LANE_BINDING, "cv_tokens", list(tok_stack or []))
+                # TOOL-07: the lane identity also travels in a ContextVar. A lease left there by
+                # one test attributes the *next* test's spawns to a dead lane, so clear it here
+                # instead of trusting the token stack to unwind.
+                with contextlib.suppress(Exception):
+                    mod._lane_context().set(())
                 continue
             live = getattr(mod, attr, None)
             if cloned is not None and live is not None and isinstance(live, type(cloned)):

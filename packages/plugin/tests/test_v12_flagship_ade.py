@@ -518,11 +518,18 @@ def test_v12_hive_review_sealed_bid_blinding_and_quorum_convergence(v12_env):
 def test_v12_starhop_root_fixes_toolsets_effort_teardown_drain_and_envelope_repair(v12_env):
     tmp_path, db, conn, ctx, _ = v12_env
 
-    # 1. Parent toolset narrowing + disallowed MCP stripping + _with_parent_disabled_toolsets clean restore
+    # 1. Parent toolset narrowing + TOOL-01 MCP inheritance + _with_parent_disabled_toolsets clean restore
     parent_ts = ["file", "terminal", "web", "browser", "vision", "mcp-playwright", "mcp__cloudflare", "delegate_task", "swarm-manage"]
     narrow = policies.resolve_child_toolsets("researcher", parent_toolsets=parent_ts)
-    assert set(narrow) == {"swarm-leaf", "swarm-collab", "file", "terminal", "web", "browser", "vision"}
-    dis_mcp = policies.disallowed_parent_mcp_toolsets(parent_ts, "researcher")
+    assert set(narrow) == {
+        "swarm-leaf", "swarm-collab", "skills", "file", "terminal", "web", "browser", "vision",
+        "mcp-playwright", "mcp__cloudflare",
+    }
+    # MCP servers are inherited by default; only an explicit toolsets=[...] restriction strips them.
+    assert policies.disallowed_parent_mcp_toolsets(parent_ts, "researcher") == ()
+    dis_mcp = policies.disallowed_parent_mcp_toolsets(
+        parent_ts, "researcher", explicit_toolsets=["file", "terminal"]
+    )
     assert dis_mcp == ("mcp-playwright", "mcp__cloudflare")
     fake_parent = SimpleNamespace(disabled_toolsets=["legacy-off"])
     with loop_driver._with_parent_disabled_toolsets(fake_parent, dis_mcp):

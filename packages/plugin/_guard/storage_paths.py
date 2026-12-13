@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from ._compat import import_plugin_module as _import_plugin_module
 
 _path_utils = _import_plugin_module(__package__, "path_utils")
 _rs = _import_plugin_module(__package__, "runtime_state")
+_policies = _import_plugin_module(__package__, "policies")
 from .paths import (
     WRITE_TOOLS, _BUS_WRITE_API_RE, _PATH_ARG_KEYS, _PROTECTED_HH_SUBDIRS, _READ_INSPECT_TOOLS,
     _SQL_WRITE_KW_RE, _SWARM_STORE_FILES_RE, _expand_home_and_env, _from_msys_drive_path, _hermes_home_dir,
@@ -362,8 +364,17 @@ def _is_bus_tamper(cmd: str, *, is_exec_code: bool = False) -> bool:
     return False
 
 
+def _is_workspace_write(tool_name: str, args: Any) -> bool:
+    """TOOL-03: policy predicate for a file-mutating call (host editor, MCP or plugin tool)."""
+    fn = getattr(_policies, "is_workspace_write_entry", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return bool(fn({"name": tool_name, "args": args}))
+    return tool_name in WRITE_TOOLS
+
+
 def _collect_read_or_write_paths(tool_name: str, args: Mapping[str, Any]) -> list[str]:
-    out = list(_write_targets(tool_name, args)) if tool_name in WRITE_TOOLS else []
+    out = list(_write_targets(tool_name, args)) if _is_workspace_write(tool_name, args) else []
     for k in _PATH_ARG_KEYS:
         v = args.get(k)
         if isinstance(v, str) and v.strip():

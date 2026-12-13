@@ -137,17 +137,23 @@ def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
     coord = policies.resolve_role_profile("coordinator", strict=True)
     assert policies.resolve_effective_write_policy(coord).can_write is True
 
-    # Toolset inheritance narrows to RoleProfile.allowed_toolsets & disallowed_parent_mcp_toolsets strips unrequested MCPs
+    # Toolset inheritance narrows to RoleProfile.allowed_toolsets; TOOL-01 (v27) makes parent MCP
+    # servers INHERITED by default, and only an explicit toolsets=[...] restriction drops them.
     parent_ts = ["file", "terminal", "vision", "notes", "mcp__kb", "mcp-playwright", "delegate_task", "swarm-manage"]
     leaf_ts = policies.resolve_child_toolsets("librarian", parent_toolsets=parent_ts)
-    assert {"file", "terminal", "swarm-leaf", "swarm-collab"} <= set(leaf_ts)
+    assert {"file", "terminal", "swarm-leaf", "swarm-collab", "skills"} <= set(leaf_ts)
     assert "notes" not in leaf_ts
     assert "notes" not in policies.resolve_child_toolsets("secretary", parent_toolsets=parent_ts)
-    for blocked_ts in ("vision", "mcp__kb", "mcp-playwright", "delegate_task", "swarm-manage"):
+    for blocked_ts in ("vision", "delegate_task", "swarm-manage"):
         assert blocked_ts not in leaf_ts
+    assert {"mcp__kb", "mcp-playwright"} <= set(leaf_ts), "parent MCP servers must be inherited (TOOL-01)"
+    assert policies.disallowed_parent_mcp_toolsets(parent_ts, "librarian") == ()
     opt_in_ts = policies.resolve_child_toolsets("librarian", parent_toolsets=parent_ts, explicit_toolsets=["vision", "mcp__kb"])
     assert {"vision", "mcp__kb", "swarm-leaf", "swarm-collab"} <= set(opt_in_ts)
-    assert policies.disallowed_parent_mcp_toolsets(parent_ts, "librarian") == ("mcp__kb", "mcp-playwright")
+    assert "mcp-playwright" not in opt_in_ts
+    assert policies.disallowed_parent_mcp_toolsets(
+        parent_ts, "librarian", explicit_toolsets=["vision", "mcp__kb"]
+    ) == ("mcp-playwright",)
 
 
 def test_v80_true_zero_cost_non_swarm_isolation_and_tool_call_repair(v80_env):

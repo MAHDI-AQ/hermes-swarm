@@ -342,7 +342,9 @@ def test_arch07_modern_host_still_gets_full_metadata(registered_env) -> None:
     host = _ModernHost()
     assert INIT.register(host) is None
     assert len(host.tools) == 9
-    assert all(tool.get("defer") == "never" for tool in host.tools)
+    # v27 Wave 3.2 cold-chat diet: only hive_scope stays a never-deferred direct tool.
+    eager = {tool["name"] for tool in host.tools if tool.get("defer") == "never"}
+    assert eager == {"hive_scope"}
     assert host.commands["swarm"]["argument_mode"] == "text"
     assert host.commands["swarm-pause"]["argument_mode"] == "none"
     assert all(kw.get("max_chars") for _, kw in host.sections)

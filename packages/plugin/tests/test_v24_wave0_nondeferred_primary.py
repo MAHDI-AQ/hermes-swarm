@@ -91,7 +91,7 @@ class _LegacyDummyCtx:
         self.delegation_providers.append(provider)
 
 
-def test_register_passes_defer_never_when_supported(tmp_path, monkeypatch):
+def test_register_passes_defer_never_only_on_the_cold_entry_door(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ctx = _ModernPluginCtx()
     init.register(ctx)
@@ -99,8 +99,13 @@ def test_register_passes_defer_never_when_supported(tmp_path, monkeypatch):
     by_name = {t["name"]: t for t in ctx.tools}
     assert set(by_name) == EXPECTED_HIVE_TOOLS
     assert len(by_name) == 9
+    # v27 Wave 3.2 cold-chat diet: only hive_scope stays direct; the other eight schemas
+    # remain deferrable so a cold non-swarm chat never pays for them.
+    assert by_name["hive_scope"]["defer"] == "never"
     for name, entry in by_name.items():
-        assert entry["defer"] == "never", f"{name} must be registered with defer='never'"
+        if name == "hive_scope":
+            continue
+        assert entry["defer"] == "auto", f"{name} must stay deferrable, not eager"
 
 
 def test_register_falls_back_cleanly_on_legacy_ctx_without_defer(tmp_path, monkeypatch):
