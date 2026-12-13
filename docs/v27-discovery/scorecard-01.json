@@ -1,0 +1,425 @@
+{
+  "report": "docs/v27-discovery/01-universal-harness-topologies-and-tools.md",
+  "domains": ["TOOL", "TOPO", "PROJ", "MOD"],
+  "revision": {
+    "sha": "dfa85db",
+    "branch": "v25.1-invisible-plumbing",
+    "tag": "v26.0.0",
+    "mode": "read-only discovery",
+    "runtime_py_files": 143,
+    "runtime_loc_packages_plugin": 163801
+  },
+  "counts": {
+    "answered": 40,
+    "SOLID": 9,
+    "FRICTION": 11,
+    "HALF_WIRED": 10,
+    "SILENT_BUG": 9,
+    "MISSING": 1,
+    "P1": 3,
+    "P2": 28,
+    "P3": 9
+  },
+  "entries": [
+    {
+      "id": "TOOL-01",
+      "domain": "TOOL",
+      "title": "Tool inheritance",
+      "classification": "HALF_WIRED",
+      "severity": "P1",
+      "file_line": "packages/plugin/_policies/capability.py:383-431; packages/plugin/_policies/profiles.py:50; packages/plugin/_runner/spawn.py:495-502",
+      "finding": "A swarmed child inherits only role_profile.allowed_toolsets intersected with the parent, so the host skills toolset and every parent MCP toolset are dropped by default while hive_* schemas are re-promoted.",
+      "metric": "probe probe_tool_01.py: child_toolsets=[file,terminal,swarm-leaf,swarm-collab]; skills_inherited=false; disallowed_mcp=2 of 2 (mcp-github, mcp-filesystem); skills reachable only via explicit toolsets"
+    },
+    {
+      "id": "TOOL-02",
+      "domain": "TOOL",
+      "title": "Unknown / MCP tool gating",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_policies/capability.py:722-771; packages/plugin/_hooks/pre_tool.py:3111-3154",
+      "finding": "Unknown tools default to mutating and require a sha256-bound Tier-3 approval instead of being blocked, but the read-only escape is an exact startswith prefix list that misses common MCP spellings, so harmless lookups cost an approval round-trip.",
+      "metric": "probe probe_tool_01.py: 6 tool names classified; all 3 read_only verdicts correct, 2 of 3 mutating verdicts are false over-blocks (mcp__jira__jql_search, cloudflare_search_docs)"
+    },
+    {
+      "id": "TOOL-03",
+      "domain": "TOOL",
+      "title": "Non-standard write tools",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file_line": "packages/plugin/_hooks/state.py:41-44; packages/plugin/_hooks/post_tool.py:503,700-731; packages/plugin/_guard/paths.py:475-498",
+      "finding": "Claims, evidence invalidation and per-turn file accounting key off an exact 11-name WRITE_TOOLS literal, so a file-mutating tool outside that set (MCP filesystem, plugin writer) edits the tree without booking claims or invalidating prior evidence.",
+      "metric": "probe probe_tool_01.py: 3 of 7 plausible write names recognised; mcp__filesystem__write_file, mcp__jira__create_issue, browser_exec not recognised (execute_code covered separately by is_mut_term)"
+    },
+    {
+      "id": "TOOL-04",
+      "domain": "TOOL",
+      "title": "Evidence beyond terminal",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_hooks/post_tool.py:734-739,909-917; packages/plugin/_oracles/glue.py:281-314",
+      "finding": "Evidence rows are created from exactly one hook site gated on em['is_term'], so verification done through browser_exec, execute_code or an MCP test tool yields no evidence and the only alternative is a server-side command oracle.",
+      "metric": "1 hook producer (post_tool.py:739), 1 definition (_bus/verification.py:286), 1 oracle writer (glue.py:261), 0 producers for structured non-shell tools"
+    },
+    {
+      "id": "TOOL-05",
+      "domain": "TOOL",
+      "title": "Multimodal / vision flow",
+      "classification": "FRICTION",
+      "severity": "P3",
+      "file_line": "packages/plugin/_tools/collab.py:543-570; packages/plugin/_tools/common.py:712-713; packages/plugin/_tools/messaging.py:552-560",
+      "finding": "Images cross hive_artifact and hive_post as a path plus an 'inspect with vision_analyze' hint string, never as inline image content, so a designer or verifier spends an extra tool call to see the artifact.",
+      "metric": "0 code paths embed image bytes or a data URL; 2 hint strings and 1 tool name are the whole multimodal bridge"
+    },
+    {
+      "id": "TOOL-06",
+      "domain": "TOOL",
+      "title": "Long-running background daemons",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/proc_tree.py:637-650,671-694; packages/plugin/_runner/cancel_steer.py:600-605,713,956-963",
+      "finding": "A dev server started in Turn 1 survives to Turn 2 because teardown is scope-scoped, but there is no port allocation or lease and process attribution degrades to unattributed as soon as two lanes are live.",
+      "metric": "0 port-allocation or lease sites in _tools/spawn.py, _runner/worktrees*.py, _bus/capacity.py; attribution requires exactly one live lane (proc_tree.py:647)"
+    },
+    {
+      "id": "TOOL-07",
+      "domain": "TOOL",
+      "title": "Subagent delegation collisions",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/proc_tree.py:637-668,671-694; packages/plugin/_hooks/pre_tool.py:3565-3585",
+      "finding": "delegate_task is refused inside a swarm and inert when cold, but the process seam monkeypatches subprocess.Popen.__init__ process-wide while a lane runs, so a concurrent cron or other-plugin spawn can be attributed to and swept with an unrelated lane.",
+      "metric": "1 global Popen patch, 0 opt-outs for non-swarm threads, attribution rule 'thread lease or exactly one live lane' (proc_tree.py:645-649)"
+    },
+    {
+      "id": "TOOL-08",
+      "domain": "TOOL",
+      "title": "Skill compatibility",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_hooks/state.py:62; packages/plugin/_guard/primary_gates.py:110-136; packages/plugin/_policies/profiles.py:50",
+      "finding": "Gate 7 protects only the bundled swarm and swarm-cooperation skills so user skills never false-positive, but no role profile grants the host skills toolset, so a worker cannot call skill_view to load one.",
+      "metric": "2 protected skill names; 0 role profiles listing 'skills' in allowed_toolsets (grep -c '\"skills\"' -> 0); 1 escape hatch (hive_spawn toolsets=['skills']) verified by probe"
+    },
+    {
+      "id": "TOOL-09",
+      "domain": "TOOL",
+      "title": "Streaming and cancellation fidelity",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/cancel_steer.py:562-635,78-93; packages/plugin/_runner/proc_tree.py:598",
+      "finding": "Cancellation is cooperative plus an optional OS-process tree kill, so a child blocked inside a synchronous C extension or HTTP read in its own thread is never interrupted and keeps its pool worker until the call returns.",
+      "metric": "3 cooperative signals, 0 thread-interruption primitives, worker ceiling 512, lane lease cap 6h"
+    },
+    {
+      "id": "TOOL-10",
+      "domain": "TOOL",
+      "title": "Host-agnostic seam",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/hermes_bridge.py:189-201,873-921; packages/plugin/_hooks/lifecycle.py:566,591,592; packages/plugin/_hooks/opt_in.py:301,302,364",
+      "finding": "The engine reaches the host through 14 static import sites in 10 files plus 16 dynamically resolved module paths concentrated in the bridge, child-turn and lifecycle modules, so a five-interface adapter of roughly 400-600 LOC would make it portable.",
+      "metric": "probe probe_proj_nested.py: 143 runtime py files, 14 import sites in 10 files, 16 dynamic host module paths, 1 host-internals canary with required/optional flags"
+    },
+    {
+      "id": "TOPO-01",
+      "domain": "TOPO",
+      "title": "Cyclic evaluator-optimizer loop",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_bus/steps_dag.py:578-664; packages/plugin/_runner/outer_loop.py:543-590; packages/plugin/_bus/steps.py:334-347",
+      "finding": "The edges router is deterministic and correctly bounded by max_loops, but each iteration's work packet carries only the edge brief string, so the prior diff and the verifier's structured critique never reach the retried step.",
+      "metric": "probe probe_topo.py with max_loops=4: loops_used 1,2,3,4 then escalate_coordinator (twice, idempotent); packet = {objective, reassigned_from_wave, edge_loops} only"
+    },
+    {
+      "id": "TOPO-02",
+      "domain": "TOPO",
+      "title": "Best-of-N competitive race_group",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_tools/spawn.py:1034-1048; packages/plugin/_tools/tasks.py:881-932; packages/plugin/_runner/worktrees_git.py:978-981",
+      "finding": "Racers get isolated worktrees by default and losers are retired, but adopt_winner is a manual coordinator call with no blinded comparison, and losing branches are deliberately never deleted.",
+      "metric": "3 racers -> 3 worktrees, 3 branches; 0 branches removed by adopt_winner; 0 blinded comparison helpers"
+    },
+    {
+      "id": "TOPO-03",
+      "domain": "TOPO",
+      "title": "Map-reduce fan-out at 30+ shards",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/outer_loop.py:840-886; packages/plugin/_runner/work_packet.py:562-594",
+      "finding": "A 30-way fan-in produces one wake and no inbox flood, but the downstream packet is a generic template with zero upstream step ids, summaries or artifact pointers, so the reduce step must rediscover everything from the board.",
+      "metric": "probe probe_topo.py: synthesizer packet 1,007 chars (~288 tokens), 0/30 upstream ids, 0 messages addressed to the sink, 30 messages and 60 artifacts in scope"
+    },
+    {
+      "id": "TOPO-04",
+      "domain": "TOPO",
+      "title": "Reactive fact subscriptions",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_bus/memory_artifacts.py:614-644; packages/plugin/_tools/collab.py:210; packages/plugin/_runner/outer_loop.py:424-473",
+      "finding": "subscribe_facts_json is fully wired from write to match to wake, including wildcard and prefix patterns and spawn-for-cold-step.",
+      "metric": "1 producer, 1 matcher, 1 waker, 8 runtime hits on the path, 0 unwired columns; matching is scope-local"
+    },
+    {
+      "id": "TOPO-05",
+      "domain": "TOPO",
+      "title": "Multi-reviewer quorum and debate",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file_line": "packages/plugin/_bus/reviews.py:336-357; packages/plugin/_bus/verification.py:811,828,851-858",
+      "finding": "Quorum convergence is implemented and conservative by default, but scope_close only ever consumes a converged review and never reads open/escalated review state, so an unresolved FAIL review cannot block a close that has exit-0 evidence.",
+      "metric": "2 failure modes: quorum {approve:1,of:2} lets one PASS reach converged over a FAIL (reviews.py:346); an escalated review is read by 0 close-path checks"
+    },
+    {
+      "id": "TOPO-06",
+      "domain": "TOPO",
+      "title": "Fractal tier-C child scopes",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_tools/scope_lifecycle.py:808-829,969-1003; packages/plugin/_runner/worktrees_git.py:665; packages/plugin/_runner/worktrees_handback.py:512-560",
+      "finding": "Every scope level integrates its own lanes onto its own project_root through a per-scope swarm/<scope>/integrate branch, descendants first then self, and parent lanes are never rebased onto a child's landed commits.",
+      "metric": "2 integration passes for a 2-level tree, 0 rebase calls from integrate_scope_worktrees onto sibling lane worktrees, git truth checked per branch"
+    },
+    {
+      "id": "TOPO-07",
+      "domain": "TOPO",
+      "title": "Dynamic mid-flight graph surgery",
+      "classification": "MISSING",
+      "severity": "P2",
+      "file_line": "packages/plugin/_tools/tasks.py:1207; packages/plugin/_bus/steps_dag.py:385-447; packages/plugin/_hooks/session_maps.py:400-408",
+      "finding": "There is no per-step pause/resume primitive: reparent rewires dependencies without parking a running worker, and /swarm suspend is scope-wide, in-memory only and not consulted by the runner.",
+      "metric": "11 task verbs, 0 pause/park; 2 suspend consumers both hook-side (pre_llm, pre_tool), 0 in _runner/; flag is a plain dict (state.py:239)"
+    },
+    {
+      "id": "TOPO-08",
+      "domain": "TOPO",
+      "title": "Zero-overhead solo loop (P3 vs single agent)",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_bus/profiles.py:320-341; packages/plugin/_runner/work_packet.py:562; packages/plugin/schemas.py (ALL_SCHEMAS)",
+      "finding": "A P3 run on a small fix costs six orchestration tool calls and roughly 864 tokens of packet bootstrap plus 5,208 tokens of promoted schemas before any work happens, against one or two calls for a single agent.",
+      "metric": "3 packets x 288 tokens = 864 tokens; ALL_SCHEMAS 18,229 chars ~ 5,208 tokens; 6 calls of which 3 are pure tax (scope open, 2 spawns)"
+    },
+    {
+      "id": "TOPO-09",
+      "domain": "TOPO",
+      "title": "Peer-to-peer direct collaboration",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_runner/child_turn.py:487-522; packages/plugin/_policies/config.py:48; packages/plugin/_bus/profiles.py:327-331",
+      "finding": "Peer DMs route directly without a coordinator hop and the ping-pong breaker resets whenever the scope progress fingerprint changes, so productive negotiation is not cut off at the bounce cap.",
+      "metric": "cap 6 bounces per pair per 1800s window, reset on any progress-fingerprint change (child_turn.py:505-508), 0 coordinator hops"
+    },
+    {
+      "id": "TOPO-10",
+      "domain": "TOPO",
+      "title": "Custom user topologies",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_tools/tasks.py:602-619,934-1000; packages/plugin/schemas.py:262-263; packages/plugin/store_schema.py:85-86",
+      "finding": "The declarative vocabulary exists (per-step deps, edges, subscribe_facts, race_group, acceptance_cmd) but there is no saved named topology object, so a workflow must be retyped for every scope.",
+      "metric": "5 declarative topology fields persisted; 0 reusable template rows, tables or registry hits for workflow_template/topology_template"
+    },
+    {
+      "id": "PROJ-01",
+      "domain": "PROJ",
+      "title": "No-git plain directory",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_runner/worktrees_git.py:414-425; packages/plugin/_watchdog/service.py:235-318; packages/plugin/_runner/shadow_git.py:1-21",
+      "finding": "A folder with no .git degrades cleanly to shared_claims and a separated shadow repository restores diff, tree-sha evidence and undo without writing into the user's folder.",
+      "metric": "probe probe_proj_git.py: provision returns {ok:false, fallback:shared_claims, reason:'not a git repository'} in 21.5 ms, no exception"
+    },
+    {
+      "id": "PROJ-02",
+      "domain": "PROJ",
+      "title": "Empty brand-new repo (unborn HEAD)",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/worktrees_git.py:423-425; packages/plugin/_hooks/pre_tool.py:1878-1886,1935-1939",
+      "finding": "Provisioning refuses an unborn HEAD cleanly, but because the folder is a git repository no shadow repo is created, so the scope runs with no tree-sha and the pre-tool integrity probe returns ok:false for every call.",
+      "metric": "probe probe_proj_git.py: {ok:false, fallback:shared_claims, reason:'no valid base commit (empty repo)'} in 42.9 ms; _project_root_probe -> ok:false -> integrity watch disabled"
+    },
+    {
+      "id": "PROJ-03",
+      "domain": "PROJ",
+      "title": "100,000-file monorepo scaling",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_runner/work_packet.py:522-559; packages/plugin/_hooks/pre_tool.py:1861-1917",
+      "finding": "Both hot paths are bounded: the workspace indexer stops at 12 entries and depth 2, and the pre-tool digest probe costs one git status plus one stat per changed path.",
+      "metric": "probe probe_proj_03b.py on 50,028 files: indexer 5.4 ms / 81.6 KB peak / 12 entries (worst case 6.5 ms); _project_root_probe 62.6 ms clean and 57.4 ms with 12 dirty files (rev-parse 19.5 ms, status 38.5 ms)"
+    },
+    {
+      "id": "PROJ-04",
+      "domain": "PROJ",
+      "title": "Unicode, spaces and RTL paths",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_runner/worktrees_git.py:428-431; packages/plugin/_guard/shell_lex.py:1192-1216; packages/plugin/_bus/claims.py:828-869",
+      "finding": "Arabic text, spaces and parentheses pass through worktree provisioning, shell lexing and claim normalisation without mangling.",
+      "metric": "probe probe_proj_git.py on '.../مشروع جديد/src (v2)': worktree created in 155.1 ms, cd extraction exact, claim_normalize_path -> 'file.py', glob overlap true, mutating rm detected"
+    },
+    {
+      "id": "PROJ-05",
+      "domain": "PROJ",
+      "title": "Pure knowledge / non-code tasks",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/work_packet.py:562-594; packages/plugin/_oracles/glue.py:139-184; packages/plugin/_hooks/post_tool.py:902-931",
+      "finding": "The packet is software-shaped for every domain, advertising a pytest preflight check and terminal-shaped evidence even in a research folder, and the evidence gate accepts only exit-0 commands or a code oracle.",
+      "metric": "probe probe_topo.py packet body contains 'Available checks (200 ms preflight): - python -m pytest -q' for a non-Python goal; 0 non-command evidence paths"
+    },
+    {
+      "id": "PROJ-06",
+      "domain": "PROJ",
+      "title": "DomainPack reality check",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/domain_packs.py:22,37,52,67,82,97,112,127,142,157,172,243; packages/plugin/_runner/work_packet.py:832-836",
+      "finding": "The 11 built-in packs change workstream taxonomy labels and playbook selection but their verification_oracles blocks are dead data with zero readers.",
+      "metric": "11 verification_oracles definitions, 0 consumers outside domain_packs.py; 2 live pack effects (workstream taxonomy, playbook rule selection)"
+    },
+    {
+      "id": "PROJ-07",
+      "domain": "PROJ",
+      "title": "Dirty working tree at launch",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/worktrees_git.py:423-426; packages/plugin/_runner/worktrees_handback.py:452-509",
+      "finding": "A pre-dirty repo is handled conservatively, with lanes branching from committed HEAD and a close that would overlap uncommitted bytes refusing to merge and raising needs_you, but the coder never sees those uncommitted edits.",
+      "metric": "1 base point (rev-parse HEAD, 0 stash or work-tree copy); 0 dirty-set reads at provision time; escalation deduped per scope+branch"
+    },
+    {
+      "id": "PROJ-08",
+      "domain": "PROJ",
+      "title": "Binary assets, large files and .ipynb notebooks",
+      "classification": "SILENT_BUG",
+      "severity": "P1",
+      "file_line": "packages/plugin/_runner/worktrees_git.py:540-638,116-136; packages/plugin/_tools/submit.py:1227-1242",
+      "finding": "Nothing filters binary, large or notebook content at submit, git add/status share an uncaught 20 s timeout, and any commit failure or timeout is swallowed by the caller while the tool still returns ok.",
+      "metric": "0 size/BLOB guards; 1 uncaught timeout class (git add, git status) vs 1 caught (commit); 1 swallowing caller at submit.py:1241 returning _ok"
+    },
+    {
+      "id": "PROJ-09",
+      "domain": "PROJ",
+      "title": "Submodules, nested repos and workspaces",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/worktrees_git.py:417-421,871-914; packages/plugin/_runner/shadow_git.py:218; packages/plugin/_bus/claims.py:828-869",
+      "finding": "A non-git umbrella containing nested repositories gets claims-only isolation and a working shadow repo, but each nested repo's own history, branches and integration are invisible to the swarm.",
+      "metric": "probe probe_proj_nested.py: provision -> shared_claims ('not a git repository'); ensure_shadow_repo ok in 670.1 ms with a head; real submodules are handled by _ensure_submodules, independent nested repos are not"
+    },
+    {
+      "id": "PROJ-10",
+      "domain": "PROJ",
+      "title": "Environment hydration across ecosystems",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/worktrees_git.py:486-513,85-96",
+      "finding": "Hydration is hardcoded to node_modules and .venv plus an opt-in .worktreeinclude that refuses secret-shaped paths, so Rust, Go, Java, PHP and Ruby dependencies and .env files are absent from a fresh worktree.",
+      "metric": "2 auto-hydrated ecosystems (Node, Python venv); 0 for target/, vendor/, .gradle/, cargo/m2 caches; .env.local matches the secret filter so listing it in .worktreeinclude is a no-op"
+    },
+    {
+      "id": "MOD-01",
+      "domain": "MOD",
+      "title": "Heterogeneous role-to-model routing",
+      "classification": "SOLID",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/spawn.py:440-493; packages/plugin/_runner/hermes_bridge.py:125-170,873-921",
+      "finding": "Per-role model, provider, reasoning effort and service tier resolve through config tiers plus explicit overrides and are passed into the child build with a signature filter that survives host renames.",
+      "metric": "3 resolution layers (arg, swarm_model_tiers, model_tier_<name>), 4 routed fields, 1 signature filter, model/provider persisted on the roster"
+    },
+    {
+      "id": "MOD-02",
+      "domain": "MOD",
+      "title": "Weak / local model tool-call failure modes",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_tools/common.py:618-696,1119-1131",
+      "finding": "Argument normalisation recovers JSON-shaped mistakes well but mishandles Python-repr lists, list-of-objects and advisory values, silently accepting garbage paths and silently coercing malformed integers to zero.",
+      "metric": "probe probe_mod.py: 5 of 8 weak-model shapes mishandled, 3 of them silently; \"['a/b.py','c/d.py']\" -> [\"['a/b.py'\", \"'c/d.py']\"], _int('3.7',0) -> 0, _parse_bool('maybe') raises"
+    },
+    {
+      "id": "MOD-03",
+      "domain": "MOD",
+      "title": "32k context local model survival",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_policies/capability.py:777-783; packages/plugin/_runner/spawn.py:787-792; packages/plugin/_runner/hermes_bridge.py:631-638,834-859",
+      "finding": "No overflow before Turn 1: a compiled packet is about 1 KB and the full hive schema set is about 5.2k tokens, 17 percent of a 32k window, with the packet budget derived from the target model's window.",
+      "metric": "probe probe_topo.py: ALL_SCHEMAS 18,229 chars ~ 5,208 tokens, packet 1,007 chars ~ 288 tokens, total 5,496 tokens = 17.2 percent of 32,000; 32k budget = 44,800 chars"
+    },
+    {
+      "id": "MOD-04",
+      "domain": "MOD",
+      "title": "Reasoning-token accounting and timeouts",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file_line": "packages/plugin/_watchdog/state.py:38-39,47; packages/plugin/_watchdog/discovery.py:156-162; packages/plugin/_runner/stream_callbacks.py:321; packages/plugin/_hub/live_stream.py:812",
+      "finding": "Nothing measures reasoning content: liveness during a think comes from stream updated_ts with a 120 s budget that only long-running tools extend, so a provider that buffers reasoning and emits no deltas for 120 s is treated as stalled.",
+      "metric": "120 s default vs a 60-180 s reasoning range (up to 60 s past the default), 300 s for 3 named tools, 0 readers of thinking_since_ts in the watchdog"
+    },
+    {
+      "id": "MOD-05",
+      "domain": "MOD",
+      "title": "Provider error taxonomy",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/hermes_bridge.py:270-337; packages/plugin/_runner/child_turn.py:900-953",
+      "finding": "Auth, payment, quota, unavailable and unreachable errors are classified as outages that never burn step.attempt (quota first tries a model fallback), but a context-window-exceeded error has no class and falls into the generic park-and-escalate path.",
+      "metric": "5 outage classes with burns_attempt=false, 0 for ContextWindowExceeded, 1 generic next_state=error fall-through at child_turn.py:949-953"
+    },
+    {
+      "id": "MOD-06",
+      "domain": "MOD",
+      "title": "Zero-price / custom endpoint cost caps",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file_line": "packages/plugin/_policies/config.py:55; packages/plugin/_hooks/config.py:299; commands.py:1540-1542; packages/plugin/_board/steps_overview.py:124-134",
+      "finding": "With max_cost_usd_default defaulting to 0.0 and 0.0 meaning unlimited, a zero-price custom endpoint has no cost ceiling at all and no other runaway brake tied to spend.",
+      "metric": "1 cost ceiling, opt-in, default 0.0=unlimited; 3 enforcement sites all gated on max_cost > 0; 0 token or turn ceiling tied to price"
+    },
+    {
+      "id": "MOD-07",
+      "domain": "MOD",
+      "title": "Same-model-family blindness",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_runner/spawn.py:448-491; packages/plugin/_bus/verification.py:226-234",
+      "finding": "Author and judge model family are recorded and an alternate-family judge is auto-selected from the configured tiers, with the residual same-family case surfaced as a warning.",
+      "metric": "2 hooks (auto-reroute, warn) and 1 persisted column (steps.author_model_family); routing is a no-op only for a single-family candidate pool"
+    },
+    {
+      "id": "MOD-08",
+      "domain": "MOD",
+      "title": "Parallel rate-limit thundering herd",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file_line": "packages/plugin/_runner/runtime_kv.py:250-321; packages/plugin/_runner/child_turn.py:624-630",
+      "finding": "A single shared AIMD bucket with a lock and a persisted cooldown halves the leaf cap on each 429 and makes every lane sleep against the same cooldown, so parallel lanes do not retry on synchronized timers.",
+      "metric": "1 bucket, 1 lock, 1 persisted runtime_kv key, 3 call sites, floor 1; caveat: the bucket is global rather than per provider key"
+    },
+    {
+      "id": "MOD-09",
+      "domain": "MOD",
+      "title": "Mid-session model switch",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file_line": "packages/plugin/_runner/child_turn.py:559-567,714,809-826,900-936",
+      "finding": "A /model switch never reaches a warm teammate because the built child is reused, and the one mid-life switch that does happen (quota fallback) rewrites model and provider then re-wakes the same child session, replaying provider-specific history across providers.",
+      "metric": "2 model-switch entry points, 1 of which reuses a session across providers; 0 history-normalisation steps"
+    },
+    {
+      "id": "MOD-10",
+      "domain": "MOD",
+      "title": "Structured verdict parsing reliability",
+      "classification": "SILENT_BUG",
+      "severity": "P1",
+      "file_line": "packages/plugin/_tools/submit.py:153-201,604,947-958",
+      "finding": "A step that declares required_fields containing verdict_data or structured_output can never be submitted, because validation flattens those containers into the merged dict so the required key itself never exists, while the refusal text recommends exactly those names.",
+      "metric": "probe probe_mod.py: with required_fields [summary, checks, verdict_data], a submission carrying checks and verdict_data:{score:9} still returns [\"missing required field 'verdict_data'\"]; 0 declared fields -> 0 errors"
+    }
+  ]
+}
