@@ -5,8 +5,10 @@ reader can tell a refactor from a semantic break.
 
 ## [26.0.0] — Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and the SwarmBench suite
 
-**Release date:** 2026-12-13. **Status:** implemented and CI-green at `6172e02`; **not tagged and not
-published** — `v25.0.0` remains the only tag.
+**Release date:** 2026-12-13. **Status:** released as the annotated tag
+[`v26.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0) on the release commit; that tagged
+tree is CI-green on all five jobs, SwarmBench is `15/15` and no production gap is open. **No GitHub
+Release and no marketplace listing** — the tag is the artifact.
 
 Release lockstep for the `v25.1-invisible-plumbing` branch. The version is `26.0.0` in
 `plugin.yaml`, `packages/desktop/.hermes-package.json`, both bundled skill frontmatters, the
@@ -18,7 +20,24 @@ plugin-only; `hermes-agent` core is untouched and no core patch is required.
 - **Autonomic failure reshaping (`_bus/steps_dag.py`, `_runner/outer_loop.py`):** attempt 1 failures on `timeout`/`context_length_exceeded`/`loop_entropy` split into file-scoped sub-steps instead of a blind retry; merge conflicts auto-create a seeded `@refinery` step with a chained independent `@verifier` before close; a bounded headless Primary turn answers level-3 questions from prior context, and only genuine ambiguity mints `needs_you`.
 - **Reversibility and partial harvest (`_tools/scope_lifecycle.py`, `commands.py`, `playbooks.py`):** every close emits a `completion_receipt`; `hive_scope(action='undo')` / `/swarm undo` reverts `project_root` to `git_base_sha` while preserving `swarm/<scope>/integrate`; `harvest_partial` lands only verified workstreams; `/swarm export` writes a secret-redacted single-file proof capsule, and verified toolchain facts feed `playbooks.db`.
 - **SwarmBench (`packages/plugin/tests/swarmbench/`, `docs/SWARMBENCH.md`):** ten scripted end-to-end scenarios over a loopback-only deterministic mock model, plus five suite checks — `15/15` green — asserting the four programme metrics per row with no network, API key or real subagent.
-- **Verification:** CI run `49063519352` at `6172e02` green on all five jobs (Windows 1330/21, macOS 1325/26, Linux 1324/27); SwarmBench `15/15`; no open production gaps. The desktop bundle rebuild reports `v26.0.0`, 25 modules, `node --check OK`. The version lockstep itself changes no runtime behaviour.
+- **Verification:** the tagged tree is green on all five CI jobs (Windows, macOS, Linux, host-doctor, docs); SwarmBench `15/15`; no open production gaps. The desktop bundle rebuild reports `v26.0.0`, 25 modules, `node --check OK`. The version lockstep itself changes no runtime behaviour. Per-run suite counts and run ids live in `docs/SUPPORT-MATRIX.md`.
+
+### [25.2] — Lifecycle resilience: cross-session catalog, close capsules, privacy retention and host resilience (rolled into 26.0.0; no separate tag)
+
+Untagged wave cut from `v25.1-invisible-plumbing` and shipped inside `v26.0.0`.
+
+- **Cross-session catalog and archive (`_bus/lineage.py`, `_bus/archive.py`, `dashboard/routes_read.py`):** closed swarms are readable from a fresh session — cost, verdicts and summary capsules survive the parent session's deletion — and a same-repo second session collides with the open one through `workspace_locks` and a typed choice instead of a silent second landing.
+- **Close capsules, retention and privacy (`_tools/scope_lifecycle.py`, `_watchdog/retention.py`, `_bus/dual_store.py`):** every close emits a completion capsule, dual-database lifecycle sync keeps the host session store and the bus from drifting apart, and a privacy tombstone plus retention sweep purges a deleted session's swarm partition and blobs completely.
+- **Host resilience (`_runner/outer_loop.py`, `_hooks/pre_llm_call.py`, `_bus/capacity.py`):** a provider `429`/`ConnectionRefused`, a laptop sleep gap or an unrecognised MCP tool degrades into a resumable wait rather than burned attempts or false stall kills; non-git folders run on a shadow git.
+
+### [25.1] — Invisible plumbing: path virtualization, claim waits, auto-oracles and human co-editing (rolled into 26.0.0; no separate tag)
+
+Untagged wave cut from `v25.1-invisible-plumbing` and shipped inside `v26.0.0`.
+
+- **Path virtualization (`_guard/paths.py`, `_runner/worktree.py`):** agents address files through a stable virtual root, so a worktree path guess is transparently rewritten instead of burning the turn on a failed write.
+- **Claim waits and implicit human claims (`_bus/claims.py`, `_hooks/pre_tool.py`):** a blocked claim waits on an event instead of polling, and files a human edits mid-run are classified `human:external` and merged around rather than escaping the latch.
+- **Auto-oracles and in-submit verification (`_runner/oracles.py`, `_tools/submit.py`):** built-in HTML/JS and doc oracles run inside `hive_submit`, so a worker gets its verification result in the same turn it submits.
+- **Human co-editing (`packages/desktop/src/*`, `_hub/live_stream.py`):** mid-run human edits and dropped files appear live on the board without tripping a conflict.
 
 ## [25.0.0] — Production-readiness gate: plugin-only Primary, facade splits, hardened OS/Git/security surfaces & the 101-question audit
 
