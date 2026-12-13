@@ -1,7 +1,7 @@
 # v27 discovery — universal harness, topology and simplification
 
-> **Status: planned, not started.** Discovery begins only after **both** `v25.0.0` and `v26.0`
-> are closed and tagged. This directory is read-only discovery: it changes no runtime code.
+> **Status: discovery complete.** The three reports, the merged scorecard and the executive summary below
+> are the v27 evidence base. This directory is read-only discovery: it changes no runtime code.
 
 The v25 audit answered *"does it crash, leak, or lie?"*. v27 discovery answers a different
 question: *"why is this not yet an effortless, universal harness for any tool, topology, project,
@@ -17,6 +17,12 @@ model, and user?"*
 
 | File | Contents |
 |---|---|
+| [`00-executive-summary.md`](00-executive-summary.md) | Consultant-facing synthesis: P0/P1 first, domain table, method and limits |
+| [`summary-scorecard.json`](summary-scorecard.json) | Merged 120-row scorecard: classification, severity, finding, `file:line`, metric, totals, merge defects |
+| [`01-universal-harness-topologies-and-tools.md`](01-universal-harness-topologies-and-tools.md) | TOOL, TOPO, PROJ, MOD |
+| [`02-context-prompts-verification-and-friction.md`](02-context-prompts-verification-and-friction.md) | CTX, FRIC, VER, UX |
+| [`03-silent-bugs-lifecycle-observability-and-simplification.md`](03-silent-bugs-lifecycle-observability-and-simplification.md) | SILENT, LIFE2, OBS, SIMP |
+| [`scorecard-01.json`](scorecard-01.json) · [`scorecard-02.json`](scorecard-02.json) · [`scorecard-03.json`](scorecard-03.json) | Per-report machine-readable rows (40 each) |
 | [`QUESTION-BANK.md`](QUESTION-BANK.md) | The full 120-question bank: 12 domains × 10 questions, with the required classification, evidence and severity rules |
 | [`README.md`](README.md) | This index, entry/exit gates and deliverables |
 
@@ -39,14 +45,15 @@ model, and user?"*
 
 ## Deliverables
 
-Three reports plus one scorecard, written under this directory and ready for the external
-Principal Architect:
+Three reports, one merged 120-row scorecard and one executive summary, written under this directory and
+ready for the external Principal Architect:
 
 1. `01-universal-harness-topologies-and-tools.md` — TOOL, TOPO, PROJ, MOD
 2. `02-context-prompts-verification-and-friction.md` — CTX, FRIC, VER, UX
 3. `03-silent-bugs-lifecycle-observability-and-simplification.md` — SILENT, LIFE2, OBS, SIMP
 4. `summary-scorecard.json` — all 120 IDs with classification, severity, `file:line`, one-sentence
-   finding, and the measured metric
+   finding, and the measured metric, plus totals and merge defects
+5. `00-executive-summary.md` — consultant-facing synthesis: P0/P1 first, domain table, method and limits
 
 Every classification is one of:
 
@@ -69,6 +76,6 @@ harness sprint plan. The discovery itself does **not** fix anything; fixes belon
 
 - 120/120 questions answered and classified.
 - Every answer has `file:line` evidence and a measured metric where the question asks for one.
-- The three reports and scorecard exist and are internally consistent.
+- The three reports, the merged scorecard and the executive summary exist and are internally consistent.
 - The frozen SHA and any unmeasured rows are named explicitly.
 - Nothing under `packages/`, `scripts/` or the desktop source was modified.

@@ -1,0 +1,1151 @@
+{
+  "report": "02-context-prompts-verification-and-friction",
+  "audit": "v27 discovery (read-only; no runtime, test, config or git state changed)",
+  "repo": "hermes-swarm-native",
+  "branch": "v25.1-invisible-plumbing",
+  "frozen_sha": "dfa85db",
+  "tag": "v26.0.0",
+  "domains": [
+    "CTX",
+    "FRIC",
+    "VER",
+    "UX"
+  ],
+  "questions_answered": 40,
+  "counts": {
+    "total": 40,
+    "by_classification": {
+      "FRICTION": 15,
+      "HALF_WIRED": 13,
+      "MISSING": 3,
+      "SILENT_BUG": 5,
+      "SOLID": 4
+    },
+    "by_severity": {
+      "P0": 2,
+      "P1": 10,
+      "P2": 21,
+      "P3": 7
+    },
+    "by_domain": {
+      "CTX": 10,
+      "FRIC": 10,
+      "UX": 10,
+      "VER": 10
+    }
+  },
+  "evidence_refs_verified": 93,
+  "unmeasured": [
+    "FRIC-01: hive_scope(open), worktree provisioning and hive_spawn-to-first-token wall-clock require a live scope; only the import and boot-reconcile costs are measured here.",
+    "CTX-02: the host-side re-render of a rebuilt child agent (child_turn.py:821) is not observable read-only; the plugin-side prefix is what is proven stable.",
+    "FRIC-08: timings are from a throwaway repository under the scratch dir, not from this repo, and only on Windows.",
+    "CTX-04/CTX-05/CTX-08: packet sizes and inbox leakage come from read-only packet compiles against a scratch coordination store, not from a live model run."
+  ],
+  "entries": [
+    {
+      "id": "CTX-01",
+      "domain": "CTX",
+      "title": "True cold-session token footprint",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/__init__.py",
+      "line": 206,
+      "refs": [
+        "packages/plugin/__init__.py:206",
+        "packages/plugin/__init__.py:197",
+        "packages/plugin/_hooks/pre_llm.py:933"
+      ],
+      "finding": "Every Hermes chat, including one that never mentions the swarm, carries all nine hive_* tool schemas, because register() forces defer=\"never\" on every public tool at plugin load while the swarm prompt section is correctly empty for that same session.",
+      "metric": "9 tools registered; 16,838 chars compact JSON / 18,211 chars with default separators = ~4,209-4,553 tokens per request; system-prompt section for a cold non-swarm session = 0 chars; 18 hooks + 6 commands also registered unconditionally.",
+      "probe": "HERMES_HOME=<scratch> python3 (stub ctx -> plugin.register(ctx)): 'tools 9 chars 18211 tokens~ 4552 defers {never}'; _system_prompt_section({'platform':'desktop','session_id':'cold_nonswarm_xyz'}) -> ''",
+      "evidence": [
+        {
+          "ref": "packages/plugin/__init__.py:206",
+          "quote": "reg_kw[\"defer\"] = \"never\""
+        },
+        {
+          "ref": "packages/plugin/__init__.py:197",
+          "quote": "if name not in _rs.PUBLIC_HIVE_TOOL_NAMES or name in seen_tools:"
+        },
+        {
+          "ref": "packages/plugin/_hooks/pre_llm.py:933",
+          "quote": "return _ROOT_PROMPT_PREFIX if sticky else \"\""
+        }
+      ]
+    },
+    {
+      "id": "CTX-02",
+      "domain": "CTX",
+      "title": "KV-cache prefix stability on turn 2+",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file": "packages/plugin/_runner/wake_steer.py",
+      "line": 582,
+      "refs": [
+        "packages/plugin/_runner/wake_steer.py:582",
+        "packages/plugin/_runner/wake_steer.py:587",
+        "packages/plugin/_hooks/pre_llm.py:933"
+      ],
+      "finding": "Turn 2+ appends exactly one wake message and never rewrites the earlier array or the memoised prompt prefix, and none of the seven role packets contains a timestamp, date or counter, so the plugin does not invalidate the KV prefix itself.",
+      "metric": "0 timestamp/date/'ago' matches across 7 rendered packets (coordinator 3,805 / critic 1,720 / verifier 1,682 / security 1,522 / breaker 1,518 / coder 1,196 / planner 1,097 chars); two consecutive coordinator compiles byte-identical; warm wake adds a <=1,200-char clip.",
+      "probe": "python3 ctx9.py -> 'double_compile_identical: True len 1522'; grep of rendered packets for r'\\d{4}-\\d{2}-\\d{2}|UTC|ago' -> 0",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:582",
+          "quote": "lines.append(f\"Task #{step_id} (@{lane_lbl}): {_clip(obj_txt, 1200)}\")"
+        },
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:587",
+          "quote": "lines.append(compile_work_packet(c, m_scope_id, st_obj))"
+        },
+        {
+          "ref": "packages/plugin/_hooks/pre_llm.py:933",
+          "quote": "return _ROOT_PROMPT_PREFIX if sticky else \"\""
+        }
+      ]
+    },
+    {
+      "id": "CTX-03",
+      "domain": "CTX",
+      "title": "Post-compaction amnesia",
+      "classification": "FRICTION",
+      "severity": "P1",
+      "file": "packages/plugin/_hooks/pre_llm.py",
+      "line": 774,
+      "refs": [
+        "packages/plugin/_hooks/pre_llm.py:774",
+        "packages/plugin/_hooks/pre_llm.py:793",
+        "packages/plugin/_runner/wake_steer.py:587"
+      ],
+      "finding": "After compaction a lane is re-armed with a digest of swarm state, goal, plan, task names and claims only, so worktree_path, allowed_paths, acceptance and step_id disappear from the prompt while the warm-wake path never re-emits the packet that carried them.",
+      "metric": "Post-compaction digest = 4 sections (goal <=640 chars, plan <=880, <=24 task names, <=20 claims); 0 occurrences of worktree_path / allowed_paths / acceptance / constraints in pre_llm.py:671-800; warm-wake re-injection = <=1,200-char objective clip.",
+      "probe": "grep -nE 'worktree|allowed_paths|acceptance' packages/plugin/_hooks/pre_llm.py restricted to lines 671-800 -> only scope_id hits; no worktree/allowed_paths/acceptance",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_hooks/pre_llm.py:774",
+          "quote": "\"WHERE scope_id=? AND status IN ('active','waiting','pending') ORDER BY step_id ASC LIMIT 24\","
+        },
+        {
+          "ref": "packages/plugin/_hooks/pre_llm.py:793",
+          "quote": "parts.append(f\"claims: {c_txt}\")"
+        },
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:587",
+          "quote": "lines.append(compile_work_packet(c, m_scope_id, st_obj))"
+        }
+      ]
+    },
+    {
+      "id": "CTX-04",
+      "domain": "CTX",
+      "title": "Prompt contradictions and instruction overload",
+      "classification": "FRICTION",
+      "severity": "P1",
+      "file": "packages/plugin/_runner/work_packet.py",
+      "line": 687,
+      "refs": [
+        "packages/plugin/_runner/work_packet.py:687",
+        "packages/plugin/_runner/work_packet.py:688",
+        "packages/plugin/_runner/work_packet.py:709"
+      ],
+      "finding": "The coordinator packet tells the model to start a wave in ONE hive_spawn(workers=[...]) call and, on the very next line, to run one hive_spawn per tool call and avoid batching - the same self-contradiction appears twice - while two competing QA taxonomies are stated as policy in the same packet.",
+      "metric": "@coordinator packet 3,805 chars (~951 tokens) vs @coder 1,196 (~299); 1 self-contradictory bullet duplicated at 709-710; 2 conflicting QA policies; the patch-not-write rule appears 3x.",
+      "probe": "python3 mkpkt.py -> '== coordinator: chars=3805 tokens~951'; rendered text contains both 'ONE hive_spawn(workers=[...])' and 'one hive_spawn per tool call' on adjacent lines",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:687",
+          "quote": "\"- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call \""
+        },
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:688",
+          "quote": "\"(one hive_spawn per tool call; avoid batching multiple entries inside a single tool_call).\\n\""
+        },
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:709",
+          "quote": "\"`architect` or `planner`) and start the whole first wave in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call \""
+        }
+      ]
+    },
+    {
+      "id": "CTX-05",
+      "domain": "CTX",
+      "title": "Board noise and inbox pollution (dropped steer)",
+      "classification": "SILENT_BUG",
+      "severity": "P0",
+      "file": "packages/plugin/_runner/wake_steer.py",
+      "line": 596,
+      "refs": [
+        "packages/plugin/_runner/wake_steer.py:596",
+        "packages/plugin/_runner/wake_steer.py:557",
+        "packages/plugin/_runner/wake_steer.py:644"
+      ],
+      "finding": "The wake renders only the newest 20 unread messages but advances the wake watermark past every unread id and marks every unread steer delivered, so a steer older than the newest 20 posts is neither shown to the model nor ever re-delivered.",
+      "metric": "27 unread (1 steer at id 1 + 26 info posts) -> 20 rendered, steer_in_wake_slice=False, 36,356 chars (~9,089 tokens) of bodies injected in one turn; hard ceiling 40,000 chars (20 x 2,000) regardless of message kind.",
+      "probe": "python3 ctx5.py -> 'unread_total 27 first_kind steer first_id 1' / 'injected_slice_len 20 ids_slice [8..27]' / 'steer_in_wake_slice False' / 'injected_body_chars ~36356'",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:596",
+          "quote": "for m in unread[-20:]:"
+        },
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:557",
+          "quote": "injected_steer_ids = ["
+        },
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:644",
+          "quote": "if max_injected_seq > 0 or injected_steer_ids:"
+        }
+      ]
+    },
+    {
+      "id": "CTX-06",
+      "domain": "CTX",
+      "title": "hive_memory fact injection: no ranking, silent drop",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/_runner/work_packet.py",
+      "line": 423,
+      "refs": [
+        "packages/plugin/_runner/work_packet.py:423",
+        "packages/plugin/_runner/work_packet.py:426",
+        "packages/plugin/_runner/work_packet.py:813"
+      ],
+      "finding": "The packet's 'Active hive_memory facts' block is not relevance-ranked at all - it takes the 12 newest rows by id descending with no facts_fts match - and a broad 'except Exception: return []' silently drops the whole section; the FTS5 injection crash the brief anticipated is not reachable because hive_memory regex-extracts and quotes its terms.",
+      "metric": "0 FTS5 match calls in the packet path (2 in the repo, both in fact_search); 12 facts x <=140 chars/field => <=~1,800 chars per packet regardless of relevance; 7/7 hostile FTS5 queries ok=True, 0 exceptions raised.",
+      "probe": "python3 ftscall.py -> \"'api-port' ok=True count=1 used_fts5=True\"; \"'-' ok=True count=1\"; \"'8080 OR 1=1' ok=True count=1\"; no OperationalError lines",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:423",
+          "quote": "\"WHERE scope_id = ? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT ?\","
+        },
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:426",
+          "quote": "except Exception:"
+        },
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:813",
+          "quote": "lines.append(\"Active hive_memory facts:\\n\" + \"\\n\".join(fact_lines))"
+        }
+      ]
+    },
+    {
+      "id": "CTX-07",
+      "domain": "CTX",
+      "title": "playbooks.db Reflexion loop is unreachable",
+      "classification": "HALF_WIRED",
+      "severity": "P1",
+      "file": "packages/plugin/playbooks.py",
+      "line": 193,
+      "refs": [
+        "packages/plugin/playbooks.py:193",
+        "packages/plugin/_runner/work_packet.py:814",
+        "packages/plugin/_tools/scope_lifecycle.py:913"
+      ],
+      "finding": "The Reflexion loop cannot close: rules are only ever inserted as 'quarantined', promote_eligible_rules() has zero production callers, record_rule_outcome() is likewise never called, and injection is additionally gated behind playbooks_opt_in (default false), so no learned rule can reach a packet.",
+      "metric": "Production call sites: record_candidate_rule=1, select_active_rules=1, playbook_stats=1, promote_eligible_rules=0, record_rule_outcome=0; promotion is also blocked by playbooks_opt_in default False.",
+      "probe": "grep -rn promote_eligible_rules packages/plugin --include=*.py | grep -v pycache -> playbooks.py:193 (def) and tests/ only",
+      "evidence": [
+        {
+          "ref": "packages/plugin/playbooks.py:193",
+          "quote": "def promote_eligible_rules("
+        },
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:814",
+          "quote": "if not is_blinded and _runtime_cfg_flag(None, \"playbooks_opt_in\", False) and _playbooks is not None:"
+        },
+        {
+          "ref": "packages/plugin/_tools/scope_lifecycle.py:913",
+          "quote": "record_candidate_rule"
+        }
+      ]
+    },
+    {
+      "id": "CTX-08",
+      "domain": "CTX",
+      "title": "Blinded judge leakage",
+      "classification": "HALF_WIRED",
+      "severity": "P1",
+      "file": "packages/plugin/_runner/work_packet.py",
+      "line": 813,
+      "refs": [
+        "packages/plugin/_runner/work_packet.py:813",
+        "packages/plugin/_runner/work_packet.py:814"
+      ],
+      "finding": "Blinding strips the objective prose, the context_pack notes and the workspace tree, but 'Active hive_memory facts' and the whole message board stay unfiltered, so a blinded breaker/critic/security judge still reads the author's recorded rationale.",
+      "metric": "Breaker packet 1,502 chars: contains the author's decision fact (True) while the author's context_pack note is filtered (False); hive_inbox returned the author's rationale verbatim (1/1 messages); 'blinded' appears 10x, all in work_packet.py, 0x in any message/inbox/memory reader.",
+      "probe": "python3 ctx8.py -> 'breaker_pkt_has_author_rationale_fact: True' / 'breaker_sees_shared_notes: False' / 'blinded_inbox_sees_author_rationale: True'",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:813",
+          "quote": "lines.append(\"Active hive_memory facts:\\n\" + \"\\n\".join(fact_lines))"
+        },
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:814",
+          "quote": "if not is_blinded and _runtime_cfg_flag(None, \"playbooks_opt_in\", False) and _playbooks is not None:"
+        }
+      ]
+    },
+    {
+      "id": "CTX-09",
+      "domain": "CTX",
+      "title": "Artifact and diff handoff efficiency",
+      "classification": "MISSING",
+      "severity": "P1",
+      "file": "packages/plugin/_runner/work_packet.py",
+      "line": 790,
+      "refs": [
+        "packages/plugin/_runner/work_packet.py:790",
+        "packages/plugin/_runner/shadow_git.py:350"
+      ],
+      "finding": "No diff is ever handed to @verifier: the packet emits only a relative 'Review scope (read-only)' path list, and the only unified-diff generator in the tree (shadow_git.diff, 60,000-char cap) has zero callers, so a 400-line change must be re-read file by file.",
+      "metric": "Verifier packet 1,522 chars: 0 '@@' hunks, 0 occurrences of 'diff', 1 'Review scope' line, no changed-line map; shadow_git.diff callers = 0 in runtime code.",
+      "probe": "python3 ctx9.py -> 'verifier_pkt_unified_diff_hunks: 0 | mentions diff: 0'; grep -rn 'diff_stat(|\\.diff(' packages/plugin --include=*.py | grep -v shadow_git.py -> no runtime hits",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:790",
+          "quote": "lines.append(f\"Review scope (read-only): {', '.join(str(p) for p in review_paths[:16])}\")"
+        },
+        {
+          "ref": "packages/plugin/_runner/shadow_git.py:350",
+          "quote": "def diff(git_dir: str, work_tree: str, *, max_chars: int = 60_000) -> dict[str, Any]:"
+        }
+      ]
+    },
+    {
+      "id": "CTX-10",
+      "domain": "CTX",
+      "title": "Schema token diet",
+      "classification": "FRICTION",
+      "severity": "P3",
+      "file": "packages/plugin/schemas.py",
+      "line": 457,
+      "refs": [
+        "packages/plugin/schemas.py:457",
+        "packages/plugin/schemas.py:298"
+      ],
+      "finding": "The nine hive_* schemas measure 16,838 chars compact (18,211 default-serialized, ~4,209-4,553 tokens) - 18-28% above the 3,570-token figure in the brief - and hive_scope alone is 3,953 chars across 42 properties whose action enum carries 26 values.",
+      "metric": "TOTAL 16,838 chars compact = ~4,209 tokens (18,211 = ~4,553 with default separators), +18% to +28% vs the claimed 3,570; hive_scope 42 properties, action enum 26 values; largest schema is 4.7x the smallest (hive_memory 986 chars).",
+      "probe": "python3 -c \"import schemas as s,json; ...\" -> hive_scope 3953 props=42 / hive_spawn 2432 props=19 / ... / TOTAL 16838 ~tok 4209",
+      "evidence": [
+        {
+          "ref": "packages/plugin/schemas.py:457",
+          "quote": "ALL_SCHEMAS = (*LEAF_SCHEMAS, *COLLAB_SCHEMAS, *MANAGE_SCHEMAS)"
+        },
+        {
+          "ref": "packages/plugin/schemas.py:298",
+          "quote": "\"name\": \"hive_scope\","
+        }
+      ]
+    },
+    {
+      "id": "FRIC-01",
+      "domain": "FRIC",
+      "title": "Cold-start latency breakdown",
+      "classification": "FRICTION",
+      "severity": "P3",
+      "file": "packages/plugin/__init__.py",
+      "line": 138,
+      "refs": [
+        "packages/plugin/__init__.py:138",
+        "packages/plugin/_hooks/db_queries.py:699"
+      ],
+      "finding": "Cold start is one unavoidable ~128-141 ms import spike - touching any single _hooks module or _guard.shell_lex drags in the whole guard/tool/bus/hub stack - plus a synchronous boot reconcile scan inside register(), after which hooks cost ~2 ms.",
+      "metric": "import plugin 128.1 ms; import hooks 131.0 ms; import _hooks.pre_tool 136.5 ms; _guard.shell_lex 125.4 ms (cumulative 141.2 ms); warm _on_pre_llm_call 1.7-2.2 ms; 9 tools + 18 hooks + 6 commands + 2 skills registered per process.",
+      "probe": "python3 -c \"sys.path.insert(0,'packages'); t0=perf_counter(); import plugin\" -> 128.1 ms; probe_cold.py -> 'pre_llm call 2.2 ms'",
+      "evidence": [
+        {
+          "ref": "packages/plugin/__init__.py:138",
+          "quote": "reconciled_n = _rs._reconcile_on_boot()"
+        },
+        {
+          "ref": "packages/plugin/_hooks/db_queries.py:699",
+          "quote": "def _reconcile_on_boot() -> int:"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-02",
+      "domain": "FRIC",
+      "title": "Refusal message actionability",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_hooks/post_tool.py",
+      "line": 30,
+      "refs": [
+        "packages/plugin/_hooks/post_tool.py:30",
+        "packages/plugin/_tools/common.py:135"
+      ],
+      "finding": "Only 50 of 269 _fail() calls (18.6%) pass a next= remediation, and only 23 of the 49 long [swarm] block strings name a concrete tool or command, so most refusals leave the model to guess the valid next call.",
+      "metric": "269 _fail() calls, 50 with next= (18.6%); 94 '[swarm]' literals, 49 user-facing (>60 chars), 23 name a tool/command, 26 name none.",
+      "probe": "python3 AST scan over packages/plugin (tests excluded): '_fail calls: 269 with next=: 50 18.6%' / '[swarm] string literals: 94' / '>60 chars: 49' / 'naming a concrete tool/command: 23'",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_hooks/post_tool.py:30",
+          "quote": "_NON_EVIDENCE_SHELL_VERBS = frozenset("
+        },
+        {
+          "ref": "packages/plugin/_tools/common.py:135",
+          "quote": "def _read_qa_gate_mode(ctx: Any = None) -> str:"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-03",
+      "domain": "FRIC",
+      "title": "Loop-entropy false positive on legitimate reruns",
+      "classification": "SILENT_BUG",
+      "severity": "P2",
+      "file": "packages/plugin/_hooks/telemetry_budget.py",
+      "line": 173,
+      "refs": [
+        "packages/plugin/_hooks/telemetry_budget.py:173",
+        "packages/plugin/_hooks/pre_tool.py:3274",
+        "packages/plugin/_hooks/state.py:54"
+      ],
+      "finding": "The breaker keys its failure streak on (session, tool, full-args hash) and a successful patch does not clear that streak, so a coder who runs the same pytest command against four different failures is hard-blocked on the fourth run.",
+      "metric": "Threshold 3 for identical (tool, args); args identity is the full sorted JSON, so re-running the same command after a different patch keeps accruing; the fourth run is blocked; a successful patch clears only its own (patch, args) key.",
+      "probe": "read of telemetry_budget.py:172-188 + pre_tool.py:3266-3290; simulated counter: fail 1,2,3 -> pre-check 3 >= 3 blocks run 4",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_hooks/telemetry_budget.py:173",
+          "quote": "key = (session_id, tool_name, args_hash)"
+        },
+        {
+          "ref": "packages/plugin/_hooks/pre_tool.py:3274",
+          "quote": "if streak >= _rs.CIRCUIT_BREAKER_THRESHOLD:"
+        },
+        {
+          "ref": "packages/plugin/_hooks/state.py:54",
+          "quote": "CIRCUIT_BREAKER_THRESHOLD = 3"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-04",
+      "domain": "FRIC",
+      "title": "pre_verify vs hive_submit double bounce",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/_hooks/post_tool.py",
+      "line": 841,
+      "refs": [
+        "packages/plugin/_hooks/post_tool.py:841",
+        "packages/plugin/_tools/submit.py:980",
+        "packages/plugin/_hooks/post_tool.py:943"
+      ],
+      "finding": "A rejected hive_submit(done) leaves the step active, so at turn end _on_pre_verify injects a second 'continue' demanding the same two things in different words, and the two gates share no flag: submit never touches the per-turn nudge ledger and pre_verify never reads submit's result.",
+      "metric": "2 independent nag sites for the same missing check; 1 shared dedupe ledger consulted by pre_verify only; 0 references to _nudged_turn_check_and_mark outside post_tool.py.",
+      "probe": "grep -rn _nudged_turn_check_and_mark packages/plugin --include=*.py -> post_tool.py:943 plus its definition in _hooks/session_maps.py; submit.py: 0 hits",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_hooks/post_tool.py:841",
+          "quote": "def _on_pre_verify("
+        },
+        {
+          "ref": "packages/plugin/_tools/submit.py:980",
+          "quote": "and not caller_is_coord"
+        },
+        {
+          "ref": "packages/plugin/_hooks/post_tool.py:943",
+          "quote": "if _rs._nudged_turn_check_and_mark(canon_sid, turn_key):"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-05",
+      "domain": "FRIC",
+      "title": "Opt-in classifier false negatives and positives",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_hooks/opt_in.py",
+      "line": 67,
+      "refs": [
+        "packages/plugin/_hooks/opt_in.py:67",
+        "packages/plugin/_hooks/opt_in.py:69"
+      ],
+      "finding": "The opt-in matcher requires a launch verb from a nine-verb list immediately followed by 'swarm', so it misses common agentic phrasings (6 of 12 wanted launches in my probe) while arming on any 'use the swarm-*' brand mention.",
+      "metric": "17 realistic phrasings through _is_explicit_swarm_opt_in_message: 10 correct / 7 wrong = 6 false negatives + 1 false positive (59% accuracy).",
+      "probe": "python3 -c 'from _hooks import opt_in; opt_in._is_explicit_swarm_opt_in_message(t)' -> 'PASS 10 of 17'; WRONG ('spawn a swarm to refactor', True->False), ('use the swarm-js library ...', False->True)",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_hooks/opt_in.py:67",
+          "quote": "_OPT_IN_LAUNCH_RE = re.compile("
+        },
+        {
+          "ref": "packages/plugin/_hooks/opt_in.py:69",
+          "quote": "r\"\\b(?:use|start|launch|run|create|spin\\s+up|open|invoke|activate|trigger|deploy)\\s+\""
+        }
+      ]
+    },
+    {
+      "id": "FRIC-06",
+      "domain": "FRIC",
+      "title": "Vision-Only Primary over-locking",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file": "packages/plugin/_guard/primary_gates.py",
+      "line": 100,
+      "refs": [
+        "packages/plugin/_guard/primary_gates.py:100"
+      ],
+      "finding": "Read-only side questions survive an armed swarm: git log/status, ls, rg, read_file, search_files and non-mutating execute_code are all allowed, and only write tools, browser_* and QA-ish shell verbs are denied.",
+      "metric": "12 probed actions: 9 allowed, 3 blocked (pytest, git commit -am, browser_exec); 0 write tools allowed.",
+      "probe": "python3 -c 'from _guard import primary_gates as pg; pg._is_primary_disallowed_action(tool,args)' -> False for terminal {'command':'git log -3'} and for python3 -c print(2+2); True for pytest / -am / browser_exec",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_guard/primary_gates.py:100",
+          "quote": "def _is_pure_doc_path(raw: str) -> bool:"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-07",
+      "domain": "FRIC",
+      "title": "Coordinator bottleneck serialization",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_runner/wake_steer.py",
+      "line": 834,
+      "refs": [
+        "packages/plugin/_runner/wake_steer.py:834",
+        "packages/plugin/_runner/wake_steer.py:845",
+        "packages/plugin/_tools/submit.py:98"
+      ],
+      "finding": "Five workers finishing within two seconds produce five separate coordinator wakes: the 30 s coalescing window is keyed on (scope, target, sender) and additionally gated on ticket_int <= 0, while every submit allocates a fresh ticket, so no two different senders are ever merged.",
+      "metric": "5 senders -> 5 wakes; coalescing window is 30 s but only for identical (scope, target, sender, step_sig); 0 cross-sender batching paths exist.",
+      "probe": "read of wake_steer.py:833-869 and submit.py:98-115; c_key includes by_session, so 5 workers produce 5 distinct keys",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:834",
+          "quote": "if not bypass_dedup and resolved_target and by_session and ticket_int <= 0 and conn is not None:"
+        },
+        {
+          "ref": "packages/plugin/_runner/wake_steer.py:845",
+          "quote": "c_key = (scope_id, resolved_target, by_session)"
+        },
+        {
+          "ref": "packages/plugin/_tools/submit.py:98",
+          "quote": "alloc_ticket = getattr(_t._driver, \"allocate_wake_ticket\", None)"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-08",
+      "domain": "FRIC",
+      "title": "Worktree provisioning latency",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_runner/spawn.py",
+      "line": 343,
+      "refs": [
+        "packages/plugin/_runner/spawn.py:343",
+        "packages/plugin/_tools/spawn.py:1046"
+      ],
+      "finding": "Worktree provisioning is unpooled and pays Windows process-spawn costs on every lane: a cold worktree add measured 1,218 ms (167-239 ms warm), submodule probing adds 1.2-1.9 s when .gitmodules exists, and dependency hydration is a cheap junction at 23 ms, so the money is in git, not node_modules.",
+      "metric": "worktree add 1,218 ms cold / 239 ms / 167 ms warm; worktree list 21-65 ms; junctions 23 ms (node_modules) and 15 ms (.venv); submodule status 613-959 ms x2 per provision; pooling hits = 0.",
+      "probe": "scratch repo: 'worktree_add_1 rc=0 ms=1218 / _2 ms=239 / _3 ms=167'; 'mklink_J node_modules ms=23'; 'git submodule status min=613 max=959'",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/spawn.py:343",
+          "quote": "wt_res = provision_worker_worktree(wt_proj_sp, bus_root_sp, scope_id, lane_key)"
+        },
+        {
+          "ref": "packages/plugin/_tools/spawn.py:1046",
+          "quote": "cand_wt = _t._driver.provision_worker_worktree(wt_proj, _t._bus_root_for_conn(conn), scope_id, lane_name, **prov_kw)"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-09",
+      "domain": "FRIC",
+      "title": "Stuck waiting/spawning dead-ends",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/_watchdog/sweep.py",
+      "line": 384,
+      "refs": [
+        "packages/plugin/_watchdog/sweep.py:384",
+        "packages/plugin/_watchdog/sweep.py:438",
+        "packages/plugin/_bus/steps.py:561"
+      ],
+      "finding": "The only watchdog rule for a parked member holding an open step requires step status 'active', so a step parked in 'waiting' with pending_wake=0 is matched by neither S3 nor S4 and is revived only if the coordinator happens to notice the verdict.",
+      "metric": "3 transitions into 'waiting' that clear pending_wake; 2 watchdog rules could fire (S3 parked_active_step, S4 pending_wake_or_unread_mention); 'waiting' steps are invisible to S3 and, with pending_wake=0 and no stale unread, to S4 as well.",
+      "probe": "read of sweep.py:380-460, steps.py:561, scope_ops.py:381; S3 gate on step status == 'active' at sweep.py:384",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_watchdog/sweep.py:384",
+          "quote": "if st.get(\"status\") != \"active\":"
+        },
+        {
+          "ref": "packages/plugin/_watchdog/sweep.py:438",
+          "quote": "has_pw = int(m.get(\"pending_wake\") or 0) == 1"
+        },
+        {
+          "ref": "packages/plugin/_bus/steps.py:561",
+          "quote": "final_status = \"waiting\" if"
+        }
+      ]
+    },
+    {
+      "id": "FRIC-10",
+      "domain": "FRIC",
+      "title": "Close ceremony overhead",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_tools/submit.py",
+      "line": 641,
+      "refs": [
+        "packages/plugin/_tools/submit.py:641"
+      ],
+      "finding": "A trivial one-file task costs 11 mandatory tool calls across at least five LLM turns (open, spawn coordinator, plan, spawn worker, edit, test, submit, spawn judge, judge test, judge submit, close) against a theoretical minimum of three, because the close gate refuses any unverified step and the judge must produce its own evidence.",
+      "metric": "11 mandatory tool calls / 5 LLM turns vs theoretical 3; 6 of 11 calls are orchestration-only; 0 paths exist where a worker self-verifies and closes in one turn.",
+      "probe": "counted from packages/plugin/skills/swarm/SKILL.md:11 + skills/swarm-cooperation/SKILL.md:9-12 + the close gate + submit.py:641-668",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_tools/submit.py:641",
+          "quote": "if eff_judge_role in (\"verifier\", \"breaker\", \"critic\") and _t._read_qa_gate_mode(ctx) != \"advisory\":"
+        }
+      ]
+    },
+    {
+      "id": "VER-01",
+      "domain": "VER",
+      "title": "Which directory does @verifier actually test?",
+      "classification": "SILENT_BUG",
+      "severity": "P0",
+      "file": "packages/plugin/_tools/spawn.py",
+      "line": 1033,
+      "refs": [
+        "packages/plugin/_tools/spawn.py:1033",
+        "packages/plugin/_runner/spawn.py:532",
+        "packages/plugin/_runner/work_packet.py:790",
+        "packages/plugin/_runner/worktrees_handback.py:512"
+      ],
+      "finding": "A worktree-isolated coder's edits live only in its own worktree (and, after submit, on the integrate branch), while the @verifier step is spawned read-only, gets no worktree and therefore no cwd, so its shell and read_file run in the inherited parent cwd - project_root - where the coder's changes do not exist yet.",
+      "metric": "Verifier launch_spec cwd key: absent (0 of 1); coder launch_spec cwd: its worktree, plus SWARM_WORKSPACE_ROOT exported; verifier packet review paths: relative (1 line, <=16 paths); project_root mutation timing: at integrate/close only.",
+      "probe": "python3 probe_ver01.py -> 'CODER: True spec_only cwd= <...>/coder1' then 'VERIFIER: True spec_only cwd= <ABSENT>'",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_tools/spawn.py:1033",
+          "quote": "if (created_here or adopted_step) and eff.can_write and not _t._driver.is_coordinator_role(profile.name):"
+        },
+        {
+          "ref": "packages/plugin/_runner/spawn.py:532",
+          "quote": "**({\"cwd\": wt_path_sp} if wt_path_sp else {}),"
+        },
+        {
+          "ref": "packages/plugin/_runner/work_packet.py:790",
+          "quote": "lines.append(f\"Review scope (read-only): {', '.join(str(p) for p in review_paths[:16])}\")"
+        },
+        {
+          "ref": "packages/plugin/_runner/worktrees_handback.py:512",
+          "quote": "def integrate_scope_worktrees("
+        }
+      ]
+    },
+    {
+      "id": "VER-02",
+      "domain": "VER",
+      "title": "Multi-coder integration testing gap",
+      "classification": "MISSING",
+      "severity": "P1",
+      "file": "packages/plugin/_runner/worktrees_handback.py",
+      "line": 512,
+      "refs": [
+        "packages/plugin/_runner/worktrees_handback.py:512",
+        "packages/plugin/_runner/worktrees_handback.py:732"
+      ],
+      "finding": "No agent and no gate ever runs the test suite on the combined tree: each coder's submit merges its branch into the integrate branch, and integrate_scope_worktrees later merges that branch into project_root, with zero test or gate evaluation anywhere between the two merges.",
+      "metric": "0 occurrences of 'pytest' and 0 of 'gate_eval' in worktrees_handback.py (833 lines); 1 merge point into project_root with no post-merge verification.",
+      "probe": "grep -c 'gate_eval' packages/plugin/_runner/worktrees_handback.py -> 0 ; grep -c 'pytest' ... -> 0",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/worktrees_handback.py:512",
+          "quote": "def integrate_scope_worktrees("
+        },
+        {
+          "ref": "packages/plugin/_runner/worktrees_handback.py:732",
+          "quote": "apply_error = (mg.stderr or mg.stdout or \"git merge integrate into project_root failed\").strip()[:300]"
+        }
+      ]
+    },
+    {
+      "id": "VER-03",
+      "domain": "VER",
+      "title": "Trivial command gaming",
+      "classification": "SILENT_BUG",
+      "severity": "P1",
+      "file": "packages/plugin/_hooks/post_tool.py",
+      "line": 30,
+      "refs": [
+        "packages/plugin/_hooks/post_tool.py:30",
+        "packages/plugin/_hooks/post_tool.py:442",
+        "packages/plugin/_bus/verification.py:665"
+      ],
+      "finding": "With evidence_cmd empty, gate_eval accepts any recorded exit=0 evidence whose tree hash matches the delta tree, and the only filter is a ~40-verb read-only denylist - so python --version, node -v, pytest --collect-only and python -c \"print(1)\" all satisfy the gate.",
+      "metric": "10 probed commands: 4 accepted as evidence (python --version, node -v, pytest --collect-only, python -c print(1)), 6 rejected; denylist size 40 verbs.",
+      "probe": "python3 -c 'from _hooks import post_tool as pt; pt._is_non_evidence_shell_cmd(c)' -> 'ACCEPTED | python --version', 'ACCEPTED | pytest --collect-only', 'NON_EVIDENCE | echo ok'",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_hooks/post_tool.py:30",
+          "quote": "_NON_EVIDENCE_SHELL_VERBS = frozenset("
+        },
+        {
+          "ref": "packages/plugin/_hooks/post_tool.py:442",
+          "quote": "if verb in _NON_EVIDENCE_SHELL_VERBS:"
+        },
+        {
+          "ref": "packages/plugin/_bus/verification.py:665",
+          "quote": "evidence_ok = True"
+        }
+      ]
+    },
+    {
+      "id": "VER-04",
+      "domain": "VER",
+      "title": "Evidence invalidation completeness",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file": "packages/plugin/_guard/primary_gates.py",
+      "line": 100,
+      "refs": [
+        "packages/plugin/_guard/primary_gates.py:100",
+        "packages/plugin/_guard/primary_gates.py:105"
+      ],
+      "finding": "The evidence-invalidation exemption is narrow - five exact basenames plus files under docs/ ending .md/.txt/.rst - so editing .json, .yaml, .html, .sql or .toml does invalidate prior green test evidence.",
+      "metric": "7 probed paths: 3 exempt (README.md, docs/x.md, docs/x.rst), 0 of 7 non-doc extensions exempt (json/yaml/html/sql/toml/py all invalidate).",
+      "probe": "python3 probe: 'README.md'->True, 'docs/x.md'->True, 'docs/data.json'->False, 'cfg.yaml'->False, 'schema.sql'->False, 'pyproject.toml'->False",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_guard/primary_gates.py:100",
+          "quote": "def _is_pure_doc_path(raw: str) -> bool:"
+        },
+        {
+          "ref": "packages/plugin/_guard/primary_gates.py:105",
+          "quote": "if base in (\"readme.md\", \"changelog.md\", \"notes.md\", \"notes.txt\", \"todo.md\"):"
+        }
+      ]
+    },
+    {
+      "id": "VER-05",
+      "domain": "VER",
+      "title": "Visual / UI verification ergonomics",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_policies/capability.py",
+      "line": 628,
+      "refs": [
+        "packages/plugin/_policies/capability.py:628"
+      ],
+      "finding": "There is no built-in render, screenshot or console-error helper for @verifier: capture_screenshot appears only as an allowed host tool name, nothing in the plugin produces the base_url/prev_url pair the desktop LightboxVisualCompare consumes, so before/after visual comparison means hand-written CDP in the verifier lane every time.",
+      "metric": "0 plugin-side screenshot or render helpers; 0 producers of base_url/prev_url/compare_url in packages/plugin (2 readers in desktop source only).",
+      "probe": "grep -rn 'capture_screenshot' packages/plugin --include=*.py -> only _policies/capability.py:628 (allow-list); grep -rn 'base_url|prev_url|compare_url' packages/plugin --include=*.py -> no attachment-related hits",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_policies/capability.py:628",
+          "quote": "\"web_search\", \"web_extract\", \"browser_exec\", \"browser_vault\", \"capture_screenshot\","
+        }
+      ]
+    },
+    {
+      "id": "VER-06",
+      "domain": "VER",
+      "title": "Regression vs new-feature testing",
+      "classification": "MISSING",
+      "severity": "P1",
+      "file": "packages/plugin/_bus/steps.py",
+      "line": 54,
+      "refs": [
+        "packages/plugin/_bus/steps.py:54",
+        "packages/plugin/_runner/spawn.py:353"
+      ],
+      "finding": "compile_work_packet never emits git_base_sha, base_sha or any base..head diff hint to a verifier, even though steps.git_base_sha is stored and accepted at step creation, so deleted or weakened tests have no base to diff against from the packet.",
+      "metric": "0 occurrences of base_sha / git_base_sha / 'git diff' in work_packet.py (1,039 lines); 1 storing writer (spawn.py:353-355) and 0 readers in the verifier packet.",
+      "probe": "grep -c 'base_sha\\|git diff\\|git_base_sha' packages/plugin/_runner/work_packet.py -> 0",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_bus/steps.py:54",
+          "quote": "work_packet: Any = None, requires_verdict: bool | int = 0, evidence_cmd: str = \"\","
+        },
+        {
+          "ref": "packages/plugin/_runner/spawn.py:353",
+          "quote": "if wt_res.get(\"base_sha\"):"
+        }
+      ]
+    },
+    {
+      "id": "VER-07",
+      "domain": "VER",
+      "title": "qa_gate_mode and profile verification modes",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/_tools/submit.py",
+      "line": 641,
+      "refs": [
+        "packages/plugin/_tools/submit.py:641",
+        "packages/plugin/_runner/outer_loop.py:893"
+      ],
+      "finding": "The eleven per-preset verification descriptors (per_step_lead_review, dual_high_risk, cross_review, verifier counts) are serialised metadata only - _bus/verification.py contains no branch on them - and the only enforced knob is the single global qa_gate_mode, enforced in submit and the outer loop rather than in the verification engine.",
+      "metric": "11 preset verification modes defined in profiles.py; 0 references to per_step / dual_high_risk / cross_review inside _bus/verification.py (874 lines); 2 enforcement sites for the global mode (submit.py:641, outer_loop.py:893).",
+      "probe": "grep -cE 'per_step\\|dual_high_risk\\|cross_review' packages/plugin/_bus/verification.py -> 0 ; grep -c 'mode=' packages/plugin/_bus/profiles.py -> 11",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_tools/submit.py:641",
+          "quote": "if eff_judge_role in (\"verifier\", \"breaker\", \"critic\") and _t._read_qa_gate_mode(ctx) != \"advisory\":"
+        },
+        {
+          "ref": "packages/plugin/_runner/outer_loop.py:893",
+          "quote": "strict = str(_read_config_value(ctx, \"qa_gate_mode\", \"strict\") or \"strict\").strip().lower() != \"advisory\""
+        }
+      ]
+    },
+    {
+      "id": "VER-08",
+      "domain": "VER",
+      "title": "Partial failure feedback loop",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/_runner/outer_loop.py",
+      "line": 365,
+      "refs": [
+        "packages/plugin/_runner/outer_loop.py:365",
+        "packages/plugin/_runner/outer_loop.py:378"
+      ],
+      "finding": "On FAIL the coder receives only the verdict's free-text body: _retry_or_freeze_coder writes failure_delta from the reason string and wakes the teammate with '[Retry Attempt N] <body>', while structured failed_checks and the falsifier live only in the verdict artifact meta and the board renderer.",
+      "metric": "0 references to 'falsifier' in packages/plugin/_runner/*.py; 1 display-only consumer (_board/artifacts_board.py:395); retry wake text = 1 line, <= verbatim verdict body.",
+      "probe": "grep -rc 'falsifier' packages/plugin/_runner/*.py | grep -v ':0' -> no matches ; grep -rn 'falsifier' packages/plugin/_board -> artifacts_board.py:395 only",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/outer_loop.py:365",
+          "quote": "_update_step_packet(conn, scope_id, int(target_step_id), {\"failure_delta\": failure_delta})"
+        },
+        {
+          "ref": "packages/plugin/_runner/outer_loop.py:378",
+          "quote": "f\"[Retry Attempt {int(retry_res.get('attempt') or 2)}] {failure_delta}\","
+        }
+      ]
+    },
+    {
+      "id": "VER-09",
+      "domain": "VER",
+      "title": "needs_info verdict path",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_bus/steps.py",
+      "line": 561,
+      "refs": [
+        "packages/plugin/_bus/steps.py:561",
+        "packages/plugin/_tools/submit.py:586"
+      ],
+      "finding": "needs_info is a real transition to 'waiting' plus an open escalation routed to coordinator and primary, and 'waiting' blocks scope close, but a needs_info from a judge writes no verdict artifact, so the outer loop never retries the target step and progress depends on a watchdog nudge or a human reply.",
+      "metric": "2 code handlers of needs_info (steps.py:536, submit.py:671); 1 re-nudge rule (watchdog stale-escalation); 0 verdict artifacts produced by a needs_info verdict; 0 retries of the target step.",
+      "probe": "grep -rn 'needs_info' packages/plugin --include=*.py -> handlers only in _bus/steps.py, _tools/submit.py, a post_tool hint, the schema enum and steps_dag.py:562",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_bus/steps.py:561",
+          "quote": "final_status = \"waiting\" if"
+        },
+        {
+          "ref": "packages/plugin/_tools/submit.py:586",
+          "quote": "elif raw_status == \"needs_info\":"
+        }
+      ]
+    },
+    {
+      "id": "VER-10",
+      "domain": "VER",
+      "title": "Knowledge-work verification",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/domain_packs.py",
+      "line": 22,
+      "refs": [
+        "packages/plugin/domain_packs.py:22",
+        "packages/plugin/_oracles/builtins.py:90"
+      ],
+      "finding": "Non-code deliverables get structural checks only - for .md/.txt that means non-empty UTF-8, required headings and local relative-link existence - while the research pack's 'DOI / URI / metadata schema resolution' and 'citation count > 0' entries are descriptive data that nothing executes, so research claims, citations and maths have no real oracle.",
+      "metric": "9 built-in oracle kinds (html/svg/python/javascript/json/yaml/toml/markdown/text); 0 executors for citation, DOI or numeric checks; 'verification_oracles' has 10 definitions in domain_packs.py and 0 readers.",
+      "probe": "grep -rn 'verification_oracles' packages/plugin --include=*.py | grep -v tests -> only domain_packs.py literal definitions, no consumer",
+      "evidence": [
+        {
+          "ref": "packages/plugin/domain_packs.py:22",
+          "quote": "\"verification_oracles\": {"
+        },
+        {
+          "ref": "packages/plugin/_oracles/builtins.py:90",
+          "quote": "def classify(raw_path: Any) -> str:"
+        }
+      ]
+    },
+    {
+      "id": "UX-01",
+      "domain": "UX",
+      "title": "Jargon leakage audit",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/commands.py",
+      "line": 1517,
+      "refs": [
+        "packages/plugin/commands.py:1517",
+        "packages/plugin/commands.py:1552"
+      ],
+      "finding": "Human-facing copy is largely plain English, but the advanced verbs still say 'epoch' and 'campaign' and print raw ids, while the other audited terms (tier B, cas, lease_gen, refinery, oracle, stand-in, watermark) never reach a human string at all.",
+      "metric": "commands.py: 2 'epoch' strings + 4 human-facing 'scope' strings; desktop source: 91 'epoch' occurrences, concentrated in 07c-overview-panels and 11-panel; 0 hits for cas / lease_gen / refinery / oracle / stand-in / watermark / 'tier b' in human strings.",
+      "probe": "grep -oiE 'epoch' packages/desktop/src/*.js | wc -l -> 91 ; for t in lease_gen refinery watermark 'tier b' oracle; do grep -roiE \"$t\" ... done -> all 0",
+      "evidence": [
+        {
+          "ref": "packages/plugin/commands.py:1517",
+          "quote": "\"  Runs the goal over several rounds until it converges or the epoch and cost caps are reached.\""
+        },
+        {
+          "ref": "packages/plugin/commands.py:1552",
+          "quote": "return f\"hermes-swarm: opened campaign {cid} (max_epochs={args['max_epochs']}).\""
+        }
+      ]
+    },
+    {
+      "id": "UX-02",
+      "domain": "UX",
+      "title": "First 60 seconds experience",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/commands.py",
+      "line": 151,
+      "refs": [
+        "packages/plugin/commands.py:151",
+        "packages/plugin/commands.py:167"
+      ],
+      "finding": "`/swarm build X` prints its acknowledgement only after the whole fused launch (open, preflight, plan, spawn, inject) has returned, and between that single line and the completion packet the CLI shows nothing - the only live progress surface is the Desktop band.",
+      "metric": "1 CLI line at t~launch time, emitted only after the full fused launch returns; 0 CLI progress lines between launch and the final completion packet; Desktop: 1 named pending state + live board.",
+      "probe": "grep -n 'swarm launch queued' packages/plugin/commands.py -> 167, downstream of the _fused_launch call at 151",
+      "evidence": [
+        {
+          "ref": "packages/plugin/commands.py:151",
+          "quote": "fused = _fused_launch(ctx, goal, session) if goal else {}"
+        },
+        {
+          "ref": "packages/plugin/commands.py:167",
+          "quote": "\"hermes-swarm: swarm launch queued — {bits['profile']} ({bits['seats']} seats, \""
+        }
+      ]
+    },
+    {
+      "id": "UX-03",
+      "domain": "UX",
+      "title": "Mid-flight course correction",
+      "classification": "HALF_WIRED",
+      "severity": "P1",
+      "file": "packages/plugin/commands.py",
+      "line": 1535,
+      "refs": [
+        "packages/plugin/commands.py:1535",
+        "packages/plugin/_bus/campaigns_audit.py:140",
+        "packages/plugin/_bus/campaigns_audit.py:157"
+      ],
+      "finding": "`/swarm-goal <new goal>` is not a course correction: it inserts a new campaign row at epoch 0 and nothing else - it never edits or reprioritises steps, never steers or wakes a running lane, never cancels conflicting completed work, and its ON CONFLICT clause cannot dedupe because every call mints a fresh campaign id.",
+      "metric": "1 campaigns row + 1 epoch_start row + 1 board event per call; 0 step, roster or wake writes in the campaign_open path; 0 dedupe across active campaigns for one scope.",
+      "probe": "grep -n 'campaign_open' packages/plugin/commands.py -> 1535; edges inspected in _tools/scope.py:1595-1638 and _bus/campaigns_audit.py:123-166",
+      "evidence": [
+        {
+          "ref": "packages/plugin/commands.py:1535",
+          "quote": "\"action\": \"campaign_open\","
+        },
+        {
+          "ref": "packages/plugin/_bus/campaigns_audit.py:140",
+          "quote": "cid = (campaign_id or f\"camp-{uuid.uuid4().hex[:10]}\").strip()[:96]"
+        },
+        {
+          "ref": "packages/plugin/_bus/campaigns_audit.py:157",
+          "quote": "\" ON CONFLICT(campaign_id) DO UPDATE SET updated_ts=excluded.updated_ts\","
+        }
+      ]
+    },
+    {
+      "id": "UX-04",
+      "domain": "UX",
+      "title": "Reversibility / undo today",
+      "classification": "SOLID",
+      "severity": "P3",
+      "file": "packages/plugin/_tools/scope_lifecycle.py",
+      "line": 2239,
+      "refs": [
+        "packages/plugin/_tools/scope_lifecycle.py:2239"
+      ],
+      "finding": "Undo is already automated rather than manual: /swarm undo resets to the recorded base when HEAD is still the landed tip, otherwise reverse-applies exactly the base..landed range as a revert commit, parks the old tip on a backup ref, refuses when swarm-touched paths are dirty, preserves unrelated dirty paths and writes an undo receipt artifact.",
+      "metric": "2 automated methods (reset / reverse-apply revert commit) + backup ref + keep-unrelated + dry-run + receipt artifact; 2 manual fallbacks, both data-absence cases.",
+      "probe": "grep -n 'head_before == landed' packages/plugin/_tools/scope_lifecycle.py -> 2239",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_tools/scope_lifecycle.py:2239",
+          "quote": "method = \"reset\" if head_before == landed else \"revert\""
+        }
+      ]
+    },
+    {
+      "id": "UX-05",
+      "domain": "UX",
+      "title": "needs_you decision quality",
+      "classification": "HALF_WIRED",
+      "severity": "P1",
+      "file": "packages/plugin/commands.py",
+      "line": 349,
+      "refs": [
+        "packages/plugin/commands.py:349"
+      ],
+      "finding": "The Desktop needs_you card is a real four-button resolution surface wired to POST /say (which both resolves the escalation and wakes the lane), but the CLI only prints a one-line summary whose call to action is 'answer it in the Swarm panel (Desktop)' - a plain chat reply cannot resolve anything.",
+      "metric": "7 occurrences of 'Swarm panel (Desktop)' in commands.py; 4 escalation buttons in the cockpit card; 0 CLI verbs that resolve an escalation.",
+      "probe": "grep -c 'Swarm panel (Desktop)' packages/plugin/commands.py -> 7",
+      "evidence": [
+        {
+          "ref": "packages/plugin/commands.py:349",
+          "quote": "nxt = \"answer it in the Swarm panel (Desktop)\""
+        }
+      ]
+    },
+    {
+      "id": "UX-06",
+      "domain": "UX",
+      "title": "/swarm slash command completeness",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/commands.py",
+      "line": 35,
+      "refs": [
+        "packages/plugin/commands.py:35",
+        "packages/plugin/commands.py:1040",
+        "packages/plugin/dashboard/plugin_api.py:134"
+      ],
+      "finding": "The CLI exposes 6 slash commands and 10 verbs while the gateway exposes 5 write routes carrying 20 action verbs, leaving 8 capabilities Desktop-only (Tier-3 approve/reject, per-pod steer, per-pod pause/resume, retire lane, nudge/wake member, dismiss watchdog, fork, pin) and only 3 CLI-only, and the CLI's own help text points users at Desktop instead of saying the action is unavailable.",
+      "metric": "CLI: 6 registered commands (plugin.yaml:37-43) / 10 canonical verbs; Desktop: 5 POST routes / 20 action verbs; diff = 8 Desktop-only capabilities vs 3 CLI-only; 3 help strings redirect the user to Desktop.",
+      "probe": "grep -c 'router.post' packages/plugin/dashboard/plugin_api.py -> 5 ; grep -n 'fork it in Desktop' packages/plugin/commands.py -> 35",
+      "evidence": [
+        {
+          "ref": "packages/plugin/commands.py:35",
+          "quote": "\"  /swarm history   past swarms in this repo (open one, or fork it in Desktop)\\n\""
+        },
+        {
+          "ref": "packages/plugin/commands.py:1040",
+          "quote": "lines.append(\"  /swarm history --inspect <id> opens one · Desktop → Past Swarms pins and forks.\")"
+        },
+        {
+          "ref": "packages/plugin/dashboard/plugin_api.py:134",
+          "quote": "router.post(\"/fork\")(_routes_write.fork_endpoint)"
+        }
+      ]
+    },
+    {
+      "id": "UX-07",
+      "domain": "UX",
+      "title": "Notification and attention discipline",
+      "classification": "SILENT_BUG",
+      "severity": "P3",
+      "file": "packages/desktop/src/11-panel.js",
+      "line": 987,
+      "refs": [
+        "packages/desktop/src/11-panel.js:987",
+        "packages/desktop/src/11-panel.js:1011",
+        "packages/desktop/src/11-panel.js:1012"
+      ],
+      "finding": "Notifications fire at most once per transition through one shared dedupe slot that is never reset per swarm, so a second swarm closing with the same done/total (or a campaign reconverging at the same epoch) has its notification silently dropped, and nothing is sent at all while the panel is unmounted.",
+      "metric": "4 emitNotify sites + 3 emitPet sites, all guarded by 1 non-reset dedupe slot; 0 swarm-identity fields in the closed:/converged: keys; 1 mount point (the panel), so 0 notifications when unmounted.",
+      "probe": "grep -n 'lastKeyRef' packages/desktop/src/11-panel.js -> 987 (decl), 1011 (compare), 1012 (store); no reset path in the file",
+      "evidence": [
+        {
+          "ref": "packages/desktop/src/11-panel.js:987",
+          "quote": "const lastKeyRef = useRef('')"
+        },
+        {
+          "ref": "packages/desktop/src/11-panel.js:1011",
+          "quote": "if (!allowNotify || lastKeyRef.current === key) return"
+        },
+        {
+          "ref": "packages/desktop/src/11-panel.js:1012",
+          "quote": "lastKeyRef.current = key"
+        }
+      ]
+    },
+    {
+      "id": "UX-08",
+      "domain": "UX",
+      "title": "Localization parity and RTL layout",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/desktop/src/13-i18n.js",
+      "line": 596,
+      "refs": [
+        "packages/desktop/src/13-i18n.js:596",
+        "packages/desktop/src/13-i18n.js:3"
+      ],
+      "finding": "EN/AR string parity is complete (524 leaves each, 0 missing) but the plugin never sets or observes a text direction, and the stylesheet contains zero RTL rules, so an Arabic locale renders fully translated strings inside a left-to-right layout.",
+      "metric": "EN 524 leaves = AR 524 leaves, 0 missing, 0 extra, 3 identical values (transport.ws/sse/poll); 07d 18 t() calls, 07f 24 t() calls; 0 dir assignments and 0 'rtl' occurrences in 12-styles.js; 20 text-align:start rules.",
+      "probe": "node -e \"...new Function(readFileSync('packages/desktop/src/13-i18n.js')...)\" -> 'EN leaves 524 AR leaves 524 / missing in AR 0 / extra in AR 0 / identical values 3 [transport.ws, transport.sse, transport.poll]'; grep -c rtl packages/desktop/src/12-styles.js -> 0",
+      "evidence": [
+        {
+          "ref": "packages/desktop/src/13-i18n.js:596",
+          "quote": "const AR = {"
+        },
+        {
+          "ref": "packages/desktop/src/13-i18n.js:3",
+          "quote": "const EN = {"
+        }
+      ]
+    },
+    {
+      "id": "UX-09",
+      "domain": "UX",
+      "title": "Completion summary quality",
+      "classification": "FRICTION",
+      "severity": "P2",
+      "file": "packages/plugin/_runner/outer_loop.py",
+      "line": 62,
+      "refs": [
+        "packages/plugin/_runner/outer_loop.py:62",
+        "packages/plugin/_runner/outer_loop.py:70"
+      ],
+      "finding": "The close digest carries counts, a verification ratio, a 'Needs attention' caveat and shared deliverable names, but it never lists changed file paths or next steps, and the completion packet that wraps it still opens with raw scope=/msg_id= identifiers.",
+      "metric": "5 digest elements (counts, goal, caveats, verification ratio, <=12 deliverable names); 0 changed-path lines; 0 next-step lines; 1 internal-id header (scope=, msg_id=).",
+      "probe": "read of packages/plugin/_runner/outer_loop.py:62-112 -> parts = ['Completed d/t tasks', 'Goal: ...', 'Needs attention: ...', 'Verifications recorded: p/t passed.', 'Shared deliverables: ...']",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_runner/outer_loop.py:62",
+          "quote": "def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:"
+        },
+        {
+          "ref": "packages/plugin/_runner/outer_loop.py:70",
+          "quote": "parts = [f\"Completed {done}/{total} tasks\" + (f\" ({len(skipped)} skipped).\" if skipped else \".\")]"
+        }
+      ]
+    },
+    {
+      "id": "UX-10",
+      "domain": "UX",
+      "title": "Settings overload",
+      "classification": "HALF_WIRED",
+      "severity": "P2",
+      "file": "packages/plugin/_policies/config.py",
+      "line": 76,
+      "refs": [
+        "packages/plugin/_policies/config.py:76",
+        "packages/desktop/src/14-index.js:154",
+        "packages/desktop/src/14-index.js:162"
+      ],
+      "finding": "config_schema is a flat list of 28 keys (the brief says 27) carrying only type/label/description/default/min/choices with no group, section, advanced or order field, 22 of them have no in-product control at all, and the plugin's own Settings page renders a title plus one description line - zero controls.",
+      "metric": "28 config_schema keys; 6 mirrored into the cockpit payload; 22 with no in-product control; 0 controls rendered by the settings page (title + 1 description line); 0 grouping/advanced/order fields in the schema.",
+      "probe": "parse plugin.yaml config_schema -> 28 keys; grep -nE '^    (group|section|advanced|order|hidden|category):' plugin.yaml -> no matches; grep -n 'registerSettingsPage' src/14-index.js -> 154",
+      "evidence": [
+        {
+          "ref": "packages/plugin/_policies/config.py:76",
+          "quote": "UI_PREF_KEYS: tuple[str, ...] = ("
+        },
+        {
+          "ref": "packages/desktop/src/14-index.js:154",
+          "quote": "ctx.registerSettingsPage({"
+        },
+        {
+          "ref": "packages/desktop/src/14-index.js:162",
+          "quote": "ctx.i18n.t('v20.settingsDesc', resolvePluginVersion())"
+        }
+      ]
+    }
+  ]
+}
