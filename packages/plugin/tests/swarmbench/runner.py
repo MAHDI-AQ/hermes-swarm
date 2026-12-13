@@ -62,6 +62,7 @@ def run_scenario(number: int, root: Path) -> Outcome:
 
 
 def to_record(outcome: Outcome) -> dict[str, Any]:
+    """One scenario outcome as a finding-shaped, already-redacted record."""
     metrics = outcome.metrics.as_dict()
     passed = outcome.passed
     detail = outcome.evidence_detail()
@@ -250,12 +251,17 @@ def write_receipt(
         else receipt_from_records(recs, tag=tag)
     )
     path = target / receipt_filename(payload)
+    # Receipts are committed, so they go through the same redaction as the records they embed:
+    # a row built straight from an ``Outcome`` carries scratch/worktree paths that never touched a
+    # record file, and those would otherwise be the one place a home directory leaked.
+    payload = record_mod.sanitize_record(payload)
     path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     for rec in recs:
         scenario = int((rec.get("swarmbench") or {}).get("scenario") or 0)
         if scenario > 0:
             (target / f"swarmbench-{scenario:02d}.json").write_text(
-                json.dumps(rec, indent=2, sort_keys=False) + "\n", encoding="utf-8"
+                json.dumps(record_mod.sanitize_record(rec), indent=2, sort_keys=False) + "\n",
+                encoding="utf-8",
             )
     return path
 

@@ -15,7 +15,12 @@
 > the full suite on this host (Python 3.11.15, the two local `?viewer=` SSE cases deselected) reports
 > `5 failed, 1642 passed, 17 skipped`, and the same command on a `c38fd4c` worktree reports `6 failed,
 > 1584 passed, 17 skipped` — **zero new failures**, the five remaining ones are a pre-existing
-> order-dependent gate/security family that passes per-module and is green in CI. Wave 5 is not started.
+> order-dependent gate/security family that passes per-module and is green in CI. Wave 5 is **in
+> progress**: **5A** is recorded — receipts and records are now redacted at serialisation (a local
+> home/temp root becomes `<home>`/`<tmp>`, the user name `<user>`, evidence tails untouched), all
+> fifteen records and the tagged-run receipt were regenerated under the pre-release tag line
+> `v27.0.0-wave5`, and no `v27.0.0` tag exists. The rest of Wave 5 (CI gate parity, the release-document
+> sweep, the annotated tag) is not recorded yet.
 > Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the annotated `v26.0.0` tag
 > (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not
 > recorded there with its command and output, it did not happen.
@@ -71,7 +76,9 @@ IDs; the wave text and `file:line` detail are in the [source plan](../consultati
 | **5** | `SwarmBench` expansion, CI gate parity, clean `v27.0.0` release | bench rows 11–15 covering Waves 1–4 behaviour; `.github/workflows/ci.yml`; release docs | Five new end-to-end scenarios (rows 11–15) are green, tagged-run receipts are archived under `docs/v27/receipts/`, CI runs the browser and namespace checks, and every document agrees with the tagged commit before the annotated `v27.0.0` tag |
 
 Recorded so far: Wave 1 `done` (CI `49091393606`); Wave 2 `done` — 2A/2B/2C landed, local suite green, CI
-`49100718766` green for 2A/2B, 2C awaiting its own run. Rows, evidence and the three named caveats:
+`49100718766` green for 2A/2B, 2C awaiting its own run. Wave 5 `in progress`: **5A** (receipt privacy and
+reproducibility) is recorded there with its commands and outputs; 5B (CI gate parity, release documents,
+annotated `v27.0.0` tag) is not. Rows, evidence and the named caveats:
 [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 
 ## Read order

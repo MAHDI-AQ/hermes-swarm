@@ -22,7 +22,7 @@ honest value until then. `Status` is one of `not recorded` (no evidence row yet)
 | **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b`, `wave-2c`, `wave-2c-2` | `packages/plugin/_bus/verification.py`, `_bus/profiles.py`, `_bus/reviews.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `_tools/messaging.py`, `_oracles/builtins.py`, `_oracles/visual.py` (new), `_policies/config.py`, `domain_packs.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py`, `tests/test_v27_wave2c_blinding_quorum.py` (new), `tests/test_v27_wave2c_domain_visual_oracles.py` (new), `tests/swarmbench/scenarios/s04_non_git_knowledge.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `...test_v27_wave2b_ground_truth.py` → `51 passed`; `...test_v27_wave2c_blinding_quorum.py` → `14 passed`; `...test_v27_wave2c_domain_visual_oracles.py` → `22 passed`; the five `test_v27_*` files together → `111 passed in 30.82s`; `pytest packages/plugin/tests/swarmbench` → `15 passed in 55.07s`; full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1443 passed, 17 skipped, 2 deselected in 540.95s` | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success, covers **2A/2B** (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux); **2C is local only** — no CI run covers the 2C commit yet | done |
 | **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) — landed segments **3.1** (`CTX-05`, `CTX-03`), **3.2** (`CTX-01`, `CTX-10`, `FRIC-01`), **3.3** (`TOOL-01`–`TOOL-04`, `TOOL-07`, `TOOL-09`, `TOOL-10`), **3.4A** (`TOPO-02/03`, `TOOL-05/06`, `CTX-04/06/07`, `MOD-02/04/06/09`, `FRIC-02/08/09`, `MOD-05` classifier, `hive_spawn` toolset report) and **3.4B** (`TOPO-06/07/08/10`, `PROJ-02/07/09/10`) | `wave-3.1`, `wave-3.2`, `wave-3.3`, `wave-3.4a`, `wave-3.4b` | `packages/plugin/schemas.py`, `packages/plugin/__init__.py`, `packages/plugin/_hooks/pre_llm.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_policies/profiles.py`, `_policies/capability.py`, `_guard/storage_paths.py`, `_runner/wake_steer.py`, `_runner/cancel_steer.py`, `_runner/proc_tree.py`, `_runner/host_adapter.py` (new), `tests/test_v27_wave31_ax.py` (new), `tests/test_v27_wave32_cold_chat_diet.py` (new), `tests/test_v27_wave3_tool_universality.py` (new), `tests/test_v27_wave34a_resilience.py` (new), `tests/test_v27_wave34_topologies.py` (new), `_bus/scope_ops.py`, `_bus/steps.py`, `_bus/steps_dag.py`, `_bus/playbooks.py`, `_guard/paths.py`, `_runner/hermes_bridge.py`, `_runner/outer_loop.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_tools/common.py`, `_tools/scope.py`, `_tools/spawn.py`, `_tools/tasks.py`, `_watchdog/discovery.py`, `_watchdog/sweep.py`, `tests/test_v12_flagship_ade.py`, `tests/test_v24_wave0_nondeferred_primary.py`, `tests/test_v25_arch_fixes.py`, `tests/test_v25_plugin_only_core.py`, `tests/test_v25_policies_facade.py`, `tests/test_v80_hardening.py`, `tests/conftest.py` | `pytest .../test_v27_wave31_ax.py` → `6 passed`; `...test_v27_wave32_cold_chat_diet.py` → `7 passed`; `...test_v27_wave3_tool_universality.py` → `62 passed`; the three together → `75 passed in 9.28s`; per-file sweep of all 111 modules → 110 exit `0`, 1 is the pre-existing `test_api06_events_*` SSE hang (its other 11 tests pass); full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1520 passed, 15 skipped, 2 deselected in 562.97s`; **3.4** adds `pytest .../test_v27_wave34a_resilience.py` → `37 passed`, `...test_v27_wave34_topologies.py` → `33 passed`, `...test_v27_wave32_cold_chat_diet.py` → `7 passed` (schema discoverability + budget), and the full suite after 3.4 `pytest packages/plugin/tests -q` (two local SSE cases deselected, this host, Python 3.14.9 / pytest 9.2.0) → `26 failed, 1560 passed, 17 skipped, 2 deselected, 2 errors in 523.51s`, with the failure set diffed against a `17166c6` worktree run (`28 failed, 1488 passed, 17 skipped, 2 deselected, 2 errors in 564.89s`): **zero new failures**, and every one of the 26 also fails at `17166c6` (`1560 = 1488 + 70 new tests + 2 baseline-worktree artifacts`) | run [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440) @ `049236d` — **5/5 jobs success** (Windows `1586 passed, 21 skipped`, macOS `1579/28`, Linux `1578/29`, plus docs consistency and host doctor); the `17166c6` run [49123968871](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49123968871) was 5/5 at `1516/21`, `1511/26`, `1510/27`, so 3.4 adds 70 tests and keeps every job green — the 26 local failures are Python 3.14.9/pytest 9.2.0 environment artifacts that do not reproduce on CI | in progress (3.1–3.4 landed and green on CI; `FRIC-03/04/05/07` and the `MOD-05` live caller remain) |
 | **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | unassigned | — | — | — | not recorded |
-| **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release | unassigned | — | — | — | not recorded |
+| **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release — recorded segment **5A** (receipt privacy and reproducibility) | `wave-5a` | `packages/plugin/tests/swarmbench/redact.py` (new), `packages/plugin/tests/swarmbench/record.py`, `runner.py`, `test_receipt_redaction.py` (new), `test_swarmbench.py`, `docs/SWARMBENCH.md`, `docs/v27/receipts/*` (15 records + receipt regenerated, superseded receipt deleted), `docs/v27/README.md` | `python -m pytest packages/plugin/tests/swarmbench -q` → `46 passed, 1 warning in 76.08s`; `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v27/receipts --tag v27.0.0-wave5` → 15/15 `PASS`, `production_gaps_open 0`, receipt `swarmbench-v27.0.0-wave5-07026e2.json`; hygiene scan of the 16 archived files (299,709 B) → `0` host paths, `0` username, `0` credential-shaped tokens | — (no CI run covers this commit yet) | in progress |
 
 ## How a row is filled
 
@@ -543,10 +543,100 @@ are exposed/derived but have no write site yet; the browser verification is loca
 
 ### Wave 5 — bench expansion, CI parity, release
 
-- [ ] Bench rows 11–15 implemented and green
-- [ ] Tagged-run receipts archived under `docs/v27/receipts/`
+Wave 5 lands in two recorded segments: **5A** — receipt privacy and reproducibility, this entry — and
+**5B** — CI gate parity, the release-document sweep and the annotated `v27.0.0` tag, not started. The
+rows 11–15 scenarios themselves landed at `07026e2` and are unchanged by 5A.
+
+- [x] Bench rows 11–15 implemented and green
+- [x] Tagged-run receipts archived under `docs/v27/receipts/` — regenerated in 5A so no committed record
+      carries a host path; the archived receipt names the tag line `v27.0.0-wave5`, which is **not** a git tag
 - [ ] CI runs `browser_verify.mjs` and `check_tool_namespaces.py`; `host-doctor` resolves the real `hermes` version
 - [ ] Tracked scratch `notes.md` removed; `CHANGELOG.md`, `ARCHITECTURE.md`, `SUPPORT-MATRIX.md`, `ROADMAP.md` updated before the tag
 - [ ] Annotated `v27.0.0` tag cut; version lockstep holds across `plugin.yaml`, `__init__.py`, `bus.py`, both `SKILL.md` files and `.hermes-package.json`
 
-Evidence: —
+#### Wave 5A — receipt privacy and reproducibility (`done`)
+
+**The defect.** The Wave 5 receipt and its fifteen records committed absolute local paths inside their
+evidence: `C:\Users\mahdi\AppData\Local\Temp\pytest-of-mahdi\pytest-5541\test_scenario_scenario_11_0\…`
+appeared in worktree, oracle, board and scratch-directory details, in five encodings (native,
+JSON-doubled, JSON-quadrupled, forward-slash and drive-less). A receipt is committed and archived
+forever, so that is a privacy leak — it names the contributor and their home directory — and a
+reproducibility defect: no other host can produce the same file, so a diff between two runs is noise.
+
+**The fix.** `packages/plugin/tests/swarmbench/redact.py` (new) rewrites each local root to a stable
+label and keeps the tail verbatim, so the evidence still means what it said:
+
+| found | written |
+|---|---|
+| `C:\Users\<name>\AppData\Local\Temp\pytest-of-<name>\pytest-7\bench\scenario-11\wt\ab12\app.js` | `<tmp>\pytest-of-<user>\pytest-7\bench\scenario-11\wt\ab12\app.js` |
+| `C:/Users/<name>/projects/app.js`, `/home/<name>/app.js`, `/Users/<name>/app.js`, `/root/app.js` | `<home>/…` |
+| ``git -C C:/Users/<name>/…/wt/4938a status`` | ``git -C <tmp>/…/wt/4938a status`` |
+
+The rules are **shape-based, not environment-based** — deliberately: `tempfile.gettempdir()` on this
+host resolves *into the checkout* (the sandbox refuses writes under the system temp), and an
+env-rooted sanitiser would have relabelled the repository as `<tmp>`. Shapes are matched in every
+encoding the evidence uses, the trailing username is scrubbed exactly-case (`<user>`) so a project
+name such as `MAHDI-AQ` is never mistaken for a person, and run ids, worktree shas, hashes, scope ids
+and whole commands are left alone. The step is deterministic and idempotent: same evidence, same
+bytes, any host, any `TMPDIR`.
+
+It is applied at **three** serialisation points so no path can slip past: `record.build_record`
+(the in-memory record already matches its file), `record.write_record`, and `runner.write_receipt`
+(whose rows are built from `Outcome` objects — including scratch and worktree paths that never
+touched a record file). Every record now carries `swarmbench.redaction = {version, home, temp, user}`,
+so an archived receipt can say which rules produced it without re-leaking what they removed.
+
+**Tests added.** `test_receipt_redaction.py` (21 tests): the rule in all seven encodings, home/temp
+roots, meaning preservation (file names, relative paths, commands), determinism under a hostile
+`TMPDIR`, idempotence, a hand-built record and an outcome-built receipt that both must reach disk
+clean, and a scan of every archived file for host paths, the username and credential-shaped tokens.
+`test_swarmbench.py::test_records_carry_no_host_paths_or_usernames` checks the fifteen records the
+live run just wrote, so a regression fails the suite rather than quietly archiving.
+
+**Evidence.**
+
+```
+$ python packages/plugin/tests/swarmbench/runner.py --receipts docs/v27/receipts --tag v27.0.0-wave5
+01 PASS P3 … 15 PASS P5 …            (15/15 PASS, production gaps 0)
+receipt: docs/v27/receipts/swarmbench-v27.0.0-wave5-07026e2.json
+$ python -m pytest packages/plugin/tests/swarmbench -q
+46 passed, 1 warning in 76.08s
+```
+
+The receipt records `tag: "v27.0.0-wave5"`, `tag_commit: ""` (no such git tag exists — no `v27.0.0`
+claim), `git_describe: v26.0.0-11-g07026e2-dirty`, `commit: 07026e2`, `suite.all_passed: true`,
+`production_gaps_open: 0`, and each row's metrics: wasted `0.00%` (row 6 `12.50%` and row 14 `20.00%`
+are the two rows that inject a failure by design and say so), interrupts `0`, cold start
+`0.17 s`–`1.51 s` against the `10 s`/`20 s` targets, survival `100%`.
+
+Hygiene scan over the regenerated archive — 16 files, 299,709 bytes:
+
+| token | occurrences |
+|---|---|
+| `C:\Users`, `C:/Users`, `/Users/`, `/home/`, `/root/`, `AppData` | `0` |
+| the username (`mahdi`, case-sensitive) — bare or as a path segment | `0` |
+| `pytest-of-<name>`, `sk-`, `Bearer `, `api_key`, `password`, `token=` | `0` |
+| labels written instead | `<home>` ×122, `<tmp>` ×30, `<user>` ×40 |
+
+The superseded receipt `swarmbench-v27.0.0-wave5-5762499.json` (and the fifteen records beside it)
+was deleted, not edited, in the same change.
+
+**Residual caveats.**
+
+- A receipt cannot contain its own commit: `commit`/`git_describe` name the tree that was measured
+  (`07026e2`, dirty) and the receipt lands in the next commit. The `v27.0.0` receipt written at tag
+  time will name its own tag commit; until then `tag_commit` stays empty by design.
+- Evidence on this host reads `<home>\Projects\MAHDI-AQ\hermes-swarm-native\swarmbench-run-…`, not
+  `<tmp>\…`: the sandbox refuses writes under the system temp, so `tempfile.mkdtemp()` falls back to
+  the checkout and the checkpoint *is* the repository. The label is still stable and carries no
+  username; a host with a writable temp root writes `<tmp>\…`.
+- Run ids (`pytest-5541`, `test_scenario_scenario_12_0`, `swarmbench-run-zn5rf8vg`), worktree shas and
+  `generated_at`/`host.python` are kept deliberately: they say when and with what, not who or where.
+- A temp root outside every known shape (`D:\scratch`) keeps its drive-relative prefix; its username
+  is still scrubbed, but the prefix itself is not relabelled.
+- `runner.main()` still roots its scratch tree at `tempfile.gettempdir()`. `test_partial_run_archives_no_receipt`
+  now pins `tempfile.tempdir` so the suite leaves nothing in the checkout, but a *manual* run in a
+  sandboxed checkout still drops a `swarmbench-run-*` directory there (deleted before this commit). A
+  `.gitignore` line is the durable fix and is outside this change's file scope.
+- No CI run covers this commit yet; every number above is this host, Python 3.14.9 (`.venv-check`),
+  pytest 9.2.0.

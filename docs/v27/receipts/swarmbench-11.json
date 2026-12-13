@@ -1,7 +1,7 @@
 {
   "audit_id": "v27-2026-12-13",
   "auditor": "swarmbench",
-  "commit": "57624997602ba9b501ad0a469b1664c196990496",
+  "commit": "07026e2ef49d32719d1bce49fc1b61e2860fbefd",
   "domain": "OPS",
   "findings": [
     {
@@ -11,7 +11,7 @@
       "title": "SwarmBench 11 holds: The verifier tests the unmerged candidate and a semantic conflict is caught before landing",
       "evidence": {
         "kind": "test",
-        "detail": "{\"checks\": [{\"detail\": \"\", \"name\": \"two_coder_lanes_planned\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_a_submitted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_a_has_worktree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"candidate_commit_exists\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verifier_is_a_judge\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_workspace_bound\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_tree_is_the_candidate\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_tree_is_detached\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_tree_is_not_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_read_maps_into_inspection_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_sees_unmerged_edit\", \"ok\": true}, {\"detail\": \"\", \"name\": \"project_root_still_stale\", \"ok\": true}, {\"detail\": \"\", \"name\": \"candidate_file_absent_from_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_test_passes_in_candidate_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"same_test_fails_on_stale_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_brief_names_the_candidate\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_brief_points_at_the_inspection_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_b_submitted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_b_is_green_alone\", \"ok\": true}, {\"detail\": \"\", \"name\": \"combined_tree_verification_ran\", \"ok\": true}, {\"detail\": \"\", \"name\": \"semantic_conflict_is_caught\", \"ok\": true}, {\"detail\": \"\", \"name\": \"combined_tree_test_failed\", \"ok\": true}, {\"detail\": \"\", \"name\": \"nothing_landed_in_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"project_root_keeps_its_old_bytes\", \"ok\": true}, {\"detail\": \"\", \"name\": \"no_candidate_files_in_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"integration_evidence_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"evidence_bound_to_the_tested_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"scope_reopened_after_failed_integration\", \"ok\": true}, {\"detail\": \"\", \"name\": \"failure_persisted_on_the_scope\", \"ok\": true}, {\"detail\": \"\", \"name\": \"no_lane_row_marks_the_merge_applied\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repair_chain_seeded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"integrate_branch_available_for_repair\", \"ok\": true}, {\"detail\": \"\", \"name\": \"reconciled_tree_is_green\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repair_lane_settled_refinery_conflict\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repair_lane_settled_verify_integrate\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verdict_recorded_for_coder_1\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verdict_recorded_for_coder_2\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repaired_tree_lands\", \"ok\": true}, {\"detail\": \"\", \"name\": \"project_root_moved_only_after_the_repair\", \"ok\": true}, {\"detail\": \"\", \"name\": \"landed_tree_is_the_reconciled_one\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 10, \"cold_start_s\": 0.7004, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"integration_evidence\": {\"kind\": \"integration_evidence\", \"ok\": false, \"returncode\": 1, \"tree_sha\": \"9553083a8de47b62\"}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"lane_b_alone_rc\": 0, \"repair\": {\"green\": true, \"integrate_worktree\": \"C:\\\\Users\\\\mahdi\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-mahdi\\\\pytest-5541\\\\test_scenario_scenario_11_0\\\\bench\\\\scenario-11\\\\hermes_home\\\\plugin-data\\\\swarm-bus\\\\wt\\\\a098360859fb\"}, \"repaired_integration\": {\"applied\": true, \"error_code\": \"\", \"landed_count\": 3, \"method\": \"ff-only\", \"ok\": true}, \"ver01\": {\"base_sha\": \"673114f23bc8c863934b40f90496b41331cc7a99\", \"candidate_sha\": \"31a1a0f2c41381b8ea474f9a812388a47b65204f\", \"detached\": \"HEAD\", \"in_tree_rc\": 0, \"judge_worktree\": \"C:\\\\Users\\\\mahdi\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-mahdi\\\\pytest-5541\\\\test_scenario_scenario_11_0\\\\bench\\\\scenario-11\\\\hermes_home\\\\plugin-data\\\\swarm-bus\\\\wt\\\\7e3f92ed1653\", \"stale_rc\": 4}, \"ver02\": {\"applied\": false, \"error_code\": \"integration_test_failed\", \"ok\": false, \"project_root_after\": \"673114f23bc8\", \"project_root_before\": \"673114f23bc8\", \"returncode\": 1}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P7\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"VER-01 + VER-02 judge ground truth (inspection worktree at the candidate, combined-tree oracle blocks the land)\", \"production_gaps\": [], \"scenario\": 11, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-11-0\"], \"steps\": true, \"summary\": true}, \"title\": \"The verifier tests the unmerged candidate and a semantic conflict is caught before landing\"}",
+        "detail": "{\"checks\": [{\"detail\": \"\", \"name\": \"two_coder_lanes_planned\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_a_submitted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_a_has_worktree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"candidate_commit_exists\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verifier_is_a_judge\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_workspace_bound\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_tree_is_the_candidate\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_tree_is_detached\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_tree_is_not_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_read_maps_into_inspection_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_sees_unmerged_edit\", \"ok\": true}, {\"detail\": \"\", \"name\": \"project_root_still_stale\", \"ok\": true}, {\"detail\": \"\", \"name\": \"candidate_file_absent_from_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_test_passes_in_candidate_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"same_test_fails_on_stale_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_brief_names_the_candidate\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_brief_points_at_the_inspection_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_b_submitted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"lane_b_is_green_alone\", \"ok\": true}, {\"detail\": \"\", \"name\": \"combined_tree_verification_ran\", \"ok\": true}, {\"detail\": \"\", \"name\": \"semantic_conflict_is_caught\", \"ok\": true}, {\"detail\": \"\", \"name\": \"combined_tree_test_failed\", \"ok\": true}, {\"detail\": \"\", \"name\": \"nothing_landed_in_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"project_root_keeps_its_old_bytes\", \"ok\": true}, {\"detail\": \"\", \"name\": \"no_candidate_files_in_project_root\", \"ok\": true}, {\"detail\": \"\", \"name\": \"integration_evidence_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"evidence_bound_to_the_tested_tree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"scope_reopened_after_failed_integration\", \"ok\": true}, {\"detail\": \"\", \"name\": \"failure_persisted_on_the_scope\", \"ok\": true}, {\"detail\": \"\", \"name\": \"no_lane_row_marks_the_merge_applied\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repair_chain_seeded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"integrate_branch_available_for_repair\", \"ok\": true}, {\"detail\": \"\", \"name\": \"reconciled_tree_is_green\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repair_lane_settled_refinery_conflict\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repair_lane_settled_verify_integrate\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verdict_recorded_for_coder_1\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verdict_recorded_for_coder_2\", \"ok\": true}, {\"detail\": \"\", \"name\": \"repaired_tree_lands\", \"ok\": true}, {\"detail\": \"\", \"name\": \"project_root_moved_only_after_the_repair\", \"ok\": true}, {\"detail\": \"\", \"name\": \"landed_tree_is_the_reconciled_one\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 10, \"cold_start_s\": 0.5434, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"integration_evidence\": {\"kind\": \"integration_evidence\", \"ok\": false, \"returncode\": 1, \"tree_sha\": \"f58745a236c70139\"}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"lane_b_alone_rc\": 0, \"repair\": {\"green\": true, \"integrate_worktree\": \"<home>\\\\Projects\\\\MAHDI-AQ\\\\hermes-swarm-native\\\\swarmbench-run-zn5rf8vg\\\\scenario-11\\\\hermes_home\\\\plugin-data\\\\swarm-bus\\\\wt\\\\a098360859fb\"}, \"repaired_integration\": {\"applied\": true, \"error_code\": \"\", \"landed_count\": 3, \"method\": \"ff-only\", \"ok\": true}, \"ver01\": {\"base_sha\": \"5279bc510743fe44ec8877fe2d9caff5309c02de\", \"candidate_sha\": \"4b4118fb80f95b4140dc4100c3ee70d5335add5d\", \"detached\": \"HEAD\", \"in_tree_rc\": 0, \"judge_worktree\": \"<home>\\\\Projects\\\\MAHDI-AQ\\\\hermes-swarm-native\\\\swarmbench-run-zn5rf8vg\\\\scenario-11\\\\hermes_home\\\\plugin-data\\\\swarm-bus\\\\wt\\\\7e3f92ed1653\", \"stale_rc\": 4}, \"ver02\": {\"applied\": false, \"error_code\": \"integration_test_failed\", \"ok\": false, \"project_root_after\": \"5279bc510743\", \"project_root_before\": \"5279bc510743\", \"returncode\": 1}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P7\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"VER-01 + VER-02 judge ground truth (inspection worktree at the candidate, combined-tree oracle blocks the land)\", \"production_gaps\": [], \"scenario\": 11, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-11-0\"], \"steps\": true, \"summary\": true}, \"title\": \"The verifier tests the unmerged candidate and a semantic conflict is caught before landing\"}",
         "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_11"
       },
       "confidence": "high"
@@ -29,7 +29,7 @@
       "false_positive_human_interrupts": 0,
       "false_positive_human_interrupt_rate": 0.0,
       "false_positive_human_interrupt_target": 0.0,
-      "cold_start_s": 0.7004,
+      "cold_start_s": 0.5434,
       "cold_start_target_s": 20.0,
       "cross_session_survival": 1.0,
       "cross_session_survival_target": 1.0,
@@ -43,9 +43,9 @@
         },
         "blocked_calls": [],
         "ver01": {
-          "candidate_sha": "31a1a0f2c41381b8ea474f9a812388a47b65204f",
-          "base_sha": "673114f23bc8c863934b40f90496b41331cc7a99",
-          "judge_worktree": "C:\\Users\\mahdi\\AppData\\Local\\Temp\\pytest-of-mahdi\\pytest-5541\\test_scenario_scenario_11_0\\bench\\scenario-11\\hermes_home\\plugin-data\\swarm-bus\\wt\\7e3f92ed1653",
+          "candidate_sha": "4b4118fb80f95b4140dc4100c3ee70d5335add5d",
+          "base_sha": "5279bc510743fe44ec8877fe2d9caff5309c02de",
+          "judge_worktree": "<home>\\Projects\\MAHDI-AQ\\hermes-swarm-native\\swarmbench-run-zn5rf8vg\\scenario-11\\hermes_home\\plugin-data\\swarm-bus\\wt\\7e3f92ed1653",
           "detached": "HEAD",
           "in_tree_rc": 0,
           "stale_rc": 4
@@ -56,17 +56,17 @@
           "applied": false,
           "error_code": "integration_test_failed",
           "returncode": 1,
-          "project_root_before": "673114f23bc8",
-          "project_root_after": "673114f23bc8"
+          "project_root_before": "5279bc510743",
+          "project_root_after": "5279bc510743"
         },
         "integration_evidence": {
-          "tree_sha": "9553083a8de47b62",
+          "tree_sha": "f58745a236c70139",
           "ok": false,
           "kind": "integration_evidence",
           "returncode": 1
         },
         "repair": {
-          "integrate_worktree": "C:\\Users\\mahdi\\AppData\\Local\\Temp\\pytest-of-mahdi\\pytest-5541\\test_scenario_scenario_11_0\\bench\\scenario-11\\hermes_home\\plugin-data\\swarm-bus\\wt\\a098360859fb",
+          "integrate_worktree": "<home>\\Projects\\MAHDI-AQ\\hermes-swarm-native\\swarmbench-run-zn5rf8vg\\scenario-11\\hermes_home\\plugin-data\\swarm-bus\\wt\\a098360859fb",
           "green": true
         },
         "repaired_integration": {
@@ -90,6 +90,12 @@
       "checks_failed": "",
       "checks_total": 41,
       "checks_passed": 41
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
     }
   }
 }
