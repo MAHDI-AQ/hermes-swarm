@@ -1099,6 +1099,18 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 prov_kw: dict[str, Any] = {}
                 if allow_dep_install and _t._BUS_CAPS.has(_t._driver.provision_worker_worktree, "allow_dep_install"):
                     prov_kw["allow_dep_install"] = True
+                # SILENT-06: branch from the scope's recorded base (fork/resume) when it has one,
+                # and record the row against the live connection (SILENT-02).
+                base_fn = getattr(_t._driver, "worktree_base_sha", None)
+                wt_base = ""
+                if callable(base_fn):
+                    with contextlib.suppress(Exception):
+                        lp_dict = scope_lp if isinstance(scope_lp, dict) else {}
+                        wt_base = str(base_fn(wt_proj, lp_dict.get("git_base_sha")) or "")
+                if wt_base and _t._BUS_CAPS.has(_t._driver.provision_worker_worktree, "base_sha"):
+                    prov_kw["base_sha"] = wt_base
+                if _t._BUS_CAPS.has(_t._driver.provision_worker_worktree, "conn"):
+                    prov_kw["conn"] = conn
                 cand_wt = _t._driver.provision_worker_worktree(wt_proj, _t._bus_root_for_conn(conn), scope_id, lane_name, **prov_kw)
                 if isinstance(cand_wt, dict) and cand_wt.get("mode") == "worktree" and cand_wt.get("worktree_path"):
                     wt_info = cand_wt

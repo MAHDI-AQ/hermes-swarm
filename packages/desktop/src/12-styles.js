@@ -1218,6 +1218,106 @@ const CSS = `
   .hsw-past-row-open{display:none}
   .hsw-paused-head{flex-wrap:wrap}
 }
+/* ── OBS-10 section error cards: a malformed payload degrades one region, never the cockpit ── */
+.hsw-error-card{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border:1px solid color-mix(in srgb,var(--ui-red) 45%,var(--ui-stroke-tertiary));border-radius:10px;background:color-mix(in srgb,var(--ui-red) 8%,var(--ui-bg-elevated));color:var(--ui-text-secondary);font-size:.78rem}
+.hsw-error-card-head{display:flex;align-items:center;gap:8px;min-width:0;color:var(--ui-red)}
+.hsw-error-card-title{font-weight:600;color:var(--ui-text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-error-card-detail{min-width:0;overflow-wrap:anywhere;color:var(--ui-text-tertiary);font-size:.7rem;direction:ltr;text-align:start}
+.hsw-error-card-btn{align-self:flex-start;display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:0 12px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.76rem;cursor:pointer}
+.hsw-error-card-btn:hover{background:var(--ui-row-hover-background);border-color:var(--ui-accent)}
+.hsw-error-card-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+
+/* ── OBS-06 binary & rename cards + diff hunk windowing ── */
+.hsw-binary-card,.hsw-rename-card{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;padding:6px 8px;border:1px dashed var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.72rem;text-align:start}
+.hsw-binary-ico{color:var(--ui-text-quaternary)}
+.hsw-binary-title{font-weight:600;color:var(--ui-text-primary)}
+.hsw-binary-hint{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-rename-from{color:var(--ui-text-quaternary);text-decoration:line-through;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.hsw-rename-to{color:var(--ui-text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis}
+.hsw-rename-arrow{color:var(--ui-accent);flex:none}
+.hsw-diff-more{display:flex;align-items:center;gap:8px;justify-content:space-between;flex-wrap:wrap;padding:4px 6px 0;border-top:1px dashed var(--ui-stroke-tertiary);font-size:.7rem}
+.hsw-diff-more .hsw-link{background:none;border:0;padding:0;color:var(--ui-accent);cursor:pointer;font-size:.72rem}
+
+/* ── UX-10 Settings ▸ Plugins page ── */
+.hsw-settings{display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%}
+.hsw-settings-head{display:flex;flex-direction:column;gap:2px;min-width:0}
+.hsw-settings-title{font-weight:600;font-size:.92rem;color:var(--ui-text-primary)}
+.hsw-settings-version{font-size:.74rem;overflow-wrap:anywhere}
+.hsw-settings-notice{padding:8px 10px;border:1px solid color-mix(in srgb,var(--ui-yellow) 40%,var(--ui-stroke-tertiary));border-radius:8px;background:color-mix(in srgb,var(--ui-yellow) 10%,var(--ui-bg-elevated));color:var(--ui-text-secondary);font-size:.75rem}
+.hsw-settings-group{display:flex;flex-direction:column;gap:8px;min-width:0}
+.hsw-settings-hint{font-size:.72rem;min-width:0}
+.hsw-settings-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;min-width:0;padding:8px 0;border-top:1px solid var(--ui-stroke-tertiary)}
+.hsw-settings-row:first-of-type{border-top:0}
+.hsw-settings-row-label{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
+.hsw-settings-label{font-size:.78rem;font-weight:600;color:var(--ui-text-primary)}
+.hsw-settings-desc{font-size:.7rem;line-height:1.35;max-width:52ch}
+.hsw-settings-row-control{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 0 auto;max-width:60%}
+.hsw-settings-choices{display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.hsw-settings-pill{min-height:24px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.7rem;cursor:pointer}
+.hsw-settings-pill.is-on{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 18%,transparent);color:var(--ui-text-primary)}
+.hsw-settings-pill:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-toggle{min-width:64px;min-height:24px;padding:0 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.7rem;cursor:pointer}
+.hsw-settings-toggle.is-on{border-color:var(--ui-green);background:color-mix(in srgb,var(--ui-green) 18%,transparent);color:var(--ui-text-primary)}
+.hsw-settings-input{min-width:0;width:190px;max-width:100%;min-height:26px;padding:2px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.76rem}
+.hsw-settings-input:disabled{opacity:.6;cursor:not-allowed}
+.hsw-settings-input:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-textarea{width:260px;resize:vertical;line-height:1.35}
+.hsw-settings-advanced-toggle{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:30px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.78rem;font-weight:600;text-align:start;cursor:pointer}
+.hsw-settings-advanced-toggle:hover{background:var(--ui-row-hover-background)}
+.hsw-settings-advanced-toggle:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-caret{color:var(--ui-text-quaternary);flex:none}
+.hsw-settings-advanced{display:flex;flex-direction:column;gap:8px;padding-top:4px;min-width:0}
+.hsw-settings-advanced-list{display:flex;flex-direction:column;gap:0;min-width:0}
+.hsw-settings-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--ui-stroke-tertiary)}
+.hsw-settings-btn{min-height:28px;padding:0 12px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.76rem;cursor:pointer}
+.hsw-settings-btn.is-primary{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 22%,var(--ui-bg-tertiary))}
+.hsw-settings-btn:disabled{opacity:.5;cursor:default}
+.hsw-settings-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-status{font-size:.72rem;color:var(--ui-text-tertiary);min-width:0;overflow-wrap:anywhere}
+.hsw-settings-status.is-error{color:var(--ui-red)}
+.hsw-settings-status.is-saved{color:var(--ui-green)}
+
+/* ── UX-08 RTL: the cockpit container carries dir=rtl, everything below mirrors with it ── */
+[dir="rtl"] .hsw-root,[dir="rtl"] .hsw-panel{direction:rtl}
+[dir="rtl"] .hsw-band-caret,[dir="rtl"] .hsw-file-caret,[dir="rtl"] .hsw-settings-caret,[dir="rtl"] .hsw-rename-arrow,[dir="rtl"] .hsw-past-row-open{transform:scaleX(-1)}
+/* the timeline/scrubber axis is time: it stays LTR-ordered (labels isolate themselves) */
+[dir="rtl"] .hsw-prog-track,[dir="rtl"] .hsw-rubric-bar{direction:rtl}
+[dir="rtl"] .hsw-band,[dir="rtl"] .hsw-status-pill,[dir="rtl"] .hsw-tab,[dir="rtl"] .hsw-filter-pill,[dir="rtl"] .hsw-settings-pill,[dir="rtl"] .hsw-settings-toggle{padding-inline:10px;padding-block:0}
+[dir="rtl"] .hsw-settings-row-label,[dir="rtl"] .hsw-settings-head,[dir="rtl"] .hsw-error-card,[dir="rtl"] .hsw-rename-card,[dir="rtl"] .hsw-binary-card{text-align:start}
+[dir="rtl"] .hsw-settings-row-control,[dir="rtl"] .hsw-settings-choices{justify-content:flex-start}
+[dir="rtl"] .hsw-diff-more{flex-direction:row-reverse}
+[dir="rtl"] .hsw-mono{letter-spacing:0}
+
+/* ── OBS-03 responsive breakpoints: half-screen IDE splits and the mobile remote view ── */
+@media (max-width: 720px){
+  .hsw-panel{max-height:none;border-radius:10px}
+  .hsw-head{padding-inline:8px}
+  .hsw-toolbar{flex-wrap:wrap;gap:6px;padding-inline:8px}
+  .hsw-toolbar .hsw-search{flex:1 1 100%;max-width:none}
+  .hsw-triage-bar{flex-wrap:nowrap;overflow-x:auto;max-width:100%;scrollbar-width:thin}
+  .hsw-tabs{overflow-x:auto;scrollbar-width:thin}
+  .hsw-files-gallery{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .hsw-ws-grid,.hsw-pod-grid,.hsw-team-grid,.hsw-members-grid{grid-template-columns:minmax(0,1fr)}
+  .hsw-drawer,.hsw-palette-dialog,.hsw-past-drawer{max-width:min(96vw,720px)}
+}
+@media (max-width: 480px){
+  .hsw-panel{height:auto!important;min-height:0;max-height:none;border-radius:8px}
+  .hsw-panel .hsw-resize{display:none}
+  .hsw-tab{min-height:34px;padding-inline:6px;font-size:.72rem}
+  .hsw-band,.hsw-status-pill{min-height:32px}
+  .hsw-files-gallery{grid-template-columns:minmax(0,1fr)}
+  .hsw-diff-split-row{grid-template-columns:minmax(0,1fr)}
+  .hsw-diff-split-cell+.hsw-diff-split-cell{border-inline-start:0;border-top:1px solid var(--ui-stroke-tertiary)}
+  .hsw-settings-row{flex-direction:column;align-items:stretch;gap:6px}
+  .hsw-settings-row-control{max-width:100%;justify-content:flex-start}
+  .hsw-settings-input,.hsw-settings-textarea{width:100%}
+  .hsw-settings-choices{justify-content:flex-start}
+  .hsw-settings-btn,.hsw-error-card-btn{min-height:34px}
+  .hsw-error-card-btn{width:100%}
+  .hsw-rename-card,.hsw-binary-card{gap:6px}
+  .hsw-drawer,.hsw-palette-dialog,.hsw-past-drawer{max-width:100vw;border-radius:0}
+}
+
 `
 
 const STYLE_ID = 'hermes-swarm-surface'

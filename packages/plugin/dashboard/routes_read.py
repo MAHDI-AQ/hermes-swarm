@@ -813,9 +813,12 @@ def flamegraph_endpoint(
         step_cols = _auth._table_columns(conn, "steps")
         deps_expr = "depends_on_json" if "depends_on_json" in step_cols else "'[]' AS depends_on_json"
         cost_expr = "cost_usd" if "cost_usd" in step_cols else "0.0 AS cost_usd"
+        attempt_expr = "attempt" if "attempt" in step_cols else "1 AS attempt"
+        edges_expr = "edges_json" if "edges_json" in step_cols else "'[]' AS edges_json"
         step_rows = conn.execute(
-            f"SELECT step_id, name, kind, status, child_session, started_ts, ended_ts, {deps_expr}, {cost_expr} "
-            f"FROM steps WHERE scope_id=? ORDER BY step_id ASC LIMIT 200",
+            f"SELECT step_id, name, kind, status, child_session, started_ts, ended_ts, {deps_expr}, {cost_expr},"
+            f" {attempt_expr}, {edges_expr}"
+            f" FROM steps WHERE scope_id=? ORDER BY step_id ASC LIMIT 200",
             (target_scope,),
         ).fetchall()
 
@@ -1018,6 +1021,36 @@ def flamegraph_endpoint(
                     }
                 )
 
+        # OBS-07: teach the flamegraph the room's control flow (declarative edges) and its
+        # re-attempts, so a lane that ran three times is three bars and a loop edge is visible
+        # instead of being collapsed into one step. Best-effort: a hub that cannot answer leaves
+        # the plain span list intact.
+        edges: list[dict[str, Any]] = []
+        edge_counts: dict[str, int] = {}
+        retry_spans = 0
+        _hub_fn = getattr(board, "_event_hub_module", None)
+        _hub_mod = _hub_fn() if callable(_hub_fn) else None
+        annotate = getattr(_hub_mod, "annotate_flamegraph", None) if _hub_mod is not None else None
+        if callable(annotate):
+            try:
+                step_payloads = [
+                    {
+                        "step_id": int(r[0]),
+                        "name": str(r[1] or ""),
+                        "attempt": int(r[9] or 1),
+                        "edges_json": r[10],
+                    }
+                    for r in step_rows
+                ]
+                annotated = annotate(spans, step_payloads) or {}
+                if isinstance(annotated.get("spans"), list):
+                    spans = annotated["spans"]
+                edges = list(annotated.get("edges") or [])
+                edge_counts = dict(annotated.get("edge_counts") or {})
+                retry_spans = int(annotated.get("retry_spans") or 0)
+            except Exception:
+                edges, edge_counts, retry_spans = [], {}, 0
+
         return {
             "ok": True,
             "root_swarm_id": root_id,
@@ -1025,6 +1058,9 @@ def flamegraph_endpoint(
             "total_dur_ms": max_end_ms,
             "total_tokens": total_tokens,
             "spans": spans,
+            "edges": edges,
+            "edge_counts": edge_counts,
+            "retry_spans": retry_spans,
         }
     except Exception as exc:
         return _auth._error_payload("internal", f"flamegraph failed: {_auth._redact_error_text(exc)}")

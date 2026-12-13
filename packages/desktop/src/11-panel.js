@@ -1,5 +1,40 @@
 // ── files cockpit & command palette ──────────────────────────────────────
 
+// OBS-06: not every artifact is text. A binary payload has no readable diff, and a rename has two
+// paths — rendering either as a plain file chip (or as mojibake in the diff viewer) is a lie.
+const BINARY_FILE_RE = /\.(pdf|zip|gz|tgz|bz2|xz|7z|tar|rar|mp4|mov|webm|mkv|mp3|wav|ogg|opus|woff2?|ttf|otf|eot|so|dll|dylib|exe|bin|dat|class|jar|wasm|parquet|db|sqlite|onnx|pt|safetensors)$/i
+const BINARY_MIME_RE = /^(application\/(zip|x-tar|x-gzip|gzip|pdf|octet-stream|x-7z-compressed|x-rar-compressed|x-bzip2|vnd\.rar))$/
+
+/** True when the entry carries bytes this cockpit must not try to render as text. */
+export function isBinaryArtifact(item) {
+  if (!item || typeof item !== 'object') return false
+  if (item.is_binary === true || item.binary === true) return true
+  if (isRasterImageAttachment(item)) return false
+  if (isDiffAttachment(item, String(item.text || item.body || ''))) return false
+  const mime = String(item.mime || item.mime_type || '').toLowerCase().split(';')[0].trim()
+  if (mime && BINARY_MIME_RE.test(mime)) return true
+  if (mime.startsWith('audio/') || mime.startsWith('video/') || mime.startsWith('font/')) return true
+  return BINARY_FILE_RE.test(String(item.name || item.path || ''))
+}
+
+/** `{ from, to }` when the entry is a rename, else null. */
+export function artifactRenameInfo(item) {
+  if (!item || typeof item !== 'object') return null
+  const meta = item.meta && typeof item.meta === 'object' ? item.meta : {}
+  const from = String(item.old_path || item.previous_path || item.renamed_from || item.orig_path || meta.old_path || meta.previous_path || '').trim()
+  if (!from) return null
+  const to = String(item.new_path || item.renamed_to || item.path || item.name || meta.new_path || '').trim()
+  if (!to || to === from) return null
+  return { from, to }
+}
+
+/** Compact detail line for a rename card: `src/a.ts → src/b.ts` with a similarity hint when known. */
+function renameDetail(item, info) {
+  const meta = item && item.meta && typeof item.meta === 'object' ? item.meta : {}
+  const pct = Number(item.similarity ?? meta.similarity ?? 0)
+  return pct > 0 && pct <= 100 ? `${Math.round(pct)}%` : ''
+}
+
 const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
   const [filter, setFilter] = useState('all')
   const [query, setQuery] = useState('')
@@ -244,7 +279,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                     children: filteredList.map((item, idx) => {
                       const key = String(item.sha256 || item.artifact_id || item.id || `${item.name || 'f'}-${idx}`)
                       const artScope = item.scope_id || (scopeId === 'all' ? '' : scopeId || '')
-                      const canOpen = Boolean(item.sha256 || item.artifact_id || item.id || item.text || item.body)
+                      const binary = isBinaryArtifact(item)
+                      const rename = artifactRenameInfo(item)
+                      const bytesTxt = formatBytesShort(item.bytes ?? item.byte_size)
+                      const canOpen = !binary && Boolean(item.sha256 || item.artifact_id || item.id || item.text || item.body)
                       const isOpen = openKey === key
                       const sid = resolveProducerSession(item)
                       return jsxs(
@@ -319,6 +357,41 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                               },
                               'top'
                             ),
+                            rename
+                              ? jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-rename-card',
+                                    'data-hsw-rename': rename.from,
+                                    children: [
+                                      jsx('span', { className: 'hsw-chip', children: t('files.renamed') }, 'tp'),
+                                      jsx('span', { className: 'hsw-rename-from hsw-mono', title: rename.from, children: shortPath(rename.from) }, 'fr'),
+                                      jsx('span', { className: 'hsw-rename-arrow', 'aria-hidden': 'true', children: '→' }, 'ar'),
+                                      jsx('span', { className: 'hsw-rename-to hsw-mono', title: rename.to, children: shortPath(rename.to) }, 'to'),
+                                      renameDetail(item, rename)
+                                        ? jsx('span', { className: 'hsw-mono hsw-dim', children: renameDetail(item, rename) }, 'pct')
+                                        : null
+                                    ]
+                                  },
+                                  'ren'
+                                )
+                              : null,
+                            binary
+                              ? jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-binary-card',
+                                    'data-hsw-binary': String(item.name || item.path || 'binary'),
+                                    children: [
+                                      jsx('span', { className: 'hsw-binary-ico', 'aria-hidden': 'true', children: '◼' }, 'ico'),
+                                      jsx('span', { className: 'hsw-binary-title', children: t('files.binaryTitle') }, 'ti'),
+                                      bytesTxt ? jsx('span', { className: 'hsw-mono hsw-dim', children: bytesTxt }, 'sz') : null,
+                                      jsx('span', { className: 'hsw-binary-hint hsw-dim', children: t('files.binaryHint') }, 'hint')
+                                    ]
+                                  },
+                                  'bin'
+                                )
+                              : null,
                             Array.isArray(item.rubric || (item.meta && item.meta.rubric)) &&
                             (item.rubric || item.meta.rubric).length
                               ? jsx(
@@ -364,14 +437,20 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                               : null,
                             isOpen && canOpen
                               ? jsx(
-                                  FilePreviewDrawer,
+                                  SwarmSection,
                                   {
+                                    id: 'drawer:file',
+                                    label: item.name || item.path || '',
+                                    resetKey: `${key}|${openKey}`,
                                     t,
-                                    ctx,
-                                    viewer,
-                                    scopeId: artScope,
-                                    att: item,
-                                    onClose: () => setOpenKey('')
+                                    children: jsx(FilePreviewDrawer, {
+                                      t,
+                                      ctx,
+                                      viewer,
+                                      scopeId: artScope,
+                                      att: item,
+                                      onClose: () => setOpenKey('')
+                                    })
                                   },
                                   'pv'
                                 )
@@ -625,7 +704,8 @@ const Panel = memo(function Panel({
   onLoadOlderBoard,
   telemetry,
   storedSession = '',
-  surface = 'cockpit'
+  surface = 'cockpit',
+  dir = 'ltr'
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
@@ -885,18 +965,24 @@ const Panel = memo(function Panel({
                   selectedId: uiAt(ui, uiKey, 'pastSwarm') || '',
                   onSelect: id => setPastSwarm(uiKey, id)
                 })
-              : jsx(GraphTab, {
-                state: data,
-                onSelectMember: openMemberDrawer,
-                onOpenBoardSeq: openBoardSeq,
-                onSelectWorkstream: openWorkstream,
-                initialMode: graphLaunch.mode,
-                modeNonce: graphLaunch.nonce,
-                ctx,
-                viewer,
-                scopeId,
-                onMutate,
-                t
+              : jsx(SwarmSection, {
+                id: 'canvas:graph',
+                label: t('tab.graph'),
+                resetKey: `canvas:graph|${scopeId || 'all'}|${graphLaunch.mode}|${graphLaunch.nonce}`,
+                t,
+                children: jsx(GraphTab, {
+                  state: data,
+                  onSelectMember: openMemberDrawer,
+                  onOpenBoardSeq: openBoardSeq,
+                  onSelectWorkstream: openWorkstream,
+                  initialMode: graphLaunch.mode,
+                  modeNonce: graphLaunch.nonce,
+                  ctx,
+                  viewer,
+                  scopeId,
+                  onMutate,
+                  t
+                })
               })
 
   const swarmShort = ((data.root_swarm || data.swarm || {}).short) || 'room'
@@ -910,6 +996,9 @@ const Panel = memo(function Panel({
     'aria-label': t('panel.label'),
     'data-mount-id': mountId,
     'data-hsw-surface': surface,
+    'data-hsw-section': 'cockpit',
+    'data-hsw-dir': dir,
+    dir,
     onPointerDownCapture: () => {
       _lastActivePaneId = mountId
     },
@@ -944,36 +1033,70 @@ const Panel = memo(function Panel({
         'head'
       ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
-      jsx('div', { className: 'hsw-body', children: body }, 'body'),
-      jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
-      jsx(MediaLightbox, { t, ctx, viewer, fxMode }, 'lightbox'),
-      jsx(MascotStudioModal, { t, data, telemetry, onSelectMember: openMemberDrawer, fxMode }, 'studio'),
       jsx(
-        CommandPalette,
+        'div',
         {
+          className: 'hsw-body',
+          'data-hsw-tab': tab,
+          children: jsx(SwarmSection, {
+            id: `tab:${tab}`,
+            label: t(`tab.${tab}`),
+            resetKey: `${tab}|${Number(data.board_head_seq ?? data.head_seq ?? 0) || 0}`,
+            t,
+            children: body
+          })
+        },
+        'body'
+      ),
+      jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
+      jsx(
+        SwarmSection,
+        { id: 'drawer:lightbox', label: '', resetKey: swarmShort, t, children: jsx(MediaLightbox, { t, ctx, viewer, fxMode }) },
+        'lightbox'
+      ),
+      jsx(
+        SwarmSection,
+        { id: 'drawer:studio', label: '', resetKey: swarmShort, t, children: jsx(MascotStudioModal, { t, data, telemetry, onSelectMember: openMemberDrawer, fxMode }) },
+        'studio'
+      ),
+      jsx(
+        SwarmSection,
+        {
+          id: 'drawer:palette',
+          label: t('palette.label'),
+          resetKey: swarmShort,
           t,
-          open: paletteOpen,
-          data,
-          onClose: () => setPaletteOpen(false),
-          onSelectTab: onTab,
-          onSelectGraphMode: handleSelectGraphMode,
-          onSelectMember: openMemberDrawer,
-          onSelectWorkstream: openWorkstream,
-          onToggleFx: handleToggleFx,
-          onExportBundle: handleExportBundle
+          children: jsx(CommandPalette, {
+            t,
+            open: paletteOpen,
+            data,
+            onClose: () => setPaletteOpen(false),
+            onSelectTab: onTab,
+            onSelectGraphMode: handleSelectGraphMode,
+            onSelectMember: openMemberDrawer,
+            onSelectWorkstream: openWorkstream,
+            onToggleFx: handleToggleFx,
+            onExportBundle: handleExportBundle
+          })
         },
         'palette'
       ),
       pastOpen
         ? jsx(
-            PastSwarmsDrawer,
+            SwarmSection,
             {
+              id: 'drawer:past',
+              label: t('tab.past'),
+              resetKey: `${swarmShort}|past`,
               t,
-              ctx,
-              viewer,
-              storedSession,
-              onMutate,
-              onClose: () => setPastOpen(false)
+              children: jsx(PastSwarmsDrawer, {
+                t,
+                ctx,
+                viewer,
+                storedSession,
+                onMutate,
+                onClose: () => setPastOpen(false)
+              })
             },
             'past'
           )
@@ -982,67 +1105,15 @@ const Panel = memo(function Panel({
   })
 })
 
-function useSwarmHostNotifications(ctx, data, t) {
-  const prevRef = useRef(null)
-  const lastKeyRef = useRef('')
-
+/**
+ * UX-07 — the surface is a FEED, not the observer. Snapshots, dedupe and emission live at the plugin
+ * root (00-notify.js) and are keyed on `(root_swarm_id, transition, seq)`, so collapsing the panel,
+ * switching scope or running two swarms at once can neither lose nor duplicate a notification.
+ */
+function useRootSwarmNotifications(ctx, data, t) {
   useEffect(() => {
     if (!data || data.ok !== true) return
-    const status = data.status || {}
-    const awaiting = data.awaiting || {}
-    const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : null
-    const prefs = data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
-    const allowNotify = prefs.notify_on_complete !== false
-    const closed = Boolean(status.closed)
-    const needsYou = !closed && Boolean(awaiting.needs_you ?? (data.overview && data.overview.needs_you))
-    const campState = camp ? String(camp.state || '').toLowerCase() : ''
-    const curEpoch = camp ? Number(camp.current_epoch) || 0 : 0
-    const budgetSt = camp && camp.budget_status ? String(camp.budget_status.status || '').toLowerCase() : ''
-    const title = String((data.root_swarm && data.root_swarm.title) || (data.overview && data.overview.goal_title) || 'Hermes Swarm')
-    const prog = (data.overview && data.overview.summary_progress) || {}
-    const done = Number(prog.done_only ?? prog.done) || 0
-    const total = Number(prog.total) || 0
-
-    const prev = prevRef.current
-    prevRef.current = { closed, needsYou, campState, curEpoch, budgetSt }
-    if (!prev) return
-
-    const emitNotify = (key, body) => {
-      if (!allowNotify || lastKeyRef.current === key) return
-      lastKeyRef.current = key
-      try {
-        if (ctx && ctx.os && typeof ctx.os.notify === 'function') {
-          ctx.os.notify({ title, body })
-        }
-      } catch {
-        /* isolate host notify */
-      }
-    }
-    const emitPet = text => {
-      try {
-        if (ctx && ctx.pet && typeof ctx.pet.say === 'function') {
-          ctx.pet.say(text)
-        }
-      } catch {
-        /* isolate host pet */
-      }
-    }
-
-    if (!prev.closed && closed) {
-      const msg = t ? t('campaign.notifyComplete', done, total) : `Swarm completed (${done}/${total} tasks).`
-      emitNotify(`closed:${done}:${total}`, msg)
-      emitPet(msg)
-    } else if (camp && prev.campState !== campState && (campState === 'converged' || campState === 'completed')) {
-      const msg = t ? t('campaign.notifyConverged', curEpoch) : `Campaign converged at Epoch E${curEpoch}.`
-      emitNotify(`converged:${curEpoch}`, msg)
-      emitPet(msg)
-    } else if (!prev.needsYou && needsYou) {
-      emitNotify(`needs_you:${data.board_head_seq || 0}`, t ? t('campaign.notifyNeedsYou') : 'Swarm needs your decision.')
-    } else if (camp && ((prev.budgetSt !== 'freeze_100' && budgetSt === 'freeze_100') || (prev.campState !== 'paused' && campState === 'paused'))) {
-      emitNotify(`paused:${curEpoch}:${budgetSt}`, t ? t('campaign.notifyPaused') : 'Campaign paused (budget or user stop).')
-    } else if (camp && curEpoch > prev.curEpoch && prev.curEpoch > 0) {
-      emitPet(t ? t('campaign.petEpoch', prev.curEpoch, curEpoch) : `Epoch E${prev.curEpoch} verified — advancing to E${curEpoch}!`)
-    }
+    observeRootSwarmState(data, makeRootSwarmNotifyHooks(ctx, t))
   }, [ctx, data, t])
 }
 
@@ -1050,6 +1121,9 @@ function useSwarmHostNotifications(ctx, data, t) {
 
 function SwarmSurface({ ctx }) {
   const t = usePluginI18n(ID)
+  // UX-08 — the cockpit container itself carries the direction, so Arabic flips the whole surface
+  // (tabs, drawers, canvases, chips) even when the host shell keeps a LTR document.
+  const dir = useCockpitDir(ctx)
   const { sessionId, storedSessionId } = useComposerSession()
   const viewer = sessionId || ''
   const effStoredSession = storedSessionId || ''
@@ -1449,7 +1523,7 @@ function SwarmSurface({ ctx }) {
 
   useEffect(() => retainFxLayer(), [])
 
-  useSwarmHostNotifications(ctx, data, t)
+  useRootSwarmNotifications(ctx, data, t)
 
   useEffect(() => {
     if (!viewer) return undefined
@@ -1516,6 +1590,8 @@ function SwarmSurface({ ctx }) {
     value: paneCtxValue,
     children: jsxs('div', {
       className: 'hsw-root',
+      dir,
+      'data-hsw-dir': dir,
       'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
       'data-mount-id': mountIdRef.current,
       'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
@@ -1524,30 +1600,37 @@ function SwarmSurface({ ctx }) {
       children: [
         expanded
           ? jsx(
-              Panel,
+              SwarmSection,
               {
+                id: 'cockpit',
+                label: t('v20.settingsTitle'),
+                resetKey: `cockpit|${effStoredSession || viewer}|${scopeId}`,
                 t,
-                ctx,
-                viewer,
-                scopeId,
-                data,
-                ui,
-                uiKey,
-                tab,
-                height,
-                wsLive: events.live,
-                selectedMember,
-                onSelectMember: setSelectedMember,
-                onTab: onTabChange,
-                onSelectScope,
-                onClose,
-                onAsk,
-                onOpenSession,
-                onMutate,
-                onLoadOlderBoard: loadOlderBoard,
-                telemetry: tele,
-                storedSession: effStoredSession,
-                surface
+                children: jsx(Panel, {
+                  t,
+                  ctx,
+                  viewer,
+                  scopeId,
+                  data,
+                  ui,
+                  uiKey,
+                  tab,
+                  height,
+                  wsLive: events.live,
+                  selectedMember,
+                  onSelectMember: setSelectedMember,
+                  onTab: onTabChange,
+                  onSelectScope,
+                  onClose,
+                  onAsk,
+                  onOpenSession,
+                  onMutate,
+                  onLoadOlderBoard: loadOlderBoard,
+                  telemetry: tele,
+                  storedSession: effStoredSession,
+                  surface,
+                  dir
+                })
               },
               'panel'
             )

@@ -19,6 +19,39 @@ _STREAM_OR_TOOL_EVENTS = _COALESCE_EVENTS | frozenset(
 )
 _CRITICAL_EVENT_PREFIXES = ("scope.", "board.", "lifecycle.", "step.", "escalation.")
 _LOW_PRIO_EVENTS = _COALESCE_EVENTS | _ACTIVITY_COALESCE_EVENTS | _SLOW_COALESCE_EVENTS
+
+#: Events a client cannot reconstruct and must never lose silently (SILENT-07). They carry the
+#: same prio-0 treatment as critical lifecycle events, but unlike those they are also protected
+#: from the *lossy* paths: bridge-queue eviction and the per-subscriber asyncio.Queue coalescer.
+#: When one of them really has to go (a saturated queue of nothing but protected events) the
+#: replacement event is stamped ``resync: True`` so WS/SSE clients refetch ``/state`` instead of
+#: painting a board that is missing a scope close, an escalation or a ``board.post``.
+_PROTECTED_EVENT_PREFIXES = ("scope.", "escalation.", "board.", "lifecycle.", "step.")
+_PROTECTED_EVENTS = frozenset({"board.post"})
+
+#: Bridge queue may grow past ``_BRIDGE_QUEUE_MAX`` for protected events (bounded overflow);
+#: beyond this absolute ceiling the oldest protected entry is dropped *with a resync marker*.
+_BRIDGE_QUEUE_HARD_CAP = 4096
+
+
+def _is_protected_event(event_type: str) -> bool:
+    """True for events that must survive queue pressure (scope/escalation/board/step)."""
+    txt = str(event_type or "")
+    return txt in _PROTECTED_EVENTS or txt.startswith(_PROTECTED_EVENT_PREFIXES)
+
+
+def _resync_stamped(item: dict[str, Any], dropped: dict[str, Any], *, reason: str) -> dict[str, Any]:
+    """Mark *item* as following a dropped protected event so clients can resync (SILENT-07)."""
+    out = dict(item)
+    out["resync"] = True
+    out["resync_reason"] = reason
+    out["resync_dropped_type"] = str(dropped.get("type") or "")
+    try:
+        out["coalesced"] = int(out.get("coalesced", 0)) + int(dropped.get("coalesced", 0)) + 1
+    except (TypeError, ValueError):
+        out["coalesced"] = int(dropped.get("coalesced", 0)) + 1
+    return out
+
 _COALESCE_INTERVAL_S = 0.10
 _ACTIVITY_COALESCE_INTERVAL_S = 0.12
 _SLOW_COALESCE_INTERVAL_S = 0.40
@@ -98,6 +131,7 @@ def _enqueue_coalesced(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -
             except Exception:
                 break
         drop_idx = next((i for i, ev in enumerate(kept) if str(ev.get("type") or "") in _LOW_PRIO_EVENTS), None)
+        item_protected = _is_protected_event(str(item.get("type") or ""))
         if drop_idx is not None:
             dropped = kept.pop(drop_idx)
             item = {**item, "coalesced": int(dropped.get("coalesced", 0)) + 1}
@@ -110,8 +144,24 @@ def _enqueue_coalesced(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -
                     break
             return
         elif kept:
-            dropped = kept.pop(0)
-            item = {**item, "coalesced": int(dropped.get("coalesced", 0)) + 1}
+            # Never let a queue overflow eat a scope/escalation/board event while anything
+            # unprotected is still queued (SILENT-07); a starved client can only resync, not
+            # invent the missing lifecycle fact.
+            victim_idx = next(
+                (i for i, ev in enumerate(kept) if not _is_protected_event(str(ev.get("type") or ""))),
+                None,
+            )
+            if victim_idx is not None:
+                dropped = kept.pop(victim_idx)
+                item = {**item, "coalesced": int(dropped.get("coalesced", 0)) + 1}
+            elif not item_protected:
+                dropped = kept.pop(0)
+                item = {**item, "coalesced": int(dropped.get("coalesced", 0)) + 1}
+            else:
+                # Saturated with protected events only: drop the oldest and tell the client to
+                # refetch state rather than silently losing an escalation.
+                dropped = kept.pop(0)
+                item = _resync_stamped(item, dropped, reason="queue_overflow")
         for ev in kept:
             try:
                 q.put_nowait(ev)
@@ -198,6 +248,11 @@ class EventHub:
         self._bridge_stopping: bool = False
         self._bridge_thread: threading.Thread | None = None
         self._stream_store: Any = None
+        # SILENT-07: a protected event had to be dropped (queue saturated with protected events).
+        # The next delivered event carries ``resync: True`` so WS/SSE clients refetch ``/state``.
+        self._resync_pending: dict[str, Any] | None = None
+        self._resync_count: int = 0
+        self._resync_dropped: list[dict[str, Any]] = []
 
     def stream_begin_iteration(self, session_id: str) -> None:
         """Reset prior-round draft/thinking and completed tools at an LLM iteration boundary."""
@@ -255,6 +310,27 @@ class EventHub:
             return 0
         with self._lock:
             return int(self._stream_gen.get(sid, 0))
+
+    def mark_resync_needed(self, *, reason: str = "gap", dropped_type: str = "") -> None:
+        """Force the next published event to carry ``resync: True`` (SILENT-07)."""
+        with self._lock:
+            self._resync_pending = {
+                "resync_reason": str(reason or "gap"),
+                "resync_dropped_type": str(dropped_type or ""),
+            }
+
+    def resync_snapshot(self) -> dict[str, Any]:
+        """Gap telemetry for ``/state`` and clients deciding whether to refetch the board."""
+        with self._lock:
+            pending = dict(self._resync_pending or {})
+            return {
+                "pending": bool(self._resync_pending),
+                "pending_reason": str(pending.get("resync_reason") or ""),
+                "pending_dropped_type": str(pending.get("resync_dropped_type") or ""),
+                "count": int(self._resync_count),
+                "recent": [dict(x) for x in self._resync_dropped],
+            }
+
 
     def get_stream_cursor(self, session_id: str) -> tuple[int, int]:
         sid = str(session_id or "").strip()
@@ -473,11 +549,29 @@ class EventHub:
             return
 
         if len(self._bridge_queue) >= _BRIDGE_QUEUE_MAX:
-            victim = max(self._bridge_queue, key=lambda e: (int(e["prio"]), -int(e["id"])))
-            if prio > int(victim["prio"]):
-                # Queue saturated with higher-priority control events; shed incoming lower-priority update.
+            # Protect scope/escalation/board events from eviction (SILENT-07): pick the least
+            # important *unprotected* entry as the victim, never a protected one. When the queue
+            # holds nothing but protected events it may overflow up to the hard cap; past that the
+            # oldest protected entry goes, and the incoming event is stamped to force a resync.
+            unprotected = [e for e in self._bridge_queue if not _is_protected_event(str(e["type"]))]
+            incoming_protected = _is_protected_event(event_type)
+            if unprotected:
+                victim = max(unprotected, key=lambda e: (int(e["prio"]), -int(e["id"])))
+                if prio > int(victim["prio"]) and not incoming_protected:
+                    # Queue saturated with higher-priority control events; shed incoming lower-priority update.
+                    return
+                self._remove_bridge_entry_locked(victim)
+            elif not incoming_protected:
+                # Queue is nothing but protected events: a low-priority delta has no right to evict one.
                 return
-            self._remove_bridge_entry_locked(victim)
+            elif len(self._bridge_queue) >= _BRIDGE_QUEUE_HARD_CAP:
+                oldest = min(self._bridge_queue, key=lambda e: int(e["id"]))
+                self._remove_bridge_entry_locked(oldest)
+                self._resync_pending = _resync_stamped(
+                    dict(self._resync_pending or {}),
+                    oldest,
+                    reason="bridge_overflow",
+                )
 
         self._bridge_order_seq += 1
         entry = {
@@ -664,6 +758,24 @@ class EventHub:
                 event_obj["seq"] = int(stream_seq if sess_key else rev)
             elif "seq" not in event_obj:
                 event_obj["seq"] = rev
+
+            # SILENT-07: if a protected event was lost, the next event on this hub tells every
+            # client (bridge, WS, SSE) to resync instead of trusting its local board.
+            if self._resync_pending:
+                pending = dict(self._resync_pending)
+                self._resync_pending = None
+                self._resync_count += 1
+                self._resync_dropped.append(
+                    {
+                        "type": str(pending.get("resync_dropped_type") or ""),
+                        "reason": str(pending.get("resync_reason") or ""),
+                        "ts": now,
+                    }
+                )
+                del self._resync_dropped[:-20]
+                event_obj["resync"] = True
+                event_obj["resync_reason"] = str(pending.get("resync_reason") or "gap")
+                event_obj["resync_dropped_type"] = str(pending.get("resync_dropped_type") or "")
 
             self._enqueue_bridge_locked(
                 safe_type,

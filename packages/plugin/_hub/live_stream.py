@@ -330,7 +330,41 @@ class LiveMemberStreamStore:
             "stream_gen": int(entry.get("stream_gen") or 0),
             "seq": int(entry.get("seq") or 0),
             "iter_seq": int(entry.get("iter_seq") or 0),
+            # OBS-04: partial streamed-token estimates survive a cancel instead of reading as zero.
+            "partial_tokens": int(entry.get("partial_tokens") or 0),
+            "partial_thinking_tokens": int(entry.get("partial_thinking_tokens") or 0),
+            "partial_flushed_ts": float(entry.get("partial_flushed_ts") or 0.0),
+            "partial_flush_reason": str(entry.get("partial_flush_reason") or ""),
         }
+
+    def flush_partial_estimates(self, session_id: str, *, reason: str = "cancelled") -> dict[str, Any] | None:
+        """Flush the token estimate of a partially streamed turn (OBS-04).
+
+        A cancelled runner used to drop whatever it had streamed, so the Cockpit showed 0 tokens for
+        a turn that really produced (and was billed for) output. The estimate is ``chars/4`` over the
+        accumulated draft + thinking text, persisted on the entry and mirrored to the sidecar.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        now = time.time()
+        with self._lock:
+            e = self._entries.get(sid)
+            if e is None:
+                return None
+            draft = str(e.get("assistant_draft") or "")
+            thinking = str(e.get("thinking_text") or "")
+            tokens = int(round(len(draft) / 4.0)) if draft else 0
+            thinking_tokens = int(round(len(thinking) / 4.0)) if thinking else 0
+            e["partial_tokens"] = max(int(e.get("partial_tokens") or 0), tokens)
+            e["partial_thinking_tokens"] = max(int(e.get("partial_thinking_tokens") or 0), thinking_tokens)
+            e["partial_flushed_ts"] = now
+            e["partial_flush_reason"] = str(reason or "cancelled")[:48]
+            e["updated_ts"] = now
+            snap = self._copy_entry(e)
+            root_id = str(snap.get("root_swarm_id") or "")
+        self._maybe_mirror_sidecar(root_swarm_id=root_id, force=True)
+        return snap
 
     def set_thinking(
         self,
@@ -1007,3 +1041,8 @@ def stream_rekey_tool(session_id: str, old_tid: str, new_tid: str) -> dict[str, 
 
 def stream_begin_iteration(session_id: str) -> None:
     EVENT_HUB.stream_begin_iteration(session_id)
+
+
+def stream_flush_partial_estimates(session_id: str, *, reason: str = "cancelled") -> dict[str, Any] | None:
+    """OBS-04: flush the partial token estimate of a cancelled/handed-off streamed turn."""
+    return LIVE_MEMBER_STREAM.flush_partial_estimates(session_id, reason=reason)

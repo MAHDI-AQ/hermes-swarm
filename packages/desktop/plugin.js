@@ -1,3 +1,308 @@
+import * as SdkNs from '@hermes/plugin-sdk'
+import { Component, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+let _lastActivePaneId
+let _mountSeq
+let fxLayerEl
+
+// ── module 00-notify.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_01 = (() => {
+// ── root-level swarm notifications (UX-07) ────────────────────────────────
+//
+// Notifications used to live inside the composer surface: one `prevRef` + one `lastKeyRef` per
+// mounted pane. That broke in three ordinary cases — the panel collapsed in a chat that then
+// switched scope, two swarms live at once (one pane's `lastKey` swallowed the other's transition),
+// and a transition that landed while a surface was unmounted (nothing observed it).
+//
+// Observation now happens at the plugin root, keyed on `(root_swarm_id, transition, seq)`:
+//   * every surface (and every WS `patch`) feeds `observeRootSwarmState`, which keeps ONE snapshot
+//     per root swarm, so a second swarm never overwrites the first;
+//   * emission is deduped on the composite key in a bounded LRU set, so the same transition at the
+//     same board seq can never fire twice — no matter how many panes, remounts or scope switches;
+//   * a lifecycle event can `flushRootSwarmNotifications` to emit a transition the user still needs
+//     to see (e.g. needs_you detected while the band was collapsed);
+//   * first sighting of a root swarm never notifies (a cold mount must not announce history).
+
+const NOTIFY_KEY_CAP = 400
+const NOTIFY_ROOT_CAP = 24
+
+/** transition key → seen (bounded LRU; insertion order is the eviction order). */
+const notifySeenKeys = new Set()
+const notifySeenOrder = []
+/** root_swarm_id → last derived snapshot. */
+const notifyRootSnapshots = new Map()
+
+const NOTIFY_TRANSITIONS = { closed: 'closed', converged: 'converged', needs_you: 'needs_you', paused: 'paused', epoch: 'epoch' }
+
+/** Root swarm id of a state payload (falls back to the active scope, then the room label). */
+function resolveNotifyRootId(data) {
+  if (!data || typeof data !== 'object') return ''
+  const rs = data.root_swarm || data.swarm || {}
+  const scope = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const id = rs.id || rs.root_swarm_id || rs.scope_id || scope.root_swarm_id || data.root_swarm_id || scope.scope_id || rs.short
+  return String(id || '').trim()
+}
+
+/** `(root, transition, seq)` — the identity that makes a notification fire exactly once. */
+const rootNotificationKey = (rootId, transition, seq) =>
+  `${rootId || 'root'}|${transition}|${Number(seq) || 0}`
+
+function markRootNotificationSeen(key) {
+  if (notifySeenKeys.has(key)) return false
+  notifySeenKeys.add(key)
+  notifySeenOrder.push(key)
+  while (notifySeenOrder.length > NOTIFY_KEY_CAP) {
+    const oldest = notifySeenOrder.shift()
+    if (oldest !== undefined) notifySeenKeys.delete(oldest)
+  }
+  return true
+}
+
+/** Bounded, order-stable snapshot of everything a transition can be derived from. */
+function deriveNotifySnapshot(data) {
+  if (!data || typeof data !== 'object' || data.ok !== true) return null
+  const status = data.status || {}
+  const awaiting = data.awaiting || {}
+  const overview = data.overview || {}
+  const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : null
+  const prefs = data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
+  const prog = overview.summary_progress || {}
+  const budgetSt = camp && camp.budget_status ? String(camp.budget_status.status || '').toLowerCase() : ''
+  const closed = Boolean(status.closed)
+  return {
+    budgetSt,
+    campState: camp ? String(camp.state || '').toLowerCase() : '',
+    closed,
+    done: Number(prog.done_only ?? prog.done) || 0,
+    epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+    needsYou: !closed && Boolean(awaiting.needs_you ?? overview.needs_you),
+    notifyAllowed: prefs.notify_on_complete !== false,
+    seq: Number(data.board_head_seq ?? data.head_seq ?? 0) || 0,
+    title: String((data.root_swarm && data.root_swarm.title) || overview.goal_title || 'Hermes Swarm'),
+    total: Number(prog.total) || 0
+  }
+}
+
+const notifyMessage = (t, snapshot, transition) => {
+  const label = (key, fallback, ...args) => {
+    if (typeof t !== 'function') return fallback
+    const out = t(key, ...args)
+    return typeof out === 'string' && out && out !== key ? out : fallback
+  }
+  if (transition === NOTIFY_TRANSITIONS.closed) {
+    return label('campaign.notifyComplete', `Swarm completed (${snapshot.done}/${snapshot.total} tasks).`, snapshot.done, snapshot.total)
+  }
+  if (transition === NOTIFY_TRANSITIONS.converged) {
+    return label('campaign.notifyConverged', `Campaign converged at Epoch E${snapshot.epoch}.`, snapshot.epoch)
+  }
+  if (transition === NOTIFY_TRANSITIONS.needs_you) return label('campaign.notifyNeedsYou', 'Swarm needs your decision.')
+  if (transition === NOTIFY_TRANSITIONS.paused) return label('campaign.notifyPaused', 'Campaign paused (budget or user stop).')
+  return ''
+}
+
+/** Transitions that became true between two snapshots of the SAME root swarm. */
+function deriveRootSwarmTransitions(prev, next) {
+  if (!next) return []
+  const seq = next.seq
+  const out = []
+  if (!prev) return out
+  if (!prev.closed && next.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq })
+  else if (prev.campState !== next.campState && (next.campState === 'converged' || next.campState === 'completed')) {
+    out.push({ transition: NOTIFY_TRANSITIONS.converged, seq })
+  } else if (!prev.needsYou && next.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq })
+  else if (
+    (prev.budgetSt !== 'freeze_100' && next.budgetSt === 'freeze_100') ||
+    (prev.campState !== 'paused' && next.campState === 'paused')
+  ) {
+    out.push({ transition: NOTIFY_TRANSITIONS.paused, seq })
+  } else if (next.epoch > prev.epoch && prev.epoch > 0) {
+    out.push({ transition: NOTIFY_TRANSITIONS.epoch, seq, fromEpoch: prev.epoch })
+  }
+  return out
+}
+
+/** Transitions still true for this snapshot — what a lifecycle flush should make sure was emitted. */
+function activeRootSwarmTransitions(snapshot) {
+  if (!snapshot) return []
+  const out = []
+  if (snapshot.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq: snapshot.seq })
+  if (!snapshot.closed && snapshot.campState === 'converged') out.push({ transition: NOTIFY_TRANSITIONS.converged, seq: snapshot.seq })
+  if (snapshot.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq: snapshot.seq })
+  if (snapshot.campState === 'paused' || snapshot.budgetSt === 'freeze_100') {
+    out.push({ transition: NOTIFY_TRANSITIONS.paused, seq: snapshot.seq })
+  }
+  return out
+}
+
+function emitRootSwarmTransition(rootId, entry, snapshot, hooks) {
+  if (!snapshot) return null
+  const key = rootNotificationKey(rootId, entry.transition, entry.seq)
+  if (!markRootNotificationSeen(key)) return null
+  const api = hooks || {}
+  // A round advancing is ambient progress, not an interruption: it stays a pet line, never an OS
+  // notification. needs_you ignores the user's "notify on completion" preference — it is a block.
+  const petOnly = entry.transition === NOTIFY_TRANSITIONS.epoch
+  const allowed = !petOnly && (snapshot.notifyAllowed !== false || entry.transition === NOTIFY_TRANSITIONS.needs_you)
+  const text = petOnly
+    ? typeof api.t === 'function'
+      ? api.t('campaign.petEpoch', entry.fromEpoch || 0, snapshot.epoch)
+      : `Epoch E${entry.fromEpoch || 0} verified — advancing to E${snapshot.epoch}!`
+    : notifyMessage(api.t, snapshot, entry.transition)
+  try {
+    if (allowed && typeof api.emitNotify === 'function' && text) {
+      api.emitNotify({ body: text, title: snapshot.title })
+    }
+    if (typeof api.emitPet === 'function' && text) api.emitPet(text)
+  } catch {
+    /* host delivery is best-effort — never let a notification break the cockpit */
+  }
+  return { body: text, root: rootId, seq: entry.seq, transition: entry.transition }
+}
+
+/**
+ * Feed one state payload into the root observer. Returns the transitions emitted for THIS payload
+ * (empty on a first sighting or when another pane already emitted them).
+ */
+function observeRootSwarmState(data, hooks) {
+  const snapshot = deriveNotifySnapshot(data)
+  if (!snapshot) return []
+  const rootId = resolveNotifyRootId(data) || 'root'
+  const prev = notifyRootSnapshots.get(rootId)
+  notifyRootSnapshots.set(rootId, snapshot)
+  while (notifyRootSnapshots.size > NOTIFY_ROOT_CAP) {
+    const oldest = notifyRootSnapshots.keys().next().value
+    if (oldest === undefined || oldest === rootId) break
+    notifyRootSnapshots.delete(oldest)
+  }
+  if (!prev) return []
+  const emitted = []
+  for (const entry of deriveRootSwarmTransitions(prev, snapshot)) {
+    const out = emitRootSwarmTransition(rootId, entry, snapshot, hooks)
+    if (out) emitted.push(out)
+  }
+  return emitted
+}
+
+/**
+ * Re-offer every currently-true transition for every known root swarm. A lifecycle event calls this
+ * so a transition that no surface was mounted to observe still reaches the user exactly once.
+ */
+function flushRootSwarmNotifications(hooks) {
+  const emitted = []
+  for (const [rootId, snapshot] of notifyRootSnapshots) {
+    for (const entry of activeRootSwarmTransitions(snapshot)) {
+      const out = emitRootSwarmTransition(rootId, entry, snapshot, hooks)
+      if (out) emitted.push(out)
+    }
+  }
+  return emitted
+}
+
+/** Test/teardown seam: forget keys and snapshots (a plugin reload starts clean). */
+function resetRootSwarmNotifications() {
+  notifySeenKeys.clear()
+  notifySeenOrder.length = 0
+  notifyRootSnapshots.clear()
+}
+
+/** Bind `ctx` once at the plugin root so notifications work without a mounted surface. */
+function makeRootSwarmNotifyHooks(ctx, t) {
+  const notifyTitle = text => String(text || '').slice(0, 80)
+  return {
+    emitNotify: input => {
+      const body = String((input && input.body) || '')
+      if (!body) return
+      try {
+        if (ctx && ctx.os && typeof ctx.os.notify === 'function') {
+          ctx.os.notify({ body, title: notifyTitle(input && input.title) })
+        }
+      } catch {
+        /* native notifications are best-effort */
+      }
+    },
+    emitPet: text => {
+      try {
+        if (ctx && ctx.pet && typeof ctx.pet.say === 'function') ctx.pet.say(String(text || ''))
+      } catch {
+        /* the pet is optional */
+      }
+    },
+    t: typeof t === 'function' ? t : undefined
+  }
+}
+return { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, makeRootSwarmNotifyHooks }
+})()
+const { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, makeRootSwarmNotifyHooks } = __HSW_MODULE_01
+
+// ── module 00-rtl.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_02 = (() => {
+// ── locale direction (UX-08) ──────────────────────────────────────────────
+
+/**
+ * Right-to-left locales this cockpit lays out for. Arabic is the shipping target; the rest of the
+ * list costs nothing and keeps the direction rule honest when the app locale is Persian, Hebrew,
+ * Urdu, Pashto, Kurdish or Sindhi.
+ */
+const RTL_LOCALE_RE = /^(ar|fa|he|ur|yi|dv|ps|ku|sd|ug)([-_]|$)/i
+
+const isRtlLocale = locale => RTL_LOCALE_RE.test(String(locale || '').trim())
+
+/** `'rtl'` / `'ltr'` for any locale string; an explicit `dir` value passes through. */
+const resolveTextDir = locale => {
+  const raw = String(locale || '').trim().toLowerCase()
+  if (raw === 'rtl' || raw === 'ltr') return raw
+  return isRtlLocale(raw) ? 'rtl' : 'ltr'
+}
+
+/**
+ * The app-level i18n context is the only reactive locale source the plugin SDK exposes
+ * (`useI18n().locale`). It is absent on older hosts and in the SSR/browser stubs, so the hook is
+ * resolved once at module load and every other source is a fallback read.
+ */
+const useAppI18nHook = typeof SdkNs.useI18n === 'function' ? SdkNs.useI18n : null
+
+/** Locale from `ctx.i18n` (host builds differ), else the app context, else the document. */
+function readCockpitLocale(ctx, appLocale) {
+  const door = ctx && ctx.i18n ? ctx.i18n : null
+  const direct = door ? door.locale || (typeof door.getLocale === 'function' ? door.getLocale() : '') : ''
+  if (direct) return String(direct)
+  if (appLocale) return String(appLocale)
+  if (typeof document !== 'undefined' && document.documentElement) {
+    const el = document.documentElement
+    const attrDir = String(el.getAttribute('dir') || '').toLowerCase()
+    if (attrDir === 'rtl' || attrDir === 'ltr') return attrDir
+    const lang = String(el.getAttribute('lang') || '')
+    if (lang) return lang
+  }
+  if (typeof navigator !== 'undefined' && navigator && navigator.language) return String(navigator.language)
+  return ''
+}
+
+/**
+ * Reactive text direction for the cockpit container. Re-reads on `ctx.i18n.onLocaleChange` (the
+ * documented plugin seam) and when the app locale context changes, so switching to Arabic flips the
+ * whole surface without a reload.
+ */
+function useCockpitDir(ctx) {
+  const appI18n = useAppI18nHook ? useAppI18nHook() : null
+  const appLocale = appI18n && appI18n.locale ? String(appI18n.locale) : ''
+  const [locale, setLocale] = useState(() => readCockpitLocale(ctx, appLocale))
+  useEffect(() => {
+    setLocale(readCockpitLocale(ctx, appLocale))
+    const door = ctx && ctx.i18n ? ctx.i18n : null
+    if (!door || typeof door.onLocaleChange !== 'function') return undefined
+    const off = door.onLocaleChange(() => setLocale(readCockpitLocale(ctx, appLocale)))
+    return typeof off === 'function' ? off : undefined
+  }, [ctx, appLocale])
+  return resolveTextDir(locale)
+}
+return { isRtlLocale, resolveTextDir, useCockpitDir }
+})()
+const { isRtlLocale, resolveTextDir, useCockpitDir } = __HSW_MODULE_02
+
+// ── module 01-state.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_03 = (() => {
 /**
  * hermes-swarm v8 — zero-freeze fractal swarm cockpit of a session, inside that session.
  *
@@ -7,9 +312,6 @@
  * Hermes-native live member session streaming (`Live Session` | `Board Posts`).
  */
 
-import * as SdkNs from '@hermes/plugin-sdk'
-import { Component, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { jsx, jsxs } from 'react/jsx-runtime'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -232,7 +534,7 @@ const $statusBarSummary = createMiniStore({})
 const $transport = createMiniStore('poll')
 const PaneContext = createContext({ mountId: 'default', mascotMotion: 'smooth', uiPrefs: {} })
 const _mountedPanes = new Set()
-let _lastActivePaneId = ''
+_lastActivePaneId = ''
 
 const $lightbox = createMiniStore({})
 const getLightboxFor = (mountId = 'default') => {
@@ -304,7 +606,7 @@ const txCacheByKey = new Map()
 const laneSyncListeners = new Map()
 const boardFallbackListeners = new Set()
 const mountedSessions = new Map()
-let _mountSeq = 0
+_mountSeq = 0
 
 const storedSessionQueryParam = (viewer, storedSessionId) => {
   const v = String(viewer || '').trim()
@@ -617,6 +919,36 @@ const reconcileStateData = (prev, next) => {
   return out
 }
 
+/** Board sequence a payload announces (`0` when it carries none). */
+const stateBoardSeq = data => Number((data && (data.board_head_seq ?? data.head_seq)) || 0) || 0
+
+/** Numeric revision when `rev` is numeric (`'12'`, `'r12'`), else null for opaque revision strings. */
+const numericStateRev = rev => {
+  const s = String(rev === undefined || rev === null ? '' : rev).trim().replace(/^r/i, '')
+  return /^\d+$/.test(s) ? Number(s) : null
+}
+
+/**
+ * OBS-02 — patch ordering. WS patches, SSE refetches and the HTTP refetch can interleave, so an
+ * older `board_head_seq`/`rev` arriving after a newer one used to REWIND the cockpit (a stale
+ * roster, a lost board message, an outdated `needs_you`). A patch is only applied when it is at
+ * least as new as what we hold:
+ *   - `board_head_seq` (or legacy `head_seq`) is the primary ordering key;
+ *   - numeric `rev` breaks ties when the patch carries no sequence;
+ *   - a patch announcing nothing (a slice-only patch) is always applied.
+ */
+const compareStatePatchOrder = (prev, patch) => {
+  if (!prev || typeof prev !== 'object' || !patch || typeof patch !== 'object' || !patch.data) return 'apply'
+  const prevSeq = stateBoardSeq(prev)
+  const patchSeq = stateBoardSeq(patch.data) || Number(patch.board_head_seq ?? patch.head_seq ?? 0) || 0
+  if (patchSeq > 0 && prevSeq > 0 && patchSeq < prevSeq) return 'stale'
+  if (patchSeq > 0) return 'apply'
+  const prevRev = numericStateRev(patch.prev_rev ?? prev.rev)
+  const nextRev = numericStateRev(patch.rev)
+  if (prevRev !== null && nextRev !== null && nextRev < prevRev) return 'stale'
+  return 'apply'
+}
+
 const mergeStatePatch = (prev, patch) => {
   if (!prev || typeof prev !== 'object' || !prev.ok || !patch || !patch.data) return null
   if (patch.data.plugin_version) setLivePluginVersion(patch.data.plugin_version)
@@ -624,6 +956,9 @@ const mergeStatePatch = (prev, patch) => {
   const patchRoot = getRootSwarmId(patch.data)
   if (prevRoot && patchRoot && prevRoot !== patchRoot) return null
   if (Boolean((prev.status || {}).closed) && patch.data.status && patch.data.status.closed === false) return null
+  // An out-of-order patch is dropped without refetching: the newer state is already on screen and a
+  // refetch would race the same stale snapshot straight back in.
+  if (compareStatePatchOrder(prev, patch) === 'stale') return prev
   const merged = {
     ...prev,
     ...(patch.data || {}),
@@ -631,6 +966,8 @@ const mergeStatePatch = (prev, patch) => {
     live_rev: patch.live_rev ?? prev.live_rev,
     slice_revs: patch.slice_revs || prev.slice_revs
   }
+  const mergedSeq = Math.max(stateBoardSeq(prev), stateBoardSeq(patch.data), Number(patch.board_head_seq ?? patch.head_seq ?? 0) || 0)
+  if (mergedSeq > 0) merged.board_head_seq = mergedSeq
   if (Array.isArray(merged.members) && Array.isArray(prev.members) && merged.members !== prev.members) {
     merged.members = reuseArrayItems(prev.members, merged.members, m => String(m.session || m.name || ''))
   }
@@ -1101,7 +1438,7 @@ const setLiveStreamSnapshot = (sessionId, snap, msgTs = 0) => {
   $liveStreams.set(pruneMapObj({ ...cur, [sid]: merged }, getLiveStreamCap()))
 }
 
-export const mergeTranscriptData = (
+const mergeTranscriptData = (
   prev,
   next,
   fallbackKey = '',
@@ -1474,6 +1811,12 @@ const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().sco
 const setPastSwarm = (key, swarmId) =>
   patchUi(key, { pastSwarm: { ...($ui.get().pastSwarm || {}), [key]: String(swarmId || '') } })
 
+return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_WINDOW, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
+})()
+const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_WINDOW, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
+
+// ── module 02-formatters.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_04 = (() => {
 // ── formatters & identity helpers ──────────────────────────────────────────
 
 const ago = seconds => {
@@ -1793,6 +2136,12 @@ const stateWord = (t, m) => {
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()
 
+return { ago, num, clockOf, money, shortModel, isParkedState, isWorkingState, isCancelledState, memberFinalStepState, isSwarmCancelled, isOrphanedMember, isMonitoringMember, toneOf, StateDot, cleanHandle, stripSwarmMarkers, cleanUiText, EVIDENCE_SLUG_RE, humanizeCheckDisplay, friendlyRoleLabel, friendlyArtifactType, clipText, kindLabel, statusLabel, stateWord, label }
+})()
+const { ago, num, clockOf, money, shortModel, isParkedState, isWorkingState, isCancelledState, memberFinalStepState, isSwarmCancelled, isOrphanedMember, isMonitoringMember, toneOf, StateDot, cleanHandle, stripSwarmMarkers, cleanUiText, EVIDENCE_SLUG_RE, humanizeCheckDisplay, friendlyRoleLabel, friendlyArtifactType, clipText, kindLabel, statusLabel, stateWord, label } = __HSW_MODULE_04
+
+// ── module 03a-mascot-data.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_05 = (() => {
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
  * hermes-swarm — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
@@ -1806,10 +2155,10 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
  * 10 pixel wardrobes, 26 unique role personas + 8 non-repetitive individual coder personas).
  */
 
-export const PX_SIZE = 64
-export const MASCOT_VIEWBOX = '0 0 64 64'
+const PX_SIZE = 64
+const MASCOT_VIEWBOX = '0 0 64 64'
 
-export const MASCOT_STATES = [
+const MASCOT_STATES = [
   'thinking',
   'writing',
   'reading',
@@ -1823,7 +2172,7 @@ export const MASCOT_STATES = [
   'blocked'
 ]
 
-export const IDLE_VARIANTS = ['coffee', 'phone', 'music']
+const IDLE_VARIANTS = ['coffee', 'phone', 'music']
 
 // ── Pure rgb()/rgba() color math (zero #hex literals anywhere) ──────────────
 
@@ -1838,7 +2187,7 @@ const lo = (c, t, a) => rgb(mix(c, [28, 17, 44], t), a)
 
 // ── Core Ink, Selective Outlines & Workstation Palette (from palette_bible.json) ──
 
-export const CORE_INK = {
+const CORE_INK = {
   masterInk: 'rgb(28,17,44)',
   softLineInk: 'rgba(50,32,74,0.62)',
   pupilInk: 'rgb(24,16,44)',
@@ -1851,7 +2200,7 @@ export const CORE_INK = {
   mouthTongue: 'rgb(246,142,164)'
 }
 
-export const WORKSTATION_SURFACE = {
+const WORKSTATION_SURFACE = {
   deskTop: 'rgb(22,25,40)',
   deskRim: 'rgb(42,48,74)',
   deskEdge: 'rgb(13,15,26)',
@@ -1888,7 +2237,7 @@ export const WORKSTATION_SURFACE = {
 
 // ── 6 Natural Hue-Shifted Skin Tone Ramps (100% Opaque Pre-Blended Blush & Freckles!) ──
 
-export const SKIN_TONES = {
+const SKIN_TONES = {
   porcelain: {
     label: 'Porcelain Ivory',
     highlight: 'rgb(255,248,243)',
@@ -1957,11 +2306,11 @@ export const SKIN_TONES = {
   }
 }
 
-export const FACE_STYLES = ['bright_anime', 'cool_sharp', 'cozy_gentle', 'lively_wink']
+const FACE_STYLES = ['bright_anime', 'cool_sharp', 'cozy_gentle', 'lively_wink']
 
 // ── 14 Curated Hue-Shifted Pixel Hair Ramps ─────────────────────────────────
 
-export const HAIR_RAMPS = {
+const HAIR_RAMPS = {
   midnight_indigo: { shineBand: 'rgb(142,162,244)', highlight: 'rgb(92,102,178)', base: 'rgb(56,58,116)', shadow: 'rgb(38,34,78)', deepShadow: 'rgb(26,20,54)', selOut: 'rgb(18,12,38)' },
   royal_gold: { shineBand: 'rgb(255,246,188)', highlight: 'rgb(255,222,126)', base: 'rgb(242,188,82)', shadow: 'rgb(202,134,54)', deepShadow: 'rgb(146,84,44)', selOut: 'rgb(92,46,34)' },
   orchid_violet: { shineBand: 'rgb(242,228,255)', highlight: 'rgb(218,194,252)', base: 'rgb(178,136,238)', shadow: 'rgb(126,84,196)', deepShadow: 'rgb(82,48,144)', selOut: 'rgb(48,26,92)' },
@@ -2009,7 +2358,7 @@ const ROLE_PERSONAS = {
   refinery: { hairstyle: 'high_ponytail', hairRamp: 'copper_ginger', wardrobe: 'ops_tech_vest', outfitRgb: [192, 98, 44], accentRgb: [255, 148, 62], jewelRgb: [116, 238, 255], accessory: 'foundry_goggles', skinTone: 'caramel_bronze', faceStyle: 'lively_wink', alias: 'merge|integrat\\w*' }
 }
 
-export const CODER_PERSONAS = [
+const CODER_PERSONAS = [
   { id: 'coder_0_cyan_twin', hairstyle: 'twin_tails', hairRamp: 'electric_cyan', wardrobe: 'cyber_hoodie', outfitRgb: [38, 134, 192], accentRgb: [52, 214, 255], jewelRgb: [164, 255, 250], accessory: 'code_clip', skinTone: 'porcelain', faceStyle: 'lively_wink' },
   { id: 'coder_1_chestnut_ponytail', hairstyle: 'high_ponytail', hairRamp: 'warm_chestnut', wardrobe: 'street_bomber', outfitRgb: [68, 118, 176], accentRgb: [96, 204, 255], jewelRgb: [255, 210, 96], accessory: 'dual_clips', skinTone: 'caramel_bronze', faceStyle: 'bright_anime' },
   { id: 'coder_2_indigo_wolf', hairstyle: 'wolf_cut', hairRamp: 'midnight_indigo', wardrobe: 'ops_tech_vest', outfitRgb: [52, 92, 158], accentRgb: [78, 224, 218], jewelRgb: [255, 176, 92], accessory: 'thin_glasses', skinTone: 'olive_tan', faceStyle: 'cool_sharp' },
@@ -2032,7 +2381,7 @@ const CODER_SLOT_HINTS = {
   ui: 7
 }
 
-export const MASCOT_ROLES = Object.keys(ROLE_PERSONAS)
+const MASCOT_ROLES = Object.keys(ROLE_PERSONAS)
 
 const ROLE_MATCHERS = MASCOT_ROLES.filter(r => ROLE_PERSONAS[r].alias).map(r => [
   r,
@@ -2049,7 +2398,7 @@ const hashSeed = str => {
   return h >>> 0
 }
 
-export function normalizeAvatarRole(explicit, roleProfile, name) {
+function normalizeAvatarRole(explicit, roleProfile, name) {
   const r = String(explicit || '')
     .toLowerCase()
     .trim()
@@ -2062,7 +2411,7 @@ export function normalizeAvatarRole(explicit, roleProfile, name) {
   return 'coder'
 }
 
-export function getMemberPersona(role = 'coder', memberName = '', sessionId = '') {
+function getMemberPersona(role = 'coder', memberName = '', sessionId = '') {
   const norm = normalizeAvatarRole(role)
   const cleanName = String(memberName || '').toLowerCase().replace(/^@+/, '').trim()
   const seedKey = cleanName || String(sessionId || '').trim()
@@ -2116,7 +2465,7 @@ export function getMemberPersona(role = 'coder', memberName = '', sessionId = ''
   }
 }
 
-export function getPersonaMeta(role = 'coder', memberName = '', sessionId = '') {
+function getPersonaMeta(role = 'coder', memberName = '', sessionId = '') {
   const p = getMemberPersona(role, memberName, sessionId)
   return {
     role: p.role,
@@ -2132,7 +2481,7 @@ export function getPersonaMeta(role = 'coder', memberName = '', sessionId = '') 
 
 const _palCache = new Map()
 
-export function getAvatarPalette(role = 'coder', memberNameOrPersona = '', sessionId = '') {
+function getAvatarPalette(role = 'coder', memberNameOrPersona = '', sessionId = '') {
   const persona =
     memberNameOrPersona && typeof memberNameOrPersona === 'object' && memberNameOrPersona.skin && memberNameOrPersona.hair
       ? memberNameOrPersona
@@ -2177,13 +2526,13 @@ export function getAvatarPalette(role = 'coder', memberNameOrPersona = '', sessi
   return pal
 }
 
-export function resolveIdleVariant(seed = '', role = 'coder', explicit = '') {
+function resolveIdleVariant(seed = '', role = 'coder', explicit = '') {
   const ex = String(explicit || '').toLowerCase().trim()
   if (IDLE_VARIANTS.includes(ex)) return ex
   return IDLE_VARIANTS[hashSeed(`${role}:${seed}`) % IDLE_VARIANTS.length]
 }
 
-export function resolveAvatarAnimState({ state = '', phase = '', activityKind = '', retired = false } = {}) {
+function resolveAvatarAnimState({ state = '', phase = '', activityKind = '', retired = false } = {}) {
   if (retired) return 'done'
   const st = String(state || '').toLowerCase().trim()
   const ph = String(phase || '').toLowerCase().trim()
@@ -2427,14 +2776,20 @@ const MASCOT_SPRITES = {
   sp_13: ['......ooooooooooooooo......', '....oohhhhhhhhhhhhhhhoo....', '...ohhhbbbbbbbbbbbbbhhho...', '..ohbbSSShhSSSSShhSSSbbho..', '..obbhbbbSSbbbbbSSbbbhhbo..', '.obbbbbbbbbbbbbbbbbbbbbbbo.', '.obbbbbbbbbbbbbbbbbbbbbbbo.', '.odbbbbbbbbbbbbbbbbbbbbddo.'],
   sp_14: ['O.OwwwwwwwO.O', 'OUIwOaaaOwIUO', 'OUUOwOaOwOUUO', '.OUwOaaaOwUO.', '..OUOaaaOUO..', '...OOaaaOO...', '....OaaaO....', '....OaaaO....', '.....OaO.....']
 }
+return { PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, clamp, rgb, mix, hi, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, hashSeed, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, parseRgbTuple, WS, STATE_EXPR, MASCOT_SPRITES }
+})()
+const { PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, clamp, rgb, mix, hi, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, hashSeed, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, parseRgbTuple, WS, STATE_EXPR, MASCOT_SPRITES } = __HSW_MODULE_05
+
+// ── module 03b-mascot-renderer.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_06 = (() => {
 // ── Unified 64x64 Integer Pixel Grid & Horizontal-Run SVG <path> Compiler ───
 
-export function createPixelGrid(w = PX_SIZE, h = PX_SIZE) {
+function createPixelGrid(w = PX_SIZE, h = PX_SIZE) {
   return { w, h, buf: new Array(w * h).fill(null) }
 }
-export const createPixelGrid64 = () => createPixelGrid(64, 64)
+const createPixelGrid64 = () => createPixelGrid(64, 64)
 
-export function setPx(g, x, y, col) {
+function setPx(g, x, y, col) {
   if (!col) return
   const xi = x | 0
   const yi = y | 0
@@ -2442,7 +2797,7 @@ export function setPx(g, x, y, col) {
   g.buf[yi * g.w + xi] = col
 }
 
-export function fillRect(g, x0, y0, w, h, col) {
+function fillRect(g, x0, y0, w, h, col) {
   if (!col || w <= 0 || h <= 0) return
   const xs = Math.max(0, x0 | 0)
   const ys = Math.max(0, y0 | 0)
@@ -2457,7 +2812,7 @@ export function fillRect(g, x0, y0, w, h, col) {
 const hline = (g, x, y, w, col) => fillRect(g, x, y, w, 1, col)
 const vline = (g, x, y, h, col) => fillRect(g, x, y, 1, h, col)
 
-export function drawSprite(g, x0, y0, rows, charMap) {
+function drawSprite(g, x0, y0, rows, charMap) {
   const bx = x0 | 0
   const by = y0 | 0
   for (let ry = 0; ry < rows.length; ry++) {
@@ -2480,7 +2835,7 @@ export function drawSprite(g, x0, y0, rows, charMap) {
  * Compiles a 64x64 pixel grid into compact horizontal-run SVG paths:
  * ONE `<path d="M x y h w v 1 h -w z"/>` per unique color -> razor-sharp integer pixels!
  */
-export function compileGridToPaths(grid, colorMap = null) {
+function compileGridToPaths(grid, colorMap = null) {
   const byColor = new Map()
   const { w, h, buf } = grid
   for (let y = 0; y < h; y++) {
@@ -3289,7 +3644,7 @@ function paintFaceLight(g, pal) {
 
 // ── Master Character Layer Builder (Shared Contract with pixel_workstation_anim.mjs) ──
 
-export function buildCharacterLayers({ persona, pal, animState = 'standby', idleVariant = 'coffee' }) {
+function buildCharacterLayers({ persona, pal, animState = 'standby', idleVariant = 'coffee' }) {
   const p = persona || getMemberPersona('coder')
   const palette = pal || getAvatarPalette(p.role, p.variantId)
   const st = MASCOT_STATES.includes(animState) ? animState : 'standby'
@@ -4116,7 +4471,7 @@ function buildFxLayers(animState, idleVariant, accent, jewel) {
 
 // ── Unified Workstation Layer Builder ───────────────────────────────────────
 
-export function buildWorkstationLayers({
+function buildWorkstationLayers({
   animState = 'writing',
   idleVariant = 'coffee',
   persona = null,
@@ -4154,6 +4509,12 @@ export function buildWorkstationLayers({
     fx
   }
 }
+return { createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers }
+})()
+const { createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers } = __HSW_MODULE_06
+
+// ── module 03c-mascot-waapi.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_07 = (() => {
 // ── Full 64x64 SVG Composition (React jsx/jsxs + Standalone HTML String) ────
 
 function renderPathListJsx(jsx, paths, keyPrefix) {
@@ -4174,7 +4535,7 @@ function normalizeAnimAndIdle(animState, idleVariant, seed) {
   return { st, iv }
 }
 
-export function createReactPixelMascot({ jsx, jsxs, memo }) {
+function createReactPixelMascot({ jsx, jsxs, memo }) {
   return memo(function PixelMascotGlyph({
     role = 'coder',
     memberName = '',
@@ -4322,7 +4683,7 @@ export function createReactPixelMascot({ jsx, jsxs, memo }) {
   })
 }
 
-export const createReactMascotGlyph = ({ jsx, jsxs, memo }) => createReactPixelMascot({ jsx, jsxs, memo })
+const createReactMascotGlyph = ({ jsx, jsxs, memo }) => createReactPixelMascot({ jsx, jsxs, memo })
 
 // ── GPU-Only Integer-Snapped WAAPI Choreography, Observers & RoleAvatar ─────
 
@@ -4335,7 +4696,7 @@ const safeAnimate = (el, keyframes, opts) => {
   }
 }
 
-export function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'coffee', seed = '', size = 48, includeBlink = true } = {}) {
+function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'coffee', seed = '', size = 48, includeBlink = true } = {}) {
   if (!svg || typeof svg.querySelector !== 'function') return []
   const anims = []
   const push = a => {
@@ -4564,11 +4925,11 @@ const splitGoalFallback = goalText => {
 
 const RoleAvatarGlyph = createReactPixelMascot({ jsx, jsxs, memo })
 
-export function collectMascotWaapiAnims(svg, opts = {}) {
+function collectMascotWaapiAnims(svg, opts = {}) {
   return attachPixelMascotWaapi(svg, opts)
 }
 
-export function attachMascotWaapi(svg, opts = {}) {
+function attachMascotWaapi(svg, opts = {}) {
   const anims = attachPixelMascotWaapi(svg, opts)
   return () => {
     for (const a of anims) {
@@ -4841,7 +5202,7 @@ function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant
   }, [animState, idleVariant, size, animated, motionOff, motionMinimal, seed, wrapRef, svgRef, auraRef])
 }
 
-export const RoleAvatar = memo(function RoleAvatar({
+const RoleAvatar = memo(function RoleAvatar({
   role = 'coder',
   memberName = '',
   size = 32,
@@ -4955,6 +5316,12 @@ export const RoleAvatar = memo(function RoleAvatar({
     ]
   })
 })
+return { createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, isRetiredMember, isDormantMember, isSettledMember, splitGoalFallback, collectMascotWaapiAnims, attachMascotWaapi, disposeAvatarFx, RoleAvatar }
+})()
+const { createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, isRetiredMember, isDormantMember, isSettledMember, splitGoalFallback, collectMascotWaapiAnims, attachMascotWaapi, disposeAvatarFx, RoleAvatar } = __HSW_MODULE_07
+
+// ── module 04-markdown.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_08 = (() => {
 // ── lightweight safe markdown renderer ────────────────────────────────────
 
 function renderInlineMd(text, keyPrefix = 'in') {
@@ -5092,8 +5459,11 @@ function buildSplitDiffRows(lines) {
 
 const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
   const [viewMode, setViewMode] = useState('unified')
+  const [expandAllHunks, setExpandAllHunks] = useState(false)
   const lines = useMemo(() => String(text || '').replace(/\r\n/g, '\n').split('\n'), [text])
   const splitRows = useMemo(() => (viewMode === 'split' ? buildSplitDiffRows(lines) : []), [lines, viewMode])
+  const hunkWindow = useMemo(() => windowDiffHunks(text), [text])
+  const previewLines = hunkWindow.windowed && !expandAllHunks ? windowedDiffLines(hunkWindow) : lines
   const lblUnified = typeof t === 'function' ? t('v20.diffUnified') : 'Unified'
   const lblSplit = typeof t === 'function' ? t('v20.diffSplit') : 'Split'
   return jsxs('div', {
@@ -5159,25 +5529,53 @@ const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
             'pre',
             {
               className: 'hsw-diff-block',
+              'data-hsw-diff-windowed': hunkWindow.windowed && !expandAllHunks ? '1' : undefined,
               children: jsx('code', {
                 className: 'hsw-diff-code',
-                children: lines.map((ln, idx) => {
-                  const cls =
-                    ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ')
-                      ? 'is-meta'
-                      : ln.startsWith('@@')
-                        ? 'is-hunk'
-                        : ln.startsWith('+')
-                          ? 'is-add'
-                          : ln.startsWith('-')
-                            ? 'is-del'
-                            : 'is-ctx'
-                  return jsx('span', { className: cn('hsw-diff-line', cls), children: ln || ' ' }, `dl-${idx}`)
-                })
+                children: previewLines.map((ln, idx) =>
+                  jsx('span', { className: cn('hsw-diff-line', diffLineKind(ln)), children: ln || ' ' }, `dl-${idx}`)
+                )
               })
             },
             'uni'
+          ),
+      hunkWindow.windowed
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diff-more',
+              'data-hsw-diff-window': expandAllHunks ? 'full' : 'windowed',
+              children: [
+                jsx('span', {
+                  className: 'hsw-mono hsw-dim',
+                  children:
+                    typeof t === 'function'
+                      ? t('files.diffHidden', hunkWindow.hiddenHunks, hunkWindow.hiddenLines, hunkWindow.totalLines)
+                      : `${hunkWindow.hiddenHunks} more hunks · ${hunkWindow.hiddenLines} lines hidden of ${hunkWindow.totalLines}`
+                }, 'lbl'),
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link',
+                    'data-hsw-diff-expand': expandAllHunks ? 'collapse' : 'expand',
+                    onClick: () => setExpandAllHunks(v => !v),
+                    children:
+                      typeof t === 'function'
+                        ? expandAllHunks
+                          ? t('files.diffCollapse')
+                          : t('files.diffShowAll')
+                        : expandAllHunks
+                          ? 'Collapse hunks'
+                          : 'Show all hunks'
+                  },
+                  'btn'
+                )
+              ]
+            },
+            'more'
           )
+        : null
     ]
   })
 })
@@ -5234,6 +5632,73 @@ const isDiffAttachment = (att, loadedText = '') => {
   if (kind === 'diff' || mime === 'text/x-diff' || mime === 'text/x-patch' || /\.(diff|patch)$/i.test(name)) return true
   return Boolean(loadedText && /^(?:diff --git |@@ -\d+|\+\+\+ |--- )/m.test(loadedText))
 }
+
+// ── OBS-06 diff hunk windowing ────────────────────────────────────────────
+// A pathological diff (a regenerated lockfile, a 12k-line fixture) used to mount one <span> per
+// line inside the cockpit. Above these thresholds the diff renders the first N hunks with a
+// per-hunk line cap and a "show the rest" control, so a huge patch stays cheap and readable.
+const DIFF_HUNK_PREVIEW_MAX = 3
+const DIFF_HUNK_LINE_MAX = 60
+
+const diffLineKind = ln =>
+  ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ')
+    ? 'is-meta'
+    : ln.startsWith('@@')
+      ? 'is-hunk'
+      : ln.startsWith('+')
+        ? 'is-add'
+        : ln.startsWith('-')
+          ? 'is-del'
+          : 'is-ctx'
+
+/** Split a unified diff into its preamble ("diff --git", "index", file headers) and hunks. */
+function splitUnifiedDiff(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n')
+  const meta = []
+  const hunks = []
+  let cur = null
+  for (const line of lines) {
+    if (line.startsWith('@@')) {
+      cur = { header: line, lines: [] }
+      hunks.push(cur)
+      continue
+    }
+    if (cur) cur.lines.push(line)
+    else meta.push(line)
+  }
+  return { hunks, meta }
+}
+
+/**
+ * Window a diff: `{ windowed, meta, hunks, hiddenHunks, hiddenLines, totalLines }`. Below the
+ * thresholds the caller gets the untouched lines back (`windowed: false`), so ordinary diffs render
+ * byte-identically to before.
+ */
+function windowDiffHunks(text, { maxHunks = DIFF_HUNK_PREVIEW_MAX, maxLines = DIFF_HUNK_LINE_MAX } = {}) {
+  const { hunks, meta } = splitUnifiedDiff(text)
+  const totalLines = meta.length + hunks.reduce((n, h) => n + h.lines.length + 1, 0)
+  if (hunks.length <= maxHunks && totalLines <= maxLines) {
+    return { hiddenHunks: 0, hiddenLines: 0, hunks, meta, totalLines, windowed: false }
+  }
+  const shown = hunks.slice(0, maxHunks).map(h => ({
+    header: h.header,
+    hiddenLines: Math.max(0, h.lines.length - maxLines),
+    lines: h.lines.slice(0, maxLines)
+  }))
+  return {
+    hiddenHunks: Math.max(0, hunks.length - maxHunks),
+    hiddenLines: shown.reduce((n, h) => n + h.hiddenLines, 0),
+    hunks: shown,
+    meta: meta.slice(0, 40),
+    totalLines,
+    windowed: true
+  }
+}
+
+/** Flat line list for one windowed diff (preamble, then each hunk header + its windowed lines). */
+const windowedDiffLines = window =>
+  window.meta.concat(...window.hunks.map(h => [h.header, ...h.lines]))
+
 
 const formatBytesShort = bytes => {
   const n = Number(bytes) || 0
@@ -5802,6 +6267,12 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
   })
 })
 
+return { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox }
+})()
+const { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox } = __HSW_MODULE_08
+
+// ── module 05a-telemetry-hud.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_09 = (() => {
 // ── live activity & animated telemetry helpers ─────────────────────────────
 
 function ActivityIcon({ kind }) {
@@ -6689,6 +7160,12 @@ const LiveActivityPill = memo(function LiveActivityPill({ activity, working }) {
   })
 })
 
+return { ActivityIcon, LiveElapsedTimer, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill }
+})()
+const { ActivityIcon, LiveElapsedTimer, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill } = __HSW_MODULE_09
+
+// ── module 05b-telemetry-absorb.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_10 = (() => {
 const MAX_ABSORB_CHIPS = 4
 const MAX_GLOBAL_FX_NODES = 64
 const ABSORB_IMPACT_MS = 650
@@ -6798,7 +7275,7 @@ const TONE_PALETTE = {
   }
 }
 
-let fxLayerEl = null
+fxLayerEl = null
 let fxMountRefs = 0
 
 const getFxLayer = () => {
@@ -7822,6 +8299,12 @@ const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 })
 
 const FootMetric = AbsorbMetric
 
+return { _activeChips, TONE_PALETTE, getFxLayer, disposeFxLayer, retainFxLayer, trimFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, FootUpdated }
+})()
+const { _activeChips, TONE_PALETTE, getFxLayer, disposeFxLayer, retainFxLayer, trimFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, FootUpdated } = __HSW_MODULE_10
+
+// ── module 06-transport.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_11 = (() => {
 // ── data hooks ─────────────────────────────────────────────────────────────
 
 function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSessionId = '', mountId = '', rootSwarmId = '', scopeIds = null, onPushPatch = null, onLaneDelta = null, onScopeReopened = null } = {}) {
@@ -8233,6 +8716,12 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
   return { query: effQuery, cacheKey, qKey, loadOlder, loadingOlder }
 }
 
+return { useSwarmEvents, useSwarm, useTelemetry, useLane }
+})()
+const { useSwarmEvents, useSwarm, useTelemetry, useLane } = __HSW_MODULE_11
+
+// ── module 07a-overview-chrome.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_12 = (() => {
 // ── the band (collapsed composer strip) ────────────────────────────────────
 
 //: Panel densities a seat profile can ask for (``profile.ui.surface``, plan 3.1).
@@ -9420,6 +9909,12 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
   })
 })
 
+return { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar }
+})()
+const { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar } = __HSW_MODULE_12
+
+// ── module 07b-overview-workstreams.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_13 = (() => {
 function WorkstreamDetail({
   t,
   ctx,
@@ -11097,6 +11592,12 @@ const BlackboardPanel = memo(function BlackboardPanel({
   })
 })
 
+return { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel }
+})()
+const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel } = __HSW_MODULE_13
+
+// ── module 07c-overview-panels.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_14 = (() => {
 const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   t,
   ctx,
@@ -12478,6 +12979,12 @@ const Overview = memo(function Overview({
   })
 })
 
+return { Overview }
+})()
+const { Overview } = __HSW_MODULE_14
+
+// ── module 07d-capacity-strip.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_15 = (() => {
 // ── capacity strip (host-reported capacity, plan V25.8) ────────────────────
 //
 // The board payload carries a `capacity` object owned by the host: profile
@@ -12603,6 +13110,12 @@ function CapacityStrip({ t, capacity }) {
     'capacity'
   )
 }
+return { capacityModel, CapacityProfileBadge, CapacityStrip }
+})()
+const { capacityModel, CapacityProfileBadge, CapacityStrip } = __HSW_MODULE_15
+
+// ── module 07e-past-swarms.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_16 = (() => {
 // ── Past swarms: cross-session history drawer (Wave 2.1) ────────────────────
 //
 // One owner-only surface, two mount points: the "Past" tab in the cockpit panel and a floating
@@ -13190,6 +13703,12 @@ function SwarmPastAction({ ctx }) {
     ]
   })
 }
+return { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction }
+})()
+const { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction } = __HSW_MODULE_16
+
+// ── module 07f-reversibility.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_17 = (() => {
 // ── Reversibility: paused-scope card, proof capsule and Undo merge (v26.0 Wave 3.3) ──────────
 //
 // Three small cockpit surfaces backed by the gateway's existing `/say` write route:
@@ -13473,6 +13992,12 @@ const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, sc
     ]
   })
 })
+return { PausedScopeCard, ReversibilityStrip }
+})()
+const { PausedScopeCard, ReversibilityStrip } = __HSW_MODULE_17
+
+// ── module 08-board.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_18 = (() => {
 // ── board (replaces Inbox; zero native <select>, markdown, full names) ──────
 
 const KIND_FILTERS = [
@@ -14148,6 +14673,12 @@ const Board = memo(function Board({
   })
 })
 
+return { resolveSenderLabel, resolveToLabel, BoardCard, Board }
+})()
+const { resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_18
+
+// ── module 09a-members-transcript.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_19 = (() => {
 // ── members & slide-over conversation drawer ──────────────────────────────
 
 class ProseBoundary extends Component {
@@ -15447,7 +15978,13 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscri
   })
 }
 
-export function LaneDetail({
+return { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay }
+})()
+const { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay } = __HSW_MODULE_19
+
+// ── module 09b-members-lane-detail.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_20 = (() => {
+function LaneDetail({
   t,
   ctx,
   viewer,
@@ -16364,6 +16901,12 @@ export function LaneDetail({
   })
 }
 
+return { LaneDetail }
+})()
+const { LaneDetail } = __HSW_MODULE_20
+
+// ── module 09c-members-grid.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_21 = (() => {
 const resolveMemberTriageTier = m => {
   const monitoring = isMonitoringMember(m)
   if (isOrphanedMember(m)) return 'attention'
@@ -17530,6 +18073,12 @@ const Members = memo(function Members({
   })
 })
 
+return { resolveMemberTriageTier, TRIAGE_ORDER, resolveAdaptiveDensity, MemberMatrixCell, Members }
+})()
+const { resolveMemberTriageTier, TRIAGE_ORDER, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_21
+
+// ── module 10a-graph-hive.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_22 = (() => {
 // ── GRAPH_TAB_START ───────────────────────────────────────────────────────
 const HEX_ANGLES = [0, 60, 120, 180, 240, 300]
 
@@ -19294,6 +19843,12 @@ const MentionsCanvas = memo(function MentionsCanvas({
   })
 })
 
+return { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas }
+})()
+const { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas } = __HSW_MODULE_22
+
+// ── module 10b-graph-timeline-flame.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_23 = (() => {
 function ScrubberTrack({ events, cursor, onScrub }) {
   const trackRef = useRef(null)
   const count = events.length
@@ -19826,7 +20381,7 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
   })
 })
 
-export const GraphTab = memo(function GraphTab({
+const GraphTab = memo(function GraphTab({
   state,
   onSelectMember,
   onOpenBoardSeq,
@@ -20839,7 +21394,48 @@ export const GraphTab = memo(function GraphTab({
 })
 // ── GRAPH_TAB_END ─────────────────────────────────────────────────────────
 
+return { GraphTab }
+})()
+const { GraphTab } = __HSW_MODULE_23
+
+// ── module 11-panel.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_24 = (() => {
 // ── files cockpit & command palette ──────────────────────────────────────
+
+// OBS-06: not every artifact is text. A binary payload has no readable diff, and a rename has two
+// paths — rendering either as a plain file chip (or as mojibake in the diff viewer) is a lie.
+const BINARY_FILE_RE = /\.(pdf|zip|gz|tgz|bz2|xz|7z|tar|rar|mp4|mov|webm|mkv|mp3|wav|ogg|opus|woff2?|ttf|otf|eot|so|dll|dylib|exe|bin|dat|class|jar|wasm|parquet|db|sqlite|onnx|pt|safetensors)$/i
+const BINARY_MIME_RE = /^(application\/(zip|x-tar|x-gzip|gzip|pdf|octet-stream|x-7z-compressed|x-rar-compressed|x-bzip2|vnd\.rar))$/
+
+/** True when the entry carries bytes this cockpit must not try to render as text. */
+function isBinaryArtifact(item) {
+  if (!item || typeof item !== 'object') return false
+  if (item.is_binary === true || item.binary === true) return true
+  if (isRasterImageAttachment(item)) return false
+  if (isDiffAttachment(item, String(item.text || item.body || ''))) return false
+  const mime = String(item.mime || item.mime_type || '').toLowerCase().split(';')[0].trim()
+  if (mime && BINARY_MIME_RE.test(mime)) return true
+  if (mime.startsWith('audio/') || mime.startsWith('video/') || mime.startsWith('font/')) return true
+  return BINARY_FILE_RE.test(String(item.name || item.path || ''))
+}
+
+/** `{ from, to }` when the entry is a rename, else null. */
+function artifactRenameInfo(item) {
+  if (!item || typeof item !== 'object') return null
+  const meta = item.meta && typeof item.meta === 'object' ? item.meta : {}
+  const from = String(item.old_path || item.previous_path || item.renamed_from || item.orig_path || meta.old_path || meta.previous_path || '').trim()
+  if (!from) return null
+  const to = String(item.new_path || item.renamed_to || item.path || item.name || meta.new_path || '').trim()
+  if (!to || to === from) return null
+  return { from, to }
+}
+
+/** Compact detail line for a rename card: `src/a.ts → src/b.ts` with a similarity hint when known. */
+function renameDetail(item, info) {
+  const meta = item && item.meta && typeof item.meta === 'object' ? item.meta : {}
+  const pct = Number(item.similarity ?? meta.similarity ?? 0)
+  return pct > 0 && pct <= 100 ? `${Math.round(pct)}%` : ''
+}
 
 const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
   const [filter, setFilter] = useState('all')
@@ -21085,7 +21681,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                     children: filteredList.map((item, idx) => {
                       const key = String(item.sha256 || item.artifact_id || item.id || `${item.name || 'f'}-${idx}`)
                       const artScope = item.scope_id || (scopeId === 'all' ? '' : scopeId || '')
-                      const canOpen = Boolean(item.sha256 || item.artifact_id || item.id || item.text || item.body)
+                      const binary = isBinaryArtifact(item)
+                      const rename = artifactRenameInfo(item)
+                      const bytesTxt = formatBytesShort(item.bytes ?? item.byte_size)
+                      const canOpen = !binary && Boolean(item.sha256 || item.artifact_id || item.id || item.text || item.body)
                       const isOpen = openKey === key
                       const sid = resolveProducerSession(item)
                       return jsxs(
@@ -21160,6 +21759,41 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                               },
                               'top'
                             ),
+                            rename
+                              ? jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-rename-card',
+                                    'data-hsw-rename': rename.from,
+                                    children: [
+                                      jsx('span', { className: 'hsw-chip', children: t('files.renamed') }, 'tp'),
+                                      jsx('span', { className: 'hsw-rename-from hsw-mono', title: rename.from, children: shortPath(rename.from) }, 'fr'),
+                                      jsx('span', { className: 'hsw-rename-arrow', 'aria-hidden': 'true', children: '→' }, 'ar'),
+                                      jsx('span', { className: 'hsw-rename-to hsw-mono', title: rename.to, children: shortPath(rename.to) }, 'to'),
+                                      renameDetail(item, rename)
+                                        ? jsx('span', { className: 'hsw-mono hsw-dim', children: renameDetail(item, rename) }, 'pct')
+                                        : null
+                                    ]
+                                  },
+                                  'ren'
+                                )
+                              : null,
+                            binary
+                              ? jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-binary-card',
+                                    'data-hsw-binary': String(item.name || item.path || 'binary'),
+                                    children: [
+                                      jsx('span', { className: 'hsw-binary-ico', 'aria-hidden': 'true', children: '◼' }, 'ico'),
+                                      jsx('span', { className: 'hsw-binary-title', children: t('files.binaryTitle') }, 'ti'),
+                                      bytesTxt ? jsx('span', { className: 'hsw-mono hsw-dim', children: bytesTxt }, 'sz') : null,
+                                      jsx('span', { className: 'hsw-binary-hint hsw-dim', children: t('files.binaryHint') }, 'hint')
+                                    ]
+                                  },
+                                  'bin'
+                                )
+                              : null,
                             Array.isArray(item.rubric || (item.meta && item.meta.rubric)) &&
                             (item.rubric || item.meta.rubric).length
                               ? jsx(
@@ -21205,14 +21839,20 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                               : null,
                             isOpen && canOpen
                               ? jsx(
-                                  FilePreviewDrawer,
+                                  SwarmSection,
                                   {
+                                    id: 'drawer:file',
+                                    label: item.name || item.path || '',
+                                    resetKey: `${key}|${openKey}`,
                                     t,
-                                    ctx,
-                                    viewer,
-                                    scopeId: artScope,
-                                    att: item,
-                                    onClose: () => setOpenKey('')
+                                    children: jsx(FilePreviewDrawer, {
+                                      t,
+                                      ctx,
+                                      viewer,
+                                      scopeId: artScope,
+                                      att: item,
+                                      onClose: () => setOpenKey('')
+                                    })
                                   },
                                   'pv'
                                 )
@@ -21466,7 +22106,8 @@ const Panel = memo(function Panel({
   onLoadOlderBoard,
   telemetry,
   storedSession = '',
-  surface = 'cockpit'
+  surface = 'cockpit',
+  dir = 'ltr'
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
@@ -21726,18 +22367,24 @@ const Panel = memo(function Panel({
                   selectedId: uiAt(ui, uiKey, 'pastSwarm') || '',
                   onSelect: id => setPastSwarm(uiKey, id)
                 })
-              : jsx(GraphTab, {
-                state: data,
-                onSelectMember: openMemberDrawer,
-                onOpenBoardSeq: openBoardSeq,
-                onSelectWorkstream: openWorkstream,
-                initialMode: graphLaunch.mode,
-                modeNonce: graphLaunch.nonce,
-                ctx,
-                viewer,
-                scopeId,
-                onMutate,
-                t
+              : jsx(SwarmSection, {
+                id: 'canvas:graph',
+                label: t('tab.graph'),
+                resetKey: `canvas:graph|${scopeId || 'all'}|${graphLaunch.mode}|${graphLaunch.nonce}`,
+                t,
+                children: jsx(GraphTab, {
+                  state: data,
+                  onSelectMember: openMemberDrawer,
+                  onOpenBoardSeq: openBoardSeq,
+                  onSelectWorkstream: openWorkstream,
+                  initialMode: graphLaunch.mode,
+                  modeNonce: graphLaunch.nonce,
+                  ctx,
+                  viewer,
+                  scopeId,
+                  onMutate,
+                  t
+                })
               })
 
   const swarmShort = ((data.root_swarm || data.swarm || {}).short) || 'room'
@@ -21751,6 +22398,9 @@ const Panel = memo(function Panel({
     'aria-label': t('panel.label'),
     'data-mount-id': mountId,
     'data-hsw-surface': surface,
+    'data-hsw-section': 'cockpit',
+    'data-hsw-dir': dir,
+    dir,
     onPointerDownCapture: () => {
       _lastActivePaneId = mountId
     },
@@ -21785,36 +22435,70 @@ const Panel = memo(function Panel({
         'head'
       ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
-      jsx('div', { className: 'hsw-body', children: body }, 'body'),
-      jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
-      jsx(MediaLightbox, { t, ctx, viewer, fxMode }, 'lightbox'),
-      jsx(MascotStudioModal, { t, data, telemetry, onSelectMember: openMemberDrawer, fxMode }, 'studio'),
       jsx(
-        CommandPalette,
+        'div',
         {
+          className: 'hsw-body',
+          'data-hsw-tab': tab,
+          children: jsx(SwarmSection, {
+            id: `tab:${tab}`,
+            label: t(`tab.${tab}`),
+            resetKey: `${tab}|${Number(data.board_head_seq ?? data.head_seq ?? 0) || 0}`,
+            t,
+            children: body
+          })
+        },
+        'body'
+      ),
+      jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
+      jsx(
+        SwarmSection,
+        { id: 'drawer:lightbox', label: '', resetKey: swarmShort, t, children: jsx(MediaLightbox, { t, ctx, viewer, fxMode }) },
+        'lightbox'
+      ),
+      jsx(
+        SwarmSection,
+        { id: 'drawer:studio', label: '', resetKey: swarmShort, t, children: jsx(MascotStudioModal, { t, data, telemetry, onSelectMember: openMemberDrawer, fxMode }) },
+        'studio'
+      ),
+      jsx(
+        SwarmSection,
+        {
+          id: 'drawer:palette',
+          label: t('palette.label'),
+          resetKey: swarmShort,
           t,
-          open: paletteOpen,
-          data,
-          onClose: () => setPaletteOpen(false),
-          onSelectTab: onTab,
-          onSelectGraphMode: handleSelectGraphMode,
-          onSelectMember: openMemberDrawer,
-          onSelectWorkstream: openWorkstream,
-          onToggleFx: handleToggleFx,
-          onExportBundle: handleExportBundle
+          children: jsx(CommandPalette, {
+            t,
+            open: paletteOpen,
+            data,
+            onClose: () => setPaletteOpen(false),
+            onSelectTab: onTab,
+            onSelectGraphMode: handleSelectGraphMode,
+            onSelectMember: openMemberDrawer,
+            onSelectWorkstream: openWorkstream,
+            onToggleFx: handleToggleFx,
+            onExportBundle: handleExportBundle
+          })
         },
         'palette'
       ),
       pastOpen
         ? jsx(
-            PastSwarmsDrawer,
+            SwarmSection,
             {
+              id: 'drawer:past',
+              label: t('tab.past'),
+              resetKey: `${swarmShort}|past`,
               t,
-              ctx,
-              viewer,
-              storedSession,
-              onMutate,
-              onClose: () => setPastOpen(false)
+              children: jsx(PastSwarmsDrawer, {
+                t,
+                ctx,
+                viewer,
+                storedSession,
+                onMutate,
+                onClose: () => setPastOpen(false)
+              })
             },
             'past'
           )
@@ -21823,67 +22507,15 @@ const Panel = memo(function Panel({
   })
 })
 
-function useSwarmHostNotifications(ctx, data, t) {
-  const prevRef = useRef(null)
-  const lastKeyRef = useRef('')
-
+/**
+ * UX-07 — the surface is a FEED, not the observer. Snapshots, dedupe and emission live at the plugin
+ * root (00-notify.js) and are keyed on `(root_swarm_id, transition, seq)`, so collapsing the panel,
+ * switching scope or running two swarms at once can neither lose nor duplicate a notification.
+ */
+function useRootSwarmNotifications(ctx, data, t) {
   useEffect(() => {
     if (!data || data.ok !== true) return
-    const status = data.status || {}
-    const awaiting = data.awaiting || {}
-    const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : null
-    const prefs = data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
-    const allowNotify = prefs.notify_on_complete !== false
-    const closed = Boolean(status.closed)
-    const needsYou = !closed && Boolean(awaiting.needs_you ?? (data.overview && data.overview.needs_you))
-    const campState = camp ? String(camp.state || '').toLowerCase() : ''
-    const curEpoch = camp ? Number(camp.current_epoch) || 0 : 0
-    const budgetSt = camp && camp.budget_status ? String(camp.budget_status.status || '').toLowerCase() : ''
-    const title = String((data.root_swarm && data.root_swarm.title) || (data.overview && data.overview.goal_title) || 'Hermes Swarm')
-    const prog = (data.overview && data.overview.summary_progress) || {}
-    const done = Number(prog.done_only ?? prog.done) || 0
-    const total = Number(prog.total) || 0
-
-    const prev = prevRef.current
-    prevRef.current = { closed, needsYou, campState, curEpoch, budgetSt }
-    if (!prev) return
-
-    const emitNotify = (key, body) => {
-      if (!allowNotify || lastKeyRef.current === key) return
-      lastKeyRef.current = key
-      try {
-        if (ctx && ctx.os && typeof ctx.os.notify === 'function') {
-          ctx.os.notify({ title, body })
-        }
-      } catch {
-        /* isolate host notify */
-      }
-    }
-    const emitPet = text => {
-      try {
-        if (ctx && ctx.pet && typeof ctx.pet.say === 'function') {
-          ctx.pet.say(text)
-        }
-      } catch {
-        /* isolate host pet */
-      }
-    }
-
-    if (!prev.closed && closed) {
-      const msg = t ? t('campaign.notifyComplete', done, total) : `Swarm completed (${done}/${total} tasks).`
-      emitNotify(`closed:${done}:${total}`, msg)
-      emitPet(msg)
-    } else if (camp && prev.campState !== campState && (campState === 'converged' || campState === 'completed')) {
-      const msg = t ? t('campaign.notifyConverged', curEpoch) : `Campaign converged at Epoch E${curEpoch}.`
-      emitNotify(`converged:${curEpoch}`, msg)
-      emitPet(msg)
-    } else if (!prev.needsYou && needsYou) {
-      emitNotify(`needs_you:${data.board_head_seq || 0}`, t ? t('campaign.notifyNeedsYou') : 'Swarm needs your decision.')
-    } else if (camp && ((prev.budgetSt !== 'freeze_100' && budgetSt === 'freeze_100') || (prev.campState !== 'paused' && campState === 'paused'))) {
-      emitNotify(`paused:${curEpoch}:${budgetSt}`, t ? t('campaign.notifyPaused') : 'Campaign paused (budget or user stop).')
-    } else if (camp && curEpoch > prev.curEpoch && prev.curEpoch > 0) {
-      emitPet(t ? t('campaign.petEpoch', prev.curEpoch, curEpoch) : `Epoch E${prev.curEpoch} verified — advancing to E${curEpoch}!`)
-    }
+    observeRootSwarmState(data, makeRootSwarmNotifyHooks(ctx, t))
   }, [ctx, data, t])
 }
 
@@ -21891,6 +22523,9 @@ function useSwarmHostNotifications(ctx, data, t) {
 
 function SwarmSurface({ ctx }) {
   const t = usePluginI18n(ID)
+  // UX-08 — the cockpit container itself carries the direction, so Arabic flips the whole surface
+  // (tabs, drawers, canvases, chips) even when the host shell keeps a LTR document.
+  const dir = useCockpitDir(ctx)
   const { sessionId, storedSessionId } = useComposerSession()
   const viewer = sessionId || ''
   const effStoredSession = storedSessionId || ''
@@ -22290,7 +22925,7 @@ function SwarmSurface({ ctx }) {
 
   useEffect(() => retainFxLayer(), [])
 
-  useSwarmHostNotifications(ctx, data, t)
+  useRootSwarmNotifications(ctx, data, t)
 
   useEffect(() => {
     if (!viewer) return undefined
@@ -22357,6 +22992,8 @@ function SwarmSurface({ ctx }) {
     value: paneCtxValue,
     children: jsxs('div', {
       className: 'hsw-root',
+      dir,
+      'data-hsw-dir': dir,
       'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
       'data-mount-id': mountIdRef.current,
       'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
@@ -22365,30 +23002,37 @@ function SwarmSurface({ ctx }) {
       children: [
         expanded
           ? jsx(
-              Panel,
+              SwarmSection,
               {
+                id: 'cockpit',
+                label: t('v20.settingsTitle'),
+                resetKey: `cockpit|${effStoredSession || viewer}|${scopeId}`,
                 t,
-                ctx,
-                viewer,
-                scopeId,
-                data,
-                ui,
-                uiKey,
-                tab,
-                height,
-                wsLive: events.live,
-                selectedMember,
-                onSelectMember: setSelectedMember,
-                onTab: onTabChange,
-                onSelectScope,
-                onClose,
-                onAsk,
-                onOpenSession,
-                onMutate,
-                onLoadOlderBoard: loadOlderBoard,
-                telemetry: tele,
-                storedSession: effStoredSession,
-                surface
+                children: jsx(Panel, {
+                  t,
+                  ctx,
+                  viewer,
+                  scopeId,
+                  data,
+                  ui,
+                  uiKey,
+                  tab,
+                  height,
+                  wsLive: events.live,
+                  selectedMember,
+                  onSelectMember: setSelectedMember,
+                  onTab: onTabChange,
+                  onSelectScope,
+                  onClose,
+                  onAsk,
+                  onOpenSession,
+                  onMutate,
+                  onLoadOlderBoard: loadOlderBoard,
+                  telemetry: tele,
+                  storedSession: effStoredSession,
+                  surface,
+                  dir
+                })
               },
               'panel'
             )
@@ -22502,6 +23146,120 @@ function SwarmActionButton({ ctx }) {
   })
 }
 
+return { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton }
+})()
+const { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton } = __HSW_MODULE_24
+
+// ── module 11b-resilience.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_25 = (() => {
+// ── React error boundaries (OBS-10) ───────────────────────────────────────
+//
+// A malformed gateway payload (a member that is a string, a `null` workstream, a diff that is
+// actually an object) used to white-screen the whole composer surface because one child threw
+// during render. Every cockpit region — the surface, each of the five tabs, the drawers and the
+// three canvas graphs — is now mounted inside `SwarmSectionBoundary`, so a bad subtree degrades to
+// a "Reload Section" card while the rest of the cockpit keeps streaming.
+
+const SWARM_SECTION_FALLBACK_MSG = 'This section could not render.'
+
+/** The recovery card. Plain DOM only: it must never throw while reporting a throw. */
+function SwarmSectionFallback({ id = '', label = '', t, error, onReload }) {
+  const title = label || (typeof t === 'function' ? t('resilience.sectionFailed') : SWARM_SECTION_FALLBACK_MSG)
+  const raw = String((error && (error.message || error.toString)) || error || '')
+  const detail = raw.replace(/\s+/g, ' ').trim().slice(0, 180)
+  const reloadLabel = typeof t === 'function' ? t('resilience.reloadSection') : 'Reload Section'
+  return jsxs('div', {
+    className: 'hsw-error-card',
+    role: 'alert',
+    'data-hsw-section-error': id || 'section',
+    children: [
+      jsx('div', { className: 'hsw-error-card-head', children: [jsx('span', { 'aria-hidden': 'true', children: '⚠' }, 'ico'), jsx('span', { className: 'hsw-error-card-title', children: title }, 'ti')] }, 'hd'),
+      detail ? jsx('div', { className: 'hsw-error-card-detail hsw-mono', children: detail }, 'dt') : null,
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-error-card-btn',
+          'data-hsw-reload-section': id || 'section',
+          onClick: typeof onReload === 'function' ? onReload : undefined,
+          children: reloadLabel
+        },
+        'btn'
+      )
+    ]
+  })
+}
+
+class SwarmSectionBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+    this.handleReload = this.handleReload.bind(this)
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error: error || new Error('unknown section error') }
+  }
+
+  componentDidCatch(error, info) {
+    try {
+      console.warn(`[hermes-swarm] section "${this.props.id || 'section'}" failed to render:`, (error && error.message) || error, (info && info.componentStack) || '')
+    } catch {
+      /* logging must never re-throw inside the boundary */
+    }
+    if (typeof this.props.onError === 'function') {
+      try {
+        this.props.onError(error, info)
+      } catch {
+        /* isolate host callbacks */
+      }
+    }
+  }
+
+  componentDidUpdate(prevProps) {
+    // A new tab / swarm / payload revision is a fresh section: drop a stale error card so recovery
+    // does not require a manual click after the data that broke it is gone.
+    if (this.state.error && prevProps.resetKey !== this.props.resetKey) this.setState({ error: null })
+  }
+
+  handleReload() {
+    this.setState({ error: null })
+    if (typeof this.props.onReload === 'function') {
+      try {
+        this.props.onReload()
+      } catch {
+        /* isolate host callbacks */
+      }
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return jsx(SwarmSectionFallback, {
+        error: this.state.error,
+        id: this.props.id || '',
+        label: this.props.label || '',
+        onReload: this.handleReload,
+        t: this.props.t
+      })
+    }
+    return this.props.children === undefined ? null : this.props.children
+  }
+}
+
+/**
+ * Wrap one cockpit region. Transparent on the happy path (renders its children with no extra DOM),
+ * so layout, container queries and the SSR/browser contracts are untouched.
+ */
+function SwarmSection({ id, label, t, resetKey, onReload, onError, children }) {
+  return jsx(SwarmSectionBoundary, { id, label, t, resetKey, onReload, onError, children })
+}
+return { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection }
+})()
+const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_25
+
+// ── module 12-styles.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_26 = (() => {
 // ── styles (pure dark-mode surfaces; zero --ui-bg-input / native <select>) ──
 
 const CSS = `
@@ -23722,6 +24480,106 @@ const CSS = `
   .hsw-past-row-open{display:none}
   .hsw-paused-head{flex-wrap:wrap}
 }
+/* ── OBS-10 section error cards: a malformed payload degrades one region, never the cockpit ── */
+.hsw-error-card{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border:1px solid color-mix(in srgb,var(--ui-red) 45%,var(--ui-stroke-tertiary));border-radius:10px;background:color-mix(in srgb,var(--ui-red) 8%,var(--ui-bg-elevated));color:var(--ui-text-secondary);font-size:.78rem}
+.hsw-error-card-head{display:flex;align-items:center;gap:8px;min-width:0;color:var(--ui-red)}
+.hsw-error-card-title{font-weight:600;color:var(--ui-text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-error-card-detail{min-width:0;overflow-wrap:anywhere;color:var(--ui-text-tertiary);font-size:.7rem;direction:ltr;text-align:start}
+.hsw-error-card-btn{align-self:flex-start;display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:0 12px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.76rem;cursor:pointer}
+.hsw-error-card-btn:hover{background:var(--ui-row-hover-background);border-color:var(--ui-accent)}
+.hsw-error-card-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+
+/* ── OBS-06 binary & rename cards + diff hunk windowing ── */
+.hsw-binary-card,.hsw-rename-card{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;padding:6px 8px;border:1px dashed var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.72rem;text-align:start}
+.hsw-binary-ico{color:var(--ui-text-quaternary)}
+.hsw-binary-title{font-weight:600;color:var(--ui-text-primary)}
+.hsw-binary-hint{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-rename-from{color:var(--ui-text-quaternary);text-decoration:line-through;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.hsw-rename-to{color:var(--ui-text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis}
+.hsw-rename-arrow{color:var(--ui-accent);flex:none}
+.hsw-diff-more{display:flex;align-items:center;gap:8px;justify-content:space-between;flex-wrap:wrap;padding:4px 6px 0;border-top:1px dashed var(--ui-stroke-tertiary);font-size:.7rem}
+.hsw-diff-more .hsw-link{background:none;border:0;padding:0;color:var(--ui-accent);cursor:pointer;font-size:.72rem}
+
+/* ── UX-10 Settings ▸ Plugins page ── */
+.hsw-settings{display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%}
+.hsw-settings-head{display:flex;flex-direction:column;gap:2px;min-width:0}
+.hsw-settings-title{font-weight:600;font-size:.92rem;color:var(--ui-text-primary)}
+.hsw-settings-version{font-size:.74rem;overflow-wrap:anywhere}
+.hsw-settings-notice{padding:8px 10px;border:1px solid color-mix(in srgb,var(--ui-yellow) 40%,var(--ui-stroke-tertiary));border-radius:8px;background:color-mix(in srgb,var(--ui-yellow) 10%,var(--ui-bg-elevated));color:var(--ui-text-secondary);font-size:.75rem}
+.hsw-settings-group{display:flex;flex-direction:column;gap:8px;min-width:0}
+.hsw-settings-hint{font-size:.72rem;min-width:0}
+.hsw-settings-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;min-width:0;padding:8px 0;border-top:1px solid var(--ui-stroke-tertiary)}
+.hsw-settings-row:first-of-type{border-top:0}
+.hsw-settings-row-label{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
+.hsw-settings-label{font-size:.78rem;font-weight:600;color:var(--ui-text-primary)}
+.hsw-settings-desc{font-size:.7rem;line-height:1.35;max-width:52ch}
+.hsw-settings-row-control{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 0 auto;max-width:60%}
+.hsw-settings-choices{display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.hsw-settings-pill{min-height:24px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.7rem;cursor:pointer}
+.hsw-settings-pill.is-on{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 18%,transparent);color:var(--ui-text-primary)}
+.hsw-settings-pill:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-toggle{min-width:64px;min-height:24px;padding:0 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.7rem;cursor:pointer}
+.hsw-settings-toggle.is-on{border-color:var(--ui-green);background:color-mix(in srgb,var(--ui-green) 18%,transparent);color:var(--ui-text-primary)}
+.hsw-settings-input{min-width:0;width:190px;max-width:100%;min-height:26px;padding:2px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.76rem}
+.hsw-settings-input:disabled{opacity:.6;cursor:not-allowed}
+.hsw-settings-input:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-textarea{width:260px;resize:vertical;line-height:1.35}
+.hsw-settings-advanced-toggle{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:30px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.78rem;font-weight:600;text-align:start;cursor:pointer}
+.hsw-settings-advanced-toggle:hover{background:var(--ui-row-hover-background)}
+.hsw-settings-advanced-toggle:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-caret{color:var(--ui-text-quaternary);flex:none}
+.hsw-settings-advanced{display:flex;flex-direction:column;gap:8px;padding-top:4px;min-width:0}
+.hsw-settings-advanced-list{display:flex;flex-direction:column;gap:0;min-width:0}
+.hsw-settings-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--ui-stroke-tertiary)}
+.hsw-settings-btn{min-height:28px;padding:0 12px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.76rem;cursor:pointer}
+.hsw-settings-btn.is-primary{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 22%,var(--ui-bg-tertiary))}
+.hsw-settings-btn:disabled{opacity:.5;cursor:default}
+.hsw-settings-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-settings-status{font-size:.72rem;color:var(--ui-text-tertiary);min-width:0;overflow-wrap:anywhere}
+.hsw-settings-status.is-error{color:var(--ui-red)}
+.hsw-settings-status.is-saved{color:var(--ui-green)}
+
+/* ── UX-08 RTL: the cockpit container carries dir=rtl, everything below mirrors with it ── */
+[dir="rtl"] .hsw-root,[dir="rtl"] .hsw-panel{direction:rtl}
+[dir="rtl"] .hsw-band-caret,[dir="rtl"] .hsw-file-caret,[dir="rtl"] .hsw-settings-caret,[dir="rtl"] .hsw-rename-arrow,[dir="rtl"] .hsw-past-row-open{transform:scaleX(-1)}
+/* the timeline/scrubber axis is time: it stays LTR-ordered (labels isolate themselves) */
+[dir="rtl"] .hsw-prog-track,[dir="rtl"] .hsw-rubric-bar{direction:rtl}
+[dir="rtl"] .hsw-band,[dir="rtl"] .hsw-status-pill,[dir="rtl"] .hsw-tab,[dir="rtl"] .hsw-filter-pill,[dir="rtl"] .hsw-settings-pill,[dir="rtl"] .hsw-settings-toggle{padding-inline:10px;padding-block:0}
+[dir="rtl"] .hsw-settings-row-label,[dir="rtl"] .hsw-settings-head,[dir="rtl"] .hsw-error-card,[dir="rtl"] .hsw-rename-card,[dir="rtl"] .hsw-binary-card{text-align:start}
+[dir="rtl"] .hsw-settings-row-control,[dir="rtl"] .hsw-settings-choices{justify-content:flex-start}
+[dir="rtl"] .hsw-diff-more{flex-direction:row-reverse}
+[dir="rtl"] .hsw-mono{letter-spacing:0}
+
+/* ── OBS-03 responsive breakpoints: half-screen IDE splits and the mobile remote view ── */
+@media (max-width: 720px){
+  .hsw-panel{max-height:none;border-radius:10px}
+  .hsw-head{padding-inline:8px}
+  .hsw-toolbar{flex-wrap:wrap;gap:6px;padding-inline:8px}
+  .hsw-toolbar .hsw-search{flex:1 1 100%;max-width:none}
+  .hsw-triage-bar{flex-wrap:nowrap;overflow-x:auto;max-width:100%;scrollbar-width:thin}
+  .hsw-tabs{overflow-x:auto;scrollbar-width:thin}
+  .hsw-files-gallery{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .hsw-ws-grid,.hsw-pod-grid,.hsw-team-grid,.hsw-members-grid{grid-template-columns:minmax(0,1fr)}
+  .hsw-drawer,.hsw-palette-dialog,.hsw-past-drawer{max-width:min(96vw,720px)}
+}
+@media (max-width: 480px){
+  .hsw-panel{height:auto!important;min-height:0;max-height:none;border-radius:8px}
+  .hsw-panel .hsw-resize{display:none}
+  .hsw-tab{min-height:34px;padding-inline:6px;font-size:.72rem}
+  .hsw-band,.hsw-status-pill{min-height:32px}
+  .hsw-files-gallery{grid-template-columns:minmax(0,1fr)}
+  .hsw-diff-split-row{grid-template-columns:minmax(0,1fr)}
+  .hsw-diff-split-cell+.hsw-diff-split-cell{border-inline-start:0;border-top:1px solid var(--ui-stroke-tertiary)}
+  .hsw-settings-row{flex-direction:column;align-items:stretch;gap:6px}
+  .hsw-settings-row-control{max-width:100%;justify-content:flex-start}
+  .hsw-settings-input,.hsw-settings-textarea{width:100%}
+  .hsw-settings-choices{justify-content:flex-start}
+  .hsw-settings-btn,.hsw-error-card-btn{min-height:34px}
+  .hsw-error-card-btn{width:100%}
+  .hsw-rename-card,.hsw-binary-card{gap:6px}
+  .hsw-drawer,.hsw-palette-dialog,.hsw-past-drawer{max-width:100vw;border-radius:0}
+}
+
 `
 
 const STYLE_ID = 'hermes-swarm-surface'
@@ -23736,6 +24594,12 @@ function ensureStyle(onDispose) {
   onDispose(() => el.remove())
 }
 
+return { ensureStyle }
+})()
+const { ensureStyle } = __HSW_MODULE_26
+
+// ── module 13-i18n.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_27 = (() => {
 // ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
@@ -24157,7 +25021,38 @@ const EN = {
     annotations: 'Annotations',
     empty: 'No files or outputs yet',
     emptyHint: 'Screenshots, patches, reports, and verification checks appear here.',
-    noMatch: 'No files match this filter'
+    noMatch: 'No files match this filter',
+    renamed: 'Renamed',
+    binaryTitle: 'Binary file',
+    binaryHint: 'no text preview — open or download it instead',
+    diffHidden: (hunks, lines, total) =>
+      hunks > 0
+        ? `${hunks} more hunk${hunks === 1 ? '' : 's'} · ${lines} lines hidden of ${total}`
+        : `${lines} lines hidden of ${total}`,
+    diffShowAll: 'Show all hunks',
+    diffCollapse: 'Collapse hunks'
+  },
+  resilience: {
+    sectionFailed: 'This section could not render.',
+    reloadSection: 'Reload Section'
+  },
+  settings: {
+    quickTitle: 'Quick settings',
+    quickHint: 'The five switches that change how a swarm launches.',
+    advancedTitle: 'Advanced Engine Settings',
+    advancedCount: n => `${n} key${n === 1 ? '' : 's'}`,
+    advancedHint: 'Every remaining engine key from the plugin manifest, exactly as declared in plugin.yaml.',
+    noAdvanced: 'This install exposes no further engine keys.',
+    loading: 'Loading the engine schema from the gateway…',
+    offline: 'The desktop gateway did not answer, so only the bundled defaults are shown here. Reconnect, then reopen this page.',
+    on: 'On',
+    off: 'Off',
+    secretHint: 'Stored as a credential — edit it in Capabilities',
+    save: 'Save',
+    saving: 'Saving…',
+    saved: 'Saved — new swarms pick this up immediately.',
+    saveFailed: err => `Save failed: ${err}`,
+    reset: 'Reset'
   },
   blackboard: {
     title: 'Blackboard',
@@ -24749,7 +25644,38 @@ const AR = {
     annotations: 'التعليقات التوضيحية',
     empty: 'لا ملفات أو مخرجات بعد',
     emptyHint: 'تظهر هنا اللقطات والتعديلات والتقارير وفحوصات التحقق أثناء عمل السرب.',
-    noMatch: 'لا توجد ملفات مطابقة'
+    noMatch: 'لا توجد ملفات مطابقة',
+    renamed: 'أُعيدت التسمية',
+    binaryTitle: 'ملف ثنائي',
+    binaryHint: 'لا معاينة نصية — افتحه أو نزّله',
+    diffHidden: (hunks, lines, total) =>
+      hunks > 0
+        ? `${hunks} مقطع إضافي · ${lines} سطراً مخفياً من ${total}`
+        : `${lines} سطراً مخفياً من ${total}`,
+    diffShowAll: 'إظهار كل المقاطع',
+    diffCollapse: 'طيّ المقاطع'
+  },
+  resilience: {
+    sectionFailed: 'تعذّر عرض هذا القسم.',
+    reloadSection: 'إعادة تحميل القسم'
+  },
+  settings: {
+    quickTitle: 'الإعدادات السريعة',
+    quickHint: 'المفاتيح الخمسة التي تغيّر طريقة إطلاق السرب.',
+    advancedTitle: 'إعدادات المحرك المتقدمة',
+    advancedCount: n => `${n} مفتاح`,
+    advancedHint: 'كل مفاتيح المحرك المتبقية من بيان الإضافة، كما هي معلنة في plugin.yaml.',
+    noAdvanced: 'لا يكشف هذا التثبيت عن مفاتيح محرك إضافية.',
+    loading: 'جارٍ تحميل مخطط المحرك من البوابة…',
+    offline: 'لم تستجب بوابة سطح المكتب، لذا تُعرض القيم الافتراضية المضمّنة فقط. أعد الاتصال ثم افتح هذه الصفحة.',
+    on: 'مُفعّل',
+    off: 'متوقف',
+    secretHint: 'يُخزَّن كبيانات اعتماد — عدّله من القدرات',
+    save: 'حفظ',
+    saving: 'جارٍ الحفظ…',
+    saved: 'تم الحفظ — الأسراب الجديدة ستستخدمه فوراً.',
+    saveFailed: err => `فشل الحفظ: ${err}`,
+    reset: 'إعادة ضبط'
   },
   blackboard: {
     title: 'السبورة المشتركة',
@@ -24923,9 +25849,535 @@ const AR = {
   }
 }
 
+return { EN, AR }
+})()
+const { EN, AR } = __HSW_MODULE_27
+
+// ── module 13b-settings.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_28 = (() => {
+// ── Settings ▸ Plugins page (UX-10) ───────────────────────────────────────
+
+/**
+ * The five engine keys that actually change how a swarm launches, in launch order. Everything else
+ * the manifest declares lands in the collapsed Advanced section, generated from the live schema.
+ */
+const SWARM_QUICK_SETTING_KEYS = ['activation_mode', 'profile', 'max_concurrent_children', 'max_cost_usd_default', 'notify_on_complete']
+
+/**
+ * Offline mirror of `packages/plugin/plugin.yaml` for exactly the five quick keys, so the page still
+ * renders a truthful control (with its real choices + default) before the gateway answers.
+ * `packages/desktop/tests/wave4c.test.mjs` compares every entry against plugin.yaml, so this can
+ * never silently drift from the manifest.
+ */
+const SWARM_QUICK_SETTING_FALLBACK = {
+  activation_mode: {
+    choices: ['dynamic', 'explicit', 'slash_only', 'off'],
+    default: 'dynamic',
+    description: 'How swarm mode arms for a session (dynamic matches explicit launch requests, explicit requires tool/command, slash_only requires /swarm, off disables swarm activation).',
+    label: 'Activation Mode',
+    type: 'enum'
+  },
+  max_concurrent_children: {
+    default: 16,
+    description: 'Leaf-only concurrent worker semaphore (0 = unlimited); coordinator and @lead wakes never wait for leaf slots.',
+    label: 'Max Concurrent Workers',
+    min: 0,
+    type: 'number'
+  },
+  max_cost_usd_default: {
+    default: 0,
+    description: 'Default USD spend cap for autonomous campaigns (0 = unlimited).',
+    label: 'Default Campaign Cost Cap (USD)',
+    min: 0,
+    type: 'number'
+  },
+  notify_on_complete: {
+    default: true,
+    description: 'Send OS notifications when a swarm or campaign completes, converges, or pauses.',
+    label: 'Notify on Completion',
+    type: 'boolean'
+  },
+  profile: {
+    choices: ['auto', 'P3', 'P5', 'P7', 'P9', 'P12', 'P16', 'P24', 'P32', 'P48', 'P64', 'P128'],
+    default: 'P5',
+    description:
+      'Default team shape and governance preset (auto sizes the team from the goal at launch; P3 Pocket, P5 Squad, P7 Team, P9 Program, P12 Studio, P16 Crew, P24 Division, P32 Enterprise, P48 Federation, P64 Corporation, P128 Portfolio). A preset, not a role cap.',
+    label: 'Team Profile',
+    type: 'enum'
+  }
+}
+
+const SWARM_SETTINGS_CACHE_KEY = 'settings.schema.v2'
+
+const SWARM_SETTING_TYPES = new Set(['boolean', 'enum', 'json', 'number', 'secret', 'string'])
+
+/** One raw `config_schema` entry (or bundled fallback) in the shape the page renders. */
+function normalizeSwarmSettingField(raw, key) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const name = String(src.key || key || '').trim()
+  if (!name) return null
+  const declared = String(src.type || '').toLowerCase()
+  const choices = Array.isArray(src.choices) ? src.choices.map(c => String(c)) : []
+  const type = src.secret === true || declared === 'secret' ? 'secret' : SWARM_SETTING_TYPES.has(declared) ? declared : choices.length ? 'enum' : 'string'
+  const field = {
+    choices: choices.length ? choices : type === 'boolean' ? ['true', 'false'] : [],
+    description: String(src.description || '').trim(),
+    key: name,
+    label: String(src.label || src.title || name).trim(),
+    type,
+    value: src.value !== undefined ? src.value : src.default
+  }
+  if (Number.isFinite(Number(src.min)) && src.min !== undefined && src.min !== null && src.min !== '') field.min = Number(src.min)
+  if (Number.isFinite(Number(src.max)) && src.max !== undefined && src.max !== null && src.max !== '') field.max = Number(src.max)
+  return field
+}
+
+function normalizeSwarmSettingsSchema(rawFields) {
+  if (!Array.isArray(rawFields)) return []
+  const out = []
+  const seen = new Set()
+  for (const raw of rawFields) {
+    const field = normalizeSwarmSettingField(raw, raw && raw.key)
+    if (!field || seen.has(field.key)) continue
+    seen.add(field.key)
+    out.push(field)
+  }
+  return out
+}
+
+/** Quick fields first (manifest order preserved), each falling back to the bundled mirror. */
+function resolveSwarmSettingsFields(rawFields) {
+  const live = normalizeSwarmSettingsSchema(rawFields)
+  const byKey = new Map(live.map(f => [f.key, f]))
+  const quick = SWARM_QUICK_SETTING_KEYS.map(key => {
+    const hit = byKey.get(key)
+    if (hit) return hit
+    const fallback = normalizeSwarmSettingField(SWARM_QUICK_SETTING_FALLBACK[key], key)
+    return fallback || null
+  }).filter(Boolean)
+  const quickKeys = new Set(quick.map(f => f.key))
+  const advanced = live.filter(f => !quickKeys.has(f.key))
+  return { advanced, quick }
+}
+
+/** Text → wire value; `error` is the field's validation message. */
+function coerceSwarmSettingValue(field, raw) {
+  if (!field) return { error: 'unknown field', ok: false }
+  const text = raw === undefined || raw === null ? '' : String(raw)
+  if (field.type === 'boolean') {
+    const on = text === true || text === 'true' || text === 'on' || text === '1'
+    return { ok: true, value: on }
+  }
+  if (field.type === 'number') {
+    if (!text.trim()) return { error: 'expected a number', ok: false }
+    const n = Number(text)
+    if (!Number.isFinite(n)) return { error: 'expected a number', ok: false }
+    if (field.min !== undefined && n < field.min) return { error: `must be ≥ ${field.min}`, ok: false }
+    if (field.max !== undefined && n > field.max) return { error: `must be ≤ ${field.max}`, ok: false }
+    return { ok: true, value: n }
+  }
+  if (field.type === 'enum') {
+    if (field.choices.length && !field.choices.includes(text)) return { error: `not one of ${field.choices.join(', ')}`, ok: false }
+    return { ok: true, value: text }
+  }
+  if (field.type === 'json') {
+    try {
+      const parsed = JSON.parse(text || 'null')
+      if (parsed === null || typeof parsed !== 'object') return { error: 'expected a JSON object or list', ok: false }
+      return { ok: true, value: parsed }
+    } catch (err) {
+      return { error: String((err && err.message) || 'invalid JSON'), ok: false }
+    }
+  }
+  return { ok: true, value: text }
+}
+
+/** Draft text for one field (a half-typed number must not fight the input). */
+function swarmSettingDraftValue(field) {
+  const v = field ? field.value : undefined
+  if (v === undefined || v === null) return ''
+  if (field.type === 'json') return JSON.stringify(v, null, 2)
+  if (field.type === 'boolean') return v === true || v === 'true' ? 'true' : 'false'
+  return String(v)
+}
+
+/** Parse a whole draft into `{ values, errors }` (only fields present in the draft are sent). */
+function swarmSettingsValuesFromDraft(fields, draft) {
+  const values = {}
+  const errors = []
+  for (const field of Array.isArray(fields) ? fields : []) {
+    if (!draft || draft[field.key] === undefined) continue
+    const out = coerceSwarmSettingValue(field, draft[field.key])
+    if (out.ok) values[field.key] = out.value
+    else errors.push({ error: out.error, key: field.key, label: field.label })
+  }
+  return { errors, values }
+}
+
+/** `plugins.manage` is the backend door Desktop's own schema form uses. */
+async function requestSwarmPluginSettings(params) {
+  if (!host || typeof host.request !== 'function') return { error: 'gateway_unavailable', ok: false }
+  try {
+    const res = await host.request('plugins.manage', params)
+    return { ok: true, res }
+  } catch (err) {
+    return { error: String((err && err.message) || err || 'request failed'), ok: false }
+  }
+}
+
+const swarmPluginRowOf = res => {
+  const rows = Array.isArray(res) ? res : res && Array.isArray(res.plugins) ? res.plugins : res && Array.isArray(res.items) ? res.items : []
+  return rows.find(row => row && (row.key === ID || row.name === ID || row.package === ID)) || null
+}
+
+async function fetchSwarmSettingsFields() {
+  const out = await requestSwarmPluginSettings({ action: 'list' })
+  if (!out.ok) return out
+  const row = swarmPluginRowOf(out.res)
+  return { fields: normalizeSwarmSettingsSchema(row && row.settings_schema), ok: true }
+}
+
+async function saveSwarmSettingsValues(values) {
+  return requestSwarmPluginSettings({ action: 'settings', key: ID, values })
+}
+
+/** One control per schema type. Never a native <select> (the bundle gate forbids it). */
+function SwarmSettingControl({ t, field, raw, onChange, idPrefix }) {
+  const id = `${idPrefix}-${field.key}`
+  const label = field.label || field.key
+  if (field.type === 'enum' && field.choices.length) {
+    return jsx('div', {
+      className: 'hsw-settings-choices',
+      role: 'group',
+      'aria-label': label,
+      'data-hsw-setting': field.key,
+      children: field.choices.map(choice =>
+        jsx(
+          'button',
+          {
+            type: 'button',
+            id: `${id}-${choice}`,
+            className: cn('hsw-settings-pill', String(raw) === choice && 'is-on'),
+            'aria-pressed': String(raw) === choice,
+            onClick: () => onChange(choice),
+            children: choice
+          },
+          choice
+        )
+      )
+    })
+  }
+  if (field.type === 'boolean') {
+    const on = raw === true || raw === 'true' || raw === 'on'
+    return jsx('button', {
+      type: 'button',
+      id,
+      className: cn('hsw-settings-toggle', on && 'is-on'),
+      'aria-pressed': on,
+      'data-hsw-setting': field.key,
+      onClick: () => onChange(on ? 'false' : 'true'),
+      children: on ? (typeof t === 'function' ? t('settings.on') : 'On') : typeof t === 'function' ? t('settings.off') : 'Off'
+    })
+  }
+  if (field.type === 'json') {
+    return jsx('textarea', {
+      id,
+      className: 'hsw-settings-input hsw-settings-textarea hsw-mono',
+      'aria-label': label,
+      'data-hsw-setting': field.key,
+      rows: 3,
+      value: String(raw ?? ''),
+      onChange: ev => onChange(ev.target.value)
+    })
+  }
+  if (field.type === 'secret') {
+    return jsx('input', {
+      id,
+      className: 'hsw-settings-input',
+      'aria-label': label,
+      'data-hsw-setting': field.key,
+      disabled: true,
+      placeholder: typeof t === 'function' ? t('settings.secretHint') : 'Stored as a credential — edit it in Capabilities',
+      value: ''
+    })
+  }
+  return jsx('input', {
+    id,
+    className: 'hsw-settings-input hsw-mono',
+    'aria-label': label,
+    'data-hsw-setting': field.key,
+    inputMode: field.type === 'number' ? 'decimal' : undefined,
+    min: field.type === 'number' && field.min !== undefined ? field.min : undefined,
+    max: field.type === 'number' && field.max !== undefined ? field.max : undefined,
+    step: field.type === 'number' ? 'any' : undefined,
+    type: 'text',
+    value: String(raw ?? ''),
+    onChange: ev => onChange(ev.target.value)
+  })
+}
+
+function SwarmSettingRow({ t, field, raw, onChange, idPrefix }) {
+  // Enum choices render one button each; the label points at its first choice so screen readers
+  // land on a real element instead of a dangling id.
+  const labelFor = field.type === 'enum' && field.choices.length ? `${idPrefix}-${field.key}-${field.choices[0]}` : `${idPrefix}-${field.key}`
+  return jsxs('div', {
+    className: 'hsw-settings-row',
+    'data-hsw-setting-row': field.key,
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-settings-row-label',
+          children: [
+            jsx('label', { htmlFor: labelFor, className: 'hsw-settings-label', children: field.label || field.key }, 'lb'),
+            field.description ? jsx('div', { className: 'hsw-settings-desc hsw-dim', children: field.description }, 'ds') : null
+          ]
+        },
+        'lbl'
+      ),
+      jsx('div', { className: 'hsw-settings-row-control', children: jsx(SwarmSettingControl, { idPrefix, field, raw, onChange, t }) }, 'ctl')
+    ]
+  })
+}
+
+/** Settings ▸ Plugins ▸ Hermes Swarm. */
+function SwarmSettingsPage({ ctx }) {
+  const t = usePluginI18n(ID)
+  const cached = useMemo(() => {
+    try {
+      const raw = ctx && ctx.storage && typeof ctx.storage.get === 'function' ? ctx.storage.get(SWARM_SETTINGS_CACHE_KEY, null) : null
+      return normalizeSwarmSettingsSchema(raw)
+    } catch {
+      return []
+    }
+  }, [ctx])
+  const [fields, setFields] = useState(cached)
+  const [schemaStatus, setSchemaStatus] = useState(cached.length ? 'live' : 'pending')
+  const [draft, setDraft] = useState({})
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [status, setStatus] = useState({ kind: 'idle', text: '' })
+
+  const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
+  const allFields = useMemo(() => [...groups.quick, ...groups.advanced], [groups])
+
+  useEffect(() => {
+    let live = true
+    const current = fields.length ? fields : null
+    if (!current) {
+      setDraft(prev => {
+        if (Object.keys(prev).length) return prev
+        const next = {}
+        for (const field of resolveSwarmSettingsFields(null).quick) next[field.key] = swarmSettingDraftValue(field)
+        return next
+      })
+    }
+    ;(async () => {
+      const res = await fetchSwarmSettingsFields()
+      if (!live) return
+      if (!res.ok) {
+        setSchemaStatus('offline')
+        return
+      }
+      if (Array.isArray(res.fields) && res.fields.length) {
+        setFields(res.fields)
+        setSchemaStatus('live')
+        try {
+          if (ctx && ctx.storage && typeof ctx.storage.set === 'function') ctx.storage.set(SWARM_SETTINGS_CACHE_KEY, res.fields)
+        } catch {
+          /* cache is an optimisation only */
+        }
+        return
+      }
+      setSchemaStatus('empty')
+    })()
+    return () => {
+      live = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ctx])
+
+  const draftFor = field => (draft[field.key] !== undefined ? draft[field.key] : swarmSettingDraftValue(field))
+  const dirtyKeys = allFields.filter(field => draft[field.key] !== undefined && draft[field.key] !== swarmSettingDraftValue(field)).map(f => f.key)
+
+  const onSave = useCallback(async () => {
+    const { values, errors } = swarmSettingsValuesFromDraft(allFields, draft)
+    if (errors.length) {
+      const first = errors[0]
+      setStatus({ kind: 'error', text: `${first.label}: ${first.error}` })
+      return
+    }
+    if (!Object.keys(values).length) {
+      setStatus({ kind: 'idle', text: '' })
+      return
+    }
+    setStatus({ kind: 'saving', text: t('settings.saving') })
+    const out = await saveSwarmSettingsValues(values)
+    if (!out.ok) {
+      setStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
+      return
+    }
+    setFields(prev => prev.map(field => (values[field.key] !== undefined ? { ...field, value: values[field.key] } : field)))
+    setDraft({})
+    setStatus({ kind: 'saved', text: t('settings.saved') })
+  }, [allFields, draft, t])
+
+  const onReset = useCallback(() => {
+    setDraft({})
+    setStatus({ kind: 'idle', text: '' })
+  }, [])
+
+  const advancedCount = groups.advanced.length
+  const notice = schemaStatus === 'offline' ? t('settings.offline') : schemaStatus === 'pending' ? t('settings.loading') : ''
+
+  return jsxs('div', {
+    className: 'hsw-section hsw-settings',
+    'data-hsw-settings': 'root',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-settings-head',
+          children: [
+            jsx('div', { className: 'hsw-settings-title', children: t('v20.settingsTitle') }, 'ti'),
+            jsx('div', { className: 'hsw-dim hsw-settings-version', children: t('v20.settingsDesc', resolvePluginVersion()) }, 'vd')
+          ]
+        },
+        'head'
+      ),
+      notice
+        ? jsx('div', { className: 'hsw-settings-notice', role: 'status', 'data-hsw-settings-notice': schemaStatus, children: notice }, 'notice')
+        : null,
+      jsxs(
+        'section',
+        {
+          className: 'hsw-settings-group',
+          'aria-labelledby': 'hsw-settings-quick',
+          children: [
+            jsx('h3', { id: 'hsw-settings-quick', className: 'hsw-section-label', children: t('settings.quickTitle') }, 'h'),
+            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.quickHint') }, 'hint'),
+            ...groups.quick.map(field =>
+              jsx(
+                SwarmSettingRow,
+                {
+                  field,
+                  idPrefix: 'hsw-quick',
+                  onChange: value => setDraft(prev => ({ ...prev, [field.key]: value })),
+                  raw: draftFor(field),
+                  t
+                },
+                field.key
+              )
+            )
+          ]
+        },
+        'quick'
+      ),
+      jsxs(
+        'section',
+        {
+          className: 'hsw-settings-group',
+          'aria-labelledby': 'hsw-settings-advanced',
+          children: [
+            jsxs(
+              'button',
+              {
+                type: 'button',
+                id: 'hsw-settings-advanced',
+                className: 'hsw-settings-advanced-toggle',
+                'aria-expanded': advancedOpen,
+                'data-hsw-settings-advanced-toggle': advancedOpen ? 'open' : 'closed',
+                onClick: () => setAdvancedOpen(v => !v),
+                children: [
+                  jsx('span', { 'aria-hidden': 'true', className: 'hsw-settings-caret', children: advancedOpen ? '▾' : '▸' }, 'c'),
+                  jsx('span', { children: t('settings.advancedTitle') }, 'lbl'),
+                  jsx('span', { className: 'hsw-mono hsw-dim', children: t('settings.advancedCount', advancedCount) }, 'n')
+                ]
+              },
+              'toggle'
+            ),
+            advancedOpen
+              ? jsxs(
+                  'div',
+                  { className: 'hsw-settings-advanced', children: [
+                    jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.advancedHint') }, 'hint'),
+                    advancedCount
+                      ? jsx('div', {
+                          className: 'hsw-settings-advanced-list',
+                          children: groups.advanced.map(field =>
+                            jsx(
+                              SwarmSettingRow,
+                              {
+                                field,
+                                idPrefix: 'hsw-adv',
+                                onChange: value => setDraft(prev => ({ ...prev, [field.key]: value })),
+                                raw: draftFor(field),
+                                t
+                              },
+                              field.key
+                            )
+                          )
+                        }, 'list')
+                      : jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.noAdvanced') }, 'none')
+                  ] },
+                  'body'
+                )
+              : null
+          ]
+        },
+        'advanced'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-settings-foot',
+          children: [
+            status.text
+              ? jsx('span', {
+                  className: cn('hsw-settings-status', status.kind === 'error' && 'is-error', status.kind === 'saved' && 'is-saved'),
+                  role: status.kind === 'error' ? 'alert' : 'status',
+                  'data-hsw-settings-status': status.kind,
+                  children: status.text
+                }, 'st')
+              : jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-settings-btn',
+                disabled: !dirtyKeys.length || status.kind === 'saving',
+                onClick: onReset,
+                children: t('settings.reset')
+              },
+              'reset'
+            ),
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-settings-btn is-primary',
+                'data-hsw-settings-save': dirtyKeys.length ? 'dirty' : 'clean',
+                disabled: !dirtyKeys.length || status.kind === 'saving',
+                onClick: onSave,
+                children: status.kind === 'saving' ? t('settings.saving') : t('settings.save')
+              },
+              'save'
+            )
+          ]
+        },
+        'foot'
+      )
+    ]
+  })
+}
+return { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage }
+})()
+const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage } = __HSW_MODULE_28
+
+// ── module 14-index.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_29 = (() => {
 // ── registration ──────────────────────────────────────────────────────────
 
-export default {
+const __HSW_DEFAULT_EXPORT__ = {
   id: ID,
   name: 'Hermes Swarm',
   description:
@@ -24937,6 +26389,12 @@ export default {
     ctx.onDispose(disposeFxLayer)
     ctx.onDispose(disposeAvatarFx)
     ctx.i18n.register({ en: EN, ar: AR })
+
+    // UX-07 — notifications are observed at the plugin root, not inside a mounted surface: the
+    // observer is keyed on (root_swarm_id, transition, seq) and survives collapse, remount and a
+    // second live swarm. A lifecycle event flushes anything a collapsed band could not surface.
+    const notifyHooks = () => makeRootSwarmNotifyHooks(ctx, (key, ...args) => ctx.i18n.t(key, ...args))
+    ctx.onDispose(resetRootSwarmNotifications)
 
     const saved = ctx.storage.get(UI_KEY, null)
     if (saved && typeof saved === 'object') $ui.set(prune(saved))
@@ -24992,6 +26450,11 @@ export default {
             } catch {
               /* isolate */
             }
+          }
+          try {
+            flushRootSwarmNotifications(notifyHooks())
+          } catch {
+            /* notifications never break the event pump */
           }
         }
       })
@@ -25075,18 +26538,15 @@ export default {
       if (typeof stopKb === 'function') ctx.onDispose(stopKb)
     }
 
+    // UX-10 — a real Settings ▸ Plugins page: five quick engine controls plus the collapsible
+    // schema-driven Advanced section for every remaining manifest key.
     if (typeof ctx.registerSettingsPage === 'function') {
       const stopSet = ctx.registerSettingsPage({
         id: 'swarm-settings',
         title: ctx.i18n.t('v20.settingsTitle'),
-        render: () =>
-          jsxs('div', {
-            className: 'hsw-section',
-            children: [
-              jsx('div', { className: 'hsw-section-label', children: ctx.i18n.t('v20.settingsTitle') }, 't'),
-              jsx('div', { className: 'hsw-dim', children: ctx.i18n.t('v20.settingsDesc', resolvePluginVersion()) }, 'd')
-            ]
-          })
+        icon: 'organization',
+        order: 40,
+        render: () => jsx(SwarmSettingsPage, { ctx })
       })
       if (typeof stopSet === 'function') ctx.onDispose(stopSet)
     }
@@ -25099,3 +26559,10 @@ export default {
     ctx.onDispose(() => dispose())
   }
 }
+return { __HSW_DEFAULT_EXPORT__ }
+})()
+const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_29
+
+// ── exports ──────────────────────────────────────────────────────────────
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, LaneDetail, GraphTab, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage }
+export default __HSW_DEFAULT_EXPORT__

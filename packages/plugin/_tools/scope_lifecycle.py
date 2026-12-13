@@ -1102,6 +1102,13 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             out_res["completion_receipt"] = receipt_info["receipt"]
         if receipt_info.get("playbook"):
             out_res["playbook"] = receipt_info["playbook"]
+        # UX-09: one human close summary the CLI can render (paths, checks, cost, undo/export).
+        with contextlib.suppress(Exception):
+            receipt_doc = receipt_info.get("receipt")
+            if isinstance(receipt_doc, dict):
+                out_res["close_summary"] = summarize_completion(
+                    receipt_doc, verified=is_verified, forced=eff_force
+                )
     # Reporting integrity: a forced/partial close must name what it skipped, so an agent never
     # reads a bare {ok:true, verified:false} and guesses why. ``closed_by`` stays internal (the
     # v12 zero-slop contract forbids echoing it); the ``forced`` flag carries that signal.
@@ -3314,3 +3321,690 @@ def import_snapshot(
         "artifacts": imported_artifacts,
         "imported_messages": len(snapshot.get("messages") or []),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Wave 4B — first-class CLI & human steering (UX-01..03, 05, 06, 09)
+#
+# The terminal is a first-class surface: every human verb the Desktop cockpit
+# offers (answer, approve, reject, fork, retire, nudge, pin, pod control and a
+# mid-flight course correction) is available from `/swarm ...`, and a plain chat
+# reply can settle a `needs_you` question through Primary. Nothing here raises:
+# each entry point returns a structured dict, and the command layer renders it.
+# --------------------------------------------------------------------------- #
+
+_COURSE_CORRECTION_TAG = "[Course Correction]"
+_LANE_STEER_MAX = 4000
+
+
+def _open_swarm_or_error(conn: Any, scope_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """``(scope_row, None)`` for a running swarm, else ``({}, error_payload)``."""
+    scope = _t._bus.scope_get(conn, scope_id) if scope_id else None
+    if not scope:
+        return {}, {
+            "ok": False,
+            "error": f"swarm {scope_id!r} not found",
+            "error_code": "not_found",
+            "scope_id": scope_id,
+        }
+    state = str(scope.get("state") or "open").strip().lower()
+    if state != "open" or scope.get("closed_ts"):
+        return {}, {
+            "ok": False,
+            "error": f"swarm {scope_id!r} is not running (state: {state or 'closed'})",
+            "error_code": "not_open",
+            "scope_id": scope_id,
+            "state": state,
+        }
+    return dict(scope), None
+
+
+def lane_members(conn: Any, scope_id: str, ref: str, *, include_retired: bool = False) -> list[dict[str, Any]]:
+    """Members matching ``@lane``/role name/lane key (never another scope's roster)."""
+    key = str(ref or "").strip().lstrip("@").strip().lower()
+    if not key:
+        return []
+    out: list[dict[str, Any]] = []
+    for m in _t._bus.roster_list(conn, scope_id) or []:
+        state = str(m.get("state") or "").strip().lower()
+        if state == "retired" and not include_retired:
+            continue
+        names = {
+            str(m.get("role_name") or "").strip().lower(),
+            str(m.get("child_session") or "").strip().lower(),
+        }
+        if key in names or (len(key) >= 6 and any(n.endswith(key) for n in names if n)):
+            out.append(dict(m))
+    return out
+
+
+def _member_pods(conn: Any, scope_id: str, member: dict[str, Any]) -> set[str]:
+    """Pod/workstream labels a member answers to (role name, lane key, packet workstream)."""
+    pods: set[str] = set()
+    rn = str(member.get("role_name") or "").strip().lower()
+    if rn:
+        pods.add(rn)
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT lane_key, work_packet_json FROM steps WHERE scope_id=? AND child_session=?",
+            (scope_id, str(member.get("child_session") or "")),
+        ).fetchall():
+            lane = str(r["lane_key"] or "").strip().lower()
+            if lane:
+                pods.add(lane)
+            pkt = _t._driver._json_loads(r["work_packet_json"], {})
+            workstream = str((pkt or {}).get("workstream") or "").strip().lower()
+            if workstream:
+                pods.add(workstream)
+    return {p for p in pods if p}
+
+
+def steer_lane(
+    conn: Any,
+    scope_id: str,
+    ref: str,
+    message: str,
+    *,
+    ctx: Any = None,
+    by_session: str = "",
+    kind: str = "steer",
+    urgency: str = "high",
+    answer_open_decision: bool = True,
+) -> dict[str, Any]:
+    """Post a steer to one lane (or pod) and wake it — the CLI's `nudge`/`reply @lane`."""
+    scope, err = _open_swarm_or_error(conn, scope_id)
+    if err:
+        return err
+    body = _redact_secrets(str(message or "").strip(), _LANE_STEER_MAX)
+    if not body:
+        return {"ok": False, "error": "a message is required", "error_code": "invalid_param"}
+    members = lane_members(conn, scope_id, ref)
+    if not members:
+        return {
+            "ok": False,
+            "error": f"no teammate called @{str(ref or '').lstrip('@')} in this swarm",
+            "error_code": "not_found",
+            "scope_id": scope_id,
+            "next": "/swarm status --verbose lists the lanes; /swarm nudge @<lane> <message>",
+        }
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    by = by_session or str(scope.get("owner_session") or "") or "owner"
+    steered: list[dict[str, Any]] = []
+    resolved: list[int] = []
+    for m in members:
+        sid = str(m.get("child_session") or "").strip()
+        if not sid or sid == by:
+            continue
+        name = str(m.get("role_name") or sid).lstrip("@")
+        msg_id = bseq = 0
+        post = getattr(_t._bus, "post_msg", None)
+        if callable(post):
+            with contextlib.suppress(Exception):
+                ref_obj = post(
+                    conn,
+                    scope_id,
+                    sender_session=by,
+                    sender_name="you",
+                    kind=kind,
+                    body=body,
+                    to_session=sid,
+                    urgency=urgency,
+                    parse_mentions=False,
+                )
+                msg_id, bseq = _t._driver._unpack_msg_ref(ref_obj)
+        wake = {}
+        with contextlib.suppress(Exception):
+            wake = _t._driver.wake_teammate(
+                root_id,
+                scope_id,
+                sid,
+                body[:1200],
+                ctx=ctx,
+                conn=conn,
+                by_session=by,
+                reason="human_steer",
+                bypass_breaker=True,
+            )
+        # A lane parked on a decision must be unblocked, not just pinged.
+        if answer_open_decision:
+            with contextlib.suppress(Exception):
+                step = next(
+                    (
+                        r
+                        for r in conn.execute(
+                            "SELECT step_id, escalation_json FROM steps WHERE scope_id=? AND child_session=?",
+                            (scope_id, sid),
+                        ).fetchall()
+                        if str(
+                            (_t._driver._json_loads(r["escalation_json"], {}) or {}).get("state") or ""
+                        ).lower()
+                        == "open"
+                    ),
+                    None,
+                )
+                if step is not None:
+                    res = _t._bus.escalation_resolve(conn, scope_id, int(step["step_id"]), by, body)
+                    if isinstance(res, dict) and res.get("ok") is not False:
+                        resolved.append(int(step["step_id"]))
+        steered.append(
+            {
+                "lane": name,
+                "session_id": sid,
+                "message_id": msg_id,
+                "board_seq": bseq,
+                "woke": bool(wake.get("woke") or wake.get("ok")),
+            }
+        )
+    with contextlib.suppress(Exception):
+        _t._driver.signal_board_event()
+    return {
+        "ok": bool(steered),
+        "scope_id": scope_id,
+        "steered": steered,
+        "count": len(steered),
+        "resolved_step_ids": resolved,
+        **({"error": "no lane to steer"} if not steered else {}),
+    }
+
+
+def _find_open_decision(conn: Any, scope_id: str, ref: Any) -> dict[str, Any] | None:
+    """The unresolved ``need_decision`` message a ``#id``/seq refers to, if any."""
+    try:
+        num = int(str(ref).lstrip("#"))
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return None
+    for sql in (
+        "SELECT id, board_seq, sender_session, body FROM messages WHERE scope_id=? AND kind='need_decision'"
+        " AND resolved_ts IS NULL AND (id=? OR board_seq=?) ORDER BY id DESC LIMIT 1",
+        "SELECT id, board_seq, sender_session, body FROM messages WHERE scope_id=? AND kind='need_decision'"
+        " AND (id=? OR board_seq=?) ORDER BY id DESC LIMIT 1",
+    ):
+        with contextlib.suppress(Exception):
+            row = conn.execute(sql, (scope_id, num, num)).fetchone()
+            if row is not None:
+                return dict(row)
+    return None
+
+
+def resolve_decision(
+    conn: Any,
+    scope_id: str,
+    ref: Any,
+    answer: str,
+    *,
+    ctx: Any = None,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Answer an open `needs_you` decision (by ``#id``/seq) and wake the blocked lane."""
+    scope, err = _open_swarm_or_error(conn, scope_id)
+    if err:
+        return err
+    text = _redact_secrets(str(answer or "").strip(), _LANE_STEER_MAX)
+    if not text:
+        return {"ok": False, "error": "an answer is required", "error_code": "invalid_param"}
+    row = _find_open_decision(conn, scope_id, ref)
+    if row is None:
+        return {
+            "ok": False,
+            "error": f"no open question #{str(ref).lstrip('#')} in this swarm",
+            "error_code": "not_found",
+            "scope_id": scope_id,
+            "next": "/swarm status lists what needs you; /swarm reply #<id> <answer>",
+        }
+    impl = _resolve_escalation_msg_impl()
+    if impl is None:
+        return {"ok": False, "error": "escalation resolver unavailable", "error_code": "unsupported"}
+    raw = impl(conn, scope, scope_id, session_id or str(scope.get("owner_session") or ""), int(row["id"]), text, ctx=ctx)
+    data = raw
+    if isinstance(raw, str):
+        with contextlib.suppress(Exception):
+            data = json.loads(raw)
+    if not isinstance(data, dict):
+        data = {"ok": False, "error": str(raw)[:300]}
+    if data.get("ok") is False:
+        return {**data, "scope_id": scope_id, "error_code": data.get("error_code") or "resolve_failed"}
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "message_id": int(data.get("message_id") or row["id"]),
+        "board_seq": int(row.get("board_seq") or 0) or int(row["id"] or 0),
+        "answer": text,
+        "asked_by": str(row.get("sender_session") or ""),
+    }
+
+
+def _resolve_escalation_msg_impl() -> Any:
+    """The messaging resolver, imported lazily so the command layer never hard-fails."""
+    try:
+        from .messaging import _resolve_escalation_msg_impl as impl
+
+        return impl
+    except Exception:
+        pass
+    try:
+        from _tools.messaging import _resolve_escalation_msg_impl as impl  # type: ignore[no-redef]
+
+        return impl
+    except Exception:
+        return None
+
+
+def retire_lane(
+    conn: Any,
+    scope_id: str,
+    ref: str,
+    *,
+    reason: str = "",
+    ctx: Any = None,
+    by_session: str = "",
+) -> dict[str, Any]:
+    """Stand one teammate down from the terminal (it never touches other swarms)."""
+    scope, err = _open_swarm_or_error(conn, scope_id)
+    if err:
+        return err
+    members = lane_members(conn, scope_id, ref)
+    if not members:
+        return {
+            "ok": False,
+            "error": f"no teammate called @{str(ref or '').lstrip('@')} in this swarm",
+            "error_code": "not_found",
+            "scope_id": scope_id,
+        }
+    note = _redact_secrets(str(reason or "").strip(), 1000) or "retired by the owner from the CLI"
+    retired: list[str] = []
+    already: list[str] = []
+    for m in members:
+        sid = str(m.get("child_session") or "").strip()
+        if not sid:
+            continue
+        name = str(m.get("role_name") or sid).lstrip("@")
+        if str(m.get("state") or "").lower() == "retired":
+            already.append(name)
+            continue
+        ok = False
+        with contextlib.suppress(Exception):
+            ok = bool(_t._bus.roster_retire(conn, scope_id, sid, summary=note))
+        if ok:
+            retired.append(name)
+    with contextlib.suppress(Exception):
+        _t._driver.signal_board_event()
+    return {
+        "ok": bool(retired or already),
+        "scope_id": scope_id,
+        "retired": retired,
+        "already_retired": already,
+        "reason": note,
+        **({"error": "already retired"} if (not retired and already) else {}),
+    }
+
+
+def pod_command(
+    conn: Any,
+    scope_id: str,
+    action: str,
+    label: str = "",
+    message: str = "",
+    *,
+    ctx: Any = None,
+    by_session: str = "",
+) -> dict[str, Any]:
+    """``pause``/``resume``/``steer``/``list`` one pod (workstream group) from the CLI."""
+    scope, err = _open_swarm_or_error(conn, scope_id)
+    if err:
+        return err
+    act = str(action or "").strip().lower()
+    pod = str(label or "").strip().lstrip("@")
+    set_paused = getattr(_t._bus, "pod_set_paused", None)
+    list_paused = getattr(_t._bus, "pod_list_paused", None)
+    if act == "list":
+        paused = list(list_paused(conn, scope_id) or []) if callable(list_paused) else []
+        return {"ok": True, "scope_id": scope_id, "paused_pods": paused}
+    if act in ("pause", "resume", "hold", "unhold"):
+        if not pod or not callable(set_paused):
+            return {"ok": False, "error": "a pod name is required", "error_code": "invalid_param"}
+        want_paused = act in ("pause", "hold")
+        res = set_paused(conn, scope_id, pod, want_paused)
+        if not isinstance(res, dict) or res.get("ok") is False:
+            return {
+                "ok": False,
+                "error": str((res or {}).get("error") or "pod update failed"),
+                "error_code": "pod_failed",
+                "scope_id": scope_id,
+            }
+        with contextlib.suppress(Exception):
+            _t._driver.signal_board_event()
+        return {
+            "ok": True,
+            "scope_id": scope_id,
+            "pod": pod,
+            "paused": want_paused,
+            "paused_pods": list(res.get("paused_pods") or []),
+        }
+    if act == "steer":
+        if not message.strip():
+            return {"ok": False, "error": "a message is required to steer a pod", "error_code": "invalid_param"}
+        targets: list[dict[str, Any]] = []
+        for m in _t._bus.roster_list(conn, scope_id) or []:
+            if str(m.get("state") or "").lower() == "retired":
+                continue
+            if pod.lower() in _member_pods(conn, scope_id, dict(m)):
+                targets.append(dict(m))
+        steered: list[dict[str, Any]] = []
+        for m in targets:
+            res = steer_lane(
+                conn,
+                scope_id,
+                str(m.get("role_name") or m.get("child_session") or ""),
+                message,
+                ctx=ctx,
+                by_session=by_session,
+                answer_open_decision=False,
+            )
+            steered.extend(res.get("steered") or [])
+        if not targets:
+            # No member owns the label yet: leave a pinned steer on the board for the pod.
+            body = f"[pod {pod}] {message.strip()}"
+            with contextlib.suppress(Exception):
+                _t._bus.post_msg(
+                    conn,
+                    scope_id,
+                    sender_session=by_session or "owner",
+                    sender_name="you",
+                    kind="steer",
+                    body=body[:_LANE_STEER_MAX],
+                    pin=True,
+                    urgency="high",
+                    parse_mentions=False,
+                )
+            return {
+                "ok": True,
+                "scope_id": scope_id,
+                "pod": pod,
+                "steered": [],
+                "count": 0,
+                "broadcast": True,
+            }
+        with contextlib.suppress(Exception):
+            _t._driver.signal_board_event()
+        return {"ok": bool(steered), "scope_id": scope_id, "pod": pod, "steered": steered, "count": len(steered)}
+    return {
+        "ok": False,
+        "error": "action must be one of: pause, resume, steer, list",
+        "error_code": "invalid_param",
+    }
+
+
+def _course_correction_body(
+    goal: str,
+    previous_goal: str,
+    cancelled: list[dict[str, Any]],
+    preserved: list[dict[str, Any]],
+) -> str:
+    lines = [
+        f"{_COURSE_CORRECTION_TAG} The goal changed mid-flight — new goal:",
+        goal.strip()[:4000],
+    ]
+    if previous_goal and previous_goal.strip() and previous_goal.strip() != goal.strip():
+        lines += ["", f"Previous goal (context only, no longer the target):", previous_goal.strip()[:1200]]
+    if preserved:
+        lines += [
+            "",
+            "Kept (already done, still counts): "
+            + ", ".join(f"#{p['step_id']} {p['name']}" for p in preserved[:8]),
+        ]
+    if cancelled:
+        lines += [
+            "Cancelled (not started, will be replanned): "
+            + ", ".join(f"#{c['step_id']} {c['name']}" for c in cancelled[:8]),
+        ]
+    lines += [
+        "",
+        "@coordinator: replan the remaining work for the new goal, keep the done steps, "
+        "and post the new plan (hive_task / hive_spawn) before more lanes start.",
+    ]
+    return "\n".join(line for line in lines if line is not None)[:6000]
+
+
+def course_correct_scope(
+    conn: Any,
+    scope_id: str,
+    new_goal: str,
+    *,
+    ctx: Any = None,
+    actor_session: str = "",
+    reason: str = "",
+    cancel_pending: bool = True,
+    wake: bool = True,
+) -> dict[str, Any]:
+    """UX-03: re-aim a running swarm without losing the work already done.
+
+    1. rewrite ``vision_anchor`` (previous goal kept for context, ``replan_requested``)
+    2. cancel *unstarted* pending steps (attempt 1, no lane) — completed work is untouched
+    3. broadcast a pinned ``[Course Correction]`` steer and wake @coordinator + live lanes
+    """
+    goal = _redact_secrets(str(new_goal or "").strip(), 8000)
+    if not goal:
+        return {"ok": False, "error": "the new goal is empty", "error_code": "invalid_param"}
+    scope, err = _open_swarm_or_error(conn, scope_id)
+    if err:
+        return err
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    anchor = _anchor_dict(scope.get("vision_anchor_json"))
+    previous_goal = str(anchor.get("goal") or "").strip()
+    now = time.time()
+    updated = dict(anchor)
+    history = [h for h in (updated.get("course_corrections") or []) if isinstance(h, dict)][-7:]
+    history.append(
+        {
+            "goal": goal,
+            "previous_goal": previous_goal,
+            "ts": now,
+            "by": str(actor_session or ""),
+            "reason": _redact_secrets(str(reason or ""), 500),
+        }
+    )
+    updated.update(
+        {
+            "goal": goal,
+            "updated_ts": now,
+            "replan_requested": True,
+            "course_corrections": history,
+        }
+    )
+    if previous_goal and previous_goal != goal:
+        updated["previous_goal"] = previous_goal
+    _t._driver._db_write(
+        conn,
+        lambda: conn.execute(
+            "UPDATE scopes SET vision_anchor_json=? WHERE scope_id=?",
+            (json.dumps(updated, ensure_ascii=False), scope_id),
+        ),
+    )
+
+    cancelled: list[dict[str, Any]] = []
+    preserved: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT step_id, name, status, attempt, child_session, role_profile FROM steps"
+            " WHERE scope_id=? ORDER BY step_id",
+            (scope_id,),
+        ).fetchall():
+            status = str(r["status"] or "").lower()
+            if status in ("done", "passed"):
+                preserved.append({"step_id": int(r["step_id"]), "name": str(r["name"] or "")})
+    if cancel_pending:
+        rows = conn.execute(
+            "SELECT step_id, name, attempt, child_session, role_profile FROM steps"
+            " WHERE scope_id=? AND status='pending' ORDER BY step_id",
+            (scope_id,),
+        ).fetchall()
+        for r in rows:
+            if str(r["child_session"] or "").strip():
+                continue  # a lane already owns it: it is not "unstarted"
+            if int(r["attempt"] or 1) > 1:
+                continue
+            if _t._driver.is_coordinator_role(str(r["role_profile"] or "")):
+                continue  # the coordination anchor is never cancelled by a course correction
+            res: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                res = _t._bus.step_cancel(
+                    conn,
+                    scope_id,
+                    int(r["step_id"]),
+                    reason="course correction: replanning for the updated goal",
+                    actor_session=str(actor_session or "owner"),
+                )
+            if isinstance(res, dict) and res.get("ok"):
+                cancelled.append({"step_id": int(r["step_id"]), "name": str(r["name"] or "")})
+
+    body = _course_correction_body(goal, previous_goal, cancelled, preserved)
+    message_id = board_seq = 0
+    with contextlib.suppress(Exception):
+        ref_obj = _t._bus.post_msg(
+            conn,
+            scope_id,
+            sender_session=str(actor_session or scope.get("owner_session") or "owner"),
+            sender_name="you",
+            kind="steer",
+            body=body,
+            pin=True,
+            urgency="blocking",
+            parse_mentions=False,
+        )
+        message_id, board_seq = _t._driver._unpack_msg_ref(ref_obj)
+
+    woken: list[str] = []
+    if wake:
+        by = str(actor_session or scope.get("owner_session") or "")
+        targets: list[str] = []
+        coord = None
+        with contextlib.suppress(Exception):
+            coord = _t._latest_scope_coordinator(conn, scope_id)
+        if isinstance(coord, dict) and str(coord.get("child_session") or "").strip():
+            targets.append(str(coord["child_session"]).strip())
+        for m in _t._bus.roster_list(conn, scope_id) or []:
+            sid = str(m.get("child_session") or "").strip()
+            state = str(m.get("state") or "").strip().lower()
+            if sid and state in ("active", "spawning", "waiting", "sleeping") and sid not in targets:
+                targets.append(sid)
+        seen: set[str] = set()
+        for sid in targets:
+            if sid in seen or sid == by or sid.startswith("spawning:"):
+                continue
+            seen.add(sid)
+            res = {}
+            with contextlib.suppress(Exception):
+                res = _t._driver.wake_teammate(
+                    root_id,
+                    scope_id,
+                    sid,
+                    f"{_COURSE_CORRECTION_TAG} New goal: {goal[:300]} — read the pinned steer on the board, "
+                    "keep completed work, and replan the rest.",
+                    ctx=ctx,
+                    conn=conn,
+                    by_session=by,
+                    reason="course_correction",
+                    bypass_breaker=True,
+                )
+            if isinstance(res, dict) and (res.get("ok") or res.get("woke")):
+                woken.append(sid)
+
+    with contextlib.suppress(Exception):
+        _t._driver._publish_lifecycle_event(
+            "lifecycle.course_correction",
+            root_id,
+            scope_id,
+            str(actor_session or "owner"),
+            {
+                "goal": goal,
+                "previous_goal": previous_goal,
+                "cancelled_step_ids": [c["step_id"] for c in cancelled],
+                "preserved_step_ids": [p["step_id"] for p in preserved],
+                "message_id": message_id,
+            },
+        )
+    with contextlib.suppress(Exception):
+        _t._driver.signal_board_event()
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "root_swarm_id": root_id,
+        "goal": goal,
+        "previous_goal": previous_goal,
+        "replan_requested": True,
+        "cancelled_steps": cancelled,
+        "preserved_steps": preserved,
+        "message_id": message_id,
+        "board_seq": board_seq,
+        "woken": woken,
+        "pinned": True,
+        "next": (
+            "@coordinator replans the remaining work for the new goal; /swarm status shows the new plan."
+        ),
+    }
+
+
+def summarize_completion(
+    receipt: dict[str, Any],
+    *,
+    verified: bool = True,
+    forced: bool = False,
+) -> dict[str, Any]:
+    """UX-09: the human close summary (changed paths, passed checks, cost, undo/export hints)."""
+    rec = receipt if isinstance(receipt, dict) else {}
+    raw_git = rec.get("git")
+    git: dict[str, Any] = raw_git if isinstance(raw_git, dict) else {}
+    files = [f for f in (git.get("files") or []) if isinstance(f, dict)]
+    files_sorted = sorted(
+        files,
+        key=lambda f: (int(f.get("added") or 0) + int(f.get("deleted") or 0)),
+        reverse=True,
+    )
+    checks: list[dict[str, Any]] = []
+    for c in rec.get("checks") or []:
+        if not isinstance(c, dict):
+            continue
+        exit_code = c.get("exit_code")
+        ok = exit_code == 0 if isinstance(exit_code, int) else None
+        checks.append(
+            {
+                "cmd": str(c.get("cmd") or "").strip(),
+                "ok": ok,
+                "exit_code": exit_code,
+            }
+        )
+    passed = [c for c in checks if c["ok"] is True]
+    failed = [c for c in checks if c["ok"] is False]
+    raw_cost = rec.get("cost")
+    cost: dict[str, Any] = raw_cost if isinstance(raw_cost, dict) else {}
+    verdicts = [v for v in (rec.get("verdicts") or []) if isinstance(v, dict)]
+    pass_verdicts = sum(1 for v in verdicts if str(v.get("verdict") or "").upper() in ("PASS", "APPROVED", "OK"))
+    return {
+        "verified": bool(verified),
+        "forced": bool(forced),
+        "goal": str(rec.get("goal") or ""),
+        "changed_total": len(files),
+        "changed_paths": [
+            {
+                "path": str(f.get("path") or ""),
+                "added": int(f.get("added") or 0),
+                "deleted": int(f.get("deleted") or 0),
+            }
+            for f in files_sorted[:6]
+        ],
+        "checks": passed[:5],
+        "checks_passed": len(passed),
+        "checks_failed": len(failed),
+        "verdicts": len(verdicts),
+        "verdicts_passed": pass_verdicts,
+        "cost_usd": round(float(cost.get("cost_usd") or 0.0), 4),
+        "tokens": int(cost.get("tokens") or 0),
+        "elapsed_s": float(rec.get("elapsed_s") or 0.0),
+        "base_sha": str(git.get("base_sha") or "")[:12],
+        "landed_sha": str(git.get("landed_sha") or "")[:12],
+        "undo_hint": "/swarm undo reverts only this swarm's landed commits",
+        "export_hint": "/swarm export writes one offline HTML proof capsule",
+    }
+

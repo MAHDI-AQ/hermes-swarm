@@ -66,7 +66,7 @@ from .work_packet import (
     _update_step_packet,
     compile_work_packet,
 )
-from .worktrees_git import _remove_single_worktree, provision_worker_worktree
+from .worktrees_git import _remove_single_worktree, provision_worker_worktree, worktree_base_sha
 from .worktrees_handback import bind_judge_workspace
 from .cancel_steer import _ensure_watchdog_started
 from .child_turn import _submit_persistent_child_turn
@@ -191,7 +191,7 @@ def prewarm_next_worktree(
     lane_paths: list[str] = []
     try:
         rows = conn.execute(
-            "SELECT step_id, name, lane_key, work_packet_json FROM steps "
+            "SELECT step_id, name, lane_key, work_packet_json, git_base_sha FROM steps "
             "WHERE scope_id = ? AND status = 'pending' ORDER BY step_id ASC LIMIT 12",
             (scope_id,),
         ).fetchall()
@@ -225,7 +225,19 @@ def prewarm_next_worktree(
             with contextlib.suppress(Exception):
                 # conn is deliberately not forwarded: this thread owns no connection and SQLite
                 # connections are thread-bound. Git refs are the durable record of the tree.
-                provision_worker_worktree(project_root, bus_root, scope_id, lane, lane_paths=lane_paths)
+                # SILENT-06: the next lane branches from the base *it* recorded when one exists.
+                pre_kw: dict[str, Any] = {
+                    "lane_paths": lane_paths,
+                    "step_id": int(row.get("step_id") or 0),
+                }
+                pre_base = worktree_base_sha(
+                    project_root,
+                    pkt.get("base_sha"),
+                    row.get("git_base_sha"),
+                )
+                if pre_base:
+                    pre_kw["base_sha"] = pre_base
+                provision_worker_worktree(project_root, bus_root, scope_id, lane, **pre_kw)
         thread = threading.Thread(
             target=_run,
             name=f"swarm-prewarm-{scope_id}-{lane}"[:60],
@@ -523,9 +535,20 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         # resolves to the nested repository this lane writes, and the connection so the
         # ``human:external`` baseline is recorded as a workspace fact as well as a git ref.
         wt_lane_paths = [str(p) for p in (raw_allowed or allowed_paths or []) if str(p).strip()]
+        # SILENT-06: a fork/resume lane branches from the base the scope actually recorded, not from
+        # today's HEAD, so re-run work starts where the historical state was. The resolver falls back
+        # to `git rev-parse HEAD` only when nothing 40-hex was recorded.
+        wt_base_ref = worktree_base_sha(
+            wt_proj_sp,
+            packet.get("base_sha"),
+            step.get("git_base_sha"),
+            _json_loads(scope.get("loop_spec_json"), {}).get("git_base_sha")
+            if isinstance(_json_loads(scope.get("loop_spec_json"), {}), dict) else "",
+        )
         wt_res = provision_worker_worktree(
             wt_proj_sp, bus_root_sp, scope_id, lane_key,
-            lane_paths=wt_lane_paths, conn=conn,
+            lane_paths=wt_lane_paths, conn=conn, step_id=int(step_id or 0),
+            **({"base_sha": wt_base_ref} if wt_base_ref else {}),
         )
         if wt_res.get("ok") and wt_res.get("worktree_path"):
             wt_path_sp = str(wt_res["worktree_path"])
@@ -621,6 +644,15 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             if other_use is not None:
                 return
             _remove_single_worktree(wt_proj_sp, wt_path_sp, wt_branch_sp)
+            # SILENT-02: the row must not outlive the checkout — mark it cleaned instead of leaving
+            # an "active" worktree that is not on disk.
+            mark_cleaned = getattr(_bus, "worktree_mark_cleaned", None)
+            if callable(mark_cleaned):
+                with contextlib.suppress(Exception):
+                    mark_cleaned(
+                        conn, scope_id, wt_path_sp,
+                        step_id=int(step_id or 0), branch_name=wt_branch_sp, bus_root=bus_root_sp,
+                    )
             _update_step_packet(conn, scope_id, int(step_id), {"worktree_path": "", "branch_name": ""})
 
     if pkt_updates:

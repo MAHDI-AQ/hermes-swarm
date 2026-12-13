@@ -13,6 +13,12 @@ export default {
     ctx.onDispose(disposeAvatarFx)
     ctx.i18n.register({ en: EN, ar: AR })
 
+    // UX-07 — notifications are observed at the plugin root, not inside a mounted surface: the
+    // observer is keyed on (root_swarm_id, transition, seq) and survives collapse, remount and a
+    // second live swarm. A lifecycle event flushes anything a collapsed band could not surface.
+    const notifyHooks = () => makeRootSwarmNotifyHooks(ctx, (key, ...args) => ctx.i18n.t(key, ...args))
+    ctx.onDispose(resetRootSwarmNotifications)
+
     const saved = ctx.storage.get(UI_KEY, null)
     if (saved && typeof saved === 'object') $ui.set(prune(saved))
     const stopPersist = $ui.listen(state => ctx.storage.set(UI_KEY, state))
@@ -67,6 +73,11 @@ export default {
             } catch {
               /* isolate */
             }
+          }
+          try {
+            flushRootSwarmNotifications(notifyHooks())
+          } catch {
+            /* notifications never break the event pump */
           }
         }
       })
@@ -150,18 +161,15 @@ export default {
       if (typeof stopKb === 'function') ctx.onDispose(stopKb)
     }
 
+    // UX-10 — a real Settings ▸ Plugins page: five quick engine controls plus the collapsible
+    // schema-driven Advanced section for every remaining manifest key.
     if (typeof ctx.registerSettingsPage === 'function') {
       const stopSet = ctx.registerSettingsPage({
         id: 'swarm-settings',
         title: ctx.i18n.t('v20.settingsTitle'),
-        render: () =>
-          jsxs('div', {
-            className: 'hsw-section',
-            children: [
-              jsx('div', { className: 'hsw-section-label', children: ctx.i18n.t('v20.settingsTitle') }, 't'),
-              jsx('div', { className: 'hsw-dim', children: ctx.i18n.t('v20.settingsDesc', resolvePluginVersion()) }, 'd')
-            ]
-          })
+        icon: 'organization',
+        order: 40,
+        render: () => jsx(SwarmSettingsPage, { ctx })
       })
       if (typeof stopSet === 'function') ctx.onDispose(stopSet)
     }

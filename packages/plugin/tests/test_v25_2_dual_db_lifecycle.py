@@ -429,15 +429,31 @@ def test_privacy_tombstone_purges_once_every_session_is_deleted(env):
     assert bus.catalog_get("sw-gone", base_db_path=env.bus_root / "swarm_bus.db") is None
 
 
-def test_protection_wins_over_the_age_rule_without_a_host_store(env):
-    """An unreadable host store keeps the pre-v9 age rule: nothing proves a session still exists."""
-    _part_db, part_dir = _partition(env, "owner_orphan", "sw-orphan", age_days=20.0)
+def test_partition_is_kept_when_the_host_store_is_absent(env):
+    """LIFE2-05: an unresolvable host store is not evidence the parent chat is gone.
+
+    Deleting a partition on age alone destroyed live prompt data whenever ``state.db`` moved
+    (isolated profile, relocated ``HERMES_HOME``, machine-migration copy). The partition and its
+    capsule stay; only the non-destructive blob prune runs.
+    """
+    blobs: list[dict] = []
+
+    def _seed(conn: sqlite3.Connection, part_db: Path) -> None:
+        orphan = bus.blob_store_bytes(b"orphan scratch bytes", "sw-orphan", ext=".txt", db_path=part_db, owner_session="owner_orphan")
+        blobs.append(orphan)
+
+    _part_db, part_dir = _partition(env, "owner_orphan", "sw-orphan", age_days=20.0, seed=_seed)
+    old = time.time() - 20 * DAY
+    for desc in blobs:
+        os.utime(desc["path"], (old, old))
     assert not env.state_db.exists()
     bus.set_retention_days(14)
     res = bus.retention_pass(None, bus_root=env.bus_root, force=True)
     assert res["host_store"] == "absent"
-    assert res["partitions_deleted"] == 1
-    assert not part_dir.exists()
+    assert res["partitions_deleted"] == 0
+    assert res["kept_no_host_store"] == 1
+    assert part_dir.is_dir()
+    assert blobs and not Path(blobs[0]["path"]).exists()  # unreferenced blobs are still reclaimed
 
 
 def test_tier1_prunes_scratch_and_merged_worktrees_at_24h(env):

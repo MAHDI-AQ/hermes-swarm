@@ -419,7 +419,38 @@ const EN = {
     annotations: 'Annotations',
     empty: 'No files or outputs yet',
     emptyHint: 'Screenshots, patches, reports, and verification checks appear here.',
-    noMatch: 'No files match this filter'
+    noMatch: 'No files match this filter',
+    renamed: 'Renamed',
+    binaryTitle: 'Binary file',
+    binaryHint: 'no text preview — open or download it instead',
+    diffHidden: (hunks, lines, total) =>
+      hunks > 0
+        ? `${hunks} more hunk${hunks === 1 ? '' : 's'} · ${lines} lines hidden of ${total}`
+        : `${lines} lines hidden of ${total}`,
+    diffShowAll: 'Show all hunks',
+    diffCollapse: 'Collapse hunks'
+  },
+  resilience: {
+    sectionFailed: 'This section could not render.',
+    reloadSection: 'Reload Section'
+  },
+  settings: {
+    quickTitle: 'Quick settings',
+    quickHint: 'The five switches that change how a swarm launches.',
+    advancedTitle: 'Advanced Engine Settings',
+    advancedCount: n => `${n} key${n === 1 ? '' : 's'}`,
+    advancedHint: 'Every remaining engine key from the plugin manifest, exactly as declared in plugin.yaml.',
+    noAdvanced: 'This install exposes no further engine keys.',
+    loading: 'Loading the engine schema from the gateway…',
+    offline: 'The desktop gateway did not answer, so only the bundled defaults are shown here. Reconnect, then reopen this page.',
+    on: 'On',
+    off: 'Off',
+    secretHint: 'Stored as a credential — edit it in Capabilities',
+    save: 'Save',
+    saving: 'Saving…',
+    saved: 'Saved — new swarms pick this up immediately.',
+    saveFailed: err => `Save failed: ${err}`,
+    reset: 'Reset'
   },
   blackboard: {
     title: 'Blackboard',
@@ -1011,7 +1042,38 @@ const AR = {
     annotations: 'التعليقات التوضيحية',
     empty: 'لا ملفات أو مخرجات بعد',
     emptyHint: 'تظهر هنا اللقطات والتعديلات والتقارير وفحوصات التحقق أثناء عمل السرب.',
-    noMatch: 'لا توجد ملفات مطابقة'
+    noMatch: 'لا توجد ملفات مطابقة',
+    renamed: 'أُعيدت التسمية',
+    binaryTitle: 'ملف ثنائي',
+    binaryHint: 'لا معاينة نصية — افتحه أو نزّله',
+    diffHidden: (hunks, lines, total) =>
+      hunks > 0
+        ? `${hunks} مقطع إضافي · ${lines} سطراً مخفياً من ${total}`
+        : `${lines} سطراً مخفياً من ${total}`,
+    diffShowAll: 'إظهار كل المقاطع',
+    diffCollapse: 'طيّ المقاطع'
+  },
+  resilience: {
+    sectionFailed: 'تعذّر عرض هذا القسم.',
+    reloadSection: 'إعادة تحميل القسم'
+  },
+  settings: {
+    quickTitle: 'الإعدادات السريعة',
+    quickHint: 'المفاتيح الخمسة التي تغيّر طريقة إطلاق السرب.',
+    advancedTitle: 'إعدادات المحرك المتقدمة',
+    advancedCount: n => `${n} مفتاح`,
+    advancedHint: 'كل مفاتيح المحرك المتبقية من بيان الإضافة، كما هي معلنة في plugin.yaml.',
+    noAdvanced: 'لا يكشف هذا التثبيت عن مفاتيح محرك إضافية.',
+    loading: 'جارٍ تحميل مخطط المحرك من البوابة…',
+    offline: 'لم تستجب بوابة سطح المكتب، لذا تُعرض القيم الافتراضية المضمّنة فقط. أعد الاتصال ثم افتح هذه الصفحة.',
+    on: 'مُفعّل',
+    off: 'متوقف',
+    secretHint: 'يُخزَّن كبيانات اعتماد — عدّله من القدرات',
+    save: 'حفظ',
+    saving: 'جارٍ الحفظ…',
+    saved: 'تم الحفظ — الأسراب الجديدة ستستخدمه فوراً.',
+    saveFailed: err => `فشل الحفظ: ${err}`,
+    reset: 'إعادة ضبط'
   },
   blackboard: {
     title: 'السبورة المشتركة',

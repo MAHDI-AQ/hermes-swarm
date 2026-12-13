@@ -796,6 +796,23 @@ def _interrupt_live_runner(
     return out
 
 
+def _flush_partial_stream_estimates(rec: dict[str, Any], child_session: str, *, reason: str = "cancelled") -> None:
+    """OBS-04: flush the partial token estimate of a cancelled/rotated streamed turn.
+
+    The live stream store keys text by the *tip* session (the running agent's session), while the
+    runner record still names the lane's child session, so both are flushed. Bookkeeping only:
+    never raises, never blocks the cancel.
+    """
+    flush = getattr(_event_hub, "stream_flush_partial_estimates", None)
+    if not callable(flush):
+        return
+    ag = rec.get("agent") if isinstance(rec, dict) else None
+    tip = str(getattr(ag, "session_id", "") or "").strip() if ag is not None else ""
+    for sid in dict.fromkeys(x for x in (str(child_session or "").strip(), tip, str((rec or {}).get("child_session") or "").strip()) if x):
+        with contextlib.suppress(Exception):
+            flush(sid, reason=reason)
+
+
 def cancel_active_runner(
     scope_id: str,
     child_session: str,
@@ -820,6 +837,9 @@ def cancel_active_runner(
         rec.setdefault("scope_id", str(scope_id))
         rec.setdefault("child_session", str(child_session))
         tok = int(rec.get("run_token") or 0)
+        # OBS-04: whatever the cancelled turn had streamed so far is still real spend; flush the
+        # partial estimate now so the board/telemetry do not show a turn that cost nothing.
+        _flush_partial_stream_estimates(rec, child_session, reason="cancelled")
         _interrupt_live_runner(rec, reason, kill_tree=kill_tree, grace_s=grace_s)
         # TOOL-09: a cooperative cancel cannot unwedge a thread blocked in C/HTTP I/O. If this
         # turn's thread is still registered after the grace window it is detached, so the slot

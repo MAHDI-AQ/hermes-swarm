@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -70,6 +72,172 @@ from .base_slices import (
     _compute_slice_revs,
     _load_base_room_slices,
 )
+
+
+def _board_bus_module(filename: str) -> Any:
+    """Import one ``_bus`` submodule from a ``_board`` module (package or bare layout)."""
+    try:
+        from importlib import import_module
+
+        if __package__:
+            parent = __package__.rsplit(".", 1)[0]
+            return import_module(f"{parent}._bus.{filename}")
+        return import_module(f"_bus.{filename}")
+    except Exception:
+        return None
+
+
+def _scope_metrics_payload(conn: Any, scope_id: str) -> dict[str, Any]:
+    """OBS-09 metrics for the active scope; ``{}`` when the bus helper is unavailable."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}
+    mod = _board_bus_module("scope_ops")
+    fn = getattr(mod, "scope_metrics", None) if mod is not None else None
+    if not callable(fn):
+        return {}
+    try:
+        res = fn(conn, sid, derive=False)
+        return dict(res) if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+
+def _config_warning_payload() -> dict[str, Any]:
+    """SILENT-01: config-syntax + swallowed-warning banner data for the Cockpit and CLI."""
+    out: dict[str, Any] = {"yaml": "", "parse_error": None, "internal_warnings": 0, "message": ""}
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        name = str(getattr(mod, "__name__", ""))
+        if not name.endswith("_hooks.config"):
+            continue
+        fn = getattr(mod, "dependency_status", None)
+        if not callable(fn):
+            continue
+        try:
+            dep = fn() or {}
+        except Exception:
+            continue
+        out["yaml"] = str(dep.get("pyyaml") or "")
+        out["parse_error"] = dep.get("config_parse_error") or None
+        out["internal_warnings"] = int(dep.get("internal_warnings") or 0)
+        if out["yaml"] == "parse_error" and isinstance(out["parse_error"], dict):
+            err = out["parse_error"]
+            out["message"] = (
+                f"config.yaml is not valid YAML (line {err.get('line')}, column {err.get('column')}): "
+                f"{err.get('problem') or 'parse error'} — plugin overrides are ignored"
+            )
+        elif out["yaml"] == "missing":
+            out["message"] = "PyYAML is not installed: config.yaml overrides are ignored (pip install pyyaml)"
+        elif out["yaml"] == "read_error":
+            out["message"] = "config.yaml could not be read: plugin overrides are ignored"
+        elif out["internal_warnings"]:
+            out["message"] = f"{out['internal_warnings']} internal warning(s) recorded; see /state diagnostics"
+        break
+    # Bus-layer swallowed errors (fork/lock/column migration) live in their own ring; no SQL.
+    for mod in list(sys.modules.values()):
+        if mod is None or not str(getattr(mod, "__name__", "")).endswith("_bus.lineage"):
+            continue
+        fn = getattr(mod, "internal_warnings", None)
+        if callable(fn):
+            try:
+                bus_warn = fn() or {}
+            except Exception:
+                break
+            out["internal_bus"] = int(bus_warn.get("count") or 0)
+            out["internal_bus_keys"] = sorted((bus_warn.get("by_area") or {}).keys())
+        break
+    return out
+
+
+def _compute_waiting_reason(
+    conn: Any,
+    *,
+    members_active: int,
+    run_status: str,
+    waiting_steps: Any,
+    need_decisions: Any,
+    paused_pods: Any,
+    capacity: Any,
+    active_row: Any,
+    closed: bool,
+    cancelled: bool,
+) -> dict[str, Any] | None:
+    """OBS-05 structured "why is nothing moving?" for the status block.
+
+    Returns ``None`` while members are active (nothing to explain). Codes, in precedence order:
+    ``workspace_missing``, ``awaiting_human_decision``, ``pod_paused``, ``awaiting_verdict_on_step``,
+    ``provider_paused``, ``rate_limit_cooldown_Xs``, ``capacity_queued``, ``no_active_members``.
+    """
+    try:
+        active = int(members_active or 0)
+    except (TypeError, ValueError):
+        active = 0
+    if active > 0:
+        return None
+    if closed or cancelled:
+        return None
+    steps = list(waiting_steps or [])
+    decisions = list(need_decisions or [])
+    pods = [str(p) for p in (paused_pods or []) if str(p or "").strip()]
+    cap = capacity if isinstance(capacity, dict) else {}
+    scope_row = active_row if isinstance(active_row, dict) else {}
+    detail: dict[str, Any] = {"waiting_steps": len(steps), "open_decisions": len(decisions)}
+
+    # 1. a vanished project_root pauses the swarm (LIFE2-07 writes watchdog_state_json).
+    raw_wd = scope_row.get("watchdog_state_json")
+    if isinstance(raw_wd, str) and "workspace_missing" in raw_wd:
+        detail["project_root"] = ""
+        try:
+            wd = json.loads(raw_wd)
+            if isinstance(wd, dict):
+                detail["project_root"] = str((wd.get("workspace_missing") or {}).get("project_root") or "")
+        except Exception:
+            pass
+        return {"code": "workspace_missing", "label": "Project folder is missing", "detail": detail}
+    if scope_row.get("state") in ("paused", "suspended") or scope_row.get("suspended"):
+        return {"code": "pod_paused", "label": "Swarm is paused", "detail": detail}
+    # 2. a human decision is the only thing that can unblock the room.
+    if decisions:
+        detail["step_ids"] = [int(d.get("step_id") or 0) for d in decisions[:5] if isinstance(d, dict)]
+        return {"code": "awaiting_human_decision", "label": "Waiting for your decision", "detail": detail}
+    # 3. an operator-paused pod explains pending steps in that pod.
+    if pods and steps:
+        detail["paused_pods"] = pods[:10]
+        return {"code": "pod_paused", "label": f"Pod paused: {', '.join(pods[:3])}", "detail": detail}
+    # 4. steps parked on a missing verdict/evidence gate.
+    if steps:
+        detail["step_ids"] = [int(s.get("step_id") or 0) for s in steps[:5] if isinstance(s, dict)]
+        detail["statuses"] = sorted({str(s.get("status") or "") for s in steps if isinstance(s, dict)})
+        return {"code": "awaiting_verdict_on_step", "label": "Waiting for a verdict", "detail": detail}
+    # 5. provider-level pauses and cooldowns (reported by the capacity governor / runtime).
+    try:
+        cooldown = float(cap.get("rate_limit_cooldown_s") or cap.get("cooldown_s") or 0.0)
+    except (TypeError, ValueError):
+        cooldown = 0.0
+    if cap.get("provider_paused"):
+        detail["provider"] = str(cap.get("provider") or "")
+        return {"code": "provider_paused", "label": "Provider paused", "detail": detail}
+    if cooldown > 0:
+        detail["cooldown_s"] = int(round(cooldown))
+        return {
+            "code": f"rate_limit_cooldown_{int(round(cooldown))}s",
+            "label": f"Rate limit cooldown ({int(round(cooldown))}s)",
+            "detail": detail,
+        }
+    # 6. admitted but waiting on a slot.
+    try:
+        queued = int(cap.get("queued") or 0)
+    except (TypeError, ValueError):
+        queued = 0
+    if queued > 0:
+        detail["queued"] = queued
+        return {"code": "capacity_queued", "label": f"Queued for a slot ({queued})", "detail": detail}
+    # 7. honest fallback: nothing is wrong, nothing is running.
+    detail["run_status"] = str(run_status or "")
+    return {"code": "no_active_members", "label": "No active members", "detail": detail}
+
 
 def state_payload(
     conn: Any,
@@ -670,6 +838,26 @@ def state_payload(
     capacity_payload = _build_capacity_slice(root_swarm_id)
     slice_revs["capacity"] = _slice_hash(capacity_payload)
 
+    # OBS-05 / OBS-09 / SILENT-01: "why is nothing moving?", per-scope self-metrics and the config
+    # warning banner are all backend facts, so every client (Desktop, /swarm status, CLI) reads one
+    # answer instead of re-deriving it.
+    waiting_reason = _compute_waiting_reason(
+        conn,
+        members_active=members_active,
+        run_status=run_status,
+        waiting_steps=waiting_steps,
+        need_decisions=need_decisions,
+        paused_pods=v20_meta.get("paused_pods") or [],
+        capacity=capacity_payload,
+        active_row=active_row,
+        closed=bool(closed or root_closed),
+        cancelled=bool(scope_cancelled or root_cancelled),
+    )
+    scope_metrics_payload = _scope_metrics_payload(conn, active_scope_id)
+    config_warnings = _config_warning_payload()
+    slice_revs["waiting_reason"] = _slice_hash(waiting_reason)
+    slice_revs["scope_metrics"] = _slice_hash(scope_metrics_payload)
+
     payload_out = {
         "ok": True,
         "v": API_VERSION,
@@ -711,6 +899,12 @@ def state_payload(
             "board_head_seq": board_head_seq,
             "message_count": total_messages,
             "run_status": run_status,
+            # OBS-05: structured "why is nothing moving?" (null while members are active).
+            "waiting_reason": waiting_reason,
+            # OBS-09: per-scope self metrics (recorded counters merged with derived truth).
+            "scope_metrics": scope_metrics_payload,
+            # SILENT-01: config-syntax / internal-warning banner data for Cockpit + CLI.
+            "config_warnings": config_warnings,
             "closed": closed,
             "scope_cancelled": scope_cancelled,
             "closed_at": active_row.get("closed_ts"),

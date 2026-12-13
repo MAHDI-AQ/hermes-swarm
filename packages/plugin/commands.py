@@ -31,18 +31,18 @@ else:
 _SWARM_USAGE = (
     "hermes-swarm — hand one goal to a team of agents, inside this chat.\n"
     "  /swarm <goal>    start a swarm, e.g. /swarm add a settings page with tests\n"
-    "  /swarm status    where it is, and whether anything needs you\n"
-    "  /swarm history   past swarms in this repo (open one, or fork it in Desktop)\n"
-    "  /swarm pause     pause the work and give me my own tools back\n"
-    "  /swarm resume    carry on from a pause\n"
-    "  /swarm stop      end the swarm in this session\n"
-    "  /swarm undo      revert only this swarm's landed commits\n"
-    "  /swarm harvest   land verified lanes now, then cancel the rest\n"
-    "  /swarm export    write a self-contained HTML proof capsule\n"
-    "  /swarm import    rebuild a swarm from an exported JSON snapshot\n"
-    "  /swarm help      this message\n"
-    "  /swarm status --verbose    full board · /swarm history --all · history --inspect <id>\n"
-    "  /swarm undo --all · undo --keep <paths> · export --json [path]\n"
+    "  /swarm status    where it is and what needs you (--verbose = full board)\n"
+    "  /swarm reply [#id|@lane] <answer>   answer a question here; the lane resumes\n"
+    "  /swarm approve <#id> · /swarm reject <#id> [reason]   settle an approval\n"
+    "  /swarm nudge <@lane> [message] · /swarm retire <@lane> [reason]\n"
+    "  /swarm pod pause|resume|steer <pod> [message] · /swarm pin [<swarm-id>]\n"
+    "  /swarm fork [seq] [goal]   branch a new swarm from this one (or an earlier point)\n"
+    "  /swarm pause     give me my tools back · /swarm resume carries on\n"
+    "  /swarm stop      end the swarm here (and show what changed)\n"
+    "  /swarm history   past swarms here (--all, --inspect <id>)\n"
+    "  /swarm undo      revert only this swarm's landed commits (--keep, --all)\n"
+    "  /swarm harvest   land verified lanes now · /swarm export writes a proof capsule\n"
+    "  /swarm import    rebuild a swarm from a snapshot · /swarm help is this message\n"
 )
 
 # One word per intention. Every other spelling stays a silent alias so old habits,
@@ -88,6 +88,101 @@ def _split_verb(raw: str) -> tuple[str, bool]:
     return verb, False
 
 
+#: Wave 4B CLI steering verbs. They take arguments, so they are parsed *before*
+#: :func:`_split_verb`, and only when the argument shape names a target — a goal that
+#: merely starts with the word ("/swarm fork the API into two services") stays a goal.
+_UX_VERBS = ("reply", "approve", "reject", "fork", "retire", "nudge", "pin", "pod")
+
+_POD_ACTIONS = frozenset({"pause", "resume", "hold", "unhold", "steer", "list"})
+
+_REPLY_TARGET_RE = re.compile(r"^(#[0-9]+|@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})(?:\s+|$)(.*)$", re.S)
+_APPROVAL_REF_RE = re.compile(r"^#?([0-9]+)\b\s*(.*)$", re.S)
+#: A swarm id, not an English word: ``sw-…``/``sw_…`` or a 6+ hex short id.
+_SWARM_ID_ARG_RE = re.compile(r"^(?:sw[-_:][A-Za-z0-9_:.-]*|[0-9a-f]{6,})$", re.I)
+
+#: The CLI is a host surface (the operator typed the command), so the approval receipt it
+#: records names a human actor — never the agent's own session id.
+_CLI_APPROVER = "host-cli-operator"
+
+
+def _ux_rest(raw: str) -> tuple[str, str] | None:
+    """``(verb, rest)`` for a CLI steering verb, or ``None`` when the argument is a goal."""
+    words = (raw or "").split()
+    if not words:
+        return None
+    verb = words[0].lower()
+    if verb not in _UX_VERBS:
+        return None
+    rest = " ".join(words[1:]).strip()
+    head = rest.split()[0].lower() if rest else ""
+    if verb == "reply":
+        # reply owns its target, so any shape is valid; an empty one renders usage.
+        return verb, rest
+    if verb in ("approve", "reject"):
+        return (verb, rest) if _APPROVAL_REF_RE.match(rest) else None
+    if verb == "fork":
+        if not rest or rest.startswith("-") or head.isdigit() or head.startswith("#"):
+            return verb, rest
+        return None
+    if verb in ("retire", "nudge"):
+        return (verb, rest) if rest.startswith("@") or head in ("all", "all_settled", "*") else None
+    if verb == "pin":
+        if not rest or rest.startswith("-") or _SWARM_ID_ARG_RE.match(rest.split()[0]):
+            return verb, rest
+        return None
+    if verb == "pod":
+        return (verb, rest) if head in _POD_ACTIONS else None
+    return None
+
+
+def _labels_mod() -> Any:
+    """The board's friendly-label helpers (lazy: a stripped host may not ship them)."""
+    try:
+        from ._board import labels as mod
+    except Exception:
+        try:
+            from _board import labels as mod  # type: ignore[no-redef]
+        except Exception:
+            return None
+    return mod
+
+
+def _label(fn_name: str, *args: Any, **kwargs: Any) -> str:
+    """Call one optional label helper; never raise, never return ``None``."""
+    mod = _labels_mod()
+    fn = getattr(mod, fn_name, None) if mod is not None else None
+    if not callable(fn):
+        return ""
+    try:
+        return str(fn(*args, **kwargs) or "")
+    except Exception:
+        return ""
+
+
+def _phase_badge(phase: str) -> str:
+    return _label("_phase_badge", phase) or (str(phase or "running").strip().lower() or "running")
+
+
+def _round_line(campaign: Any) -> str:
+    return _label("_round_line", campaign)
+
+
+def _round_phrase(num: Any, total: Any = 0) -> str:
+    return _label("_round_phrase", num, total) or f"Round {max(1, _count(num) or 1)}"
+
+
+def _message_badge(kind: Any) -> str:
+    return _label("_message_badge", str(kind or "")) or str(kind or "note").replace("_", " ").title()
+
+
+def _ref_badge(ref: Any) -> str:
+    return _label("_ref_badge", ref)
+
+
+def _duration_text(seconds: Any) -> str:
+    return _label("_duration_text", seconds) or f"{int(max(0.0, float(seconds or 0.0)))}s"
+
+
 def _swarm_usage(alias: str = "") -> str:
     if alias == "swarm-status":
         return _SWARM_USAGE + "\n(`/swarm-status` is the long spelling of `/swarm status`.)\n"
@@ -130,6 +225,45 @@ def _fused_launch(ctx: Any, goal: str, session: str) -> dict[str, Any]:
     return data if isinstance(data, dict) and data.get("ok") else {}
 
 
+def _launch_progress_lines(
+    *,
+    goal: str,
+    bits: Mapping[str, Any],
+    lanes: list[str],
+    plan: Mapping[str, Any],
+    preflight: Mapping[str, Any],
+    judges: list[str],
+) -> str:
+    """UX-02: progressive phase lines, so the launch reads as progress, not a spinner."""
+    goal_text = _rs._flat(goal, 90).strip() or "this session's current work"
+    pre_bits: list[str] = []
+    if preflight.get("has_git"):
+        pre_bits.append("git repo")
+    if preflight.get("has_test_suite"):
+        pre_bits.append("tests detected")
+    runners = [str(r) for r in (preflight.get("runners") or []) if str(r).strip()]
+    if runners:
+        pre_bits.append("tools: " + ", ".join(runners[:4]))
+    planned = len([s for s in (plan.get("created_step_ids") or [])])
+    lane_names = ", ".join(f"@{name}" for name in (lanes or [])[:6]) or "@coordinator"
+    judge_names = ", ".join(f"@{name}" for name in (judges or [])[:3])
+    lines = [
+        "hermes-swarm: swarm launch queued",
+        f"  ✓ Goal understood — {goal_text}",
+        "  ✓ Preflight — " + (" · ".join(pre_bits) if pre_bits else "ready to run"),
+        f"  ✓ Team sized — {bits['profile']} ({bits['seats']} seats) · {len(lanes or [])} lane(s)",
+        (
+            f"  ✓ Plan — {planned} task(s) queued"
+            if planned
+            else "  ✓ Plan — @coordinator is splitting the work"
+        ),
+        f"  ● First turn dispatched — @coordinator is briefing {lane_names}"
+        + (f" with {judge_names} judging" if judge_names else ""),
+        "  Next: /swarm status shows progress · /swarm-goal <new goal> re-aims it mid-flight",
+    ]
+    return "\n".join(lines)
+
+
 def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "") -> str:
     route_key = (inject_key or "").strip() or _rs._session_env_key()
     if not route_key:
@@ -153,6 +287,7 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
         profile = fused.get("profile") or {}
         team = fused.get("team") or {}
         dispatch = fused.get("dispatch") or {}
+        plan = fused.get("plan") if isinstance(fused.get("plan"), Mapping) else {}
         lanes = ", ".join(f"@{name}" for name in (team.get("lanes") or [])[:6]) or "none yet"
         bits = {
             "target": target,
@@ -163,11 +298,13 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
         }
         if dispatch.get("ok"):
             content = _SWARM_LAUNCH_STEER.format(**bits)
-            head = (
-                f"hermes-swarm: swarm launch queued — {bits['profile']} ({bits['seats']} seats, "
-                f"{bits['surface']} surface), {len(team.get('lanes') or [])} lane(s) planned, "
-                "first turn dispatched.\n"
-                "  /swarm status shows progress; you can close this chat and come back later."
+            head = _launch_progress_lines(
+                goal=goal,
+                bits=bits,
+                lanes=list(team.get("lanes") or []),
+                plan=plan if isinstance(plan, Mapping) else {},
+                preflight=fused.get("preflight") if isinstance(fused.get("preflight"), Mapping) else {},
+                judges=list(team.get("judges") or []),
             )
         else:
             reason = str(dispatch.get("blocked_by") or dispatch.get("reason") or "host refused")
@@ -268,13 +405,90 @@ def _board_mod() -> Any:
     return _bs
 
 
+def _sql_needs_you(conn: Any, root: str) -> dict[str, Any]:
+    """Direct-SQL ``needs_you`` read: the fallback when the board builder is unavailable.
+
+    Status and the CLI reply verbs must never answer "nothing is waiting" because one
+    render pass failed to import. This reads only what a human owns — open
+    ``need_decision`` messages addressed to the human and pending Tier-3 approvals — on
+    the live (non-closed) scopes of this root swarm.
+    """
+    escalations: list[dict[str, Any]] = []
+    approvals: list[dict[str, Any]] = []
+    try:
+        for r in conn.execute(
+            "SELECT m.id, m.board_seq, m.scope_id, m.sender_session, m.body"
+            " FROM messages m JOIN scopes s ON s.scope_id = m.scope_id"
+            " WHERE s.root_swarm_id = ? AND m.kind = 'need_decision' AND m.resolved_ts IS NULL"
+            "   AND lower(COALESCE(m.audience, '')) = 'human'"
+            "   AND COALESCE(s.state, 'open') NOT IN ('closed', 'cancelled', 'retired')"
+            " ORDER BY m.id DESC LIMIT 10",
+            (root,),
+        ).fetchall():
+            seq = int(r["board_seq"] or 0) or int(r["id"] or 0)
+            escalations.append(
+                {
+                    "seq": seq,
+                    "db_id": int(r["id"] or 0),
+                    "scope_id": str(r["scope_id"] or ""),
+                    "sender_label": _rs._short_id(str(r["sender_session"] or "")) or "teammate",
+                    "to_label": "human",
+                    "summary": _rs._flat(r["body"] or "", 140),
+                    "audience": "human",
+                    "level": 4,
+                    "ts": None,
+                }
+            )
+    except Exception:
+        escalations = []
+    try:
+        for r in conn.execute(
+            "SELECT a.id, a.scope_id, a.tool_name, a.reason, a.args_json, a.status"
+            " FROM pending_external_actions a JOIN scopes s ON s.scope_id = a.scope_id"
+            " WHERE s.root_swarm_id = ? AND a.status = 'pending'"
+            "   AND COALESCE(s.state, 'open') NOT IN ('closed', 'cancelled', 'retired')"
+            " ORDER BY a.id DESC LIMIT 10",
+            (root,),
+        ).fetchall():
+            disclosure = ""
+            try:
+                args_doc = json.loads(r["args_json"] or "{}")
+                if isinstance(args_doc, Mapping):
+                    disclosure = _rs._flat(
+                        args_doc.get("command") or args_doc.get("path") or "", 90
+                    )
+            except Exception:
+                disclosure = ""
+            approvals.append(
+                {
+                    "id": int(r["id"] or 0),
+                    "scope_id": str(r["scope_id"] or ""),
+                    "tool_name": str(r["tool_name"] or ""),
+                    "reason": _rs._flat(r["reason"] or "", 140),
+                    "args_preview": {"summary": disclosure} if disclosure else {},
+                    "status": str(r["status"] or "pending"),
+                }
+            )
+    except Exception:
+        approvals = []
+    return {
+        "needs_you": bool(escalations or approvals),
+        "human_escalations": escalations,
+        "pending_approvals": approvals,
+        "total": len(escalations) + len(approvals),
+        "campaign": {},
+        "source": "sql",
+    }
+
+
 def _board_needs_you(session: str, scope_id: str = "") -> dict[str, Any]:
     """The board's authoritative ``needs_you``: human escalations and Tier-3 approvals.
 
     Task counts alone cannot tell whether a person is on the hook: an unresolved
     ``need_decision`` addressed to the human, or a pending Tier-3 approval, leaves every
     task count untouched. Ask the same builder the Desktop cockpit renders, and keep the
-    result small enough for the digest. Any failure is silent — status still works.
+    result small enough for the digest. When that builder cannot be imported, fall back to
+    the same rows read straight from SQLite — status must never claim nothing is waiting.
     """
     if not session:
         return {}
@@ -291,23 +505,30 @@ def _board_needs_you(session: str, scope_id: str = "") -> dict[str, Any]:
             return {}
         row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id = ?", (scope,)).fetchone()
         root = str((row[0] if row else "") or scope) or scope
-        board = _board_mod().state_payload(conn, root, scope_id=scope)
-        awaiting = board.get("awaiting") if isinstance(board, Mapping) else None
+        board: Any = {}
+        awaiting: Any = None
+        try:
+            board = _board_mod().state_payload(conn, root, scope_id=scope)
+            awaiting = board.get("awaiting") if isinstance(board, Mapping) else None
+        except Exception as exc:  # noqa: BLE001 - a broken board must not hide a human ask
+            _rs.logger.debug("hermes-swarm status board read failed, falling back to SQL: %s", exc)
+            awaiting = None
         if not isinstance(awaiting, Mapping):
-            return {}
+            return _sql_needs_you(conn, root)
+        escalations = [e for e in (awaiting.get("human_escalations") or []) if isinstance(e, Mapping)]
+        approvals = [a for a in (awaiting.get("pending_approvals") or []) if isinstance(a, Mapping)]
+        if not escalations and not approvals and not awaiting.get("needs_you"):
+            # A builder that lost a row must not silence the CLI: cross-check the raw rows.
+            fallback = _sql_needs_you(conn, root)
+            if fallback.get("needs_you") and fallback.get("source") == "sql":
+                return fallback
         return {
             "needs_you": bool(awaiting.get("needs_you")),
-            "human_escalations": [
-                e for e in (awaiting.get("human_escalations") or []) if isinstance(e, Mapping)
-            ],
-            "pending_approvals": [
-                a for a in (awaiting.get("pending_approvals") or []) if isinstance(a, Mapping)
-            ],
+            "human_escalations": escalations,
+            "pending_approvals": approvals,
             "total": _count(awaiting.get("total")),
+            "campaign": board.get("campaign") if isinstance(board.get("campaign"), Mapping) else {},
         }
-    except Exception as exc:  # noqa: BLE001 - status must never fail on a board read
-        _rs.logger.debug("hermes-swarm status needs_you unavailable: %s", exc)
-        return {}
     finally:
         if conn is not None:
             try:
@@ -346,17 +567,24 @@ def _awaiting_line(awaiting: Mapping[str, Any]) -> tuple[str, str]:
         if apps:
             noun += f" + {len(apps)} approval{'s' if len(apps) != 1 else ''}"
         needs = f"{noun} — {first}" if first else noun
-        nxt = "answer it in the Swarm panel (Desktop)"
+        nxt = "reply here with your answer — or /swarm reply <answer> — and the team resumes"
         if apps:
-            nxt = "open the Swarm panel (Desktop) and answer them"
+            first_app = _count(apps[0].get("approval_id") or apps[0].get("id"))
+            badge = _ref_badge(first_app) or "#<id>"
+            nxt = (
+                f"answer the decision here (/swarm reply <answer>), and "
+                f"/swarm approve {badge} or /swarm reject {badge} for the approval"
+            )
         return needs, nxt
     if apps:
         first = _first_summary(apps[0])
         noun = f"{len(apps)} approval{'s' if len(apps) != 1 else ''}"
         needs = f"{noun} — {first}" if first else noun
-        return needs, "approve or reject it in the Swarm panel (Desktop)"
+        first_id = _count(apps[0].get("approval_id") or apps[0].get("id"))
+        badge = _ref_badge(first_id) or "#<id>"
+        return needs, f"approve or reject it here: /swarm approve {badge} · /swarm reject {badge} <reason>"
     if flagged:
-        return "a decision is waiting", "open the Swarm panel (Desktop) and answer it"
+        return "a decision is waiting", "clarify here — or /swarm status --verbose shows the question"
     return "", ""
 
 
@@ -658,7 +886,7 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     if not workers and not members:
         workers = len([m for m in (data.get("members") or []) if isinstance(m, Mapping) and str(m.get("state")) == "active"])
 
-    phase_bits = [phase]
+    phase_bits = [_phase_badge(phase)]
     phase_bits.append(f"{done} of {total} tasks done" if total else "no tasks planned yet")
     if phase != "finished":
         phase_bits.append(
@@ -672,7 +900,10 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     if human_needs:
         needs = human_needs
     elif blocked:
-        needs = f"{blocked} task{'s' if blocked != 1 else ''} blocked — approve or reject in the Swarm panel (Desktop)"
+        needs = (
+            f"{blocked} task{'s' if blocked != 1 else ''} blocked — "
+            "/swarm reply <answer> unblocks a question, /swarm status --verbose shows which"
+        )
     elif failed:
         needs = f"{failed} task{'s' if failed != 1 else ''} failed — /swarm status --verbose shows which"
     elif orphans:
@@ -687,16 +918,21 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     elif phase == "paused":
         nxt = "/swarm resume to carry on, or /swarm stop to end it"
     elif phase == "finished":
-        nxt = "/swarm <goal> starts a new one"
+        nxt = "/swarm <goal> starts a new one · /swarm undo reverts this one"
     elif needs != "nothing right now":
-        nxt = "open the Swarm panel (Desktop) and approve or reject"
+        nxt = "reply here with your answer, or /swarm status --verbose shows the detail"
     else:
-        nxt = "open the Swarm panel (Desktop) for the live board, or just wait"
+        nxt = "/swarm status --verbose shows the board · /swarm nudge @<lane> keeps it moving"
 
     lines = [
         f"Swarm · {goal}",
         f"Phase      {' · '.join(phase_bits)}",
     ]
+    campaign = data.get("campaign")
+    round_line = _round_line(campaign if isinstance(campaign, Mapping) else {})
+    if round_line:
+        # "Round      2 of 5 · running" — the label already says round, so drop the echo.
+        lines.append(f"Round      {round_line[6:] if round_line.startswith('Round ') else round_line}")
     profile = _active_profile(data)
     if profile:
         lines.append(_profile_line(profile))
@@ -749,10 +985,11 @@ def _render_detail(data: dict[str, Any]) -> str:
     if recent:
         lines.append("Recent:")
         for msg in recent[-10:]:
+            badge = _ref_badge(msg.get("board_seq") or msg.get("seq") or msg.get("id"))
             lines.append(
-                f"  - [{_rs._flat(msg.get('kind'), 16)}] "
+                f"  - {badge + ' ' if badge else ''}[{_message_badge(msg.get('kind'))}] "
                 f"{_rs._flat(msg.get('sender_name') or msg.get('sender'), 32)}: "
-                f"{_rs._flat(msg.get('body'), 120)}"
+                f"{_rs._flat(msg.get('body') or msg.get('preview'), 120)}"
             )
 
     # OPS-06: the self-healing daemon's own state is part of the board, not a hidden global.
@@ -827,6 +1064,10 @@ def _status_text(
     if not isinstance(payload.get("awaiting"), Mapping):
         awaiting = _board_needs_you(session, str(payload.get("scope_id") or ref or ""))
         if awaiting:
+            campaign = awaiting.pop("campaign", None)
+            awaiting.pop("source", None)
+            if isinstance(campaign, Mapping) and campaign and not isinstance(payload.get("campaign"), Mapping):
+                payload["campaign"] = dict(campaign)
             payload["awaiting"] = awaiting
     if not verbose:
         return _render_digest(payload, show_ref=show_ref)
@@ -846,6 +1087,9 @@ def _stop_swarm(ctx: Any, session: str) -> str:
     if isinstance(data, Mapping) and data.get("ok"):
         if session:
             _rs.mark_swarm_opt_out(session)
+        rich = _render_close_summary(data, fallback="")
+        if rich:
+            return rich
         return "Swarm stopped — this chat is back to normal.\n  /swarm <goal> starts a new one."
     err = _scope_error(data)
     if not err or "no active" in err.lower() or "not found" in err.lower():
@@ -887,10 +1131,24 @@ def _resume_swarm(ctx: Any, session: str) -> str:
         sc_id = str(data.get("scope_id") or "")
         if sc_id:
             _rs.set_scope_suspended(sc_id, False)
-        return (
-            "Swarm resumed — the team is working, and the guard is back on until it pauses again.\n"
-            "  /swarm stop ends it."
-        )
+        # LIFE2-03: the resume itself rebased clean warm worktrees onto the current HEAD; tell the
+        # operator what moved, and which lanes were left alone because they hold uncommitted work.
+        rebase = data.get("worktree_rebase") if isinstance(data.get("worktree_rebase"), Mapping) else {}
+        rebased_n = len(rebase.get("rebased") or []) if rebase else 0
+        dirty_n = len(rebase.get("dirty") or []) if rebase else 0
+        conflict_n = len(rebase.get("conflicts") or []) if rebase else 0
+        lines = ["Swarm resumed — the team is working, and the guard is back on until it pauses again."]
+        if rebased_n:
+            lines.append(f"  {rebased_n} clean lane worktree(s) were rebased onto your current commits.")
+        if dirty_n:
+            lines.append(f"  {dirty_n} lane worktree(s) have uncommitted work and were left untouched.")
+        if conflict_n:
+            lines.append(
+                f"  {conflict_n} lane worktree(s) could not rebase (conflict); their branches are intact — "
+                "resolve them in those folders before they land."
+            )
+        lines.append("  /swarm stop ends it.")
+        return "\n".join(lines)
     err = _scope_error(data)
     if not err or "no active" in err.lower() or "not found" in err.lower():
         return "No paused swarm in this chat.\n  /swarm <goal> starts one."
@@ -1037,7 +1295,7 @@ def _render_history(data: Mapping[str, Any], opts: Mapping[str, Any]) -> str:
         lines.append(f"    {' · '.join(b for b in bits if b)}")
     if open_rows:
         lines.append(f"  {open_rows} still open — /swarm status shows the live ones.")
-    lines.append("  /swarm history --inspect <id> opens one · Desktop → Past Swarms pins and forks.")
+    lines.append("  /swarm history --inspect <id> opens one · /swarm pin <id> keeps it, /swarm fork starts from it.")
     return "\n".join(lines)
 
 
@@ -1087,7 +1345,7 @@ def _render_history_inspect(data: Mapping[str, Any]) -> str:
     steps = data.get("steps") if isinstance(data.get("steps"), Mapping) else {}
     if steps:
         lines.append("  steps      " + " · ".join(f"{k} {v}" for k, v in list(steps.items())[:6]))
-    lines.append("  Desktop → Past Swarms opens the board, and Fork/Continue starts a new swarm from it.")
+    lines.append("  /swarm status shows the live board · /swarm fork <seq> starts a new swarm from this one.")
     return "\n".join(lines)
 
 
@@ -1448,6 +1706,581 @@ def _run_verb(ctx: Any, verb: str, session: str, *, verbose: bool = False, show_
     return ""
 
 
+def _cli_conn(session: str, ref: str = "") -> tuple[Any, bool, str, str, dict[str, Any]]:
+    """``(conn, must_close, scope_id, error, scope_row)`` for a CLI action in this chat."""
+    conn, must_close, scope_id, err = _reversibility_conn(session, ref)
+    if conn is None:
+        return None, False, "", err or "no swarm is running in this chat", {}
+    scope: dict[str, Any] = {}
+    try:
+        scope = dict(_rs._bus_mod().scope_get(conn, scope_id) or {})
+    except Exception:
+        scope = {}
+    return conn, must_close, scope_id, "", scope
+
+
+def _needs_you_items(awaiting: Mapping[str, Any], *, scope_id: str = "") -> list[dict[str, Any]]:
+    """Flatten a board ``awaiting`` payload into ``{kind, ref, scope_id, summary}`` items."""
+    items: list[dict[str, Any]] = []
+    for e in (awaiting.get("human_escalations") or []):
+        if not isinstance(e, Mapping):
+            continue
+        ref = e.get("seq") or e.get("db_id") or ""
+        items.append(
+            {
+                "kind": "decision",
+                "ref": str(ref),
+                "scope_id": str(e.get("scope_id") or scope_id or ""),
+                "summary": _rs._flat(e.get("summary") or e.get("reason") or "", 120).rstrip("."),
+                "sender": _rs._flat(e.get("sender_label") or "", 32).lstrip("@"),
+            }
+        )
+    for a in (awaiting.get("pending_approvals") or []):
+        if not isinstance(a, Mapping):
+            continue
+        preview = a.get("args_preview")
+        summary = preview.get("summary") if isinstance(preview, Mapping) else ""
+        items.append(
+            {
+                "kind": "approval",
+                "ref": str(a.get("approval_id") or a.get("id") or ""),
+                "scope_id": str(a.get("scope_id") or scope_id or ""),
+                "summary": _rs._flat(
+                    summary or a.get("summary") or a.get("reason") or a.get("tool_name") or "", 120
+                ).rstrip("."),
+                "tool": str(a.get("tool_name") or ""),
+            }
+        )
+    return [i for i in items if i.get("ref")]
+
+
+def resolve_needs_you(
+    session: str,
+    text: str,
+    *,
+    ctx: Any = None,
+    ref: str = "",
+) -> dict[str, Any]:
+    """UX-06: settle the pending ``needs_you`` item from a plain chat reply.
+
+    This is the entry point Primary uses when the person simply answers in chat instead
+    of typing a command: the answer is filed as the decision, the blocked lane is woken,
+    and the result is a small dict a caller can render or log.
+    """
+    answer = str(text or "").strip()
+    if not answer:
+        return {"ok": False, "error": "an answer is required", "error_code": "invalid_param"}
+    conn, must_close, scope_id, err, _scope = _cli_conn(session)
+    if conn is None:
+        return {"ok": False, "error": err or "no swarm is running in this chat", "error_code": "no_swarm"}
+    try:
+        awaiting = _board_needs_you(session, scope_id)
+        items = _needs_you_items(awaiting, scope_id=scope_id)
+        decisions = [i for i in items if i["kind"] == "decision"]
+        approvals = [i for i in items if i["kind"] == "approval"]
+        if not ref:
+            if not decisions:
+                if approvals:
+                    first = approvals[0]["ref"]
+                    return {
+                        "ok": False,
+                        "error_code": "approval_pending",
+                        "scope_id": scope_id,
+                        "approvals": approvals,
+                        "summary": (
+                            f"{len(approvals)} approval{'s' if len(approvals) != 1 else ''} need you — "
+                            f"/swarm approve #{first} or /swarm reject #{first} <reason>"
+                        ),
+                    }
+                return {
+                    "ok": False,
+                    "error_code": "nothing_waiting",
+                    "scope_id": scope_id,
+                    "summary": "Nothing is waiting on you right now.",
+                }
+            if len(decisions) > 1:
+                listed = " · ".join(f"#{d['ref']} {d['summary'][:48]}" for d in decisions[:4])
+                return {
+                    "ok": False,
+                    "error_code": "ambiguous",
+                    "scope_id": scope_id,
+                    "decisions": decisions,
+                    "summary": f"{len(decisions)} answers needed — /swarm reply #<id> <answer>: {listed}",
+                }
+            ref = decisions[0]["ref"]
+            scope_id = decisions[0].get("scope_id") or scope_id
+        mod = _scope_lifecycle_mod()
+        resolver = getattr(mod, "resolve_decision", None) if mod is not None else None
+        if not callable(resolver):
+            return {"ok": False, "error": "the decision resolver is unavailable", "error_code": "unsupported"}
+        try:
+            res = resolver(conn, scope_id, ref, answer, ctx=ctx, session_id=session)
+        except Exception as exc:  # noqa: BLE001 - a plain reply must never crash the turn
+            _rs.logger.warning("hermes-swarm plain-reply resolve failed: %s", exc)
+            return {"ok": False, "error": f"could not file that answer ({exc})", "error_code": "resolve_failed"}
+        return dict(res if isinstance(res, Mapping) else {"ok": False, "error": "resolve failed"})
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+def _render_decision_result(res: Mapping[str, Any]) -> str:
+    if not res.get("ok"):
+        err = _rs._flat(res.get("error") or "could not answer that", 160)
+        nxt = _rs._flat(res.get("next") or "/swarm status shows what needs you", 160)
+        return f"hermes-swarm: {err}.\n  {nxt}"
+    badge = _ref_badge(res.get("board_seq") or res.get("message_id"))
+    lines = [f"Decision answered{f' · {badge}' if badge else ''}"]
+    if res.get("answer"):
+        lines.append(f"  answer      {_rs._flat(res.get('answer'), 120)}")
+    asked = str(res.get("asked_by") or "").lstrip("@")
+    lines.append(
+        f"  {'@' + asked + ' is awake again' if asked else 'the blocked lane is awake again'}"
+        " · /swarm status shows progress"
+    )
+    return "\n".join(lines)
+
+
+def _render_steer_result(res: Mapping[str, Any]) -> str:
+    if not res.get("ok"):
+        err = _rs._flat(res.get("error") or "could not reach that lane", 160)
+        nxt = _rs._flat(res.get("next") or "/swarm status --verbose lists the lanes", 160)
+        return f"hermes-swarm: {err}.\n  {nxt}"
+    steered = [s for s in (res.get("steered") or []) if isinstance(s, Mapping)]
+    lanes = ", ".join(f"@{str(s.get('lane') or '').lstrip('@')}" for s in steered if s.get("lane")) or "the lane"
+    woke = any(bool(s.get("woke")) for s in steered)
+    bits = ["woken and reading it" if woke else "queued on its board"]
+    if res.get("resolved_step_ids"):
+        bits.append("its open question is answered")
+    return (
+        f"Sent to {lanes} — {' · '.join(bits)}\n"
+        "  /swarm status shows what it does next."
+    )
+
+
+def _reply_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm reply [#id|@lane] <answer>` — answer a decision, or steer one lane."""
+    rest = (rest or "").strip()
+    match = _REPLY_TARGET_RE.match(rest)
+    target, text = (match.group(1), match.group(2).strip()) if match else ("", rest)
+    if not text:
+        return (
+            "Usage: /swarm reply <answer>             answer the one thing waiting on you\n"
+            "       /swarm reply #<id> <answer>        answer a specific question\n"
+            "       /swarm reply @<lane> <message>    steer one teammate"
+        )
+    conn, must_close, scope_id, err, _scope = _cli_conn(session)
+    if conn is None:
+        return _no_swarm_text()
+    try:
+        mod = _scope_lifecycle_mod()
+        if target.startswith("@"):
+            steer = getattr(mod, "steer_lane", None) if mod is not None else None
+            if not callable(steer):
+                return "hermes-swarm: steering is unavailable in this build."
+            return _render_steer_result(steer(conn, scope_id, target, text, ctx=ctx, by_session=session))
+        if not target:
+            res = resolve_needs_you(session, text, ctx=ctx)
+            if res.get("ok"):
+                return _render_decision_result(res)
+            if res.get("error_code") == "nothing_waiting":
+                return (
+                    "Nothing is waiting on you right now.\n"
+                    "  /swarm status shows progress · /swarm <goal> starts a new swarm"
+                )
+            if res.get("error_code") == "approval_pending":
+                return str(res.get("summary") or "an approval is waiting")
+            if res.get("error_code") == "ambiguous":
+                return str(res.get("summary") or "more than one answer is needed")
+            return _render_decision_result(res)
+        resolver = getattr(mod, "resolve_decision", None) if mod is not None else None
+        if not callable(resolver):
+            return "hermes-swarm: answering decisions is unavailable in this build."
+        return _render_decision_result(
+            resolver(conn, scope_id, target.lstrip("#"), text, ctx=ctx, session_id=session)
+        )
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+def _approval_tool_line(row: Mapping[str, Any]) -> str:
+    tool = str(row.get("tool_name") or "").strip()
+    reason = _rs._flat(row.get("reason") or "", 90).strip()
+    if tool and reason:
+        return f"{tool} · {reason}"
+    return tool or reason or "a queued tool call"
+
+
+def _approve_text(ctx: Any, session: str, rest: str, *, decision: str) -> str:
+    """`/swarm approve <#id>` / `/swarm reject <#id> [reason]` — a real Tier-3 decision."""
+    verb = "approve" if decision == "approved" else "reject"
+    match = _APPROVAL_REF_RE.match((rest or "").strip())
+    if not match:
+        return f"Usage: /swarm {verb} <#id> [reason]   (ids come from /swarm status)"
+    approval_id = int(match.group(1))
+    reason = match.group(2).strip()
+    conn, must_close, scope_id, err, scope = _cli_conn(session)
+    if conn is None:
+        return _no_swarm_text()
+    try:
+        bus = _rs._bus_mod()
+        row = None
+        try:
+            found = conn.execute(
+                "SELECT id, scope_id, actor_session, tool_name, reason, status FROM pending_external_actions WHERE id=?",
+                (approval_id,),
+            ).fetchone()
+            row = dict(found) if found is not None else None
+        except Exception:
+            row = None
+        if row is None:
+            return (
+                f"No approval #{approval_id} is waiting in this swarm.\n"
+                "  /swarm status lists what needs you."
+            )
+        status = str(row.get("status") or "").strip().lower()
+        if status and status != "pending":
+            return f"Approval #{approval_id} was already {status} — nothing left to decide."
+        owner = str(scope.get("owner_session") or "").strip()
+        if owner and session and session != owner:
+            return (
+                "Only the person who opened this swarm can approve its Tier-3 actions.\n"
+                "  /swarm status lists what is waiting; ask the owner to decide."
+            )
+        attest = getattr(bus, "host_approval_attest", None) if bus is not None else None
+        if not callable(attest):
+            return "hermes-swarm: approvals are unavailable in this build (no host attestation)."
+        receipt = attest(
+            conn,
+            approval_id,
+            decision=decision,
+            actor_session=_CLI_APPROVER,
+            role="human",
+            scope_id=str(row.get("scope_id") or scope_id),
+            reason=reason or f"{verb} from the CLI",
+        )
+        if not isinstance(receipt, Mapping) or not receipt.get("ok"):
+            err_txt = _rs._flat((receipt or {}).get("error") or "could not record the decision", 160)
+            return f"hermes-swarm: {err_txt}."
+        row_scope = str(row.get("scope_id") or scope_id)
+        try:
+            data = _dispatch_scope(
+                ctx,
+                {
+                    "action": "approval_resolve",
+                    "approval_id": approval_id,
+                    "scope_id": row_scope,
+                    "status": decision,
+                    "summary": reason,
+                },
+                session,
+            )
+        except Exception as exc:  # noqa: BLE001 - a command never crashes a chat
+            return f"hermes-swarm: could not {verb} #{approval_id} ({exc})."
+        if not isinstance(data, Mapping) or not data.get("ok"):
+            detail = _rs._flat(_scope_error(data) or "the approval did not resolve", 180)
+            return f"hermes-swarm: could not {verb} #{approval_id} — {detail}."
+        head = "Approval granted" if decision == "approved" else "Approval refused"
+        lines = [f"{head} · #{approval_id}"]
+        line = _approval_tool_line(row)
+        if line:
+            lines.append(f"  request     {line}")
+        if reason:
+            lines.append(f"  reason      {_rs._flat(reason, 120)}")
+        lines.append(
+            "  the waiting lane is unblocked · /swarm status shows progress"
+            if decision == "approved"
+            else "  the lane will replan without it · /swarm status shows progress"
+        )
+        return "\n".join(lines)
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+def _fork_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm fork [seq] [goal]` — branch a new swarm from this point in time."""
+    words = (rest or "").split()
+    from_seq = 0
+    if words and (words[0].isdigit() or (words[0].startswith("#") and words[0][1:].isdigit())):
+        from_seq = int(words[0].lstrip("#"))
+        words = words[1:]
+    goal = " ".join(words).strip()
+    if not _open_scope_for_session(session):
+        return _no_swarm_text()
+    args: dict[str, Any] = {"action": "fork"}
+    if from_seq:
+        args["from_seq"] = from_seq
+    if goal:
+        args["goal"] = goal
+    try:
+        data = _dispatch_scope(ctx, args, session)
+    except Exception as exc:  # noqa: BLE001
+        return f"hermes-swarm: could not fork ({exc})."
+    if not isinstance(data, Mapping) or not data.get("ok"):
+        err = _scope_error(data)
+        if "not authorized" in err.lower() or "owner" in err.lower():
+            return (
+                "Only the swarm owner or its coordinator can fork this swarm.\n"
+                "  /swarm history --inspect <id> shows past ones."
+            )
+        return f"hermes-swarm: could not fork — {_rs._flat(err or 'no swarm to fork', 160)}."
+    new_id = str(data.get("scope_id") or data.get("new_scope_id") or "").strip()
+    seq_badge = _ref_badge(from_seq) if from_seq else "the latest point"
+    return (
+        f"Forked · {new_id or 'new swarm'} (from {seq_badge})\n"
+        "  /swarm status shows it; the original swarm is untouched."
+    )
+
+
+def _retire_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm retire <@lane> [reason]` — stand one teammate down from the terminal."""
+    words = (rest or "").split()
+    if not words:
+        return "Usage: /swarm retire <@lane> [reason]   (@lane from /swarm status --verbose)"
+    target = words[0]
+    reason = " ".join(words[1:]).strip()
+    if target.lstrip("@").lower() in ("all", "all_settled", "*"):
+        data = {}
+        try:
+            data = _dispatch_scope(ctx, {"action": "retire", "target": "all_settled"}, session)
+        except Exception as exc:  # noqa: BLE001
+            return f"hermes-swarm: could not retire the settled lanes ({exc})."
+        if not isinstance(data, Mapping) or not data.get("ok"):
+            return f"hermes-swarm: could not retire the settled lanes ({_rs._flat(_scope_error(data) or 'refused', 140)})."
+        names = ", ".join(f"@{n}" for n in (data.get("retired") or [])[:8]) or "none"
+        return f"Retired · {names}\n  /swarm status shows who is still working."
+    conn, must_close, scope_id, err, _scope = _cli_conn(session)
+    if conn is None:
+        return _no_swarm_text()
+    try:
+        mod = _scope_lifecycle_mod()
+        fn = getattr(mod, "retire_lane", None) if mod is not None else None
+        if not callable(fn):
+            return "hermes-swarm: retiring a lane is unavailable in this build."
+        res = fn(conn, scope_id, target, reason=reason, ctx=ctx, by_session=session)
+        if not res.get("ok"):
+            return (
+                f"hermes-swarm: {_rs._flat(res.get('error') or 'could not retire that lane', 160)}.\n"
+                "  /swarm status --verbose lists the lanes."
+            )
+        retired = ", ".join(f"@{n}" for n in (res.get("retired") or [])[:8])
+        already = ", ".join(f"@{n}" for n in (res.get("already_retired") or [])[:8])
+        lines = [f"Retired · {retired}" if retired else f"Already retired · {already}"]
+        if res.get("reason"):
+            lines.append(f"  reason      {_rs._flat(res.get('reason'), 120)}")
+        lines.append("  /swarm status shows the rest of the team.")
+        return "\n".join(lines)
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+def _nudge_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm nudge <@lane> [message]` — wake one lane and hand it a steer."""
+    words = (rest or "").split()
+    if not words or not words[0].startswith("@"):
+        return "Usage: /swarm nudge <@lane> [message]"
+    target = words[0]
+    message = " ".join(words[1:]).strip() or "Nudge from the owner: keep going and post an update."
+    conn, must_close, scope_id, err, _scope = _cli_conn(session)
+    if conn is None:
+        return _no_swarm_text()
+    try:
+        mod = _scope_lifecycle_mod()
+        fn = getattr(mod, "steer_lane", None) if mod is not None else None
+        if not callable(fn):
+            return "hermes-swarm: nudging a lane is unavailable in this build."
+        return _render_steer_result(fn(conn, scope_id, target, message, ctx=ctx, by_session=session))
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+def _pin_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm pin [<swarm-id>] [--unpin]` — keep a swarm in history (never pruned)."""
+    words = (rest or "").split()
+    pinned = True
+    target = ""
+    for word in words:
+        low = word.lower()
+        if low in ("--unpin", "--off", "unpin", "off"):
+            pinned = False
+        elif not target:
+            target = word
+    bus = _rs._bus_mod()
+    if bus is None:
+        return "hermes-swarm: history is unavailable in this build (swarm bus not loaded)."
+    swarm_id = target.strip()
+    if not swarm_id:
+        conn, must_close, scope_id, err, scope = _cli_conn(session)
+        if conn is None:
+            return _no_swarm_text()
+        try:
+            swarm_id = str(scope.get("root_swarm_id") or scope.get("scope_id") or scope_id).strip()
+        finally:
+            _rs._close_conn(conn, force_close=must_close)
+    gate = getattr(bus, "archive_owner_check", None)
+    if callable(gate):
+        try:
+            verdict = gate(session) or {}
+        except Exception:
+            verdict = {}
+        if not verdict.get("allowed", False):
+            return (
+                "Past swarms are owner-only — only the chat that opened them can pin them.\n"
+                "  /swarm history shows the ones in this repo."
+            )
+    get_fn = getattr(bus, "catalog_get", None)
+    set_fn = getattr(bus, "catalog_set_pinned", None)
+    if not callable(get_fn) or not callable(set_fn):
+        return "hermes-swarm: history is unavailable in this build."
+    try:
+        row = get_fn(swarm_id)
+    except Exception as exc:  # noqa: BLE001
+        return f"hermes-swarm: could not read history ({exc})."
+    if not isinstance(row, Mapping):
+        return (
+            f"No swarm {swarm_id} in this profile's history.\n"
+            "  /swarm history --all lists every repo's swarms."
+        )
+    try:
+        updated = set_fn(swarm_id, bool(pinned))
+    except Exception as exc:  # noqa: BLE001
+        return f"hermes-swarm: could not update that swarm ({exc})."
+    if not isinstance(updated, Mapping):
+        return "hermes-swarm: could not update that swarm."
+    state = "Pinned" if updated.get("pinned") else "Unpinned"
+    goal = _rs._flat(updated.get("goal") or row.get("goal") or "", 80).strip()
+    lines = [f"{state} · {swarm_id}" + (f" — {goal}" if goal else "")]
+    lines.append(
+        "  it survives pruning now · /swarm history --pinned lists pinned swarms"
+        if updated.get("pinned")
+        else "  it can be pruned again · /swarm history lists it while it lasts"
+    )
+    return "\n".join(lines)
+
+
+def _pod_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm pod pause|resume|steer|list <pod> [message]` — hold or re-aim one pod."""
+    words = (rest or "").split()
+    if not words:
+        return "Usage: /swarm pod pause|resume|steer|list <pod> [message]"
+    action = words[0].lower()
+    label = words[1] if len(words) > 1 else ""
+    message = " ".join(words[2:]).strip()
+    if action == "steer" and not label:
+        return "Usage: /swarm pod steer <pod> <message>"
+    conn, must_close, scope_id, err, _scope = _cli_conn(session)
+    if conn is None:
+        return _no_swarm_text()
+    try:
+        mod = _scope_lifecycle_mod()
+        fn = getattr(mod, "pod_command", None) if mod is not None else None
+        if not callable(fn):
+            return "hermes-swarm: pod control is unavailable in this build."
+        res = fn(conn, scope_id, action, label, message, ctx=ctx, by_session=session)
+        if not res.get("ok"):
+            return (
+                f"hermes-swarm: {_rs._flat(res.get('error') or 'that pod action did not apply', 160)}.\n"
+                "  /swarm pod list shows paused pods."
+            )
+        if action == "list":
+            paused = [str(p) for p in (res.get("paused_pods") or [])]
+            if not paused:
+                return "No pods are paused.\n  /swarm status shows the live ones."
+            return "Paused pods · " + ", ".join(paused) + "\n  /swarm pod resume <pod> wakes one up."
+        pod = str(res.get("pod") or label)
+        if action in ("pause", "hold"):
+            return (
+                f"Pod paused · {pod}\n"
+                "  no new wake reaches it until /swarm pod resume " + pod + " · /swarm status still shows it"
+            )
+        if action in ("resume", "unhold"):
+            return f"Pod resumed · {pod}\n  its lanes can be woken again · /swarm status shows progress"
+        count = _count(res.get("count"))
+        if res.get("broadcast") or not count:
+            return (
+                f"Steer posted for pod {pod} (no lane is holding it right now)\n"
+                "  it is pinned on the board, so the next lane in that pod reads it first."
+            )
+        return f"Steered pod {pod} · {count} lane(s)\n  /swarm status shows what they do next."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+_UX_RENDERERS = {
+    "reply": lambda ctx, session, rest: _reply_text(ctx, session, rest),
+    "approve": lambda ctx, session, rest: _approve_text(ctx, session, rest, decision="approved"),
+    "reject": lambda ctx, session, rest: _approve_text(ctx, session, rest, decision="rejected"),
+    "fork": _fork_text,
+    "retire": _retire_text,
+    "nudge": _nudge_text,
+    "pin": _pin_text,
+    "pod": _pod_text,
+}
+
+
+def _run_ux_verb(ctx: Any, verb: str, session: str, rest: str) -> str:
+    render = _UX_RENDERERS.get(verb)
+    if render is None:
+        return _swarm_usage()
+    try:
+        return render(ctx, session, rest)
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        _rs.logger.warning("hermes-swarm /swarm %s failed: %s", verb, exc)
+        return f"hermes-swarm: /swarm {verb} could not run ({exc})."
+
+
+def _render_close_summary(data: Mapping[str, Any], *, fallback: str = "") -> str:
+    """UX-09: the human close summary (what changed, what passed, cost/time, undo/export)."""
+    summary = data.get("close_summary") if isinstance(data, Mapping) else None
+    if not isinstance(summary, Mapping):
+        return fallback
+    verified = bool(summary.get("verified"))
+    forced = bool(summary.get("forced"))
+    if verified:
+        head = "Swarm stopped — verified ✓"
+    elif forced:
+        head = "Swarm stopped — closed without full verification"
+    else:
+        head = "Swarm stopped"
+    lines = [head]
+    goal = _rs._flat(summary.get("goal") or data.get("summary") or "", 110).strip()
+    if goal:
+        lines.append(f"  goal        {goal}")
+    changed = [p for p in (summary.get("changed_paths") or []) if isinstance(p, Mapping)]
+    total_files = _count(summary.get("changed_total"))
+    if changed:
+        paths = []
+        for path in changed[:4]:
+            name = _rs._flat(path.get("path") or "", 70)
+            added = _count(path.get("added"))
+            deleted = _count(path.get("deleted"))
+            if name:
+                paths.append(f"{name} (+{added} −{deleted})")
+        tail = f" · +{total_files - len(changed)} more" if total_files > len(changed) else ""
+        lines.append(f"  changed     {total_files} file{'s' if total_files != 1 else ''} · " + " · ".join(paths) + tail)
+    elif total_files == 0:
+        lines.append("  changed     no files landed (nothing to revert)")
+    checks = [c for c in (summary.get("checks") or []) if isinstance(c, Mapping)]
+    passed = _count(summary.get("checks_passed"))
+    failed = _count(summary.get("checks_failed"))
+    if passed or failed:
+        cmds = " · ".join(_rs._flat(c.get("cmd") or "", 60) for c in checks[:3] if c.get("cmd"))
+        line = f"  checks      {passed} passed"
+        if failed:
+            line += f" · {failed} failed"
+        if cmds:
+            line += f" · {cmds}"
+        lines.append(line)
+    cost = float(summary.get("cost_usd") or 0.0)
+    elapsed = _duration_text(summary.get("elapsed_s"))
+    lines.append(f"  cost        ${cost:.2f} · {elapsed}" if cost > 0 else f"  cost        {elapsed}")
+    if summary.get("undo_hint"):
+        lines.append(f"  undo        {_rs._flat(summary.get('undo_hint'), 90)}")
+    if summary.get("export_hint"):
+        lines.append(f"  proof       {_rs._flat(summary.get('export_hint'), 90)}")
+    lines.append("  next        /swarm <goal> starts a new one")
+    return "\n".join(lines)
+
+
 def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
     """`/swarm-status` — the long spelling of `/swarm status` (also accepts a swarm id)."""
     alias = "swarm-status" if legacy else ""
@@ -1465,6 +2298,9 @@ def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
         if rev is not None:
             render = _REVERSIBILITY_RENDERERS.get(rev[0])
             return render(ctx, session, rev[1]) if callable(render) else _swarm_usage(alias)
+        ux = _ux_rest(ref)
+        if ux is not None:
+            return _run_ux_verb(ctx, ux[0], session, ux[1])
         verb, verbose = _split_verb(ref)
         if verb:
             return _run_verb(ctx, verb, session, verbose=verbose, show_ref=True, via=low)
@@ -1491,6 +2327,9 @@ def _make_swarm_launch_handler(ctx: Any):
         if rev is not None:
             render = _REVERSIBILITY_RENDERERS.get(rev[0])
             return render(ctx, session, rev[1]) if callable(render) else _swarm_usage()
+        ux = _ux_rest(raw)
+        if ux is not None:
+            return _run_ux_verb(ctx, ux[0], session, ux[1])
         verb, verbose = _split_verb(raw)
         if verb == "help":
             return _swarm_usage()
@@ -1508,14 +2347,178 @@ def _make_swarm_launch_handler(ctx: Any):
     return handler
 
 
+_GOAL_USAGE = (
+    "Usage: /swarm-goal <new goal>            re-aim the running swarm at a new goal\n"
+    "       /swarm-goal --rounds <n> <goal>   also run it as a multi-round campaign\n"
+    "  With no swarm running it opens a campaign (rounds until it converges or a cap hits).\n"
+)
+
+
+def _split_goal_args(raw: str) -> tuple[str, int | None, bool]:
+    """``(goal, rounds, campaign)`` from ``/swarm-goal`` arguments.
+
+    ``rounds`` is ``None`` when the flag was absent (so a running swarm is only re-aimed);
+    an explicit ``--rounds 0`` means "no round cap" and is preserved as ``0``.
+    """
+    words = (raw or "").split()
+    rounds: int | None = None
+    campaign = False
+    goal_words: list[str] = []
+    idx = 0
+    while idx < len(words):
+        word = words[idx]
+        low = word.lower()
+        if low in ("--rounds", "--epochs", "-r"):
+            idx += 1
+            if idx < len(words):
+                try:
+                    rounds = max(0, int(words[idx]))
+                except (TypeError, ValueError):
+                    rounds = None
+        elif low.startswith("--rounds=") or low.startswith("--epochs="):
+            with_suppress = low.split("=", 1)[1]
+            try:
+                rounds = max(0, int(with_suppress))
+            except (TypeError, ValueError):
+                rounds = None
+        elif low in ("--campaign", "-c"):
+            campaign = True
+        else:
+            goal_words.append(word)
+        idx += 1
+    return " ".join(goal_words).strip(), rounds, campaign
+
+
+def _goal_caps() -> tuple[int, float]:
+    """``(default round cap, cost cap)`` from the runtime config (0 rounds = unlimited)."""
+    rc = _rs.get_runtime_config(refresh=True)
+    raw_cap = rc.get("default_epoch_cap")
+    if _path_utils is not None and callable(getattr(_path_utils, "clamp_nonneg_int", None)):
+        ep_cap = _path_utils.clamp_nonneg_int(raw_cap, 10, allow_zero_unlimited=True)
+    else:
+        ep_cap = 10 if (raw_cap is None or isinstance(raw_cap, bool)) else max(0, int(raw_cap))
+    cost_cap = float(rc.get("max_cost_usd_default", 0.0) or 0.0)
+    return int(ep_cap), cost_cap
+
+
+def _open_scope_for_session(session: str) -> str:
+    """The running swarm's scope id for this chat, or ``""`` when nothing is open."""
+    if not session:
+        return ""
+    conn, must_close = _rs._open_unpooled(session)
+    if conn is None:
+        return ""
+    try:
+        return str(_rs._resolve_scope_for_session(conn, session, prefer_owned=True) or "")
+    except Exception:
+        return ""
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+def _campaign_line(
+    conn: Any, ctx: Any, session: str, scope_id: str, goal: str, rounds: int | None
+) -> str:
+    """Open (or report) the campaign that a ``--rounds``/``--campaign`` goal asked for."""
+    bus = _rs._bus_mod()
+    list_fn = getattr(bus, "campaign_list", None) if bus is not None else None
+    if conn is not None and callable(list_fn):
+        # Dedupe per scope: changing the goal must never stack a second campaign on it.
+        try:
+            existing = [
+                c
+                for c in (list_fn(conn, scope_id=scope_id) or [])
+                if isinstance(c, Mapping)
+                and str(c.get("state") or "").strip().lower() in ("active", "open", "paused")
+            ]
+        except Exception:
+            existing = []
+        if existing:
+            cur = existing[0].get("current_epoch") or 1
+            cap = existing[0].get("max_epochs")
+            phrase = _round_phrase(cur, cap if cap is not None else 0)
+            return (
+                f"  campaign   {phrase} · {existing[0].get('campaign_id') or scope_id}"
+                " (already running)"
+            )
+    ep_cap, cost_cap = _goal_caps()
+    args: dict[str, Any] = {
+        "action": "campaign_open",
+        "goal": goal,
+        "mode": "bounded",
+        "max_epochs": ep_cap if rounds is None else int(rounds),
+    }
+    if cost_cap > 0:
+        args["max_cost_usd"] = cost_cap
+    try:
+        data = _dispatch_scope(ctx, args, session)
+    except Exception as exc:  # noqa: BLE001
+        return f"  campaign   could not start ({exc})"
+    if not isinstance(data, Mapping) or not data.get("ok"):
+        return f"  campaign   not started ({_rs._flat(_scope_error(data) or 'refused', 120)})"
+    camp = data.get("campaign") if isinstance(data.get("campaign"), Mapping) else {}
+    cur = camp.get("current_epoch") or 1
+    cap = camp.get("max_epochs")
+    phrase = _round_phrase(cur, cap if cap is not None else args["max_epochs"])
+    same = str(data.get("scope_id") or "") == scope_id
+    cid = camp.get("campaign_id") or data.get("campaign_id") or scope_id
+    return (
+        f"  campaign   opened campaign {cid} · {phrase}"
+        + ("" if same else " (new scope)")
+    )
+
+
+def _course_correct_text(
+    ctx: Any,
+    session: str,
+    scope_id: str,
+    goal: str,
+    *,
+    rounds: int | None = None,
+    campaign: bool = False,
+) -> str:
+    """UX-03: `/swarm-goal <new goal>` on a running swarm re-aims it instead of re-opening."""
+    conn, must_close, sc_id, err, _scope = _cli_conn(session, scope_id)
+    if conn is None:
+        return _no_swarm_text()
+    try:
+        mod = _scope_lifecycle_mod()
+        fn = getattr(mod, "course_correct_scope", None) if mod is not None else None
+        if not callable(fn):
+            return "hermes-swarm: course correction is unavailable in this build."
+        res = fn(conn, sc_id or scope_id, goal, ctx=ctx, actor_session=session)
+        if not res.get("ok"):
+            detail = _rs._flat(res.get("error") or "course correction was refused", 160)
+            return f"hermes-swarm: could not re-aim the swarm — {detail}."
+        cancelled = list(res.get("cancelled_steps") or [])
+        preserved = list(res.get("preserved_steps") or [])
+        lines = [
+            "Course corrected — the team is working to the new goal",
+            f"  goal        {_rs._flat(res.get('goal') or goal, 110)}",
+            f"  kept        {len(preserved)} finished task(s) still count",
+            (
+                f"  replanned   {len(cancelled)} unstarted task(s) cancelled; @coordinator is planning the rest"
+                if cancelled
+                else "  replanned   @coordinator is planning the remaining work"
+            ),
+            f"  told        pinned [Course Correction] steer · {len(res.get('woken') or [])} lane(s) woken",
+        ]
+        if rounds is not None or campaign:
+            lines.append(_campaign_line(conn, ctx, session, sc_id or scope_id, goal, rounds))
+        lines.append("  /swarm status shows the new plan.")
+        return "\n".join(lines)
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        _rs.logger.warning("hermes-swarm /swarm-goal course correction failed: %s", exc)
+        return f"hermes-swarm: could not re-aim the swarm ({exc})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
 def _make_swarm_goal_handler(ctx: Any):
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
-        goal = (raw_args or "").strip()
+        goal, rounds, campaign = _split_goal_args(raw_args)
         if not goal or goal.lower() in {"help", "?"}:
-            return (
-                "Usage: /swarm-goal <goal>\n"
-                "  Runs the goal over several rounds until it converges or the epoch and cost caps are reached."
-            )
+            return _GOAL_USAGE
         session = (session_id or "").strip() or _rs._session_env_session()
         if session:
             was_armed = _rs._is_user_armed(session)
@@ -1525,19 +2528,20 @@ def _make_swarm_goal_handler(ctx: Any):
                 # next turn and, on hosts without register_tool(defer=...), appends the one-hop
                 # tool_call guidance whose prompt section was frozen while the session was cold.
                 _rs._role_hint_put(session, _rs._SWARM_ARMED_HINT)
-        rc = _rs.get_runtime_config(refresh=True)
-        raw_cap = rc.get("default_epoch_cap")
-        if _path_utils is not None and callable(getattr(_path_utils, "clamp_nonneg_int", None)):
-            ep_cap = _path_utils.clamp_nonneg_int(raw_cap, 10, allow_zero_unlimited=True)
-        else:
-            ep_cap = 10 if (raw_cap is None or isinstance(raw_cap, bool)) else max(0, int(raw_cap))
+        # UX-03: an open swarm is re-aimed in place. A campaign is only opened when the
+        # operator asked for rounds (never as a side effect of changing the goal).
+        running = _open_scope_for_session(session)
+        if running:
+            return _course_correct_text(
+                ctx, session, running, goal, rounds=rounds, campaign=campaign
+            )
+        ep_cap, cost_cap = _goal_caps()
         args: dict[str, Any] = {
             "action": "campaign_open",
             "goal": goal,
             "mode": "bounded",
-            "max_epochs": ep_cap,
+            "max_epochs": ep_cap if rounds is None else int(rounds),
         }
-        cost_cap = float(rc.get("max_cost_usd_default", 0.0) or 0.0)
         if cost_cap > 0:
             args["max_cost_usd"] = cost_cap
         try:
@@ -1549,7 +2553,12 @@ def _make_swarm_goal_handler(ctx: Any):
             err = (data.get("error") if isinstance(data, dict) else None) or str(out)
             return f"hermes-swarm /swarm-goal error: {err}"
         cid = data.get("campaign_id") or data.get("scope_id") or "(opened)"
-        return f"hermes-swarm: opened campaign {cid} (max_epochs={args['max_epochs']})."
+        cap_txt = (
+            "open-ended, no round cap"
+            if not int(args["max_epochs"])
+            else f"up to {int(args['max_epochs'])} rounds"
+        )
+        return f"hermes-swarm: opened campaign {cid} · {cap_txt}."
 
     return handler
 

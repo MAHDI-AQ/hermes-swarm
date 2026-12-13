@@ -8,7 +8,7 @@ Owns three additive layers over ``session_lineage.db``:
 """
 from __future__ import annotations
 
-import contextlib, hashlib, json, os, re, sqlite3, threading
+import collections, contextlib, hashlib, json, os, re, sqlite3, threading
 from pathlib import Path
 from typing import Any
 
@@ -785,7 +785,10 @@ _LINEAGE_V2_STATEMENTS: tuple[str, ...] = (
         project_root_realpath TEXT PRIMARY KEY,
         active_root_swarm_id TEXT NOT NULL,
         owner_session TEXT NOT NULL,
-        acquired_ts REAL NOT NULL
+        acquired_ts REAL NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open',
+        owner_pid INTEGER NOT NULL DEFAULT 0,
+        boot_epoch_id TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS idx_workspace_locks_owner ON workspace_locks(owner_session, acquired_ts DESC)",
 )
@@ -793,6 +796,52 @@ _LINEAGE_V2_STATEMENTS: tuple[str, ...] = (
 #: A crash that never released its lock must not wedge a repository forever; the row is still
 #: reclaimable by a later open, but only after this much wall-clock time has passed.
 _LOCK_MAX_AGE_S = 30 * 86400.0
+
+#: LIFE2-02 grace: a lock whose catalog/routing row has not been written yet (the catalog sync is
+#: best-effort) is still treated as live for this long when its owner process is alive.
+_LOCK_ORPHAN_GRACE_S = 6 * 3600.0
+
+#: Bounded internal-warning ring (SILENT-01). Bus-layer counterpart of ``_hooks.config``'s
+#: recorder: lineage/fork/lock failures used to be swallowed by ``except: pass``.
+_INTERNAL_WARNINGS_MAX = 200
+_INTERNAL_WARNING_RECENT: collections.deque[dict[str, Any]] = collections.deque(maxlen=_INTERNAL_WARNINGS_MAX)
+_INTERNAL_WARNING_COUNTS: dict[str, int] = {}
+
+
+def record_internal_warning(area: str, code: str, detail: str = "") -> dict[str, Any]:
+    """Record a non-fatal bus-layer error for ``/state`` and the support bundle (SILENT-01)."""
+    rec = {
+        "area": str(area or "bus")[:48],
+        "code": str(code or "unknown")[:64],
+        "detail": str(detail or "")[:400],
+        "ts": _b._now(),
+        "count": 0,
+    }
+    key = f"{rec['area']}:{rec['code']}"
+    try:
+        _INTERNAL_WARNING_COUNTS[key] = int(_INTERNAL_WARNING_COUNTS.get(key, 0)) + 1
+        rec["count"] = _INTERNAL_WARNING_COUNTS[key]
+        _INTERNAL_WARNING_RECENT.append(rec)
+    except Exception:
+        pass
+    return rec
+
+
+def internal_warnings() -> dict[str, Any]:
+    """Snapshot of bus-layer internal warnings (counts + newest 20 entries)."""
+    counts = dict(_INTERNAL_WARNING_COUNTS)
+    return {
+        "count": int(sum(counts.values())),
+        "by_area": counts,
+        "recent": [dict(x) for x in list(_INTERNAL_WARNING_RECENT)[-20:]],
+    }
+
+
+def reset_internal_warnings() -> None:
+    """Test hook: clear the bus-layer warning ring."""
+    _INTERNAL_WARNING_COUNTS.clear()
+    _INTERNAL_WARNING_RECENT.clear()
+
 
 #: The typed answer to "this repository is already being mutated": never a silent double-open.
 REPO_COLLISION_CHOICES: tuple[dict[str, str], ...] = (
@@ -814,6 +863,30 @@ REPO_COLLISION_CHOICES: tuple[dict[str, str], ...] = (
 )
 
 
+def _ensure_workspace_lock_columns(conn: sqlite3.Connection) -> None:
+    """Add the self-contained lock columns to an existing v2 database (LIFE2-02).
+
+    ``CREATE TABLE IF NOT EXISTS`` never adds columns, so an install created before this
+    revision would keep a lock row that only catalog/routing rows can prove live — exactly the
+    silent double-open this fixes. ALTER TABLE is additive and idempotent.
+    """
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(workspace_locks)").fetchall()}
+    except sqlite3.Error:
+        return
+    for name, decl in (
+        ("state", "TEXT NOT NULL DEFAULT 'open'"),
+        ("owner_pid", "INTEGER NOT NULL DEFAULT 0"),
+        ("boot_epoch_id", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name in cols:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE workspace_locks ADD COLUMN {name} {decl}")
+        except sqlite3.Error as exc:
+            record_internal_warning("lineage", "lock_column_add_failed", f"{name}: {type(exc).__name__}")
+
+
 def ensure_lineage_v2(conn: sqlite3.Connection) -> None:
     """Idempotently add the v2 catalog/lock tables and stamp ``PRAGMA user_version = 2``."""
     need_tx = not conn.in_transaction
@@ -822,6 +895,7 @@ def ensure_lineage_v2(conn: sqlite3.Connection) -> None:
     try:
         for stmt in _LINEAGE_V2_STATEMENTS:
             conn.execute(stmt)
+        _ensure_workspace_lock_columns(conn)
         try:
             cur = conn.execute("PRAGMA user_version").fetchone()
             have = int(cur[0] if cur else 0)
@@ -1277,26 +1351,93 @@ def catalog_sync_scope(
     return catalog_upsert(root_id, base_db_path=_catalog_base(conn=conn), **fields)
 
 
-def _live_root_ids(conn: sqlite3.Connection) -> set[str]:
-    """Root swarms that are still open, from routing *and* the catalog.
+def _root_states(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+    """Return ``(live, closed)`` root ids from routing *and* the catalog.
 
     Routing (``active_roots``) only exists for partitioned installs; the catalog row is written for
     every storage layout, so a lock held by an override/legacy database is still recognised as live.
+    A root that has a *closed* catalog/routing row is an authoritative "not live" (crash cleanup).
     """
     live: set[str] = set()
+    closed: set[str] = set()
     for sql in (
-        "SELECT root_swarm_id FROM active_roots WHERE state='open'",
-        "SELECT root_swarm_id FROM swarm_catalog WHERE state='open'",
+        "SELECT root_swarm_id, state FROM active_roots",
+        "SELECT root_swarm_id, state FROM swarm_catalog",
     ):
         try:
-            live.update(str(r[0]) for r in conn.execute(sql).fetchall() if str(r[0] or "").strip())
+            rows = conn.execute(sql).fetchall()
         except sqlite3.Error:
             continue
-    return live
+        for r in rows:
+            rid = str(r[0] or "").strip()
+            if not rid:
+                continue
+            if str(r[1] or "").strip().lower() == "open":
+                live.add(rid)
+            else:
+                closed.add(rid)
+    return live, closed - live
+
+
+def _live_root_ids(conn: sqlite3.Connection) -> set[str]:
+    """Root swarms that are still open (thin wrapper over :func:`_root_states`)."""
+    return _root_states(conn)[0]
+
+
+def _boot_epoch() -> str:
+    """Current process boot epoch, best effort (empty when the bus facade cannot answer)."""
+    for name in ("boot_epoch_id", "BOOT_EPOCH_ID"):
+        val = getattr(_b, name, None)
+        try:
+            val = val() if callable(val) else val
+        except Exception:
+            val = ""
+        if str(val or "").strip():
+            return str(val).strip()
+    return ""
+
+
+def _current_pid() -> int:
+    """Current process id (recorded on the lock row so liveness survives a failed catalog sync)."""
+    try:
+        return int(os.getpid())
+    except Exception:
+        return 0
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when *pid* is a live process on this host (best effort, never raises)."""
+    try:
+        p = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    try:
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _lock_holder(row: sqlite3.Row | dict[str, Any], now: float) -> dict[str, Any]:
     acquired = float(row["acquired_ts"] or 0.0)
+    try:
+        owner_pid = int(row["owner_pid"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        owner_pid = 0
+    try:
+        state = str(row["state"] or "open")
+    except (KeyError, IndexError):
+        state = "open"
+    try:
+        boot = str(row["boot_epoch_id"] or "")
+    except (KeyError, IndexError):
+        boot = ""
     return {
         "root_swarm_id": str(row["active_root_swarm_id"] or ""),
         "owner_session": str(row["owner_session"] or ""),
@@ -1304,15 +1445,62 @@ def _lock_holder(row: sqlite3.Row | dict[str, Any], now: float) -> dict[str, Any
         "project_root_realpath": str(row["project_root_realpath"] or ""),
         "acquired_ts": acquired,
         "age_s": max(0, int(now - acquired)) if acquired else 0,
+        "state": state,
+        "owner_pid": owner_pid,
+        "boot_epoch_id": boot,
     }
 
 
-def _lock_is_live(row: sqlite3.Row | dict[str, Any], live_ids: set[str], now: float) -> bool:
+def _lock_is_live(
+    row: sqlite3.Row | dict[str, Any],
+    live_ids: set[str],
+    now: float,
+    closed_ids: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Is this repository lock still held by a running swarm? (LIFE2-02)
+
+    Three independent pieces of evidence, in order:
+
+    1. a *closed* catalog/routing row is authoritative — the lock is dead;
+    2. an *open* catalog/routing row is authoritative — the lock is live;
+    3. otherwise the row is self-contained: ``state='open'``, ``owner_pid`` still alive on this boot
+       epoch, or at least younger than the orphan grace. This is what makes the guard survive a
+       best-effort catalog sync that never landed — the old behaviour reclaimed such a lock and let
+       a second chat tab silently double-open the repository.
+    """
     rid = str(row["active_root_swarm_id"] or "").strip()
-    if not rid or rid not in live_ids:
+    try:
+        state = str(row["state"] or "open").strip().lower()
+    except (KeyError, IndexError):
+        state = "open"
+    if state not in ("", "open"):
+        return False
+    if rid and rid in closed_ids:
         return False
     acquired = float(row["acquired_ts"] or 0.0)
-    return acquired > 0 and (now - acquired) < _LOCK_MAX_AGE_S
+    if acquired <= 0.0:
+        return False
+    age = now - acquired
+    if age >= _LOCK_MAX_AGE_S:
+        return False
+    if rid and rid in live_ids:
+        return True
+    try:
+        owner_pid = int(row["owner_pid"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        owner_pid = 0
+    try:
+        row_epoch = str(row["boot_epoch_id"] or "").strip()
+    except (KeyError, IndexError):
+        row_epoch = ""
+    if owner_pid and _pid_alive(owner_pid):
+        cur_epoch = _boot_epoch()
+        if not (row_epoch and cur_epoch and row_epoch != cur_epoch):
+            return True
+    # Unknown holder (legacy row, or a process on another host): honour it inside the grace window
+    # instead of silently handing the same repository to a second tab.
+    return age < _LOCK_ORPHAN_GRACE_S
+
 
 
 def workspace_lock_get(
@@ -1359,9 +1547,10 @@ def workspace_lock_probe(
         row = conn.execute("SELECT * FROM workspace_locks WHERE project_root_realpath=?", (key,)).fetchone()
         if row is None:
             return {"held": False, "live": False, "holder": None, "project_root_realpath": key}
+        live_ids, closed_ids = _root_states(conn)
         return {
             "held": True,
-            "live": _lock_is_live(row, _live_root_ids(conn), now),
+            "live": _lock_is_live(row, live_ids, now, closed_ids),
             "holder": _lock_holder(row, now),
             "project_root_realpath": key,
         }
@@ -1398,13 +1587,15 @@ def workspace_lock_acquire(
     with _lineage_write(lpath) as conn:
         ensure_lineage_v2(conn)
         row = conn.execute("SELECT * FROM workspace_locks WHERE project_root_realpath=?", (key,)).fetchone()
-        if row is not None and _lock_is_live(row, _live_root_ids(conn), now):
+        live_ids, closed_ids = _root_states(conn)
+        if row is not None and _lock_is_live(row, live_ids, now, closed_ids):
             holder = _lock_holder(row, now)
             if holder["root_swarm_id"] == rid or holder["owner_session"] == own:
                 conn.execute(
-                    "UPDATE workspace_locks SET active_root_swarm_id=?, owner_session=?, acquired_ts=?"
+                    "UPDATE workspace_locks SET active_root_swarm_id=?, owner_session=?, acquired_ts=?,"
+                    " state='open', owner_pid=?, boot_epoch_id=?"
                     " WHERE project_root_realpath=?",
-                    (rid, own, now, key),
+                    (rid, own, now, _current_pid(), _boot_epoch(), key),
                 )
                 return {"ok": True, "acquired": True, "adopted": True, "holder": holder}
             return {
@@ -1417,11 +1608,13 @@ def workspace_lock_acquire(
             }
         reclaimed = row is not None
         conn.execute(
-            "INSERT INTO workspace_locks(project_root_realpath, active_root_swarm_id, owner_session, acquired_ts)"
-            " VALUES(?, ?, ?, ?) ON CONFLICT(project_root_realpath) DO UPDATE SET"
+            "INSERT INTO workspace_locks(project_root_realpath, active_root_swarm_id, owner_session,"
+            " acquired_ts, state, owner_pid, boot_epoch_id)"
+            " VALUES(?, ?, ?, ?, 'open', ?, ?) ON CONFLICT(project_root_realpath) DO UPDATE SET"
             " active_root_swarm_id=excluded.active_root_swarm_id, owner_session=excluded.owner_session,"
-            " acquired_ts=excluded.acquired_ts",
-            (key, rid, own, now),
+            " acquired_ts=excluded.acquired_ts, state='open', owner_pid=excluded.owner_pid,"
+            " boot_epoch_id=excluded.boot_epoch_id",
+            (key, rid, own, now, _current_pid(), _boot_epoch()),
         )
         return {
             "ok": True,
@@ -1471,9 +1664,9 @@ def workspace_lock_sweep(*, base_db_path: str | os.PathLike[str] | None = None) 
         return 0
     now = _b._now()
     with _lineage_write(lpath) as conn:
-        live_ids = _live_root_ids(conn)
+        live_ids, closed_ids = _root_states(conn)
         rows = conn.execute("SELECT * FROM workspace_locks").fetchall()
-        drop = [str(r["project_root_realpath"]) for r in rows if not _lock_is_live(r, live_ids, now)]
+        drop = [str(r["project_root_realpath"]) for r in rows if not _lock_is_live(r, live_ids, now, closed_ids)]
         for key in drop:
             conn.execute("DELETE FROM workspace_locks WHERE project_root_realpath=?", (key,))
         return len(drop)

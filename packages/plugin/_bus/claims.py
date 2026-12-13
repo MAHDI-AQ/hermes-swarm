@@ -569,13 +569,19 @@ def _claim_step_holders(conn: sqlite3.Connection, scope_id: str, holder_session:
     A lane's claims are pre-bound under ``step:<id>`` before the child session exists
     and transferred on launch; if a transfer is retried or skipped, the caller still
     legitimately owns them, so the fence must not mistake them for a rival.
+
+    SILENT-08: a live turn runs under the roster's ``tip_session_id``, not the lane's original
+    ``child_session``, so a step whose roster row tips into this session counts as its own too —
+    otherwise a compacted/rotated tip is fenced out of the claims it is actively holding.
     """
     if not (scope_id and holder_session):
         return ()
     try:
         rows = conn.execute(
-            "SELECT step_id FROM steps WHERE scope_id=? AND child_session=?",
-            (scope_id, holder_session),
+            "SELECT DISTINCT s.step_id FROM steps s"
+            " LEFT JOIN roster r ON r.scope_id = s.scope_id AND r.child_session = s.child_session"
+            " WHERE s.scope_id=? AND (s.child_session=? OR r.tip_session_id=?)",
+            (scope_id, holder_session, holder_session),
         ).fetchall()
     except sqlite3.OperationalError:
         return ()

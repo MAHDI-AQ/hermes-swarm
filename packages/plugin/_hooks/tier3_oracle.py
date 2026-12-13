@@ -163,6 +163,15 @@ def _record_audit_event(
                     args_sha256=a_hash, decision="flag", reason=">=5 blocked tool calls in 60s",
                 )
             conn.commit()
+            if decision == "block":
+                # OBS-09: a gate block is the single most useful friction metric the board shows;
+                # it is counted after the audit row commits so the two writes never share a tx.
+                metric = getattr(bus_m, "record_scope_metric", None)
+                if callable(metric):
+                    try:
+                        metric(conn, scope_id, "gate_blocks")
+                    except Exception:
+                        pass
         finally:
             if tls_conn is None:
                 _rs._close_conn(conn, force_close=mc)

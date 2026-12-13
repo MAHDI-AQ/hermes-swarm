@@ -160,6 +160,66 @@ def _wake_owner_sessions(scope: Any) -> frozenset[str]:
     return frozenset(owners)
 
 
+def _paused_pod_for_member(conn: Any, scope_id: str, member: Any, *, step_id: int = 0) -> str:
+    """Return the paused pod label this member's work belongs to (SILENT-05), or ``''``.
+
+    A pod label is the workstream a lane was opened for: the step's ``lane_key``/name, the packet's
+    ``workstream``, or the roster ``role_name`` (the same labels ``hive_scope(action='pod_pause')``
+    accepts). One query for the paused list, at most one for the step.
+    """
+    fn = getattr(_bus, "pod_list_paused", None)
+    if not callable(fn):
+        return ""
+    try:
+        paused = [str(p or "").strip().lower() for p in (fn(conn, scope_id) or []) if str(p or "").strip()]
+    except Exception:
+        return ""
+    if not paused:
+        return ""
+    labels: list[str] = []
+
+    def _add(raw: Any) -> None:
+        txt = str(raw or "").strip()
+        if txt and txt.lower() not in (l.lower() for l in labels):
+            labels.append(txt)
+
+    row = None
+    try:
+        if step_id:
+            row = conn.execute(
+                "SELECT name, lane_key, work_packet_json FROM steps WHERE scope_id=? AND step_id=?",
+                (scope_id, int(step_id)),
+            ).fetchone()
+        elif member is not None and str(member.get("child_session") or "").strip():
+            row = conn.execute(
+                "SELECT name, lane_key, work_packet_json FROM steps WHERE scope_id=? AND child_session=?"
+                " ORDER BY step_id DESC LIMIT 1",
+                (scope_id, str(member.get("child_session") or "")),
+            ).fetchone()
+    except Exception:
+        row = None
+    if row is not None:
+        try:
+            d = dict(row)
+        except Exception:
+            d = {"name": row[0], "lane_key": row[1], "work_packet_json": row[2]}
+        _add(d.get("lane_key"))
+        _add(d.get("name"))
+        try:
+            pkt = _json_loads(d.get("work_packet_json"), {})
+        except Exception:
+            pkt = {}
+        if isinstance(pkt, dict):
+            _add(pkt.get("workstream"))
+            _add(pkt.get("pod"))
+    if member is not None:
+        _add(member.get("role_name"))
+    for lbl in labels:
+        if lbl.lower() in paused:
+            return lbl
+    return ""
+
+
 def _is_priority_directive(msg: Any, *, owners: frozenset[str] = frozenset()) -> bool:
     """True for a steer/decision/contract/verdict or a direct order from the owner."""
     kind = str((msg or {}).get("kind") or "").strip().lower()
@@ -313,6 +373,24 @@ def wake_teammate(
         return {"ok": False, "woke": False, "error": f"scope {m_scope_id!r} is closed"}
     if scope.get("state") == "closing":
         _reopen_closing_scope(c, m_scope_id)
+
+    # SILENT-05: a paused pod is intentionally idle. Waking it would restart work the operator
+    # parked, so the wake is acknowledged and dropped (typed, non-error) instead of dispatched.
+    try:
+        paused_pod = _paused_pod_for_member(c, m_scope_id, member, step_id=int(step_id or 0))
+    except Exception:
+        paused_pod = ""
+    if paused_pod:
+        return {
+            "ok": True,
+            "woke": False,
+            "paused": True,
+            "pod": paused_pod,
+            "reason": "pod_paused",
+            "scope_id": m_scope_id,
+            "child_session": canon_sid,
+            "hint": "resume the pod (hive_scope(action='pod_resume', pod=…)) to deliver this wake",
+        }
 
     sub_id_ref = str(member.get("subagent_id") or "")
     runner_exiting = _is_runner_exiting(m_scope_id, canon_sid)

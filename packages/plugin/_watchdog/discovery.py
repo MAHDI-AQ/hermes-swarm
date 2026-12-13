@@ -1,4 +1,6 @@
-"""Watchdog discovery: live runtime/activity snapshots, partitioned roots, and legacy-root exclusion."""
+"""Watchdog discovery: live runtime/activity snapshots, partitioned roots, legacy-root exclusion,
+and the per-scope eligibility guards (vanished ``project_root``, paused pods, campaign epochs).
+"""
 from __future__ import annotations
 
 import contextlib
@@ -567,3 +569,361 @@ def _sweep_once_from_disk(
         return all_actions
     finally:
         _state.sweep_lock_release(lock_token)
+
+
+# ---------------------------------------------------------------------------
+# LIFE2-07 / SILENT-05 / SILENT-04 guards
+# ---------------------------------------------------------------------------
+#: Reason recorded on a scope whose ``project_root`` vanished mid-run.
+WORKSPACE_MISSING_REASON = "paused_workspace_missing"
+#: Action rules the guards below emit (kept stable: the board and tests read them).
+WORKSPACE_MISSING_RULE = "workspace_missing"
+PAUSED_POD_RULE = "paused_pod_idle"
+CAMPAIGN_ADVANCE_RULE = "campaign_epoch_advance"
+
+#: Keys a loop_spec/vision_anchor may carry the project root under, in precedence order.
+_ROOT_KEYS = ("project_root", "repo_root", "cwd", "workspace", "root_dir")
+
+
+def _project_root_of(row: dict[str, Any] | None) -> str:
+    """Best-effort project root from ``loop_spec_json`` then ``vision_anchor_json``."""
+    if not row:
+        return ""
+    for raw in (row.get("loop_spec_json"), row.get("vision_anchor_json")):
+        obj = _state._parse_json_obj(raw)
+        for key in _ROOT_KEYS:
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _dir_exists(path: str) -> bool:
+    try:
+        return bool(path) and os.path.isdir(path)
+    except (OSError, ValueError):
+        return False
+
+
+def _watchdog_state(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    b = _state._bus()
+    get = getattr(b, "scope_watchdog_state_get", None) if b is not None else None
+    if not callable(get):
+        return {}
+    try:
+        return dict(get(conn, scope_id) or {})
+    except Exception:  # noqa: BLE001 - a state read must never break a sweep
+        return {}
+
+
+def _watchdog_state_put(conn: sqlite3.Connection, scope_id: str, state: dict[str, Any]) -> None:
+    b = _state._bus()
+    put = getattr(b, "scope_watchdog_state_set", None) if b is not None else None
+    if not callable(put):
+        return
+    with contextlib.suppress(Exception):
+        put(conn, scope_id, state)
+
+
+def _emit_scope_event(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    root_id: str = "",
+) -> None:
+    """Append the event to the durable ledger, then wake SSE/WS subscribers (best effort)."""
+    b = _state._bus()
+    if b is None:
+        return
+    with contextlib.suppress(Exception):
+        b.event_append(conn, scope_id, event_type, payload=dict(payload))
+    pub = getattr(b, "_publish_scope_event", None)
+    if callable(pub):
+        with contextlib.suppress(Exception):
+            pub(
+                conn,
+                event_type,
+                root_swarm_id=str(root_id or scope_id),
+                scope_id=scope_id,
+                session_id="",
+                payload=dict(payload),
+            )
+
+
+def _pause_missing_workspace(conn: sqlite3.Connection, scope: dict[str, Any], scope_id: str, reason: str) -> dict[str, Any]:
+    """Suspend a scope (never close it) and park its open steps. Returns the bus result."""
+    b = _state._bus()
+    pause_fn = getattr(b, "scope_pause", None) if b is not None else None
+    if callable(pause_fn):
+        try:
+            res = pause_fn(conn, scope_id, reason=reason, actor_session="watchdog", pause_open_steps=True)
+            if isinstance(res, dict):
+                return res
+            return {"ok": False, "error": "scope_pause returned a non-dict result"}
+        except Exception as exc:  # noqa: BLE001 - one scope never stops the sweep
+            _state._log.debug("watchdog workspace pause skipped (%s): %s", scope_id, exc)
+            return {"ok": False, "error": str(exc)}
+    # Fallback for a bus without ``scope_pause``: write the same SQLite suspension flag
+    # ``scope_is_paused``/``_scope_row_suspended`` read, so the scope still stops being swept.
+    try:
+        spec = _state._parse_json_obj(scope.get("loop_spec_json"))
+        spec["suspended"] = True
+        spec["suspended_ts"] = float(time.time())
+        spec["suspend_reason"] = reason
+        spec["suspended_by"] = "watchdog"
+        conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id))
+        conn.commit()
+        return {"ok": True, "scope_id": scope_id, "paused": True, "paused_step_ids": []}
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        _state._log.debug("watchdog workspace pause fallback failed (%s): %s", scope_id, exc)
+        return {"ok": False, "error": str(exc)}
+
+
+def enforce_workspace_present(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    root_scope: dict[str, Any],
+    *,
+    scope_id: str,
+    root_id: str,
+    now_ts: float,
+) -> dict[str, Any] | None:
+    """LIFE2-07: pause (never close) a scope whose project root is gone from disk.
+
+    Returns ``None`` when the guard does not apply (no recorded root, or the folder is still
+    there), else a dict with ``skip=True`` so the caller stops the normal rules for this scope.
+    ``action`` is set only on the pass that actually pauses, which keeps the event idempotent:
+    the ``workspace_missing`` watchdog-state flag doubles as the "already reported" marker.
+    """
+    root = _project_root_of(scope) or _project_root_of(root_scope)
+    if not root or _dir_exists(root):
+        # A restored folder clears the old marker so a *later* vanish reports again.
+        if root:
+            st_now = None
+            try:
+                st_now = _watchdog_state(conn, scope_id) if scope.get("state") == "open" else None
+            except Exception:  # noqa: BLE001
+                st_now = None
+            if isinstance(st_now, dict) and st_now.get("workspace_missing"):
+                st_now.pop("workspace_missing", None)
+                _watchdog_state_put(conn, scope_id, st_now)
+        return None
+    st = _watchdog_state(conn, scope_id)
+    if st.get("workspace_missing"):
+        # Already paused and reported for this root: stay out of the rules, emit nothing.
+        return {"skip": True, "already": True, "project_root": root}
+    paused_ids: list[int] = []
+    pause_res = _pause_missing_workspace(conn, scope, scope_id, WORKSPACE_MISSING_REASON)
+    for raw_id in (pause_res.get("paused_step_ids") or []):
+        with contextlib.suppress(TypeError, ValueError):
+            paused_ids.append(int(raw_id))
+    action: dict[str, Any] = {
+        "rule": WORKSPACE_MISSING_RULE,
+        "scope_id": scope_id,
+        "root_swarm_id": root_id,
+        "project_root": root,
+        "reason": WORKSPACE_MISSING_REASON,
+        "paused": bool(pause_res.get("ok")),
+        "paused_step_ids": paused_ids,
+        "ts": float(now_ts),
+    }
+    if not pause_res.get("ok") and pause_res.get("error"):
+        action["error"] = str(pause_res.get("error"))[:240]
+    st = dict(st)
+    st["workspace_missing"] = {
+        "root": root,
+        "ts": float(now_ts),
+        "reason": WORKSPACE_MISSING_REASON,
+        "paused_step_ids": paused_ids,
+    }
+    _watchdog_state_put(conn, scope_id, st)
+    _emit_scope_event(
+        conn,
+        scope_id,
+        "scope.paused",
+        {
+            "reason": WORKSPACE_MISSING_REASON,
+            "project_root": root,
+            "paused_step_ids": paused_ids,
+            "root_owner_session": str(root_scope.get("owner_session") or scope.get("owner_session") or ""),
+        },
+        root_id=root_id,
+    )
+    with _state._STATE_LOCK:
+        _state._STATS["workspace_missing_paused"] = int(_state._STATS.get("workspace_missing_paused") or 0) + 1
+    _state._log.warning("watchdog paused scope %s: project root %r is gone", scope_id, root)
+    return {"skip": True, "already": False, "project_root": root, "action": action}
+
+
+# --- SILENT-05: paused pods are intentionally idle, never nudged/revived/escalated ---
+def _step_pod_labels(step: dict[str, Any]) -> set[str]:
+    """Every label a step can be addressed by in the cockpit (workstream, lane, name)."""
+    pkt = _state._parse_json_obj(step.get("work_packet_json"))
+    labels: set[str] = set()
+    for raw in (pkt.get("workstream"), pkt.get("lane_key"), step.get("lane_key"), step.get("name")):
+        lbl = str(raw or "").strip().lower()
+        if lbl:
+            labels.add(lbl)
+    return labels
+
+
+def _paused_pod_labels(conn: sqlite3.Connection, scope_id: str) -> set[str]:
+    """One query per scope: the labels paused on this scope row (empty for most scopes)."""
+    b = _state._bus()
+    fn = getattr(b, "pod_list_paused", None) if b is not None else None
+    if not callable(fn):
+        return set()
+    try:
+        return {str(x).strip().lower() for x in (fn(conn, scope_id) or []) if str(x or "").strip()}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _paused_pod_index(
+    steps: list[dict[str, Any]], paused_labels: set[str]
+) -> tuple[set[int], set[str]]:
+    """(paused step ids, sessions every one of whose steps sits in a paused pod)."""
+    if not paused_labels:
+        return set(), set()
+    step_ids: set[int] = set()
+    member_all: dict[str, bool] = {}
+    for st in steps:
+        hit = bool(_step_pod_labels(st) & paused_labels)
+        if hit:
+            with contextlib.suppress(TypeError, ValueError):
+                step_ids.add(int(st.get("step_id") or 0))
+        cs = str(st.get("child_session") or "")
+        if cs:
+            member_all[cs] = member_all.get(cs, True) and hit
+    return step_ids, {cs for cs, ok in member_all.items() if ok}
+
+
+def _campaign_epoch_of(conn: sqlite3.Connection, campaign_id: str, epoch_num: int) -> dict[str, Any] | None:
+    try:
+        row = conn.execute(
+            "SELECT * FROM epochs WHERE campaign_id=? AND epoch_num=?", (campaign_id, int(epoch_num))
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row is not None else None
+
+
+def _pending_backlog_count(conn: sqlite3.Connection, campaign_id: str) -> int:
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM backlog_items WHERE campaign_id=? AND status='pending'",
+            (campaign_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0
+    try:
+        return int(row["n"] or 0) if row is not None else 0
+    except (TypeError, ValueError, IndexError):
+        return 0
+
+
+def maybe_advance_campaign_epoch(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    root_scope: dict[str, Any],
+    active_steps: list[dict[str, Any]],
+    *,
+    now_ts: float,
+    root_id: str = "",
+) -> dict[str, Any] | None:
+    """SILENT-04: the sweep advances a finished campaign epoch when the LLM never does.
+
+    ``active_steps`` is the caller's already-filtered view (the sweep drops superseded
+    steps). Advancement is only taken for an **active** campaign whose current epoch is open,
+    whose every real step is ``done``, and where at least one of those steps finished *inside*
+    this epoch (so an idle campaign with no work is never churned). One advance per epoch is
+    latched in the same ``watchdog_state_json`` flag store the nudge budgets use, so a second
+    sweep in the same epoch is a no-op. Never raises.
+    """
+    try:
+        b = _state._bus()
+        camp_fn = getattr(b, "campaign_for_scope", None) if b is not None else None
+        ep_close = getattr(b, "epoch_close", None) if b is not None else None
+        ep_start = getattr(b, "epoch_start", None) if b is not None else None
+        if not (callable(camp_fn) and callable(ep_close) and callable(ep_start)):
+            return None
+        scope_id = str(scope.get("scope_id") or "")
+        camp = camp_fn(conn, scope_id) or {}
+        if not isinstance(camp, dict) or not camp:
+            return None
+        if str(camp.get("state") or "").strip().lower() not in ("active", "running"):
+            return None
+        cid = str(camp.get("campaign_id") or "")
+        cur = int(camp.get("current_epoch") or 0)
+        max_ep = int(camp.get("max_epochs") or 0)
+        if not cid or cur <= 0 or (max_ep > 0 and cur >= max_ep):
+            return None
+        epoch = _campaign_epoch_of(conn, cid, cur)
+        if epoch is None or str(epoch.get("state") or "").strip().lower() not in ("active", "open", "running"):
+            return None
+        started = float(epoch.get("started_ts") or 0.0)
+        active_view = list(active_steps)
+        if not active_view or any(str(s.get("status") or "") != "done" for s in active_view):
+            return None
+        if not any(started > 0.0 and float(s.get("ended_ts") or 0.0) >= started for s in active_view):
+            return None
+        mode = str(camp.get("mode") or "").strip().lower()
+        if _pending_backlog_count(conn, cid) <= 0 and mode not in ("metric", "overnight"):
+            return None
+        st = _watchdog_state(conn, scope_id)
+        adv = st.get("campaign_epoch")
+        if isinstance(adv, dict) and int(adv.get("epoch") or 0) >= cur:
+            return None
+        closed = ep_close(conn, cid, summary="watchdog advanced the epoch: every task finished")
+        if not isinstance(closed, dict) or not closed.get("ok"):
+            return None
+        brk = closed.get("breakers") if isinstance(closed.get("breakers"), dict) else {}
+        if brk.get("tripped"):
+            upd_fn = getattr(b, "campaign_update", None)
+            if callable(upd_fn):
+                with contextlib.suppress(Exception):
+                    upd_fn(conn, cid, state="paused", pause_reason=str(brk.get("reason") or "breaker_tripped"))
+            st["campaign_epoch"] = {"epoch": cur, "ts": float(now_ts), "advanced": False, "reason": "breaker_tripped"}
+            _watchdog_state_put(conn, scope_id, st)
+            return {
+                "rule": CAMPAIGN_ADVANCE_RULE,
+                "scope_id": scope_id,
+                "root_swarm_id": root_id or scope_id,
+                "campaign_id": cid,
+                "epoch": cur,
+                "advanced": False,
+                "paused": True,
+                "breakers": brk,
+                "ts": float(now_ts),
+            }
+        nex = ep_start(conn, cid, coordinator_session=str(scope.get("owner_session") or ""))
+        next_ep = int((nex or {}).get("epoch_num") or 0) if isinstance(nex, dict) else 0
+        st["campaign_epoch"] = {"epoch": cur, "next_epoch": next_ep, "ts": float(now_ts), "advanced": bool(next_ep)}
+        _watchdog_state_put(conn, scope_id, st)
+        action: dict[str, Any] = {
+            "rule": CAMPAIGN_ADVANCE_RULE,
+            "scope_id": scope_id,
+            "root_swarm_id": root_id or scope_id,
+            "campaign_id": cid,
+            "epoch": cur,
+            "next_epoch": next_ep,
+            "advanced": bool(next_ep),
+            "paused": False,
+            "steps_done": len(active_view),
+            "ts": float(now_ts),
+        }
+        _emit_scope_event(
+            conn,
+            scope_id,
+            "campaign.epoch_advanced",
+            {"campaign_id": cid, "epoch": cur, "next_epoch": next_ep, "by": "watchdog"},
+            root_id=root_id or scope_id,
+        )
+        with _state._STATE_LOCK:
+            _state._STATS["campaign_epoch_advanced"] = int(_state._STATS.get("campaign_epoch_advanced") or 0) + 1
+        return action
+    except Exception as exc:  # noqa: BLE001 - a campaign guard must never kill the sweep
+        _state._log.debug("watchdog campaign epoch advance skipped: %s", exc)
+        return None

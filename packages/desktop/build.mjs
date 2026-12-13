@@ -6,11 +6,14 @@
  *   1. Deterministic lexicographical module ordering (01, 02, 03a/03b/03c, ..., 14).
  *   2. Single canonical version sourced from packages/desktop/.hermes-package.json,
  *      cross-checked against packages/plugin/plugin.yaml, injected into PLUGIN_VERSION_FALLBACK.
- *   3. Fast static hygiene gates:
- *      - zero duplicate top-level const/let/var/function/class declarations across src/*.js;
+ *   3. SIMP-07 module closures: each module is emitted as its own IIFE scope that exposes only the
+ *      bindings another module references, so private helper names may repeat across files. `import`
+ *      lines hoist to the prologue; `export const/function` and `export default` are re-exported.
+ *   4. Fast static hygiene gates:
+ *      - zero duplicate *shared* const/let/var/function/class declarations across src/*.js;
  *      - zero forbidden patterns (--ui-bg-input, native <select> in JSX/createElement,
  *        legacy '/canvas', unauthorized #hex in CSS).
- *   4. Real JS syntax check via `node --check plugin.js`.
+ *   5. Real JS syntax check via `node --check plugin.js`.
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -123,12 +126,12 @@ function scanModule(code) {
     }
   }
 
-  const recordBindingNames = declLine => {
+  const recordBindingNames = (declLine, kind) => {
     skipWsAndComments()
     if (i >= n) return
     const ch = code[i]
     if (isIdStart(ch)) {
-      decls.push({ name: readIdent(), line: declLine })
+      decls.push({ name: readIdent(), line: declLine, kind })
       return
     }
     if (ch === '{' || ch === '[') {
@@ -171,7 +174,7 @@ function scanModule(code) {
           const colonIdx = beforeEq.indexOf(':')
           const target = colonIdx >= 0 ? beforeEq.slice(colonIdx + 1).trim() : beforeEq
           if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(target)) {
-            decls.push({ name: target, line: declLine })
+            decls.push({ name: target, line: declLine, kind })
           }
         }
       } else {
@@ -179,7 +182,7 @@ function scanModule(code) {
         for (const rawItem of items) {
           const t = rawItem.replace(/^\.\.\./, '').split('=')[0].trim()
           if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(t)) {
-            decls.push({ name: t, line: declLine })
+            decls.push({ name: t, line: declLine, kind })
           }
         }
       }
@@ -361,7 +364,7 @@ function scanModule(code) {
       const word = readIdent()
       if (depth === 0 && parenDepth === 0 && bracketDepth === 0) {
         if (word === 'const' || word === 'let' || word === 'var') {
-          recordBindingNames(startLine)
+          recordBindingNames(startLine, word)
           lastSig = 'id'
           continue
         }
@@ -390,32 +393,157 @@ function scanModule(code) {
   return { decls, stripped }
 }
 
-// 3. Read modules, check duplicate top-level declarations, and concatenate
-const seenTopDecls = new Map()
-const collisions = []
-const chunks = []
-const strippedChunks = []
+// 3. SIMP-07 module closures: every src module becomes its own IIFE scope.
+//
+// The concatenated bundle used to be ONE flat scope, so two modules could never declare the same
+// helper name and every private helper was a bundle-global. Each module is now compiled into
+//
+//   const __HSW_MODULE_<n> = (() => { <module body>; return { <shared bindings> } })()
+//   const { <shared bindings> } = __HSW_MODULE_<n>
+//
+// which keeps a module's private helpers, constants and classes inside its own closure (two files
+// may reuse a helper name with zero collision) while still exposing exactly the bindings another
+// module actually references. `import` lines are hoisted to the bundle prologue, named exports are
+// re-exported from the flattened bindings, and `export default` becomes a shared binding the
+// prologue re-exports — so the bundle stays one valid ESM module.
+const DEFAULT_EXPORT_NAME = '__HSW_DEFAULT_EXPORT__'
+const IMPORT_RE = /^import\s/
+const EXPORT_NAMED_RE = /^export\s+(const|let|var|function\*?|class|async\s+function\*?)\s+([A-Za-z_$][A-Za-z0-9_$]*)/
+const EXPORT_DEFAULT_RE = /^export\s+default\s+/
 
-for (const name of files) {
+const declaredKind = new Map()
+
+const modules = files.map(name => {
   const raw = readFileSync(join(SRC_DIR, name), 'utf8').replace(/\r\n/g, '\n')
   const { decls, stripped } = scanModule(raw)
-  for (const { name: sym, line } of decls) {
-    const prev = seenTopDecls.get(sym)
-    if (prev) {
-      collisions.push(`Duplicate top-level symbol "${sym}": ${prev.file}:${prev.line} and ${name}:${line}`)
-    } else {
-      seenTopDecls.set(sym, { file: name, line })
+  const imports = []
+  const exported = []
+  let defaultExported = false
+  const bodyLines = []
+  for (const line of raw.split('\n')) {
+    if (IMPORT_RE.test(line)) {
+      imports.push(line.trim())
+      continue
+    }
+    const named = line.match(EXPORT_NAMED_RE)
+    if (named) {
+      exported.push(named[2])
+      bodyLines.push(line.replace(/^export\s+/, ''))
+      continue
+    }
+    if (EXPORT_DEFAULT_RE.test(line)) {
+      defaultExported = true
+      bodyLines.push(line.replace(EXPORT_DEFAULT_RE, `const ${DEFAULT_EXPORT_NAME} = `))
+      continue
+    }
+    bodyLines.push(line)
+  }
+  if (defaultExported) exported.push(DEFAULT_EXPORT_NAME)
+  for (const d of decls) {
+    if (d.kind) declaredKind.set(`${name}\u0000${d.name}`, d.kind)
+  }
+  return { body: bodyLines.join('\n'), decls, exported, imports, name, raw, stripped }
+})
+
+if (!modules.some(m => m.exported.includes(DEFAULT_EXPORT_NAME))) {
+  fail(`No "export default" plugin object found in ${SRC_DIR}`)
+}
+
+// Every identifier token a module mentions. Deliberately over-approximate (property names and
+// words inside strings count too): the only cost of a false "referenced elsewhere" is one extra
+// binding in the shared object, while the reverse would drop a binding the bundle needs.
+const tokensOf = text => new Set(text.match(/[A-Za-z_$][A-Za-z0-9_$]*/g) || [])
+for (const m of modules) m.tokens = tokensOf(m.body)
+
+const sharedBy = new Map()
+for (let i = 0; i < modules.length; i++) {
+  const m = modules[i]
+  const exportedSet = new Set(m.exported)
+  const seen = new Set()
+  for (const { name: sym } of m.decls) {
+    if (seen.has(sym)) continue
+    seen.add(sym)
+    const usedElsewhere = modules.some((other, j) => j !== i && other.tokens.has(sym))
+    if (usedElsewhere || exportedSet.has(sym) || sym === DEFAULT_EXPORT_NAME) {
+      if (!sharedBy.has(sym)) sharedBy.set(sym, [])
+      sharedBy.get(sym).push(m.name)
     }
   }
-  chunks.push(raw.endsWith('\n') ? raw : `${raw}\n`)
-  strippedChunks.push(stripped.endsWith('\n') ? stripped : `${stripped}\n`)
 }
 
+// A shared binding must be a live `const`/function/class. A shared `let`/`var` is hoisted to the
+// bundle prologue and its declaration becomes a plain assignment, so mutations stay live across
+// module closures instead of freezing at a destructured snapshot.
+const hoisted = []
+const collisions = []
+for (const [sym, owners] of sharedBy) {
+  if (owners.length > 1) {
+    collisions.push(`Shared symbol "${sym}" is declared in ${owners.join(', ')}`)
+    continue
+  }
+  const kind = declaredKind.get(`${owners[0]}\u0000${sym}`)
+  if (kind === 'let' || kind === 'var') hoisted.push({ kind, name: sym, owner: owners[0] })
+}
 if (collisions.length) {
-  fail(`Cross-file top-level symbol collisions detected:\n  - ${collisions.join('\n  - ')}`)
+  fail(`Cross-file public symbol collisions detected:\n  - ${collisions.join('\n  - ')}`)
 }
 
-let bundled = chunks.join('')
+const hoistedNames = new Set(hoisted.map(h => h.name))
+for (const h of hoisted) {
+  const m = modules.find(x => x.name === h.owner)
+  const declRe = new RegExp(`^(\\t*)${h.kind}\\s+${h.name.replace(/\$/g, '\\$')}\\b`, 'm')
+  if (!declRe.test(m.body)) fail(`Cannot hoist shared ${h.kind} "${h.name}" in ${h.owner}`)
+  m.body = m.body.replace(declRe, `$1${h.name}`)
+}
+
+const chunks = []
+const strippedChunks = []
+const moduleStats = []
+for (let i = 0; i < modules.length; i++) {
+  const m = modules[i]
+  const returned = []
+  const seen = new Set()
+  for (const { name: sym } of m.decls) {
+    if (seen.has(sym)) continue
+    seen.add(sym)
+    if (hoistedNames.has(sym)) continue
+    if (sharedBy.has(sym)) returned.push(sym)
+  }
+  // `export default` is rewritten into a const the scanner cannot see as a declaration.
+  if (m.exported.includes(DEFAULT_EXPORT_NAME) && !returned.includes(DEFAULT_EXPORT_NAME)) {
+    returned.push(DEFAULT_EXPORT_NAME)
+  }
+  const wrapper = `__HSW_MODULE_${String(i + 1).padStart(2, '0')}`
+  const body = m.body.endsWith('\n') ? m.body : `${m.body}\n`
+  chunks.push(
+    `// ── module ${m.name} ──────────────────────────────────────────────────────\n` +
+      `const ${wrapper} = (() => {\n${body}return { ${returned.join(', ')} }\n})()\n` +
+      (returned.length ? `const { ${returned.join(', ')} } = ${wrapper}\n` : '')
+  )
+  strippedChunks.push(m.stripped.endsWith('\n') ? m.stripped : `${m.stripped}\n`)
+  moduleStats.push({
+    bytes: Buffer.byteLength(m.body),
+    name: m.name,
+    privateCount: Math.max(0, m.decls.length - returned.length),
+    sharedCount: returned.length
+  })
+}
+
+const importLines = []
+for (const m of modules) for (const line of m.imports) if (!importLines.includes(line)) importLines.push(line)
+if (!importLines.length) fail(`No SDK imports found in ${SRC_DIR}`)
+
+const exportNames = []
+for (const m of modules) for (const sym of m.exported) if (!exportNames.includes(sym) && sym !== DEFAULT_EXPORT_NAME) exportNames.push(sym)
+const exportTail =
+  (exportNames.length ? `export { ${exportNames.join(', ')} }\n` : '') +
+  `export default ${DEFAULT_EXPORT_NAME}\n`
+
+let bundled =
+  `${importLines.join('\n')}\n\n` +
+  (hoisted.length ? `${hoisted.map(h => `${h.kind} ${h.name}`).join('\n')}\n\n` : '') +
+  chunks.join('\n') +
+  `\n// ── exports ──────────────────────────────────────────────────────────────\n${exportTail}`
 let codeNoComments = strippedChunks.join('')
 
 // 4. Inject canonical version dynamically
@@ -466,6 +594,15 @@ if (checkRes.status !== 0) {
 }
 
 const lineCount = bundled.split('\n').length - 1
+const privateSymbols = moduleStats.reduce((sum, m) => sum + m.privateCount, 0)
+const sharedSymbols = sharedBy.size
+const widest = moduleStats.reduce((a, b) => (b.bytes > a.bytes ? b : a), moduleStats[0])
 console.log(
-  `Built ${OUT_FILE} v${canonicalVersion} from ${files.length} modules (${lineCount} lines, ${bundled.length} bytes, ${seenTopDecls.size} top-level symbols, node --check OK)`
+  `Built ${OUT_FILE} v${canonicalVersion} from ${files.length} modules ` +
+    `(${lineCount} lines, ${Buffer.byteLength(bundled)} bytes, ${sharedSymbols} shared + ` +
+    `${privateSymbols} private symbols, ${hoisted.length} hoisted live bindings, ` +
+    `largest ${widest.name} ${widest.bytes} B, node --check OK)`
 )
+for (const m of moduleStats) {
+  console.log(`  ${m.name.padEnd(28)} ${String(m.bytes).padStart(7)} B  shared ${String(m.sharedCount).padStart(3)}  private ${String(m.privateCount).padStart(3)}`)
+}

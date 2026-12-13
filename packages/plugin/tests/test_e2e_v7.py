@@ -391,7 +391,8 @@ def test_swarm_command_and_notify_parent_route_via_session_key(tmp_path, monkeyp
 
         status_out = handler("status")
         assert opened["scope_id"] in status_out
-        assert "open" in status_out and "tier" not in status_out.lower()
+        # UX-01: the digest speaks plain English ("running"), never the raw state word ("open").
+        assert "running" in status_out and "tier" not in status_out.lower()
 
         # 4. _notify_parent prefers loop_spec.owner_route_key and falls back to owner_session when absent
         prev_len = len(ctx.injected)

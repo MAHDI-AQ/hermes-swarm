@@ -379,6 +379,12 @@ def get_status() -> dict[str, Any]:
         # Wave 2.3: laptop-sleep grace (never a false stall after a wake).
         "sleep_grace_s": round(shift, 3),
         "last_sleep_gap_s": round(float(stats.get("last_sleep_gap_s") or 0.0), 3),
+        # v27 Wave 4A observability: the paused-work guards are readable, not silent.
+        "workspace_missing_paused": int(stats.get("workspace_missing_paused") or 0),
+        "paused_pod_scopes": int(stats.get("paused_pod_scopes") or 0),
+        "last_paused_pod": dict(stats.get("last_paused_pod") or {}),
+        "campaign_epoch_advanced": int(stats.get("campaign_epoch_advanced") or 0),
+        "branch_gc": dict(stats.get("branch_gc") or {}),
     }
 
 
@@ -692,13 +698,16 @@ def reset_state_for_tests() -> None:
         for key in (
             "sweeps", "actions", "iterations", "error_count", "consecutive_errors",
             "restarts", "stale_lock_reclaims", "undelivered_nudges", "sweep_scopes",
-            "closing_recovered",
+            "closing_recovered", "workspace_missing_paused", "paused_pod_scopes",
+            "campaign_epoch_advanced",
         ):
             _state._STATS[key] = 0
         for key in ("last_sweep_ts", "last_iter_mono", "last_sleep_gap_s", "sleep_grace_s"):
             _state._STATS[key] = 0.0
         _state._STATS["last_error"] = ""
         _state._STATS["last_actions"] = []
+        _state._STATS["last_paused_pod"] = {}
+        _state._STATS["branch_gc"] = {}
         _state._STATS["degraded"] = False
         _state._STATS["sweep_truncated"] = False
         _state._STATS["sweep_cursor"] = None
@@ -706,3 +715,9 @@ def reset_state_for_tests() -> None:
         _state._SWEEP_LOCK_TS = 0.0
     _state.reset_cross_process_cache()
     _state.reset_heartbeat_anchors()
+    try:
+        from . import retention as _retention_mod  # local: service must stay import-light
+
+        _retention_mod._reset_branch_gc_throttle()
+    except Exception:  # noqa: BLE001 - a test reset must never raise
+        pass

@@ -510,7 +510,9 @@ def test_b10_nc8b_epoch_cap_replay_auth_and_yaml_choices(w01_env, tmp_path, monk
     monkeypatch.setattr(runtime_state, "get_runtime_config", lambda refresh=False: dict(runtime_state._RUNTIME_CONFIG))
 
     goal_handler = commands._make_swarm_goal_handler(ctx)
-    out_goal = goal_handler("Run unbounded nightly loop", session_id=pri)
+    # v27 UX-03: a running swarm is re-aimed in place, so a campaign is now opt-in via
+    # --rounds. The cap semantics (0 = unlimited, inherited default) are what this test pins.
+    out_goal = goal_handler("--rounds 0 Run unbounded nightly loop", session_id=pri)
     assert "opened campaign" in out_goal
     last_camp_call = [d for d in ctx.dispatched if d[0] == "hive_scope" and d[1].get("action") == "campaign_open"][-1]
     assert last_camp_call[1]["max_epochs"] == 0

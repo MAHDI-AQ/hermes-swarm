@@ -199,6 +199,101 @@ def _friendly_role_label(profile: str = "", avatar_role: str = "") -> str:
     return raw.replace("_", " ").replace("-", " ").title() or "Teammate"
 
 
+_PHASE_BADGE_MAP: dict[str, str] = {
+    "running": "● running",
+    "active": "● running",
+    "planning": "◐ planning",
+    "spawning": "◐ starting up",
+    "paused": "❚❚ paused",
+    "waiting": "◌ waiting",
+    "blocked": "■ blocked",
+    "finished": "✓ finished",
+    "closed": "✓ finished",
+    "cancelled": "× cancelled",
+    "failed": "× failed",
+}
+
+
+def _phase_badge(phase: str = "") -> str:
+    """One friendly status badge for a phase word (``running`` → ``● running``)."""
+    key = str(phase or "").strip().lower()
+    if not key:
+        return _PHASE_BADGE_MAP["running"]
+    return _PHASE_BADGE_MAP.get(key, key.replace("_", " "))
+
+
+def _round_phrase(round_num: int = 0, total: int = 0) -> str:
+    """``Round 2 of 5`` — user-facing copy for what the engine calls an epoch.
+
+    ``total <= 0`` means the campaign is open-ended (no round cap), so the phrase
+    never prints a fake ceiling.
+    """
+    try:
+        num = max(1, int(round_num or 1))
+    except (TypeError, ValueError):
+        num = 1
+    try:
+        cap = max(0, int(total or 0))
+    except (TypeError, ValueError):
+        cap = 0
+    if cap <= 0:
+        return f"Round {num} · open-ended"
+    return f"Round {num} of {cap}"
+
+
+def _round_line(campaign: Any) -> str:
+    """Friendly round line for a board campaign dict, or ``""`` when there is none."""
+    if not isinstance(campaign, dict) or not campaign:
+        return ""
+    cur = campaign.get("current_epoch") or campaign.get("round") or 1
+    total = campaign.get("max_epochs")
+    state = str(campaign.get("state") or "").strip().lower()
+    bits = [_round_phrase(int(cur or 1), int(total or 0))]
+    if state:
+        bits.append(_phase_badge(state).lstrip("●✓❚❚■◌◐× "))
+    return " · ".join(b for b in bits if b)
+
+
+def _ref_badge(ref: Any) -> str:
+    """``#12`` for a message/board reference, tolerating a leading ``#``/``id:``."""
+    raw = str(ref if ref is not None else "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("#"):
+        return raw if raw[1:].isdigit() else ""
+    raw = raw.rsplit(":", 1)[-1] if ":" in raw else raw
+    return f"#{raw}" if raw.isdigit() else ""
+
+
+_MESSAGE_BADGE_MAP: dict[str, str] = {
+    "need_decision": "Ask",
+    "steer": "Steer",
+    "verdict": "Review",
+    "info": "Note",
+}
+
+
+def _message_badge(kind: str = "") -> str:
+    """Friendly kind label for a board message (``need_decision`` → ``Ask``)."""
+    key = str(kind or "").strip().lower()
+    return _MESSAGE_BADGE_MAP.get(key, key.replace("_", " ").title() or "Note")
+
+
+def _duration_text(seconds: Any) -> str:
+    """``3m 21s`` / ``48s`` / ``2h 05m`` — compact human duration, never raw floats."""
+    try:
+        total = int(max(0.0, float(seconds or 0.0)))
+    except (TypeError, ValueError):
+        total = 0
+    if total < 60:
+        return f"{total}s"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m {sec:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
 _WATCHDOG_ESC_RE = re.compile(r"\[watchdog\s*pause\]", re.IGNORECASE)
 _ESC_TAG_RE = re.compile(
     r"(?:<!--\s*swarm[^>]*-->|\[(?:Watchdog\s*Pause|NEEDS_INFO|Escalation\s*#\d+|swarm-notice[^\]]*)\]|\(id=\d+\))",

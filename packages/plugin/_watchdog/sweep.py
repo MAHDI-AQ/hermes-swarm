@@ -196,6 +196,12 @@ def _run_scope(
 
     if not b.is_explicit_swarm_scope_row(scope_id, scope.get("loop_spec_json"), root_id):
         return []
+    # LIFE2-07: a project root that moved or vanished cannot verify or land any work, so the
+    # scope is paused (never closed) once and the normal rules stay out of it. Checked before
+    # the grace window: a misconfigured open is reported immediately, not 20s later.
+    ws_guard = _discovery.enforce_workspace_present(conn, scope, root_scope, scope_id=scope_id, root_id=root_id, now_ts=now_ts)
+    if ws_guard is not None:
+        return [ws_guard["action"]] if ws_guard.get("action") else []
     if float(scope.get("created_ts") or 0.0) > now_ts - scope_grace_s:
         return []
     if b.scope_has_open_human_escalation(conn, scope_id):
@@ -205,6 +211,12 @@ def _run_scope(
 
     steps = b.step_list(conn, scope_id)
     roster_rows = b.roster_list(conn, scope_id)
+    # SILENT-05: paused pods are intentionally idle. One query per scope yields the labels,
+    # and the index is rebuilt in memory whenever the step list is re-read.
+    paused_labels = _discovery._paused_pod_labels(conn, scope_id)
+    paused_step_ids, paused_member_sessions = _discovery._paused_pod_index(steps, paused_labels)
+    paused_step_skips: set[int] = set()
+    paused_member_skips: set[str] = set()
     has_pw_any = any(int(m.get("pending_wake") or 0) == 1 and str(m.get("state") or "") != "retired" for m in roster_rows)
     has_live_any = any(
         str(m.get("state") or "").lower() != "retired"
@@ -260,6 +272,11 @@ def _run_scope(
         zombie_sids = {str(m["child_session"]) for m, *_ in zombies}
         for m, z_reason, is_restart_orphan, observed_seen in zombies:
             cs = str(m["child_session"])
+            if cs in paused_member_sessions:
+                # SILENT-05: the lane is paused by the operator, so a silent "zombie" here is
+                # an intentionally idle pod - reclaiming it would retry/freeze work nobody wants.
+                paused_member_skips.add(cs)
+                continue
             tip = str(m.get("tip_session_id") or "")
             role_label = str(m.get("role_name") or cs[-8:])
             # CAS on the observation: the pass read roster_rows before this transaction, so a
@@ -368,6 +385,7 @@ def _run_scope(
         # Re-read steps/roster after S1 so subsequent rules see updated state cleanly.
         steps = b.step_list(conn, scope_id)
         roster_rows = b.roster_list(conn, scope_id)
+        paused_step_ids, paused_member_sessions = _discovery._paused_pod_index(steps, paused_labels)
         epoch = _scope_progress_epoch(conn, scope_id, steps)
         by_sid = {}
         for m in roster_rows:
@@ -416,6 +434,10 @@ def _run_scope(
         role_label = str(m.get("role_name") or st.get("name") or cs[-8:])
         task_label = str(st.get("name") or role_label)
         tier0 = "coordinator" if is_mgr_role else "worker"
+        if st_id in paused_step_ids:
+            # SILENT-05: a step in a paused pod is parked on purpose; do not nudge it back.
+            paused_step_skips.add(st_id)
+            continue
         msg = (
             f"@{role_label}: your task ({task_label}) is still active after your previous turn ended. "
             "Finish remaining work and call hive_submit, or ask for help via hive_post(decision=True)."
@@ -470,6 +492,11 @@ def _run_scope(
             continue
         role_label = str(m.get("role_name") or cs[-8:])
         tier0 = "coordinator" if str(m.get("role_profile") or "").lower() in ("coordinator", "lead") else "worker"
+        if cs in paused_member_sessions:
+            # SILENT-05: waking a member whose every step sits in a paused pod restarts work
+            # the operator froze; the message stays queued for the resume.
+            paused_member_skips.add(cs)
+            continue
         if pw_ready:
             msg = f"@{role_label}: resuming your interrupted turn."
             tick = 0
@@ -514,6 +541,10 @@ def _run_scope(
             continue
         esc_ts = float(esc.get("updated_ts") or esc.get("created_ts") or 0.0)
         if esc_ts <= 0.0 or _state.stall_age_s(scope_id, f"esc:{st_id}", now_ts, esc_ts, allow_mono=mono_ages) < stale_esc_s:
+            continue
+        if st_id in paused_step_ids:
+            # SILENT-05: a paused pod's escalation stays frozen instead of nagging the owner.
+            paused_step_skips.add(st_id)
             continue
         asked_by = str(esc.get("asked_by") or st.get("child_session") or "")
         holder = str(esc.get("holder") or "")
@@ -595,6 +626,10 @@ def _run_scope(
         raw_to = str(r["to_session"] or "")
         raw_aud = str(r["audience"] or "").lower()
         holder = raw_to
+        if holder and holder in paused_member_sessions:
+            # SILENT-05: the holder's pod is paused, so this decision is not an orphan.
+            paused_member_skips.add(holder)
+            continue
         holder_m = by_sid.get(holder) if holder else None
         is_known_owner = holder in {x for x in (scope.get("owner_session"), root_owner) if x}
         need_pick = (
@@ -641,6 +676,16 @@ def _run_scope(
         elif blocked:
             deferred_to_specific = True
 
+    # SILENT-04: an epoch whose every task finished is advanced by the sweep when no caller
+    # did it, so multi-round campaigns keep moving without the coordinator LLM choosing to.
+    camp_act = _discovery.maybe_advance_campaign_epoch(
+        conn, scope, root_scope,
+        [s for s in steps if not _is_superseded_step(s, steps)],
+        now_ts=now_ts, root_id=root_id,
+    )
+    if camp_act is not None:
+        actions.append(camp_act)
+
     # S2: All-parked open scope recovery (only if no S1/S3/S4/S5 rule already fired or owns backoff).
     if not actions and not deferred_to_specific and not busy_child_scopes:
         any_worker_busy = any(
@@ -664,7 +709,16 @@ def _run_scope(
             active_view = [s for s in steps if not _is_superseded_step(s, steps)]
             non_skipped = [s for s in active_view if s.get("status") != "skipped"]
             all_done = bool(active_view) and all(s.get("status") == "done" for s in non_skipped)
-            stranded = [s for s in active_view if s.get("status") in ("pending", "active", "waiting", "failed", "blocked")]
+            stranded_all = [s for s in active_view if s.get("status") in ("pending", "active", "waiting", "failed", "blocked")]
+            # SILENT-05: unfinished work inside a paused pod is deliberately idle. It is never
+            # reported as "stranded", so the all-parked rule cannot nag the owner about it.
+            stranded = []
+            for s in stranded_all:
+                sid_p = int(s.get("step_id") or 0)
+                if sid_p in paused_step_ids:
+                    paused_step_skips.add(sid_p)
+                else:
+                    stranded.append(s)
             u_target, u_scope, u_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope)
             if u_target:
                 if all_done:
@@ -695,6 +749,24 @@ def _run_scope(
                     if act is not None:
                         actions.append(act)
 
+    # SILENT-05 diagnostics: report *only* the paused work a rule would otherwise have
+    # acted on, so the board/liveness view can read "intentionally idle", not "orphan".
+    if paused_step_skips or paused_member_skips:
+        diag = {
+            "rule": _discovery.PAUSED_POD_RULE,
+            "diagnostic": True,
+            "scope_id": scope_id,
+            "root_swarm_id": root_id,
+            "paused_pods": sorted(paused_labels),
+            "step_ids": sorted(paused_step_skips),
+            "member_sessions": sorted(paused_member_skips),
+            "note": "paused pod(s): these steps are intentionally idle, not orphans",
+            "ts": float(now_ts),
+        }
+        actions.append(diag)
+        with _state._STATE_LOCK:
+            _state._STATS["paused_pod_scopes"] = int(_state._STATS.get("paused_pod_scopes") or 0) + 1
+            _state._STATS["last_paused_pod"] = diag
     return actions
 
 

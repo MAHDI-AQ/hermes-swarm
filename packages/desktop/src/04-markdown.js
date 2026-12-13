@@ -135,8 +135,11 @@ function buildSplitDiffRows(lines) {
 
 const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
   const [viewMode, setViewMode] = useState('unified')
+  const [expandAllHunks, setExpandAllHunks] = useState(false)
   const lines = useMemo(() => String(text || '').replace(/\r\n/g, '\n').split('\n'), [text])
   const splitRows = useMemo(() => (viewMode === 'split' ? buildSplitDiffRows(lines) : []), [lines, viewMode])
+  const hunkWindow = useMemo(() => windowDiffHunks(text), [text])
+  const previewLines = hunkWindow.windowed && !expandAllHunks ? windowedDiffLines(hunkWindow) : lines
   const lblUnified = typeof t === 'function' ? t('v20.diffUnified') : 'Unified'
   const lblSplit = typeof t === 'function' ? t('v20.diffSplit') : 'Split'
   return jsxs('div', {
@@ -202,25 +205,53 @@ const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
             'pre',
             {
               className: 'hsw-diff-block',
+              'data-hsw-diff-windowed': hunkWindow.windowed && !expandAllHunks ? '1' : undefined,
               children: jsx('code', {
                 className: 'hsw-diff-code',
-                children: lines.map((ln, idx) => {
-                  const cls =
-                    ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ')
-                      ? 'is-meta'
-                      : ln.startsWith('@@')
-                        ? 'is-hunk'
-                        : ln.startsWith('+')
-                          ? 'is-add'
-                          : ln.startsWith('-')
-                            ? 'is-del'
-                            : 'is-ctx'
-                  return jsx('span', { className: cn('hsw-diff-line', cls), children: ln || ' ' }, `dl-${idx}`)
-                })
+                children: previewLines.map((ln, idx) =>
+                  jsx('span', { className: cn('hsw-diff-line', diffLineKind(ln)), children: ln || ' ' }, `dl-${idx}`)
+                )
               })
             },
             'uni'
+          ),
+      hunkWindow.windowed
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diff-more',
+              'data-hsw-diff-window': expandAllHunks ? 'full' : 'windowed',
+              children: [
+                jsx('span', {
+                  className: 'hsw-mono hsw-dim',
+                  children:
+                    typeof t === 'function'
+                      ? t('files.diffHidden', hunkWindow.hiddenHunks, hunkWindow.hiddenLines, hunkWindow.totalLines)
+                      : `${hunkWindow.hiddenHunks} more hunks · ${hunkWindow.hiddenLines} lines hidden of ${hunkWindow.totalLines}`
+                }, 'lbl'),
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link',
+                    'data-hsw-diff-expand': expandAllHunks ? 'collapse' : 'expand',
+                    onClick: () => setExpandAllHunks(v => !v),
+                    children:
+                      typeof t === 'function'
+                        ? expandAllHunks
+                          ? t('files.diffCollapse')
+                          : t('files.diffShowAll')
+                        : expandAllHunks
+                          ? 'Collapse hunks'
+                          : 'Show all hunks'
+                  },
+                  'btn'
+                )
+              ]
+            },
+            'more'
           )
+        : null
     ]
   })
 })
@@ -277,6 +308,73 @@ const isDiffAttachment = (att, loadedText = '') => {
   if (kind === 'diff' || mime === 'text/x-diff' || mime === 'text/x-patch' || /\.(diff|patch)$/i.test(name)) return true
   return Boolean(loadedText && /^(?:diff --git |@@ -\d+|\+\+\+ |--- )/m.test(loadedText))
 }
+
+// ── OBS-06 diff hunk windowing ────────────────────────────────────────────
+// A pathological diff (a regenerated lockfile, a 12k-line fixture) used to mount one <span> per
+// line inside the cockpit. Above these thresholds the diff renders the first N hunks with a
+// per-hunk line cap and a "show the rest" control, so a huge patch stays cheap and readable.
+const DIFF_HUNK_PREVIEW_MAX = 3
+const DIFF_HUNK_LINE_MAX = 60
+
+const diffLineKind = ln =>
+  ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ')
+    ? 'is-meta'
+    : ln.startsWith('@@')
+      ? 'is-hunk'
+      : ln.startsWith('+')
+        ? 'is-add'
+        : ln.startsWith('-')
+          ? 'is-del'
+          : 'is-ctx'
+
+/** Split a unified diff into its preamble ("diff --git", "index", file headers) and hunks. */
+export function splitUnifiedDiff(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n')
+  const meta = []
+  const hunks = []
+  let cur = null
+  for (const line of lines) {
+    if (line.startsWith('@@')) {
+      cur = { header: line, lines: [] }
+      hunks.push(cur)
+      continue
+    }
+    if (cur) cur.lines.push(line)
+    else meta.push(line)
+  }
+  return { hunks, meta }
+}
+
+/**
+ * Window a diff: `{ windowed, meta, hunks, hiddenHunks, hiddenLines, totalLines }`. Below the
+ * thresholds the caller gets the untouched lines back (`windowed: false`), so ordinary diffs render
+ * byte-identically to before.
+ */
+export function windowDiffHunks(text, { maxHunks = DIFF_HUNK_PREVIEW_MAX, maxLines = DIFF_HUNK_LINE_MAX } = {}) {
+  const { hunks, meta } = splitUnifiedDiff(text)
+  const totalLines = meta.length + hunks.reduce((n, h) => n + h.lines.length + 1, 0)
+  if (hunks.length <= maxHunks && totalLines <= maxLines) {
+    return { hiddenHunks: 0, hiddenLines: 0, hunks, meta, totalLines, windowed: false }
+  }
+  const shown = hunks.slice(0, maxHunks).map(h => ({
+    header: h.header,
+    hiddenLines: Math.max(0, h.lines.length - maxLines),
+    lines: h.lines.slice(0, maxLines)
+  }))
+  return {
+    hiddenHunks: Math.max(0, hunks.length - maxHunks),
+    hiddenLines: shown.reduce((n, h) => n + h.hiddenLines, 0),
+    hunks: shown,
+    meta: meta.slice(0, 40),
+    totalLines,
+    windowed: true
+  }
+}
+
+/** Flat line list for one windowed diff (preamble, then each hunk header + its windowed lines). */
+const windowedDiffLines = window =>
+  window.meta.concat(...window.hunks.map(h => [h.header, ...h.lines]))
+
 
 const formatBytesShort = bytes => {
   const n = Number(bytes) || 0

@@ -1899,6 +1899,26 @@ def _hive_scope_body(
             with contextlib.suppress(Exception):
                 r_res = resume_fn(conn, scope_id, reason=reason, actor_session=canon_caller or session_id, mark_spec=False)
                 resumed_steps = list(r_res.get("resumed_steps") or [])
+        # LIFE2-03/LIFE2-08: work made in normal chat while the swarm was paused (a commit, a branch
+        # move) makes every warm lane stale. On resume, clean worktrees are rebased onto the current
+        # HEAD immediately; dirty/conflicting lanes are reported and left untouched.
+        worktree_rebase: dict[str, Any] = {}
+        if not is_susp:
+            rebase_fn = getattr(_t._bus, "rebase_drifted_worktrees", None)
+            if callable(rebase_fn):
+                with contextlib.suppress(Exception):
+                    proj_rb = str(lp.get("project_root") or lp.get("cwd") or "").strip()
+                    head_fn = getattr(_t._bus, "compute_git_commit_sha", None)
+                    head_rb = ""
+                    if proj_rb and callable(head_fn):
+                        with contextlib.suppress(Exception):
+                            head_rb = str(head_fn(proj_rb) or "").strip()
+                    worktree_rebase = rebase_fn(
+                        conn,
+                        scope_id,
+                        bus_root=_t._bus_root_for_conn(conn),
+                        base_ref=head_rb,
+                    ) or {}
         mute_fn = getattr(_t._bus, "scope_set_watchdog_muted", None)
         if callable(mute_fn):
             with contextlib.suppress(Exception):
@@ -1917,6 +1937,7 @@ def _hive_scope_body(
             state=st_cur,
             paused_step_ids=paused_steps,
             resumed_steps=resumed_steps,
+            **({"worktree_rebase": worktree_rebase} if worktree_rebase else {}),
         )
 
     if action == "audit_verify":

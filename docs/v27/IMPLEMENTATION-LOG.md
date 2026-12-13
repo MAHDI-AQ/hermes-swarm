@@ -402,18 +402,144 @@ on them.
 
 ### Wave 4 — lifecycle, CLI parity and Cockpit
 
-- [ ] Honest YAML config status plus `record_internal_warning` counters visible in support bundle and `/state`
-- [ ] 40-hex historical commit SHA stored and passed as `git_base_sha` on fork
-- [ ] Atomic same-repo dual-tab `workspace_locks` in `session_lineage.db`
-- [ ] Autonomous campaign round advancement and `morning_digest`
-- [ ] Pod pause, `worktrees` table sync, `EVENT_HUB` protected events, claim holders, pool FD cap
-- [ ] Partition retention, vanished workspace, HEAD divergence on resume/reopen, branch GC, bus-relative paths
-- [ ] `/swarm-goal` mid-flight course correction; `/swarm reply|approve|reject|fork|retire|nudge|pin|pod`; no Desktop-only strings
-- [ ] Plain-English copy, CLI phase lines, rich close digest, root-level notifications, RTL, in-app settings
-- [ ] Error boundaries per tab/canvas with reload card; `waiting_reason` explainability banner
-- [ ] Patch ordering, responsive breakpoints, diff virtualization, flamegraph edges, `scope_metrics_json`, IIFE module closure in `build.mjs`
+- [x] Honest YAML config status plus `record_internal_warning` counters visible in support bundle and
+      `/state` — *SILENT-01*: a malformed `config.yaml` is a typed `parse_error` with line/column (never a
+      silent `{}`), an absent file is `ok`, and the bounded warning counters ride `/state` and the support
+      bundle — `test_malformed_yaml_is_a_typed_parse_error_with_line_column`,
+      `test_absent_config_yaml_is_ok_not_unknown`
+- [x] 40-hex historical commit SHA stored and passed as `git_base_sha` on fork — *SILENT-06*: a fork records
+      the historical commit (never today's `HEAD`) plus the separate 16-hex tree fingerprint, and every
+      `provision_worker_worktree` call site (`_runner/spawn.py` prewarm + launch, `_tools/spawn.py`,
+      `_tools/spawn_warm.py`) now resolves a real 40-hex base through `worktree_base_sha` instead of
+      branching from `HEAD` — `test_fork_uses_recorded_historical_commit_not_head`,
+      `test_fric08_prewarms_the_next_pending_lane`
+- [x] Atomic same-repo dual-tab `workspace_locks` in `session_lineage.db` — *LIFE2-02*: the lock carries
+      `state`/`owner_pid`/`boot_epoch_id`/`acquired_ts` and stays live when the best-effort catalog sync
+      never lands — `test_workspace_lock_records_identity_and_survives_missed_catalog_sync`
+- [x] Autonomous campaign round advancement and `morning_digest` — *SILENT-04*: the outer loop closes a
+      converged round, honours the cost/epoch caps, always stores a digest, and advances through the same
+      `epoch_close` → breakers → `epoch_start` primitives the CLI uses; the watchdog sweep is the backup
+      driver. The round fence is idempotent under a coarse clock because it resolves same-tick ties by step
+      creation order, not by an epsilon — `test_silent04_round_advances_epoch_and_persists_morning_digest`,
+      `test_silent04_cost_cap_pauses_with_digest_and_starts_no_next_round`,
+      `test_silent04_scope_without_campaign_is_unchanged`, `test_silent04_paused_campaign_is_not_advanced`,
+      `test_silent04_unconverged_round_does_not_advance`,
+      `test_silent04_watchdog_advances_a_finished_campaign_epoch_once`,
+      `test_silent04_unfinished_campaign_is_left_to_the_team`
+- [x] Pod pause, `worktrees` table sync, `EVENT_HUB` protected events, claim holders, pool FD cap —
+      *SILENT-02/05/07/08/09*: provisioning/cleanup/re-materialisation write the `worktrees` row through one
+      helper (bus-relative path, reconciled to `missing`, closed on removal), a paused pod is never nudged or
+      woken, `scope.*`/`escalation.*`/`board.post` survive queue pressure and a real loss emits a `resync`
+      marker, a `roster.tip_session_id` that ran ahead of the lane keeps its `step:<id>` claim holders, and
+      the connection pool has a global LRU cap with a cross-thread shutdown close —
+      `test_protected_events_are_never_dropped_for_a_stream_delta`,
+      `test_saturated_protected_queue_emits_a_resync_marker`,
+      `test_bridge_eviction_protects_scope_and_board_events`,
+      `test_silent_05_paused_pod_step_is_not_nudged`, `test_silent_05_paused_pod_member_is_not_revived`,
+      `test_worktree_rows_store_bus_relative_paths_and_reconcile`,
+      `test_pool_cap_evicts_and_actually_closes_the_lru_tail`, `test_fd_soft_cap_derives_from_rlimit_and_never_starves_the_pool`,
+      `test_fd_soft_cap_follows_the_posix_rlimit_branch`, `test_small_working_set_keeps_default_pooling_behaviour`,
+      `test_close_all_from_another_thread_closes_foreign_handles_and_is_idempotent`,
+      `test_connect_after_shutdown_returns_a_usable_fresh_generation`,
+      `test_concurrent_connects_respect_the_cap_and_never_hand_out_closed_handles`
+- [x] Partition retention, vanished workspace, HEAD divergence on resume/reopen, branch GC, bus-relative
+      paths — *LIFE2-05/07/03/08/09/10*: an unresolvable host `state.db` keeps the partition (age alone is
+      not proof the parent chat is gone) and only prunes its blobs, a vanished `project_root` pauses the
+      scope with one `paused_workspace_missing` event and clears itself when the folder returns, `/swarm
+      resume` and `reopen` rebase clean warm worktrees onto the current `HEAD` (dirty/conflicting lanes are
+      reported and left intact), and merged `refs/heads/swarm/*` branches are GC'd inside the retention
+      window — `test_partition_is_kept_when_the_host_store_is_absent`,
+      `test_life2_07_vanished_project_root_pauses_scope_with_one_event`,
+      `test_life2_07_pause_failure_never_raises_and_never_loops`, `test_life2_07_restored_root_clears_the_marker`,
+      `test_clean_warm_worktree_is_rebased_onto_moved_base`, `test_dirty_worktree_is_reported_and_left_alone`,
+      `test_life2_09_gc_deletes_only_merged_swarm_branches`,
+      `test_life2_09_gc_respects_the_age_window_and_checked_out_branches`,
+      `test_life2_09_retention_pass_gcs_the_recorded_project_root`, `test_life2_09_gc_never_raises_on_a_non_repo`
+- [x] `/swarm-goal` mid-flight course correction; `/swarm reply|approve|reject|fork|retire|nudge|pin|pod`; no
+      Desktop-only strings — *UX-03/05/06*: the steering verbs resolve by `#id`/`@lane` from the terminal,
+      approvals are resolved without the panel, `/swarm-goal` re-aims in place (keeping finished work) and
+      only opens a campaign with `--rounds`/`--campaign`, and the copy has no "open the Desktop panel" dead
+      ends — `test_course_correction_reaims_in_place_and_keeps_finished_work`,
+      `test_course_correction_opens_and_dedupes_a_campaign_only_with_rounds`,
+      `test_swarm_goal_without_a_running_swarm_still_opens_a_campaign`, `test_plain_reply_resolves_the_single_needs_you`,
+      `test_plain_reply_lists_ambiguity_and_routes_approvals`, `test_reply_by_id_answers_and_reply_at_lane_steers`,
+      `test_pod_pause_resume_and_lane_retire_from_the_cli`, `test_approve_and_reject_resolve_tier3_actions`,
+      `test_approve_refuses_a_chat_that_does_not_own_the_swarm`, `test_pin_keeps_the_current_swarm_in_history`,
+      `test_no_desktop_dead_ends_remain_in_command_copy`, `test_help_advertises_the_cli_steering_verbs_within_budget`
+- [x] Plain-English copy, CLI phase lines, rich close digest, root-level notifications, RTL, in-app settings —
+      *UX-01/02/07/08/10*: rounds read as rounds (phases become badges), launch prints progressive phase
+      lines, close prints the rich digest (paths, checks, cost, next), notifications root at the owner,
+      every tab is RTL-clean with code/diff islands pinned `direction:ltr`, and settings are a real
+      component with Save/Reset (no native `<select>`) — `test_rounds_replace_epochs_and_phases_become_badges`,
+      `test_status_shows_a_friendly_round_line`, `test_launch_prints_progressive_phase_lines`,
+      `test_summarize_completion_names_paths_checks_cost_and_hints`, `test_swarm_stop_renders_the_rich_close_summary`,
+      `test_stop_command_still_ends_the_swarm`, the 45 `wave4c` desktop checks and the RTL/notification rows of
+      `browser_verify.mjs`
+- [x] Error boundaries per tab/canvas with reload card; `waiting_reason` explainability banner — *OBS-05,
+      UX-09*: `11b-resilience.js` wraps each tab and canvas in a boundary with a reload card, first-load 503
+      renders an error chip with the real reason plus Retry, and the projection explains an idle room —
+      `test_waiting_reason_is_none_while_active_and_explains_idle_rooms`, the `UI-03`/`UX-10` rows of
+      `browser_verify.mjs`
+- [x] Patch ordering, responsive breakpoints, diff virtualization, flamegraph edges, `scope_metrics_json`,
+      IIFE module closure in `build.mjs` — *OBS-06/07/09*: `/flamegraph` now carries declarative control-flow
+      edges, per-kind counts and synthetic retry spans; `record_scope_metric` keeps per-scope counters
+      (`gate_blocks`, `submit_rejections`, `steers_delivered`, `worktree_conflicts` are wired at the call
+      sites, the rest are derived) and `/state` exposes them as `scope_metrics_json`; the Files tab windows a
+      pathological diff without changing an ordinary one; `build.mjs` bundles 29 ES modules (four new:
+      `00-notify`, `00-rtl`, `11b-resilience`, `13b-settings`) into one IIFE — 
+      `test_flamegraph_edges_and_retry_spans`, `test_scope_metrics_merge_recorded_and_derived_values`,
+      `test_cancelled_turn_flushes_partial_token_estimates`, the `OBS-06` checks in `wave4c.test.mjs`
 
-Evidence: —
+Evidence: `python -m pytest packages/plugin/tests/test_v27_wave4a_backend.py
+test_v27_wave4a_campaigns.py test_v27_wave4a_pool.py test_v27_wave4a_watchdog.py
+test_v27_wave4b_cli_steering.py -q` → `57 passed in 9.5s`, repeated 5× with the same result (the campaign
+round fence was flaky against this host's coarse clock before it was pinned; see below). The same five files
+plus `test_v82_watchdog_antistall.py` → `67 passed`, 5/5 runs. Desktop: `node packages/desktop/build.mjs` →
+29 modules bundled, `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED`,
+`node packages/desktop/tests/wave4c.test.mjs` → `ALL WAVE 4C CHECKS PASSED` (45 checks),
+`node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (5 tabs × 3
+widths, RTL, zero console/page errors). Full suite (`python -m pytest packages/plugin/tests -q --tb=short -rf`
+with the two local `?viewer=` SSE cases deselected and `--basetemp` outside the checkout, Python 3.11.15) →
+`5 failed, 1642 passed, 17 skipped in 607.21s`. The same command on a `c38fd4c` worktree (same host, same
+interpreter, same deselects) → `6 failed, 1584 passed, 17 skipped in 586.05s`; diffing the two failure lists
+gives **zero new failures** and one baseline-only failure
+(`test_v25_policies_facade::test_role_profile_objects_round_trip_through_capability_code`, which fails inside
+any worktree because the project root is path-derived). The five remaining local failures are the
+order-dependent gate/security family (`test_gates_security_v7`, `test_v15_reliability_and_telemetry`,
+`test_v25_git_wrapper_pipeline`, `test_v25_os_shell_paths`, `test_v90_google_craft`); each module passes on
+its own, they fail identically on `c38fd4c`, and CI (which runs them without the local deselects) has never
+failed them.
+
+Integration notes (what "wire" actually meant this wave):
+
+- **Worktree lifecycle API drift.** `_bus/scope_ops.py` had made `worktree_register`/`worktree_mark_cleaned`
+  keyword-only and dropped `worktree_list`, while `_bus/campaigns_audit.py` still carried the older public
+  copies — so `bus.worktree_register(conn, scope, path)` (the documented public call, and what
+  `test_v25_arch08_dead_code` / `test_v25_2_dual_db_lifecycle` use) raised `TypeError`, and the exported
+  surface depended on submodule import order. The three functions now have one owner (`scope_ops`), keep the
+  positional `wt_path`, return the stored row, are marked `PUBLIC_COMPAT_API`, and the duplicates were removed
+  from `campaigns_audit`. `worktree_list` is restored.
+- **SILENT-04 round fence.** `_campaign_round_has_new_work` compared `ended_ts > started_ts + 1e-6`. On this
+  host `time.time()` is coarse enough that 2000 consecutive reads are identical, so a lane submitted right
+  after `epoch_start` tied with the epoch and the round reported `campaign_round_already_advanced` (~1 run in
+  5 when the whole suite ran). A clock-slack epsilon was rejected: it also made the duplicate
+  `subagent_stop` + `hive_submit` call advance a third epoch. The fence now resolves a same-tick tie by step
+  creation order against a `runtime_kv` marker (`campaign_round_last_step`) written when a round is closed,
+  which is exactly the "already consumed" fact the fence needs.
+- **LIFE2-05 changed behaviour on purpose.** The host-store-absent branch used to purge a partition on age
+  alone; it now keeps the partition and prunes only blobs, with `kept_no_host_store` in the report.
+  `test_protection_wins_over_the_age_rule_without_a_host_store` pinned the old (unsafe) rule and was rewritten
+  as `test_partition_is_kept_when_the_host_store_is_absent`.
+- **Local harness landmine (not a code defect, documented not fixed).** `test_v25_ops_recovery.candidate_tree`
+  copies `REPO_ROOT`; when pytest's temp base lands *inside* the checkout (`<repo>/pytest-of-user/...`, which
+  `pytest-of-*/` in `.gitignore` anticipates) `shutil.copytree` descends into its own output and the run
+  becomes recursive. Every full-suite number above was produced with `--basetemp` outside the checkout. Adding
+  `pytest-of-*` to that test's ignore list is the durable fix; it is left as a Wave 5 harness item so this
+  wave's diff stays on behaviour.
+
+Residual deferrals for Wave 4: no CI run covers this commit yet (CI runs the two deselected SSE cases and the
+five local order-dependent failures do not reproduce there); `time_to_first_edit_ms` and `wasted_turn_ratio`
+are exposed/derived but have no write site yet; the browser verification is local Chromium only.
 
 ### Wave 5 — bench expansion, CI parity, release
 
