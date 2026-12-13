@@ -1908,6 +1908,206 @@ def record_scope_git_landing(
 # ── undo ──────────────────────────────────────────────────────────────────────
 
 
+def _shadow_git_module() -> Any:
+    """Load the dependency-free ``_runner/shadow_git`` module without importing ``_runner``."""
+    mod = sys.modules.get("hermes_swarm_shadow_git")
+    if mod is not None:
+        return mod
+    with contextlib.suppress(Exception):
+        import importlib.util
+
+        path = Path(__file__).resolve().parent.parent / "_runner" / "shadow_git.py"
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("hermes_swarm_shadow_git", str(path))
+            if spec is not None and spec.loader is not None:
+                loaded = importlib.util.module_from_spec(spec)
+                sys.modules["hermes_swarm_shadow_git"] = loaded
+                spec.loader.exec_module(loaded)
+                return loaded
+    with contextlib.suppress(Exception):
+        from .._runner import shadow_git as _sg  # type: ignore[import-not-found]
+
+        return _sg
+    return None
+
+
+def _shadow_bus_roots(conn: Any) -> list[str]:
+    """Every directory a shadow repository for this database could live under."""
+    roots: list[str] = []
+    with contextlib.suppress(Exception):
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            path = str(row[2] or "").strip()
+            if path:
+                roots.append(os.path.dirname(os.path.abspath(path)))
+    env_root = str(os.environ.get("HERMES_SWARM_SHADOW_BUS_ROOT") or "").strip()
+    if env_root:
+        roots.append(env_root)
+    db_env = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    if db_env:
+        roots.append(os.path.dirname(os.path.abspath(db_env)))
+    home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if home:
+        roots.append(os.path.join(home, "plugin-data", "swarm-bus"))
+    seen: set[str] = set()
+    out: list[str] = []
+    for root in roots:
+        key = os.path.normcase(os.path.abspath(root))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(os.path.abspath(root))
+    return out
+
+
+def _shadow_repo_for(conn: Any, project_root: str) -> dict[str, Any] | None:
+    """The registered shadow repository for *project_root*, if this scope ever had one."""
+    sg = _shadow_git_module()
+    proj = str(project_root or "").strip()
+    if sg is None or not proj:
+        return None
+    found: dict[str, Any] | None = None
+    with contextlib.suppress(Exception):
+        found = sg.find_shadow_repo(proj, bus_roots=_shadow_bus_roots(conn))
+    return found if isinstance(found, dict) and found.get("git_dir") else None
+
+
+def _git_is_repo_root(project_root: str) -> bool:
+    """True when *project_root* is itself the top of a work tree, not a folder inside one."""
+    proj = str(project_root or "").strip()
+    if not proj or not os.path.isdir(proj):
+        return False
+    if os.path.exists(os.path.join(proj, ".git")):
+        return True
+    top = _git_out(["rev-parse", "--show-toplevel"], proj)
+    return bool(top) and os.path.normcase(os.path.abspath(top)) == os.path.normcase(os.path.abspath(proj))
+
+
+def _undo_shadow_git(
+    conn: Any,
+    scope_id: str,
+    *,
+    project_root: str,
+    keep_paths: list[str] | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any] | None:
+    """Restore a non-git project root through its shadow repository (``/swarm undo`` for folders).
+
+    Returns ``None`` when no shadow repository is registered (so the caller can answer its
+    usual typed refusal). A plain folder has no commits to protect, so the restore is the
+    whole delta against the shadow baseline — including the paths the swarm *added*, which a
+    reset alone leaves behind. ``keep_paths`` are carried over byte-for-byte.
+    """
+    sg = _shadow_git_module()
+    proj = str(project_root or "").strip()
+    found = _shadow_repo_for(conn, proj)
+    if sg is None or found is None:
+        return None
+    git_dir = str(found.get("git_dir") or "")
+    root_id = _scope_root_id(conn, scope_id)
+    baseline = ""
+    head = ""
+    changed: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        baseline = str(sg.baseline_sha(git_dir, proj) or "")
+    with contextlib.suppress(Exception):
+        status = sg.changed_paths(git_dir, proj) or {}
+        head = str(status.get("head") or "")
+        changed = dict(status.get("paths") or {})
+    target = baseline or head
+    result: dict[str, Any] = {
+        "ok": False,
+        "scope_id": scope_id,
+        "project_root": proj,
+        "shadow": True,
+        "git_dir": git_dir,
+        "base_sha": target,
+        "landed_sha": head,
+        "method": "shadow-restore",
+    }
+    if not target:
+        return {
+            **result,
+            "error": "shadow repository has no baseline commit to restore",
+            "error_code": "no_shadow_baseline",
+        }
+    paths = sorted(changed)
+    keep = {_norm_rel(p) for p in (keep_paths or []) if str(p or "").strip()}
+    revert_paths = [p for p in paths if not _kept(p, keep)]
+    kept_paths = [p for p in paths if _kept(p, keep)]
+    result.update({"paths": revert_paths, "kept_paths": kept_paths, "dirty_paths": paths, "forced": bool(force)})
+    if not revert_paths and not kept_paths:
+        return {**result, "ok": True, "noop": True, "note": "the folder matches its shadow baseline"}
+    if dry_run:
+        return {**result, "ok": True, "dry_run": True, "would_restore": revert_paths}
+
+    # Keep means "put these bytes back afterwards": they are read before the reset and
+    # rewritten after it, so a kept path survives the restore unchanged.
+    keep_blobs: dict[str, bytes] = {}
+    for path in kept_paths:
+        fp = Path(proj) / path
+        with contextlib.suppress(OSError):
+            if fp.is_file() and not fp.is_symlink() and fp.stat().st_size <= 4_000_000:
+                keep_blobs[path] = fp.read_bytes()
+    undone = sg.undo(git_dir, proj, sha=target)
+    if not undone.get("ok"):
+        return {
+            **result,
+            "error": f"shadow restore failed: {_redact_secrets(undone.get('error') or 'unknown', 300)}",
+            "error_code": "shadow_undo_failed",
+        }
+    restored_kept: list[str] = []
+    for path, blob in keep_blobs.items():
+        fp = Path(proj) / path
+        with contextlib.suppress(OSError):
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(blob)
+            restored_kept.append(path)
+    removed = [str(p) for p in (undone.get("removed") or [])]
+    head_after = target
+    with contextlib.suppress(Exception):
+        head_after = str((sg.changed_paths(git_dir, proj) or {}).get("head") or target)
+    receipt = {
+        "v": 1,
+        "scope_id": scope_id,
+        "root_swarm_id": root_id,
+        "method": "shadow-restore",
+        "shadow": True,
+        "git_dir": git_dir,
+        "base_sha": target,
+        "landed_sha": head,
+        "head_after": head_after,
+        "restored_paths": revert_paths,
+        "removed_paths": removed,
+        "kept_paths": restored_kept,
+        "forced": bool(force),
+        # A plain folder has no committed state, so there is no way to tell an operator edit
+        # from a swarm edit; the receipt says so instead of pretending the two are separable.
+        "human_edits_detectable": False,
+        "ts": time.time(),
+    }
+    art_id = _record_json_artifact(
+        conn,
+        scope_id,
+        _UNDO_ARTIFACT,
+        receipt,
+        producer="swarm-undo",
+        meta={"method": "shadow-restore", "base_sha": target, "landed_sha": head},
+    )
+    _kv_set(conn, root_id, "last_undo", receipt)
+    _t._driver.signal_board_event()
+    return {
+        **result,
+        "ok": True,
+        "head_after": head_after,
+        "removed": removed,
+        "removed_count": len(removed),
+        "reverted_count": len(revert_paths),
+        "kept_preserved": len(restored_kept),
+        "undo_artifact_id": art_id,
+    }
+
+
 def _undo_backup_ref(conn: Any, scope_id: str) -> str:
     root_id = _scope_root_id(conn, scope_id)
     return f"swarm/{_git_slug(root_id)}/undo-backup"
@@ -1923,19 +2123,25 @@ def _kept(path: str, keep: set[str]) -> bool:
 
 
 def _restore_paths_to_base(project_root: str, entries: list[dict[str, Any]]) -> None:
-    """Move each reverted path back to ``base`` in index+worktree, leaving anything else alone."""
+    """Move each reverted path back to ``base`` in index+worktree, leaving anything else alone.
+
+    Paths from ``git diff --name-status`` are repository-relative, so the restore runs at the
+    work-tree top — a scope rooted in a subdirectory would otherwise look for
+    ``<subdir>/<repo-relative path>`` and silently restore nothing.
+    """
+    repo = _git_out(["rev-parse", "--show-toplevel"], project_root) or project_root
     for entry in entries:
         code = str(entry.get("status") or "")
         for path in entry.get("paths") or []:
             if code == "A":
                 # Added by the swarm: drop it from the index and the working tree.
-                _git(["rm", "-f", "--ignore-unmatch", "--quiet", "--", path], project_root)
-                fp = Path(project_root) / path
+                _git(["rm", "-f", "--ignore-unmatch", "--quiet", "--", path], repo)
+                fp = Path(repo) / path
                 with contextlib.suppress(Exception):
                     if fp.is_file() and not fp.is_symlink():
                         fp.unlink()
             else:
-                _git(["restore", "--source=HEAD", "--staged", "--worktree", "--", path], project_root)
+                _git(["restore", "--source=HEAD", "--staged", "--worktree", "--", path], repo)
 
 
 def undo_scope_git(
@@ -1966,8 +2172,27 @@ def undo_scope_git(
         "landed_sha": landed,
         "integrate_branch": facts["integrate_branch"],
     }
-    if not proj or not _git_is_repo(proj):
+    if not proj:
         return {**result, "error": "project root is not a git repository", "error_code": "not_a_repo"}
+    if not _git_is_repo_root(proj):
+        # Inside a real repository (a scope rooted in one of its subdirectories) the recorded
+        # base..landed range still governs, exactly as before.
+        range_usable = bool(_git_is_repo(proj) and base and landed and _git_rev(proj, base) and _git_rev(proj, landed))
+        if not range_usable:
+            # A plain folder has no commits and no HEAD: route it to its shadow repository so
+            # ``/swarm undo`` restores it exactly instead of answering ``not_a_repo``.
+            shadow = _undo_shadow_git(
+                conn,
+                scope_id,
+                project_root=proj,
+                keep_paths=keep_paths,
+                force=force,
+                dry_run=dry_run,
+            )
+            if shadow is not None:
+                return shadow
+            if not _git_is_repo(proj):
+                return {**result, "error": "project root is not a git repository", "error_code": "not_a_repo"}
     if not (base and landed):
         return {
             **result,
@@ -2122,6 +2347,10 @@ def undo_scopes(
             facts = git_facts(conn, sid)
             if facts.get("base_sha") and facts.get("landed_sha") and facts["base_sha"] != facts["landed_sha"]:
                 candidates.append(sid)
+                continue
+            # A non-git scope has no landing range: its "range" is the shadow baseline.
+            if facts.get("project_root") and not _git_is_repo_root(facts["project_root"]) and _shadow_repo_for(conn, facts["project_root"]):
+                candidates.append(sid)
     results: list[dict[str, Any]] = []
     undone_roots: set[str] = set()
     for sid in candidates:
@@ -2138,6 +2367,43 @@ def undo_scopes(
 
 
 # ── partial harvest ──────────────────────────────────────────────────────────
+
+
+def _owed_lanes(conn: Any, scope_id: str, covered: set[int]) -> list[dict[str, Any]]:
+    """Steps that still owe work but produced no lane branch a harvest could land.
+
+    ``_lane_branches`` can only see lanes that exist (a merge-queue row or a live worktree).
+    A lane that died — blocked, skipped, cancelled, still pending — before it ever produced a
+    branch is invisible there, so the partial-harvest manifest used to omit it entirely and
+    the operator never learned which work was still owed.
+    """
+    verified_status = {"done", "verified", "passed"}
+    owed: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for step in _t._bus.step_list(conn, scope_id) or []:
+            sid = int(step.get("step_id") or 0)
+            if not sid or sid in covered:
+                continue
+            status = str(step.get("status") or "").strip().lower()
+            if status in verified_status:
+                continue
+            role = str(step.get("role_profile") or "").strip().lower()
+            if role in ("coordinator", "lead"):
+                continue
+            owed.append(
+                {
+                    "branch": "",
+                    "lane": str(step.get("name") or step.get("lane_key") or f"step-{sid}"),
+                    "step_id": sid,
+                    "status": status or "unknown",
+                    "queue_state": "no_branch",
+                    "reason": (
+                        f"lane produced no branch (step status is {status or 'unknown'}); "
+                        "its work is still owed and was not landed"
+                    ),
+                }
+            )
+    return owed
 
 
 def _lane_branches(conn: Any, scope_id: str) -> list[dict[str, Any]]:
@@ -2248,6 +2514,10 @@ def harvest_partial(
         unverified.append(item)
 
     head_after = _git_rev(proj, "HEAD")
+    # A lane that died before it produced a branch is not in the queue at all, yet its work is
+    # still owed: name it in the manifest (and in the backlog below) instead of omitting it.
+    covered = {int(lane.get("step_id") or 0) for lane in lanes if int(lane.get("step_id") or 0)}
+    unverified.extend(_owed_lanes(conn, scope_id, covered))
     follow_ups: list[dict[str, Any]] = []
     camp_fn = getattr(_t._bus, "campaign_for_scope", None)
     camp = {}

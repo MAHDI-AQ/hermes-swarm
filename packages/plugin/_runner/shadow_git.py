@@ -59,15 +59,75 @@ def shadow_env() -> dict[str, str]:
     ``GIT_DIR``/``GIT_WORK_TREE``/``GIT_INDEX_FILE`` in the ambient environment would
     silently redirect every command at the *user's* repository; they are stripped, as
     is ``GIT_CONFIG_*`` injection that could point at their config.
+
+    ``GIT_CEILING_DIRECTORIES`` is the one exception: it *bounds* repository discovery
+    instead of redirecting it, so it is preserved. Stripping it let a plain folder that
+    merely sits inside someone's checkout resolve the enclosing repository and be
+    mistaken for a git work tree.
     """
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    ceiling = str(os.environ.get("GIT_CEILING_DIRECTORIES") or "").strip()
+    if ceiling:
+        env["GIT_CEILING_DIRECTORIES"] = ceiling
     env.setdefault("GIT_CONFIG_NOSYSTEM", "1")
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
 
+def _bounded_env(root: str) -> dict[str, str]:
+    """``shadow_env()`` with discovery stopped at *root*'s parent, so git cannot walk up.
+
+    The project root itself is still searched (a ``.git`` there is found); anything above
+    it is not, which is exactly the question ``is_git_work_tree`` has to answer.
+    """
+    env = shadow_env()
+    base = os.path.abspath(root)
+    parent = os.path.dirname(base)
+    inherited = [p for p in str(env.get("GIT_CEILING_DIRECTORIES") or "").split(os.pathsep) if str(p).strip()]
+    seen = {os.path.normcase(os.path.abspath(p)) for p in inherited}
+    if parent and parent != base and os.path.normcase(parent) not in seen:
+        inherited.append(parent)
+    if inherited:
+        env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(inherited)
+    return env
+
+
+def _tracked_under(base: str) -> bool:
+    """True when an enclosing repository already tracks files under *base* (a real subdir)."""
+    top = subprocess.run(
+        [_git_bin(), "-C", base, "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT_S,
+        check=False,
+        env=shadow_env(),
+    )
+    toplevel = str(top.stdout or "").strip()
+    if top.returncode != 0 or not toplevel:
+        return False
+    rel = os.path.relpath(os.path.abspath(base), os.path.abspath(toplevel)).replace("\\", "/")
+    if rel in (".", ""):
+        return True
+    res = subprocess.run(
+        [_git_bin(), "-C", toplevel, "ls-files", "-z", "--", rel.rstrip("/") + "/"],
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT_S,
+        check=False,
+        env=shadow_env(),
+    )
+    return res.returncode == 0 and bool(str(res.stdout or "").strip("\x00").strip())
+
+
 def is_git_work_tree(root: Any) -> bool:
-    """True when *root* is inside a real git work tree (has a ``.git`` entry or resolves one)."""
+    """True when *root* is itself the top of a git work tree, or a tracked subdirectory of one.
+
+    "Sits inside someone's checkout" is not the same thing as "is a git work tree": a plain
+    folder that happens to live under a repository (a scratch directory, an untracked
+    build/export folder) has no HEAD of its own and gets a shadow repository instead. The
+    decision is root-local — a ``.git`` entry here, or the enclosing repository actually
+    tracking files under this path — never a bare "discovery walked up and found something".
+    """
     base = str(root or "").strip()
     if not base or not os.path.isdir(base):
         return False
@@ -75,16 +135,20 @@ def is_git_work_tree(root: Any) -> bool:
         return True
     try:
         res = subprocess.run(
-            [_git_bin(), "-C", base, "rev-parse", "--is-inside-work-tree"],
+            [_git_bin(), "-C", base, "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT_S,
             check=False,
-            env=shadow_env(),
+            env=_bounded_env(base),
         )
+        if res.returncode == 0:
+            toplevel = str(res.stdout or "").strip()
+            if toplevel and os.path.normcase(os.path.abspath(toplevel)) == os.path.normcase(os.path.abspath(base)):
+                return True
+        return _tracked_under(base)
     except Exception:
         return False
-    return res.returncode == 0 and str(res.stdout or "").strip().lower() == "true"
 
 
 def shadow_dir(bus_root: Any, scope_id: str) -> str:
@@ -97,11 +161,19 @@ def shadow_dir(bus_root: Any, scope_id: str) -> str:
     return os.path.join(os.path.abspath(base), SHADOW_DIRNAME, safe)
 
 
-def _git(git_dir: str, work_tree: str, args: Iterable[str], *, timeout_s: float = _GIT_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+def _git(
+    git_dir: str,
+    work_tree: str,
+    args: Iterable[str],
+    *,
+    timeout_s: float = _GIT_TIMEOUT_S,
+    cwd: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     cmd = [_git_bin(), f"--git-dir={git_dir}", f"--work-tree={work_tree}", *args]
     try:
         return subprocess.run(
             cmd,
+            cwd=(str(cwd) if cwd else None),
             capture_output=True,
             text=True,
             timeout=float(timeout_s),
@@ -190,6 +262,10 @@ def ensure_shadow_repo(
             return out
         _git(git_dir, work_tree, ["config", "core.worktree", work_tree])
         _git(git_dir, work_tree, ["config", "core.bare", "false"])
+        # Byte-exact restore: never rewrite line endings on checkout, so an undo puts back the
+        # same bytes the folder had before the swarm touched it.
+        _git(git_dir, work_tree, ["config", "core.autocrlf", "false"])
+        _git(git_dir, work_tree, ["config", "core.safecrlf", "false"])
         _git(git_dir, work_tree, ["config", "user.email", "swarm-shadow@localhost"])
         _git(git_dir, work_tree, ["config", "user.name", "hermes-swarm shadow"])
         _write_excludes(git_dir)
@@ -282,15 +358,86 @@ def diff(git_dir: str, work_tree: str, *, max_chars: int = 60_000) -> dict[str, 
     return {"ok": True, "diff": text, "error": ""}
 
 
-def undo(git_dir: str, work_tree: str, *, sha: str = "") -> dict[str, Any]:
-    """Restore the shadow work tree to *sha* (default: HEAD) — the ``/swarm undo`` primitive."""
+def baseline_sha(git_dir: str, work_tree: str) -> str:
+    """The shadow repository's baseline commit — the state the folder had when the scope opened.
+
+    ``ensure_shadow_repo`` commits it first, so it is the root commit of the shadow history.
+    Later snapshots advance ``HEAD``; an undo has to go back to the baseline, not to whatever
+    was committed last.
+    """
+    res = _git(git_dir, work_tree, ["rev-list", "--max-parents=0", "HEAD"])
+    if res.returncode != 0:
+        return ""
+    lines = [ln.strip() for ln in str(res.stdout or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def _within(target: str, root: str) -> bool:
+    """True when *target* is inside *root* (used before deleting anything)."""
+    try:
+        return os.path.commonpath([os.path.normcase(os.path.abspath(target)), os.path.normcase(os.path.abspath(root))]) == os.path.normcase(os.path.abspath(root))
+    except ValueError:
+        return False
+
+
+def _prune_empty_parents(removed: Iterable[str], root: str) -> None:
+    """Remove directories that only existed because a now-removed path lived there."""
+    root_abs = os.path.abspath(root)
+    for rel in removed:
+        parent = os.path.dirname(os.path.abspath(os.path.join(root_abs, rel)))
+        while parent and _within(parent, root_abs) and os.path.normcase(parent) != os.path.normcase(root_abs):
+            try:
+                os.rmdir(parent)  # only succeeds when empty
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+
+
+def remove_added_paths(git_dir: str, work_tree: str) -> list[str]:
+    """Delete paths the working tree gained since the shadow baseline (project root only).
+
+    ``git reset --hard`` restores tracked content but leaves *untracked* files alone, so an
+    undo that only resets is approximate: everything the swarm created survives. This removes
+    exactly those additions — untracked **and not ignored** (the shadow ``info/exclude`` keeps
+    vendor/build caches out), always inside the work tree — then prunes the directories they
+    left behind, which is what makes the restore byte-exact.
+    """
+    root = os.path.abspath(work_tree)
+    res = _git(git_dir, work_tree, ["ls-files", "--others", "--exclude-standard", "-z"], cwd=root)
+    if res.returncode != 0:
+        return []
+    removed: list[str] = []
+    for rel in [t for t in str(res.stdout or "").split("\x00") if t]:
+        target = os.path.abspath(os.path.join(root, rel))
+        if os.path.normcase(target) == os.path.normcase(root) or not _within(target, root):
+            continue
+        try:
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                os.remove(target)
+        except OSError:
+            continue
+        removed.append(rel.replace("\\", "/"))
+    _prune_empty_parents(removed, root)
+    return removed
+
+
+def undo(git_dir: str, work_tree: str, *, sha: str = "", prune_untracked: bool = True) -> dict[str, Any]:
+    """Restore the shadow work tree to *sha* (default: HEAD) — the ``/swarm undo`` primitive.
+
+    A reset alone is not a restore: tracked content comes back, but files the swarm *added*
+    are untracked in the shadow repository and survive. ``prune_untracked`` closes that — the
+    working tree ends up byte-identical to the target tree, within the project root only.
+    """
     target = str(sha or "").strip() or _head(git_dir, work_tree)
     if not target:
-        return {"ok": False, "sha": "", "error": "no shadow commit to restore"}
+        return {"ok": False, "sha": "", "removed": [], "error": "no shadow commit to restore"}
     res = _git(git_dir, work_tree, ["reset", "--hard", "--quiet", target])
     if res.returncode != 0:
-        return {"ok": False, "sha": target, "error": (res.stderr or "git reset failed").strip()[:200]}
-    return {"ok": True, "sha": target, "error": ""}
+        return {"ok": False, "sha": target, "removed": [], "error": (res.stderr or "git reset failed").strip()[:200]}
+    removed = remove_added_paths(git_dir, work_tree) if prune_untracked else []
+    return {"ok": True, "sha": target, "removed": removed, "error": ""}
 
 
 def probe(

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "v25-production-readiness"]
+    branches: [main, master, "v25-production-readiness", "v26-*"]
   pull_request:
   workflow_dispatch:
 
@@ -75,7 +75,19 @@ jobs:
       - name: Plugin test suite (bus, tools, hooks, board, installer)
         env:
           HERMES_HOME: ${{ runner.temp }}/ci-hermes-home
+          SWARMBENCH_RECORD_DIR: ${{ runner.temp }}/swarmbench-records
         run: python -m pytest packages/plugin/tests -q --tb=short 2>&1 | tee "$RUNNER_TEMP/pytest.txt"
+
+      # SwarmBench writes one finding-shaped record per scenario (docs/SWARMBENCH.md).
+      # The suite above already ran the ten rows; this keeps their evidence as an artifact.
+      - name: SwarmBench records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swarmbench-records-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/swarmbench-records
+          if-no-files-found: warn
+          retention-days: 14
 
       # The host's own validator (`hermes plugins doctor`) runs in the
       # `host-doctor` job, which installs the real CLI. This step proves

@@ -21,7 +21,7 @@ insert/rewire helpers through the ``bus`` facade so a reshape is as atomic as a 
 """
 from __future__ import annotations
 
-import json, os, re, sqlite3, threading
+import contextlib, json, os, re, sqlite3, threading
 from typing import Any
 
 from ._ref import bus_ref as _b
@@ -481,6 +481,9 @@ def ensure_conflict_refinery(
 
     res = _b._run_immediate(conn, _op)
     if not res.get("created"):
+        # Idempotent re-entry is also the moment to release an already-submitted verifier.
+        with contextlib.suppress(Exception):
+            res = {**res, "verifier_ready": promote_chained_verifier(conn, scope_id)}
         return res
     _b._publish_scope_event(
         conn,
@@ -543,6 +546,115 @@ def _conflict_chain_verdict(conn: sqlite3.Connection, scope_id: str) -> tuple[in
     return ref_id, str((independent or ("",))[0] or "").strip().upper(), seeded
 
 
+def _conflict_refinery_row(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
+    """The seeded ``@refinery`` row for this scope's conflict chain, if there is one."""
+    row = conn.execute(
+        "SELECT step_id, status, requires_verdict, work_packet_json FROM steps WHERE scope_id=?"
+        " AND lower(role_profile)='refinery' AND work_packet_json LIKE '%\"resolves_conflict\": true%'"
+        " ORDER BY step_id ASC LIMIT 1",
+        (scope_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _chained_verifier_row(conn: sqlite3.Connection, scope_id: str, ref_id: int) -> dict[str, Any] | None:
+    """The verifier step chained *after* the refinery step (``verify_of_step`` points at it)."""
+    if not ref_id:
+        return None
+    for row in conn.execute(
+        "SELECT step_id, status, depends_on_json, work_packet_json FROM steps WHERE scope_id=?"
+        " AND lower(role_profile)='verifier' ORDER BY step_id ASC",
+        (scope_id,),
+    ).fetchall():
+        packet = _b._parse_meta(row["work_packet_json"]) if not isinstance(row["work_packet_json"], dict) else row["work_packet_json"]
+        if int((packet or {}).get("verify_of_step") or 0) == int(ref_id):
+            return {**dict(row), "packet": packet}
+    return None
+
+
+def _step_submitted(conn: sqlite3.Connection, scope_id: str, step_id: int) -> bool:
+    """True when *step_id* has actually been submitted (a submit delta exists for it).
+
+    ``waiting`` is ambiguous on its own — a ``requires_verdict`` step parks there after a
+    submit, but a step that asked for more information parks there too. The submit artifact is
+    the unambiguous "the work is on the tree" signal.
+    """
+    if not step_id:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM artifacts WHERE scope_id=? AND step_id=? AND type='delta' AND name='submit' LIMIT 1",
+            (scope_id, int(step_id)),
+        ).fetchone()
+    except Exception:
+        return False
+    return row is not None
+
+
+def promote_chained_verifier(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """Make the chained ``@verifier`` claimable as soon as the refinery has submitted.
+
+    The chain used to deadlock: the verifier depended on the refinery step reaching a terminal
+    status, while a ``requires_verdict`` refinery parks on ``waiting`` until a verdict that only
+    that verifier can produce. Nothing could claim the verify lane, so the close gate refused
+    forever. The dependency is released here — idempotently, and only once the refinery's submit
+    is on record — so the chain becomes claimable/verifiable again.
+    """
+    ref = _conflict_refinery_row(conn, scope_id)
+    if ref is None:
+        return {"ok": True, "promoted": False, "reason": "no_conflict_chain"}
+    ref_id = int(ref.get("step_id") or 0)
+    ver = _chained_verifier_row(conn, scope_id, ref_id)
+    if ver is None:
+        return {"ok": True, "promoted": False, "reason": "no_chained_verifier", "refinery_step_id": ref_id}
+    ver_id = int(ver.get("step_id") or 0)
+    if str(ver.get("status") or "") != "pending":
+        return {"ok": True, "promoted": False, "reason": "verifier_not_pending", "refinery_step_id": ref_id,
+                "verifier_step_id": ver_id}
+    try:
+        deps = json.loads(ver.get("depends_on_json") or "[]")
+    except Exception:
+        deps = []
+    if not deps:
+        return {"ok": True, "promoted": False, "reason": "already_ready", "refinery_step_id": ref_id,
+                "verifier_step_id": ver_id}
+    ref_status = str(ref.get("status") or "").strip().lower()
+    if ref_status in ("failed", "cancelled", "blocked"):
+        return {"ok": True, "promoted": False, "reason": "refinery_did_not_land", "refinery_step_id": ref_id,
+                "verifier_step_id": ver_id}
+    if ref_status not in ("done", "skipped") and not _step_submitted(conn, scope_id, ref_id):
+        return {"ok": True, "promoted": False, "reason": "refinery_not_submitted", "refinery_step_id": ref_id,
+                "verifier_step_id": ver_id}
+
+    def _clear() -> int:
+        cur = conn.execute(
+            "UPDATE steps SET depends_on_json='[]' WHERE scope_id=? AND step_id=? AND status='pending'",
+            (scope_id, ver_id),
+        )
+        return int(cur.rowcount or 0)
+
+    changed = _b._run_immediate(conn, _clear)
+    if not changed:
+        return {"ok": True, "promoted": False, "reason": "race_lost", "refinery_step_id": ref_id,
+                "verifier_step_id": ver_id}
+    with contextlib.suppress(Exception):
+        _b._publish_scope_event(
+            conn,
+            "conflict.verifier_ready",
+            root_swarm_id=str((_b.scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            payload={"refinery_step_id": ref_id, "verifier_step_id": ver_id, "lane_key": CONFLICT_VERIFIER_LANE},
+        )
+    return {
+        "ok": True,
+        "promoted": True,
+        "reason": "refinery_submitted",
+        "refinery_step_id": ref_id,
+        "verifier_step_id": ver_id,
+        "previous_depends_on": deps,
+    }
+
+
 def reconcile_conflict_chain(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -558,13 +670,20 @@ def reconcile_conflict_chain(
     """
     if not conflict_queue_rows(conn, scope_id):
         return {"ok": True, "created": False, "reason": "no_conflict"}
+    # A submitted refinery releases its chained verifier first: otherwise the verify lane can
+    # never be claimed (the refinery waits for the verdict the verifier owes it) and the chain
+    # parks until a human forces the close.
+    promoted = promote_chained_verifier(conn, scope_id)
     ref_id, verdict, seeded = _conflict_chain_verdict(conn, scope_id)
     if ref_id and verdict == "PASS":
         settled = settle_conflict_queue_after_verdict(conn, scope_id, verdict, queue_ids=seeded)
-        return {"ok": True, "created": False, "settled": settled, "refinery_step_id": ref_id, "reason": "conflict_settled"}
+        return {"ok": True, "created": False, "settled": settled, "refinery_step_id": ref_id,
+                "reason": "conflict_settled", "verifier_ready": promoted}
     if ref_id and verdict and "FAIL" in verdict:
-        return {"ok": True, "created": False, "failed": True, "refinery_step_id": ref_id, "reason": "verification_failed"}
-    return ensure_conflict_refinery(conn, scope_id, strict=strict, actor_session=actor_session)
+        return {"ok": True, "created": False, "failed": True, "refinery_step_id": ref_id,
+                "reason": "verification_failed", "verifier_ready": promoted}
+    res = ensure_conflict_refinery(conn, scope_id, strict=strict, actor_session=actor_session)
+    return {**res, "verifier_ready": promoted}
 
 
 # ── Bounded headless Primary arbitration (level-3 closure) ───────────────────
