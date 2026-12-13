@@ -122,4 +122,3 @@ def test_scenarios_never_hardcode_a_provider_or_model():
             if needle in source:
                 offenders.append((scenario.number, needle))
     assert not offenders, f"provider/model literals found: {offenders}"
-

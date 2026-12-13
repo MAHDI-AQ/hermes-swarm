@@ -1,24 +1,27 @@
 # Support Matrix
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
-release is the annotated tag **`v25.0.0` at `d13d2d5`** on branch `v25-production-readiness`; the
-earlier verification pass was **2026-12-12** at `66c2e70`, when the release version was frozen at
-`24.0.0`, and the tree then carried the `25.0.0` release lockstep (the runs recorded below were not
-re-executed against that bump at the time). `25.0.0` is **tagged but not published**: GitHub Releases
-for this repository is empty and there is no marketplace listing, so install from the tag
+current source tree is `26.0.0` on branch `v25.1-invisible-plumbing` at `6172e02`; it is
+**implemented and CI-green but not tagged and not published**. The released artifact is still the
+annotated tag **`v25.0.0` at `d13d2d5`** on branch `v25-production-readiness`; GitHub Releases for
+this repository is empty and there is no marketplace listing, so install from the tag
 (`git checkout v25.0.0`) or a checkout.
 
-Evidence for the tag is CI run **48961535052** at `d13d2d5` (green on Windows, macOS, Linux,
+Evidence for the `26.0.0` tree is CI run **49063519352** at `6172e02` (green on Windows, macOS, Linux,
 host-doctor and docs; every job also builds the desktop bundle, runs the SSR surface checks and
-installs into a throwaway `HERMES_HOME` with `--verify`). That run recorded `1093 passed, 19 skipped`
-on Windows, `1088 passed, 24 skipped` on macOS and `1087 passed, 25 skipped` on Linux. The
-local/CI difference is expected platform skips.
+installs into a throwaway `HERMES_HOME` with `--verify`). That run recorded `1330 passed, 21 skipped`
+on Windows, `1325 passed, 26 skipped` on macOS and `1324 passed, 27 skipped` on Linux, and SwarmBench
+is `15/15` green on the same tree.
 
-**Branch head vs older evidence:** `d13d2d5` is the SHA these numbers belong to. The earlier run
-`48940243523` at `66c2e70` was green on the same five jobs (Windows `1055 passed, 13 skipped`; macOS
-`1050 passed, 18 skipped`; Linux `1049 passed, 19 skipped`) and its local Windows pass was `1057
-passed, 11 skipped` (`1068 collected`); runs `48878797674` at `a51475f` and `48882721600` at `25d931e`
-also predate it. Cite the `d13d2d5` numbers as `d13d2d5` numbers.
+Evidence for the `v25.0.0` tag is CI run **48961535052** at `d13d2d5` (green on the same five jobs).
+That run recorded `1093 passed, 19 skipped` on Windows, `1088 passed, 24 skipped` on macOS and
+`1087 passed, 25 skipped` on Linux. The local/CI difference is expected platform skips.
+
+**Branch head vs older evidence:** `6172e02` is the SHA the `26.0.0` numbers belong to and `d13d2d5`
+the SHA the `25.0.0` numbers belong to. The earlier run `48940243523` at `66c2e70` was green on the
+same five jobs (Windows `1055 passed, 13 skipped`; macOS `1050 passed, 18 skipped`; Linux `1049
+passed, 19 skipped`) and its local Windows pass was `1057 passed, 11 skipped` (`1068 collected`); runs
+`48878797674` at `a51475f` and `48882721600` at `25d931e` also predate it. Cite each number with its SHA.
 
 ## Status definitions
 
@@ -42,7 +45,7 @@ also predate it. Cite the `d13d2d5` numbers as `d13d2d5` numbers.
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `25.0.0`, annotated tag `v25.0.0` at `d13d2d5` (the 2026-12-12 verification pass ran against `66c2e70` and installed `24.0.0`; no GitHub Release or marketplace listing) |
+| Hermes Swarm | `26.0.0`, source tree at `6172e02` (CI run 49063519352), **not tagged**; the only tag is `v25.0.0` at `d13d2d5` (no GitHub Release or marketplace listing) |
 
 ## Support tiers
 
@@ -105,7 +108,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 48961535052 at `d13d2d5`: `1088 passed, 24 skipped` on macOS, `1087 passed, 25 skipped` on Linux. |
 | Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks) locally (Node 26.4.0) and in CI (Node 20). |
 | Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `d13d2d5` (run 48961535052). |
-| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v25.0.0`, 23 modules, 23,748 lines, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK`. The pass built `v24.0.0`; the 25.0.0 lockstep bump rebuilt the same 23 modules with only the injected version changed (rerun on `2026-12-12`). |
+| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v26.0.0`, 25 modules, 25,101 lines, 1,076,037 bytes, `node --check OK` (rebuilt for the `26.0.0` lockstep; the `25.0.0` bump rebuilt 23 modules with only the injected version changed). |
 | Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including the capacity/profile strip and windowed member grid. A real Hermes Desktop app mount remains unverified. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
@@ -131,7 +134,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Verified** | `test_v25_install_matrix.py` holds a real open handle and asserts exit 3 (`PARTIAL_LOCKED`) with siblings preserved; part of the suite at `d13d2d5`. |
 | macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `d13d2d5`. |
-| CI matrix (Windows/macOS/Linux) | **Verified** | Run **48961535052** at `d13d2d5` — the tagged release commit: all five jobs green (Windows, macOS, Linux, host-doctor, docs). |
+| CI matrix (Windows/macOS/Linux) | **Verified** | Run **49063519352** at `6172e02` (`26.0.0` tree): all five jobs green. Run **48961535052** at `d13d2d5` (the `v25.0.0` tagged release commit): all five jobs green. |
 
 ## How to reproduce the tested rows
 

@@ -3,6 +3,23 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## [26.0.0] — Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and the SwarmBench suite
+
+**Release date:** 2026-12-13. **Status:** implemented and CI-green at `6172e02`; **not tagged and not
+published** — `v25.0.0` remains the only tag.
+
+Release lockstep for the `v25.1-invisible-plumbing` branch. The version is `26.0.0` in
+`plugin.yaml`, `packages/desktop/.hermes-package.json`, both bundled skill frontmatters, the
+generated `plugin.js` (`PLUGIN_VERSION_FALLBACK`), and every Python manifest-version fallback
+(`_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`, `_board/room_auth.py`). All changes stay
+plugin-only; `hermes-agent` core is untouched and no core patch is required.
+
+- **Elastic auto-sizing (`_bus/profiles.py`, `_tools/scope.py`, `commands.py`, `packages/desktop/`):** an unset or `auto` profile is picked by a deterministic turn-0 blast-radius estimator (`P3` pocket, `P5`/`P7` multi-file, `P9`/`P12` multi-surface); `hive_scope(action='launch', auto_team=True)` fuses open, preflight, plan and turn 1 into one call; `@coordinator` promotes or retrenches mid-run against ready-step fanout, and panel density follows `profile.ui.surface`.
+- **Autonomic failure reshaping (`_bus/steps_dag.py`, `_runner/outer_loop.py`):** attempt 1 failures on `timeout`/`context_length_exceeded`/`loop_entropy` split into file-scoped sub-steps instead of a blind retry; merge conflicts auto-create a seeded `@refinery` step with a chained independent `@verifier` before close; a bounded headless Primary turn answers level-3 questions from prior context, and only genuine ambiguity mints `needs_you`.
+- **Reversibility and partial harvest (`_tools/scope_lifecycle.py`, `commands.py`, `playbooks.py`):** every close emits a `completion_receipt`; `hive_scope(action='undo')` / `/swarm undo` reverts `project_root` to `git_base_sha` while preserving `swarm/<scope>/integrate`; `harvest_partial` lands only verified workstreams; `/swarm export` writes a secret-redacted single-file proof capsule, and verified toolchain facts feed `playbooks.db`.
+- **SwarmBench (`packages/plugin/tests/swarmbench/`, `docs/SWARMBENCH.md`):** ten scripted end-to-end scenarios over a loopback-only deterministic mock model, plus five suite checks — `15/15` green — asserting the four programme metrics per row with no network, API key or real subagent.
+- **Verification:** CI run `49063519352` at `6172e02` green on all five jobs (Windows 1330/21, macOS 1325/26, Linux 1324/27); SwarmBench `15/15`; no open production gaps. The desktop bundle rebuild reports `v26.0.0`, 25 modules, `node --check OK`. The version lockstep itself changes no runtime behaviour.
+
 ## [25.0.0] — Production-readiness gate: plugin-only Primary, facade splits, hardened OS/Git/security surfaces & the 101-question audit
 
 **Release date:** 2026-12-12.

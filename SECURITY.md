@@ -4,11 +4,12 @@
 
 | Version | Status |
 |---|---|
-| Source tree `25.0.0` (unpublished) | Current development version. Security fixes are considered on a best-effort basis; no release artifact exists yet. |
-| `v25-production-readiness` branch | Development only. Not a supported release; do not deploy it as one. |
+| Source tree `26.0.0` (unpublished, not tagged) | Current development version. Security fixes are considered on a best-effort basis; no release artifact exists yet. |
+| `v25.1-invisible-plumbing` branch | Development only. Not a supported release; do not deploy it as one. |
+| `v25.0.0` (annotated tag at `d13d2d5`) | The only tagged release; tagged but not published (no GitHub Release, no marketplace listing). |
 | `< 25.0.0` | Not supported. Upgrade before reporting. |
 
-The source version is `25.0.0`; the v25 gate passes with one signed P1 exception (OS-02). A fix may land on the development
+The source version is `26.0.0`; `v25.0.0` is still the only tag, and its gate passes with one signed P1 exception (OS-02). A fix may land on the development
 branch before it is available in a tagged release; the branch name alone is not a support promise.
 
 ## Reporting a vulnerability
