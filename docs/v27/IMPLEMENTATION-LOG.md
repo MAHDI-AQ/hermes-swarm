@@ -17,7 +17,7 @@ honest value until then. `Status` is one of `not recorded` (no evidence row yet)
 | Wave | Scope | Owner | Files | Tests | CI | Status |
 |---|---|---|---|---|---|---|
 | **1** | Test-suite acceleration and deterministic foundation (`SIMP-09`, `FRIC-08`, `G4`) | `wave-1` | `packages/plugin/tests/conftest.py`, `packages/plugin/tests/_gitkit.py`, `packages/plugin/tests/test_v27_wave1_test_foundation.py`, `packages/plugin/_runner/worktrees_git.py`, 10 test modules migrated to the golden-repo template | `python -m pytest packages/plugin/tests -q --tb=short` → `1343 passed, 21 skipped in 459.00s` (Windows CI) / `1337 passed, 27 skipped` (Linux) / `1338 passed, 26 skipped` (macOS) | run [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) @ `2f502a2` — 5/5 jobs success | done |
-| **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b` | `packages/plugin/_bus/verification.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `pytest .../test_v27_wave2b_ground_truth.py` → `51 passed`; full suite `pytest packages/plugin/tests -q` → `1407 passed, 17 skipped, 2 deselected in 502.35s` (serial) and `1407 passed, 17 skipped in 165.15s` (`-n 4`) | pending — not yet run for this commit | in progress |
+| **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b` | `packages/plugin/_bus/verification.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `pytest .../test_v27_wave2b_ground_truth.py` → `51 passed`; full suite `pytest packages/plugin/tests -q` → `1407 passed, 17 skipped, 2 deselected in 502.35s` (serial) and `1407 passed, 17 skipped in 165.15s` (`-n 4`) | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux) | in progress |
 | **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) | unassigned | — | — | — | not recorded |
 | **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | unassigned | — | — | — | not recorded |
 | **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release | unassigned | — | — | — | not recorded |
@@ -110,8 +110,11 @@ both files together → `62 passed in 15.17s`. Full suite
 17 skipped in 165.15s` (local Windows, Python 3.12.13; `1407 + 17 + 2 = 1426` = the `2f502a2` baseline
 `1364` + these `62` new tests). The two deselected cases are the local-only `?viewer=` SSE hangs — they are
 executed by CI at `2f502a2` (no deselect there) and are not part of this wave, but they do hang on this
-Windows host and are named here instead of being dropped silently. CI: **pending** — no run exists for this
-commit yet.
+Windows host and are named here instead of being dropped silently. CI: run
+[49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) at `4bdf1fe`,
+5/5 jobs success — `windows-latest`: `1405 passed, 21 skipped in 375.52s`; `macos-latest`: `1400 passed,
+26 skipped in 250.23s`; `ubuntu-latest`: `1399 passed, 27 skipped in 147.46s` (1426 collected on Windows,
+the same total as the local run); `host doctor` and `docs consistency` green.
 
 ### Wave 3 — agent experience
 
