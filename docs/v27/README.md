@@ -1,26 +1,30 @@
 # v27 — engine perfection
 
-> **Status: in progress.** Wave 1 is recorded as `done` — CI run
+> **Status: release candidate.** All five waves are recorded in
+> [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) with the command that produced each claim. Wave 1 is
+> `done` — CI run
 > [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) at `2f502a2`,
 > 5/5 jobs green. Wave 2 is `done` in three segments: **2A** (`VER-01`, `VER-02`, `VER-06`, `CTX-09`),
 > **2B** (`VER-03`, `PROJ-08`, `MOD-10`) and **2C** (`CTX-08`, `TOPO-05`, `VER-05`, `VER-07`–`VER-10`,
 > `PROJ-06`, `SILENT-03` — blind review, strict quorum/veto, profile verification modes, structured
 > retries, the `needs_info` loop, executable `DomainPack` oracles and headless visual QA). CI run
 > [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) is green (5/5
-> jobs) and covers 2A/2B; the 2C commit is verified by the full local suite and has no CI run of its own
-> yet. Wave 3 is `done` in segments **3.1–3.4** (wake inbox, cold-chat diet, tool universality, topologies,
+> jobs) for 2A/2B; the 2C commit is verified by the full local suite and has no CI run of its own.
+> Wave 3 is `done` in segments **3.1–3.4** (wake inbox, cold-chat diet, tool universality, topologies,
 > project shapes, workflows, packet/model resilience); CI run
-> [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440) is green (5/5 jobs)
-> for 3.1–3.3 and the 3.4 commit is verified locally. Wave 4 is **done locally** and not yet covered by CI:
-> the full suite on this host (Python 3.11.15, the two local `?viewer=` SSE cases deselected) reports
-> `5 failed, 1642 passed, 17 skipped`, and the same command on a `c38fd4c` worktree reports `6 failed,
-> 1584 passed, 17 skipped` — **zero new failures**, the five remaining ones are a pre-existing
-> order-dependent gate/security family that passes per-module and is green in CI. Wave 5 is **in
-> progress**: **5A** is recorded — receipts and records are now redacted at serialisation (a local
-> home/temp root becomes `<home>`/`<tmp>`, the user name `<user>`, evidence tails untouched), all
-> fifteen records and the tagged-run receipt were regenerated under the pre-release tag line
-> `v27.0.0-wave5`, and no `v27.0.0` tag exists. The rest of Wave 5 (CI gate parity, the release-document
-> sweep, the annotated tag) is not recorded yet.
+> [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440) is green (5/5
+> jobs) for 3.1–3.3 and 3.4 is verified locally. Wave 4 is **done locally** with no CI run of its own:
+> the full suite reported `5 failed, 1642 passed, 17 skipped` against `6 failed, 1584 passed, 17
+> skipped` on a `c38fd4c` worktree — **zero new failures**, and the five are a pre-existing
+> order-dependent gate/security family that passes per-module and is green in CI. Wave 5 is `done`:
+> **5A** makes receipts and records reproducible (local roots become `<home>`/`<tmp>`, the user name
+> `<user>`, evidence tails untouched) and regenerates all fifteen records plus the tagged-run receipt
+> under the pre-release tag line `v27.0.0-wave5`; **5B** is this release prep — namespace and
+> headless-browser CI gates, the release-document sweep and the `27.0.0` lockstep. CI run
+> [49172018320](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49172018320) at `07026e2`
+> is green 5/5 on the tree this prep starts from.
+> **No `v27.0.0` tag exists**: the annotated tag is the one release step not taken, and nothing in this
+> directory claims a tagged release.
 > Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the annotated `v26.0.0` tag
 > (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not
 > recorded there with its command and output, it did not happen.
@@ -75,11 +79,12 @@ IDs; the wave text and `file:line` detail are in the [source plan](../consultati
 | **4** | Lifecycle integrity, silent-bug elimination, CLI parity, Cockpit perfection | `SILENT-01`–`SILENT-09` (incl. `SILENT-06` time travel), `LIFE2-02/03/05/07/08/09/10`, `UX-01`–`UX-10`, `OBS-02`–`OBS-10`, `SIMP-03`, `SIMP-07` | No silent config/fork/lock bug remains, campaigns advance rounds autonomously, every Desktop action is reachable from CLI/SSH (`reply`, `approve`, `reject`, `fork`, `retire`, `/swarm-goal`), Arabic RTL and Settings are wired, and Cockpit tabs are error-bounded |
 | **5** | `SwarmBench` expansion, CI gate parity, clean `v27.0.0` release | bench rows 11–15 covering Waves 1–4 behaviour; `.github/workflows/ci.yml`; release docs | Five new end-to-end scenarios (rows 11–15) are green, tagged-run receipts are archived under `docs/v27/receipts/`, CI runs the browser and namespace checks, and every document agrees with the tagged commit before the annotated `v27.0.0` tag |
 
-Recorded so far: Wave 1 `done` (CI `49091393606`); Wave 2 `done` — 2A/2B/2C landed, local suite green, CI
-`49100718766` green for 2A/2B, 2C awaiting its own run. Wave 5 `in progress`: **5A** (receipt privacy and
-reproducibility) is recorded there with its commands and outputs; 5B (CI gate parity, release documents,
-annotated `v27.0.0` tag) is not. Rows, evidence and the named caveats:
-[`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
+Recorded: Wave 1 `done` (CI `49091393606`); Wave 2 `done` — 2A/2B/2C landed, CI `49100718766` green
+for 2A/2B, 2C local-only; Wave 3 `done` (CI `49137394440` for 3.1–3.3, 3.4 local-only); Wave 4 `done
+locally` (no CI run of its own, zero new failures against `c38fd4c`); Wave 5 `done` — **5A** receipt
+privacy and reproducibility, **5B** CI gate parity, the release-document sweep and the `27.0.0`
+lockstep, with the annotated `v27.0.0` tag left for the release step. Rows, evidence and the named
+caveats: [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 
 ## Read order
 

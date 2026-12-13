@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "v25-production-readiness", "v26-*"]
+    branches: [main, master, "v25-production-readiness", "v26-*", "v27-*"]
   pull_request:
   workflow_dispatch:
 
@@ -50,6 +50,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      # Tool names are the only contract between this plugin and a co-installed
+      # swarm bridge: ours must stay `hive_*` and the two lists must not intersect.
+      # The script exits 2 when a manifest is missing and 1 on a collision, so a
+      # broken gate fails here instead of passing quietly.
+      - name: Tool namespace gate
+        run: python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
 
       - name: Build the desktop bundle
         run: node packages/desktop/build.mjs
@@ -220,6 +227,61 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # The bundle is only proven by mounting it. `browser_verify.mjs` loads the real
+  # packages/desktop/plugin.js into headless Chromium with React 19, react-query
+  # and the host's composer container, then asserts zero horizontal overflow at
+  # 340/480/760/1200px, live absorb motion, graph phase progression and lane
+  # streaming with no console/page errors. It resolves Playwright and esbuild from
+  # packages/desktop/tests/node_modules first, so that dev-only package (the
+  # repo's own pinned test dependencies) is the supported install path — no
+  # third-party service, no app internals, and the shipped plugin.js still has
+  # zero npm dependencies. One OS is enough here: the SSR surface contract is the
+  # cross-platform gate and Chromium's layout engine is the thing under test.
+  desktop-browser:
+    name: desktop browser · ubuntu-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build the desktop bundle
+        run: node packages/desktop/build.mjs
+
+      - name: Install desktop test dependencies (Playwright path)
+        working-directory: packages/desktop/tests
+        run: npm install --no-audit --no-fund --no-package-lock
+
+      - name: Install headless Chromium
+        working-directory: packages/desktop/tests
+        run: npx playwright install --with-deps chromium
+
+      - name: Headless Chromium verification
+        env:
+          HERMES_DESKTOP_NODE_MODULES: ${{ github.workspace }}/packages/desktop/tests/node_modules
+          HERMES_HOME: ${{ runner.temp }}/browser-hermes-home
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser-shots"
+          node packages/desktop/tests/browser_verify.mjs --screenshots "$RUNNER_TEMP/browser-shots"
+
+      - name: Upload browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-browser-shots
+          path: ${{ runner.temp }}/browser-shots
+          if-no-files-found: warn
+          retention-days: 14
+
   # The host's own plugin validator on a stock runner. The previous workflow
   # called `hermes plugins doctor` only when the binary happened to exist, which
   # never happened on GitHub-hosted runners, so host registration was never
@@ -330,14 +392,39 @@ jobs:
 
       - name: Write doctor receipt
         if: always()
+        env:
+          # The launcher needs its home to resolve its own env; without this the
+          # receipt step ran `hermes --version` against the default home and
+          # recorded `CLI missing` even though the bootstrap had installed it.
+          HERMES_HOME: ${{ runner.temp }}/host-home
         run: |
+          HERMES_BIN="$(command -v hermes || true)"
+          if [ -z "$HERMES_BIN" ] && [ -x "$HERMES_HOME/src/.hermes/bin/hermes" ]; then
+            HERMES_BIN="$HERMES_HOME/src/.hermes/bin/hermes"
+          fi
+          if [ -z "$HERMES_BIN" ] && [ -x "$HOME/.local/bin/hermes" ]; then
+            HERMES_BIN="$HOME/.local/bin/hermes"
+          fi
+          # Keep stderr: the launcher reports its own repair hint there.
+          HERMES_VERSION="CLI missing"
+          if [ -n "$HERMES_BIN" ]; then
+            HERMES_VERSION="$("$HERMES_BIN" --version 2>&1 | head -1)"
+            [ -n "$HERMES_VERSION" ] || HERMES_VERSION="version unreadable"
+          fi
           {
             echo "commit=$(git rev-parse HEAD)"
             echo "ref=${{ github.ref }}"
-            echo "hermes=$(hermes --version 2>/dev/null || echo 'CLI missing')"
+            echo "hermes_bin=${HERMES_BIN:-unresolved}"
+            echo "hermes=$HERMES_VERSION"
             echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('packages/plugin/plugin.yaml', encoding='utf-8'))['version'])")"
           } > "$RUNNER_TEMP/doctor-receipt.txt"
           cat "$RUNNER_TEMP/doctor-receipt.txt"
+          # A receipt that cannot name the CLI is not evidence; fail loudly after
+          # writing it rather than archiving `CLI missing` as if it were a result.
+          if [ "$HERMES_VERSION" = "CLI missing" ] || [ "$HERMES_VERSION" = "version unreadable" ]; then
+            echo "::error::The doctor receipt could not record a real hermes version (bin=${HERMES_BIN:-unresolved}); fix the PATH/HERMES_HOME resolution instead of archiving this receipt."
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()

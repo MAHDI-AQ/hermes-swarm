@@ -2,10 +2,12 @@
 
 The only place where v27 work is recorded. A row is filled from a command that ran in this tree, or it
 stays empty. Wave 1 is recorded from its CI run. Wave 2 is recorded from its three landed segments
-(**2A**, **2B**, **2C**), a green local suite and the CI run that covers 2A/2B; the 2C segment is
-local-only until a CI run covers its commit, and that gap is named in the row instead of hidden. Wave 3 is
-recorded the same way, from its three landed segments (**3.1**, **3.2**, **3.3**); **3.4** and the
-`hive_spawn` toolset-inheritance report are still open and are marked as pending rather than assumed.
+(**2A**, **2B**, **2C**) and the CI run that covers 2A/2B; 2C is local-only and the row says so. Wave 3
+is recorded the same way from **3.1**–**3.4** (3.4 local-only). Wave 4 is recorded from its own local
+runs and has no CI run of its own — the gaps are named in the rows, not hidden. Wave 5 is recorded in
+**5A** (receipt privacy and reproducibility) and **5B** (CI gate parity, the release-document sweep and
+the `27.0.0` version lockstep). The annotated `v27.0.0` tag is **not** cut; it is the one step this log
+does not and must not claim.
 
 Plan, wave definitions and invariants: [`README.md`](README.md) ·
 [`docs/consultation/v27.md`](../consultation/v27.md) · [`docs/ROADMAP.md`](../ROADMAP.md).
@@ -21,8 +23,8 @@ honest value until then. `Status` is one of `not recorded` (no evidence row yet)
 | **1** | Test-suite acceleration and deterministic foundation (`SIMP-09`, `FRIC-08`, `G4`) | `wave-1` | `packages/plugin/tests/conftest.py`, `packages/plugin/tests/_gitkit.py`, `packages/plugin/tests/test_v27_wave1_test_foundation.py`, `packages/plugin/_runner/worktrees_git.py`, 10 test modules migrated to the golden-repo template | `python -m pytest packages/plugin/tests -q --tb=short` → `1343 passed, 21 skipped in 459.00s` (Windows CI) / `1337 passed, 27 skipped` (Linux) / `1338 passed, 26 skipped` (macOS) | run [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) @ `2f502a2` — 5/5 jobs success | done |
 | **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b`, `wave-2c`, `wave-2c-2` | `packages/plugin/_bus/verification.py`, `_bus/profiles.py`, `_bus/reviews.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `_tools/messaging.py`, `_oracles/builtins.py`, `_oracles/visual.py` (new), `_policies/config.py`, `domain_packs.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py`, `tests/test_v27_wave2c_blinding_quorum.py` (new), `tests/test_v27_wave2c_domain_visual_oracles.py` (new), `tests/swarmbench/scenarios/s04_non_git_knowledge.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `...test_v27_wave2b_ground_truth.py` → `51 passed`; `...test_v27_wave2c_blinding_quorum.py` → `14 passed`; `...test_v27_wave2c_domain_visual_oracles.py` → `22 passed`; the five `test_v27_*` files together → `111 passed in 30.82s`; `pytest packages/plugin/tests/swarmbench` → `15 passed in 55.07s`; full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1443 passed, 17 skipped, 2 deselected in 540.95s` | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success, covers **2A/2B** (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux); **2C is local only** — no CI run covers the 2C commit yet | done |
 | **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) — landed segments **3.1** (`CTX-05`, `CTX-03`), **3.2** (`CTX-01`, `CTX-10`, `FRIC-01`), **3.3** (`TOOL-01`–`TOOL-04`, `TOOL-07`, `TOOL-09`, `TOOL-10`), **3.4A** (`TOPO-02/03`, `TOOL-05/06`, `CTX-04/06/07`, `MOD-02/04/06/09`, `FRIC-02/08/09`, `MOD-05` classifier, `hive_spawn` toolset report) and **3.4B** (`TOPO-06/07/08/10`, `PROJ-02/07/09/10`) | `wave-3.1`, `wave-3.2`, `wave-3.3`, `wave-3.4a`, `wave-3.4b` | `packages/plugin/schemas.py`, `packages/plugin/__init__.py`, `packages/plugin/_hooks/pre_llm.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_policies/profiles.py`, `_policies/capability.py`, `_guard/storage_paths.py`, `_runner/wake_steer.py`, `_runner/cancel_steer.py`, `_runner/proc_tree.py`, `_runner/host_adapter.py` (new), `tests/test_v27_wave31_ax.py` (new), `tests/test_v27_wave32_cold_chat_diet.py` (new), `tests/test_v27_wave3_tool_universality.py` (new), `tests/test_v27_wave34a_resilience.py` (new), `tests/test_v27_wave34_topologies.py` (new), `_bus/scope_ops.py`, `_bus/steps.py`, `_bus/steps_dag.py`, `_bus/playbooks.py`, `_guard/paths.py`, `_runner/hermes_bridge.py`, `_runner/outer_loop.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_tools/common.py`, `_tools/scope.py`, `_tools/spawn.py`, `_tools/tasks.py`, `_watchdog/discovery.py`, `_watchdog/sweep.py`, `tests/test_v12_flagship_ade.py`, `tests/test_v24_wave0_nondeferred_primary.py`, `tests/test_v25_arch_fixes.py`, `tests/test_v25_plugin_only_core.py`, `tests/test_v25_policies_facade.py`, `tests/test_v80_hardening.py`, `tests/conftest.py` | `pytest .../test_v27_wave31_ax.py` → `6 passed`; `...test_v27_wave32_cold_chat_diet.py` → `7 passed`; `...test_v27_wave3_tool_universality.py` → `62 passed`; the three together → `75 passed in 9.28s`; per-file sweep of all 111 modules → 110 exit `0`, 1 is the pre-existing `test_api06_events_*` SSE hang (its other 11 tests pass); full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1520 passed, 15 skipped, 2 deselected in 562.97s`; **3.4** adds `pytest .../test_v27_wave34a_resilience.py` → `37 passed`, `...test_v27_wave34_topologies.py` → `33 passed`, `...test_v27_wave32_cold_chat_diet.py` → `7 passed` (schema discoverability + budget), and the full suite after 3.4 `pytest packages/plugin/tests -q` (two local SSE cases deselected, this host, Python 3.14.9 / pytest 9.2.0) → `26 failed, 1560 passed, 17 skipped, 2 deselected, 2 errors in 523.51s`, with the failure set diffed against a `17166c6` worktree run (`28 failed, 1488 passed, 17 skipped, 2 deselected, 2 errors in 564.89s`): **zero new failures**, and every one of the 26 also fails at `17166c6` (`1560 = 1488 + 70 new tests + 2 baseline-worktree artifacts`) | run [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440) @ `049236d` — **5/5 jobs success** (Windows `1586 passed, 21 skipped`, macOS `1579/28`, Linux `1578/29`, plus docs consistency and host doctor); the `17166c6` run [49123968871](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49123968871) was 5/5 at `1516/21`, `1511/26`, `1510/27`, so 3.4 adds 70 tests and keeps every job green — the 26 local failures are Python 3.14.9/pytest 9.2.0 environment artifacts that do not reproduce on CI | in progress (3.1–3.4 landed and green on CI; `FRIC-03/04/05/07` and the `MOD-05` live caller remain) |
-| **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | unassigned | — | — | — | not recorded |
-| **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release — recorded segment **5A** (receipt privacy and reproducibility) | `wave-5a` | `packages/plugin/tests/swarmbench/redact.py` (new), `packages/plugin/tests/swarmbench/record.py`, `runner.py`, `test_receipt_redaction.py` (new), `test_swarmbench.py`, `docs/SWARMBENCH.md`, `docs/v27/receipts/*` (15 records + receipt regenerated, superseded receipt deleted), `docs/v27/README.md` | `python -m pytest packages/plugin/tests/swarmbench -q` → `46 passed, 1 warning in 78.10s`; `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v27/receipts --tag v27.0.0-wave5` → 15/15 `PASS`, `production_gaps_open 0`, receipt `swarmbench-v27.0.0-wave5-07026e2.json`; hygiene scan of the 16 archived files (299,709 B) → `0` host paths, `0` username, `0` credential-shaped tokens | — (no CI run covers this commit yet) | in progress |
+| **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | `wave-4a`, `wave-4b`, `wave-4c` | Per-item paths are named in the Wave 4 section; the new desktop modules are `00-notify.js`, `00-rtl.js`, `11b-resilience.js`, `13b-settings.js`, and the tests are `tests/test_v27_wave4a_backend.py`, `test_v27_wave4a_campaigns.py`, `test_v27_wave4a_pool.py`, `test_v27_wave4a_watchdog.py`, `test_v27_wave4b_cli_steering.py`, `packages/desktop/tests/wave4c.test.mjs` | `pytest .../test_v27_wave4a_backend.py test_v27_wave4a_campaigns.py test_v27_wave4a_pool.py test_v27_wave4a_watchdog.py test_v27_wave4b_cli_steering.py -q` → `57 passed in 9.5s` (5/5 repeats); full suite locally → `5 failed, 1642 passed, 17 skipped`, against `6 failed, 1584 passed, 17 skipped` on a `c38fd4c` worktree = **zero new failures** | local only — no CI run covers `5762499`; the next run is 49172018320 @ `07026e2` on top of it | done (local only) |
+| **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release — segments **5A** (receipt privacy and reproducibility) and **5B** (CI gates, release documents, `27.0.0` lockstep) | `wave-5a`, `wave-5b` | `packages/plugin/tests/swarmbench/redact.py` (new), `record.py`, `runner.py`, `test_receipt_redaction.py` (new), `test_swarmbench.py`, `.github/workflows/ci.yml`, `packages/plugin/plugin.yaml`, `_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`, `_board/room_auth.py`, both `skills/*/SKILL.md`, `packages/desktop/.hermes-package.json`, `packages/desktop/plugin.js`, `CHANGELOG.md`, `README.md`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.gitignore`, `docs/ROADMAP.md`, `docs/SUPPORT-MATRIX.md`, `docs/ARCHITECTURE.md`, `docs/SWARMBENCH.md`, `docs/v27/README.md`, `docs/v27/receipts/*` | see the 5A and 5B sections: `pytest packages/plugin/tests/swarmbench -q` → `46 passed`; the run receipt → 15/15 `PASS`, `production_gaps_open 0`; 5B → bundle `v27.0.0` from 29 modules, SSR `ALL CHECKS PASSED`, headless Chromium `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), namespace gate `OK disjoint — 9 + 7 tools, 0 collisions`, `install.py --dry-run`/install/`--verify` exit `0` (`version=27.0.0, files=165`), docs consistency `OK` | run 49172018320 @ `07026e2` is green 5/5 and is the base of this prep; the prep commit has no run of its own yet | done (tag not cut) |
 
 ## How a row is filled
 
@@ -550,9 +552,11 @@ rows 11–15 scenarios themselves landed at `07026e2` and are unchanged by 5A.
 - [x] Bench rows 11–15 implemented and green
 - [x] Tagged-run receipts archived under `docs/v27/receipts/` — regenerated in 5A so no committed record
       carries a host path; the archived receipt names the tag line `v27.0.0-wave5`, which is **not** a git tag
-- [ ] CI runs `browser_verify.mjs` and `check_tool_namespaces.py`; `host-doctor` resolves the real `hermes` version
-- [ ] Tracked scratch `notes.md` removed; `CHANGELOG.md`, `ARCHITECTURE.md`, `SUPPORT-MATRIX.md`, `ROADMAP.md` updated before the tag
-- [ ] Annotated `v27.0.0` tag cut; version lockstep holds across `plugin.yaml`, `__init__.py`, `bus.py`, both `SKILL.md` files and `.hermes-package.json`
+- [x] CI runs `browser_verify.mjs` and `check_tool_namespaces.py`; `host-doctor` resolves the real `hermes` version (5B)
+- [x] Tracked scratch `notes.md` removed; `CHANGELOG.md`, `ARCHITECTURE.md`, `SUPPORT-MATRIX.md`, `ROADMAP.md` updated before the tag (5B)
+- [x] Version lockstep holds across `plugin.yaml`, `__init__.py`, `bus.py`, both `SKILL.md` files, `.hermes-package.json` and the regenerated `plugin.js` (5B)
+- [ ] Annotated `v27.0.0` tag cut — **not done by design**: the tag is cut on the reviewed prep commit, and no
+      `v27.0.0` receipt exists yet
 
 #### Wave 5A — receipt privacy and reproducibility (`done`)
 
@@ -640,3 +644,90 @@ was deleted, not edited, in the same change.
   `.gitignore` line is the durable fix and is outside this change's file scope.
 - No CI run covers this commit yet; every number above is this host, Python 3.14.9 (`.venv-check`),
   pytest 9.2.0.
+
+#### Wave 5B — CI gate parity, release documents and the `27.0.0` lockstep (`done`; tag not cut)
+
+**Version lockstep `26.0.0` → `27.0.0`.** `packages/plugin/plugin.yaml` is the source of truth and the other copies
+follow it: both bundled `skills/*/SKILL.md` frontmatters, `packages/desktop/.hermes-package.json`, the four Python
+manifest fallbacks (`_policies/config.py::MANIFEST_VERSION_FALLBACK`, `_bus/pool.py` ×2, `_hooks/state.py` ×2,
+`_board/room_auth.py`), and the regenerated `plugin.js` (`PLUGIN_VERSION_FALLBACK`). Nothing else about the runtime
+moved: `__init__.py` and `bus.py` read the manifest version through the one parser, so they carry no literal.
+`SCHEMA_VERSION` stays `9`, `LINEAGE_SCHEMA_VERSION` stays `2`, Board API stays `"v": 3`, and the public surface is
+unchanged at 9 tools / 18 hooks / 6 commands / 2 skills.
+
+**CI gate parity (`.github/workflows/ci.yml`).**
+
+- `v27-*` joins the push triggers (`v26-*` is kept), so this branch runs CI on every push rather than only on PRs.
+- New `Tool namespace gate` step in the Windows/macOS/Linux matrix:
+  `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml`. A colliding tool name exits `1`, a
+  missing manifest exits `2`, so the gate fails instead of passing quietly, and it now runs on all three OSes.
+- New `desktop-browser` job (ubuntu-latest): builds the bundle, installs the repository's **own** dev-only test
+  package (`packages/desktop/tests/package.json`: Playwright, esbuild, React 19, `@tanstack/react-query` — the
+  supported path that already existed, so no third-party service and no app internals are involved), runs
+  `npx playwright install --with-deps chromium`, then gates on
+  `node packages/desktop/tests/browser_verify.mjs --screenshots …` and uploads the screenshots. The shipped
+  `plugin.js` still has zero npm dependencies; only the harness resolves these modules.
+- `host-doctor` receipt: the step had no `HERMES_HOME`, so `hermes --version` resolved the launcher against the
+  default home and the artifact recorded `CLI missing` on a host where the CLI had installed fine. It now sets
+  `HERMES_HOME`, resolves the binary explicitly (`command -v hermes` → `$HERMES_HOME/src/.hermes/bin/hermes` →
+  `$HOME/.local/bin/hermes`), keeps stderr (the launcher prints its repair hint there), records `hermes_bin=` plus
+  `hermes=`, and exits `1` when the version cannot be read rather than archiving `CLI missing` as a result.
+
+**Release documents.** `CHANGELOG.md` gains a `27.0.0` entry (all five waves, the lockstep, SwarmBench `15/15`, the
+receipts) with `25.1`/`25.2`/`26.0.0` history untouched; `docs/ROADMAP.md` v27 row moves to *release candidate*;
+`docs/SUPPORT-MATRIX.md` carries the rc as the current tree with the new run's counts and the new CI rows;
+`docs/ARCHITECTURE.md` states the current manifest version and marks its §2 inventory as the frozen `cf2d47e`
+measurement; `docs/SWARMBENCH.md` records the release status of the fifteen rows; `README.md`, `SECURITY.md`,
+`PRIVACY.md`, `CONTRIBUTING.md`, `AGENTS.md` and `.github/PULL_REQUEST_TEMPLATE.md` stop claiming `26.0.0` as the
+source version. No test count is quoted in `README.md` or `CONTRIBUTING.md` (the CI `docs` job fails if one is).
+
+**Scratch hygiene.** `notes.md` was removed in `2e697a4` and is absent from `git ls-files`; `git ls-files` also
+shows no `*.log`/`*.txt` run debris and no `pytest-of-*` or `swarmbench-run-*` path. `.gitignore` gains
+`swarmbench-run-*/` — the durable half of the caveat 5A left open, because a manual `runner.py` run in a sandboxed
+checkout roots its scratch tree at `tempfile.gettempdir()`, which resolves back into the repository.
+
+**Evidence** (this host — Windows 11, CPython 3.14.9, pytest 9.2.0, Node 26.4.0):
+
+```
+$ node packages/desktop/build.mjs
+Built packages/desktop/plugin.js v27.0.0 from 29 modules (26568 lines, 1165781 bytes, ... node --check OK)
+$ node packages/desktop/tests/surface.test.mjs
+ALL CHECKS PASSED
+$ node packages/desktop/tests/browser_verify.mjs
+ALL BROWSER VERIFICATION CHECKS PASSED        (123 checks, 5 tabs x 3 widths, RTL, zero console/page errors)
+$ python3 scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
+OK disjoint — 9 + 7 tools, 0 collisions        (exit 0)
+$ python3 scripts/install.py --hermes-home <throwaway> --dry-run / (install) / --verify
+exit 0 / exit 0 / verify: OK (version=27.0.0, files=165, skills=['swarm', 'swarm-cooperation'])
+$ <the docs job's own python block over README/SUPPORT-MATRIX/CONTRIBUTING>
+canonical version: 27.0.0 (desktop: 27.0.0)
+docs consistency: OK
+$ python3 -m pytest packages/plugin/tests --collect-only -q
+1696 tests collected
+$ python3 -m pytest packages/plugin/tests -q --tb=no --basetemp <outside the checkout>
+1 failed, 1678 passed, 17 skipped in 553.08s
+```
+
+The single local failure is `test_v11_ade.py::test_v11_zombie_nudger_persisted_mute_progress_epoch_and_runtime_silence`,
+which reads `threading.Timer._is_stopped` — an attribute CPython 3.14 removed, inside an `assert … or True` line the
+test never needed. It passed on the CPython 3.11.15 interpreter CI uses (`2 passed in 1.22s` for it and the README
+oracle together), so it is an interpreter-API artefact of this host, not a v27 regression; the test itself is
+untouched. `test_v25_ux_commands.py::test_readme_status_claims_point_at_the_live_ledger` failed on the first run of
+this prep because the rewritten README had dropped the words *not published*; the README was corrected and that
+test now passes on both interpreters.
+
+`1696` is this host's collection (CPython 3.14.9, Windows); CI on 3.11 collects `1674`, which is the number recorded
+in `docs/SUPPORT-MATRIX.md`. CI run 49172018320 at `07026e2` is the green 5/5 base this prep sits on.
+
+**Residual caveats.**
+
+- The annotated `v27.0.0` tag is not cut, and no `v27.0.0` receipt exists. Cutting the tag and writing that receipt
+  (which lands beside `swarmbench-v27.0.0-wave5-07026e2.json`, per `docs/v27/receipts/README.md`) is the release
+  step that follows this commit.
+- `desktop-browser` runs on ubuntu-latest only. The SSR surface contract is the cross-platform gate (three OSes) and
+  Chromium's layout engine is what the browser harness tests, so one OS covers the check without tripling the
+  Chromium download on every run.
+- The prep commit has no CI run of its own yet; the gates it adds are exercised locally above and will run on push
+  (`v27-*`), which is also the first time `desktop-browser` and the namespace step execute on GitHub runners.
+- The Wave 4 row remains local-only; run 49172018320 at `07026e2` is the first CI coverage of a tree containing Wave
+  4, but the commit that *landed* Wave 4 (`5762499`) has no run of its own.
