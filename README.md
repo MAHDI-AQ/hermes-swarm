@@ -25,7 +25,8 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > diet), 3.3 (tool/harness universality) and 3.4 (topologies, project shapes, workflows, packet/model
 > resilience, including the `hive_spawn` toolset-inheritance report). What 3.4 still defers is named in the log:
 > the `FRIC-03/04/05/07` friction fixes and the live caller that would let the `MOD-05` overflow classifier
-> reshape a step mid-turn.
+> reshape a step mid-turn. That segment is green on CI (run
+> [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440), 5/5 jobs).
 > [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) is the authoritative status for that
 > branch: every landed claim names the command that produced it, and nothing is checked off on intent. The
 > released version above stays `26.0.0` until a v27 tag is cut.
