@@ -60,9 +60,13 @@ buys.
    `store_schema.py`. Every existing database upgrades in place with zero data loss and no rewrite of
    historical rows. Board API stays `"v": 3`; new keys are additive, and absent keys must not break an
    older cockpit build.
-6. **Module size ceiling.** No Python module above 1,100 lines. New logic goes into focused submodules
-   (`_oracles/`, `_bus/archive.py`, `_guard/virtual_paths.py`, `_runner/shadow_git.py`), and any facade
-   that would cross the ceiling is split first.
+6. **Cohesive domain ownership.** Modules are organized by the domain they own; length is an outcome,
+   never a target. **The `1,100`-line module ceiling is retracted in v27**
+   ([`docs/ROADMAP.md`](../ROADMAP.md) standing constraints): no wave may split a working module to hit a
+   line count, and no audit or review may flag file length. Split only along a real seam (a distinct
+   domain, a bounded dependency), and extract a shared helper only when duplicate copies of the same rule
+   have diverged and cause behavioral difference. The module paths named below mark the domain each new
+   file owns — they are not a size budget.
 7. **Fail safe.** Tool handlers return `{"ok": false, "error": …}` instead of raising; hooks never raise
    and are no-ops without a swarm. Every new background path has a bounded timeout and a typed failure.
 8. **Virtualization never widens a clamp.** Auto-mapping rewrites a path **into** the caller's sandbox;
@@ -513,8 +517,9 @@ Halt the wave, open an issue, and do not merge when any of these is true.
   tool can reach.
 - **Migration risk:** an in-place upgrade drops a row, rewrites history, or cannot be applied twice
   idempotently; or a `v8` database fails to open.
-- **Ceiling breach:** a Python module exceeds 1,100 lines, or a split would require changing public
-  symbols without shims.
+- **Artificial split:** a module is carved up to hit a line count, or a split changes public symbols
+  without shims. Module length is not a stop condition — the `1,100`-line ceiling was retracted in v27
+  ([`docs/ROADMAP.md`](../ROADMAP.md)).
 - **Clamp widening:** any path rewrite that admits a path outside `allowed_paths`, or any escape
   detection that fires on a human edit.
 - **False human interrupts:** metric 2 moves above `0%` in any SwarmBench run.

@@ -21,6 +21,7 @@ import time
 import pytest
 
 from _kit import load
+from _gitkit import (FILES_SRC, git as _git, init_repo as _init_repo_kit)
 
 bus = load("bus")
 loop_driver = load("loop_driver")
@@ -55,24 +56,9 @@ def _repo(path: pathlib.Path) -> str:
     return ""
 
 
-def _git(cwd: pathlib.Path | str, *args: str) -> subprocess.CompletedProcess[str]:
-    cmd = ["git"]
-    if os.name == "nt":
-        cmd.extend(["-c", "core.longpaths=true"])
-    cmd.extend(["-C", str(cwd), *args])
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
-
-
 def _init_git_repo(path: pathlib.Path) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    assert _git(path, "init").returncode == 0
-    assert _git(path, "config", "user.email", "test@example.com").returncode == 0
-    assert _git(path, "config", "user.name", "Test User").returncode == 0
-    (path / "src").mkdir(exist_ok=True)
-    (path / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    assert _git(path, "add", ".").returncode == 0
-    assert _git(path, "commit", "-m", "init").returncode == 0
-    return _git(path, "rev-parse", "HEAD").stdout.strip()
+    """One-commit repo copied from the process-wide golden template (zero git subprocesses)."""
+    return _init_repo_kit(path, files=FILES_SRC, gitignore=None)
 
 
 def _open_scope(conn, scope: str, repo: pathlib.Path, *, base_sha: str = "") -> None:

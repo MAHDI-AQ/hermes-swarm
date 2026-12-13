@@ -17,13 +17,12 @@ No LLM calls; the lane fixture is a real throwaway repo and a real native worktr
 from __future__ import annotations
 
 import base64
-import os
 import pathlib
-import subprocess
 
 import pytest
 
 from _kit import load
+from _gitkit import (FILES_SRC, GITIGNORE_DIST, git as _git, init_repo as _init_repo_kit)
 
 bus = load("bus")
 loop_driver = load("loop_driver")
@@ -36,24 +35,9 @@ def _b64(script: str) -> str:
     return base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
 
-def _git(cwd: pathlib.Path | str, *args: str) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-C", str(cwd), *args]
-    if os.name == "nt":
-        cmd[1:1] = ["-c", "core.longpaths=true"]
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
-
-
 def _init_repo(path: pathlib.Path) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    assert _git(path, "init").returncode == 0
-    assert _git(path, "config", "user.email", "test@example.com").returncode == 0
-    assert _git(path, "config", "user.name", "Test User").returncode == 0
-    (path / "src").mkdir(exist_ok=True)
-    (path / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (path / ".gitignore").write_text("dist/\n__pycache__/\n.pytest_cache/\n", encoding="utf-8")
-    assert _git(path, "add", ".").returncode == 0
-    assert _git(path, "commit", "-m", "init").returncode == 0
-    return _git(path, "rev-parse", "HEAD").stdout.strip()
+    """One-commit repo copied from the process-wide golden template (zero git subprocesses)."""
+    return _init_repo_kit(path, files=FILES_SRC, gitignore=GITIGNORE_DIST)
 
 
 @pytest.fixture()
