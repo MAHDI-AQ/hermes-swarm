@@ -828,6 +828,30 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             coord_row = _t._latest_scope_coordinator(conn, scope_id)
             to_coord = str(coord_row["child_session"]) if coord_row is not None else (str(scope_row.get("owner_session") or "") or None)
             target_label = str(target_step.get("lane_key") or target_step.get("name") or _t._caller_name(conn, scope_id, session_id))
+            judge_label = _t._caller_name(conn, scope_id, session_id)
+            question = str(summary or "").strip()
+            # VER-09: a needs_info verdict is a QUESTION, not a dead end. Record it as an
+            # artifact, walk it straight to the builder of the step under review, and the
+            # builder's next submit hands the answer back to this judge automatically.
+            builder_sess = str(target_step.get("child_session") or "").strip()
+            builder_label = str(target_step.get("lane_key") or target_step.get("name") or "").strip().lstrip("@")
+            needs_info: dict[str, Any] = {}
+            ni_fn = getattr(_t._bus, "needs_info_open", None)
+            if callable(ni_fn) and int(target_step_id or 0) > 0:
+                try:
+                    needs_info = ni_fn(
+                        conn,
+                        scope_id,
+                        int(target_step_id),
+                        canon_caller or judge,
+                        question,
+                        attempt=int(target_attempt or 1),
+                        builder_session=builder_sess,
+                        builder_label=builder_label,
+                        judge_label=judge_label,
+                    )
+                except Exception as exc:
+                    _t.logger.debug("NEEDS_INFO artifact failed (%s): %s", scope_id, exc)
             ni_audience = "coordinator" if scope_row.get("parent_scope_id") or coord_row is not None else "primary"
             ni_body = f"Needs more info (@{target_label}): {summary}"[:2000]
             msg_id, bseq = 0, 0
@@ -856,24 +880,45 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     conn,
                     scope_id,
                     sender_session=canon_caller or judge,
-                    sender_name=_t._caller_name(conn, scope_id, session_id),
+                    sender_name=judge_label,
                     kind="need_decision",
                     body=ni_body,
                     to_session=to_coord,
                     audience=ni_audience,
                 )
                 msg_id, bseq = _t._driver._unpack_msg_ref(msg_ref)
-            _wake_coordinator_on_leaf_submit(
-                conn,
-                scope_id,
-                scope_row,
-                canon_caller,
-                caller_role,
-                _t._caller_name(conn, scope_id, session_id),
-                step_id,
-                f"Needs more info (@{target_label}): {summary}",
-                ctx,
-            )
+            if not int(needs_info.get("message_id") or 0):
+                needs_info["message_id"] = msg_id
+            # Wake the builder directly (a coordinator notice alone leaves the question
+            # sitting on the board while the judge waits).
+            woke_builder = False
+            wake_sess = str(needs_info.get("builder_session") or builder_sess or "").strip()
+            if wake_sess and wake_sess not in {canon_caller, session_id, judge}:
+                root_id = str(scope_row.get("root_swarm_id") or scope_id)
+                notice = (
+                    f"@{judge_label} needs info before verifying step #{int(target_step_id)}: {question[:1500]}\n"
+                    "Answer it (hive_post) and re-submit your work — verification resumes with the same judge."
+                )
+                alloc_ticket = getattr(_t._driver, "allocate_wake_ticket", None)
+                wake_ticket = 0
+                if callable(alloc_ticket):
+                    with contextlib.suppress(Exception):
+                        wake_ticket = int(alloc_ticket())
+                try:
+                    wake_res = _t._driver.notify_owner_or_wake(
+                        conn,
+                        root_id,
+                        scope_id,
+                        wake_sess,
+                        notice,
+                        ctx=ctx,
+                        ticket=wake_ticket,
+                        step_id=int(target_step_id),
+                        by_session=canon_caller or judge,
+                    )
+                    woke_builder = bool((wake_res or {}).get("ok"))
+                except Exception as exc:
+                    _t.logger.debug("NEEDS_INFO builder wake failed (%s): %s", scope_id, exc)
             _t._driver.signal_board_event()
             return _t._ok(
                 scope_id=scope_id,
@@ -882,13 +927,29 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 verdict="NEEDS_INFO",
                 message_id=msg_id,
                 board_seq=bseq,
-                **({"attachments": stored_atts} if stored_atts else {}),
-                next="End your turn now to wait for the answer.",
+                needs_info={
+                    "artifact_id": int(needs_info.get("artifact_id") or 0),
+                    "question": question[:2000],
+                    "builder_session": str(needs_info.get("builder_session") or builder_sess or ""),
+                    "builder_label": builder_label,
+                    "builder_woken": woke_builder,
+                    "returns_to": str(needs_info.get("judge_session") or canon_caller or judge),
+                },
+                **( {"attachments": stored_atts} if stored_atts else {}),
+                next=(
+                    "Your question was recorded and the target builder was woken. End your turn; "
+                    "you will be woken with the answer and the resubmitted tree."
+                ),
             )
+
 
         vr_kwargs: dict[str, Any] = {}
         if _t._BUS_CAPS.has(_t._bus.verdict_record, "standalone"):
             vr_kwargs["standalone"] = standalone
+        # VER-08: hand the judge's structured failure to the bus so the recorded artifact (and
+        # the retry wake the outer loop builds from it) leads with numbered checks + falsifier.
+        if verdict_val == "FAIL" and verdict_data and _t._BUS_CAPS.has(_t._bus.verdict_record, "verdict_data"):
+            vr_kwargs["verdict_data"] = verdict_data
         all_targets = explicit_targets if explicit_targets else [target_step_id]
         vres: dict[str, Any] | Any = None
         sup_fn = getattr(_t._bus, "step_supersede_lane_failures", None)
@@ -1033,6 +1094,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                             ),
                         )
 
+        # VER-09: the judge has now voted on this step, so any needs_info loop for it is
+        # finished (the question was answered, or the judge moved on without one).
+        if int(target_step_id or 0) > 0:
+            ni_close_fn = getattr(_t._bus, "needs_info_close", None)
+            if callable(ni_close_fn):
+                with contextlib.suppress(Exception):
+                    ni_close_fn(conn, scope_id, int(target_step_id), verdict=verdict_val)
         # Mark judge step itself done directly without writing a delta artifact
         # (never mark the target builder's step done if judge has no own step row)
         if not judge_without_own_step and (standalone or step_id != target_step_id):
@@ -1382,6 +1450,59 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 )
 
     _t._driver.signal_board_event()
+    # VER-09: if this builder is resubmitting work a judge asked a question about, hand the
+    # answer straight back to that judge and wake it — the loop closes here, not on the board.
+    needs_info_reply: dict[str, Any] = {}
+    if status_norm == "done" and not is_judge_role:
+        pend_fn = getattr(_t._bus, "needs_info_pending", None)
+        ans_fn = getattr(_t._bus, "needs_info_answer", None)
+        if callable(pend_fn) and callable(ans_fn):
+            with contextlib.suppress(Exception):
+                pending = pend_fn(conn, scope_id, step_id)
+                if pending:
+                    ni_ans = ans_fn(
+                        conn,
+                        scope_id,
+                        step_id,
+                        answer=summary,
+                        answerer_session=canon_caller or session_id,
+                        answerer_label=_t._caller_name(conn, scope_id, session_id),
+                    )
+                    if isinstance(ni_ans, dict) and ni_ans.get("answered"):
+                        judge_sess = str(ni_ans.get("judge_session") or "").strip()
+                        ni_woke_judge = False
+                        if judge_sess:
+                            root_id = str(scope_row.get("root_swarm_id") or scope_id)
+                            alloc_ticket = getattr(_t._driver, "allocate_wake_ticket", None)
+                            wake_ticket = 0
+                            if callable(alloc_ticket):
+                                with contextlib.suppress(Exception):
+                                    wake_ticket = int(alloc_ticket())
+                            try:
+                                wake_res = _t._driver.notify_owner_or_wake(
+                                    conn,
+                                    root_id,
+                                    scope_id,
+                                    judge_sess,
+                                    f"@{_t._caller_name(conn, scope_id, session_id)} answered your needs_info "
+                                    f"for step #{step_id}: {summary[:1500]}\n"
+                                    "Re-inspect the resubmitted tree and submit your verdict.",
+                                    ctx=ctx,
+                                    ticket=wake_ticket,
+                                    step_id=int(step_id),
+                                    by_session=canon_caller or session_id,
+                                )
+                                ni_woke_judge = bool((wake_res or {}).get("ok"))
+                            except Exception as exc:
+                                _t.logger.debug("needs_info judge wake failed (%s): %s", scope_id, exc)
+                        needs_info_reply = {
+                            "answered": True,
+                            "artifact_id": int(ni_ans.get("artifact_id") or 0),
+                            "judge_session": judge_sess,
+                            "judge_step_id": int(ni_ans.get("judge_step_id") or 0),
+                            "judge_woken": ni_woke_judge,
+                            "question": str(ni_ans.get("question") or "")[:800],
+                        }
     _wake_coordinator_on_leaf_submit(
         conn,
         scope_id,
@@ -1410,6 +1531,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         **({"attachments": stored_atts} if stored_atts else {}),
         **({"handback_files": handback_files} if handback_files else {}),
         **({"merge_queue": merge_q_res} if merge_q_res else {}),
+        **({"needs_info": needs_info_reply} if needs_info_reply else {}),
         **({"conflict": True, "conflict_files": list(merge_q_res.get("conflict_files") or [])} if (merge_q_res and merge_q_res.get("conflict")) else {}),
         next="End your turn now to wait for review or follow-up updates.",
     )

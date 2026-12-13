@@ -291,6 +291,22 @@ def _mail(
     }
 
 
+#: Verification modes whose contract is "two distinct, independent judges agree".
+DUAL_JUDGE_MODES = frozenset({"dual_high_risk", "per_step_dual", "cross_review", "cross_division"})
+
+#: Verification modes whose second judge must come from another reporting line.
+CROSS_JUDGE_MODES = frozenset({"cross_review", "cross_division", "per_step_cross_lead"})
+
+#: Single-judge modes (explicit so a bare mode token is never mistaken for a preset name).
+_SINGLE_MODES = frozenset({"single", "per_step_lead_review", "per_step_cross_lead", "lead", "none"})
+
+
+def is_dual_judge_mode(mode: Any) -> bool:
+    """True when *mode* demands a second independent judge before a step is verified."""
+    token = str(mode or "").strip().lower()
+    return bool(token) and (token in DUAL_JUDGE_MODES or token.startswith(("dual", "cross")))
+
+
 def _verification(
     verifiers: int,
     *,
@@ -299,6 +315,7 @@ def _verification(
     dual_high_risk: bool = False,
     cross_review: str = "none",
 ) -> dict[str, Any]:
+    need = 2 if (is_dual_judge_mode(mode) or dual_high_risk) else 1
     return {
         "verifiers": int(verifiers),
         "mode": mode,
@@ -306,6 +323,53 @@ def _verification(
         "dual_high_risk": bool(dual_high_risk),
         "cross_review": cross_review,
         "independent": True,
+        "self_approval": "forbidden",
+        # VER-07: the number of DISTINCT independent judge PASSes a mutating/high-risk
+        # step needs before a close may call it verified. ``single`` and the lead-review
+        # modes stay at 1; every ``dual_*``/``cross_*`` mode is 2.
+        "required_judges": need,
+        "cross_division": bool(cross_review == "cross_division"),
+    }
+
+
+def verification_contract(value: Any = None) -> dict[str, Any]:
+    """Normalised verification dials for a preset, a spec/``loop_spec`` dict, or a mode token.
+
+    Accepts a :class:`ProfilePreset`, any dict carrying ``verification``/``mode``, a preset
+    name (``"P8"``, ``"studio"``) or a bare mode string (``"dual_high_risk"``). Unknown input
+    degrades to the default profile's dials — the contract is never a reason to raise inside
+    a close gate.
+    """
+    dials: dict[str, Any] = {}
+    if isinstance(value, ProfilePreset):
+        dials = dict(value.verification or {})
+    elif isinstance(value, dict):
+        inner = value.get("verification")
+        dials = dict(inner if isinstance(inner, dict) else value or {})
+    else:
+        token = str(value or "").strip()
+        preset = PROFILES.get(normalise_profile(token)) if token else None
+        if preset is not None:
+            dials = dict(preset.verification or {})
+        elif token and (is_dual_judge_mode(token) or token.lower() in _SINGLE_MODES):
+            # A bare verification-mode token ("dual_high_risk", "single", …), not a preset name.
+            dials = {"mode": token.lower()}
+    if not dials:
+        dials = dict(PROFILES[DEFAULT_PROFILE].verification or {})
+    mode = str(dials.get("mode") or "single").strip().lower()
+    dual = is_dual_judge_mode(mode) or bool(dials.get("dual_high_risk"))
+    try:
+        required = int(dials.get("required_judges") or (2 if dual else 1))
+    except (TypeError, ValueError):
+        required = 2 if dual else 1
+    return {
+        "mode": mode,
+        "dual": dual,
+        "cross": mode in CROSS_JUDGE_MODES,
+        "per_step": bool(dials.get("per_step")),
+        "required_judges": max(1, min(8, required)),
+        "verifiers": max(1, int(dials.get("verifiers") or required or 1)),
+        "cross_review": str(dials.get("cross_review") or "none"),
         "self_approval": "forbidden",
     }
 
@@ -1397,7 +1461,9 @@ def elastic_resize(
 
 __all__ = [
     "AUTO_PROFILE",
+    "CROSS_JUDGE_MODES",
     "DEFAULT_PROFILE",
+    "DUAL_JUDGE_MODES",
     "PROFILES",
     "PROFILE_NAMES",
     "PROFILE_SEATS",
@@ -1411,6 +1477,7 @@ __all__ = [
     "estimate_profile",
     "index_repo",
     "is_auto_profile",
+    "is_dual_judge_mode",
     "is_valid_profile",
     "list_profiles",
     "normalise_profile",
@@ -1423,4 +1490,5 @@ __all__ = [
     "seat_kind_for_role",
     "validate_profile_config",
     "validate_seats",
+    "verification_contract",
 ]

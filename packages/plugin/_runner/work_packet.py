@@ -751,6 +751,44 @@ def bounded_unified_diff(
     return kept, meta
 
 
+def _strip_commit_prose(text: str, *, keep: int = 8) -> list[str]:
+    """Commit subjects only — a judge sees WHAT was committed, never the persuasive body.
+
+    A commit body is free-form prose written by the maker ("this works because …", "the
+    reviewer should note …"), i.e. exactly the commentary a blinded review has to exclude.
+    Only the first line (the subject) of each commit survives, capped and de-fanged.
+    """
+    subjects: list[str] = []
+    for raw in str(text or "").splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        low = line.lower()
+        if any(marker in low for marker in _MAKER_PROSE_MARKERS) or low.startswith(("rationale:", "why:", "note to reviewer")):
+            continue
+        subjects.append(line[:160])
+        if len(subjects) >= max(1, int(keep or 8)):
+            break
+    return subjects
+
+
+def _judge_commit_header(root: str, base: str, cand: str) -> list[str]:
+    """``Commits under review`` lines (subject only) for the base..candidate range."""
+    if not root or not base or not cand or base == cand:
+        return []
+    raw = _git_out(root, ["log", "--no-color", "--format=%s%n%b%n<<>>", f"{base}..{cand}"], timeout=_GIT_CAPTURE_TIMEOUT_S)
+    if not raw:
+        return []
+    subjects: list[str] = []
+    for chunk in raw.split("<<>>"):
+        for line in _strip_commit_prose(chunk):
+            subjects.append(line)
+            break
+        if len(subjects) >= 8:
+            break
+    return subjects
+
+
 def _judge_review_lines(
     conn: Any,
     scope_id: str,
@@ -798,6 +836,16 @@ def _judge_review_lines(
             "its twin inside this tree."
         )
     if base and cand and base != cand:
+        # CTX-08: subjects only. A commit body is maker prose; the judge gets the contract,
+        # the acceptance checks and the code, never the author's argument about them.
+        commit_subjects = _judge_commit_header(
+            str(tree.get("project_root") or project_root), base, cand
+        )
+        if commit_subjects:
+            lines.append(
+                "Commits under review (subjects only; bodies withheld):\n"
+                + "\n".join(f"- {s}" for s in commit_subjects)
+            )
         diff_text, meta = bounded_unified_diff(
             str(tree.get("project_root") or project_root),
             base,
@@ -864,15 +912,97 @@ def _lane_scratch_dir(
     return os.path.join(_hermes_home_root(), "cache", "scratch", sc_slug, ln_slug).replace("\\", "/")
 
 
-def _compact_packet_facts(conn: Any, scope_id: str, *, limit: int = 12) -> list[str]:
-    """Return up to `limit` newest distinct active hive_memory facts as compact strings."""
+#: Memory keys/namespaces that are the maker's own reasoning, not a shared contract.
+_RATIONALE_FACT_RE = re.compile(
+    r"(rationale|reasoning|justification|why_|_why|tradeoff|trade_off|approach|"
+    r"design_note|self_review|self_praise|changelog_blurb|claims?)",
+    re.IGNORECASE,
+)
+
+#: Prose a blinded judge must never be nudged by (maker/builder self-assessment).
+_MAKER_PROSE_MARKERS = (
+    "maker summary:",
+    "builder claims:",
+    "author rationale:",
+    "why it works:",
+    "this is correct because",
+    "the reviewer will see",
+    "no need to check",
+    "already verified by",
+)
+
+
+def _blinded_builder_scope(conn: Any, scope_id: str, step_dict: dict, packet: dict) -> dict[str, Any]:
+    """Resolve WHO produced the work under blinded review, so their voice can be withheld.
+
+    A breaker/critic/security judge is pointed at a target step (``verify_of_step`` /
+    ``target_step_id``) or a lane (``verify_of_lane``). Everything that step's author wrote
+    about its own work — rationale memory, `info` commentary, commit-message prose — is
+    maker commentary, not evidence. Returns the alias set plus a label for the packet note.
+    """
+    out: dict[str, Any] = {"sessions": set(), "handles": set(), "step_id": 0, "label": ""}
+    target_id = 0
+    with contextlib.suppress(Exception):
+        target_id = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
+    lane = str(packet.get("verify_of_lane") or packet.get("target") or "").strip().lstrip("@").lower()
+    target: dict | None = None
+    with contextlib.suppress(Exception):
+        if target_id > 0:
+            target = _step_fetch(conn, scope_id, target_id)
+        elif lane:
+            row = conn.execute(
+                "SELECT * FROM steps WHERE scope_id = ? AND (lower(lane_key) = ? OR lower(name) = ?)"
+                " ORDER BY step_id DESC LIMIT 1",
+                (scope_id, lane, lane),
+            ).fetchone()
+            target = dict(row) if row is not None else None
+    if not target:
+        return out
+    out["step_id"] = int(target.get("step_id") or 0)
+    out["label"] = str(target.get("lane_key") or target.get("name") or "").strip().lstrip("@")
+    sess = str(target.get("child_session") or "").strip()
+    if sess:
+        out["sessions"].add(sess)
+    with contextlib.suppress(Exception):
+        m = _bus.member_row(conn, scope_id, sess) if sess else None
+        if m:
+            for key in ("child_session", "tip_session_id", "subagent_id"):
+                val = str(m.get(key) or "").strip()
+                if val:
+                    out["sessions"].add(val)
+            if m.get("role_name"):
+                out["handles"].add(str(m["role_name"]).strip().lstrip("@").lower())
+    if out["label"]:
+        out["handles"].add(out["label"].lower())
+    return out
+
+
+def _compact_packet_facts(
+    conn: Any,
+    scope_id: str,
+    *,
+    limit: int = 12,
+    exclude_sessions: set[str] | None = None,
+    exclude_handles: set[str] | None = None,
+    exclude_rationale: bool = False,
+    stats: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return up to `limit` newest distinct active hive_memory facts as compact strings.
+
+    CTX-08: with ``exclude_rationale`` the maker's own *reasoning/decision* memory is withheld
+    (their contract/command/schema/env facts still reach a blinded judge, because those are
+    shared facts about the workspace, not persuasion).
+    """
     if conn is None or not scope_id:
         return []
     out: list[str] = []
     seen_keys: set[tuple[str, str]] = set()
+    ex_sessions = {str(s).strip() for s in (exclude_sessions or set()) if str(s).strip()}
+    ex_handles = {str(h).strip().lstrip("@").lower() for h in (exclude_handles or set()) if str(h).strip()}
+    hidden = 0
     try:
         rows = conn.execute(
-            "SELECT namespace, key, value_json FROM facts "
+            "SELECT namespace, key, value_json, kind, author_session, author_name FROM facts "
             "WHERE scope_id = ? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT ?",
             (scope_id, max(limit * 3, 24)),
         ).fetchall()
@@ -883,6 +1013,16 @@ def _compact_packet_facts(conn: Any, scope_id: str, *, limit: int = 12) -> list[
         k = str(r["key"] or "").strip()
         if not k:
             continue
+        if exclude_rationale:
+            author_sess = str(r["author_session"] or "").strip()
+            author_name = str(r["author_name"] or "").strip().lstrip("@").lower()
+            by_maker = bool(
+                (author_sess and author_sess in ex_sessions) or (author_name and author_name in ex_handles)
+            )
+            kind = str(r["kind"] or "").strip().lower()
+            if by_maker and (kind == "decision" or _RATIONALE_FACT_RE.search(f"{ns} {k}")):
+                hidden += 1
+                continue
         dedup_k = (ns.lower(), k.lower())
         if dedup_k in seen_keys:
             continue
@@ -906,6 +1046,8 @@ def _compact_packet_facts(conn: Any, scope_id: str, *, limit: int = 12) -> list[
         out.append(f"- [{ns}] {k}: {val_txt}" if val_txt else f"- [{ns}] {k}")
         if len(out) >= limit:
             break
+    if isinstance(stats, dict):
+        stats["hidden_facts"] = hidden
     return out
 
 
@@ -1068,6 +1210,29 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     out_of_scope = _sanitized_repo_text(str(packet.get("out_of_scope") or "").strip(), project_root_pkt)
     acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
     failure_delta = "" if is_blinded else str(packet.get("failure_delta") or packet.get("last_failure") or "").strip()
+    # CTX-08: resolve the maker whose voice must be withheld from a blinded judge, and the
+    # structured retry brief (VER-08) that leads a coder wake with what actually failed.
+    blinded_scope: dict[str, Any] = {"sessions": set(), "handles": set(), "step_id": 0, "label": ""}
+    if is_blinded:
+        with contextlib.suppress(Exception):
+            blinded_scope = _blinded_builder_scope(conn, scope_id, step_dict, packet)
+    fact_stats: dict[str, Any] = {}
+    retry_brief = ""
+    if not is_blinded:
+        fmt_fn = getattr(_bus, "format_retry_directives", None)
+        if callable(fmt_fn):
+            with contextlib.suppress(Exception):
+                retry_brief = str(
+                    fmt_fn(
+                        failed_checks=packet.get("failed_checks") or (packet.get("verdict_data") or {}).get("failed_checks"),
+                        falsifier=str(packet.get("falsifier") or (packet.get("verdict_data") or {}).get("falsifier") or ""),
+                        summary="",
+                        feedback=failure_delta,
+                    )
+                    or ""
+                ).strip()
+                if retry_brief:
+                    retry_brief = f"{retry_brief}\n\nEarlier feedback: {failure_delta}"
 
     if is_blinded and objective:
         # Strip persuasive maker commentary so blinded breakers verify purely from spec, diff, and checks
@@ -1078,7 +1243,6 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                 break
             objective_lines.append(ln)
         objective = "\n".join(objective_lines).strip()
-
     # Context pointers from prior explorers in this scope (latest 10, chronological ASC), skipped for blinded review
     context_ptrs: list[str] = []
     if not is_blinded:
@@ -1278,12 +1442,25 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             if review_lines:
                 lines.append("\n".join(review_lines))
     if failure_delta:
-        lines.append(f"Prior feedback:\n{failure_delta}")
+        lines.append(f"Prior feedback:\n{retry_brief or failure_delta}")
     if context_ptrs:
         lines.append("Shared notes:\n" + "\n".join(f"- {ptr}" for ptr in context_ptrs))
-    fact_lines = _compact_packet_facts(conn, scope_id, limit=12)
+    fact_lines = _compact_packet_facts(
+        conn,
+        scope_id,
+        limit=12,
+        exclude_sessions=blinded_scope.get("sessions") if is_blinded else None,
+        exclude_handles=blinded_scope.get("handles") if is_blinded else None,
+        exclude_rationale=is_blinded,
+        stats=fact_stats,
+    )
     if fact_lines:
         lines.append("Active hive_memory facts:\n" + "\n".join(fact_lines))
+    if is_blinded and int(fact_stats.get("hidden_facts") or 0) > 0:
+        lines.append(
+            f"(blinded review: {int(fact_stats['hidden_facts'])} rationale/decision fact(s) written by the "
+            "maker of this work were withheld; contract, command and schema facts are kept.)"
+        )
     if not is_blinded and _runtime_cfg_flag(None, "playbooks_opt_in", False) and _playbooks is not None:
         with contextlib.suppress(Exception):
             res_pb = getattr(_playbooks, "resolve_playbooks_db_path", None)

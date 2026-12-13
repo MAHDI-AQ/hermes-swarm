@@ -1,9 +1,9 @@
 # v27 implementation log
 
 The only place where v27 work is recorded. A row is filled from a command that ran in this tree, or it
-stays empty. Wave 1 is recorded from its CI run; Wave 2 is recorded from the local suite result of its
-2A/2B segments and stays `in progress` because four of its exit-condition lines have no implementation
-yet and no CI run covers it.
+stays empty. Wave 1 is recorded from its CI run. Wave 2 is recorded from its three landed segments
+(**2A**, **2B**, **2C**), a green local suite and the CI run that covers 2A/2B; the 2C segment is
+local-only until a CI run covers its commit, and that gap is named in the row instead of hidden.
 
 Plan, wave definitions and invariants: [`README.md`](README.md) ·
 [`docs/consultation/v27.md`](../consultation/v27.md) · [`docs/ROADMAP.md`](../ROADMAP.md).
@@ -17,7 +17,7 @@ honest value until then. `Status` is one of `not recorded` (no evidence row yet)
 | Wave | Scope | Owner | Files | Tests | CI | Status |
 |---|---|---|---|---|---|---|
 | **1** | Test-suite acceleration and deterministic foundation (`SIMP-09`, `FRIC-08`, `G4`) | `wave-1` | `packages/plugin/tests/conftest.py`, `packages/plugin/tests/_gitkit.py`, `packages/plugin/tests/test_v27_wave1_test_foundation.py`, `packages/plugin/_runner/worktrees_git.py`, 10 test modules migrated to the golden-repo template | `python -m pytest packages/plugin/tests -q --tb=short` → `1343 passed, 21 skipped in 459.00s` (Windows CI) / `1337 passed, 27 skipped` (Linux) / `1338 passed, 26 skipped` (macOS) | run [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) @ `2f502a2` — 5/5 jobs success | done |
-| **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b` | `packages/plugin/_bus/verification.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `pytest .../test_v27_wave2b_ground_truth.py` → `51 passed`; full suite `pytest packages/plugin/tests -q` → `1407 passed, 17 skipped, 2 deselected in 502.35s` (serial) and `1407 passed, 17 skipped in 165.15s` (`-n 4`) | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux) | in progress |
+| **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b`, `wave-2c`, `wave-2c-2` | `packages/plugin/_bus/verification.py`, `_bus/profiles.py`, `_bus/reviews.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `_tools/messaging.py`, `_oracles/builtins.py`, `_oracles/visual.py` (new), `_policies/config.py`, `domain_packs.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py`, `tests/test_v27_wave2c_blinding_quorum.py` (new), `tests/test_v27_wave2c_domain_visual_oracles.py` (new), `tests/swarmbench/scenarios/s04_non_git_knowledge.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `...test_v27_wave2b_ground_truth.py` → `51 passed`; `...test_v27_wave2c_blinding_quorum.py` → `14 passed`; `...test_v27_wave2c_domain_visual_oracles.py` → `22 passed`; the five `test_v27_*` files together → `111 passed in 30.82s`; `pytest packages/plugin/tests/swarmbench` → `15 passed in 55.07s`; full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1443 passed, 17 skipped, 2 deselected in 540.95s` | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success, covers **2A/2B** (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux); **2C is local only** — no CI run covers the 2C commit yet | done |
 | **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) | unassigned | — | — | — | not recorded |
 | **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | unassigned | — | — | — | not recorded |
 | **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release | unassigned | — | — | — | not recorded |
@@ -65,8 +65,9 @@ at `2f502a2`, 5/5 jobs success — `windows-latest · python 3.11`: `1343 passed
 
 ### Wave 2 — ground-truth verification and anti-gaming
 
-Landed in two segments: **2A** (`VER-01`, `VER-02`, `VER-06`, `CTX-09`) and **2B** (`VER-03`, `PROJ-08`,
-`MOD-10`).
+Landed in three segments: **2A** (`VER-01`, `VER-02`, `VER-06`, `CTX-09`), **2B** (`VER-03`, `PROJ-08`,
+`MOD-10`) and **2C** (`CTX-08`, `TOPO-05`, `VER-07`, `VER-08`, `VER-09`, `PROJ-06`, `VER-05`, `VER-10`,
+`SILENT-03`).
 
 - [x] One shared workspace-binding helper used by cold spawn, warm reassignment, wake and judge dispatch —
       `bind_judge_workspace` (`_runner/worktrees_handback.py`) is the only binding: cold spawn
@@ -97,24 +98,83 @@ Landed in two segments: **2A** (`VER-01`, `VER-02`, `VER-06`, `CTX-09`) and **2B
       and `_strip_oversized_notebook_outputs` in `_runner/worktrees_git.py`; `test_proj08_*` (7 tests)
 - [x] `verdict_data` / `structured_output` container keys validate — `test_mod10_container_keys_satisfy_required_fields`,
       `test_mod10_missing_container_still_fails`
-- [ ] Blind isolation, review quorum/veto, profile verification modes, `needs_info` loop — not implemented in
-      2A/2B: no `verification_mode`, `review_quorum` or `blind_review` symbol exists in `packages/plugin`
-- [ ] `DomainPack` knowledge oracles executable; `require_visual_qa` wired with before/after screenshots — not
-      implemented in 2A/2B (`require_visual_qa` is still a config flag with no screenshot capture behind it)
+- [x] Blind-judge isolation: a blinded packet withholds the maker's rationale/decision memory, `info`
+      commentary and commit bodies while keeping the contract, acceptance criteria, diff and checks —
+      `_blinded_builder_scope`, `_compact_packet_facts(exclude_rationale=…)` and `_strip_commit_prose`
+      (`_runner/work_packet.py`), `_blinded_judge_maker_sessions` (`_tools/messaging.py`);
+      `test_blinded_packet_withholds_maker_rationale_but_keeps_contract`,
+      `test_blinded_packet_strips_maker_commentary_from_the_objective`,
+      `test_blinded_inbox_hides_maker_info_but_keeps_steers`,
+      `test_judge_commit_header_exposes_subjects_never_bodies`
+- [x] Review quorum and veto: a review no longer converges on one approve of a 1-of-2 quorum while another
+      assigned reviewer holds `request_changes`, and a close refuses while any review in the tree is
+      `open` / `changes_requested` / `escalated` — `review_vote` + `scope_review_gate` (`_bus/reviews.py`),
+      `review_blockers` in `scope_qa_gate`; `test_review_does_not_converge_on_one_approve_of_two`,
+      `test_review_converges_only_when_every_required_vote_approves`, `test_close_refuses_while_a_review_is_open`
+- [x] Profile verification modes: `dual_*` / `cross_*` profiles owe two DISTINCT independent judge PASSes on a
+      mutating or high-risk step (and any independent FAIL for the attempt vetoes it), while `single`/lead modes
+      keep one — `is_dual_judge_mode` / `verification_contract` (`_bus/profiles.py`),
+      `scope_verification_dials` / `step_is_high_risk` / `step_verification_requirement` and the dual branch of
+      `step_qa_gate` (`_bus/verification.py`); `test_dual_profile_requires_two_distinct_judges`,
+      `test_single_profile_still_accepts_one_judge`, `test_high_risk_step_needs_two_judges_even_before_a_delta`
+- [x] Structured retries: a FAIL carrying `failed_checks` / `falsifier` records a numbered retry brief that leads
+      the next packet's prior feedback — `format_retry_directives` / `_checks_marked_failed` +
+      `verdict_record`'s `retry_brief` (`_bus/verification.py`), `format_retry_directives` consumer in
+      `compile_work_packet` (`_runner/work_packet.py`); `test_failed_verdict_records_numbered_checks_and_falsifier`,
+      `test_work_packet_puts_the_retry_brief_at_the_top_of_prior_feedback`
+- [x] `needs_info` loop: a judge's question becomes an artifact, reaches the builder as a priority steer, and the
+      builder's next `done` submit hands the answer back and wakes that judge — `needs_info_open` /
+      `needs_info_answer` / `needs_info_pending` / `needs_info_close` (`_bus/verification.py`), judge and builder
+      wake wiring (`_tools/submit.py`); `test_needs_info_records_artifact_and_returns_to_the_judge`,
+      `test_judge_needs_info_submit_wakes_the_builder_and_builder_reply_returns_it`
+- [x] `DomainPack` knowledge oracles are executable: every non-software pack declares `verification_oracles.executable`
+      (citation count, reference format + local resolution, markdown table/numeric consistency, required sections),
+      the pack reaches the oracle through the scope's `oracle_manifest_json`, and `run_step_evidence` executes it —
+      `oracle_specs` (`domain_packs.py`), `run_pack_checks` + `citation_stats` / `_run_references` / `_run_tables` /
+      `_run_sections` (`_oracles/builtins.py`); `test_every_non_software_pack_declares_executable_oracles`,
+      `test_research_report_passes_every_declared_oracle`,
+      `test_research_report_without_citations_fails_the_typed_check`,
+      `test_run_step_evidence_fails_a_citation_free_research_report`,
+      `test_a_crashed_oracle_is_advisory_not_a_failed_submit`
+- [x] `require_visual_qa` has a real reader and a renderer: the config flag is read from the live runtime config and
+      a built-in headless backend (Playwright, else Chrome/Chromium/Edge) renders a local page or dev-server URL,
+      fails on uncaught page errors, captures before/after screenshots and fills `base_url` / `prev_url` /
+      `after_url` for the attachment — `require_visual_qa` (`_policies/config.py`), `_oracles/visual.py`,
+      `run_visual_check` / `visual_qa_gate` (`_oracles/builtins.py`); `test_require_visual_qa_reads_config_and_falls_back_to_the_default`,
+      `test_visual_qa_gate_blocks_a_broken_web_step_when_required`, `test_visual_helper_fails_on_an_uncaught_page_error`,
+      `test_visual_helper_skips_gracefully_without_a_browser`
+
+Wave 2 caveats — behaviour that is deliberate and pinned by tests, not an unnoticed hole:
+
+- **Late-veto review window.** `review_vote` accepts a vote only while a review is `open`; a veto that arrives after
+  the review converged or escalated is refused ("resolve first for next round"). The round has to be reopened for a
+  late objection to count, so a reviewer who sees a defect after convergence raises it as a new round rather than
+  silently flipping a settled review.
+- **`needs_info` is a note artifact, not an artifact type.** It is stored as `type='note'` with
+  `meta.kind='needs_info'` and an `needs_info:<step>:<attempt>` name, because `ARTIFACT_TYPES` in
+  `_bus/pool.py` is a schema contract that a plugin does not extend mid-major. Board/dashboard views that filter
+  by artifact `type` therefore do not surface it as its own category; they see a note.
+- **Command-evidence bypass.** `step_qa_gate` still lets a non-self PASS stand in for exit-0 command evidence
+  (`evidence_ok or verdict_ok`), and in a dual/cross profile the gate is verdict-only (`ok = verdict_ok`). The
+  judges' PASS is the evidence in that path; a step with no command output is never *blocked* once the required
+  independent judges have verified it.
 
 Evidence: `python -m pytest packages/plugin/tests/test_v27_wave2a_judge_ground_truth.py -q` → `11 passed in
-12.85s`; `python -m pytest packages/plugin/tests/test_v27_wave2b_ground_truth.py -q` → `51 passed in 2.47s`;
-both files together → `62 passed in 15.17s`. Full suite
+12.85s`; `.../test_v27_wave2b_ground_truth.py -q` → `51 passed`; `.../test_v27_wave2c_blinding_quorum.py -q` →
+`14 passed in 1.60s`; `.../test_v27_wave2c_domain_visual_oracles.py -q` → `22 passed in 6.46s`; the five
+`test_v27_*` files together → `111 passed in 30.82s`; `python -m pytest packages/plugin/tests/swarmbench -q` →
+`15 passed in 55.07s` (scenario row 4 now produces a research-grade synthesis, so the executable pack oracle
+passes at `hive_submit` instead of rejecting it). Full suite
 `python -m pytest packages/plugin/tests -q --tb=short --deselect test_v25_api_residuals.py::test_api06_events_requires_a_viewer_and_refuses_a_host_mismatch --deselect test_v25_api_residuals.py::test_api06_events_honors_the_viewer_token_header`
-→ `1407 passed, 17 skipped, 2 deselected in 502.35s`, and the same selection under `-n 4` → `1407 passed,
-17 skipped in 165.15s` (local Windows, Python 3.12.13; `1407 + 17 + 2 = 1426` = the `2f502a2` baseline
-`1364` + these `62` new tests). The two deselected cases are the local-only `?viewer=` SSE hangs — they are
-executed by CI at `2f502a2` (no deselect there) and are not part of this wave, but they do hang on this
-Windows host and are named here instead of being dropped silently. CI: run
+→ `1443 passed, 17 skipped, 2 deselected in 540.95s` (local Windows, Python 3.11.15; `1443 + 17 + 2 = 1462` =
+the `2f502a2` baseline `1364` + the `62` 2A/2B tests + the `36` 2C tests). The two deselected cases are the
+local-only `?viewer=` SSE hangs: CI runs them (no deselect there) and they are not part of this wave, but they do
+hang on this Windows host and are named here instead of being dropped silently. CI: run
 [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) at `4bdf1fe`,
 5/5 jobs success — `windows-latest`: `1405 passed, 21 skipped in 375.52s`; `macos-latest`: `1400 passed,
-26 skipped in 250.23s`; `ubuntu-latest`: `1399 passed, 27 skipped in 147.46s` (1426 collected on Windows,
-the same total as the local run); `host doctor` and `docs consistency` green.
+26 skipped in 250.23s`; `ubuntu-latest`: `1399 passed, 27 skipped in 147.46s`; `host doctor` and
+`docs consistency` green. That run covers **2A/2B**; the 2C commit is verified by the local suite above and has
+no CI run of its own yet.
 
 ### Wave 3 — agent experience
 

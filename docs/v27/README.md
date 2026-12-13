@@ -2,11 +2,14 @@
 
 > **Status: in progress.** Wave 1 is recorded as `done` — CI run
 > [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) at `2f502a2`,
-> 5/5 jobs green. Wave 2 landed as segments **2A** (`VER-01`, `VER-02`, `VER-06`, `CTX-09`) and **2B**
-> (`VER-03`, `PROJ-08`, `MOD-10`) with a green local suite and CI run
-> [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) green (5/5 jobs);
-> four of its exit-condition lines (blind isolation, quorum/veto, profile verification modes,
-> `needs_info`; executable `DomainPack` oracles and `require_visual_qa` screenshots) are still open.
+> 5/5 jobs green. Wave 2 is `done` in three segments: **2A** (`VER-01`, `VER-02`, `VER-06`, `CTX-09`),
+> **2B** (`VER-03`, `PROJ-08`, `MOD-10`) and **2C** (`CTX-08`, `TOPO-05`, `VER-05`, `VER-07`–`VER-10`,
+> `PROJ-06`, `SILENT-03` — blind review, strict quorum/veto, profile verification modes, structured
+> retries, the `needs_info` loop, executable `DomainPack` oracles and headless visual QA). CI run
+> [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) is green (5/5
+> jobs) and covers 2A/2B; the 2C commit is verified by the full local suite and has no CI run of its own
+> yet. Every Wave 2 exit condition now has an evidence line, and the three deliberate caveats (late-veto
+> review window, `needs_info` as a note artifact, command-evidence bypass) are written down next to it.
 > Waves 3–5 are not started. Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the
 > annotated `v26.0.0` tag (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md)
 > — if a wave is not recorded there with its command and output, it did not happen.
@@ -61,8 +64,9 @@ IDs; the wave text and `file:line` detail are in the [source plan](../consultati
 | **4** | Lifecycle integrity, silent-bug elimination, CLI parity, Cockpit perfection | `SILENT-01`–`SILENT-09` (incl. `SILENT-06` time travel), `LIFE2-02/03/05/07/08/09/10`, `UX-01`–`UX-10`, `OBS-02`–`OBS-10`, `SIMP-03`, `SIMP-07` | No silent config/fork/lock bug remains, campaigns advance rounds autonomously, every Desktop action is reachable from CLI/SSH (`reply`, `approve`, `reject`, `fork`, `retire`, `/swarm-goal`), Arabic RTL and Settings are wired, and Cockpit tabs are error-bounded |
 | **5** | `SwarmBench` expansion, CI gate parity, clean `v27.0.0` release | bench rows 11–15 covering Waves 1–4 behaviour; `.github/workflows/ci.yml`; release docs | Five new end-to-end scenarios (rows 11–15) are green, tagged-run receipts are archived under `docs/v27/receipts/`, CI runs the browser and namespace checks, and every document agrees with the tagged commit before the annotated `v27.0.0` tag |
 
-Recorded so far: Wave 1 `done` (CI `49091393606`); Wave 2 `in progress` (2A/2B landed, local suite green,
-CI `49100718766` green). Rows and evidence: [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
+Recorded so far: Wave 1 `done` (CI `49091393606`); Wave 2 `done` — 2A/2B/2C landed, local suite green, CI
+`49100718766` green for 2A/2B, 2C awaiting its own run. Rows, evidence and the three named caveats:
+[`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 
 ## Read order
 

@@ -1,4 +1,11 @@
-"""Pluggable cross-disciplinary DomainPack manifests (software + 10 non-SWE fields) + optional YAML loader."""
+"""Pluggable cross-disciplinary DomainPack manifests (software + 10 non-SWE fields) + optional YAML loader.
+
+Each pack also declares *executable* deterministic oracles
+(``verification_oracles["executable"]``: citation count, reference format/resolution,
+markdown table/numeric consistency, required contract sections, visual QA) that
+``_oracles/builtins.py`` executes at submit time, plus an ``oracle_manifest`` naming
+the pack which ``_tools/scope.py`` persists on the scope row (PROJ-06).
+"""
 from __future__ import annotations
 
 import os
@@ -36,6 +43,11 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["search_protocol.json", "evidence_matrix.csv", "claim_ledger.json", "report"],
         "verification_oracles": {
             "deterministic": ["DOI / URI / metadata schema resolution", "chunk-anchor grounding check", "citation count > 0"],
+            "executable": [
+                {"id": "citations", "min_citations": 3},
+                {"id": "references", "require_section": True},
+                {"id": "sections", "headings": ["Summary", "Method", "Findings", "Limitations", "References"]},
+            ],
             "rubric_axes": ["Source Grounding", "Contradiction Coverage", "Methodology Rigor", "Clarity"],
             "adversarial": ["contradiction_critic counter-evidence audit", "hallucinated citation check"],
         },
@@ -51,6 +63,10 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["factor_spec.json", "experiment_card.md", "backtest_trace.json"],
         "verification_oracles": {
             "deterministic": ["timestamp lookahead-leakage check", "out-of-sample split integrity", "slippage & fee stress"],
+            "executable": [
+                {"id": "tables", "check_totals": True},
+                {"id": "sections", "headings": ["Summary", "Results", "Risks"]},
+            ],
             "rubric_axes": ["Out-of-Sample Robustness", "Leakage Hygiene", "Risk-Adjusted Return", "Reproducibility"],
             "adversarial": ["regime-shift stress test", "multiple-testing p-value / deflated Sharpe audit"],
         },
@@ -66,6 +82,11 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["clause_risk_matrix.json", "redline_diff.md", "trism_audit_trail.json"],
         "verification_oracles": {
             "deterministic": ["100% verbatim-quote grounding", "hard-stop on unapproved liability caps", "regulation cross-check"],
+            "executable": [
+                {"id": "citations", "min_citations": 2},
+                {"id": "references", "require_section": True},
+                {"id": "sections", "headings": ["Summary", "Findings", "Risks", "Recommendation"]},
+            ],
             "rubric_axes": ["Quote Fidelity", "Regulatory Coverage", "Risk Mitigation", "Draft Precision"],
             "adversarial": ["counsel_auditor loophole & ambiguity probe", "jurisdiction conflict check"],
         },
@@ -81,6 +102,11 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["competitor_battlecard.md", "pricing_model.csv", "assumption_register.json", "prd_spec.md"],
         "verification_oracles": {
             "deterministic": ["source recency (<90d) check", "every claim linked to confidence register"],
+            "executable": [
+                {"id": "citations", "min_citations": 2},
+                {"id": "references", "require_section": True},
+                {"id": "sections", "headings": ["Summary", "Recommendation", "Risks"]},
+            ],
             "rubric_axes": ["Market Grounding", "Differentiation", "Unit Economics", "Execution Clarity"],
             "adversarial": ["steelman rebuttal & assumption sensitivity stress-test"],
         },
@@ -96,6 +122,10 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["style_bible.md", "scene_script.json", "asset_manifest.json", "visual_critique_sheet.md"],
         "verification_oracles": {
             "deterministic": ["canon entity-state consistency", "asset manifest completeness", "readability / pacing bounds"],
+            "executable": [
+                {"id": "sections", "headings": ["Summary"]},
+                {"id": "visual"},
+            ],
             "rubric_axes": ["Visual Craft", "Narrative Continuity", "Palette & Composition", "Audience Fit"],
             "adversarial": ["playtest_critic / continuity_editor contradiction check", "vision_analyze visual inspection"],
         },
@@ -111,6 +141,9 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["incident_timeline.json", "rca_hypothesis_tree.md", "blast_radius_plan.md", "postmortem_doc.md"],
         "verification_oracles": {
             "deterministic": ["timestamp-to-log cross-check", "pre-remediation blast-radius & rollback check"],
+            "executable": [
+                {"id": "sections", "headings": ["Summary", "Root Cause", "Actions"]},
+            ],
             "rubric_axes": ["Root-Cause Accuracy", "Containment Safety", "Rollback Completeness", "Prevention Actions"],
             "adversarial": ["dual-model RCA consensus & blast-radius failure injection"],
         },
@@ -126,6 +159,10 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["learning_dag.json", "lesson_module.md", "quiz_bank.json", "grading_rubric.json"],
         "verification_oracles": {
             "deterministic": ["prerequisite DAG acyclicity", "verified answer-key & distractor parity", "reading-level bounds"],
+            "executable": [
+                {"id": "sections", "headings": ["Objective", "Assessment"]},
+                {"id": "tables", "check_totals": True},
+            ],
             "rubric_axes": ["Concept Scaffolding", "Clarity & Examples", "Assessment Alignment", "Accessibility"],
             "adversarial": ["novice learner confusion & ambiguity probe"],
         },
@@ -141,6 +178,9 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["glossary_lock.json", "xliff_bundle.json", "cultural_notes.md", "back_translation_diff.md"],
         "verification_oracles": {
             "deterministic": ["ICU / placeholder / HTML-tag parity", "100% glossary term lock", "key coverage == 100%"],
+            "executable": [
+                {"id": "sections", "headings": ["Glossary"]},
+            ],
             "rubric_axes": ["Semantic Equivalence", "Cultural Fluency", "Glossary Consistency", "RTL/Layout Fit"],
             "adversarial": ["blind back-translation drift check"],
         },
@@ -156,6 +196,10 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["icd_interface_spec.json", "bom_power_budget.csv", "thermal_margin_sheet.md", "fmea_matrix.json"],
         "verification_oracles": {
             "deterministic": ["dimensional/unit consistency", "pinout & power-budget sum check", "FMEA severity coverage"],
+            "executable": [
+                {"id": "tables", "check_totals": True},
+                {"id": "sections", "headings": ["Summary", "Margin", "Risks"]},
+            ],
             "rubric_axes": ["Interface Completeness", "Thermal/Power Margin", "Safety & Compliance", "Manufacturability"],
             "adversarial": ["single-point-of-failure & tolerance stackup audit"],
         },
@@ -171,6 +215,9 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "artifact_schemas": ["decision_memo.md", "okr_tracker.json", "meeting_digest.md", "action_ledger.json"],
         "verification_oracles": {
             "deterministic": ["explicit (owner, due_date, metric) on all actions", "zero hallucinated commitments"],
+            "executable": [
+                {"id": "sections", "headings": ["Decision", "Options", "Risks"]},
+            ],
             "rubric_axes": ["MECE Option Framing", "Decision Clarity", "Stakeholder Alignment", "Risk Tradeoffs"],
             "adversarial": ["red-team advisor blind-spot & second-order effect check"],
         },
@@ -178,6 +225,44 @@ BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
         "keywords": ("executive", "memo", "okr", "board", "stakeholder", "briefing", "meeting", "chief of staff", "decision", "quarterly"),
     },
 }
+
+#: Machine-readable oracle ids a DomainPack may list under
+#: ``verification_oracles["executable"]``. ``_oracles/builtins.py`` owns the executor
+#: for each id, so a pack declares *which* deterministic checks its field needs and
+#: never contains code (PROJ-06).
+ORACLE_CHECK_IDS: frozenset[str] = frozenset({"citations", "references", "tables", "sections", "visual"})
+
+#: A pack's domain oracle travels with the scope: ``_tools/scope.py`` copies
+#: ``oracle_manifest`` onto ``scopes.oracle_manifest_json``, so the submit-time oracle
+#: can resolve the pack without re-detecting it (and a custom YAML pack works too).
+for _pid, _pack in BUILTIN_DOMAIN_PACKS.items():
+    _pack.setdefault("oracle_manifest", {"domain_pack": _pid})
+
+
+def oracle_specs(pack: Any = None, *, override: Any = None) -> list[dict[str, Any]]:
+    """Normalized executable oracle specs for a pack (or an explicit override list).
+
+    Unknown ids are dropped (a custom pack cannot invent an executor) and duplicate
+    ids collapse to the first declaration, so ``verification_oracles.executable``
+    stays declarative data with a single reader.
+    """
+    raw = override
+    if raw is None:
+        body = pack if isinstance(pack, dict) else {}
+        oracles = body.get("verification_oracles")
+        raw = (oracles or {}).get("executable") if isinstance(oracles, dict) else None
+    specs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw if isinstance(raw, (list, tuple)) else ():
+        spec = {"id": str(item).strip().lower()} if isinstance(item, str) else dict(item) if isinstance(item, dict) else {}
+        sid = str(spec.get("id") or "").strip().lower()
+        if not sid or sid not in ORACLE_CHECK_IDS or sid in seen:
+            continue
+        seen.add(sid)
+        spec["id"] = sid
+        specs.append(spec)
+    return specs
+
 
 _LEGACY_DOMAIN_MAP: dict[str, str] = {
     "research": "science.lit",
@@ -243,6 +328,12 @@ def _load_custom_yaml_packs(packs_dir: str | os.PathLike[str] | None = None) -> 
             "verification_oracles": dict(data.get("verification_oracles") or {}),
             "epoch_metric": dict(data.get("epoch_metric") or {}),
             "keywords": tuple(str(k).lower() for k in (data.get("keywords") or ())),
+            # A custom pack's own oracle manifest is honoured, but it always names the
+            # pack so the submit-time oracle can resolve its executable checks.
+            "oracle_manifest": {
+                **(dict(data["oracle_manifest"]) if isinstance(data.get("oracle_manifest"), dict) else {}),
+                "domain_pack": pid,
+            },
             **({"workstreams": list(data["workstreams"])} if isinstance(data.get("workstreams"), list) else {}),
         }
     return loaded
