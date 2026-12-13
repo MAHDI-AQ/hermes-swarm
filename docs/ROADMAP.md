@@ -6,16 +6,17 @@ the only roadmap; sprint detail lives in the per-release plans it links to.
 | Horizon | Scope | Status | Gate to cross | Plan |
 |---|---|---|---|---|
 | **v25.0.0** | Production-readiness: 100% plugin-only core, separation-of-concerns splits, real 3-OS install matrix, security red team, scenario E2E, marketplace packaging | **tagged `v25.0.0` at `d13d2d5`**; gate PASS with one accepted P1 exception (OS-02); no GitHub Release | `python scripts/audit_score.py` exits `0` over the 13 final domain packages | [`docs/v25/plan.md`](v25/plan.md), [`docs/v25/release-gate.md`](v25/release-gate.md) |
-| **v25.1** | Invisible plumbing: path virtualization, implicit human claims, event-driven claim waits, auto-oracles and in-submit verification | **Wave 1 implemented; CI green** — on branch `v25.1-invisible-plumbing` at `a7df413`, **not tagged**; Wave 2 landed on the same branch | Wave 1 exit targets in SwarmBench: rows 1–3 and 9 green (**15/15** bench); the `v25.1` tag is still owed | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-1-v251-invisible-plumbing-and-workspace-virtualization) |
-| **v25.2** | Cross-session memory, dual-database lifecycle sync, host/environment resilience (updates, MCP tools, provider outages, sleep, non-git folders) | **Wave 2 implemented; CI green** — on branch `v25.1-invisible-plumbing` at `9e26719`, **not tagged** | Wave 2 exit targets in SwarmBench: rows 4–7 green (**15/15** bench) | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-2-v252-cross-session-memory-dual-database-sync-and-host-resilience) |
-| **v26.0** | Elastic auto-sizing, autonomic failure reshaping, reversible landing, proof capsules, repo flywheel | **`v26.0.0` implemented and CI-green, pending tag** — branch `v25.1-invisible-plumbing` at `6172e02` (CI run `49063519352`, all five jobs green); SwarmBench `15/15`; no open production gaps; **no `v26.0.0` tag exists yet** | Wave 3/4 exit targets; SwarmBench `15/15` green | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-3-v260-elastic-auto-sizing-autonomic-self-healing-and-reversibility) |
-| **v27 discovery** | Read-only 120-question universal-harness discovery: 12 domains across tools, topologies, projects, context, models, silent bugs, friction, lifecycle, verification, UX, observability and simplification | planned, **blocked on v25.0.0 and v26.0** | 120/120 answered with `file:line` evidence; 3 reports + scorecard returned to the external consultant | [`docs/v27-discovery/README.md`](v27-discovery/README.md), [`QUESTION-BANK.md`](v27-discovery/QUESTION-BANK.md) |
-| **SwarmBench** | Continuous end-to-end verification suite: 10 scripted scenarios, deterministic mock model in CI, real models in release labs | **implemented and green** — `15/15` (ten scenarios + five suite checks) at `6172e02`, no production gaps open; CI runs it and uploads the records; **grows with every wave** | 10/10 scenarios green on the release candidate | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-4-swarmbench-continuous-verification-suite) |
+| **v25.1** | Invisible plumbing: path virtualization, implicit human claims, event-driven claim waits, auto-oracles and in-submit verification | **Rolled into `v26.0.0`; no separate tag** — Wave 1 landed on `v25.1-invisible-plumbing` at `a7df413` and ships in the `v26.0.0` tag | Wave 1 exit targets in SwarmBench: rows 1–3 and 9 green (**15/15** bench) | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-1-v251-invisible-plumbing-and-workspace-virtualization) |
+| **v25.2** | Cross-session memory, dual-database lifecycle sync, host/environment resilience (updates, MCP tools, provider outages, sleep, non-git folders) | **Rolled into `v26.0.0`; no separate tag** — Wave 2 landed on `v25.1-invisible-plumbing` at `9e26719` and ships in the `v26.0.0` tag | Wave 2 exit targets in SwarmBench: rows 4–7 green (**15/15** bench) | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-2-v252-cross-session-memory-dual-database-sync-and-host-resilience) |
+| **v26.0** | Elastic auto-sizing, autonomic failure reshaping, reversible landing, proof capsules, repo flywheel | **tagged [`v26.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0)** — annotated tag on the release commit; CI-green on all five jobs; SwarmBench `15/15`; no open production gaps; **no GitHub Release and no marketplace listing** | Wave 3/4 exit targets; SwarmBench `15/15` green | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-3-v260-elastic-auto-sizing-autonomic-self-healing-and-reversibility) |
+| **v27 discovery** | Read-only 120-question universal-harness discovery: 12 domains across tools, topologies, projects, context, models, silent bugs, friction, lifecycle, verification, UX, observability and simplification | planned; its `v25.0.0` and `v26.0` gates are both closed now | 120/120 answered with `file:line` evidence; 3 reports + scorecard returned to the external consultant | [`docs/v27-discovery/README.md`](v27-discovery/README.md), [`QUESTION-BANK.md`](v27-discovery/QUESTION-BANK.md) |
+| **SwarmBench** | Continuous end-to-end verification suite: 10 scripted scenarios, deterministic mock model in CI, real models in release labs | **implemented and green** — `15/15` (ten scenarios + five suite checks) in the `v26.0.0` tag, no production gaps open; CI runs it and uploads the records; **grows with every wave** | 10/10 scenarios green on the release candidate | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-4-swarmbench-continuous-verification-suite) |
 
 ## The one rule
 
-**No v26 code before the `v25.0.0` tag.** The tag now exists: `v25.0.0` is an annotated tag at
-`d13d2d5` on `v25-production-readiness`, cut from a green gate.
+**No v26 code before the `v25.0.0` tag.** Both tags now exist: `v25.0.0` is an annotated tag at
+`d13d2d5` on `v25-production-readiness`, cut from a green gate, and `v26.0.0` is an annotated tag on
+the release commit of `v25.1-invisible-plumbing`.
 
 - The release gate at [`docs/v25/release-gate.md`](v25/release-gate.md) scores 99 of 101 questions PASS
   and exits `0`: `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`. `OS-02`
@@ -27,20 +28,21 @@ the only roadmap; sprint detail lives in the per-release plans it links to.
 - Tag evidence: CI run `48961535052` at `d13d2d5` is green on all five jobs (Windows, macOS, Linux,
   host-doctor, docs). GitHub Releases is still empty and no marketplace listing is published, so the
   tag is the artifact: install from `git checkout v25.0.0`.
-- Waves 1–3 all landed on `v25.1-invisible-plumbing` (`a7df413`, `9e26719`, `717da95`); the
-  planned `v25.2-dual-store` and `v26-autonomic-lifecycle` branches were never cut. Wave 4
-  (SwarmBench) sits on the same branch.
+- Waves 1–4 all landed on `v25.1-invisible-plumbing` (`a7df413`, `9e26719`, `717da95`, plus SwarmBench)
+  and are cut together as the annotated tag `v26.0.0`; neither wave carries a separate tag. The planned
+  `v25.2-dual-store` and `v26-autonomic-lifecycle` branches were never cut.
 - Wave 1 evidence: `v25.1-invisible-plumbing` at `a7df413`, CI run `48985019000` green on all five
-  jobs (Windows 1149/19, macOS 1144/24, Linux 1143/25; local 1151/17). **No `v25.1` tag exists** — the
-  branch is the artifact until the Wave 1 SwarmBench scenarios land.
+  jobs (Windows 1149/19, macOS 1144/24, Linux 1143/25; local 1151/17). **Rolled into `v26.0.0`; no
+  separate `v25.1` tag.**
 - Wave 2 evidence: `9e26719` on `v25.1-invisible-plumbing`, CI run `49000572842` green on all five
-  jobs (Windows 1221/19, macOS 1216/24, Linux 1215/25; local 1223/17). **No `v25.2` tag exists** and no
-  release was cut: the branch head is the artifact, and `v25.0.0` remains the only tag.
-- v26.0 evidence: `6172e02` on `v25.1-invisible-plumbing`, CI run `49063519352` green on all five jobs
-  (Windows 1330/21, macOS 1325/26, Linux 1324/27). `v26.0.0` is implemented, the lockstep is bumped and
-  SwarmBench is `15/15` with no open production gaps. **No `v26.0.0` tag exists yet** and no release was
-  cut, so the branch head is still the artifact.
-- **v27 discovery starts only after `v26.0` is closed and tagged.** It is a read-only 120-question
+  jobs (Windows 1221/19, macOS 1216/24, Linux 1215/25; local 1223/17). **Rolled into `v26.0.0`; no
+  separate `v25.2` tag.**
+- v26.0 evidence: the annotated tag [`v26.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0)
+  marks the release commit on `v25.1-invisible-plumbing`; that tagged tree is CI-green on all five jobs
+  (Windows, macOS, Linux, host-doctor, docs), SwarmBench is `15/15` and no production gap is open.
+  **No GitHub Release and no marketplace listing** — the tag is the artifact.
+- **v27 discovery was gated on `v26.0` being closed and tagged, and that gate is now met.** It is a
+  read-only 120-question
   audit; it edits no runtime code and fixes nothing. Its three reports and scorecard are the evidence
   base for the external consultant's v27 master plan.
 - Work that would only make sense after v26 (capacity shapes beyond the host profile, distributed

@@ -1,10 +1,13 @@
 # Autonomic swarms and full lifecycle resilience — `v25.1 → v26.0`
 
-> **Status: Waves 1 and 2 implemented, not released.** Wave 1 (`v25.1`, invisible plumbing) and
-> Wave 2 (`v25.2`, cross-session memory, dual-database sync, host resilience) are implemented on
-> branch `v25.1-invisible-plumbing` at `9e26719`; see the Wave 1 and Wave 2 sections for their CI
-> evidence. Neither is **tagged or published** — `v25.0.0` is still the only tag. Wave 3 (`v26.0`)
-> is next; Waves 3–4 below are still planned and unstarted, each gated on the wave before it. See
+> **Status: Waves 1–4 implemented and shipped in `v26.0.0`.** Wave 1 (`v25.1`, invisible plumbing),
+> Wave 2 (`v25.2`, cross-session memory, dual-database sync, host resilience), Wave 3 (`v26.0`, elastic
+> auto-sizing, failure reshaping, reversible landing) and Wave 4 (SwarmBench) all landed on
+> `v25.1-invisible-plumbing` and are cut together as the annotated tag
+> [`v26.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0) on the release commit; neither
+> `v25.1` nor `v25.2` carries a separate tag. That tagged tree is CI-green on all five jobs,
+> SwarmBench is `15/15` and no production gap is open. There is **no GitHub Release and no marketplace
+> listing** — the tag is the artifact, so install with `git checkout v26.0.0` or a checkout. See
 > [`docs/ROADMAP.md`](../ROADMAP.md) for the horizon order and
 > [`docs/v25/release-gate.md`](../v25/release-gate.md) for the rows behind the `v25.0.0` tag.
 > This is a handoff plan: it specifies mechanics, module placement, numeric targets, stop conditions
@@ -91,10 +94,10 @@ slot wait at close.
 *Goal: agents never waste turns fighting worktree paths, missing test commands, read-only report paths,
 or a human co-editing the same repository.*
 
-> **Implemented, unreleased.** Wave 1 is implemented on `v25.1-invisible-plumbing` at `a7df413`, and CI
+> **Implemented; rolled into `v26.0.0` (no separate `v25.1` tag).** Wave 1 landed on
+> `v25.1-invisible-plumbing` at `a7df413`, and CI
 > run `48985019000` is green on all five jobs (Windows, macOS, Linux, host-doctor, docs) with pytest
-> totals Windows 1149/19, macOS 1144/24, Linux 1143/25; the local run is 1151/17. No `v25.1` tag, no
-> GitHub Release and no marketplace listing exists — the branch is the artifact. SwarmBench scenarios
+> totals Windows 1149/19, macOS 1144/24, Linux 1143/25; the local run is 1151/17. SwarmBench scenarios
 > 1–3 and 9 (the Wave 1 exit targets) now run green in the Wave 4 suite, which is also green 15/15.
 
 ### 1.1 Chroot-style path virtualization
@@ -183,11 +186,11 @@ stream. A waiter that outlives the lease owner expires with a typed reason rathe
 *Goal: zero amnesia across sessions, zero split-brain drift with the host session store, and resilience
 to updates, MCP tools, provider outages, sleep and non-git folders.*
 
-> **Implemented, unreleased.** Wave 2 landed as `9e26719` on `v25.1-invisible-plumbing` (no separate
+> **Implemented; rolled into `v26.0.0` (no separate `v25.2` tag).** Wave 2 landed as `9e26719` on
+> `v25.1-invisible-plumbing` (no separate
 > `v25.2-dual-store` branch). CI run `49000572842` is green on all five jobs (Windows, macOS, Linux,
 > host-doctor, docs), with pytest totals Windows 1221/19, macOS 1216/24, Linux 1215/25 and local
-> 1223/17. No `v25.2` tag, no GitHub Release and no marketplace listing exists — `v25.0.0` is still
-> the only tag, so the branch head is the artifact. SwarmBench scenarios 4–7 (the Wave 2 exit
+> 1223/17. SwarmBench scenarios 4–7 (the Wave 2 exit
 > targets) now run green in the Wave 4 suite, which is also green 15/15.
 
 ### 2.1 Cross-session history and same-repo collision guard
@@ -289,6 +292,9 @@ to updates, MCP tools, provider outages, sleep and non-git folders.*
 *Goal: type one sentence and walk away — automatic profile selection, failure reshaping, one-click undo
 and PR-ready proof capsules.*
 
+> **Implemented and shipped in `v26.0.0`.** Wave 3 is the release body of the `v26.0.0` tag; the
+> mechanical detail below matches what landed.
+
 ### 3.1 Fused fast launch and elastic `profile: auto`
 
 `_bus/profiles.py`, `_tools/scope.py`, `commands.py`, `packages/desktop/`.
@@ -356,10 +362,10 @@ and PR-ready proof capsules.*
 
 `packages/plugin/tests/swarmbench/` (new).
 
-> **Implemented, unreleased.** Ten scenarios plus five suite-level checks (record schema, metric
-> gate, mock model, plan coverage) live on `v25.1-invisible-plumbing` alongside Waves 1–3. The
-> bench is green **15/15** and records **no production gaps**. No `v26.0` tag and no GitHub
-> Release exists — `v25.0.0` is still the only tag, so the branch head is the artifact.
+> **Implemented and shipped in `v26.0.0`.** Ten scenarios plus five suite-level checks (record schema,
+> metric gate, mock model, plan coverage) live on `v25.1-invisible-plumbing` alongside Waves 1–3 and
+> ship in the `v26.0.0` tag. The bench is green **15/15** and records **no production gaps**. There is
+> no GitHub Release and no marketplace listing — the tag is the artifact.
 
 A ten-scenario end-to-end harness, runnable against a deterministic local SSE mock model in CI and
 against real models in release labs. Each scenario asserts the four programme metrics, writes a JSON
@@ -386,7 +392,7 @@ The implemented rows differ in places from the sketch above (for example the imp
 flaky/bad-lane recovery, not dual-session collision, and row 7 is provider outage): `docs/SWARMBENCH.md`
 is the contract for what actually runs.
 
-### Wave 4 evidence (v26.0, unreleased)
+### Wave 4 evidence (v26.0, shipped in the `v26.0.0` tag)
 
 **Implemented:** `packages/plugin/tests/swarmbench/` — ten numbered scenarios (one module each),
 a loopback deterministic SSE model (`mock_model.py`), the room/ledger harness (`harness.py`), the
@@ -549,3 +555,4 @@ proof, and a live proof is not a reason to leave an environment running.
 | 2026-12-12 | Plan filed from the engineering handoff draft. Status set to **Planned, gated** on `v25.0.0`; waves, module map, targets, stop conditions and acceptance evidence written down. No code, test or config touched. |
 | 2026-12-12 | Status moved to **Wave 1 implemented, not released**: Wave 1 landed on `v25.1-invisible-plumbing` at `a7df413`, CI run `48985019000` green on all five jobs (Windows 1149/19, macOS 1144/24, Linux 1143/25; local 1151/17). No tag, no release, no marketplace listing. Waves 2–4 remain planned and unstarted. |
 | 2026-12-12 | Status moved to **Waves 1 and 2 implemented, not released**: Wave 2 landed as `9e26719` on `v25.1-invisible-plumbing` (no separate `v25.2-dual-store` branch), CI run `49000572842` green on all five jobs (Windows 1221/19, macOS 1216/24, Linux 1215/25; local 1223/17). No `v25.2` tag, no release, no marketplace listing — `v25.0.0` is still the only tag. Wave 3 (`v26.0`) is next; Waves 3–4 remain planned and unstarted. |
+| 2026-12-13 | Status moved to **Waves 1–4 shipped in `v26.0.0`**: the annotated tag `v26.0.0` is cut on the release commit of `v25.1-invisible-plumbing`; that tagged tree is CI-green on all five jobs, SwarmBench is `15/15` and no production gap is open. Waves 1 (`v25.1`) and 2 (`v25.2`) were rolled into `26.0.0` and carry no separate tag. No GitHub Release and no marketplace listing — the tag is the artifact. |
