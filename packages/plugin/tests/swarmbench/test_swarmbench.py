@@ -86,6 +86,11 @@ def test_records_roll_up_into_a_tagged_run_receipt(record_dir):
     """The fifteen records aggregate into one receipt that says exactly what the gate saw."""
     jsonschema = pytest.importorskip("jsonschema")
     files = sorted(Path(record_dir).glob("swarmbench-*.json"))
+    if not files:
+        # A narrowed ``-k`` selection runs this test without the scenarios that fill the record
+        # directory; there is nothing to roll up, and pretending otherwise would fail for the wrong
+        # reason. The full suite always has the fifteen records.
+        pytest.skip("no scenario records in this selection")
     records = [json.loads(path.read_text(encoding="utf-8")) for path in files]
     payload = bench_runner.receipt_from_records(records, tag="bench-test")
 
