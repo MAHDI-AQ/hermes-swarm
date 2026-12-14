@@ -23,6 +23,15 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
 >
+> **v28 is in progress on `v28-master`, and the version stays `27.0.0`.** `Wave 28.0` (`v27.0.0`
+> residual closure) landed at `d46ab78` and its landing commit carries a green 8/8 CI run;
+> `Wave 28.1` lands next: one SDK seam (`host_adapter().sdk`) instead of host internals, a manifest-v2
+> `plugin.yaml`, a `pyproject.toml` that declares zero dependencies, lane attribution through
+> `ctx.register_session_env` instead of a process-wide `subprocess.Popen` patch, gateway-safe working
+> directories through `resolve_agent_cwd`, and conversation-scoped room bindings that cannot outlive
+> their session. No v28 wave cuts a tag, a GitHub Release or a marketplace listing —
+> [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) is the authoritative status.
+>
 > **How v27 got here.** Five waves, all recorded in
 > [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) — that file is the authoritative
 > status: every landed claim names the command that produced it, and nothing is checked off on intent.
