@@ -25,7 +25,7 @@ files that appear in the working tree without an evidence row do not change a st
 |---|---|---|---|---|---|---|
 | **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | done | `d46ab78` (landing) + `ef773d4`, `37bc57c`, `c163f11`, `63c94f7` (CI-driven fixes) | [run 49234907483](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483) at `63c94f7`, 8/8 jobs success — the wave's landing commit is the first of its five commits | `python -m pytest packages/plugin/tests -q` → `1713 passed, 17 skipped in 562.51s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); CI at `63c94f7`: ubuntu 3.11 `1701 passed, 29 skipped`, 3.13 `1701 passed, 29 skipped`, 3.14 `1701 passed, 29 skipped`, macos 3.11 `1702 passed, 28 skipped`, windows 3.11 `1709 passed, 21 skipped` | First wave; started from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). No local `-n auto`/3.11–3.13 claim: this host has no `xdist` and no 3.11–3.13 environment with the plugin's dependencies, which is why those legs are the CI matrix's job and why the matrix is now blocking on them. |
 | **28.1** | Official Hermes Plugin SDK foundation: manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id` bindings, zero core/`Popen` monkeypatching, Catalog Rules 6/8/9/11/12 | in progress | `ba49c35` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1707 passed, 18 skipped, 26 failed in 512.37s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); Python 3.11.15 leg in *Wave evidence*; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED` | Two halves, two test files (`test_v28_01a_sdk_foundation.py` = 28.1A, `test_v28_01_sdk_foundation.py` = 28.1B). All 26 local failures reproduce on a HEAD-only worktree in this same host; the one wave-caused failure (stale `§2` inventory) is fixed. `provides_locales` and the installer-only `provides_commands`/`provides_skills` keys are deferred/deliberate - see *Wave evidence*. |
-| **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | not started | — | — | — | — |
+| **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | in progress | `9951340` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1731 passed, 18 skipped, 27 failed, 2 errors in 420.29s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests on Python 3.14.9 -> `35 passed`; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`; `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED` (zero console/page errors) | Two halves, two test files (`test_v28_02a_quota_budget.py` = 28.2A, `test_v28_02b_delegation_acp.py` = 28.2B). Legacy `DelegationProvider` is opt-in only (default off, `delegation_provider_opt_in: false`) so `advanced-delegation` owns delegation routing. Failure set is a strict subset of HEAD's (zero wave-caused failures after fixes); stale `§2` inventory regenerated last. |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | not started | — | — | — | — |
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up: single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / `workstreams/<ws>/` / `leases/<step>/`, stateless helpers, zero dead lease directories after `scope_close` | not started | — | — | — | — |
 | **28.5** | Long-horizon focus and anti-drift: recency-window goal recitation, shift-handover rituals (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited` on every threshold, zero command-count blocks on productive SSH work | not started | — | — | — | — |
@@ -245,3 +245,84 @@ this wave.
   load, and dropping them would break install verification — the warning is accepted, not papered over.
 - The wave is `in progress`, not `done`: it has no pushed CI run yet. By the sequential rule in this log,
   `done` needs a green run that measured this exact SHA.
+
+
+### Wave 28.2 — lean companion ecosystem bridges: quota/budget reserve (28.2A) and delegation/`ctx.llm`/ACP (28.2B)
+
+Two halves, one landing commit `9951340` on `v28-master`; this documentation commit follows it. The wave
+lives in `packages/plugin/tests/test_v28_02a_quota_budget.py` (`9` cases) and
+`packages/plugin/tests/test_v28_02b_delegation_acp.py` (`17` cases), plus one regression case added to
+`test_v28_01_sdk_foundation.py`. The version stays `27.0.0`; no tag, Release or catalog entry is cut.
+
+- [x] 28.2A quota headroom — `_host/quota_bridge.py` reads `$HERMES_HOME/quota_cache.json` (freshness
+      TTL, rolling windows, reset timestamps, special-reset windows) and otherwise calls the host's
+      read-only `agent.account_usage.fetch_account_usage(..., read_only=True)`; `read_provider_headroom`
+      does zero network I/O and never rotates credentials. At `>=90%` used it selects a healthier
+      `advanced-delegation` route (`fast`/`deep`/`local`) and rotates credentials on `429` via the host's
+      retry-after parser before parking.
+- [x] 28.2A paused timer — when every eligible route is exhausted the scope parks in
+      `paused_quota_timer` with a persisted watchdog alarm; `_watchdog/sweep.py` fires the wake at
+      `reset_at + 60s`, independent of the 1 s idle loop. `hermes_bridge` / pre-LLM hooks consult the
+      bridge on high-fanout spawns and API errors.
+- [x] 28.2A budget reserve — `_hooks/telemetry_budget.py` prices usage through the host's
+      `agent.usage_pricing.CostResult` (with the local fallback), honors `0 = unlimited` for both
+      `max_cost_usd` and `max_tokens`, locks `15%` for `@verifier`/judges and `@synthesizer`, downshifts
+      helpers at `75%`, and records the wrap-up directive at `85%` so verified work still lands at cap.
+- [x] 28.2B delegation reuse — `_host/delegation_compat.py` reads `delegation.backends.model_map`
+      (`fast`/`deep`/`local`), `profile_routes.profiles`, and
+      `$HERMES_HOME/plugin-data/advanced-delegation/routing-ledger.jsonl` read-only, redacting every
+      secret key; role profiles, `.swarm/project.yaml` and `hive_spawn` can bind a seat to `route:` or
+      `profile_route:`, and `/swarm routes` plus the read-only `plugin.hermes-swarm.delegation_routes`
+      RPC expose the table with a pointer to `hermes delegation config`.
+- [x] 28.2B zero `DelegationProvider` collision — `plugin.yaml` adds `delegation_provider_opt_in`
+      (default `false`); `register()` only calls the legacy `_register_delegation_provider` when that
+      key is explicitly enabled, with `_RUNTIME_CONFIG_DEFAULTS` / `policies.CONFIG_DEFAULTS` parity.
+      `test_register_never_adds_competing_delegation_provider_by_default` proves an importable
+      `agent.delegation_provider` still receives no registration by default and exactly one when opted in.
+- [x] 28.2B `ctx.llm` micro-calls and optional ACP — `_host/acp_worker.py` registers the three plugin
+      auxiliary tasks (`hermes_swarm_steward`, `hermes_swarm_canonicalizer`,
+      `hermes_swarm_utterance_classifier`) and routes one-shot micro-calls through
+      `ctx.llm.complete(..., task=...)`, returning `{ok: false}` when the host has no `ctx.llm`. It wraps
+      `agent.acp_client` as `driver='acp'`, confined to the lane worktree, clamped to `depth=1`, and
+      checked post-turn by the verifier; `host_adapter` exposes the optional `delegation` / `acp_client` /
+      `plugin_llm` seams.
+- [x] 28.2B Cockpit — `packages/desktop/src/13b-settings.js` adds the read-only "Advanced Delegation
+      Routes" view (no secret values, `hasKey` boolean only) and `packages/desktop/plugin.js` is rebuilt;
+      `node packages/desktop/build.mjs` is byte-stable.
+- [x] Reported issues classified: the `test_v28_01` session-folder failure reproduces when the host's
+      `agent.runtime_cwd.resolve_agent_cwd` is importable and returns the daemon launch dir (it
+      pre-dates 28.2, same behaviour at HEAD in that environment); `_tools/common.resolve_agent_cwd`
+      now consults `ctx.session_cwd` first and the regression case covers both paths. The visual-oracle
+      browser console error did not reproduce: `browser_verify.mjs` ends
+      `ALL BROWSER VERIFICATION CHECKS PASSED` with `Zero console errors` and `Zero uncaught page
+      errors`. The stale `docs/ARCHITECTURE.md` §2 inventory was wave-caused and is regenerated last
+      with `scripts/verify_doc_truth.py --write` (`doc truth: OK`).
+- [x] Wave-caused test failure fixed: adding the new config key tripped
+      `test_v23_needs_you_sse_config_parity_and_install_uninstall` on the missing runtime/policy
+      defaults; both default tables were updated and the case passes.
+- [x] Full suite, no `--deselect`, no `--basetemp`, Python `3.11.15`: `python -m pytest
+      packages/plugin/tests -q` → **`27 failed, 1731 passed, 18 skipped, 2 errors in 420.29s`**.
+      Against the HEAD-only worktree run on this host (`28 failed, 1683 passed, 17 skipped, 2 errors`),
+      the failure set is a strict subset (29 entries vs 30; zero new failures). The failures are
+      host-environment only: 2 `hermes_yaml` cases fail with `ModuleNotFoundError: ruamel`, and the rest
+      fail because a python-spawned `git`/`bash` cannot create MSYS shared objects on this box
+      (`NtCreateDirectoryObject(...): 0xC0000022`, `exit 3221225794`) or because repo-root `tmp*`
+      test litter is not removable/copyable (`Errno 13 Permission denied`) — the same proof recorded
+      for Wave 28.1, with the Windows CI leg at `63c94f7` running the same cases green.
+- [x] Python `3.14.9` targeted wave run: `test_v28_01_sdk_foundation.py` + both 28.2 test files →
+      `35 passed`; desktop `surface.test.mjs` → `ALL CHECKS PASSED`; `browser_verify.mjs` →
+      `ALL BROWSER VERIFICATION CHECKS PASSED`.
+
+**Residual deferrals (named, not silent).**
+
+- The wave is `in progress`, not `done`: neither `9951340` nor this documentation commit has a pushed
+  CI run yet; by the sequential rule, `done` needs a green run measuring that SHA.
+- The legacy `DelegationProvider` is intentionally **not** registered by default; an operator who
+  still wants `swarm_model_tiers` role routing through `/delegation` must set
+  `delegation_provider_opt_in: true`. `advanced-delegation` remains the sole default owner of
+  delegation routing, keeping `/delegation` and `delegate_task` prompt caching undisturbed.
+- ACP execution is optional per seat and requires the host's `agent.acp_client`; without it the seat
+  reports a typed unavailable error instead of falling back silently. `ctx.llm` micro-calls degrade to
+  `{ok: false}` on hosts without the auxiliary-task API.
+- The quota bridge depends on the companion `rarf/hermes-quota-plugin` cache or the host's read-only
+  `account_usage` snapshot; it does not implement a billing engine or network quota polling.
