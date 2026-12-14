@@ -137,6 +137,11 @@ deferred v27 turn-loop, daemon and metric items (`MOD-05`, `FRIC-03/04/05/07`, `
       transient `database is locked` (or a row the cancel path had already parked) reported "not
       released" for a row that was released. The flag is now the outcome — a row that is neither
       `active` nor `spawning` is released — and the case re-releases an already-parked row to pin it.
+- [x] **The macOS leg exposed the other half of the same race** (`49227651015`): the same case then
+      failed on `member.state != 'active'`, because abandonment is asynchronous (the record is
+      published, then the row is parked on the detach path) and the test's connection could hold a WAL
+      read snapshot from its earlier reads. The case now waits (5s) for both facts on a re-read
+      snapshot, so a genuinely unreleased row still fails while the ordering of two writers does not.
 - [ ] CI run for the landing SHA — `pending`. The wave stays `in progress` until that pushed run is green;
       no local-only `-n auto` or 3.11–3.13 run is claimed (this host has no `xdist` and no 3.11–3.13
       environment with the plugin's dependencies installed).
