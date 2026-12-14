@@ -25,11 +25,13 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 >
 > **v28 is in progress on `v28-master`, and the version stays `27.0.0`.** `Wave 28.0` (`v27.0.0`
 > residual closure) landed at `d46ab78` and its landing commit carries a green 8/8 CI run;
-> `Wave 28.1` (one SDK seam, manifest v2, gateway-safe cwd, conversation rooms) landed at `ba49c35`
-> and `Wave 28.2` (quota/budget reserve, advanced-delegation reuse, `ctx.llm` micro-calls and optional
-> `agent.acp_client` workers) is verified locally on `v28-master`; both remain `in progress` until
-> their own pushed CI runs measure them. No v28 wave cuts a tag, a GitHub Release or a marketplace
-> listing — [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) is the authoritative status.
+> `Wave 28.1` (one SDK seam, manifest v2, gateway-safe cwd, conversation rooms) landed at `ba49c35`,
+> `Wave 28.2` (quota/budget reserve, advanced-delegation reuse, `ctx.llm` micro-calls and optional
+> `agent.acp_client` workers) landed at `9951340`, and `Wave 28.3` (`.swarm/` project tree, 3-layer
+> hot-reload cascade, isolated folderless Topic Spaces and `.swarmpack` bundles) landed at `794c6cd`;
+> all three are verified locally on `v28-master` and remain `in progress` until their own pushed CI
+> runs measure them. No v28 wave cuts a tag, a GitHub Release or a marketplace listing —
+> [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) is the authoritative status.
 >
 > **How v27 got here.** Five waves, all recorded in
 > [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) — that file is the authoritative

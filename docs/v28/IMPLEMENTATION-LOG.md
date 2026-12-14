@@ -26,7 +26,7 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | done | `d46ab78` (landing) + `ef773d4`, `37bc57c`, `c163f11`, `63c94f7` (CI-driven fixes) | [run 49234907483](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483) at `63c94f7`, 8/8 jobs success — the wave's landing commit is the first of its five commits | `python -m pytest packages/plugin/tests -q` → `1713 passed, 17 skipped in 562.51s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); CI at `63c94f7`: ubuntu 3.11 `1701 passed, 29 skipped`, 3.13 `1701 passed, 29 skipped`, 3.14 `1701 passed, 29 skipped`, macos 3.11 `1702 passed, 28 skipped`, windows 3.11 `1709 passed, 21 skipped` | First wave; started from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). No local `-n auto`/3.11–3.13 claim: this host has no `xdist` and no 3.11–3.13 environment with the plugin's dependencies, which is why those legs are the CI matrix's job and why the matrix is now blocking on them. |
 | **28.1** | Official Hermes Plugin SDK foundation: manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id` bindings, zero core/`Popen` monkeypatching, Catalog Rules 6/8/9/11/12 | in progress | `ba49c35` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1707 passed, 18 skipped, 26 failed in 512.37s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); Python 3.11.15 leg in *Wave evidence*; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED` | Two halves, two test files (`test_v28_01a_sdk_foundation.py` = 28.1A, `test_v28_01_sdk_foundation.py` = 28.1B). All 26 local failures reproduce on a HEAD-only worktree in this same host; the one wave-caused failure (stale `§2` inventory) is fixed. `provides_locales` and the installer-only `provides_commands`/`provides_skills` keys are deferred/deliberate - see *Wave evidence*. |
 | **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | in progress | `9951340` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1731 passed, 18 skipped, 27 failed, 2 errors in 420.29s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests on Python 3.14.9 -> `35 passed`; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`; `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED` (zero console/page errors) | Two halves, two test files (`test_v28_02a_quota_budget.py` = 28.2A, `test_v28_02b_delegation_acp.py` = 28.2B). Legacy `DelegationProvider` is opt-in only (default off, `delegation_provider_opt_in: false`) so `advanced-delegation` owns delegation routing. Failure set is a strict subset of HEAD's (zero wave-caused failures after fixes); stale `§2` inventory regenerated last. |
-| **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | not started | — | — | — | — |
+| **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | in progress | `794c6cd` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1740 passed, 18 skipped, 27 failed, 2 errors in 439.14s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Six new `_spaces/*.py` modules plus `test_v28_03_spaces_and_cascade.py`; `space_bindings` is an additive `CREATE TABLE IF NOT EXISTS` table in `session_lineage.db` at unchanged `LINEAGE_SCHEMA_VERSION = 2`. All 29 failure entries reproduce at `86df2f0` in this environment (zero wave-caused failures); stale `§2` inventory regenerated last. |
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up: single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / `workstreams/<ws>/` / `leases/<step>/`, stateless helpers, zero dead lease directories after `scope_close` | not started | — | — | — | — |
 | **28.5** | Long-horizon focus and anti-drift: recency-window goal recitation, shift-handover rituals (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited` on every threshold, zero command-count blocks on productive SSH work | not started | — | — | — | — |
 | **28.6** | Dual human interaction modes (`pyramid` default, `room` opt-in), Primary concierge, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice` | not started | — | — | — | — |
@@ -326,3 +326,94 @@ lives in `packages/plugin/tests/test_v28_02a_quota_budget.py` (`9` cases) and
   `{ok: false}` on hosts without the auxiliary-task API.
 - The quota bridge depends on the companion `rarf/hermes-quota-plugin` cache or the host's read-only
   `account_usage` snapshot; it does not implement a billing engine or network quota polling.
+
+### Wave 28.3 — `.swarm/` project architecture, 3-layer config cascade and folderless Topic Spaces
+
+One landing commit `794c6cd` on `v28-master`; this documentation commit follows it. New code lives in
+`packages/plugin/_spaces/{__init__,_common,watcher,cascade,resolver,packs}.py` (`6` modules) with
+`packages/plugin/tests/test_v28_03_spaces_and_cascade.py` (`9` cases), plus edits to
+`_bus/lineage.py` (`space_bindings`), `_hooks/lifecycle.py` (session-delete purge wrapper),
+`_tools/scope.py` (folderless scope-open binding + shadow repo), `commands.py`
+(`/swarm space|init|pack`) and `store_schema.py` (`LINEAGE_TABLES` metadata). The version stays
+`27.0.0`; no tag, Release or catalog entry is cut.
+
+- [x] Homeless/default-directory isolation — `_spaces/resolver.py` classifies unset/`$HERMES_HOME`/
+      `$HERMES_HOME/workspace`/`$HOME`/OS temp roots/`/` as `homeless_default`; every conversation is
+      bound to its own Topic Space under `plugin_data_dir("hermes-swarm")/spaces/<YYYYMMDD>-<slug>-<id6>/`
+      with `deliverables/`, `sources/` and the standard `.swarm/` tree. Two concurrent folderless chats
+      get distinct Topic Spaces and persisted bindings
+      (`test_two_concurrent_folderless_chats_get_isolated_topic_spaces`), and a repeat resolve reuses the
+      same space (`created: false`).
+- [x] Named Spaces — `/swarm space list|save <name>|attach <name>|detach` promotes the current Topic
+      Space in place to permanent `spaces/<name>/`, attaches a chat to an existing Named Space, and
+      detaches; `save_space`/`attach_space`/`detach_space` keep `(conversation_id -> space_path)` rows in
+      `session_lineage.db` (`space_bindings`, additive schema).
+- [x] 3-layer cascade with live hot-reload — `_spaces/cascade.py` resolves
+      `Global ($HERMES_HOME/swarm/config.yaml, taste.md, roles/workflows/rubrics/templates)` ->
+      `Project/Attached Space (project.yaml, local.yaml, PINNED.md, roles/workflows/rubrics/templates)` ->
+      per-run override via recursive `deep_merge`. Every YAML/Markdown read is keyed on
+      `(mtime_ns, size)` through `_spaces/watcher.py`, so on-disk edits are visible on the next resolve
+      without restart (`test_cascade_hot_reloads_yaml_and_markdown_without_restart`).
+- [x] Ghost Mode (`hidden_in_bus`) — the same `.swarm` tree is stored under
+      `plugin-data/hermes-swarm/project-dna/<realpath_sha12>` and writes zero files into `project_root`
+      (`test_hidden_in_bus_leaves_zero_files_in_project_root`), including the `/swarm init` command path.
+- [x] Portable `.swarmpack` bundles — `/swarm pack export|import <file.swarm.yaml>` exports only
+      `project.yaml`, `PINNED.md` and `roles/workflows/rubrics/templates/wiki`; `local.yaml`, `outbox/`,
+      `tools/`, secret-named files are excluded, home-directory prefixes are redacted, and traversal
+      entries are refused on import (`test_pack_round_trip_and_excludes_personal_data`).
+- [x] `/swarm init [--link]` — creates the standard tree and global library, detects existing
+      `AGENTS.md`/`CLAUDE.md`/`.claude`/`.cursorrules`, and optionally links them into
+      `.swarm/wiki/INSTRUCTIONS.md` (`test_init_detects_instruction_files_and_writes_standard_tree`).
+- [x] Scope integration and deletion purge — `_tools/scope.py` resolves a folderless root scope's open
+      into its bound Topic/Named Space, records `space_kind`/`space_name`/`space_path` in the loop spec
+      and eagerly materializes the space shadow repo
+      (`test_hive_scope_open_in_default_dir_uses_topic_space`). `_hooks/lifecycle.py` wraps
+      `_hooks.session_maps._on_session_delete` so deleting a chat immediately purges its unpinned
+      ephemeral Topic Space while pinned Named Spaces survive
+      (`test_on_session_delete_purges_unpinned_topic_spaces`).
+- [x] Schema migration review — `space_bindings` and `idx_space_bindings_path` are appended to
+      `_LINEAGE_V2_STATEMENTS` as `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`;
+      `LINEAGE_SCHEMA_VERSION` stays `2`. Read helpers (`space_binding_get`, `space_binding_list`) open
+      the DB read-only, return empty on a table-less pre-28.3 DB and never create or mutate it; the first
+      write (`space_binding_set`) migrates lazily inside the existing write transaction and preserves
+      existing `swarm_catalog` rows (verified by an isolated probe against a hand-built v2 DB without the
+      table: reads returned `None`/`[]` with `user_version = 2` and no new table, then the write created
+      the table + index and kept the pre-existing catalog row).
+- [x] Cascade review — the combined diff contains no second config-cascade resolver: `_spaces/cascade.py`
+      is the single 3-layer merge owner and `_spaces/watcher.py` the single signature cache. The
+      per-layer lazy loader shims in `_tools/scope.py`, `_hooks/lifecycle.py` and `commands.py` are
+      bootstrap helpers, and `commands._command_conversation_key` mirrors `resolver.conversation_key`
+      (noted as a cleanup deferral below).
+- [x] New wave tests: `.venv311` Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_03_spaces_and_cascade.py -q` -> `9 passed`.
+- [x] Full suite, no `--deselect`, no `--basetemp`, Python `3.11.15`: `python -m pytest
+      packages/plugin/tests -q` -> **`27 failed, 1740 passed, 18 skipped, 1 warning, 2 errors in
+      439.14s`**. Failure classification against `86df2f0`: a clean `86df2f0` worktree run of the same
+      `29` node ids in the same `.venv311` returns `26 failed, 1 passed, 2 errors`; the 27th failure
+      (`test_v14_vision_primary.py::test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions`)
+      is checkout-path dependent — it passes when the worktree path lacks the literal `hermes-swarm` and
+      fails at both `86df2f0` and HEAD when the path contains `hermes-swarm` (reproduced in a
+      `hermes-swarm-baseline` worktree), because the temp path string matches the memory-pollution guard
+      regex. The remaining failures are host-environment only: 2 `ModuleNotFoundError: ruamel` imports
+      from the host's `hermes-agent`, MSYS `NtCreateDirectoryObject(...): 0xC0000022` failures for
+      python-spawned `git`/`bash`, and repo-root temp-dir permission errors (`Errno 13`). Zero
+      wave-caused failures.
+- [x] Doc truth — `scripts/verify_doc_truth.py` failed only on the stale `§2` inventory before
+      regeneration; regenerated last with `scripts/verify_doc_truth.py --write` -> `doc truth: OK`, and
+      `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
+
+**Residual deferrals (named, not silent).**
+
+- The wave is `in progress`, not `done`: neither `794c6cd` nor this documentation commit has a pushed
+  CI run yet; by the sequential rule, `done` needs a green run measuring that SHA.
+- Wave 28.4 owns the 3-tier file-backed brain and lease fold-up; this wave creates `.swarm/brain/` only
+  as the standard scaffold directory, with no brain files or fold-up lifecycle.
+- The 3-layer cascade is available through `_spaces.resolve_cascade` and the `/swarm`, `hive_scope`
+  paths added here; pre-existing delegation/route readers still read `.swarm/project.yaml` directly and
+  are not migrated to the cascade in this wave.
+- `commands._command_conversation_key` duplicates the env/room lookup in `resolver.conversation_key`;
+  a follow-up can delegate to the resolver helper so the two cannot drift.
+- `/swarm init --link` only writes `.swarm/wiki/INSTRUCTIONS.md`; it never edits existing
+  `AGENTS.md`/`CLAUDE.md`/`.cursorrules` files.
+- `_LINEAGE_V2_STATEMENTS` grows a third table while `LINEAGE_SCHEMA_VERSION` remains `2`; an older
+  plugin build reading a migrated DB ignores `space_bindings` (no existing statements were altered).
