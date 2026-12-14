@@ -284,6 +284,35 @@ def test_doc_truth_flags_a_stamp_that_is_not_a_commit(mini_repo: Path):
     assert "not a commit" in result.stdout, result.stdout
 
 
+def test_doc_truth_cannot_call_a_shallow_ancestor_stamp_fabricated(mini_repo: Path, tmp_path: Path):
+    """CI checks out with `fetch-depth: 1`; an ancestor stamp must read as unverifiable, not fake.
+
+    The gate's stamp is the commit it measured at, which is by definition the parent of the commit
+    that carries it. A shallow clone holds only the tip, so `cat-file` on the stamp fails there —
+    that is missing history, not a fabricated SHA, and failing on it accused a correct document on
+    every CI job at once.
+    """
+    _run(SCRIPTS / "verify_doc_truth.py", "--root", str(mini_repo), "--write")
+    _git(mini_repo, "-c", "user.email=test@example.invalid", "-c", "user.name=test", "commit", "-qam", "second")
+    shallow = tmp_path / "shallow"
+    clone = subprocess.run(
+        ["git", "clone", "--depth", "1", "--no-local", str(mini_repo), str(shallow)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert clone.returncode == 0, clone.stderr
+    assert subprocess.run(
+        ["git", "-C", str(shallow), "rev-parse", "--is-shallow-repository"],
+        capture_output=True, text=True, timeout=60,
+    ).stdout.strip() == "true"
+
+    result = _run(SCRIPTS / "verify_doc_truth.py", "--root", str(shallow))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "shallow" in result.stdout, result.stdout
+    # The same stamp in a complete repository is still a hard failure (the negative case above).
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Part A of Wave 28.0 — the deferred v27 turn-loop / daemon / metric *wiring*
 # ══════════════════════════════════════════════════════════════════════════════

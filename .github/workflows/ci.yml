@@ -43,7 +43,12 @@ jobs:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
+      # Full history: the plugin suite runs `scripts/verify_doc_truth.py`, whose §2 stamp is an
+      # ancestor commit. A shallow checkout cannot resolve it, so the gate could not tell a
+      # correct stamp from a fabricated one.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -480,6 +485,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
