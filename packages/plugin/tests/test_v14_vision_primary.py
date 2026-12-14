@@ -44,6 +44,8 @@ loop_driver = load("loop_driver")
 policies = load("policies")
 watchdog = load("watchdog")
 event_hub = load("event_hub")
+wake_steer = load("_runner.wake_steer")
+runtime_kv = load("_runner.runtime_kv")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
@@ -702,6 +704,94 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
     assert rej_post["ok"] is False
     assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(ws_dir / "after_cancel.py"), "content": "ok=1\n"}, session_id=owner) is None
     assert ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "print('unlocked')"}, session_id=owner) is None
+
+
+def test_v14_reopen_pushback_wake_survives_lost_wake_cas(v14_env, monkeypatch):
+    """A reopen pushback must never come back ``ok`` + ``reopened`` with ``woke == []``.
+
+    The worker that parks a teammate after its turn (or a watchdog sweep) can move the
+    roster row between ``wake_teammate``'s read and its ``roster_try_wake`` CAS. When the
+    row turns ``active`` under that race and no live runner can take the steer, the wake
+    used to return ``{"woke": False, "steered": False}`` and the just-posted pushback was
+    dropped: ``hive_post(to='coordinator')`` answered ok+reopened with an empty ``woke``
+    list while the board message sat unread. The lost race must queue the wake durably and
+    say so. Windows runners lose it far more often than macOS/Linux because the parking
+    worker is slower to commit.
+    """
+    _, _, ctx = v14_env
+    owner = "sess_v14_cas_prim"
+    scope_id = "sw-v14-cas"
+    coord_sess = "sess_v14_cas_coord"
+
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": "CAS race scope"}, session_id=owner))["ok"] is True
+    assert json.loads(
+        tools.hive_spawn({"scope_id": scope_id, "name": "coordinator", "role": "coordinator", "brief": "Lead the build"}, session_id=owner)
+    )["ok"] is True
+    db_file = bus.db_path_for_owner(owner)
+    _promote_child(ctx, owner, db_file, scope_id, "coordinator", coord_sess)
+
+    real_try_wake = bus.roster_try_wake
+    lost_state = {"state": "active"}
+
+    def _flip_then_try_wake(conn, sid, cs, **kwargs):
+        """Move the row off 'waiting' first, exactly like a parking worker winning the race."""
+        if cs == coord_sess:
+            flip = sqlite3.connect(str(db_file), timeout=10.0)
+            try:
+                flip.execute(
+                    "UPDATE roster SET state = ? WHERE scope_id = ? AND child_session = ?",
+                    (lost_state["state"], sid, cs),
+                )
+                flip.commit()
+            finally:
+                flip.close()
+        return real_try_wake(conn, sid, cs, **kwargs)
+
+    monkeypatch.setattr(bus, "roster_try_wake", _flip_then_try_wake)
+    # No live runner holds the row, so the steer channel is gone: the steer miss used to be fatal.
+    monkeypatch.setattr(wake_steer, "steer_or_wake_active_runner", lambda *a, **k: False)
+
+    # Three close -> pushback cycles over the two losing states a racing writer can leave:
+    # 'active' (the worker that parks a teammate just after its turn) and 'spawning' (a
+    # fresh lane registration). Every reopen+wake must survive the lost CAS.
+    for cycle, state in enumerate(("active", "spawning", "active")):
+        lost_state["state"] = state
+        assert json.loads(
+            tools.hive_scope({"action": "close", "scope_id": scope_id, "summary": f"Pause {cycle}", "force": True}, session_id=owner)
+        )["ok"] is True
+        push = json.loads(
+            tools.hive_post({"to": "coordinator", "message": f"Cycle {cycle}: run responsive viewport checks"}, session_id=owner)
+        )
+        assert push["ok"] is True and push.get("reopened") is True, push
+        # The exact CI symptom was an empty list here.
+        assert push["woke"] == ["@coordinator"], push
+
+        conn = bus.connect(db_file)
+        try:
+            row = _wait_member_settled(conn, scope_id, coord_sess)
+            assert str(row.get("state") or "") != "retired", row
+            assert int(row.get("pending_wake") or 0) == 1, f"cycle {cycle} ({state}) dropped the wake: {row}"
+            payload = runtime_kv._kv_get(conn, scope_id, f"pending_wake:{coord_sess}")  # noqa: SLF001
+            assert isinstance(payload, dict), f"cycle {cycle} has no durable wake payload"
+            assert f"Cycle {cycle}: run responsive viewport checks" in str(payload.get("wakeup_text") or "")
+            assert str(payload.get("kind") or "") == "cas_race", payload
+        finally:
+            bus.close_pooled(db_file)
+
+    # A wake that never went out must not burn its ticket: the same ticket can still retry,
+    # and once delivered it dedupes like every other duplicate notification.
+    conn = bus.connect(db_file)
+    try:
+        first = wake_steer.notify_owner_or_wake(
+            conn, scope_id, scope_id, coord_sess, "Retry after a lost race", ticket=987654, board_seq=1
+        )
+        assert first.get("woke") or first.get("queued"), first
+        second = wake_steer.notify_owner_or_wake(
+            conn, scope_id, scope_id, coord_sess, "Retry after a lost race", ticket=987654, board_seq=1
+        )
+        assert second.get("deduped") is True, f"a delivered ticket must still dedupe: {second}"
+    finally:
+        bus.close_pooled(db_file)
 
 
 def test_v14_unconditional_skill_hermes_home_and_memory_quarantine(v14_env):
