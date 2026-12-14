@@ -3,6 +3,22 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## [0.27.1] — Memory guard false positive fixed
+
+**Release date:** 2026-12-15. **Status:** released as the annotated tag `v0.27.1` (pre-1.0 semver)
+with a published GitHub Release.
+
+- **Global memory guard:** bare `hermes-swarm` mentions and release/versioning notes are now
+  allowed in global memory; true orchestration directives remain blocked (`@coordinator`, `hive_*`,
+  swarm bus paths, `swarm-cooperation`, primary-orchestrator, vision-only primary, always
+  spawn/delegate, never code/patch/build, and narrow swarm proximity).
+- **Regression coverage:** the execute_code memory fixture now uses a true directive, with new
+  tests for the bare-name false positive.
+- **Version lockstep:** `0.27.1` in `plugin.yaml`, `packages/desktop/.hermes-package.json`, both
+  bundled skill frontmatters, the rebuilt `plugin.js` (`PLUGIN_VERSION_FALLBACK`, 29 modules), and
+  the Python manifest-version fallbacks (`_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`,
+  `_board/room_auth.py`). No other behaviour changed; persistence schema and tools are unchanged.
+
 ## [0.27.0] — Engine perfection: ground-truth verification, agent experience, lifecycle integrity and a fifteen-row SwarmBench
 
 **Release date:** 2026-12-14. **Status:** released as the annotated tag `v0.27.0` (pre-1.0 semver)

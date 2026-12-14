@@ -46,11 +46,11 @@ EVENT_HUB = _hub.EVENT_HUB
 
 resolve_role_profile = _policies.resolve_role_profile
 
-def _read_manifest_version(fallback: str = "0.27.0") -> str:
+def _read_manifest_version(fallback: str = "0.27.1") -> str:
     """Read the plugin version through the single ``_policies`` manifest parser."""
     return _policies.read_manifest_version(Path(__file__).resolve().parent.parent / "plugin.yaml", fallback)
 
-version = VERSION = _read_manifest_version("0.27.0")
+version = VERSION = _read_manifest_version("0.27.1")
 
 BOOT_EPOCH_ID = uuid.uuid4().hex[:16]
 

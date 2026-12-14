@@ -95,7 +95,7 @@ def ui_pref_defaults() -> dict[str, Any]:
     return {key: CONFIG_DEFAULTS[key] for key in UI_PREF_KEYS}
 
 
-MANIFEST_VERSION_FALLBACK = "0.27.0"
+MANIFEST_VERSION_FALLBACK = "0.27.1"
 # One parser for plugin.yaml: the manifest's top-level ``version:`` scalar.
 MANIFEST_VERSION_RE = re.compile(
     r"^\s*version\s*:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?\s*(?:#.*)?$",
