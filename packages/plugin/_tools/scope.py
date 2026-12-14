@@ -1,11 +1,116 @@
 """Swarm tools submodule: scope."""
 from __future__ import annotations
 
-import contextlib, json, os, re, time, uuid
+import contextlib, importlib, json, os, re, stat, sys, time, uuid
 from pathlib import Path
 from typing import Any
 
 from ._ref import tools_ref as _t
+
+_SPACES_RESOLVER: Any = None
+_SPACES_RESOLVER_PROBED = False
+
+
+def _looks_like_git_project(cwd: str) -> bool:
+    """A real repo checkout must stay a project even if its path is also a temp root."""
+    raw = str(cwd or "").strip()
+    if not raw:
+        return False
+    try:
+        return (Path(raw) / ".git").exists()
+    except OSError:
+        return False
+
+
+def _spaces_resolver() -> Any:
+    """Lazy ``_spaces.resolver`` (Wave 28.3) in package or flat load mode."""
+    global _SPACES_RESOLVER, _SPACES_RESOLVER_PROBED
+    if _SPACES_RESOLVER_PROBED:
+        return _SPACES_RESOLVER
+    _SPACES_RESOLVER_PROBED = True
+    try:
+        _SPACES_RESOLVER = importlib.import_module("._spaces.resolver", package=(__package__ or "").rpartition(".")[0])
+        return _SPACES_RESOLVER
+    except Exception:
+        pass
+    try:
+        _SPACES_RESOLVER = _t._import_parent_sibling("_spaces.resolver", "_spaces/resolver.py", required=False)
+        if _SPACES_RESOLVER is not None:
+            return _SPACES_RESOLVER
+    except Exception:
+        pass
+    try:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        _SPACES_RESOLVER = importlib.import_module("_spaces.resolver")
+    except Exception:
+        _SPACES_RESOLVER = None
+    return _SPACES_RESOLVER
+
+
+def _resolve_scope_space_root(cwd: str, session_id: str, goal: str, ctx: Any = None) -> dict[str, Any] | None:
+    """Resolve the isolated Topic Space / Named Space / project workspace for a root scope."""
+    if _looks_like_git_project(cwd):
+        return None
+    mod = _spaces_resolver()
+    if mod is None:
+        return None
+    try:
+        rec = mod.resolve_space(
+            cwd=cwd,
+            session_id=session_id,
+            topic=goal,
+            create=True,
+            ctx=ctx,
+        )
+    except Exception:
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _make_tree_writable(root: Path) -> None:
+    """Git objects are read-only on Windows; keep an owned shadow tree removable."""
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            with contextlib.suppress(OSError):
+                os.chmod(dirpath, stat.S_IRWXU)
+            for name in filenames:
+                with contextlib.suppress(OSError):
+                    os.chmod(os.path.join(dirpath, name), stat.S_IREAD | stat.S_IWRITE)
+            for name in dirnames:
+                with contextlib.suppress(OSError):
+                    os.chmod(os.path.join(dirpath, name), stat.S_IRWXU)
+    except Exception:
+        return
+
+
+def _ensure_space_shadow_repo(conn: Any, scope_id: str, project_root: str) -> None:
+    """Eagerly materialize a Topic/Named Space shadow repo before the watchdog boot pass.
+
+    Topic spaces live under plugin-data (never git trees). Creating their shadow repo on
+    the scope-open path means the watchdog skips the lazy git bootstrap and its background
+    handle never races a partition cleanup; the owned tree is kept removable on Windows.
+    """
+    if not scope_id or not project_root:
+        return
+    try:
+        try:
+            from .._runner import shadow_git as sg  # type: ignore[import-not-found]
+        except Exception:
+            sg = _t._import_parent_sibling("_runner.shadow_git", "_runner/shadow_git.py", required=False)
+        if sg is None:
+            return
+        bus_root = _t._bus_root_for_conn(conn)
+        if not bus_root:
+            return
+        shadow = Path(str(sg.shadow_dir(bus_root, scope_id) or ""))
+        if not (shadow / "HEAD").is_file():
+            sg.ensure_shadow_repo(project_root, bus_root, scope_id)
+        _make_tree_writable(shadow)
+    except Exception:
+        return
+
 
 def _current_session_key() -> str:
     try:
@@ -169,6 +274,21 @@ def _open_scope_impl(
                 if val and val not in ("/", "\\"):
                     inferred_root = val
                     break
+    if not inferred_root and not parent_scope_id:
+        # Wave 28.3: a folderless chat in Hermes's default directory gets its own isolated
+        # Topic Space (or its attached Named Space) instead of sharing the default cwd.
+        cwd_now = _t.resolve_agent_cwd(ctx)
+        space_rec = _resolve_scope_space_root(cwd_now, sess, vision_anchor.get("goal", ""), ctx)
+        if isinstance(space_rec, dict):
+            sp_kind = str(space_rec.get("kind") or "").strip()
+            sp_root = str(space_rec.get("space_path") or "").strip()
+            if sp_kind:
+                loop_spec["space_kind"] = sp_kind
+            if str(space_rec.get("space_name") or "").strip():
+                loop_spec["space_name"] = str(space_rec.get("space_name") or "").strip()
+            if sp_kind and sp_kind != "project" and sp_root:
+                inferred_root = sp_root
+                loop_spec["space_path"] = sp_root
     if inferred_root:
         loop_spec.setdefault("project_root", inferred_root)
         loop_spec.setdefault("cwd", inferred_root)
@@ -288,6 +408,8 @@ def _open_scope_impl(
     actual_root = str((scope or {}).get("root_swarm_id") or (scope or {}).get("scope_id") or root_swarm_id)
     _t._driver.remember_scope_owner(actual_root)
     if ctx is not None:
+        if str(loop_spec.get("space_kind") or "") in ("topic", "named") and actual_sid and inferred_root:
+            _ensure_space_shadow_repo(conn, actual_sid, inferred_root)
         _t._ensure_watchdog_started(ctx)
     return scope if isinstance(scope, dict) else {"scope": scope}
 
@@ -1007,6 +1129,9 @@ def _scope_action_launch(
     scope_id = str((scope or {}).get("scope_id") or "").strip()
     if not scope_id:
         return _t._fail("launch could not open a scope", error_code="internal_error")
+    stored_root = _t._scope_project_root(conn, scope_id)
+    if stored_root:
+        project_root = stored_root
     repo_info = _scope_record_repo(conn, scope, session_id=session_id, decision=dict(repo_decision or {}))
     reused = bool((scope or {}).get("reused_existing"))
     steps_before = int(

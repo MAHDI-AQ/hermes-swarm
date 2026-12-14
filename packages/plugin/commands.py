@@ -938,6 +938,267 @@ def _agent_cwd() -> Path:
     return Path.cwd()
 
 
+def _spaces_submodule(name: str) -> Any:
+    """Import ``_spaces.<name>`` (Wave 28.3) in package or flat load mode."""
+    root_pkg = (__package__ or "").strip()
+    if root_pkg:
+        try:
+            return importlib.import_module(f"{root_pkg}._spaces.{name}")
+        except Exception:
+            pass
+    try:
+        root = str(Path(__file__).resolve().parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module(f"_spaces.{name}")
+    except Exception:
+        return None
+
+
+def _command_conversation_key(session: str) -> str:
+    """Conversation id for space bindings: env/room map, falling back to the session id."""
+    try:
+        env_fn = getattr(_rs, "_conversation_env", None)
+        if callable(env_fn):
+            conv = str(env_fn() or "").strip()
+            if conv:
+                return conv
+    except Exception:
+        pass
+    if session:
+        try:
+            room_fn = getattr(_rs, "_room_key_for_session", None)
+            if callable(room_fn):
+                room = str(room_fn(session) or "").strip()
+                if room:
+                    return room
+        except Exception:
+            pass
+    return session
+
+
+def _command_cwd(ctx: Any = None) -> Path:
+    """Session cwd for space commands: ctx.session_cwd first, then the gateway-safe resolver."""
+    getter = getattr(ctx, "session_cwd", None) if ctx is not None else None
+    if callable(getter):
+        try:
+            text = str(getter() or "").strip()
+            if text and Path(text).is_dir():
+                return Path(text)
+        except Exception:
+            pass
+    return _agent_cwd()
+
+
+def _spaces_direct_rest(raw: str) -> tuple[str, str] | None:
+    """``(verb, rest)`` for /swarm init|space|pack, or ``None`` when it is a goal."""
+    words = (raw or "").split()
+    if not words:
+        return None
+    head = words[0].lower()
+    if head == "space":
+        sub = words[1].lower() if len(words) > 1 else "list"
+        if sub in ("list", "ls", "save", "attach", "detach"):
+            return "space", " ".join(words[1:]).strip()
+        return None
+    if head == "init":
+        rest_words = [w.lower() for w in words[1:]]
+        if all(w in ("--link", "link") for w in rest_words):
+            return "init", " ".join(words[1:]).strip()
+        return None
+    if head == "pack":
+        if len(words) > 1 and words[1].lower() in ("export", "import"):
+            return "pack", " ".join(words[1:]).strip()
+        return None
+    return None
+
+
+def _space_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm space list|save <name>|attach <name>|detach`."""
+    resolver = _spaces_submodule("resolver")
+    if resolver is None:
+        return "hermes-swarm: Topic Spaces are unavailable in this build (spaces resolver not loaded)."
+    words = (rest or "").split()
+    sub = words[0].lower() if words else "list"
+    conv = _command_conversation_key(session)
+    try:
+        if sub in ("list", "ls"):
+            data = dict(resolver.list_spaces(conversation_id=conv, session_id=session) or {})
+            lines = ["Topic Spaces & Named Spaces", f"  root        {data.get('spaces_root') or ''}"]
+            cur = data.get("current") or {}
+            if cur:
+                label = str(cur.get("kind") or "topic")
+                name = str(cur.get("space_name") or "").strip()
+                suffix = f" · {name}" if name else ""
+                lines.append(f"  current     {cur.get('space_path')} ({label}{suffix})")
+            else:
+                lines.append("  current     (this chat has no space yet; one is created on first use)")
+            named = list(data.get("named") or [])
+            if named:
+                lines.append("  named spaces:")
+                for item in named[:20]:
+                    lines.append(f"    · {item.get('name')}  {item.get('space_path')}")
+            bindings = list(data.get("bindings") or [])
+            lines.append(f"  bindings    {len(bindings)} conversation(s)")
+            lines.append("  /swarm space save <name> promotes this Topic Space; attach/detach switches chats.")
+            return "\n".join(lines)
+        if sub == "save":
+            name = words[1] if len(words) > 1 else ""
+            if not name:
+                return "Usage: /swarm space save <name>"
+            topic = " ".join(words[2:]).strip() if len(words) > 2 else ""
+            res = dict(
+                resolver.save_space(
+                    conv,
+                    name,
+                    session_id=session,
+                    topic=topic,
+                    cwd=_command_cwd(ctx),
+                    ctx=ctx,
+                )
+                or {}
+            )
+            if not res.get("ok"):
+                return f"hermes-swarm: could not save space — {_rs._flat(res.get('error') or 'refused', 160)}."
+            return (
+                f"Named Space saved · {res.get('space_name') or name}\n"
+                f"  path        {res.get('space_path')}\n"
+                "  permanent; it survives chat deletion and can be attached with /swarm space attach <name>."
+            )
+        if sub == "attach":
+            name = words[1] if len(words) > 1 else ""
+            if not name:
+                return "Usage: /swarm space attach <name>"
+            res = dict(resolver.attach_space(conv, name, session_id=session) or {})
+            if not res.get("ok"):
+                return f"hermes-swarm: could not attach space — {_rs._flat(res.get('error') or 'refused', 160)}."
+            return (
+                f"Attached to Named Space · {res.get('space_name') or name}\n"
+                f"  path        {res.get('space_path')}\n"
+                "  /swarm space detach returns this chat to the default workspace."
+            )
+        if sub == "detach":
+            res = dict(resolver.detach_space(conv, session_id=session) or {})
+            if not res.get("ok"):
+                return f"hermes-swarm: could not detach space — {_rs._flat(res.get('error') or 'refused', 160)}."
+            prev = (res.get("previous") or {}).get("space_path") if isinstance(res.get("previous"), Mapping) else ""
+            if res.get("detached"):
+                return (
+                    "Detached from space\n"
+                    f"  was         {prev or '(unknown)'}\n"
+                    + ("  purged      ephemeral Topic Space removed\n" if res.get("purged_topic") else "")
+                    + "  this chat now resolves its own workspace again."
+                )
+            return "This chat is not attached to any space."
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        return f"hermes-swarm: space command failed ({_rs._flat(str(exc), 140)})."
+    return "Usage: /swarm space list|save <name>|attach <name>|detach"
+
+
+def _init_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm init [--link]` — create the standard ``.swarm`` tree and detect instructions."""
+    resolver = _spaces_submodule("resolver")
+    if resolver is None:
+        return "hermes-swarm: /swarm init is unavailable in this build (spaces resolver not loaded)."
+    link = any(w.lower() in ("--link", "link") for w in (rest or "").split())
+    conv = _command_conversation_key(session)
+    try:
+        res = dict(
+            resolver.init_space(
+                cwd=_command_cwd(ctx),
+                session_id=session,
+                conversation_id=conv,
+                link=link,
+                ctx=ctx,
+            )
+            or {}
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"hermes-swarm: init failed ({_rs._flat(str(exc), 140)})."
+    if not res.get("ok"):
+        return f"hermes-swarm: init failed — {_rs._flat(res.get('error') or 'refused', 160)}."
+    lines = [
+        "Swarm workspace initialized",
+        f"  kind        {res.get('kind')}",
+        f"  space       {res.get('space_path')}",
+        f"  control     {res.get('swarm_dir')}",
+    ]
+    if res.get("hidden"):
+        lines.append("  storage     hidden_in_bus (zero files written to the project root)")
+    detected = list(res.get("detected_instructions") or [])
+    if detected:
+        note = " · linked into .swarm/wiki/INSTRUCTIONS.md" if res.get("linked") else " · optional: /swarm init --link"
+        lines.append("  detected    " + ", ".join(detected) + note)
+    else:
+        lines.append("  detected    none (AGENTS.md / CLAUDE.md / .claude / .cursorrules optional)")
+    lines.append("  next        tiny: project.yaml · local.yaml · PINNED.md · brain/ roles/ workflows/ rubrics/ templates/ wiki/ tools/ outbox/")
+    return "\n".join(lines)
+
+
+def _pack_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm pack export|import <file.swarm.yaml>` — portable ``.swarm`` bundles."""
+    resolver = _spaces_submodule("resolver")
+    packs = _spaces_submodule("packs")
+    if resolver is None or packs is None:
+        return "hermes-swarm: /swarm pack is unavailable in this build (packs not loaded)."
+    words = (rest or "").split()
+    if len(words) < 2 or words[0].lower() not in ("export", "import"):
+        return "Usage: /swarm pack export|import <file.swarm.yaml>"
+    op = words[0].lower()
+    raw_path = " ".join(words[1:]).strip()
+    conv = _command_conversation_key(session)
+    cwd = _command_cwd(ctx)
+    try:
+        rec = dict(
+            resolver.resolve_space(
+                cwd=cwd,
+                session_id=session,
+                conversation_id=conv,
+                create=True,
+                ctx=ctx,
+            )
+            or {}
+        )
+        if not rec.get("ok"):
+            return f"hermes-swarm: pack failed — {_rs._flat(rec.get('error') or 'no workspace', 140)}."
+        kind = str(rec.get("kind") or "project")
+        space_path = Path(str(rec.get("space_path") or cwd))
+        target = Path(raw_path).expanduser()
+        if not target.is_absolute():
+            base = cwd if kind == "project" else space_path
+            target = base / target
+        kwargs: dict[str, Any] = {
+            "swarm_dir": str(rec.get("swarm_dir") or (space_path / ".swarm")),
+        }
+        if kind == "project":
+            kwargs["project_root"] = str(space_path)
+            if rec.get("project_storage"):
+                kwargs["project_storage"] = str(rec.get("project_storage"))
+        else:
+            kwargs["space_path"] = str(space_path)
+        if op == "export":
+            res = dict(packs.export_pack(str(target), **kwargs) or {})
+            if not res.get("ok"):
+                return f"hermes-swarm: pack export failed — {_rs._flat(res.get('error') or 'refused', 160)}."
+            return (
+                f"Swarm pack exported · {res.get('name')}\n"
+                f"  file        {res.get('path')}\n"
+                f"  files       {int(res.get('count') or 0)} (local.yaml, outbox/, tools/ and secrets excluded)\n"
+                f"  bytes       {int(res.get('bytes') or 0)}"
+            )
+        res = dict(packs.import_pack(str(target), **kwargs) or {})
+        if not res.get("ok"):
+            return f"hermes-swarm: pack import failed — {_rs._flat(res.get('error') or 'refused', 160)}."
+        return (
+            f"Swarm pack imported · {res.get('name') or target.name}\n"
+            f"  target      {res.get('swarm_dir')}\n"
+            f"  files       {int(res.get('count') or 0)}"
+            + (f" · skipped {len(res.get('skipped') or [])}" if res.get("skipped") else "")
+        )
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        return f"hermes-swarm: pack {op} failed ({_rs._flat(str(exc), 140)})."
+
+
 def _watchdog_module() -> Any:
     """The ``watchdog`` facade module (resolved by name, never by attribute).
 
@@ -2408,6 +2669,15 @@ def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
         if low in {"help", "?"}:
             return _swarm_usage(alias)
         session = (session_id or "").strip() or _rs._session_env_session()
+        direct = _spaces_direct_rest(ref)
+        if direct is not None:
+            dv, drest = direct
+            if dv == "space":
+                return _space_text(ctx, session, drest)
+            if dv == "init":
+                return _init_text(ctx, session, drest)
+            if dv == "pack":
+                return _pack_text(ctx, session, drest)
         hist = _history_rest(ref)
         if hist is not None:
             return _history_text(ctx, session, hist)
@@ -2438,6 +2708,15 @@ def _make_swarm_launch_handler(ctx: Any):
         session = (session_id or "").strip() or _rs._session_env_session()
         if not raw or low in {"help", "?"}:
             return _swarm_usage()
+        direct = _spaces_direct_rest(raw)
+        if direct is not None:
+            dv, drest = direct
+            if dv == "space":
+                return _space_text(ctx, session, drest)
+            if dv == "init":
+                return _init_text(ctx, session, drest)
+            if dv == "pack":
+                return _pack_text(ctx, session, drest)
         if low in {"routes", "delegation", "delegation routes", "delegation --show"}:
             return _delegation_routes_text(ctx)
         hist = _history_rest(raw)
