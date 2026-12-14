@@ -6,7 +6,7 @@ does not ship (`docs/v26/AUTONOMIC-SWARM-PLAN.md`, "Quantitative exit targets").
 v26 Wave 4 table; rows 11–15 are the v27 Wave 5 expansion, and their tagged-run receipt is archived
 in `docs/v27/receipts/` so the proof outlives CI artifacts.
 
-**Release status (v0.27.0, code tagged at `5aad76d` as legacy `v27.0.0`):** all fifteen rows are
+**Release status (v0.27.0 code at `5aad76d`, patched in `v0.27.1`):** all fifteen rows are
 green — `15/15 PASS`, `production_gaps_open: 0`, 26–41 checks per row — on the `0.27.0` tree, and the
 committed receipt is `docs/v27/receipts/swarmbench-v27.0.0-5aad76d.json`, written at tag time with
 `tag_commit: 5aad76d…` and `git_describe: v27.0.0`. The earlier pre-tag receipt

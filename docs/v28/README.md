@@ -1,20 +1,20 @@
 # v28 — master plan
 
 > **Status: in progress — Wave 28.0 is `done`.** Branch `v28-master`, cut from `d1bdff5` (the post-tag
-> documentation head of `v27-engine-perfection`; the `v27.0.0` tag itself is `5aad76d`). Wave `28.0` (the
+> documentation head of `v27-engine-perfection`; the `v0.27.0` tag itself is `5aad76d`). Wave `28.0` (the
 > `v27` residual closure, harness and CI truth gates) landed at `d46ab78` with CI-driven fixes through
 > `63c94f7`, and its CI run [`49234907483`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483)
 > is 8/8 green. `Wave 28.1` (SDK foundation, landing `ba49c35`), `Wave 28.2` (lean companion
 > ecosystem bridges, landing `9951340`) and `Wave 28.3` (`.swarm/` project architecture, 3-layer
 > cascade and Topic Spaces, landing `794c6cd`) are `in progress` in this tree — locally verified,
-> awaiting their own pushed CI runs; `Waves 28.4`–`28.23` are `not started`. The version carriers still read `27.0.0`, and
-> there is **no `v28.0.0` tag, no GitHub Release and no marketplace listing**. Results live only in
+> awaiting their own pushed CI runs; `Waves 28.4`–`28.23` are `not started`. The version carriers still read `0.27.1`, and
+> there is **no `v0.28.0` tag, no GitHub Release and no marketplace listing**. Results live only in
 > [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there with its commit, its
 > CI run and its command output, it did not happen.
 
-**Source plan:** [`V28-MASTER-PLAN.md`](V28-MASTER-PLAN.md) — the complete, unified `v28.0` master
+**Source plan:** [`V28-MASTER-PLAN.md`](V28-MASTER-PLAN.md) — the complete, unified `v0.28.0` master
 engineering and orchestrator execution plan (`Wave 28.0` through `Wave 28.23`), reconciled against the
-shipped `v27.0.0` baseline. It is authoritative: waves, pod table, the ten non-negotiable laws and the
+shipped `v0.27.0` baseline. It is authoritative: waves, pod table, the ten non-negotiable laws and the
 twelve-item sign-off checklist are all in it. [`v28.md`](v28.md) is the plan exactly as received, kept for
 provenance only; **it is not authoritative** when the two differ.
 
@@ -65,7 +65,7 @@ exit gate and pod dispatch for each wave are in
 
 | Wave | Theme | Status |
 |---|---|---|
-| **28.0** | `v27.0.0` residual closure, Python 3.14 / harness cleanup, CI truth gates | `done` — CI run `49234907483`, 8/8 green |
+| **28.0** | `v0.27.0` residual closure, Python 3.14 / harness cleanup, CI truth gates | `done` — CI run `49234907483`, 8/8 green |
 | **28.1** | Official Hermes Plugin SDK and marketplace foundation | `in progress` — landing `ba49c35`, local verification only |
 | **28.2** | Lean companion ecosystem bridges (quota, delegation, `ctx.llm`, ACP) | `in progress` — local verification only, awaiting pushed CI run |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade, Topic Spaces | `in progress` — landing `794c6cd`, local verification only |
@@ -88,10 +88,10 @@ exit gate and pod dispatch for each wave are in
 | **28.20** | Zero-fatigue review UX, diff workbench, visual outbox | not started |
 | **28.21** | Native single-user surfaces: `GET /ui`, gateway, Kanban, RTL | not started |
 | **28.22** | Marketplace validation and catalog admission gate | not started |
-| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `v28.0.0` release | not started |
+| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `v0.28.0` release | not started |
 
 Recorded: `Wave 28.0`–`Wave 28.3` are logged in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code,
-config, schema or version has moved off `27.0.0` and no wave has a pushed green CI run for its 28.1/28.2/28.3
+config, schema or version has moved off `0.27.1` and no wave has a pushed green CI run for its 28.1/28.2/28.3
 landing yet.
 
 ## Read order

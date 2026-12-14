@@ -4,13 +4,16 @@
 
 | Version | Status |
 |---|---|
-| `v0.27.0` (annotated tag on the release commit) | Current release. Security fixes are considered on a best-effort basis; published as a GitHub Release and annotated tag. |
-| `v0.26.0` (legacy tag `v26.0.0` at the same commit) | Previous release. The legacy tag is the artifact (no GitHub Release, no marketplace listing). |
+| `v0.27.1` (annotated tag on the release commit) | Current release. Security fixes are considered on a best-effort basis; published as a GitHub Release and annotated tag. |
+| `v0.27.0` (annotated tag on the release commit) | Previous release; published as a GitHub Release and annotated tag. |
+| `v0.26.0` | Previous release. **No GitHub Release and no marketplace listing** — the tag is the artifact. |
 | `v25.1-invisible-plumbing` branch | Development only. Not a supported release; do not deploy it as one. |
-| `v0.25.0` (legacy tag `v25.0.0` at `d13d2d5`) | Previous release; tagged but not published (no GitHub Release, no marketplace listing). |
-| `< 25.0.0` | Not supported. Upgrade before reporting. |
+| `v0.25.0` (annotated tag at `d13d2d5`) | Previous release; tagged but not published (no GitHub Release, no marketplace listing). |
+| `< 0.25.0` | Not supported. Upgrade before reporting. |
 
-The source version is `0.27.0` and `v0.27.0` is the current tag (the legacy `v27.0.0` tag names the underlying code commit `5aad76d`); the `v0.25.0` gate passes with one signed P1 exception (OS-02). A fix may land on the development
+The source version is `0.27.1` and `v0.27.1` is the current tag (a memory-guard patch on `v0.27.0`);
+the `v0.25.0` gate passes with one signed P1 exception (OS-02). Legacy version labels are mapped in
+[docs/VERSION-MAP.md](docs/VERSION-MAP.md). A fix may land on the development
 branch before it is available in a tagged release; the branch name alone is not a support promise.
 
 ## Reporting a vulnerability

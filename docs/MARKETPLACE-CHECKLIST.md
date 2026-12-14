@@ -1,6 +1,6 @@
 # Marketplace Readiness Checklist
 
-Candidate: `hermes-swarm` `25.0.0`, tagged **`v25.0.0` at `d13d2d5`** on branch
+Candidate: `hermes-swarm` `0.25.0`, tagged **`v0.25.0` at `d13d2d5`** on branch
 `v25-production-readiness`. This checklist was updated after the V25.3/V25.4/V25.6 workstreams and the
 v25 release gate, and re-verified against CI run `48961535052` at that commit. The tag exists; no
 GitHub Release and no marketplace listing is published, so the publish rows below stay `UNVERIFIED`
@@ -28,7 +28,7 @@ supports it.
 | 7 | Python test suite | **PASS** | CI run `48961535052` at `d13d2d5`: Windows `1093 passed, 19 skipped`; macOS `1088 passed, 24 skipped`; Linux `1087 passed, 25 skipped`. Local Windows on the previous `66c2e70` tree: `1057 passed, 11 skipped` (`1068 collected`). |
 | 8 | Test suite warnings | **PASS (third-party + one OS-02 probe notice)** | At `d13d2d5` the suite reports one third-party `StarletteDeprecationWarning` (`fastapi.testclient`/`httpx`) on Windows and Linux, plus on macOS only the darwin OS-02 probe's `UserWarning` that no TCC candidate refused the process. No project warning. |
 | 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks, exit `0`). |
-| 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v25.0.0`, 23 modules, 23,748 L, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK` (exit `0`). |
+| 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v0.25.0`, 23 modules, 23,748 L, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK` (exit `0`). |
 | 11 | Desktop headless Chromium suite | **PASS** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including capacity/profile strip and windowed member grid. A real Desktop app mount remains unverified. |
 | 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
 | 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`, `accepted=0`, `expired=1`, `p0_exception=1`, `p0_row=1`). |
@@ -39,8 +39,8 @@ supports it.
 | 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
 | 19 | Support matrix | **PASS** | Document exists: `docs/SUPPORT-MATRIX.md` separates Tested, Best effort, Unverified, and Unsupported, with explicit `UNVERIFIED` OS/Python/Hermes/feature rows. |
 | 20 | Contribution guide | **PASS** | `CONTRIBUTING.md` documents the `uv` setup, test/build/install commands, architecture links, and PR rules including the no-core-edit invariant. |
-| 21 | Version lockstep in the repository | **PASS** | `plugin.yaml`, `packages/desktop/.hermes-package.json`, both `SKILL.md` files, and `plugin.js` all report `25.0.0`. |
-| 22 | Changelog | **PASS** | `CHANGELOG.md` has a `25.0.0` entry dated 2026-12-12. |
+| 21 | Version lockstep in the repository | **PASS** | `plugin.yaml`, `packages/desktop/.hermes-package.json`, both `SKILL.md` files, and `plugin.js` all report `0.25.0`. |
+| 22 | Changelog | **PASS** | `CHANGELOG.md` has a `0.25.0` entry dated 2026-12-12. |
 | 23 | Secret scan (credentials) | **PASS** | `git grep` for AWS/GitHub/OpenAI/Slack/Google/private-key shapes found no live credential. The matches are obvious fake fixtures: `sk-sec...1234` in `test_v20_mission_control_ade.py:119`, and `AKIAIO...MPLE`, `ghp_AB...2345`, `xoxb-1...ghij` in the concurrent `test_v25_security_redteam.py`. |
 | 24 | PII / personal-path scan | **PASS** | Docs, packaging and installed files contain no personal home path (fixtures use `C:/Users/user/...`). The only remaining `C:\Users\<name>` strings are guard-test inputs in `test_v24_guard_hardening.py` / `test_v25_api_residuals.py` that assert redaction and measurement-path classification; they do not ship. |
 | 25 | Docs links resolve | **PASS** | A relative-link scan over `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `docs/SUPPORT-MATRIX.md`, and this checklist reported no missing targets. |
@@ -50,7 +50,7 @@ supports it.
 | 29 | Dependency and supply-chain policy | **UNVERIFIED** | No vendored Python packages; desktop `plugin.js` is zero-dependency. But `PyYAML` is required by the installer and custom packs, and FastAPI/Starlette/Uvicorn are host-provided. The plan's "zero runtime dependencies" claim does not hold as written. |
 | 30 | Architecture dossiers regenerated for v25 | **UNVERIFIED** | `docs/architecture/01`–`06` are v23 behavioral dossiers with v24 addenda; `file:line` pointers were not regenerated against this branch. |
 | 31 | No core files or bridge coupling | **PASS** | `git ls-files` has `0` files under `hermes-agent/` and `0` tracked `antigravity*` files; no static `import`/`from` of `antigravity*` exists under `packages/`. Host internals are accessed through the host API, not modified. |
-| 32 | Version frozen at `25.0.0` and tagged | **PASS** | All version-bearing files report `25.0.0`; `v25.0.0` is an annotated tag at `d13d2d5`. |
+| 32 | Version frozen at `0.25.0` and tagged | **PASS** | All version-bearing files report `0.25.0`; `v0.25.0` is an annotated tag at `d13d2d5`. |
 | 33 | Marketplace listing | **UNVERIFIED** | The tag exists at `d13d2d5`; no GitHub Release, listing, or store metadata exists. Do not publish until the rows above are resolved and OS-02's manual Mac checklist is run. |
 | 34 | V25.3 platform/install matrix | **PASS (CI + live lab)** | Windows real-handle lock/upgrade/uninstall passes; CI installs, verifies and runs the suite on macOS/Linux; the isolated WSL2 lab installs, verifies and runs a model-backed swarm. A non-admin clean-profile run is still unverified. |
 | 35 | V25.4 security red team | **PASS** | `test_v25_security_redteam.py` covers SEC-01..08 with negative controls; fixed Tier-3 PowerShell/execute_code bypasses, metadata SSRF, and dashboard error redaction. Residual: `Origin: null` is accepted for Desktop compatibility (defense-in-depth, documented). |
@@ -64,7 +64,7 @@ supports it.
 | UNVERIFIED | 4 |
 | **Total** | **36** |
 
-The repository is **release-ready on the tested evidence, and `v25.0.0` is tagged at `d13d2d5`**:
+The repository is **release-ready on the tested evidence, and `v0.25.0` is tagged at `d13d2d5`**:
 documentation, license, namespace separation, version lockstep, full unit/SSR/Chromium checks,
 install/uninstall/rollback, the 101-question audit, the 3-OS CI matrix, host-doctor, templates, and one
 live model-backed software scenario pass. Remaining UNVERIFIED rows are 4 (clean-profile cold install),
