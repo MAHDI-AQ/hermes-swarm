@@ -37,30 +37,30 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `e345fc9`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `9951340`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
 
 | Area | Files | LOC |
 |---|---:|---:|
-| `packages/plugin/*.py` (top level) | 19 | 6,805 |
+| `packages/plugin/*.py` (top level) | 19 | 6,898 |
 | `_bus/` | 24 | 24,879 |
 | `_board/` | 14 | 11,201 |
 | `_guard/` | 9 | 6,836 |
-| `_hooks/` | 17 | 15,330 |
-| `_host/` | 2 | 985 |
+| `_hooks/` | 17 | 16,134 |
+| `_host/` | 5 | 4,189 |
 | `_hub/` | 5 | 3,017 |
 | `_oracles/` | 6 | 3,134 |
-| `_policies/` | 6 | 2,544 |
-| `_runner/` | 18 | 20,730 |
-| `_tools/` | 13 | 17,171 |
-| `_watchdog/` | 7 | 4,332 |
+| `_policies/` | 6 | 2,545 |
+| `_runner/` | 18 | 21,564 |
+| `_tools/` | 13 | 17,173 |
+| `_watchdog/` | 7 | 4,358 |
 | `dashboard/` | 7 | 6,646 |
 | `scripts/` | 8 | 5,027 |
-| `packages/desktop/src/` | 29 | 26,389 |
-| `packages/plugin/tests/` | 154 | 71,771 |
-| **runtime Python (no tests)** | **147** | **123,610** |
+| `packages/desktop/src/` | 29 | 26,636 |
+| `packages/plugin/tests/` | 156 | 73,340 |
+| **runtime Python (no tests)** | **150** | **128,574** |
 
 `store_schema.py`: `SCHEMA_VERSION = 9`, `LINEAGE_SCHEMA_VERSION = 2`, `22` tables in `ALL_TABLES` (measured by import, not transcribed).
 <!-- END GENERATED INVENTORY -->
