@@ -587,8 +587,13 @@ def test_setsid_detached_grandchild_is_reaped_on_stop(rel_env):
         )
         assert _wait(lambda: _dead(detached_pid), timeout=30), "detached lane process survived stop"
         report = loop_driver.scope_cancel_report(sid)
-        sweep = (report.get("kill") or {}).get("sweep") or {}
-        assert int(sweep.get("killed") or 0) >= 1, report
+        kill = report.get("kill") or {}
+        # v28 Wave 28.1B: the marker scan *collects* attribution now (``adopt_lane_processes``),
+        # so this child is killed by the exact tree kill and the sweep half afterwards has nothing
+        # left to find. The contract is the same: the report names the pid that died, once.
+        killed_pids = [int(d["pid"]) for d in (kill.get("details") or [])]
+        assert int(kill.get("killed") or 0) >= 1, report
+        assert detached_pid in killed_pids, kill
         assert loop_driver.lane_orphan_pids(sid, (sess,)) == []
         assert loop_driver.lane_cancel_status(sid)["orphan_pids"] == []
     finally:
