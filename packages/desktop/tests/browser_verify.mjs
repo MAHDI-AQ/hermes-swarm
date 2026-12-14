@@ -1391,6 +1391,139 @@ try {
     await page.getByRole('button', { name: /Clusters/i }).click()
   }
 
+  // ── SUITE 1b: LaneDetail activity pill trims its own text instead of clipping ──
+  // `.hsw-drawer-head` pins the pill to whatever width the ident column has left, and CI/Linux glyph
+  // metrics are wider than Windows Segoe UI. The pill must therefore ellipsize its own label and let the
+  // elapsed timer yield (never `scrollWidth > clientWidth`), and the decorative `.hsw-spacer` must not
+  // halve the ident column. Both are proven here for LTR and RTL at 1200px.
+  async function samplePillOverflow(samples = 8, gapMs = 160) {
+    // The elapsed timer re-renders every 250ms and its text width grows ("9s" -> "1m 07s"), so a single
+    // sample can miss an overflow. Poll across ≥2 timer ticks and union the results.
+    const seen = new Set()
+    for (let i = 0; i < samples; i++) {
+      const issues = await measureOverflow(['.hsw-activity-pill'])
+      for (const it of issues) seen.add(it)
+      await page.waitForTimeout(gapMs)
+    }
+    return [...seen]
+  }
+
+  async function samplePillsWithInjectedCss(cssText, samples = 6) {
+    const prev = await page.evaluate(css => {
+      const id = 'hsw-pill-metric-probe'
+      const old = document.getElementById(id)
+      if (old) old.remove()
+      const el = document.createElement('style')
+      el.id = id
+      el.textContent = css
+      document.head.appendChild(el)
+      return Boolean(old)
+    }, cssText)
+    await page.waitForTimeout(60)
+    const issues = await samplePillOverflow(samples)
+    await page.evaluate(hadPrev => {
+      const el = document.getElementById('hsw-pill-metric-probe')
+      if (el && !hadPrev) el.remove()
+    }, prev)
+    await page.waitForTimeout(40)
+    return issues
+  }
+
+  for (const dir of ['ltr', 'rtl']) {
+    const tag = dir.toUpperCase()
+    await page.evaluate(d => {
+      window.__HSW_TEST.setLocale(d === 'rtl' ? 'ar' : 'en', d)
+      window.__HSW_TEST.setWidth(1200)
+    }, dir)
+    await page.waitForTimeout(120)
+    await page.getByRole('tab', { name: dir === 'rtl' ? /الأعضاء/ : /Members/i }).click()
+    await page.waitForSelector('.hsw-member-card')
+    await page.locator('.hsw-member-card').first().click()
+    await page.waitForSelector('.hsw-drawer-head')
+    await page.waitForTimeout(80)
+
+    const pillIssuesBase = await samplePillOverflow(8, 160)
+    assertCheck(
+      `Activity pill fits its drawer column at 1200px (${tag})`,
+      pillIssuesBase.length === 0,
+      pillIssuesBase.slice(0, 3).join('; ')
+    )
+
+    // The drawer head's decorative spacer must yield to the ident column that carries the pill.
+    const column = await page.evaluate(() => {
+      const head = document.querySelector('.hsw-drawer-head')
+      const ident = document.querySelector('.hsw-drawer-ident')
+      const spacer = head ? head.querySelector(':scope > .hsw-spacer') : null
+      const pill = ident ? ident.querySelector('.hsw-activity-pill') : null
+      return {
+        head: head ? Math.round(head.getBoundingClientRect().width) : 0,
+        ident: ident ? Math.round(ident.getBoundingClientRect().width) : 0,
+        spacer: spacer ? Math.round(spacer.getBoundingClientRect().width) : 0,
+        pill: pill ? pill.clientWidth : 0
+      }
+    })
+    assertCheck(
+      `Drawer head ident column keeps the activity pill readable (${tag})`,
+      column.head > 0 && column.ident >= column.head * 0.18 && column.ident >= column.spacer && column.pill >= 140,
+      JSON.stringify(column)
+    )
+
+    // +25% pill text metrics mimic wider CI/Linux glyphs inside the same pinned box.
+    const pillIssuesWide = await samplePillsWithInjectedCss(
+      '.hsw-activity-pill{font-size:10.72px!important}.hsw-activity-pill>.hsw-act-elapsed{font-size:10.56px!important}'
+    )
+    assertCheck(
+      `Activity pill self-trims at wider CI/Linux text metrics (${tag})`,
+      pillIssuesWide.length === 0,
+      pillIssuesWide.slice(0, 3).join('; ')
+    )
+
+    // +50% head/meta text: the wider sibling content that squeezed the ident column in CI.
+    const pillIssuesSqueezed = await samplePillsWithInjectedCss(
+      '.hsw-drawer-meta,.hsw-drawer-title-row{font-size:1.5em!important}'
+    )
+    assertCheck(
+      `Activity pill stays intact when drawer-head siblings grow (${tag})`,
+      pillIssuesSqueezed.length === 0,
+      pillIssuesSqueezed.slice(0, 3).join('; ')
+    )
+
+    // Pin the ident column to the 58-71px band CI produced: the pill must shrink its own text, not clip.
+    const pillIssuesPinned = await samplePillsWithInjectedCss(
+      '.hsw-drawer-ident{flex:0 0 62px!important;max-width:62px!important}'
+    )
+    assertCheck(
+      `Activity pill trims instead of clipping at a 62px pinned column (${tag})`,
+      pillIssuesPinned.length === 0,
+      pillIssuesPinned.slice(0, 3).join('; ')
+    )
+
+    // Contract: nothing inside the pill may be a non-shrinkable text node that clips.
+    const rigid = await page.evaluate(() => {
+      const bad = []
+      for (const pill of document.querySelectorAll('.hsw-activity-pill')) {
+        for (const kid of pill.children) {
+          const cs = getComputedStyle(kid)
+          const clips = kid.scrollWidth > kid.clientWidth + 1
+          if (clips && Number(cs.flexShrink) === 0) {
+            bad.push(`.${(kid.className || '').toString().trim()} shrink=0 scroll=${kid.scrollWidth}>client=${kid.clientWidth}`)
+          }
+        }
+      }
+      return bad
+    })
+    assertCheck(
+      `Activity pill children stay shrinkable, none rigidly clipped (${tag})`,
+      rigid.length === 0,
+      rigid.slice(0, 3).join('; ')
+    )
+
+    const backBtn = page.locator('.hsw-back-btn')
+    if ((await backBtn.count()) > 0) await backBtn.click()
+  }
+  await page.evaluate(() => window.__HSW_TEST.setLocale('en', 'ltr'))
+  await page.waitForTimeout(80)
+
   // ── SUITE 2: Top-Layer WAAPI Arcade Gamification under reducedMotion:'reduce' + .01ms !important CSS ──
   await page.evaluate(() => window.__HSW_TEST.setWidth(760))
   await page.getByRole('tab', { name: /Overview/i }).click()

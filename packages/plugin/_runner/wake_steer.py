@@ -699,11 +699,69 @@ def wake_teammate(
                 _COOLDOWN_TIMERS[timer_key] = t
             t.start()
             return {"ok": True, "woke": False, "deferred_cooldown": True, "scope_id": m_scope_id, "child_session": canon_sid}
-        if refreshed and str(refreshed.get("state") or "") == "active":
+        if refreshed is not None and str(refreshed.get("state") or "") in ("active", "spawning"):
             steered = steer_or_wake_active_runner(
                 m_scope_id, canon_sid, wakeup_text, ticket=int(ticket or 0), subagent_id=str(refreshed.get("subagent_id") or "")
             )
-            return {"ok": True, "woke": False, "steered": steered, "race_loser": True, "scope_id": m_scope_id, "child_session": canon_sid}
+            if steered:
+                _record_recent_wake(
+                    m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+                )
+                return {"ok": True, "woke": False, "steered": True, "race_loser": True, "scope_id": m_scope_id, "child_session": canon_sid}
+            # The row turned active under us and its runner cannot take a steer (it exited
+            # between the two reads, or its steer channel is gone). Returning "no wake, no
+            # steer, not queued" here dropped the message even though the caller just posted
+            # it: ``hive_post(to='coordinator')`` then answered ok+reopened with woke == [].
+            # Queue it durably so the park/replay path delivers it.
+            queued = _queue_pending_wake_durably(
+                c,
+                m_scope_id,
+                canon_sid,
+                wakeup_text=wakeup_text,
+                kind="cas_race",
+                step_id=int(step_id or 0),
+                ticket=int(ticket or 0),
+                by_session=by_session,
+                reason=reason or "wake_cas_race",
+            )
+            signal_board_event()
+            return {
+                "ok": True,
+                "woke": False,
+                "steered": False,
+                "queued": queued,
+                "queued_durable": queued,
+                "race_loser": True,
+                "scope_id": m_scope_id,
+                "child_session": canon_sid,
+            }
+        # Any other losing state (a concurrent sweep parked/retired the row, or the scope
+        # moved on) still owns a live ticket while the row exists: queue it, don't drop it.
+        if refreshed is not None and str(refreshed.get("state") or "") != "retired":
+            queued = _queue_pending_wake_durably(
+                c,
+                m_scope_id,
+                canon_sid,
+                wakeup_text=wakeup_text,
+                kind="cas_race",
+                step_id=int(step_id or 0),
+                ticket=int(ticket or 0),
+                by_session=by_session,
+                reason=reason or "wake_cas_race",
+            )
+            if queued:
+                signal_board_event()
+                return {
+                    "ok": True,
+                    "woke": False,
+                    "steered": False,
+                    "queued": True,
+                    "queued_durable": True,
+                    "race_loser": True,
+                    "state": str(refreshed.get("state") or ""),
+                    "scope_id": m_scope_id,
+                    "child_session": canon_sid,
+                }
         return {"ok": False, "woke": False, "error": "wake CAS failed (retired or scope closed)"}
 
     st_pre = _step_fetch(c, m_scope_id, int(step_id)) if step_id else None
@@ -859,15 +917,40 @@ def wake_teammate(
                         )
                     except Exception as exc:
                         logger.debug("roster_advance_wake_seq failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+            signal_board_event()
+            return {
+                "ok": True,
+                "woke": True,
+                "mode": "persistent_runner",
+                "scope_id": m_scope_id,
+                "child_session": canon_sid,
+                "wake_count": int(claimed.get("wake_count") or 1),
+                **dispatch,
+            }
+        # The runtime refused the dispatch (no executor / shutting down). Persist the wake so
+        # it replays instead of vanishing: the caller already posted the message it refers to.
+        queued = _queue_pending_wake_durably(
+            c,
+            m_scope_id,
+            canon_sid,
+            wakeup_text=wakeup_text,
+            kind="dispatch_refused",
+            step_id=int(step_id or 0),
+            ticket=int(ticket or 0),
+            by_session=by_session,
+            reason=reason or "persistent_runner_refused",
+        )
         signal_board_event()
         return {
-            "ok": bool(dispatch.get("ok")),
-            "woke": bool(dispatch.get("ok")),
+            **dispatch,
+            "ok": bool(queued),
+            "woke": False,
+            "queued": bool(queued),
+            "queued_durable": bool(queued),
             "mode": "persistent_runner",
             "scope_id": m_scope_id,
             "child_session": canon_sid,
             "wake_count": int(claimed.get("wake_count") or 1),
-            **dispatch,
         }
 
     subagent_id = str(claimed.get("subagent_id") or "")
@@ -985,6 +1068,80 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
     return results
 
 
+def _note_owner_notice(dedup_key: tuple[str, int] | None, res: Any) -> None:
+    """Burn a wake ticket only when the wake actually went somewhere.
+
+    ``notify_owner_or_wake`` used to reserve ``(root, ticket)`` *before* it tried to
+    dispatch, so an attempt that neither woke, steered nor queued anything still blocked
+    every later attempt for the same ticket — including the deliberate second attempt
+    ``hive_post`` makes after an atomic reopen. The result was a pushback that reported
+    ``ok`` + ``reopened`` with ``woke == []`` and delivered nothing.
+    """
+    if dedup_key is None or not isinstance(res, dict):
+        return
+    if not (res.get("woke") or res.get("steered") or res.get("queued")):
+        return
+    with _OWNER_NOTICE_LOCK:
+        _RECENT_OWNER_NOTICES[dedup_key] = time.monotonic()
+
+
+def _queue_pending_wake_durably(
+    conn: Any,
+    scope_id: str,
+    child_session: str,
+    *,
+    wakeup_text: str,
+    kind: str,
+    step_id: int = 0,
+    ticket: int = 0,
+    by_session: str = "",
+    reason: str = "",
+) -> bool:
+    """Persist ``pending_wake=1`` + the real wake text so a dispatch that lost its race is replayed.
+
+    A wake can lose the roster CAS to another writer: the worker that parks a teammate
+    after its turn, a watchdog sweep, or a concurrent wake. The message is already on the
+    board, but nothing in this call would deliver it — so record the durable flag the
+    watchdog/replay path drains instead of dropping the wake silently.
+    """
+    sc = str(scope_id or "").strip()
+    cs = str(child_session or "").strip()
+    if conn is None or not sc or not cs or not str(wakeup_text or "").strip():
+        return False
+    try:
+        scope_now = _bus.scope_get(conn, sc) or {}
+    except Exception:
+        scope_now = {}
+    if scope_now and (str(scope_now.get("state") or "") != "open" or scope_now.get("closed_ts")):
+        # A durable wake is only replayable inside a live scope: a closed scope must fail
+        # loudly instead of parking a flag nothing will ever drain.
+        return False
+    try:
+        _db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE roster SET pending_wake = 1 WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                (sc, cs),
+            ),
+        )
+    except Exception as exc:
+        logger.debug("durable pending wake flag failed (%s / %s): %s", sc, cs, exc)
+        return False
+    with contextlib.suppress(Exception):
+        _persist_pending_wake_payload(
+            conn,
+            sc,
+            cs,
+            wakeup_text=wakeup_text,
+            kind=kind,
+            step_id=int(step_id or 0),
+            ticket=int(ticket or 0),
+            by_session=by_session,
+            reason=reason,
+        )
+    return True
+
+
 def notify_owner_or_wake(
     conn: Any,
     root_swarm_id: str,
@@ -1018,6 +1175,7 @@ def notify_owner_or_wake(
 
     ticket_int = int(ticket or 0)
     bseq = int(board_seq or 0) or (_board_seq_for(conn, ticket_int) if ticket_int > 0 else 0)
+    dedup_key: tuple[str, int] | None = None
     if ticket_int > 0 and not bypass_dedup:
         dedup_key = (root_id or scope_id, ticket_int)
         now_ts = time.monotonic()
@@ -1029,7 +1187,8 @@ def notify_owner_or_wake(
             prev_ts = _RECENT_OWNER_NOTICES.get(dedup_key)
             if prev_ts is not None and (now_ts - prev_ts) < 300.0:
                 return {"ok": True, "woke": False, "deduped": True, "ticket": ticket_int, "board_seq": bseq}
-            _RECENT_OWNER_NOTICES[dedup_key] = now_ts
+            # The ticket is reserved only once a wake really went out (see _note_owner_notice):
+            # a ticket that neither woke, steered nor queued must stay retryable.
 
     resolved_target = str(target_session or "").strip()
     if resolved_target.lstrip("@").lower() in ("owner", "primary"):
@@ -1079,7 +1238,7 @@ def notify_owner_or_wake(
         else _bus.roster_find_by_session(conn, scope_id, resolved_target)
     )
     if member is not None:
-        return wake_teammate(
+        res = wake_teammate(
             root_id,
             str(member["scope_id"]),
             str(member["child_session"]),
@@ -1093,6 +1252,8 @@ def notify_owner_or_wake(
             bypass_breaker=True,
             reassign_step=False,
         )
+        _note_owner_notice(dedup_key, res)
+        return res
 
     route_key = (
         str(_json_loads((scope or {}).get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
@@ -1136,7 +1297,9 @@ def notify_owner_or_wake(
             res_inj = ctx.inject_message(notice_body, session_key=dest)
             injected = True if res_inj is None else bool(res_inj)
     signal_board_event()
-    return {"ok": True, "woke": injected, "mode": "inject_message", "target": dest, "board_seq": bseq}
+    inj_res = {"ok": True, "woke": injected, "mode": "inject_message", "target": dest, "board_seq": bseq}
+    _note_owner_notice(dedup_key, inj_res)
+    return inj_res
 
 
 # --------------------------------------------------------------------------- #

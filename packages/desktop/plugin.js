@@ -23503,7 +23503,10 @@ const CSS = `
 .hsw-activity-pill.is-escalate,.hsw-activity-pill.is-wait{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 8%,rgba(11,11,12,.5))}
 .hsw-act-ico{flex:none;opacity:.9;color:var(--ui-green,rgb(31,138,101))}
 .hsw-activity-pill.is-escalate .hsw-act-ico,.hsw-activity-pill.is-wait .hsw-act-ico{color:var(--ui-yellow,#d9a441)}
-.hsw-activity-label{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.hsw-activity-label{flex:1 100 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+/* Inside a width-constrained pill (drawer head, member card) the label truncates long before the timer
+   (shrink 100 vs 1); the timer still yields as a last resort so the pill never clips its own box. */
+.hsw-activity-pill>.hsw-elapsed{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-eq-bars{display:inline-flex;align-items:flex-end;gap:1.5px;height:10px;flex:none}
 .hsw-eq-bar{width:2px;height:10px;border-radius:1px;background:var(--ui-green,rgb(31,138,101));transform-origin:bottom center;animation:hsw-eq .9s ease-in-out infinite}
 .hsw-eq-bar:nth-child(2){animation-delay:.2s}
@@ -23713,7 +23716,7 @@ const CSS = `
 
 .hsw-drawer{display:flex;min-width:0;max-width:100%;min-height:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c);container:hsw-drawer / inline-size;overflow:hidden}
 .hsw-drawer-head{display:flex;align-items:center;gap:6px 8px;min-width:0;max-width:100%;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);overflow:visible;flex:none}
-.hsw-drawer-ident{display:flex;flex-direction:column;min-width:0;flex:1}
+.hsw-drawer-ident{display:flex;flex-direction:column;min-width:0;flex:1 1 220px}
 .hsw-drawer-title-row{display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap}
 .hsw-drawer-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;flex:0 1 auto;min-width:0;max-width:100%;overflow:visible}
 .hsw-drawer-actions{display:inline-flex;align-items:center;gap:4px;flex:none}
