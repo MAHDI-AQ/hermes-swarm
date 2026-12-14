@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -759,18 +760,36 @@ def test_quickstart_doc_is_a_five_minute_path():
 
 
 def test_readme_status_claims_point_at_the_live_ledger():
-    """Status bookkeeping must not fossilize: the ledger is the source of truth."""
+    """Status bookkeeping must not fossilize: the README is a showcase, docs are the ledger."""
     text = README.read_text(encoding="utf-8")
+    lowered = text.lower()
     assert "0/101" not in text, "the README repeats a stale answered count"
     assert "no frozen candidate SHA" not in text, "the ledger has a frozen candidate"
     assert "full v25 audit has not yet been run" not in text
     assert "`19` PASS" not in text and "17 UNVERIFIED" not in text, "quote the checklist, do not fork its totals"
-    assert "docs/v25/audit-ledger.md" in text
-    # The gate only passes with a signed P1 exception; a README that claims a clean pass
-    # without naming that exception, or that calls the release published, is overclaiming.
-    assert "exception" in text.lower(), text
-    assert "docs/v25/exceptions.yaml" in text, "name the signed-exception register, not just the word"
-    assert "not published" in text.lower(), "no tag or GitHub Release exists yet"
+    assert not re.search(r"\b\d{2,4}\s+(?:tests?\s+)?(?:passed|collected|skipped)\b", text), (
+        "per-run test counts belong in docs/SUPPORT-MATRIX.md, not the README"
+    )
+    # It is an independent plugin: the README must not imply a dependency on another project.
+    assert "antigravity" not in lowered and "hermes-bridge" not in lowered
+    # Status, support, and roadmap claims point at the canonical docs instead of copying them.
+    for doc in (
+        "docs/ROADMAP.md",
+        "docs/SUPPORT-MATRIX.md",
+        "docs/QUICKSTART.md",
+        "docs/ARCHITECTURE.md",
+        "docs/v27/README.md",
+        "docs/v28/README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "PRIVACY.md",
+        "LICENSE",
+    ):
+        assert doc in text, f"README must point at {doc}"
+    manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
+    assert str(manifest["version"]) in text, "README must name the canonical version"
+    assert "in development" in lowered and "v28" in lowered, "README must name the in-development horizon"
 
 
 def test_quickstart_campaign_commands_are_not_called_aliases():
