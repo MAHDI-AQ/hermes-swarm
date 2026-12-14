@@ -405,56 +405,66 @@ def test_context_var_and_env_marker_attribute_a_lane(w33_env, monkeypatch):
     assert proc_tree._bound_lane() is None  # noqa: SLF001
 
 
-def test_spawn_capture_rearms_after_a_sibling_copy_restores_popen(w33_env):
-    """TOOL-07: evidence-only attribution means a lane spawn must prove the patch is live.
+def test_no_popen_monkeypatch_and_marker_attribution_survive_a_sibling_copy(w33_env):
+    """TOOL-07 / Catalog Rule 9: attribution never patches ``subprocess.Popen``.
 
-    The plugin can be loaded under more than one package alias, and each copy owns its own
-    ``_ORIG_POPEN_INIT``. A copy that uninstalls restores the original ``Popen.__init__`` under a
-    sibling copy that still believes it is installed; the old "exactly one lane is running" guess
-    hid that, and without it every later lane spawn went unattributed. Landing a new lease must
-    re-arm on top of the live callable instead of trusting the flag.
+    v25 answered lane attribution with a process-wide ``subprocess.Popen.__init__`` wrapper,
+    which had to be re-armed across every plugin package alias and could not be proven live.
+    v28 Wave 28.1B binds the lane env through ``ctx.register_session_env`` instead, so the
+    regression is exact: the stock init object is never replaced, whatever a sibling copy did,
+    and a lane's marked child is still attributed.
     """
     scope_id, coder = w33_env.scope_id, w33_env.coder
+    stock_init = subprocess.Popen.__init__
 
     def _spawn() -> "subprocess.Popen":
+        env = {str(k): str(v) for k, v in os.environ.items()}
+        env.update(proc_tree.session_lane_env(coder) or {})
         return subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(5)"],
+            [sys.executable, "-c", "import time; time.sleep(20)"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
 
     def _registered(pid: int) -> bool:
+        proc_tree.adopt_lane_processes(scope_id, (coder,))
         return pid in (proc_tree.lane_process_pids(scope_id).get((scope_id, coder)) or [])
 
     proc_tree.reset_process_registry_for_tests()
-    true_init = subprocess.Popen.__init__
     lease = proc_tree.begin_lane_run(scope_id, coder)
     first = None
     try:
+        # Opening a lease changes no process-global state.
+        assert subprocess.Popen.__init__ is stock_init, "begin_lane_run patched Popen"
+        assert proc_tree.popen_patch_installed() is False
+        assert proc_tree.spawn_capture_active() is False
+        env = proc_tree.session_lane_env(coder)
+        assert env.get("SWARM_LANE_ID") == f"{scope_id}:{coder}", env
         first = _spawn()
-        assert _registered(first.pid), "the baseline lease must attribute its own spawn"
-        # A sibling copy's teardown: the shared patch is gone, our bookkeeping still says armed.
-        subprocess.Popen.__init__ = true_init
-        assert proc_tree.spawn_capture_active() is True  # noqa: SLF001  (the stale flag)
+        assert _registered(first.pid), "the marked spawn was not attributed to its lane"
     finally:
         if first is not None:
             with contextlib.suppress(Exception):
                 first.kill()
         proc_tree.end_lane_run(scope_id, coder, lease=lease)
 
+    # A second lease is equally inert: nothing to re-arm, nothing to restore.
     lease = proc_tree.begin_lane_run(scope_id, coder)
     second = None
     try:
+        assert subprocess.Popen.__init__ is stock_init
+        assert proc_tree.popen_patch_installed() is False
         second = _spawn()
-        assert _registered(second.pid), "a new lease must re-arm the capture patch"
+        assert _registered(second.pid), "a new lease must attribute its own marked spawn"
     finally:
         if second is not None:
             with contextlib.suppress(Exception):
                 second.kill()
-        subprocess.Popen.__init__ = true_init
         proc_tree.end_lane_run(scope_id, coder, lease=lease)
         proc_tree.reset_process_registry_for_tests()
+    assert subprocess.Popen.__init__ is stock_init
 
 
 # ── TOOL-09: hung-thread detachment ──────────────────────────────────────────

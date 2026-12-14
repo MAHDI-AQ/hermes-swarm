@@ -993,7 +993,7 @@ def _scope_action_launch(
     if not goal:
         return _t._fail("goal is required for action='launch'", error_code="missing_param")
     paths = _t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths"))
-    project_root = _scope_repo_root_from_args(args) or str(os.getcwd())
+    project_root = _scope_repo_root_from_args(args) or _t.resolve_agent_cwd(ctx)
     auto_team = _t._parse_bool(args.get("auto_team"), True)
 
     # 1. Open exactly as hive_scope(open) does: opt-in gate, repo guard, oracle preflight.
@@ -2129,7 +2129,7 @@ def _hive_scope_body(
         int_fn = getattr(_t._driver, "integrate_scope_worktrees", None)
         if not callable(int_fn):
             return _t._fail("integrate_scope_worktrees unavailable")
-        int_res = int_fn(conn, scope_id, bus_root=_t._bus_root_for_conn(conn), project_root=_t._scope_project_root(conn, scope_id) or os.getcwd())
+        int_res = int_fn(conn, scope_id, bus_root=_t._bus_root_for_conn(conn), project_root=_t._scope_project_root(conn, scope_id) or _t.resolve_agent_cwd())
         _t._driver.signal_board_event()
         int_d = {k: v for k, v in int_res.items() if k not in ("action", "scope_id")} if isinstance(int_res, dict) else {"result": int_res}
         return _t._ok(action="integrate", scope_id=scope_id, **int_d)

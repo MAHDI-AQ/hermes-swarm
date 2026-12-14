@@ -2,7 +2,7 @@
 
 > **Current tree:** `27.0.0` — **tagged** as the annotated `v27.0.0` (tag object `08c9372`, peeling to
 > commit `5aad76d`; the docs-only head is later). The public surface is unchanged
-> from v26: `9` `hive_*` tools, `18` host hooks, `6` commands, `2` skills, `Board API "v": 3`,
+> from v26: `9` `hive_*` tools, `20` host hooks, `6` commands, `2` skills, `Board API "v": 3`,
 > `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2`. The v27 waves changed behaviour *inside*
 > those boundaries — no tenth tool, no hook removal, no schema migration, no new module boundary — and
 > the desktop bundle now builds from `29` modules (`packages/desktop/src/*` → `plugin.js`).
@@ -17,7 +17,7 @@
 
 ## 1. Executive Summary
 
-- **100% Plugin-Only Architecture:** All runtime orchestration runs inside `packages/plugin/` (`18` host hooks, `9` `hive_*` tools — only the cold door `hive_scope` eager, the other eight deferrable — `6` slash commands, `2` skills, `1` `DelegationProvider`, `15` FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `packages/desktop/plugin.js` (`composer.top`, `composer.actions`, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
+- **100% Plugin-Only Architecture:** All runtime orchestration runs inside `packages/plugin/` (`20` host hooks, `9` `hive_*` tools — only the cold door `hive_scope` eager, the other eight deferrable — `6` slash commands, `2` skills, `1` `DelegationProvider`, `15` FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `packages/desktop/plugin.js` (`composer.top`, `composer.actions`, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
 - **3-Tier Execution & Delegation Model:**
   - **Tier 1 — `Vision-Only Primary`:** Once a swarm scope is open (and not `/swarm suspend`ed), the host `primary` session is hook-enforced read-only (`intent_guard.py` + `hooks.py`), keeping the user-facing agent focused on goals, pushback, and human approvals.
   - **Tier 2 — `@coordinator` + `@lead` Domain Pods:** `Tier A` (direct `Primary + 2–3` persistent teammates), `Tier B` (`Primary -> @coordinator + 3–5` specialists), and `Tier C` (fractal `Primary -> @coordinator -> @lead` child scopes -> leaf teams).
@@ -37,29 +37,30 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `c163f11`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `963eac5`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
 
 | Area | Files | LOC |
 |---|---:|---:|
-| `packages/plugin/*.py` (top level) | 19 | 6,680 |
+| `packages/plugin/*.py` (top level) | 19 | 6,805 |
 | `_bus/` | 24 | 24,879 |
-| `_board/` | 14 | 11,143 |
+| `_board/` | 14 | 11,201 |
 | `_guard/` | 9 | 6,836 |
-| `_hooks/` | 17 | 15,099 |
+| `_hooks/` | 17 | 15,330 |
+| `_host/` | 2 | 985 |
 | `_hub/` | 5 | 3,017 |
 | `_oracles/` | 6 | 3,134 |
 | `_policies/` | 6 | 2,544 |
-| `_runner/` | 18 | 20,086 |
-| `_tools/` | 13 | 17,108 |
+| `_runner/` | 18 | 20,730 |
+| `_tools/` | 13 | 17,171 |
 | `_watchdog/` | 7 | 4,332 |
-| `dashboard/` | 7 | 6,550 |
-| `scripts/` | 8 | 5,026 |
+| `dashboard/` | 7 | 6,646 |
+| `scripts/` | 8 | 5,027 |
 | `packages/desktop/src/` | 29 | 26,389 |
-| `packages/plugin/tests/` | 152 | 70,844 |
-| **runtime Python (no tests)** | **145** | **121,408** |
+| `packages/plugin/tests/` | 154 | 71,766 |
+| **runtime Python (no tests)** | **147** | **123,610** |
 
 `store_schema.py`: `SCHEMA_VERSION = 9`, `LINEAGE_SCHEMA_VERSION = 2`, `22` tables in `ALL_TABLES` (measured by import, not transcribed).
 <!-- END GENERATED INVENTORY -->

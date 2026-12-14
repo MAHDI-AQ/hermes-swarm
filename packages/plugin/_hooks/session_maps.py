@@ -5,8 +5,10 @@ from __future__ import annotations
 import time
 import json
 import os
+import threading
 from collections.abc import Mapping
 from collections import OrderedDict
+from typing import Any
 
 from . import db_conn as _db_conn
 from .state import (
@@ -20,6 +22,7 @@ from .state import (
     _TOOL_CALL_ERR_COUNTED, _TOOL_CALL_INNER, _TOOL_CALL_LOCK, _TURN_MUTATING_CWD, _TURN_MUTATING_TERMINAL,
     _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_get, _bus_mod, REARM_CAP, REARM_MAX_CHARS,
     _SESSION_ROLE_PROFILES, _TERMINAL_CAP, _TERMINAL_TTL_SECONDS, _TIP_ALIAS_LOCK, _TIP_ALIAS_MAP,
+    _loop_driver,
 )
 
 def _clear_seen_steers(*session_ids: str) -> None:
@@ -631,3 +634,190 @@ def _nudged_turn_clear(*session_ids: str) -> None:
     with _NUDGED_TURNS_LOCK:
         for k in [k for k in _NUDGED_TURNS if k[0] in sids]:
             _NUDGED_TURNS.pop(k, None)
+
+
+# ── conversation rooms: compaction-proof session identity (Wave 28.1B) ───────
+# A chat is not a session id. Compaction rotates the session id inside one conversation, and
+# gateway delivery, lane env and opt-in all key on "which chat is this". The host reports the
+# conversation root; we keep ``conversation_id -> sessions`` with the session id as the
+# fallback key, so a rotated session keeps its room without ever inventing a lineage.
+_ROOM_LOCK = threading.RLock()
+#: conversation_id -> the session ids seen in that conversation (ordered, bounded).
+_CONVERSATION_ROOMS: OrderedDict[str, "OrderedDict[str, float]"] = OrderedDict()
+#: session_id -> conversation_id (only when the host actually reported one).
+_SESSION_CONVERSATION: dict[str, str] = {}
+ROOM_BINDING_CAP = _TELEMETRY_CAP
+
+
+def _conversation_env() -> str:
+    """The conversation id the host exported for this process (``""`` when it did not)."""
+    for name in ("HERMES_CONVERSATION_ID", "HERMES_SESSION_CONVERSATION_ID"):
+        raw = str(os.environ.get(name) or "").strip()
+        if raw:
+            return raw
+    return ""
+
+
+def _bind_conversation_room(session_id: str, conversation_id: str = "") -> str:
+    """Bind ``session_id`` to its conversation room; returns the room key to route on.
+
+    ``conversation_id`` empty (hosts that predate it, kanban workers, cold probes) falls back to
+    the session id itself, so every caller gets a stable key without a lineage guess.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    conv = str(conversation_id or "").strip() or _conversation_env()
+    with _ROOM_LOCK:
+        if not conv:
+            conv = _SESSION_CONVERSATION.get(sid, "")
+        if conv:
+            _SESSION_CONVERSATION[sid] = conv
+            members = _CONVERSATION_ROOMS.setdefault(conv, OrderedDict())
+            members[sid] = time.monotonic()
+            _CONVERSATION_ROOMS.move_to_end(conv)
+            while len(members) > ROOM_BINDING_CAP:
+                members.popitem(last=False)
+            while len(_CONVERSATION_ROOMS) > ROOM_BINDING_CAP:
+                _CONVERSATION_ROOMS.popitem(last=False)
+            while len(_SESSION_CONVERSATION) > ROOM_BINDING_CAP:
+                _SESSION_CONVERSATION.pop(next(iter(_SESSION_CONVERSATION)), None)
+    return conv or sid
+
+
+def _room_key_for_session(session_id: str) -> str:
+    """The conversation room for ``session_id``, or the session id when none is known."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    with _ROOM_LOCK:
+        conv = _SESSION_CONVERSATION.get(sid) or ""
+    return conv or sid
+
+
+def _sessions_in_room(session_or_room: str) -> tuple[str, ...]:
+    """Every session id in the same conversation room (a plain session answers ``(itself,)``)."""
+    key = str(session_or_room or "").strip()
+    if not key:
+        return ()
+    with _ROOM_LOCK:
+        conv = _SESSION_CONVERSATION.get(key) or key
+        members = _CONVERSATION_ROOMS.get(conv)
+        if members:
+            return tuple(members.keys())
+    return (key,)
+
+
+def _forget_conversation_rooms(*session_ids: str, conversation_id: str = "") -> int:
+    """Drop the room bindings for the given sessions (or a whole conversation)."""
+    sids = {str(s or "").strip() for s in session_ids if str(s or "").strip()}
+    conv = str(conversation_id or "").strip()
+    removed = 0
+    with _ROOM_LOCK:
+        for sid in sids:
+            bound = _SESSION_CONVERSATION.pop(sid, "")
+            if bound:
+                removed += 1
+                members = _CONVERSATION_ROOMS.get(bound)
+                if members is not None:
+                    members.pop(sid, None)
+                    if not members:
+                        _CONVERSATION_ROOMS.pop(bound, None)
+        if conv:
+            members = _CONVERSATION_ROOMS.pop(conv, None)
+            if members is not None:
+                removed += len(members)
+                for sid in list(members):
+                    if _SESSION_CONVERSATION.get(sid) == conv:
+                        _SESSION_CONVERSATION.pop(sid, None)
+    return removed
+
+
+def _forget_session_bindings(*session_ids: str, conversation_id: str = "") -> dict[str, int]:
+    """Full session teardown: room bindings plus the lane env injected into its tool children.
+
+    Runs on session delete/reset/finalize. The lane env half lives in the runner (it owns the
+    marker the sweep reads), so it is reached through the facade and never imported directly.
+    """
+    sids = {str(s or "").strip() for s in session_ids if str(s or "").strip()}
+    out = {"rooms": 0, "lane_env": 0}
+    out["rooms"] = _forget_conversation_rooms(*sids, conversation_id=conversation_id)
+    clear_lane_env = None
+    try:
+        ld = _loop_driver()
+        clear_lane_env = getattr(ld, "clear_lane_env", None) if ld is not None else None
+    except Exception:
+        clear_lane_env = None
+    if callable(clear_lane_env):
+        for sid in sids:
+            try:
+                out["lane_env"] += int(clear_lane_env(sid) or 0)
+            except Exception:
+                continue
+    return out
+
+
+def _on_session_delete(*, session_id: str = "", conversation_id: str = "", **_: Mapping) -> None:
+    """``on_session_delete``: an instant tombstone, so a deleted chat leaves nothing live."""
+    try:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        _clear_opt_in(sid)
+        _clear_seen_steers(sid)
+        _clear_rearm(sid)
+        _clear_non_swarm_seen(sid)
+        _nudged_turn_clear(sid)
+        _turn_mut_clear(sid)
+        _forget_session_bindings(sid, conversation_id=conversation_id)
+    except Exception:
+        return
+
+
+def _on_session_finalize(*, session_id: str = "", conversation_id: str = "", **_: Mapping) -> None:
+    """``on_session_finalize``: the conversation is closing; drop its room and lane env."""
+    try:
+        sid = str(session_id or "").strip()
+        conv = str(conversation_id or "").strip()
+        if not sid and not conv:
+            return
+        _forget_session_bindings(sid, conversation_id=conv)
+    except Exception:
+        return
+
+
+def _deliver_to_session(ctx: Any, session_id: str, text: str) -> dict[str, Any]:
+    """Deliver one message to a chat in either isolation mode.
+
+    ``plugins.isolation: host`` runs the plugin out of process: ``ctx.emit_to_session`` is the
+    only delivery path (``inject_message`` needs the in-process agent). ``in_process`` keeps
+    ``inject_message``, which schedules the turn. Never raises; the outcome is reported.
+    """
+    out: dict[str, Any] = {"ok": False, "mode": "", "session_id": str(session_id or "")}
+    sid = str(session_id or "").strip()
+    body = str(text or "")
+    if not sid or not body:
+        out["error"] = "no session or no text"
+        return out
+    room = _room_key_for_session(sid)
+    emit = getattr(ctx, "emit_to_session", None) if ctx is not None else None
+    if callable(emit):
+        targets = [sid, room] if room and room != sid else [sid]
+        for target in targets:
+            try:
+                if emit(target, body) is not False:
+                    out.update({"ok": True, "mode": "emit_to_session", "target": target})
+                    return out
+            except Exception:
+                continue
+    inject = getattr(ctx, "inject_message", None) if ctx is not None else None
+    if callable(inject):
+        for target in [room or sid, sid]:
+            try:
+                if inject(body, session_key=target):
+                    out.update({"ok": True, "mode": "inject_message", "target": target})
+                    return out
+            except Exception:
+                continue
+    out["error"] = "host has no delivery path for this session"
+    return out

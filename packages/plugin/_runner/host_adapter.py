@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import inspect
 import sys
 import threading
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 __all__ = [
@@ -37,7 +39,9 @@ __all__ = [
     "DYNAMIC_HOST_PATHS",
     "EventSink",
     "HostAdapter",
+    "HostSdk",
     "HostSeam",
+    "SDK_MODULE_KEY",
     "SessionPersistence",
     "STATIC_HOST_IMPORTS",
     "ToolRegistry",
@@ -84,6 +88,51 @@ def _resolve_attr(module_path: str, attr: str) -> Any:
 def host_lazy_attr(module_path: str, attr: str) -> Any:
     """``getattr(import(module_path), attr, None)`` with every failure swallowed."""
     return _resolve_attr(module_path, attr)
+
+
+#: One stable ``sys.modules`` key for the SDK glue, shared by every consumer that loads it by path.
+SDK_MODULE_KEY = "hermes_swarm_sdk_compat"
+_SDK_TARGET = Path(__file__).resolve().parent.parent / "_host" / "sdk_compat.py"
+
+
+def _sdk_module() -> Any:
+    """``_host/sdk_compat.py`` for this process (package import first, then one path load).
+
+    The plugin is loaded under several package names (installed package, test kit, plain path),
+    so the glue is registered under :data:`SDK_MODULE_KEY` and every later caller — including
+    ``_board.telemetry_shared`` and ``dashboard.routes_read`` — shares that one instance and its
+    module cache instead of re-importing it.
+    """
+    cached = sys.modules.get(SDK_MODULE_KEY)
+    if cached is not None:
+        return cached
+    pkg = str(__package__ or "")
+    if pkg.endswith("._runner"):
+        pkg = pkg[: -len("._runner")]
+    if pkg:
+        with contextlib.suppress(Exception):
+            mod = importlib.import_module(f"{pkg}._host.sdk_compat")
+            sys.modules[SDK_MODULE_KEY] = mod
+            return mod
+    for name in ("_host.sdk_compat", "packages.plugin._host.sdk_compat"):
+        mod = sys.modules.get(name)
+        if mod is not None:
+            sys.modules[SDK_MODULE_KEY] = mod
+            return mod
+    if not _SDK_TARGET.is_file():
+        return None
+    with contextlib.suppress(Exception):
+        spec = importlib.util.spec_from_file_location(SDK_MODULE_KEY, _SDK_TARGET)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[SDK_MODULE_KEY] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except Exception:
+                sys.modules.pop(SDK_MODULE_KEY, None)
+                return None
+            return mod
+    return None
 
 
 def guard_callable(fn: Any, *, accepts: tuple[str, ...] = (), why: str = "") -> Any:
@@ -161,6 +210,238 @@ class HostSeam:
         with self._lock:
             self._probe = dict(out)
         return out
+
+
+class HostSdk:
+    """The plugin-SDK seam: YAML, storage, SQLite, clocks, file safety, redaction, sessions.
+
+    ``_host/sdk_compat.py`` owns the *resolution* (one ``importlib`` per module, cached, never
+    raising) because the same symbols are needed before the runner loads. This class is the named
+    surface the rest of the plugin asks, so no consumer carries a private-host import, a
+    hand-built ``state.db`` URI or its own idea of the plugin data directory:
+
+        sdk = _host.host_adapter().sdk
+        conn = sdk.open_readonly_connection(sdk.state_db_path())
+        rows = sdk.reader_for(conn).session_rows((session_id,))
+
+    Unlike the five interfaces above, a missing SDK symbol is *not* an error: each one has the
+    pre-28 fallback documented in ``sdk_compat``, so :meth:`probe` reports ``ok`` for "the glue
+    loaded" and lists the capabilities this host does not ship as ``degraded``.
+    """
+
+    name = "sdk"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._probe: dict[str, Any] = {}
+
+    # -- resolution --------------------------------------------------------
+    def module(self) -> Any:
+        """``_host/sdk_compat`` for this process, or ``None`` when it cannot be loaded."""
+        return _sdk_module()
+
+    def available(self) -> bool:
+        return self.module() is not None
+
+    def capabilities(self) -> dict[str, bool]:
+        """Which documented SDK modules this host ships (empty when the glue is absent)."""
+        fn = getattr(self.module(), "capabilities", None)
+        if not callable(fn):
+            return {}
+        with contextlib.suppress(Exception):
+            raw = fn()
+            if isinstance(raw, Mapping):
+                return {str(k): bool(v) for k, v in raw.items()}
+        return {}
+
+    def probe(self, *, force: bool = False) -> dict[str, Any]:
+        """``{ok, module, capabilities, degraded}`` for ``/swarm doctor``."""
+        with self._lock:
+            if self._probe and not force:
+                return dict(self._probe)
+        caps = self.capabilities()
+        mod = self.module()
+        out = {
+            "interface": self.name,
+            "ok": mod is not None,
+            "module": str(getattr(mod, "__name__", "") or ""),
+            "capabilities": caps,
+            "degraded": sorted(name for name, ok in caps.items() if not ok),
+            "ts": time.time(),
+        }
+        with self._lock:
+            self._probe = dict(out)
+        return out
+
+    # -- YAML --------------------------------------------------------------
+    def yaml_available(self) -> bool:
+        fn = getattr(self.module(), "yaml_available", None)
+        return bool(fn()) if callable(fn) else False
+
+    def yaml_safe_load(self, stream: Any) -> Any:
+        """``hermes_yaml.safe_load`` (PyYAML fallback); raises when no reader exists."""
+        fn = getattr(self.module(), "yaml_safe_load", None)
+        if not callable(fn):
+            raise ImportError("hermes_yaml is unavailable and sdk_compat did not load")
+        return fn(stream)
+
+    def yaml_safe_dump(self, data: Any, *, default_flow_style: bool = False) -> str:
+        """``hermes_yaml.safe_dump`` as text; raises when no writer exists."""
+        fn = getattr(self.module(), "yaml_safe_dump", None)
+        if not callable(fn):
+            raise ImportError("hermes_yaml is unavailable and sdk_compat did not load")
+        return str(fn(data, default_flow_style=default_flow_style))
+
+    # -- plugin storage ----------------------------------------------------
+    def plugin_data_dir(self, plugin_id: str | None = None, *, create: bool = True) -> Path | None:
+        """``<hermes home>/plugin-data/<plugin id>/`` through ``plugins.plugin_storage``."""
+        fn = getattr(self.module(), "plugin_data_dir", None)
+        if not callable(fn):
+            return None
+        with contextlib.suppress(Exception):
+            return fn(*((plugin_id,) if plugin_id else ()), create=create)
+        return None
+
+    def plugin_db_path(self, name: str = "swarm_bus.db", plugin_id: str | None = None) -> Path | None:
+        """A plugin-owned SQLite path (``plugin_data_dir`` fallback included)."""
+        fn = getattr(self.module(), "plugin_db_path", None)
+        if not callable(fn):
+            return None
+        with contextlib.suppress(Exception):
+            return fn(*((name, plugin_id) if plugin_id else (name,)))
+        return None
+
+    def state_db_path(self) -> Path | None:
+        """``<hermes home>/state.db`` — read-only, never created by the plugin."""
+        fn = getattr(self.module(), "state_db_path", None)
+        if not callable(fn):
+            return None
+        with contextlib.suppress(Exception):
+            return fn()
+        return None
+
+    # -- SQLite ------------------------------------------------------------
+    def read_only_db_uri(self, path: str | Path) -> str:
+        """``sqlite_support.read_only_db_uri`` (the seam's own ``mode=ro`` shape otherwise)."""
+        fn = getattr(self.module(), "read_only_db_uri", None)
+        if not callable(fn):
+            return f"file:{Path(path).as_posix()}?mode=ro"
+        with contextlib.suppress(Exception):
+            return str(fn(path))
+        return f"file:{Path(path).as_posix()}?mode=ro"
+
+    def open_readonly_connection(
+        self, path: str | Path | None, *, timeout: float = 2.0, busy_timeout_ms: int = 5000
+    ) -> Any:
+        """One read-only handle, or ``None`` — the seam never raises into a request path."""
+        if path is None:
+            return None
+        fn = getattr(self.module(), "open_readonly_connection", None)
+        if not callable(fn):
+            return None
+        with contextlib.suppress(Exception):
+            return fn(path, timeout=timeout, busy_timeout_ms=busy_timeout_ms)
+        return None
+
+    def apply_wal(self, conn: Any, *, db_label: str = "swarm_bus.db", require_wal: bool = False) -> str:
+        """``sqlite_support.apply_wal_with_fallback`` for the plugin's own store."""
+        fn = getattr(self.module(), "apply_wal_with_fallback", None)
+        if not callable(fn) or conn is None:
+            return ""
+        with contextlib.suppress(Exception):
+            return str(fn(conn, db_label=db_label, require_wal=require_wal) or "")
+        return ""
+
+    # -- clock -------------------------------------------------------------
+    def deadline_clock(self) -> float:
+        """``hermes_time.deadline_clock``: a suspend-aware, process-local expiry clock."""
+        fn = getattr(self.module(), "deadline_clock", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                return float(fn())
+        return time.monotonic()
+
+    # -- file safety -------------------------------------------------------
+    def read_block_error(self, path: str | Path) -> str | None:
+        """Host reason a read of *path* is refused, or ``None``."""
+        fn = getattr(self.module(), "get_read_block_error", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                return fn(path)
+        return None
+
+    def write_denied_error(self, path: str | Path, *, verb: str = "Write", entry: bool = False) -> str | None:
+        """Host reason a write of *path* is refused, or ``None``."""
+        fn = getattr(self.module(), "get_write_denied_error", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                return fn(path, verb=verb, entry=entry)
+        return None
+
+    def write_denied(self, path: str | Path) -> bool:
+        fn = getattr(self.module(), "is_write_denied", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                return bool(fn(path))
+        return False
+
+    # -- redaction ---------------------------------------------------------
+    def redact(self, text: Any, *, ctx: Any = None, force: bool = True) -> str:
+        """``ctx.redact_text`` when granted; the caller's text unchanged otherwise."""
+        fn = getattr(self.module(), "redact_text", None)
+        if not callable(fn):
+            return "" if text is None else str(text)
+        with contextlib.suppress(Exception):
+            return str(fn(text, ctx=ctx, force=force))
+        return "" if text is None else str(text)
+
+    # -- sessions ----------------------------------------------------------
+    def persistence_reader(self, path: str | Path | None) -> Any:
+        """``open_persistence_reader(path)`` — the context manager, or ``None``.
+
+        Guarded twice: the host must ship the opener (``sdk_compat.persistence_available``) and
+        the call itself must not raise (a store this host cannot assemble answers ``None``, so the
+        caller falls back to the legacy read-only handle).
+        """
+        if path is None:
+            return None
+        mod = self.module()
+        probe = getattr(mod, "persistence_available", None)
+        if not callable(probe) or not probe():
+            return None
+        opener = _resolve_attr("persistence_assembly", "open_persistence_reader")
+        if not callable(opener):
+            return None
+        with contextlib.suppress(Exception):
+            return opener(Path(path))
+        return None
+
+    def profile_scope(self, target: str | Path | None = None) -> Any:
+        """``persistence_assembly.profile_scope`` for *target* (``None`` when unsupported)."""
+        fn = getattr(self.module(), "profile_scope_for", None)
+        if not callable(fn):
+            return None
+        with contextlib.suppress(Exception):
+            return fn(target)
+        return None
+
+    def reader(self, path: str | Path | None = None, *, conn: Any = None) -> Any:
+        """A :class:`StateReader` over *path* or a caller-owned *conn* (``None`` without glue)."""
+        fn = getattr(self.module(), "state_reader", None)
+        if not callable(fn):
+            return None
+        with contextlib.suppress(Exception):
+            return fn(path, conn=conn)
+        return None
+
+    def reader_for(self, value: Any, *, path: str | Path | None = None) -> Any:
+        """Coerce ``None`` / a reader / a caller-owned connection into a reader."""
+        fn = getattr(self.module(), "reader_for", None)
+        if not callable(fn):
+            return None
+        with contextlib.suppress(Exception):
+            return fn(value, path=path)
+        return None
 
 
 class ChildRunner(HostSeam):
@@ -341,8 +622,10 @@ class HostAdapter:
         self.tool_registry = ToolRegistry()
         self.daemon_executor = DaemonExecutor()
         self.event_sink = EventSink()
+        self.sdk = HostSdk()
 
     def seams(self) -> tuple[HostSeam, ...]:
+        """The five *host-interface* seams (the SDK glue is separate: see :attr:`sdk`)."""
         return (
             self.child_runner,
             self.session_persistence,
@@ -354,9 +637,11 @@ class HostAdapter:
     def probe(self, *, force: bool = False) -> dict[str, Any]:
         """One dict for ``/swarm doctor``: per-interface availability + missing symbols."""
         seams = {seam.name: seam.probe(force=force) for seam in self.seams()}
+        sdk = self.sdk.probe(force=force)
         return {
-            "ok": all(seam.get("ok") for seam in seams.values()),
+            "ok": all(seam.get("ok") for seam in seams.values()) and bool(sdk.get("ok")),
             "seams": seams,
+            "sdk": sdk,
             "static_imports": len(STATIC_HOST_IMPORTS),
             "dynamic_paths": len(DYNAMIC_HOST_PATHS),
         }

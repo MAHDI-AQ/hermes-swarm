@@ -6,8 +6,10 @@ import collections
 import importlib
 import inspect
 import os
+import sys
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from . import logs
@@ -17,6 +19,46 @@ from .state import (
     _RUNTIME_CONFIG_DEFAULTS, _TIER3_OVERNIGHT_POLICIES, _bus_mod, _hermes_home_dir, _loop_driver,
     _path_utils, _policies, _rt, get_plugin_ctx, logger,
 )
+
+#: One stable ``sys.modules`` key for the SDK glue, shared with the runner, board and dashboard.
+_SDK_MODULE_KEY = "hermes_swarm_sdk_compat"
+_SDK_TARGET = Path(__file__).resolve().parent.parent / "_host" / "sdk_compat.py"
+
+
+def _sdk_module() -> Any:
+    """``_host/sdk_compat`` (the one module that knows the host's public YAML reader)."""
+    cached = sys.modules.get(_SDK_MODULE_KEY)
+    if cached is not None:
+        return cached
+    loader = getattr(_path_utils, "load_sibling_module", None) if _path_utils is not None else None
+    if callable(loader) and _SDK_TARGET.is_file():
+        try:
+            return loader("", _SDK_MODULE_KEY, _SDK_TARGET)
+        except Exception:
+            return None
+    return None
+
+
+def _yaml_safe_load() -> Any:
+    """The host's ``hermes_yaml.safe_load`` through the seam, or ``None`` when absent.
+
+    Stock Hermes ships ``hermes_yaml``; PyYAML is only the older-host fallback inside
+    ``sdk_compat``. This module never imports either directly. Availability is answered *before*
+    the call so an absent reader is a ``missing`` dependency, not a parse error.
+    """
+    sdk = _sdk_module()
+    if sdk is None:
+        return None
+    available = getattr(sdk, "yaml_available", None)
+    if callable(available):
+        try:
+            if not available():
+                return None
+        except Exception:
+            return None
+    fn = getattr(sdk, "yaml_safe_load", None)
+    return fn if callable(fn) else None
+
 
 # OPS-01: a missing PyYAML is reported as a typed, actionable warning instead of a
 # silent skip (or a traceback). ``dependency_status()`` exposes the same fact.
@@ -90,8 +132,8 @@ def _missing_yaml_payload() -> dict[str, Any]:
     return {
         "ok": False,
         "error": (
-            "PyYAML is not installed, so plugins.hermes-swarm.config overrides in "
-            "config.yaml are ignored."
+            "Neither hermes_yaml (shipped with Hermes) nor PyYAML could be read, so "
+            "plugins.hermes-swarm.config overrides in config.yaml are ignored."
         ),
         "error_code": "dependency_missing",
         "retryable": False,
@@ -172,15 +214,14 @@ def _read_yaml_plugin_overrides() -> dict[str, Any]:
         _record_yaml_status("read_error")
         record_internal_warning("config", "config_read_error", f"{cfg_path}: {type(exc).__name__}")
         return {}
-    try:
-        import yaml  # type: ignore
-    except Exception as exc:  # ModuleNotFoundError, or a broken install
+    reader = _yaml_safe_load()
+    if reader is None:
         _record_yaml_status("missing")
         if "hermes-swarm" in raw:
-            _warn_missing_yaml(exc)
+            _warn_missing_yaml(ModuleNotFoundError("hermes_yaml"))
         return {}
     try:
-        data = yaml.safe_load(raw) or {}
+        data = reader(raw) or {}
     except Exception as exc:
         # SILENT-01: honest parse status. A malformed config.yaml keeps safe defaults, but the
         # line/column, the reason, and an internal-warning counter are all recorded so

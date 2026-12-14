@@ -48,6 +48,73 @@ else:
 _rs = _runtime_state
 
 
+def _register_lane_session_env(ctx: Any) -> dict[str, Any]:
+    """Declare the lane env to the host so every tool child of a lane carries its marker.
+
+    v28 Wave 28.1B: this replaces the process-wide ``subprocess.Popen.__init__`` patch. The
+    resolver is a bounded dict lookup pair (``session -> lane`` and ``conversation -> lane``),
+    so the host may call it on every ``terminal``/``execute_code`` without measurable cost.
+    Never declares a reserved ``HERMES_*`` name and never raises.
+    """
+    out: dict[str, Any] = {"registered": False, "names": [], "reason": ""}
+    reg = getattr(ctx, "register_session_env", None)
+    if not callable(reg):
+        out["reason"] = "host has no register_session_env"
+        return out
+    ld = _rs._loop_driver()
+    resolver = getattr(ld, "lane_env_resolver", None) if ld is not None else None
+    names = tuple(getattr(ld, "LANE_ENV_NAMES", ()) or ()) if ld is not None else ()
+    if not callable(resolver) or not names:
+        out["reason"] = "runner facade has no lane env resolver"
+        return out
+    out["names"] = list(names)
+    try:
+        reg(list(names), resolver)
+        out["registered"] = True
+        return out
+    except TypeError:
+        pass
+    except Exception as exc:
+        out["reason"] = f"{type(exc).__name__}: {exc}"
+        return out
+    try:
+        kwargs = _supported_kwargs(reg, {"names": list(names), "resolver": resolver})
+        reg(**kwargs)
+        out["registered"] = True
+    except Exception as exc:
+        out["reason"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _with_binding_cleanup(hook_name: str, handler: Any, cleanup: Any) -> Any:
+    """Wrap a session-lifecycle hook so the handler runs first and bindings are always dropped."""
+
+    def _hook(**kwargs: Any) -> None:
+        try:
+            if callable(handler):
+                handler(**kwargs)
+        finally:
+            try:
+                cleanup(**kwargs)
+            except Exception:
+                pass
+
+    _hook.__name__ = f"_swarm_{hook_name}"
+    _hook.__doc__ = f"hermes-swarm wrapper: {hook_name} plus conversation/lane binding cleanup."
+    return _hook
+
+
+def _drop_bindings_for_events(*, session_id: str = "", old_session_id: str = "", conversation_id: str = "", **_: Any) -> None:
+    """Session reset/finalize cleanup: conversation room bindings and lane env for these ids."""
+    ids = [s for s in (session_id, old_session_id) if str(s or "").strip()]
+    if not ids and not str(conversation_id or "").strip():
+        return
+    try:
+        _rs._forget_session_bindings(*ids, conversation_id=str(conversation_id or ""))
+    except Exception:
+        pass
+
+
 def _parse_skill_frontmatter(skill_path: Path) -> tuple[str, dict[str, Any]]:
     """Parse YAML frontmatter from SKILL.md without PyYAML; returns (description, frontmatter_dict)."""
     try:
@@ -153,7 +220,7 @@ def _cold_boot_has_bus_state() -> bool:
 
 
 def register(ctx: Any) -> None:
-    """Register the 9 hive_* tools, 18 lifecycle/gate hooks, prompt section, provider, slash commands, skills, and teardown."""
+    """Register the 9 hive_* tools, 20 lifecycle/gate hooks, prompt section, provider, slash commands, skills, and teardown."""
     rt = _rs._rt
     _rs.set_plugin_ctx(ctx)
     _rs._install_relay_noise_filter()
@@ -179,6 +246,13 @@ def register(ctx: Any) -> None:
     if hasattr(_tools, "set_ctx"):
         _tools.set_ctx(ctx)
     _rs._apply_config(ctx)
+    # v28 Wave 28.1B: lane env for every tool child, instead of a process-wide Popen patch.
+    try:
+        _session_env = _register_lane_session_env(ctx)
+        if not _session_env.get("registered"):
+            _rs.logger.debug("hermes-swarm lane session env not registered: %s", _session_env.get("reason"))
+    except Exception as exc:
+        _rs.logger.debug("hermes-swarm lane session env registration skipped: %s", exc)
     boot_has_state = _cold_boot_has_bus_state()
     reconciled_n = _rs._reconcile_on_boot() if boot_has_state else 0
     try:
@@ -275,10 +349,28 @@ def register(ctx: Any) -> None:
         ("pre_api_request", _hooks._on_pre_api_request), ("post_api_request", _hooks._on_post_api_request),
         ("api_request_error", _hooks._on_api_request_error), ("post_compaction", _hooks._on_post_compaction),
         ("on_session_end", _hooks._on_session_end), ("agent_loop_stopped", _hooks._on_agent_loop_stopped),
-        ("on_interim_message", _hooks._on_interim_message), ("on_session_reset", _hooks._on_session_reset),
+        ("on_interim_message", _hooks._on_interim_message),
         ("pre_approval_request", _hooks._on_pre_approval_request), ("post_approval_response", _hooks._on_post_approval_response),
     ):
         ctx.register_hook(hook_name, fn)
+
+    # v28 Wave 28.1B: conversation-room and lane-env bindings must not outlive the session that
+    # owns them. Reset iterates the host's handler first, then the cleanup; delete and finalize
+    # are the same cleanup behind the host's own event (skipped cleanly on a host without them).
+    for hook_name, cleanup in (
+        ("on_session_reset", _drop_bindings_for_events),
+        ("on_session_delete", getattr(_rs, "_on_session_delete", None)),
+        ("on_session_finalize", getattr(_rs, "_on_session_finalize", None)),
+    ):
+        if not callable(cleanup):
+            continue
+        fn = cleanup
+        if hook_name in {"on_session_reset"}:
+            fn = _with_binding_cleanup(hook_name, _hooks._on_session_reset, cleanup)
+        try:
+            ctx.register_hook(hook_name, fn)
+        except Exception as exc:
+            _rs.logger.debug("hermes-swarm %s hook registration skipped: %s", hook_name, exc)
 
     for cmd_name, cmd_fn, desc, arg_mode in (
         ("swarm", _commands._make_swarm_launch_handler(ctx), "Start a swarm for a goal in this chat: /swarm <goal>. Also /swarm status | pause | resume | stop.", "text"),

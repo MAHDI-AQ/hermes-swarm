@@ -287,7 +287,11 @@ def registered_env(tmp_path, monkeypatch):
 
 def _assert_full_registration(host: _Host) -> None:
     assert len(host.tools) == 9, [t["name"] for t in host.tools]
-    assert len(host.hooks) == 18, host.hooks
+    # 18 lifecycle/gate hooks + the session-lifecycle pair (`on_session_delete`,
+    # `on_session_finalize`) that must drop a session's conversation-room bindings. The count is
+    # the same set `plugin.yaml` declares in `provides_hooks`; `hermes plugins doctor` compares the
+    # two, so a new hook fails here until the manifest is updated with it.
+    assert len(host.hooks) == 20, host.hooks
     assert set(host.commands) == {
         "swarm",
         "swarm-status",

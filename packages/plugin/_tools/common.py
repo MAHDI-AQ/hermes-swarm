@@ -41,6 +41,69 @@ _policies = _import_parent_sibling("policies", "policies.py", required=False)
 _playbooks = _import_parent_sibling("playbooks", "playbooks.py", required=False)
 logger = logging.getLogger(__name__)
 
+# ── Gateway-safe working directory (v28 Wave 28.1B) ──────────────────────────
+# A slash command or tool handler runs inside the gateway daemon, whose cwd is the daemon's
+# own directory — not the user's project folder. ``agent.runtime_cwd.resolve_agent_cwd`` is the
+# documented public seam; older hosts fall back to the session context, then the lane env.
+_HOST_RESOLVE_AGENT_CWD: Any = None
+_HOST_RESOLVE_PROBED = False
+
+
+def _host_resolve_agent_cwd_fn() -> Any:
+    """``agent.runtime_cwd.resolve_agent_cwd`` resolved once (exact function import)."""
+    global _HOST_RESOLVE_AGENT_CWD, _HOST_RESOLVE_PROBED
+    if _HOST_RESOLVE_PROBED:
+        return _HOST_RESOLVE_AGENT_CWD
+    _HOST_RESOLVE_PROBED = True
+    try:
+        from agent.runtime_cwd import resolve_agent_cwd as _fn
+
+        if callable(_fn):
+            _HOST_RESOLVE_AGENT_CWD = _fn
+    except Exception:
+        _HOST_RESOLVE_AGENT_CWD = None
+    return _HOST_RESOLVE_AGENT_CWD
+
+
+def resolve_agent_cwd(ctx: Any = None) -> str:
+    """The agent session's working directory, never the gateway daemon's own.
+
+    Resolution order, cheapest first: the host's public resolver, the plugin context's session
+    cwd, the lane's ``SWARM_WORKSPACE_ROOT``, then this process's cwd as the last resort. Always
+    returns a non-empty absolute string; never raises.
+    """
+    fn = _host_resolve_agent_cwd_fn()
+    if callable(fn):
+        # Hosts differ on whether the resolver takes the context; try both, cheapest first.
+        for call_args in ([ctx] if ctx is not None else []) + [[]]:
+            try:
+                value = fn(*call_args)
+            except TypeError:
+                continue
+            except Exception:
+                break
+            text = str(value or "").strip()
+            if text and os.path.isdir(text):
+                return text
+    ctx_obj = ctx if ctx is not None else getattr(_t, "get_ctx", lambda: None)()
+    getter = getattr(ctx_obj, "session_cwd", None) if ctx_obj is not None else None
+    if callable(getter):
+        try:
+            text = str(getter() or "").strip()
+        except Exception:
+            text = ""
+        if text and os.path.isdir(text):
+            return text
+    for name in ("SWARM_WORKSPACE_ROOT", "HERMES_SESSION_CWD"):
+        text = str(os.environ.get(name) or "").strip()
+        if text and os.path.isdir(text):
+            return text
+    try:
+        return os.getcwd()
+    except OSError:
+        return str(Path.home())
+
+
 def _bus_root_for_conn(conn: Any) -> str:
     """Resolve the bus_root directory corresponding to an open SQLite connection."""
     try:
@@ -75,7 +138,7 @@ def _canonical_bus_root_for_conn(conn: Any) -> Path:
         return p
     if _path_utils is not None and callable(getattr(_path_utils, "swarm_bus_root", None)):
         return Path(_path_utils.swarm_bus_root())
-    return Path(os.getcwd())
+    return Path(resolve_agent_cwd())
 
 def _latest_scope_coordinator(
     conn: Any,
@@ -1058,7 +1121,7 @@ def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: b
 
 def _git_tree_sha(cwd: str = "") -> str:
     """Canonical repo state fingerprint (delegates to bus.compute_git_tree_sha)."""
-    work = cwd or os.getcwd()
+    work = cwd or resolve_agent_cwd()
     fn = getattr(_bus, "compute_git_tree_sha", None)
     if callable(fn):
         try:

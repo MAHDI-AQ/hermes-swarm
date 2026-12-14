@@ -86,7 +86,10 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         "hive_spawn",
     }
     assert set(tools.LEGACY_TOOL_HANDLERS) == {"hive_wake", "hive_claim", "hive_escalate"}
-    assert len(ctx.hooks) == 18
+    assert len(ctx.hooks) == 20
+    # v28 Wave 28.1B: conversation-room / lane-env bindings must die with their session, so the
+    # host's delete and finalize events are part of the registered contract too.
+    assert {"on_session_reset", "on_session_delete", "on_session_finalize"} <= set(ctx.hooks)
     assert "swarm-status" in ctx.commands
     assert "swarm" in ctx.commands, "the /swarm entry point the skills advertise must be registered"
     assert "swarm" in ctx.skills
