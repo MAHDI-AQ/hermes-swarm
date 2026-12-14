@@ -1,58 +1,103 @@
 # Hermes Swarm (`hermes-swarm`)
 
-A Hermes Agent plugin for session-bound multi-agent work. It keeps the chat session as a
-**Vision-Only Primary**, hands execution to a `@coordinator`, and runs specialist teammates in
-parallel with independent verification, file claims, and a local coordination database. An optional
-Hermes Desktop cockpit shows the same session as a live board, member grid, artifact viewer, and
-graph.
+A **100% plugin-only** multi-agent orchestration plugin for Hermes Agent. Your chat session stays the
+**Vision-Only Primary** that owns the goal and the final call; a `@coordinator` plans the work, spawns
+specialist teammates in parallel, and independent verification gates every landing. Everything runs
+locally on your host's own tools, models, and Git — nothing to host, nothing to patch.
 
-The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
-it has no runtime dependency on `antigravity-hermes-bridge`.
-
-> **Status:** `27.0.0` is the release candidate on branch `v27-engine-perfection`. The version is in
-> lockstep across `plugin.yaml`, both bundled skills, the desktop package manifest, the generated
-> `plugin.js` and every Python manifest-version fallback, and that tree is CI-green on all five jobs
-> (Windows, macOS, Linux, host-doctor, docs); SwarmBench is `15/15` with no production gap open. The
-> annotated `v27.0.0` tag is **not cut yet** — cutting it on this commit is the only remaining release
-> step. There is **no GitHub Release and no marketplace listing**, so install from a checkout (or from
-> the tag once it exists).
-> The current release is the annotated tag `v26.0.0`; the tag before it is `v25.0.0` on
-> `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02, macOS
-> TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
-> See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
->
-> **How v27 got here.** Five waves, all recorded in
-> [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) — that file is the authoritative
-> status: every landed claim names the command that produced it, and nothing is checked off on intent.
-> Wave 1 rebuilds the test foundation (golden-repo template, ordered suite, no submodule probe when
-> `.gitmodules` is absent); Wave 2 makes verification ground truth (judges inspect and execute the real
-> candidate or integrated tree, blinded review with strict quorum/veto, executable domain oracles);
-> Wave 3 is the agent-experience wave (wake inbox, cold-chat diet, tool/harness universality,
-> topologies, project shapes, packet and model resilience); Wave 4 is lifecycle and Cockpit parity
-> (silent-bug elimination, autonomous campaign rounds, CLI/SSH parity for every Desktop action, RTL and
-> settings); Wave 5 expands SwarmBench to fifteen rows, hardens receipt privacy, and adds the CI gates
-> that this branch now runs.
+**Current version:** `27.0.0`, released as the annotated tag `v27.0.0`. Install from a checkout of the
+tagged tree; see [Compatibility and support](#compatibility-and-support) for tested hosts.
 
 ---
 
-## What it does
+## Why it exists
 
-1. **Vision-Only Primary** — once a swarm scope is open, the host session is hook-enforced
-   read-only for implementation work. It owns the goal, product calls, and final acceptance.
-2. **`@coordinator`** — plans the task DAG, spawns and reassigns specialists in parallel waves,
-   tracks blockers, and closes work only after independent QA.
-3. **Specialists** — 25 role profiles (builders, architects, researchers, writers, and independent
-   judges) plus the Primary session, spawned through the `hive_spawn` tool.
-4. **Local coordination** — SQLite stores scopes, steps, messages, claims, verdicts, artifacts, and
-   an audit chain under `$HERMES_HOME/plugin-data/swarm-bus/`.
-5. **Optional cockpit** — a Hermes Desktop plugin (`packages/desktop/plugin.js`) adds live status,
-   board, members, files, and graph views. The plugin tools and hooks work without it.
+- **Governance is the substrate.** Teammates cannot quietly mark their own work done: roles, file
+  claims, independent read-only verdicts, human-only `needs_you`, and append-only messages are built
+  into the coordination store, not layered on as prompts.
+- **Verified work, not confident work.** "Verified" means an independent judge inspected and executed
+  the real candidate or integrated tree — not that a worker said it was finished.
+- **Human control stays simple.** You state a goal in your own words. You can pause, steer, resume,
+  approve, reject, undo, or stop at any point, from the chat or the CLI, and walk away while it runs.
+
+## What you get
+
+### Verified delivery
+
+- Judges work in a detached inspection worktree at the coder's unmerged commit and receive the base
+  SHA plus a bounded diff; authors and owners never judge their own work.
+- High-risk review roles are blinded with strict quorum and veto; multi-lane merges are tested on the
+  integration tree before the project root moves.
+- Executable domain oracles, headless visual QA, and in-submit checks catch failures in the same turn
+  a worker submits them.
+
+### Orchestrated teams
+
+- The Primary session owns the goal, a `@coordinator` plans the task DAG and reassigns specialists in
+  parallel waves, and teammates work in isolated Git worktrees with event-driven file claims.
+- Nine public `hive_*` tools cover scopes, teammates, messages, memory, artifacts, tasks, review, and
+  submission; two bundled skills teach the protocol to the agents.
+- Profiles scale the team from a small squad to a large division; campaigns advance rounds autonomously
+  within cost and epoch caps, while human steering always outranks chatter.
+- Wake inbox and post-compaction re-arm keep a worker's paths, goal, and inherited tools after context
+  compaction. Mid-run human edits are respected and merged around, never overwritten.
+
+### Resilient host operation
+
+- Admission follows the host-reported capacity profile instead of hard-coded limits, queues work
+  instead of truncating it, and refuses deadlocking waits.
+- Provider rate limits or connection failures, laptop sleep gaps, and unrecognised MCP tools degrade
+  into resumable waits rather than burned attempts; non-Git folders run on a shadow Git repository.
+- A local SQLite store holds scopes, steps, claims, verdicts, artifacts, and a verifiable audit chain.
+  Board updates are event-driven, with no idle polling.
+- **Zero edits to Hermes Agent core.** The plugin registers tools, hooks, commands, skills, and routes
+  through the host's public plugin API, with feature detection and stock-host fallbacks.
+
+### Reversible landing
+
+- `/swarm undo` returns the project root to its Git base SHA while preserving the scope's integration
+  branch; partial harvest lands only the workstreams that verified.
+- Every verified close emits a completion receipt; `/swarm export` writes a secret-redacted proof
+  capsule, and learned repository facts are promoted only on verified closes and only when opted in.
+- `scripts/rollback.py` returns to a previous release with a schema-compatibility probe, and the
+  uninstaller removes both plugin halves and bundled skills without deleting your project or data.
+
+### CLI and Desktop cockpit
+
+- `/swarm <goal>` is the whole entry point; `/swarm status`, `pause`, `resume`, `stop`, and `help`
+  cover the rest. Every Desktop action — reply, approve, reject, fork, retire, and campaign control —
+  is also reachable from the CLI/SSH path.
+- An optional Hermes Desktop plugin adds a live board, member grid, capacity strip, artifact viewer,
+  graph and flamegraph views, settings, and RTL support.
+- The tools and hooks work fully from the Hermes CLI and gateway without the cockpit.
+
+### Marketplace-ready install
+
+- One manifest (`packages/plugin/plugin.yaml`) declares the tools, hooks, commands, config schema, and
+  bundled skills; the desktop half is a separate, versioned Hermes Desktop package.
+- A single installer script copies both halves and the bundled skills, updates `config.yaml`, and
+  records SHA-256 hashes. `--verify` checks file parity, manifest and skill versions, config
+  enablement, tool namespaces, and imports.
+- Redacted diagnostics (`scripts/support_bundle.py`), rollback, and the release checklist ship with
+  the plugin.
+
+## How it works
+
+1. Install the plugin, open a **new** chat, and type `/swarm <goal>`.
+2. Your session becomes the Vision-Only Primary: it owns the goal and acceptance, and is hook-enforced
+   read-only for implementation.
+3. The `@coordinator` plans the DAG, spawns teammates through `hive_spawn`, and tracks progress in the
+   local coordination store.
+4. Teammates work in isolated worktrees under file claims and submit results. Independent judges
+   verify the real tree, and the scope closes only through that gate.
+5. Verified changes land in your project — or stay on the scope branch until you ask. The optional
+   Desktop cockpit reads the same Board API v3 state.
 
 It is not a hosted service, a replacement for Hermes Agent, or a general workflow engine.
 
 ## Try it in 60 seconds
 
-Install the plugin (from the repository root — Python with `PyYAML` is the only prerequisite):
+From the repository root, install the plugin (Python with `PyYAML` is the only prerequisite):
 
 ```bash
 python scripts/install.py
@@ -70,87 +115,26 @@ A knowledge-work goal works the same way:
 /swarm turn my meeting notes into a one-page brief
 ```
 
-That is the whole contract. The agent stays your interface; a team of agents plans and builds
-behind it. `/swarm status` says where it is, `/swarm pause` gives you your own tools back,
-`/swarm resume` carries on, and `/swarm stop` ends it. You can close the chat while it works — the
-Swarm panel flags anything that needs you.
-
-New here? [docs/QUICKSTART.md](docs/QUICKSTART.md) is the five-minute walkthrough, including what
-success looks like and what to do when something goes wrong.
+That is the whole contract. `/swarm status` says where it is, `/swarm pause` gives you your own tools
+back, `/swarm resume` carries on, and `/swarm stop` ends it. You can close the chat while it works —
+the Swarm panel flags anything that needs you. New here?
+[docs/QUICKSTART.md](docs/QUICKSTART.md) is the five-minute walkthrough.
 
 ## Prerequisites
 
 | Requirement | Notes |
 |---|---|
-| **Hermes Agent** | `>=0.21.4` per `packages/plugin/plugin.yaml`. Resolved against an installed Hermes Agent `1.0.0` on Windows; live in-chat registration is not verified in this tree. |
-| **Python** | CPython with `PyYAML`. Verified with Python `3.11` (full test suite) and `3.14.9` (installer and helper scripts); other versions are unverified. |
-| **Hermes Desktop** | Optional. Needed only for the cockpit UI. The plugin works from the Hermes CLI/gateway without it. |
+| **Hermes Agent** | `>=0.21.4` per `packages/plugin/plugin.yaml`; verified against Hermes Agent `1.0.0`. |
+| **Python** | CPython with `PyYAML`. Verified with Python `3.11` (test suite) and `3.14.9` (installer and helper scripts). |
+| **Hermes Desktop** | Optional. Needed only for the cockpit UI; the plugin works from the Hermes CLI/gateway without it. |
 | **Git** | Recommended. Worktree isolation uses Git when available; otherwise the plugin falls back to shared file claims. |
 | **Node.js** | Development only, for building or testing the desktop half. Not needed to install or run the plugin. |
 
-The installer and the runtime plugin never install packages on their own. Install `PyYAML` in the
-Python environment you use to run `scripts/install.py`.
+The installer and runtime plugin never install packages on their own. Install `PyYAML` in the Python
+environment you use to run the scripts. Full tested and unverified combinations are in
+[docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md).
 
-## Cold start (Windows, macOS, Linux)
-
-These commands assume the repository is cloned at `hermes-swarm` and that Hermes Agent is already
-installed. Run them from the repository root.
-
-```bash
-git clone https://github.com/MAHDI-AQ/hermes-swarm.git
-cd hermes-swarm
-git checkout v25.0.0            # the released tag; no GitHub Release artifact exists yet
-```
-
-**Windows (PowerShell or cmd):**
-
-```bat
-py -3 -m venv .venv
-.venv\Scripts\python -m pip install pyyaml
-.venv\Scripts\python scripts\install.py --dry-run
-.venv\Scripts\python scripts\install.py
-.venv\Scripts\python scripts\install.py --verify
-```
-
-**macOS / Linux:**
-
-```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install pyyaml
-python scripts/install.py --dry-run
-python scripts/install.py
-python scripts/install.py --verify
-```
-
-The installer:
-
-- copies the runtime plugin to `$HERMES_HOME/plugins/hermes-swarm`;
-- copies the desktop half to `$HERMES_HOME/desktop-plugins/hermes-swarm`;
-- copies the bundled `swarm` and `swarm-cooperation` skills to `$HERMES_HOME/skills/`;
-- adds `hermes-swarm` to `plugins.enabled` in `$HERMES_HOME/config.yaml` and sets
-  `plugins.entries.hermes-swarm.allow_gateway_injection: true`;
-- writes a `.install-manifest.json` with SHA-256 hashes and exits `3` if a file is locked on
-  Windows, leaving existing sibling files intact.
-
-`$HERMES_HOME` is `%LOCALAPPDATA%\hermes` on Windows when that directory exists; if it does not,
-the installer prefers an existing `~/.hermes` and otherwise falls back to `%LOCALAPPDATA%\hermes`.
-On other platforms it is `~/.hermes`. Use `--hermes-home <dir>` or the `HERMES_HOME` environment
-variable to override it.
-
-Then:
-
-1. **Open a new chat.** Plugin tools and hooks load at session start; an already-running session
-   does not see the new plugin.
-2. **Reload Hermes Desktop** if you want the cockpit. Desktop plugins are mounted at app start.
-3. Type `/swarm <goal>` — for example `/swarm add a settings page with tests`. `/swarm status`,
-   `/swarm pause`, `/swarm resume`, and `/swarm stop` cover the rest; `/swarm help` lists them.
-
-If `--verify` reports SHA-256 drift immediately after an install, the installed tree and the
-checked-out tree differ. Re-run the install, then verify again. Editing the repository after an
-install also produces drift until the next install.
-
-## Install, verify, uninstall
+### Install, verify, uninstall
 
 ```bash
 python scripts/install.py --dry-run   # show the plan; modify nothing
@@ -161,156 +145,63 @@ python scripts/rollback.py --to <tag>  # return to a previous release (see docs/
 python scripts/support_bundle.py      # redacted diagnostics zip (see docs/SUPPORT-BUNDLE.md)
 ```
 
-`--verify` checks:
+Open a new chat after installing: plugin tools and hooks load at session start. Reload Hermes Desktop
+once if you want the cockpit. `uninstall.py` does not delete swarm state under
+`$HERMES_HOME/plugin-data/swarm-bus/` or any files in your project; see [PRIVACY.md](PRIVACY.md) for
+what is stored and how to remove it.
 
-- required files exist in the installed plugin, desktop package, and skills;
-- installed file hashes match the repository;
-- `plugin.yaml`, `.hermes-package.json`, and both `SKILL.md` versions are in lockstep;
-- `hermes-swarm` is enabled and gateway injection is allowed in `config.yaml`;
-- the `hive_*` tool namespace does not collide with the bridge's `swarm_*` tools;
-- the installed `board_state.py` imports and exposes `API_VERSION`.
+## Compatibility and support
 
-`uninstall.py` removes the installed plugin, desktop half, and bundled skills, and disables the
-plugin in `config.yaml`. It does **not** delete `$HERMES_HOME/plugin-data/swarm-bus/` or any files in
-your project. See [PRIVACY.md](PRIVACY.md) for what is stored and how to delete it.
+- **Supported:** Windows 11 x64, macOS, Linux x86_64, and WSL2 with its own `$HERMES_HOME`; Hermes Agent
+  `1.0.0`; Python `3.11` for the suite and `3.14.9` for installer/helper scripts.
+- **Best effort:** Windows 10, macOS Intel, Linux arm64, Python `3.12`–`3.13`, and Hermes Agent
+  `>=0.21.4` below `1.0.0`. macOS TCC-protected paths (`~/Documents`, `~/Library/...`) are a known
+  best-effort limitation; see [docs/v25/os02-tcc-exception.md](docs/v25/os02-tcc-exception.md).
+- **Not supported:** Hermes Agent `<0.21.4`, a Python environment without `PyYAML`, and releases below
+  `25.0.0`.
+- **Privacy:** no analytics, telemetry, or phone-home behavior; all swarm state is local. See
+  [PRIVACY.md](PRIVACY.md).
+- **Security:** see [SECURITY.md](SECURITY.md) for supported versions, scope, and how to report a
+  vulnerability privately.
 
-Uninstall refuses to run while a process owns the install, and it never disables the plugin
-while files are still present:
+## Roadmap
 
-| exit | meaning | what to do |
-|---:|---|---|
-| `0` | removed and disabled | open a new chat so the tools unload |
-| `2` | PyYAML missing | `python -m pip install pyyaml`, then re-run |
-| `3` | a file is held | close the process holding it and re-run the same command |
-| `4` | a live gateway/desktop pid owns this home | stop it and re-run |
+| Horizon | Status | What it delivered or is building |
+|---|---|---|
+| **v25.0.0** | Shipped (`v25.0.0` tag) | Production-readiness gate: plugin-only Primary, storage/security/worktree hardening, install matrix, operations tooling. See [docs/v25/plan.md](docs/v25/plan.md). |
+| **v26.0.0** | Shipped (`v26.0.0` tag) | Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and proof capsules, and the SwarmBench verification suite. See [docs/v26/AUTONOMIC-SWARM-PLAN.md](docs/v26/AUTONOMIC-SWARM-PLAN.md). |
+| **v27.0.0** | Shipped (`v27.0.0` tag) | Engine perfection: ground-truth verification, agent-experience upgrades, lifecycle integrity, CLI/Desktop parity, and a broader SwarmBench. See [docs/v27/README.md](docs/v27/README.md). |
+| **v28.0** | **In development** on `v28-master` | Plugin SDK and marketplace foundation, `.swarm/` project architecture, 3-tier file brain, long-horizon focus and orchestration upgrades. Wave 28.0 is done; Waves 28.1–28.3 are in progress. See [docs/v28/README.md](docs/v28/README.md). |
 
-Exits `2`, `3`, and `4` change nothing: the installed tree and `config.yaml` are untouched, and
-the same command finishes an interrupted removal (`--force` overrides the refusal at your own risk).
+The full horizon index, gates, and standing constraints live in [docs/ROADMAP.md](docs/ROADMAP.md).
+Release-by-release behaviour changes are in [CHANGELOG.md](CHANGELOG.md).
 
-[`docs/ROLLBACK.md`](docs/ROLLBACK.md) covers returning to a previous release, the database
-compatibility probe, and the two-version drill.
+## Documentation
 
-## Development and verification
+| Document | What it answers |
+|---|---|
+| [docs/QUICKSTART.md](docs/QUICKSTART.md) | Five minutes from install to a first result |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, storage, hooks, tools, and Board API |
+| [docs/PROFILES.md](docs/PROFILES.md) | Team profiles, seat classes, and capability flags |
+| [docs/PLAYBOOKS.md](docs/PLAYBOOKS.md) | Verified repository memory and Reflexion guidance |
+| [docs/BOARD-API.md](docs/BOARD-API.md) | Board API v3 contract consumed by the cockpit |
+| [docs/SWARMBENCH.md](docs/SWARMBENCH.md) | End-to-end verification scenarios and metrics |
+| [docs/MARKETPLACE-CHECKLIST.md](docs/MARKETPLACE-CHECKLIST.md) | Evidence-backed marketplace readiness status |
+| [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) | Tested, best-effort, and unverified host combinations |
+| [docs/ROLLBACK.md](docs/ROLLBACK.md) | Upgrade and rollback runbook, exit codes, database probe |
+| [docs/SUPPORT-BUNDLE.md](docs/SUPPORT-BUNDLE.md) | Redacted diagnostics bundle and its limits |
+| [docs/v27/README.md](docs/v27/README.md) | v27 wave map, invariants, and read order |
+| [docs/v28/README.md](docs/v28/README.md) | v28 in-development plan, waves, and hard invariants |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, test commands, and PR expectations |
 
-Full setup, test commands, and PR expectations are in [CONTRIBUTING.md](CONTRIBUTING.md). The short
-version:
+## Contributing, versions, and license
 
-```bash
-pytest packages/plugin/tests -q --tb=short
-node packages/desktop/build.mjs
-node packages/desktop/tests/surface.test.mjs
-node packages/desktop/tests/browser_verify.mjs   # needs npm install in packages/desktop/tests
-python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
-python scripts/audit_score.py --selftest
-```
+Development happens on branches cut from tagged releases; see [CONTRIBUTING.md](CONTRIBUTING.md) for
+setup, the full test and desktop verification commands, and review expectations. Participation is
+covered by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and security reports follow [SECURITY.md](SECURITY.md).
 
-The v25 audit kit (101 questions, runbook, schema, and score gate) lives in
-[docs/v25/](docs/v25/README.md). `scripts/audit_score.py` exits `1` on an open P0/P1 or a coverage
-gap and `2` when it measured nothing. All 101 questions are answered against the frozen candidate;
-the gate over the 13 final packages plus the signed-exception register scores 99 of 101 questions
-PASS with `unresolved=2`, `blockers=0` and `accepted_exceptions=1`, exit `0`. The one open P1 is
-OS-02 (macOS TCC-protected paths), covered by a signed exception that expires `2027-03-12`;
-`ARCH-08` (P2) is the one non-blocking FAIL. The
-per-SHA evidence in
-[docs/v25/audit-ledger.md](docs/v25/audit-ledger.md) is the authoritative status. That gate is what
-the `v25.0.0` tag was cut on; it is not a claim that OS-02 is measured — read the exception before
-quoting it.
-
-## Screenshots
-
-No screenshots are included. The repository tracks no image assets, and this README does not
-pretend otherwise.
-
-## Known limitations
-
-- **v27.0.0 is a release candidate and is not published.** Nothing is tagged or published for
-  `27.0.0` yet: the version, the docs and the CI gates are release-ready on `v27-engine-perfection`,
-  and the annotated `v27.0.0` tag is cut after that commit is reviewed. Until then the newest tag is
-  `v26.0.0` (CI-green on all five jobs with SwarmBench `15/15`) and `v25.0.0` is the tag before it.
-  GitHub Releases and the
-  marketplace listing are still empty, so a tag is the artifact: install with `git checkout <tag>` or
-  from a checkout.
-- **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
-  `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
-  Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
-  `~/Library/...`, the TCC store) are **best effort / known limitation**: the hosted runner
-  pre-grants Full Disk Access, so a real TCC refusal is only closable on a Mac
-  ([docs/v25/os02-tcc-exception.md](docs/v25/os02-tcc-exception.md)). WSL2 is now covered by the isolated live-lab run
-  ([docs/v25/live-lab-report.md](docs/v25/live-lab-report.md)): a real model-backed swarm built and
-  verified a self-contained Snake game, and that run also found four P1 and five P2 usability
-  defects that are listed in the report and are not release blockers for the tested path.
-- **CI coverage is green on all three OSes for the v27 release candidate** (run
-  `49172018320` at `07026e2`; the `v26.0.0` tag evidence is run `49063519352` at
-  `v25.1-invisible-plumbing`). `.github/workflows/ci.yml` runs a Windows/macOS/Linux matrix on
-  Python 3.11, plus a `host-doctor` job that installs the real Hermes CLI, runs
-  `hermes plugins doctor --ci`, and proves a broken manifest is rejected, a `desktop-browser` job
-  that mounts the real bundle in headless Chromium, and a `docs` job for lockstep, counts and links.
-  The matrix also runs `scripts/check_tool_namespaces.py`. Read the
-  run ids in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
-- **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
-  repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:
-  open a minimal issue asking for a private channel and put no details in it until one exists.
-- **The v25 audit is complete, with one signed exception.** All 101 questions are answered
-  against candidate `3857258`. After the fixes on this branch 99 of 101 questions PASS and the release gate
-  exits `0`, with `blockers=0` and `accepted_exceptions=1`: OS-02 (P1, `UNVERIFIED`) is covered by a
-  signed exception (owner `repository owner`, expires `2027-03-12`) and returns to a blocker the day
-  after it lapses, while `ARCH-08` (P2) is the one non-blocking FAIL. The
-  authoritative status is [docs/v25/audit-ledger.md](docs/v25/audit-ledger.md),
-  [docs/v25/release-gate.md](docs/v25/release-gate.md) and
-  [docs/v25/os02-tcc-exception.md](docs/v25/os02-tcc-exception.md), not this summary.
-- **Live multi-agent scenarios are partially verified.** Deterministic P3/P5/P7 profile E2E covers
-  seats, claims, escalation, verification, close, and capacity queueing without model calls. The
-  isolated WSL2 lab additionally ran one model-backed `/swarm` software scenario (a self-contained
-  Snake game, QA 18/19); see [docs/v25/live-lab-report.md](docs/v25/live-lab-report.md). Knowledge
-  tasks, crash/restart, 50-member scale and 24→25 upgrade remain unexecuted.
-- **Desktop cockpit mounting is unverified in this tree.** The SSR contract, headless Chromium
-  browser verification, and capacity/profile checks pass; a real Hermes Desktop mount was not
-  exercised during the documentation pass.
-- **The installer needs PyYAML.** Python's standard library is not enough for `install.py`.
-- **Uninstall is not a data wipe.** Swarm state and blobs survive under
-  `$HERMES_HOME/plugin-data/swarm-bus/` until you delete them.
-- **Worktree isolation needs Git.** Without a Git repository, parallel writers fall back to shared
-  claims rather than isolated worktrees.
-
-## Privacy and telemetry
-
-The plugin has no analytics, crash reporting, external telemetry, or phone-home behavior. All swarm
-state is local. It reads the host's `state.db` read-only for token/cost and transcript views, and it
-sends no data anywhere itself. Model-provider traffic is generated by Hermes Agent and is outside
-this plugin's control. Full details, retention, and deletion steps are in [PRIVACY.md](PRIVACY.md).
-
-## Support and security
-
-- [docs/QUICKSTART.md](docs/QUICKSTART.md) — the five-minute path from install to a first result.
-- [docs/ROLLBACK.md](docs/ROLLBACK.md) — upgrade/rollback runbook, exit codes, database probe, drill.
-- [docs/SUPPORT-BUNDLE.md](docs/SUPPORT-BUNDLE.md) — the redacted diagnostics bundle and its limits.
-- [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) — tested, best-effort, and unverified
-  OS/Python/Hermes combinations.
-- [docs/MARKETPLACE-CHECKLIST.md](docs/MARKETPLACE-CHECKLIST.md) — evidence-backed readiness status;
-  the checklist is the source of truth for its current PASS/UNVERIFIED totals.
-- [SECURITY.md](SECURITY.md) — supported versions, private reporting, and scope.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR expectations.
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — participation rules and how to report conduct issues.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map, storage, hooks, tools, and Board API.
-- [docs/v25/plan.md](docs/v25/plan.md) — the v25 production-readiness plan and current gaps.
-
-## Layout
-
-```text
-packages/plugin/     Python plugin: SQLite bus, hive_* tools, hooks, policies, dashboard API, skills
-packages/desktop/    Hermes Desktop plugin: modular src/*.js -> build.mjs -> plugin.js
-scripts/             install.py, uninstall.py, rollback.py, support_bundle.py, audit/gate helpers
-docs/                architecture, Board API, v25 audit kit, support matrix, marketplace checklist
-LICENSE              MIT
-CHANGELOG.md         Versioned release notes
-```
-
-## Versions
-
-`packages/plugin/plugin.yaml` is canonical (`27.0.0`). The desktop package manifest, bundled skill
-frontmatter, and generated `plugin.js` must stay on the same version. `scripts/install.py --verify`
-checks the manifest, desktop package, and skill versions; it does not rewrite them.
-
-## License
+`packages/plugin/plugin.yaml` is canonical for the plugin version. The desktop package manifest,
+bundled skill frontmatter, and generated `plugin.js` stay in lockstep with it, and
+`scripts/install.py --verify` checks them without rewriting files.
 
 MIT — see [LICENSE](LICENSE).
