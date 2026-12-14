@@ -5,11 +5,15 @@ reader can tell a refactor from a semantic break.
 
 ## [27.0.0] — Engine perfection: ground-truth verification, agent experience, lifecycle integrity and a fifteen-row SwarmBench
 
-**Release date:** 2026-12-14. **Status:** release candidate on branch `v27-engine-perfection`.
-Every document, the version lockstep and the CI gates are prepared on this commit; the annotated
-`v27.0.0` tag is cut on it, so **no tag and no GitHub Release exist for `27.0.0` yet** — `v26.0.0`
-remains the newest tag until that happens. CI run **49172018320** at `07026e2` is green on all five
-jobs (Windows, macOS, Linux, host-doctor, docs) with SwarmBench `15/15` and no production gap open.
+**Release date:** 2026-12-14. **Status:** released as the annotated tag `v27.0.0` (tag object
+`08c9372b6972e7335b9dcf72afcb717d0ccdbb9d`) on commit `5aad76d`, pushed to `origin` and read back as
+`08c9372` → `5aad76d`. The tagged tree is CI run **49189565557**, green on all six jobs (Windows,
+macOS, Linux, desktop browser, host-doctor, docs) with SwarmBench `15/15` and no production gap open.
+Three documentation commits follow the tag — `ec91377` (tag and tagged-run receipt), `03e994f`
+(desktop counts), `b1bd28b` (completion report) — so this entry describes the tree at `b1bd28b`.
+**No GitHub Release and no marketplace listing** — the tag is the artifact. The tag message's
+"Additive persistence 9 → 10" line is stale: `SCHEMA_VERSION` stays `9` and no migration exists; see
+the erratum in [`docs/v27/README.md`](docs/v27/README.md).
 
 Release lockstep for the `v27-engine-perfection` branch, which was cut from `4d85bad` on the annotated
 `v26.0.0` tag. The version is `27.0.0` in `plugin.yaml`, `packages/desktop/.hermes-package.json`, both
@@ -64,7 +68,8 @@ Board API stays `"v": 3`, and every v25/v26 database opens in place with no migr
   host. CI gained `scripts/check_tool_namespaces.py` on the matrix, a `desktop-browser` job that mounts
   the real bundle in headless Chromium, `v27-*` branch triggers, and a host-doctor receipt that records
   the real `hermes` version instead of `CLI missing`.
-- **Verification:** five CI jobs green (Windows, macOS, Linux, host-doctor, docs); SwarmBench `15/15`
+- **Verification:** six CI jobs green on the tagged tree (`49189565557` — Windows, macOS, Linux,
+  desktop browser, host-doctor, docs); SwarmBench `15/15`
   with `production_gaps_open: 0`; desktop bundle rebuilt (`v27.0.0`, 29 modules, `node --check OK`),
   SSR surface and headless browser checks pass; `install.py --dry-run/--verify` pass in a throwaway
   `HERMES_HOME`. Per-run suite counts and run ids live in `docs/SUPPORT-MATRIX.md`; per-wave commands

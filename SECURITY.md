@@ -4,13 +4,13 @@
 
 | Version | Status |
 |---|---|
-| `27.0.0` (release candidate on `v27-engine-perfection`) | Prepared release; **no `v27.0.0` tag exists yet**, so it is not a supported release until that tag is cut. |
-| `v26.0.0` (annotated tag on the release commit) | Current release. Security fixes are considered on a best-effort basis; the tag is the only artifact (no GitHub Release, no marketplace listing). |
+| `27.0.0` (annotated tag `v27.0.0`, tag object `08c9372` → commit `5aad76d`) | Current release. Security fixes are considered on a best-effort basis; the tag is the only artifact (no GitHub Release, no marketplace listing). |
+| `v26.0.0` (annotated tag on the release commit) | Previous release. The tag is the artifact (no GitHub Release, no marketplace listing). |
 | `v25.1-invisible-plumbing` branch | Development only. Not a supported release; do not deploy it as one. |
 | `v25.0.0` (annotated tag at `d13d2d5`) | Previous release; tagged but not published (no GitHub Release, no marketplace listing). |
 | `< 25.0.0` | Not supported. Upgrade before reporting. |
 
-The source version is `27.0.0` and `v26.0.0` is the current tag (`v27.0.0` is prepared but untagged); the `v25.0.0` gate passes with one signed P1 exception (OS-02). A fix may land on the development
+The source version is `27.0.0` and `v27.0.0` is the current tag (`v27-engine-perfection` is the branch it was cut from); the `v25.0.0` gate passes with one signed P1 exception (OS-02). A fix may land on the development
 branch before it is available in a tagged release; the branch name alone is not a support promise.
 
 ## Reporting a vulnerability

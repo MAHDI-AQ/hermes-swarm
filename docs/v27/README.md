@@ -61,8 +61,16 @@ A wave that breaks any row is rejected regardless of what it buys. These hold fo
 |---|---|---|
 | **Exactly nine public tools** | `PUBLIC_HIVE_TOOL_NAMES` stays `hive_scope`, `hive_spawn`, `hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`, `hive_submit`. New capability is an `action` enum value, a gateway route under `/api/plugins/hermes-swarm/`, or a `/swarm <subcommand>` — never a tenth tool. | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` |
 | **100% plugin-only** | Zero edits to `hermes-agent` core, zero import of or coupling to `antigravity-hermes-bridge`. Host capability is feature-detected with a stock-host fallback. | `git ls-files` (no core/bridge files); import scan under `packages/` |
-| **Additive persistence only (`9 → 10`)** | `SCHEMA_VERSION` moves `9 → 10` through idempotent `CREATE TABLE IF NOT EXISTS` / `_apply_additive_columns` in `store_schema.py`; `LINEAGE_SCHEMA_VERSION` stays `2`. Every v25/v26 database upgrades in place with zero data loss. Board API stays `"v": 3` and only gains keys. | Re-apply the migration on a `v9` fixture twice; byte-identical rows; older cockpit payload still renders |
+| **Additive persistence only (`SCHEMA_VERSION` stays `9`)** | v27 adds no table and no column: `SCHEMA_VERSION` stays `9` and `store_schema.py` carries **no v27 migration** (`git diff --stat v26.0.0..HEAD -- packages/plugin/store_schema.py` is empty); `LINEAGE_SCHEMA_VERSION` stays `2`. New v27 state lives in existing surfaces — `runtime_kv` (`scope_metrics_json`, the campaign round fence), `steps.status`/`spec_json` (pause) and existing JSON columns — so every v25/v26 database opens in place with no migration step and zero data loss. Board API stays `"v": 3` and only gains keys. | `python -c "import store_schema as s; print(s.SCHEMA_VERSION, s.LINEAGE_SCHEMA_VERSION)"` prints `9 2`; the diff above is empty; older cockpit payload still renders |
 | **The 20 `SOLID` surfaces stay solid** | No regression of `TOPO-04`, `TOPO-09`, `PROJ-01`, `PROJ-03`, `PROJ-04`, `MOD-01`, `MOD-03`, `MOD-07`, `MOD-08`, `CTX-02`, `FRIC-06`, `VER-04`, `UX-04`, `SILENT-10`, `LIFE2-01`, `LIFE2-04`, `LIFE2-06`, `OBS-01`, `OBS-08`, `SIMP-06`. Each keeps its current behaviour and its existing test. | The discovery classification in [`summary-scorecard.json`](../v27-discovery/summary-scorecard.json), re-checked per wave |
+
+> **Erratum — the tag message's persistence claim is stale.** The annotated `v27.0.0` tag object
+> `08c9372` still says *"Additive persistence 9 → 10"*. It did not: `SCHEMA_VERSION` is `9`,
+> `LINEAGE_SCHEMA_VERSION` is `2`, and no v27 migration exists. The tag is immutable and was
+> deliberately not rewritten, so **the tag message is not authoritative for the persistence contract**
+> — the invariant row above, `packages/plugin/store_schema.py` and `CHANGELOG.md` are. Recorded as
+> finding `D1` in the [v27 completion report](../consultation/07-v27-completion.md), which carries a
+> matching erratum at its end.
 
 Also unchanged from v26, and equally non-negotiable: fail-safe handlers (never raise; return
 `{"ok": false, "error": …}`), hooks that are no-ops without a swarm, independent read-only verdicts, no
@@ -112,7 +120,7 @@ caveats: [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 ## Not in v27
 
 - A tenth public tool, any host-core edit, or any dependency on `antigravity-hermes-bridge`.
-- A schema rewrite or a Board API version bump. `SCHEMA_VERSION` moves `9 → 10`, additively; Board API
-  stays `"v": 3`.
+- A schema rewrite or a Board API version bump. `SCHEMA_VERSION` stays `9` (no migration) and Board
+  API stays `"v": 3`; see the erratum above.
 - Deleting features to save effort: half-wired capabilities are finished end-to-end instead.
 - Line-count work of any kind — splitting, inlining, or "reduce LOC" targets.
