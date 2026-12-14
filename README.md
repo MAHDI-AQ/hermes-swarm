@@ -6,7 +6,7 @@ A **100% plugin-only** multi-agent orchestration plugin for Hermes Agent. Your c
 gates every landing. Everything runs with your own tools, models, and Git — nothing to host, nothing
 to patch.
 
-**Current version:** `0.27.0`, released as the annotated tag `v0.27.0`. Install from a checkout — see
+**Current version:** `0.27.1`, released as the annotated tag `v0.27.1` (memory-guard patch on `v0.27.0`). Install from a checkout — see
 [Try it in 60 seconds](#try-it-in-60-seconds) — and check
 [Compatibility and support](#compatibility-and-support) for tested hosts.
 
@@ -99,7 +99,7 @@ It is not a hosted service, a replacement for Hermes Agent, or a general workflo
 
 ## Try it in 60 seconds
 
-First clone the repository (the default branch carries the `0.27.0` tree), then install the plugin
+First clone the repository (the default branch carries the `0.27.1` tree), then install the plugin
 (Python with `PyYAML` is the only extra prerequisite beyond Hermes Agent):
 
 ```bash

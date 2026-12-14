@@ -55,7 +55,7 @@ passed, 19 skipped`) and its local Windows pass was `1057 passed, 11 skipped` (`
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `0.27.0` (annotated tag `v0.27.0`; code tagged at `5aad76d` as legacy `v27.0.0`), CI-green on all six jobs at the code tree, SwarmBench `15/15`, no open production gaps; published as a GitHub Release. Previous release: `v0.26.0` (legacy `v26.0.0`). Before that: `v0.25.0` at `d13d2d5` |
+| Hermes Swarm | `0.27.1` (annotated tag `v0.27.1`; patch fix for the global-memory guard false positive over `0.27.0`, whose code was tagged at `5aad76d` as legacy `v27.0.0` — CI-green on all six jobs, SwarmBench `15/15`, no open production gaps); published as a GitHub Release. Previous release: `v0.27.0` (legacy `v27.0.0`); before that `v0.26.0` (legacy `v26.0.0`) and `v0.25.0` at `d13d2d5` |
 
 ## Support tiers
 
