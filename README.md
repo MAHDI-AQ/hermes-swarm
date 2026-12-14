@@ -9,14 +9,15 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
-> **Status:** `27.0.0` is the release candidate on branch `v27-engine-perfection`. The version is in
-> lockstep across `plugin.yaml`, both bundled skills, the desktop package manifest, the generated
-> `plugin.js` and every Python manifest-version fallback, and that tree is CI-green on all five jobs
-> (Windows, macOS, Linux, host-doctor, docs); SwarmBench is `15/15` with no production gap open. The
-> annotated `v27.0.0` tag is **not cut yet** — cutting it on this commit is the only remaining release
-> step. There is **no GitHub Release and no marketplace listing**, so install from a checkout (or from
-> the tag once it exists).
-> The current release is the annotated tag `v26.0.0`; the tag before it is `v25.0.0` on
+> **Status:** `27.0.0` is **released as the annotated tag `v27.0.0`** — tag object `08c9372`, peeling
+> to commit `5aad76d` — and that tagged tree is CI-green on all six jobs (Windows, macOS, Linux,
+> desktop browser, host-doctor, docs); SwarmBench is `15/15` with no production gap open. The version
+> is in lockstep across `plugin.yaml`, both bundled skills, the desktop package manifest, the generated
+> `plugin.js` and every Python manifest-version fallback at the documentation head, which is three
+> docs-only commits after the tag (`ec91377`, `03e994f`, `b1bd28b`). There is **no GitHub Release and
+> no marketplace listing**, so the release is not published to any registry: install from a checkout
+> of the tag (`git checkout v27.0.0`).
+> The previous release is the annotated tag `v26.0.0`; the tag before it is `v25.0.0` on
 > `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02, macOS
 > TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
@@ -223,13 +224,12 @@ pretend otherwise.
 
 ## Known limitations
 
-- **v27.0.0 is a release candidate and is not published.** Nothing is tagged or published for
-  `27.0.0` yet: the version, the docs and the CI gates are release-ready on `v27-engine-perfection`,
-  and the annotated `v27.0.0` tag is cut after that commit is reviewed. Until then the newest tag is
-  `v26.0.0` (CI-green on all five jobs with SwarmBench `15/15`) and `v25.0.0` is the tag before it.
-  GitHub Releases and the
-  marketplace listing are still empty, so a tag is the artifact: install with `git checkout <tag>` or
-  from a checkout.
+- **v27.0.0 is tagged and is not published to a registry.** The annotated tag `v27.0.0` (`08c9372`)
+  peels to `5aad76d`, and three docs-only commits follow it (`ec91377`, `03e994f`, `b1bd28b`) without
+  moving the tag. GitHub Releases and the marketplace listing are still empty, so a tag is the
+  artifact: install with `git checkout v27.0.0` or from a checkout. The tag message's
+  "Additive persistence 9 → 10" line is stale — `SCHEMA_VERSION` stays `9` and no migration was
+  needed; see the erratum in [docs/v27/README.md](docs/v27/README.md).
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
@@ -239,8 +239,8 @@ pretend otherwise.
   ([docs/v25/live-lab-report.md](docs/v25/live-lab-report.md)): a real model-backed swarm built and
   verified a self-contained Snake game, and that run also found four P1 and five P2 usability
   defects that are listed in the report and are not release blockers for the tested path.
-- **CI coverage is green on all three OSes for the v27 release candidate** (run
-  `49172018320` at `07026e2`; the `v26.0.0` tag evidence is run `49063519352` at
+- **CI coverage is green on all three OSes for the tagged v27 tree** (run `49189565557` at `5aad76d`;
+  the `v26.0.0` tag evidence is run `49063519352` at
   `v25.1-invisible-plumbing`). `.github/workflows/ci.yml` runs a Windows/macOS/Linux matrix on
   Python 3.11, plus a `host-doctor` job that installs the real Hermes CLI, runs
   `hermes plugins doctor --ci`, and proves a broken manifest is rejected, a `desktop-browser` job

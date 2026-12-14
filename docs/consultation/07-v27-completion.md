@@ -875,3 +875,40 @@ The recommendation for v28 is therefore small and specific rather than sweeping:
 call site and (if reproducible) `FRIC-04` in a **v27.0.1**; carry `FRIC-03/05/07`, daemon reaping, the
 namespace fixture, per-commit CI and the §2 re-measurement into **v28 waves**; and add the three cheap
 docs assertions from Q6 so that a release document can never again disagree with the tree it describes.
+
+---
+
+## Erratum — post-publication, 2026-12-14
+
+§6.5's `D1` and `D3` were accurate when this report was written (evidence cutoff `03e994f`, release
+documents swept at `b5b3f69`). The governing documents have since been corrected in a docs-only
+commit; the release artifact was not touched. Because the persistence sentence is the claim most
+likely to be quoted second-hand, the measured facts are restated here:
+
+- `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2` in `packages/plugin/store_schema.py` — both
+  **unchanged from `v26.0.0`**. There is **no v27 migration**: `git diff --stat v26.0.0..HEAD --
+  packages/plugin/store_schema.py` is empty.
+- v27 stored its new state in existing surfaces — `runtime_kv` (`scope_metrics_json`, the campaign
+  round fence), existing `steps.status`/`spec_json` (pause) and existing JSON columns — which is why
+  no schema bump was needed. The **code was right; the prose was wrong.**
+- The annotated tag object `08c9372` still carries the sentence *"Additive persistence 9 → 10"*. It is
+  immutable and deliberately **not** rewritten, so its message is **not authoritative** for the
+  persistence contract. The tag still peels to `5aad76d`, and `git describe` on the documentation head
+  reads `v27.0.0-3-gb1bd28b`.
+
+Corrected documents in that docs-only commit (no code, no test, no tag change):
+
+| Document | Correction |
+|---|---|
+| [`docs/v27/README.md`](../v27/README.md) | Hard-invariant row now states `SCHEMA_VERSION` stays `9` with no migration, and names the real oracle; the "Not in v27" bullet is corrected; an erratum note records that the tag message is not authoritative. |
+| [`docs/ROADMAP.md`](../ROADMAP.md) | v27 row and near-term section now say **tagged `v27.0.0` at `5aad76d`**, name the post-tag commits `ec91377`/`03e994f`/`b1bd28b`, and record no GitHub Release and no marketplace listing. |
+| [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md) | Header now says the tag exists (`08c9372` → `5aad76d`), with `SCHEMA_VERSION = 9` unchanged and stated. |
+| [`CHANGELOG.md`](../../CHANGELOG.md) | The `27.0.0` entry now says released as the annotated tag, records the six-job tagged run `49189565557`, and drops "no tag and no GitHub Release yet". |
+| `README.md`, `SECURITY.md`, [`docs/SUPPORT-MATRIX.md`](../SUPPORT-MATRIX.md), [`docs/SWARMBENCH.md`](../SWARMBENCH.md) | Same tag-status correction; the tagged run's counts and the tagged receipt replace the "release candidate / no tag yet" wording. |
+
+What this erratum does **not** change: the release artifact (`08c9372` → `5aad76d`), the deferral set
+in §6.1, the missing `TOOL-06` reaping half in §6.2, the coverage-shape gaps in §6.3, or any number in
+§5. `D2` (the `97` vs `138` desktop count) was already corrected in `03e994f`; `D4` (the tag message's
+"every actionable finding") stands. The §9 Q1/Q6 recommendation is unchanged and still unbuilt: no
+gate currently fails when a document claims a `SCHEMA_VERSION` the code does not have, or asserts that
+a tag is absent while `git tag -l` lists it.
