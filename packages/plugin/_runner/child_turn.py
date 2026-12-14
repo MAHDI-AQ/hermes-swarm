@@ -260,7 +260,7 @@ def _lane_conversation_id(*objs: Any) -> str:
         return ""
 
 
-def _lane_process_env(member: dict | None, scope: dict | None) -> dict[str, str]:
+def _lane_process_env(member: dict | None, scope: dict | None, extra: dict[str, str] | None = None) -> dict[str, str]:
     """The lane env this turn binds for its session.
 
     Seeded from the env the child agent itself was launched with (workspace root, leased dev
@@ -277,6 +277,88 @@ def _lane_process_env(member: dict | None, scope: dict | None) -> dict[str, str]
         if root:
             env.setdefault("SWARM_WORKSPACE_ROOT", root)
             break
+    if isinstance(extra, dict):
+        for key, val in extra.items():
+            text = str(val or "").strip()
+            if text:
+                env[str(key)] = text
+    return env
+
+
+def _bind_brain_turn_env(
+    conn: Any,
+    scope_id: str,
+    canon_sid: str,
+    m_now: dict[str, Any] | None,
+    sc_now: dict[str, Any] | None,
+    step: Any,
+    packet: Any,
+    ctx: Any,
+    *,
+    conversation_id: str = "",
+) -> dict[str, str]:
+    """Wave 28.4: ensure this Worker/Judge turn has its lease env (``SWARM_LEASE_DIR``) bound.
+
+    Tier-3 leases are created at spawn; a resumed/ACP wake still re-binds the session env through
+    ``proc_tree.register_lane_env`` so every tool child receives the right lease dir. Stateless
+    Helpers (and coordinators/leads) get no lease and no env. Never raises.
+    """
+    env: dict[str, str] = {}
+    try:
+        from . import spawn as _spawn_mod
+
+        prep = getattr(_spawn_mod, "_brain_prepare_launch", None)
+        if not callable(prep):
+            return env
+        step_row = step if isinstance(step, dict) and step else (_lane_step_row(conn, scope_id, canon_sid) or {})
+        if not isinstance(step_row, dict):
+            step_row = {}
+        pkt = packet if isinstance(packet, dict) and packet else _json_loads(step_row.get("work_packet_json"), {})
+        if not isinstance(pkt, dict):
+            pkt = {}
+        role = str((m_now or {}).get("role_profile") or step_row.get("role_profile") or "coder")
+        profile = get_role_profile(role)
+        scope_loop = _json_loads((sc_now or {}).get("loop_spec_json"), {}) if isinstance(sc_now, dict) else {}
+        if not isinstance(scope_loop, dict):
+            scope_loop = {}
+        project_root = str(
+            scope_loop.get("project_root")
+            or scope_loop.get("cwd")
+            or pkt.get("project_root")
+            or pkt.get("cwd")
+            or (m_now or {}).get("worktree_path")
+            or ""
+        ).strip()
+        lane_key = str((m_now or {}).get("role_name") or step_row.get("lane_key") or step_row.get("name") or "")
+        workstream = str(pkt.get("workstream") or "")
+        attempt = max(1, int(step_row.get("attempt") or 1))
+        info = prep(
+            conn,
+            sc_now or {},
+            scope_id,
+            step_row,
+            profile,
+            lane_key=lane_key,
+            workstream=workstream,
+            project_root=project_root,
+            attempt=attempt,
+            allowed_paths=list(pkt.get("allowed_paths") or []),
+            packet=pkt,
+            fold_previous=False,
+        )
+        if isinstance(info, dict):
+            raw_env = info.get("env")
+            if isinstance(raw_env, dict):
+                env.update({str(k): str(v) for k, v in raw_env.items() if str(v or "").strip()})
+            if env:
+                _proc_tree.register_lane_env(
+                    scope_id,
+                    canon_sid,
+                    env=dict(env),
+                    conversation_id=str(conversation_id or ""),
+                )
+    except Exception as exc:
+        logger.debug("brain lease env bind skipped (%s / %s): %s", scope_id, canon_sid, exc)
     return env
 
 
@@ -1030,6 +1112,9 @@ def _submit_persistent_child_turn(
             )
             seat_driver = str(seat_binding.get("driver") or "").strip().lower()
             requested_binding = bool(seat_binding.get("route") or seat_binding.get("profile_route"))
+            brain_turn_env = _bind_brain_turn_env(
+                conn, scope_id, canon_sid, m_now, sc_now, seat_step, seat_packet, ctx
+            )
             if requested_binding and not seat_binding.get("ok"):
                 err_msg = str(seat_binding.get("error") or "invalid route/profile binding")
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
@@ -1054,7 +1139,7 @@ def _submit_persistent_child_turn(
                         canon_sid,
                         run_token=int(run_token or 0),
                         label="acp-lane",
-                        env=_lane_process_env(m_now, sc_now),
+                        env=_lane_process_env(m_now, sc_now, brain_turn_env),
                         conversation_id=_lane_conversation_id(None, m_now, ctx),
                     )
                 with contextlib.suppress(Exception):
@@ -1245,6 +1330,20 @@ def _submit_persistent_child_turn(
                                 rebuilt_pkt,
                                 _policies.packet_context_budget(str(m_now.get("model") or "")),
                             )
+                            # Wave 28.4: carry Attempt-N Ruled-Out Dead Ends into the rebuilt packet.
+                            _st_pkt_d = _json_loads(dict(st_rec).get("work_packet_json"), {})
+                            _dead_raw = (
+                                (_st_pkt_d.get("brain_ruled_out_dead_ends") if isinstance(_st_pkt_d, dict) else None)
+                                or (_st_pkt_d.get("ruled_out_dead_ends") if isinstance(_st_pkt_d, dict) else None)
+                                or []
+                            )
+                            if isinstance(_dead_raw, (list, tuple)) and _dead_raw:
+                                _dead_lines = [str(x).strip() for x in _dead_raw if str(x).strip()][:12]
+                                if _dead_lines:
+                                    rebuilt_pkt = (
+                                        f"{rebuilt_pkt.rstrip()}\n\nRuled-Out Dead Ends (from previous attempt — do not repeat):\n"
+                                        + "\n".join(f"- {d}" for d in _dead_lines)
+                                    )
                     scope_dig = ""
                     with contextlib.suppress(Exception):
                         from . import outer_loop as _ol
@@ -1342,7 +1441,7 @@ def _submit_persistent_child_turn(
                     canon_sid,
                     run_token=int(run_token or 0),
                     label="persistent-lane",
-                    env=_lane_process_env(m_now, sc_now),
+                    env=_lane_process_env(m_now, sc_now, brain_turn_env),
                     conversation_id=_lane_conversation_id(active_child, p_agent, m_now, ctx),
                 )
             with contextlib.suppress(Exception):

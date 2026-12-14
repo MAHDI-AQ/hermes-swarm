@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -69,8 +70,442 @@ from .work_packet import (
 from .worktrees_git import _remove_single_worktree, provision_worker_worktree, worktree_base_sha
 from .worktrees_handback import bind_judge_workspace
 from .cancel_steer import _ensure_watchdog_started
-from .child_turn import _submit_persistent_child_turn
+from .child_turn import _lane_conversation_id, _submit_persistent_child_turn
 from . import proc_tree as _proc_tree
+
+
+# ── Wave 28.4: 3-Tier File Brain launch wiring ────────────────────────────────
+# Lazy, fail-safe adapter over ``_brain`` (sibling Wave 28.4 package). Helpers are
+# stateless; Workers and Judges get a Tier-3 lease exposed via SWARM_LEASE_DIR.
+_HELPER_ROLE_NAMES = frozenset(
+    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
+)
+_BRAIN_SUBMODULES = ("", "layout", "lease_desk", "fold_up", "ledger")
+_BRAIN_MODS_CACHE: dict[str, tuple[tuple[str, ...], list[Any]]] = {}
+
+
+def _brain_reset_cache() -> None:
+    _BRAIN_MODS_CACHE.clear()
+
+
+def _brain_pkg_roots() -> list[str]:
+    roots: list[str] = []
+    pkg = str(__package__ or "")
+    if pkg:
+        root = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
+        roots.append(root)
+    # Keep this plugin's own package root first so a ``plugin._brain`` loaded by a
+    # different harness cannot shadow the sibling brain mounted on our package.
+    for name in list(sys.modules.keys()):
+        if "._brain" in name:
+            root = name.split("._brain", 1)[0]
+            if root and root not in roots:
+                roots.append(root)
+    for cand in ("hermes_swarm", "plugin", "packages.plugin"):
+        if cand not in roots:
+            roots.append(cand)
+    return roots
+
+
+def _brain_modules() -> list[Any]:
+    for root in _brain_pkg_roots():
+        loaded_key = tuple(
+            sorted(n for n in sys.modules if n == f"{root}._brain" or n.startswith(f"{root}._brain."))
+        )
+        cached = _BRAIN_MODS_CACHE.get(root)
+        if cached is not None and cached[0] == loaded_key:
+            if cached[1]:
+                return list(cached[1])
+            continue
+        found: list[Any] = []
+        seen: set[int] = set()
+        for sub in _BRAIN_SUBMODULES:
+            mname = f"{root}._brain" + (f".{sub}" if sub else "")
+            mod = sys.modules.get(mname)
+            if mod is None:
+                try:
+                    mod = importlib.import_module(mname)
+                except Exception:
+                    mod = None
+            if mod is not None and id(mod) not in seen:
+                seen.add(id(mod))
+                found.append(mod)
+        _BRAIN_MODS_CACHE[root] = (loaded_key, found)
+        if found:
+            return found
+    return []
+
+
+def _brain_fn(*names: str) -> Any:
+    for mod in _brain_modules():
+        for name in names:
+            fn = getattr(mod, name, None)
+            if callable(fn):
+                return fn
+    return None
+
+
+def _brain_invoke(fn: Any, candidates: dict[str, Any], positional_variants: tuple[tuple[Any, ...], ...] = ()) -> Any:
+    if not callable(fn):
+        return None
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            try:
+                return fn(**candidates)
+            except Exception:
+                pass
+        kw: dict[str, Any] = {}
+        for p in params:
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) and p.name in candidates:
+                kw[p.name] = candidates[p.name]
+        missing = [
+            p
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            and p.default is inspect.Parameter.empty
+            and p.name not in kw
+        ]
+        if not missing:
+            try:
+                return fn(**kw)
+            except Exception:
+                pass
+        kw_only = {p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY}
+        for pos in positional_variants:
+            try:
+                return fn(*pos, **{k: v for k, v in kw.items() if k in kw_only})
+            except Exception:
+                continue
+        if kw:
+            try:
+                return fn(**kw)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    for pos in positional_variants:
+        try:
+            return fn(*pos)
+        except Exception:
+            continue
+    try:
+        return fn(**candidates)
+    except Exception:
+        return None
+
+
+def _brain_path(result: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(result, dict):
+        for key in keys:
+            val = result.get(key)
+            if val:
+                return str(val)
+    elif isinstance(result, (str, os.PathLike)):
+        return str(result)
+    return ""
+
+
+def _brain_role_tier(profile: Any, requested_role: str = "") -> str:
+    name = str(getattr(profile, "name", profile) or "").strip().lower()
+    req = str(requested_role or "").strip().lower()
+    if (
+        name in _HELPER_ROLE_NAMES
+        or req in _HELPER_ROLE_NAMES
+        or name.startswith("steward")
+        or req.startswith("steward")
+    ):
+        return "helper"
+    if bool(getattr(profile, "can_manage", False)) or name in ("coordinator", "lead") or req in ("coordinator", "lead"):
+        return "coordinator"
+    if bool(getattr(profile, "can_judge", False)) or req in ("verifier", "critic", "security", "breaker", "auditor"):
+        return "judge"
+    return "worker"
+
+
+def _brain_dead_ends_from_packet(packet: Any) -> list[str]:
+    if not isinstance(packet, dict):
+        return []
+    raw = packet.get("brain_ruled_out_dead_ends") or packet.get("ruled_out_dead_ends") or packet.get("dead_ends")
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+def _brain_prepare_launch(
+    conn: Any,
+    scope: Any,
+    scope_id: str,
+    step: Any,
+    profile: Any,
+    *,
+    lane_key: str,
+    workstream: str,
+    project_root: str,
+    attempt: int,
+    allowed_paths: list[str] | None = None,
+    packet: dict[str, Any] | None = None,
+    fold_previous: bool = True,
+    requested_role: str = "",
+) -> dict[str, Any]:
+    """Create project brain + Tier-3 lease (Workers/Judges only) and return paths/env/updates."""
+    info: dict[str, Any] = {
+        "available": False,
+        "tier": _brain_role_tier(profile, requested_role),
+        "project_dir": "",
+        "mission_dir": "",
+        "workstream_dir": "",
+        "lease_dir": "",
+        "dead_ends": _brain_dead_ends_from_packet(packet),
+        "packet_updates": {},
+        "env": {},
+    }
+    mods = _brain_modules()
+    if not mods:
+        return info
+    info["available"] = True
+    root = str(project_root or "").strip()
+    scope_row = scope if isinstance(scope, dict) else {}
+    vision_anchor = None
+    raw_va = scope_row.get("vision_anchor_json")
+    if isinstance(raw_va, str) and raw_va.strip():
+        with contextlib.suppress(Exception):
+            vision_anchor = json.loads(raw_va)
+    if vision_anchor is None:
+        vision_anchor = scope_row.get("vision_anchor")
+    project_dir = ""
+    if root:
+        ensure_fn = _brain_fn("ensure_project_brain", "ensure_brain", "ensure_project")
+        ensure_res = _brain_invoke(
+            ensure_fn,
+            {
+                "project_root": root,
+                "project_root_or_space": root,
+                "root": root,
+                "project": root,
+                "scope_id": scope_id,
+                "scope": scope_row,
+                "conn": conn,
+                "primary_session": str(scope_row.get("owner_session") or ""),
+                "vision_anchor": vision_anchor,
+                "goal": vision_anchor.get("goal") if isinstance(vision_anchor, dict) else vision_anchor,
+            },
+            ((root,), (root, scope_id)),
+        )
+        project_dir = _brain_path(ensure_res, ("project_dir", "brain_dir", "project_brain_dir", "path", "root")) or os.path.join(root, ".swarm", "brain")
+        if ensure_fn is not None and root and os.path.isdir(os.path.join(root, ".git")):
+            with contextlib.suppress(Exception):
+                _git_info = os.path.join(root, ".git", "info")
+                if os.path.isdir(_git_info):
+                    _excl = os.path.join(_git_info, "exclude")
+                    _txt = ""
+                    if os.path.isfile(_excl):
+                        with open(_excl, "r", encoding="utf-8", errors="replace") as _fh:
+                            _txt = _fh.read()
+                    if ".swarm/brain/" not in _txt.splitlines():
+                        _prefix = "" if (not _txt or _txt.endswith("\n")) else "\n"
+                        with open(_excl, "a", encoding="utf-8") as _fh:
+                            _fh.write(_prefix + ".swarm/brain/\n")
+    info["project_dir"] = project_dir
+    mission_fn = _brain_fn("mission_root", "mission_dir", "mission_path")
+    mission_res = _brain_invoke(mission_fn, {"bus_root": None, "scope_id": scope_id, "scope": scope_id}, ((scope_id,),))
+    mission_dir = _brain_path(mission_res, ("mission_root", "mission_dir", "path", "dir"))
+    info["mission_dir"] = mission_dir
+    ws_dir = ""
+    if workstream:
+        ws_fn = _brain_fn("workstream_dir", "workstream_path", "ws_dir")
+        ws_res = _brain_invoke(
+            ws_fn,
+            {
+                "bus_root": None,
+                "scope_id": scope_id,
+                "scope": scope_id,
+                "workstream": workstream,
+                "ws": workstream,
+                "ws_slug": workstream,
+                "slug": workstream,
+            },
+            ((None, scope_id, workstream), (scope_id, workstream), (workstream,)),
+        )
+        ws_dir = _brain_path(ws_res, ("workstream_dir", "ws_dir", "path", "dir"))
+    info["workstream_dir"] = ws_dir
+
+    tier = info["tier"]
+    if tier in ("worker", "judge"):
+        step_id = int(step.get("step_id") or 0) if isinstance(step, dict) else 0
+        packet_d = packet if isinstance(packet, dict) else {}
+        role_name = str(profile.name or "worker")
+        dead_ends = info["dead_ends"]
+        # Attempt 2+: fold any lingering Attempt-1 lease first (replaced on retry).
+        if attempt >= 2 and fold_previous:
+            fold_fn = _brain_fn("fold_up_lease", "fold_lease", "fold_up")
+            if fold_fn is not None:
+                prev_res = _brain_invoke(
+                    fold_fn,
+                    {
+                        "conn": conn,
+                        "scope_id": scope_id,
+                        "scope": scope_id,
+                        "step_id": step_id,
+                        "step": step_id,
+                        "role": role_name,
+                        "role_profile": role_name,
+                        "role_name": str(step.get("lane_key") or lane_key or role_name),
+                        "lane_key": lane_key,
+                        "workstream": workstream,
+                        "ws_slug": workstream,
+                        "project_root": root,
+                        "attempt": max(1, attempt - 1),
+                        "previous_attempt": max(1, attempt - 1),
+                        "reason": "replaced",
+                        "outcome": "replaced",
+                        "status": "replaced",
+                        "delete": True,
+                        "remove": True,
+                    },
+                    ((scope_id, step_id, role_name), (conn, scope_id, step_id, role_name)),
+                )
+                if isinstance(prev_res, dict):
+                    raw_dead = prev_res.get("ruled_out_dead_ends") or prev_res.get("dead_ends") or prev_res.get("negative_knowledge")
+                    if isinstance(raw_dead, (list, tuple)):
+                        for item in raw_dead:
+                            text = str(item).strip()
+                            if text and text not in dead_ends:
+                                dead_ends.append(text)
+                    elif isinstance(raw_dead, str) and raw_dead.strip() and raw_dead.strip() not in dead_ends:
+                        dead_ends.append(raw_dead.strip())
+        info["dead_ends"] = dead_ends
+        objective = str(packet_d.get("objective") or packet_d.get("brief") or (step.get("name") if isinstance(step, dict) else "") or "").strip()
+        compass = {
+            "seat": f"@{lane_key} ({role_name})",
+            "workstream": workstream,
+            "objective": objective,
+            "allowed_paths": list(allowed_paths or []),
+            "out_of_scope": str(packet_d.get("out_of_scope") or ""),
+            "reporting_line": str(packet_d.get("reports_to") or ("@lead" if workstream else "@coordinator")),
+            "ruled_out_dead_ends": list(dead_ends),
+        }
+        lease_fn = _brain_fn("create_lease", "ensure_lease", "open_lease", "provision_lease")
+        lease_res = _brain_invoke(
+            lease_fn,
+            {
+                "conn": conn,
+                "bus_root": None,
+                "scope_id": scope_id,
+                "scope": scope_id,
+                "scope_row": scope_row,
+                "step_id": step_id,
+                "step": step_id,
+                "role": role_name,
+                "role_profile": role_name,
+                "role_name": lane_key or role_name,
+                "lane_key": lane_key,
+                "workstream": workstream,
+                "ws_slug": workstream,
+                "workstream_dir": ws_dir,
+                "mission_dir": mission_dir,
+                "mission_root": mission_dir,
+                "project_root": root,
+                "project_root_or_space": root,
+                "project_dir": project_dir,
+                "attempt": attempt,
+                "objective": objective,
+                "compass": compass,
+                "allowed_paths": list(allowed_paths or []),
+                "paths": list(allowed_paths or []),
+                "outside_scope": [str(packet_d.get("out_of_scope"))] if str(packet_d.get("out_of_scope") or "").strip() else [],
+                "reporting_line": str(packet_d.get("reports_to") or ("@lead" if workstream else "@coordinator")),
+                "remote_target": str(packet_d.get("remote_target") or packet_d.get("ssh_target") or ""),
+                "north_star_slice": str(packet_d.get("north_star") or ""),
+                "ruled_out_dead_ends": list(dead_ends),
+                "dead_ends": list(dead_ends),
+                "notes": "",
+                "role_tier": tier,
+            },
+            (
+                (None, scope_id, step_id, role_name),
+                (scope_id, step_id, role_name),
+                (scope_id, step_id, role_name, lane_key),
+                (root, scope_id, step_id, role_name),
+                (conn, scope_id, step_id, role_name),
+            ),
+        )
+        lease_dir = _brain_path(lease_res, ("lease_dir", "lease_path", "dir", "path"))
+        if not lease_dir:
+            ldir_fn = _brain_fn("lease_dir", "lease_path", "lease_folder")
+            ldir_res = _brain_invoke(
+                ldir_fn,
+                {
+                    "bus_root": None,
+                    "scope_id": scope_id,
+                    "scope": scope_id,
+                    "step_id": step_id,
+                    "step": step_id,
+                    "role": role_name,
+                    "role_profile": role_name,
+                    "role_name": lane_key or role_name,
+                    "workstream": workstream,
+                },
+                ((None, scope_id, step_id, role_name), (scope_id, step_id, role_name)),
+            )
+            lease_dir = _brain_path(ldir_res, ("lease_dir", "lease_path", "dir", "path"))
+        info["lease_dir"] = lease_dir
+        if lease_dir:
+            info["env"]["SWARM_LEASE_DIR"] = lease_dir
+            if isinstance(lease_res, dict) and not lease_res.get("compass_path"):
+                compass_path = os.path.join(lease_dir, "COMPASS.md")
+                if dead_ends and os.path.isfile(compass_path):
+                    # COMPASS created by a brain that ignored dead ends: append the Attempt-N block.
+                    with contextlib.suppress(Exception):
+                        with open(compass_path, "r", encoding="utf-8", errors="replace") as fh:
+                            existing = fh.read()
+                        if "Ruled-Out Dead Ends" not in existing:
+                            block = "\n\n## Ruled-Out Dead Ends (previous attempt — do not repeat)\n" + "\n".join(f"- {d}" for d in dead_ends) + "\n"
+                            with open(compass_path, "a", encoding="utf-8") as fh:
+                                fh.write(block)
+    updates: dict[str, Any] = {}
+    if info["project_dir"]:
+        updates["brain_project_dir"] = info["project_dir"]
+    if info["mission_dir"]:
+        updates["brain_mission_dir"] = info["mission_dir"]
+    if info["workstream_dir"]:
+        updates["brain_workstream_dir"] = info["workstream_dir"]
+    if info["lease_dir"]:
+        updates["brain_lease_dir"] = info["lease_dir"]
+        updates["lease_dir"] = info["lease_dir"]
+    if info["tier"]:
+        updates["brain_seat_tier"] = info["tier"]
+    if requested_role:
+        updates["brain_requested_role"] = str(requested_role).strip()
+    if info["dead_ends"]:
+        updates["brain_ruled_out_dead_ends"] = list(info["dead_ends"])
+    info["packet_updates"] = updates
+    return info
+
+
+def _brain_packet_suffix(info: Any) -> str:
+    if not isinstance(info, dict) or not info.get("available"):
+        return ""
+    lines = ["Brain & lease:"]
+    if info.get("project_dir"):
+        lines.append(f"- Project brain: {info['project_dir']}")
+    if info.get("mission_dir"):
+        lines.append(f"- Mission desk: {info['mission_dir']}")
+    if info.get("workstream_dir"):
+        lines.append(f"- Workstream desk: {info['workstream_dir']}")
+    if info.get("lease_dir"):
+        lines.append(
+            f"- Lease dir ($SWARM_LEASE_DIR): {info['lease_dir']} "
+            "(COMPASS.md, CHECKLIST.json, NOTES.md, raw_logs/)"
+        )
+    dead = info.get("dead_ends") or []
+    if dead:
+        lines.append("Ruled-Out Dead Ends (from previous attempt — do not repeat):")
+        lines.extend(f"- {d}" for d in dead[:12])
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def _load_tools_common() -> Any:
@@ -608,10 +1043,39 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 pkt_updates.update(judge_updates)
                 packet.update(judge_updates)
 
+    # Wave 28.4: ensure project brain + Tier-3 lease (Workers/Judges) and expose paths.
+    brain_root = str(
+        wt_proj_sp
+        or packet.get("project_root")
+        or _json_loads(scope.get("loop_spec_json"), {}).get("project_root")
+        or packet.get("cwd")
+        or ""
+    ).strip()
+    attempt_pre = max(1, int(step.get("attempt") or 1))
+    brain_info = _brain_prepare_launch(
+        conn,
+        scope,
+        scope_id,
+        step,
+        profile,
+        lane_key=lane_key,
+        workstream=workstream,
+        project_root=brain_root,
+        attempt=attempt_pre,
+        allowed_paths=allowed_paths,
+        packet=packet,
+        requested_role=req_role_name,
+    )
+    if brain_info.get("packet_updates"):
+        pkt_updates.update(brain_info["packet_updates"])
+        packet.update(brain_info["packet_updates"])
+
     # Wave 1.1: a worktree-isolated child works *in* its worktree and is told so through the
     # environment, so relative paths, workspace discovery and `$SWARM_WORKSPACE_ROOT` all agree
     # with the containment rule the guard enforces.
     child_env: dict[str, str] = {}
+    if brain_info.get("env"):
+        child_env.update({str(k): str(v) for k, v in brain_info["env"].items() if str(v or "").strip()})
     if wt_path_sp:
         if str(packet.get("cwd") or "").strip() != wt_path_sp:
             pkt_updates["cwd"] = wt_path_sp
@@ -799,6 +1263,9 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     )
 
     work_packet = compile_work_packet(conn, scope_id, step)
+    _brain_suffix = _brain_packet_suffix(brain_info)
+    if _brain_suffix:
+        work_packet = f"{work_packet.rstrip()}\n\n{_brain_suffix}"
     goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
     # Wave 1.1: the launch goal is the assignment the child reads first — it must not teach an
     # absolute project_root spelling the lane is not allowed to write.
@@ -830,6 +1297,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         **({"cwd": wt_path_sp} if wt_path_sp else {}),
         **({"env": dict(child_env)} if child_env else {}),
         **({"images": multimodal_images} if multimodal_images else {}),
+        **({"brain_lease_dir": brain_info["lease_dir"]} if brain_info.get("lease_dir") else {}),
+        **({"brain_project_dir": brain_info["project_dir"]} if brain_info.get("project_dir") else {}),
     }
 
     if ctx is None:
@@ -845,6 +1314,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             "bound_claims": bound_claims,
             "launch_spec": launch_spec,
             **toolset_report,
+            **({"brain_lease_dir": brain_info["lease_dir"]} if brain_info.get("lease_dir") else {}),
+            **({"brain_project_dir": brain_info["project_dir"]} if brain_info.get("project_dir") else {}),
         }
 
     launch_errors: list[str] = []
@@ -970,6 +1441,21 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 f"\nDev-server ports: SWARM_PORT={int(packet['port_lease']['port'])} "
                 f"(SWARM_PORT_EXTRA={int(packet['port_lease'].get('extra') or 0)})."
             )
+        brain_note = ""
+        if brain_info.get("lease_dir"):
+            brain_note += f"\nLease dir: {brain_info['lease_dir']} (COMPASS.md, CHECKLIST.json, NOTES.md)"
+        if brain_info.get("dead_ends"):
+            brain_note += "\nRuled-Out Dead Ends (from earlier attempt — do not repeat):\n" + "\n".join(
+                f"- {d}" for d in brain_info["dead_ends"][:8]
+            )
+        if child_env:
+            with contextlib.suppress(Exception):
+                _proc_tree.register_lane_env(
+                    scope_id,
+                    existing_cs,
+                    env=dict(child_env),
+                    conversation_id=_lane_conversation_id(None, existing_member, ctx),
+                )
         wake_prompt = (
             f"Updated assignment (@{lane_key}, {profile.name}{ws_note}):\n"
             f"{goal_text}\n"
@@ -979,6 +1465,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             + (f"\nChecks: {cmd_hdr}" if cmd_hdr else "")
             + switch_note
             + port_note
+            + brain_note
         )
         from . import wake_steer as _ws
         wres = _ws.wake_teammate(
@@ -1168,6 +1655,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 subagent_id = str(getattr(child, "_subagent_id", "") or "")
                 if child_sid:
                     _attach_child_stream_callbacks(child, root_swarm_id, scope_id, child_sid)
+                    if child_env:
+                        with contextlib.suppress(Exception):
+                            _proc_tree.register_lane_env(
+                                scope_id,
+                                child_sid,
+                                env=dict(child_env),
+                                conversation_id=_lane_conversation_id(child, live_parent, ctx),
+                            )
                 resume_meta = getattr(child, "_delegate_resume", {}) or {}
                 ep_json = json.dumps(list(resume_meta.get("endpoint") or ()))
                 root_parent_sid = str(getattr(live_parent, "session_id", "") or "")
@@ -1323,6 +1818,11 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
             handle_dict = handle.to_dict() if hasattr(handle, "to_dict") else dict(handle)
             subagent_id = str(handle_dict.get("subagent_id") or "")
+            if child_env:
+                with contextlib.suppress(Exception):
+                    session_candidate = str(handle_dict.get("session_id") or handle_dict.get("child_session_id") or placeholder_session or "")
+                    if session_candidate:
+                        _proc_tree.register_lane_env(scope_id, session_candidate, env=dict(child_env))
             if placeholder_session and subagent_id:
                 with contextlib.suppress(Exception):
                     _db_write(
@@ -1388,6 +1888,9 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 subagent_id = str(parsed.get("subagent_id") or "")
                 if not subagent_id and isinstance(parsed.get("tasks"), list) and parsed["tasks"]:
                     subagent_id = str(parsed["tasks"][0].get("subagent_id") or "")
+                if child_env and placeholder_session:
+                    with contextlib.suppress(Exception):
+                        _proc_tree.register_lane_env(scope_id, placeholder_session, env=dict(child_env))
                 if placeholder_session and subagent_id:
                     with contextlib.suppress(Exception):
                         _db_write(

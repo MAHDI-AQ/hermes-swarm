@@ -22082,6 +22082,48 @@ const CommandPalette = memo(function CommandPalette({
   })
 })
 
+// ── Wave 28.4: compact Project Brain + Tier-3 Lease status row ───────────────
+
+const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
+  const b = data && data.brain && typeof data.brain === 'object' ? data.brain : null
+  if (!b) return null
+  const projectDir = String(b.project_dir || b.project_brain_dir || '')
+  const missionDir = String(b.mission_root || b.mission_dir || '')
+  const leases = Array.isArray(b.leases) ? b.leases : []
+  const leaseCount = Number(b.lease_count || leases.length || 0)
+  const onDisk = Number(b.leases_on_disk || 0)
+  if (!projectDir && !missionDir && !leaseCount) return null
+  const ledger = b.ledger && typeof b.ledger === 'object' ? b.ledger : {}
+  const ledgerTotal = Number(ledger.total || 0)
+  const ledgerPassed = Number(ledger.passed || 0)
+  return jsxs('div', {
+    className: 'hsw-brain-row hsw-mono',
+    'data-hsw-brain': 'row',
+    'data-hsw-brain-leases': String(onDisk),
+    'aria-label': 'Project brain and leases',
+    style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
+    children: [
+      jsx('span', { className: 'hsw-chip', children: '🧠 Brain' }, 'lbl'),
+      projectDir
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: `brain: ${shortPath(projectDir)}` }, 'pd')
+        : null,
+      jsx(
+        'span',
+        {
+          className: cn('hsw-chip', onDisk > 0 ? 'is-on' : 'is-off'),
+          title: `${onDisk} lease folder(s) on disk of ${leaseCount}`,
+          children: `leases ${onDisk || leaseCount}`
+        },
+        'ls'
+      ),
+      ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
+      missionDir
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: `mission: ${shortPath(missionDir)}` }, 'ms')
+        : null
+    ]
+  })
+})
+
 // ── the panel ─────────────────────────────────────────────────────────────
 
 const Panel = memo(function Panel({
@@ -22435,6 +22477,7 @@ const Panel = memo(function Panel({
         'head'
       ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
+      jsx(BrainLeaseRow, { data }, 'brain'),
       jsx(
         'div',
         {

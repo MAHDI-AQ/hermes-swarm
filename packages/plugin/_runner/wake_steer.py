@@ -47,6 +47,79 @@ from .runtime_kv import (
     _persist_pending_wake_payload,
     hydrate_aimd_state,
 )
+from . import proc_tree as _proc_tree
+
+
+def _bind_wake_brain_env(
+    c: Any,
+    scope_id: str,
+    canon_sid: str,
+    member: dict[str, Any] | None,
+    step_id: int = 0,
+    ctx: Any = None,
+) -> dict[str, str]:
+    """Wave 28.4: re-bind a woken Worker/Judge session's ``SWARM_LEASE_DIR`` (Helpers get none)."""
+    env: dict[str, str] = {}
+    try:
+        from . import spawn as _spawn_mod
+
+        prep = getattr(_spawn_mod, "_brain_prepare_launch", None)
+        if not callable(prep):
+            return env
+        step_row: dict[str, Any] | None = None
+        if step_id:
+            with contextlib.suppress(Exception):
+                step_row = _step_fetch(c, scope_id, int(step_id))
+        if not step_row:
+            with contextlib.suppress(Exception):
+                r = c.execute(
+                    "SELECT * FROM steps WHERE scope_id = ? AND child_session = ? "
+                    "ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
+                    (scope_id, canon_sid),
+                ).fetchone()
+                if r is not None:
+                    step_row = dict(r)
+        if not step_row:
+            return env
+        pkt = _json_loads(step_row.get("work_packet_json"), {})
+        if not isinstance(pkt, dict):
+            pkt = {}
+        role = str((member or {}).get("role_profile") or step_row.get("role_profile") or "coder")
+        profile = get_role_profile(role)
+        scope = _bus.scope_get(c, scope_id) or {}
+        scope_loop = _json_loads(scope.get("loop_spec_json"), {}) if isinstance(scope, dict) else {}
+        if not isinstance(scope_loop, dict):
+            scope_loop = {}
+        project_root = str(
+            scope_loop.get("project_root")
+            or scope_loop.get("cwd")
+            or pkt.get("project_root")
+            or pkt.get("cwd")
+            or (member or {}).get("worktree_path")
+            or ""
+        ).strip()
+        lane_key = str((member or {}).get("role_name") or step_row.get("lane_key") or step_row.get("name") or "")
+        info = prep(
+            c,
+            scope,
+            scope_id,
+            step_row,
+            profile,
+            lane_key=lane_key,
+            workstream=str(pkt.get("workstream") or ""),
+            project_root=project_root,
+            attempt=max(1, int(step_row.get("attempt") or 1)),
+            allowed_paths=list(pkt.get("allowed_paths") or []),
+            packet=pkt,
+            fold_previous=False,
+        )
+        if isinstance(info, dict) and isinstance(info.get("env"), dict):
+            env = {str(k): str(v) for k, v in info["env"].items() if str(v or "").strip()}
+            if env:
+                _proc_tree.register_lane_env(scope_id, canon_sid, env=dict(env))
+    except Exception as exc:
+        logger.debug("wake brain lease env skipped (%s / %s): %s", scope_id, canon_sid, exc)
+    return env
 from .hermes_bridge import _can_persistent_resume, _resolve_live_parent_agent, _suppress_post_tool_call_hook
 from .work_packet import (
     _clip,
@@ -507,6 +580,7 @@ def wake_teammate(
         }
 
     sub_id_ref = str(member.get("subagent_id") or "")
+    _bind_wake_brain_env(c, m_scope_id, canon_sid, member, step_id=int(step_id or 0), ctx=ctx)
     runner_exiting = _is_runner_exiting(m_scope_id, canon_sid)
     is_live, _live_ag = (False, None) if runner_exiting else _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
     if not _cooldown_retry and _should_coalesce_recent_wake(

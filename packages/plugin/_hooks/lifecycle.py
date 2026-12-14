@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import importlib
 import inspect
 import json
 import os
 import re
+import shutil
+import sys
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -456,6 +461,7 @@ def _on_subagent_start(
             step=step,
             role_profile=eff_role or str(child_role or ""),
         )
+        _brain_on_subagent_start(conn, scope_id, sc_obj, eff_role or str(child_role or ""), step)
 
         if step:
             old_holder = f"step:{step['step_id']}"
@@ -756,6 +762,20 @@ def _on_subagent_stop(
                             (time.time(), scope_id, step_id),
                         ),
                     )
+
+        _brain_fold_member_on_stop(
+            conn,
+            scope,
+            scope_id,
+            canon_sid,
+            step,
+            role_prof_hint,
+            cancel_kind,
+            scope_closing_or_closed,
+            crashed,
+            summary,
+            status,
+        )
 
         is_ephemeral = bool(row and int(row.get("ephemeral") or 0) == 1)
         is_retired = bool(row and str(row.get("state") or "") == "retired")
@@ -1155,6 +1175,1072 @@ def _on_session_reset(*, session_id: str = "", old_session_id: str = "", session
         logger.debug("on_session_reset cleanup skipped: %s", exc)
 
 
+# ── Wave 28.4: 3-Tier File Brain lifecycle wiring ──────────────────────────
+# The brain package (``packages/plugin/_brain/**``) is imported lazily and every call is
+# fail-safe: an absent or partial brain never breaks a scope open/close or a hook. The
+# hooks here own the durable project brain at scope open, fold every departing worker /
+# judge lease, and on scope_close fold verified workstreams into HANDOVER, flip the
+# ledger, invoke the cartographer hook when present, and garbage-collect the mission tree.
+
+_HELPER_ROLE_NAMES = frozenset(
+    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
+)
+_BRAIN_SUBMODULES = ("", "layout", "lease_desk", "fold_up", "ledger", "recitation", "shift_ritual")
+_BRAIN_MODS_CACHE: dict[str, tuple[tuple[str, ...], list[Any]]] = {}
+
+
+def _brain_reset_cache() -> None:
+    """Test/lifecycle seam: forget cached ``_brain`` module resolution."""
+    _BRAIN_MODS_CACHE.clear()
+
+
+def _brain_pkg_roots() -> list[str]:
+    roots: list[str] = []
+    pkg = str(__package__ or "")
+    if pkg:
+        root = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
+        roots.append(root)
+    # Keep this plugin's own package root first: a ``plugin._brain`` imported by
+    # another test/host must never shadow the sibling brain fixture mounted on the
+    # package that owns this lifecycle module.
+    for name in list(sys.modules.keys()):
+        if "._brain" in name:
+            root = name.split("._brain", 1)[0]
+            if root and root not in roots:
+                roots.append(root)
+    for cand in ("hermes_swarm", "plugin", "packages.plugin"):
+        if cand not in roots:
+            roots.append(cand)
+    return roots
+
+
+def _brain_modules() -> list[Any]:
+    """Resolved ``_brain`` modules (root + layout/lease_desk/fold_up/ledger), or ``[]``."""
+    for root in _brain_pkg_roots():
+        loaded_key = tuple(
+            sorted(
+                n for n in sys.modules if n == f"{root}._brain" or n.startswith(f"{root}._brain.")
+            )
+        )
+        cached = _BRAIN_MODS_CACHE.get(root)
+        if cached is not None and cached[0] == loaded_key:
+            if cached[1]:
+                return list(cached[1])
+            continue
+        found: list[Any] = []
+        seen: set[int] = set()
+        for sub in _BRAIN_SUBMODULES:
+            mname = f"{root}._brain" + (f".{sub}" if sub else "")
+            mod = sys.modules.get(mname)
+            if mod is None:
+                try:
+                    mod = importlib.import_module(mname)
+                except Exception:
+                    mod = None
+            if mod is not None and id(mod) not in seen:
+                seen.add(id(mod))
+                found.append(mod)
+        _BRAIN_MODS_CACHE[root] = (loaded_key, found)
+        if found:
+            return found
+    return []
+
+
+def _brain_fn(*names: str) -> Any:
+    for mod in _brain_modules():
+        for name in names:
+            fn = getattr(mod, name, None)
+            if callable(fn):
+                return fn
+    return None
+
+
+def _brain_invoke(
+    fn: Any,
+    candidates: dict[str, Any],
+    positional_variants: tuple[tuple[Any, ...], ...] = (),
+) -> Any:
+    """Call a brain function tolerantly across plausible signatures; never raises."""
+    if not callable(fn):
+        return None
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        if has_varkw:
+            try:
+                return fn(**candidates)
+            except Exception:
+                pass
+        kw: dict[str, Any] = {}
+        for p in params:
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) and p.name in candidates:
+                kw[p.name] = candidates[p.name]
+        missing = [
+            p
+            for p in params
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+            and p.default is inspect.Parameter.empty
+            and p.name not in kw
+        ]
+        if not missing:
+            try:
+                return fn(**kw)
+            except Exception:
+                pass
+        kw_only = {p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY}
+        for pos in positional_variants:
+            try:
+                extra = {k: v for k, v in kw.items() if k in kw_only}
+                return fn(*pos, **extra)
+            except Exception:
+                continue
+        if kw:
+            try:
+                return fn(**kw)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    for pos in positional_variants:
+        try:
+            return fn(*pos)
+        except Exception:
+            continue
+    try:
+        return fn(**candidates)
+    except Exception:
+        return None
+
+
+def _brain_result_path(result: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(result, Mapping):
+        for key in keys:
+            val = result.get(key)
+            if val:
+                return str(val)
+        path_val = result.get("path")
+        if path_val:
+            return str(path_val)
+    elif isinstance(result, (str, os.PathLike)):
+        return str(result)
+    return ""
+
+
+def _brain_role_tier(role_profile: Any = "", profile_obj: Any = None) -> str:
+    """Classify a seat: ``helper`` (stateless) / ``coordinator`` / ``judge`` / ``worker``."""
+    low = str(role_profile or "").strip().lower()
+    if profile_obj is None and low:
+        with contextlib.suppress(Exception):
+            profile_obj = _policies.resolve_role_profile(low)
+    name = str(getattr(profile_obj, "name", low) or low).strip().lower()
+    if (
+        name in _HELPER_ROLE_NAMES
+        or low in _HELPER_ROLE_NAMES
+        or name.startswith("steward")
+        or low.startswith("steward")
+    ):
+        return "helper"
+    if profile_obj is not None:
+        if bool(getattr(profile_obj, "can_manage", False)):
+            return "coordinator"
+        if bool(getattr(profile_obj, "can_judge", False)):
+            return "judge"
+        return "worker"
+    if low in ("coordinator", "lead"):
+        return "coordinator"
+    if low in ("verifier", "critic", "security", "breaker", "auditor"):
+        return "judge"
+    return "worker"
+
+
+def _brain_scope_project_root(conn: Any, scope_id: str, scope: Any = None) -> str:
+    """Best-effort project root for a scope row (loop_spec -> step packet)."""
+    sc: Mapping[str, Any] | None = scope if isinstance(scope, Mapping) else None
+    if sc is None and conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            sc = _rs._scope_get(conn, scope_id) or _rs._bus_mod().scope_get(conn, scope_id)
+    if isinstance(sc, Mapping):
+        raw_ls = sc.get("loop_spec_json")
+        ls: Any = raw_ls
+        if isinstance(raw_ls, str):
+            try:
+                ls = json.loads(raw_ls or "{}")
+            except Exception:
+                ls = {}
+        if isinstance(ls, Mapping):
+            for key in ("project_root", "cwd", "space_path"):
+                val = str(ls.get(key) or "").strip()
+                if val:
+                    return val
+        for key in ("project_root", "cwd", "space_path"):
+            val = str(sc.get(key) or "").strip()
+            if val:
+                return val
+    if conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT work_packet_json FROM steps WHERE scope_id = ? ORDER BY step_id ASC LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            if row is not None:
+                pkt = json.loads((row["work_packet_json"] if isinstance(row, Mapping) else row[0]) or "{}")
+                if isinstance(pkt, Mapping):
+                    for key in ("project_root", "cwd"):
+                        val = str(pkt.get(key) or "").strip()
+                        if val:
+                            return val
+    return ""
+
+
+def _brain_vision_anchor(scope: Any) -> Any:
+    if not isinstance(scope, Mapping):
+        return None
+    raw = scope.get("vision_anchor_json")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return json.loads(raw)
+        except Exception:
+            return raw
+    raw2 = scope.get("vision_anchor")
+    return raw2 if raw2 not in (None, "") else None
+
+
+def _brain_add_git_exclude(project_root: str) -> None:
+    """Keep brain durability files out of the user's git diff (local info/exclude, never a tracked file)."""
+    root = str(project_root or "").strip()
+    if not root or not os.path.isdir(root):
+        return
+    with contextlib.suppress(Exception):
+        git_marker = os.path.join(root, ".git")
+        if not os.path.exists(git_marker):
+            return
+        git_dir = git_marker
+        if os.path.isfile(git_marker):
+            with open(git_marker, "r", encoding="utf-8", errors="replace") as fh:
+                line = fh.read().strip()
+            if line.lower().startswith("gitdir:"):
+                raw = line.split(":", 1)[1].strip()
+                git_dir = raw if os.path.isabs(raw) else os.path.join(root, raw)
+        exclude_dir = os.path.join(git_dir, "info")
+        if not os.path.isdir(exclude_dir):
+            return
+        exclude_path = os.path.join(exclude_dir, "exclude")
+        existing = ""
+        if os.path.isfile(exclude_path):
+            with open(exclude_path, "r", encoding="utf-8", errors="replace") as fh:
+                existing = fh.read()
+        wanted = [".swarm/brain/"]
+        missing = [line for line in wanted if line not in existing.splitlines()]
+        if missing:
+            prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+            with open(exclude_path, "a", encoding="utf-8") as fh:
+                fh.write(prefix + "\n".join(missing) + "\n")
+
+
+def _brain_ensure_project(
+    project_root: str,
+    *,
+    conn: Any = None,
+    scope_id: str = "",
+    scope: Any = None,
+    vision_anchor: Any = None,
+) -> dict[str, Any]:
+    """Ensure the Tier-1 project brain exists (no-op when ``_brain`` is absent)."""
+    root = str(project_root or "").strip()
+    if not root and conn is not None and scope_id:
+        root = _brain_scope_project_root(conn, scope_id, scope)
+    if not root or not os.path.isdir(root):
+        # Never materialize (or create) a project brain for a missing/unwritable root.
+        return {"available": False, "project_dir": "", "result": None}
+    fn = _brain_fn("ensure_project_brain", "ensure_brain", "ensure_project")
+    if scope is None and conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            scope = _rs._scope_get(conn, scope_id) or _rs._bus_mod().scope_get(conn, scope_id)
+    anchor = vision_anchor if vision_anchor is not None else _brain_vision_anchor(scope)
+    result = _brain_invoke(
+        fn,
+        {
+            "project_root": root,
+            "project_root_or_space": root,
+            "root": root,
+            "project": root,
+            "cwd": root,
+            "scope_id": scope_id,
+            "scope": scope,
+            "conn": conn,
+            "primary_session": str((scope or {}).get("owner_session") or "") if isinstance(scope, Mapping) else "",
+            "vision_anchor": anchor,
+            "goal": anchor.get("goal") if isinstance(anchor, Mapping) else anchor,
+            "scope_row": scope,
+        },
+        ((root,), (root, scope_id)),
+    )
+    path = _brain_result_path(
+        result,
+        ("project_dir", "brain_dir", "project_brain", "project_brain_dir", "path", "root"),
+    )
+    if not path:
+        path = os.path.join(root, ".swarm", "brain")
+    if fn is not None:
+        _brain_add_git_exclude(root)
+    return {"available": fn is not None, "project_dir": path, "result": result if isinstance(result, Mapping) else {}}
+
+
+def _brain_mission_root(scope_id: str) -> str:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return ""
+    fn = _brain_fn("mission_root", "mission_dir", "mission_path")
+    if fn is None:
+        return ""
+    result = _brain_invoke(
+        fn,
+        {"bus_root": None, "scope_id": sid, "scope": sid, "mission_id": sid},
+        ((sid,),),
+    )
+    return _brain_result_path(result, ("mission_root", "mission_dir", "path", "dir"))
+
+
+def _brain_lease_dir(scope_id: str, step_id: int, role_profile: str, *, workstream: str = "") -> str:
+    fn = _brain_fn("lease_dir", "lease_path", "lease_folder")
+    if fn is None:
+        return ""
+    result = _brain_invoke(
+        fn,
+        {
+            "bus_root": None,
+            "scope_id": str(scope_id or ""),
+            "scope": str(scope_id or ""),
+            "step_id": int(step_id or 0),
+            "step": int(step_id or 0),
+            "role": str(role_profile or "worker"),
+            "role_profile": str(role_profile or "worker"),
+            "role_name": str(role_profile or "worker"),
+            "workstream": str(workstream or ""),
+        },
+        ((str(scope_id or ""), int(step_id or 0), str(role_profile or "worker")),),
+    )
+    return _brain_result_path(result, ("lease_dir", "lease_path", "path", "dir"))
+
+
+def _brain_persist_dead_ends(conn: Any, scope_id: str, step_id: int, dead_ends: Any) -> None:
+    """Persist Attempt-N's Ruled-Out Dead Ends on the step packet for the next attempt."""
+    if conn is None or not scope_id or not step_id or not dead_ends:
+        return
+    items = [str(x).strip() for x in (dead_ends if isinstance(dead_ends, (list, tuple)) else [dead_ends]) if str(x).strip()]
+    if not items:
+        return
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT work_packet_json FROM steps WHERE scope_id = ? AND step_id = ?",
+            (scope_id, int(step_id)),
+        ).fetchone()
+        if row is None:
+            return
+        raw = row["work_packet_json"] if isinstance(row, Mapping) else row[0]
+        pkt = json.loads(raw or "{}")
+        if not isinstance(pkt, dict):
+            pkt = {}
+        existing = pkt.get("brain_ruled_out_dead_ends")
+        merged = [str(x).strip() for x in (existing if isinstance(existing, list) else []) if str(x).strip()]
+        for item in items:
+            if item not in merged:
+                merged.append(item)
+        pkt["brain_ruled_out_dead_ends"] = merged
+        _rs._run_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE steps SET work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+                (json.dumps(pkt), scope_id, int(step_id)),
+            ),
+        )
+
+
+def _brain_fold_member_lease(
+    conn: Any,
+    scope_id: str,
+    step: Any,
+    *,
+    role_profile: str = "",
+    reason: str = "done",
+    outcome: str = "",
+    summary: str = "",
+    profile_obj: Any = None,
+) -> dict[str, Any]:
+    """Fold one worker/judge lease up (and GC it); helpers/coordinators are skipped."""
+    tier = _brain_role_tier(role_profile, profile_obj=profile_obj)
+    if tier not in ("worker", "judge"):
+        return {}
+    if not isinstance(step, Mapping) and not step:
+        return {}
+    step_row = step if isinstance(step, Mapping) else {}
+    step_id = int(step_row.get("step_id") or 0)
+    lp = str(step_row.get("lane_key") or step_row.get("name") or "").strip()
+    raw_pkt = step_row.get("work_packet_json")
+    pkt: dict[str, Any] = {}
+    if isinstance(raw_pkt, str) and raw_pkt.strip():
+        with contextlib.suppress(Exception):
+            parsed = json.loads(raw_pkt)
+            if isinstance(parsed, dict):
+                pkt = parsed
+    elif isinstance(step_row.get("work_packet"), dict):
+        pkt = dict(step_row["work_packet"])
+    if str(pkt.get("brain_seat_tier") or "").strip().lower() in ("helper", "coordinator"):
+        return {}
+    workstream = str(pkt.get("workstream") or "").strip()
+    project_root = _brain_scope_project_root(conn, scope_id)
+    lease_path = str(pkt.get("brain_lease_dir") or pkt.get("lease_dir") or "").strip()
+    if not lease_path and step_id:
+        lease_path = _brain_lease_dir(scope_id, step_id, role_profile, workstream=workstream)
+    fn = _brain_fn("fold_up_lease", "fold_lease", "fold_up")
+    if fn is None:
+        return {}
+    result = _brain_invoke(
+        fn,
+        {
+            "conn": conn,
+            "bus_root": None,
+            "scope_id": str(scope_id or ""),
+            "scope": str(scope_id or ""),
+            "step_id": step_id,
+            "step": step_id,
+            "role": role_profile,
+            "role_profile": role_profile,
+            "role_name": lp or role_profile,
+            "lane_key": lp,
+            "workstream": workstream,
+            "ws_slug": workstream,
+            "reason": reason,
+            "outcome": outcome or reason,
+            "status": outcome or reason,
+            "summary": str(summary or ""),
+            "project_root": project_root,
+            "lease_dir": lease_path,
+            "lease_path": lease_path,
+            "attempt": int(step_row.get("attempt") or 0) or None,
+            "delete": True,
+            "remove": True,
+        },
+        (
+            (conn, str(scope_id or ""), step_id, role_profile),
+            (str(scope_id or ""), step_id, role_profile),
+            (str(scope_id or ""), step_id, lease_path),
+        ),
+    )
+    dead = []
+    if isinstance(result, Mapping):
+        raw_dead = (
+            result.get("ruled_out_dead_ends")
+            or result.get("dead_ends")
+            or result.get("negative_knowledge")
+            or pkt.get("brain_ruled_out_dead_ends")
+        )
+        if isinstance(raw_dead, (list, tuple)):
+            dead = [str(x).strip() for x in raw_dead if str(x).strip()]
+        elif isinstance(raw_dead, str) and raw_dead.strip():
+            dead = [raw_dead.strip()]
+    if dead and step_id:
+        _brain_persist_dead_ends(conn, scope_id, step_id, dead)
+    # The lease is dispensable: even if the brain's fold-up failed to unlink, GC it now.
+    if lease_path and os.path.isdir(lease_path) and "leases" in os.path.normpath(lease_path):
+        with contextlib.suppress(Exception):
+            shutil.rmtree(lease_path, ignore_errors=True)
+    return dict(result) if isinstance(result, Mapping) else {"ok": bool(result)}
+
+
+def _brain_read_ledger(project_root: str) -> list[Any]:
+    fn = _brain_fn("read_ledger", "ledger_read", "load_ledger", "read")
+    if fn is None:
+        return []
+    result = _brain_invoke(
+        fn,
+        {
+            "target": project_root,
+            "project_root": project_root,
+            "root": project_root,
+            "project": project_root,
+            "path": project_root,
+        },
+        ((project_root,),),
+    )
+    if isinstance(result, Mapping):
+        for key in ("items", "entries", "ledger", "requirements"):
+            if isinstance(result.get(key), list):
+                return list(result[key])
+        return []
+    return list(result) if isinstance(result, (list, tuple)) else []
+
+
+def _brain_flip_ledger(project_root: str, ids: list[str], *, verified_by: str = "", evidence_ref: str = "") -> Any:
+    fn = _brain_fn("flip_ledger_items", "flip_ledger", "ledger_flip", "flip", "mark_passed", "flip_verified")
+    if fn is None or not ids:
+        return None
+    return _brain_invoke(
+        fn,
+        {
+            "target": project_root,
+            "project_root": project_root,
+            "root": project_root,
+            "project": project_root,
+            "path": project_root,
+            "item_ids": list(ids),
+            "ids": list(ids),
+            "items": list(ids),
+            "ledger_ids": list(ids),
+            "verified_by": verified_by,
+            "evidence_ref": evidence_ref,
+            "passes": True,
+            "verified": True,
+        },
+        (
+            (project_root, list(ids)),
+            (project_root, list(ids), verified_by),
+            (list(ids), project_root),
+            (project_root,),
+        ),
+    )
+
+
+def _brain_cartographer_hook() -> Any:
+    """Find an optional cartographer hook (``_stewards.cartographer`` or brain export)."""
+    for root in _brain_pkg_roots():
+        for mname in (f"{root}._stewards.cartographer", f"{root}._brain.cartographer"):
+            mod = sys.modules.get(mname)
+            if mod is None:
+                try:
+                    mod = importlib.import_module(mname)
+                except Exception:
+                    mod = None
+            if mod is None:
+                continue
+            for fname in (
+                "on_scope_close",
+                "on_scope_closed",
+                "cartograph_scope",
+                "update_domain_briefs",
+                "update_briefs",
+                "wake_cartographer",
+                "cartographer_hook",
+                "run",
+                "handle",
+            ):
+                fn = getattr(mod, fname, None)
+                if callable(fn):
+                    return fn
+    for mod in _brain_modules():
+        for fname in (
+            "cartographer_hook",
+            "invoke_cartographer",
+            "on_scope_close_cartographer",
+            "wake_cartographer",
+        ):
+            fn = getattr(mod, fname, None)
+            if callable(fn):
+                return fn
+    return None
+
+
+def _brain_invoke_cartographer(
+    conn: Any,
+    scope_id: str,
+    project_root: str,
+    *,
+    result: Any = None,
+    domains: list[str] | None = None,
+    verified: bool = False,
+) -> Any:
+    fn = _brain_cartographer_hook()
+    if not callable(fn):
+        return None
+    return _brain_invoke(
+        fn,
+        {
+            "conn": conn,
+            "scope_id": scope_id,
+            "scope": scope_id,
+            "project_root": project_root,
+            "root": project_root,
+            "project": project_root,
+            "result": result,
+            "close_result": result,
+            "domains": list(domains or []),
+            "verified": bool(verified),
+            "ctx": _rs.get_plugin_ctx(),
+        },
+        (
+            (conn, scope_id, project_root),
+            (scope_id, project_root),
+            (project_root, scope_id),
+            (conn, scope_id),
+            (scope_id,),
+            (project_root,),
+        ),
+    )
+
+
+def _brain_scope_descendants(conn: Any, scope_id: str) -> list[str]:
+    """``scope_id`` plus its descendant scope ids (root tree when root scope is closed)."""
+    ids = [scope_id]
+    if conn is None or not scope_id:
+        return ids
+    with contextlib.suppress(Exception):
+        row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id = ?", (scope_id,)).fetchone()
+        root_id = str((row["root_swarm_id"] if isinstance(row, Mapping) else row[0]) or scope_id) if row else scope_id
+        rows = conn.execute(
+            "SELECT scope_id, parent_scope_id FROM scopes WHERE root_swarm_id = ? OR scope_id = ?",
+            (root_id, scope_id),
+        ).fetchall()
+        children: dict[str, list[str]] = {}
+        all_ids: set[str] = {scope_id}
+        for r in rows:
+            sid = str(r["scope_id"] if isinstance(r, Mapping) else r[0] or "").strip()
+            pid = str(r["parent_scope_id"] if isinstance(r, Mapping) else r[1] or "").strip()
+            if not sid:
+                continue
+            all_ids.add(sid)
+            if pid:
+                children.setdefault(pid, []).append(sid)
+        stack = [scope_id]
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur != scope_id:
+                ids.append(cur)
+            stack.extend(children.get(cur, []))
+        if root_id == scope_id and len(all_ids) > len(seen):
+            # Closing the root scope closes the whole room tree.
+            ids.extend(sorted(all_ids - seen))
+    return ids
+
+
+def _brain_close_scope_one(
+    conn: Any,
+    scope_id: str,
+    *,
+    verified: bool = False,
+    summary: str = "",
+    closed_by: str = "",
+    cancelled: bool = False,
+    close_result: Any = None,
+    include_descendants: bool = False,
+) -> dict[str, Any]:
+    """Fold verified workstreams -> HANDOVER, flip ledger, cartographer hook, GC mission tree."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False}
+    scope = None
+    with contextlib.suppress(Exception):
+        scope = _rs._scope_get(conn, sid) or _rs._bus_mod().scope_get(conn, sid)
+    project_root = _brain_scope_project_root(conn, sid, scope)
+    ensure_info = _brain_ensure_project(project_root, conn=conn, scope_id=sid, scope=scope)
+
+    verified_domains: set[str] = set()
+    fold_result: Any = None
+    # Fold any still-live Worker/Judge leases (skipped/abandoned on close) before mission GC.
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            for sid_tree in _brain_scope_descendants(conn, sid):
+                rows = conn.execute(
+                    "SELECT * FROM steps WHERE scope_id = ? AND COALESCE(work_packet_json, '') LIKE '%brain_lease_dir%'",
+                    (sid_tree,),
+                ).fetchall()
+                for r in rows:
+                    step_d = dict(r) if isinstance(r, Mapping) else dict(r)
+                    raw_pkt = step_d.get("work_packet_json")
+                    pkt = json.loads(raw_pkt or "{}") if isinstance(raw_pkt, str) and raw_pkt.strip() else {}
+                    if not isinstance(pkt, Mapping):
+                        pkt = {}
+                    lp = str(pkt.get("brain_lease_dir") or pkt.get("lease_dir") or "").strip()
+                    if not lp or not os.path.isdir(lp):
+                        continue
+                    st_low = str(step_d.get("status") or "").strip().lower()
+                    reason = "skipped" if st_low in ("pending", "active", "waiting", "skipped", "blocked") else (st_low or "retired")
+                    _brain_fold_member_lease(
+                        conn,
+                        sid_tree,
+                        step_d,
+                        role_profile=str(pkt.get("brain_requested_role") or step_d.get("role_profile") or "worker"),
+                        reason=reason,
+                        outcome=reason,
+                        summary=summary,
+                    )
+    ledger_entries_pre: list[Any] = _brain_read_ledger(project_root) if project_root else []
+    pre_domains: set[str] = set()
+    if verified and conn is not None:
+        with contextlib.suppress(Exception):
+            for sid_tree in _brain_scope_descendants(conn, sid):
+                for r in conn.execute(
+                    "SELECT work_packet_json FROM steps WHERE scope_id = ? AND status = 'done'",
+                    (sid_tree,),
+                ).fetchall():
+                    raw_pkt = r["work_packet_json"] if isinstance(r, Mapping) else r[0]
+                    pkt = json.loads(raw_pkt or "{}")
+                    if isinstance(pkt, Mapping):
+                        dom = pkt.get("workstream") or pkt.get("domain")
+                        if dom and str(dom).strip():
+                            pre_domains.add(str(dom).strip())
+    if verified and not pre_domains:
+        with contextlib.suppress(Exception):
+            _mission_pre = _brain_mission_root(sid)
+            _ws_pre = os.path.join(_mission_pre, "workstreams") if _mission_pre else ""
+            if _ws_pre and os.path.isdir(_ws_pre):
+                for _name in os.listdir(_ws_pre):
+                    if os.path.isdir(os.path.join(_ws_pre, _name)):
+                        pre_domains.add(_name)
+    pre_verified_ids: list[str] = []
+    if verified:
+        for e in ledger_entries_pre:
+            if not isinstance(e, Mapping) or e.get("passes"):
+                continue
+            eid = str(e.get("id") or "").strip()
+            if not eid:
+                continue
+            dom = str(e.get("domain") or "").strip()
+            if not pre_domains or not dom or dom in pre_domains:
+                pre_verified_ids.append(eid)
+    verified_domains.update(pre_domains)
+    close_fn = _brain_fn("close_scope_fold", "close_scope", "fold_scope_close", "fold_scope")
+    if close_fn is not None and project_root:
+        fold_result = _brain_invoke(
+            close_fn,
+            {
+                "conn": conn,
+                "bus_root": None,
+                "scope_id": sid,
+                "scope": sid,
+                "scope_row": scope,
+                "project_root": project_root,
+                "root": project_root,
+                "project": project_root,
+                "verified": bool(verified),
+                "verified_ids": list(pre_verified_ids),
+                "verified_items": [{"id": i, "verified_by": str(closed_by or "scope_close")} for i in pre_verified_ids],
+                "domains": sorted(pre_domains),
+                "summary": str(summary or ""),
+                "verified_by": str(closed_by or "scope_close"),
+                "closed_by": str(closed_by or ""),
+                "cancelled": bool(cancelled),
+                "close_result": close_result,
+                "result": close_result,
+                "include_descendants": bool(include_descendants),
+                "brain": ensure_info,
+            },
+            (
+                (None, sid, project_root),
+                (None, sid),
+                (conn, sid, project_root),
+                (sid, project_root, conn),
+                (project_root, conn, sid),
+                (conn, sid),
+                (sid, project_root),
+                (project_root, sid),
+                (sid,),
+                (project_root,),
+            ),
+        )
+        if isinstance(fold_result, Mapping):
+            for key in ("verified_workstreams", "verified_domains", "domains", "domains_updated", "workstreams"):
+                val = fold_result.get(key)
+                if isinstance(val, Mapping):
+                    verified_domains.update(str(k) for k, v in val.items() if v)
+                elif isinstance(val, (list, tuple, set)):
+                    for item in val:
+                        if isinstance(item, Mapping):
+                            name = item.get("domain") or item.get("workstream") or item.get("name") or item.get("id")
+                            if name:
+                                verified_domains.add(str(name))
+                        elif str(item or "").strip():
+                            verified_domains.add(str(item).strip())
+            for key in ("verified_ids", "flipped_ids", "ledger_ids", "flipped"):
+                val = fold_result.get(key)
+                if isinstance(val, (list, tuple)):
+                    for item in val:
+                        if isinstance(item, Mapping):
+                            item = item.get("id")
+                        if str(item or "").strip():
+                            verified_domains.add(f"__id__:{item}")
+
+    # Explicit ledger flip (idempotent if close_scope_fold already flipped them).
+    if project_root:
+        entries = _brain_read_ledger(project_root)
+        explicit_ids = sorted(d.split(":", 1)[1] for d in verified_domains if d.startswith("__id__:"))
+        domains = {d for d in verified_domains if not d.startswith("__id__:")}
+        if not domains and conn is not None and verified:
+            with contextlib.suppress(Exception):
+                for sid_tree in _brain_scope_descendants(conn, sid):
+                    for r in conn.execute(
+                        "SELECT work_packet_json FROM steps WHERE scope_id = ? AND status = 'done'",
+                        (sid_tree,),
+                    ).fetchall():
+                        raw_pkt = r["work_packet_json"] if isinstance(r, Mapping) else r[0]
+                        pkt = json.loads(raw_pkt or "{}")
+                        if isinstance(pkt, Mapping):
+                            dom = pkt.get("workstream") or pkt.get("domain")
+                            if dom:
+                                domains.add(str(dom).strip())
+        ids = list(explicit_ids)
+        if not ids and entries and verified:
+            for e in entries:
+                if not isinstance(e, Mapping):
+                    continue
+                if e.get("passes"):
+                    continue
+                eid = str(e.get("id") or "").strip()
+                if not eid:
+                    continue
+                dom = str(e.get("domain") or "").strip()
+                if not domains or not dom or dom in domains:
+                    ids.append(eid)
+        if ids:
+            _brain_flip_ledger(
+                project_root,
+                ids,
+                verified_by=str(closed_by or ""),
+                evidence_ref=str((fold_result or {}).get("handover_path") if isinstance(fold_result, Mapping) else ""),
+            )
+
+    # Optional cartographer hook for new domain truths.
+    domains_list = sorted(d for d in verified_domains if not d.startswith("__id__:"))
+    carto = _brain_invoke_cartographer(
+        conn,
+        sid,
+        project_root,
+        result=fold_result if isinstance(fold_result, Mapping) else close_result,
+        domains=domains_list,
+        verified=bool(verified),
+    )
+
+    # Garbage-collect the dispensable mission tree (leases + desks).
+    mission = _brain_mission_root(sid)
+    removed_mission = False
+    if mission and os.path.isdir(mission):
+        norm = os.path.normcase(os.path.abspath(mission))
+        root_norm = os.path.normcase(os.path.abspath(project_root)) if project_root else ""
+        brain_norm = (
+            os.path.normcase(os.path.abspath(ensure_info.get("project_dir") or ""))
+            if ensure_info.get("project_dir")
+            else ""
+        )
+        if (not root_norm or norm != root_norm) and (not brain_norm or norm != brain_norm):
+            with contextlib.suppress(Exception):
+                shutil.rmtree(mission, ignore_errors=True)
+                removed_mission = not os.path.isdir(mission)
+
+    return {
+        "ok": True,
+        "scope_id": sid,
+        "project_root": project_root,
+        "fold": fold_result if isinstance(fold_result, Mapping) else {},
+        "cartographer": bool(carto is not None or callable(_brain_cartographer_hook())),
+        "mission_dir": mission,
+        "mission_removed": removed_mission,
+    }
+
+
+def brain_on_scope_open(conn: Any, scope: Any, **_: Any) -> dict[str, Any]:
+    """Scope-open hook: create/refresh the Tier-1 project brain for this scope."""
+    try:
+        if not isinstance(scope, Mapping):
+            return {}
+        scope_id = str(scope.get("scope_id") or "").strip()
+        project_root = _brain_scope_project_root(conn, scope_id, scope)
+        return _brain_ensure_project(project_root, conn=conn, scope_id=scope_id, scope=scope)
+    except Exception as exc:
+        logger.debug("brain_on_scope_open skipped: %s", exc)
+        return {}
+
+
+def brain_on_scope_close(
+    conn: Any,
+    scope_id: str,
+    *,
+    result: Any = None,
+    detached: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Scope-close hook: fold every (closed) scope in the tree, flip ledger, GC missions."""
+    out: dict[str, Any] = {}
+    try:
+        sid = str(scope_id or "").strip()
+        if not sid:
+            return out
+        res_d = result if isinstance(result, Mapping) else {}
+        verified = bool(res_d.get("verified", kwargs.get("verified", False)))
+        closed_by = str(res_d.get("closed_by") or kwargs.get("closed_by") or kwargs.get("closed_by_session") or "")
+        summary = str(res_d.get("summary") or kwargs.get("summary") or "")
+        cancelled = bool(kwargs.get("cancelled")) or closed_by.strip().lower() == "cancelled"
+        if kwargs.get("force") and not verified:
+            verified = bool(res_d.get("verified", False))
+        targets = _brain_scope_descendants(conn, sid) if conn is not None else [sid]
+        if sid not in targets:
+            targets.insert(0, sid)
+        if detached:
+            def _run() -> None:
+                try:
+                    for target in targets:
+                        _brain_close_scope_one(
+                            conn,
+                            target,
+                            verified=verified,
+                            summary=summary,
+                            closed_by=closed_by,
+                            cancelled=cancelled,
+                            close_result=result,
+                            include_descendants=(target == sid),
+                        )
+                except Exception as exc:
+                    logger.debug("detached brain scope close skipped (%s): %s", sid, exc)
+
+            threading.Thread(target=_run, name=f"brain-close-{sid}"[:48], daemon=True).start()
+            return {"ok": True, "scope_id": sid, "detached": True}
+        for target in targets:
+            try:
+                out[target] = _brain_close_scope_one(
+                    conn,
+                    target,
+                    verified=verified,
+                    summary=summary,
+                    closed_by=closed_by,
+                    cancelled=cancelled,
+                    close_result=result,
+                    include_descendants=(target == sid),
+                )
+            except Exception as exc:
+                logger.debug("brain scope close skipped (%s): %s", target, exc)
+        return {"ok": True, "scope_id": sid, "scopes": out}
+    except Exception as exc:
+        logger.debug("brain_on_scope_close skipped: %s", exc)
+        return out
+
+
+def _brain_fold_member_on_stop(
+    conn: Any,
+    scope: Any,
+    scope_id: str,
+    canon_sid: str,
+    step: Any,
+    role_profile: str,
+    cancel_kind: str | None,
+    scope_closing_or_closed: bool,
+    crashed: bool,
+    summary: str,
+    child_status: str,
+) -> None:
+    """Lifecycle stop hook: fold a departing worker/judge lease and close-fold a closed scope."""
+    try:
+        if not isinstance(step, Mapping) or not step:
+            return
+        reason = ""
+        step_st = str(step.get("status") or "").strip().lower()
+        if cancel_kind == "retire":
+            reason = "retired"
+        elif cancel_kind == "cancel":
+            reason = "skipped" if step_st in ("pending", "active", "waiting", "skipped") else "retired"
+        elif step_st == "skipped":
+            reason = "skipped"
+        elif step_st == "done":
+            reason = "done"
+        elif crashed:
+            reason = "failed"
+        elif scope_closing_or_closed:
+            reason = "skipped" if step_st != "done" else "done"
+        if reason:
+            _brain_fold_member_lease(
+                conn,
+                scope_id,
+                step,
+                role_profile=role_profile,
+                reason=reason,
+                outcome=str(child_status or reason),
+                summary=summary,
+            )
+        scope_state = str((scope or {}).get("state") or "").strip().lower() if isinstance(scope, Mapping) else ""
+        if scope_closing_or_closed and (scope_state == "closed" or (isinstance(scope, Mapping) and scope.get("closed_ts"))):
+            brain_on_scope_close(
+                conn,
+                scope_id,
+                result={"verified": bool((scope or {}).get("verified", True)), "summary": summary} if isinstance(scope, Mapping) else {},
+                summary=summary,
+            )
+    except Exception as exc:
+        logger.debug("brain stop fold skipped (%s): %s", scope_id, exc)
+
+
+def _brain_on_subagent_start(conn: Any, scope_id: str, scope: Any, role_profile: str, step: Any) -> None:
+    """Start hook: make sure the project brain exists and record the seat in it (no-op safe)."""
+    try:
+        project_root = _brain_scope_project_root(conn, scope_id, scope)
+        if project_root:
+            _brain_ensure_project(project_root, conn=conn, scope_id=scope_id, scope=scope)
+    except Exception as exc:
+        logger.debug("brain on_subagent_start skipped (%s): %s", scope_id, exc)
+
+
+def _install_brain_scope_lifecycle_hooks() -> bool:
+    """Wrap ``bus.scope_open`` / ``scope_close`` / ``scope_cancel`` to wire the brain.
+
+    Mirrors the session-delete wrapper above: the scope tool handlers keep their own
+    module, and the wrapper is transparent (``functools.wraps`` keeps signatures that
+    ``_BusCaps.has`` reflects on). Fail-safe and idempotent.
+    """
+    try:
+        bus_mod = _rs._bus_mod()
+    except Exception:
+        return False
+    if bus_mod is None or getattr(bus_mod, "_brain_scope_hooks_installed", False):
+        return bool(bus_mod is not None)
+    try:
+        orig_open = getattr(bus_mod, "scope_open", None)
+        orig_close = getattr(bus_mod, "scope_close", None)
+        orig_cancel = getattr(bus_mod, "scope_cancel", None)
+        if callable(orig_open):
+            @functools.wraps(orig_open)
+            def _wrapped_scope_open(conn: Any, *args: Any, **kwargs: Any) -> Any:
+                result = orig_open(conn, *args, **kwargs)
+                with contextlib.suppress(Exception):
+                    scope_obj = result if isinstance(result, Mapping) else (kwargs if not args else {})
+                    brain_on_scope_open(conn, scope_obj)
+                return result
+
+            setattr(bus_mod, "scope_open", _wrapped_scope_open)
+        if callable(orig_close):
+            @functools.wraps(orig_close)
+            def _wrapped_scope_close(conn: Any, *args: Any, **kwargs: Any) -> Any:
+                result = orig_close(conn, *args, **kwargs)
+                with contextlib.suppress(Exception):
+                    scope_id = str(args[0] if args else kwargs.get("scope_id") or "").strip()
+                    if scope_id and not (isinstance(result, Mapping) and result.get("ok") is False):
+                        brain_on_scope_close(conn, scope_id, result=result, **kwargs)
+                return result
+
+            setattr(bus_mod, "scope_close", _wrapped_scope_close)
+        if callable(orig_cancel):
+            @functools.wraps(orig_cancel)
+            def _wrapped_scope_cancel(conn: Any, *args: Any, **kwargs: Any) -> Any:
+                result = orig_cancel(conn, *args, **kwargs)
+                with contextlib.suppress(Exception):
+                    scope_id = str(args[0] if args else kwargs.get("scope_id") or "").strip()
+                    if scope_id:
+                        brain_on_scope_close(conn, scope_id, result=result, cancelled=True, **kwargs)
+                return result
+
+            setattr(bus_mod, "scope_cancel", _wrapped_scope_cancel)
+        setattr(bus_mod, "_brain_scope_hooks_installed", True)
+        return True
+    except Exception as exc:
+        logger.debug("brain scope hook install skipped: %s", exc)
+        return False
+
+
 # ── Wave 28.3: deleted chats purge their unpinned ephemeral Topic Spaces ─────
 _spaces_resolver_cache: Any = None
 _spaces_resolver_probed = False
@@ -1230,3 +2316,8 @@ try:
     _install_session_delete_space_purge()
 except Exception as exc:  # pragma: no cover - hooks must never fail plugin load
     logger.debug("session-delete space purge install skipped: %s", exc)
+
+try:
+    _install_brain_scope_lifecycle_hooks()
+except Exception as exc:  # pragma: no cover - hooks must never fail plugin load
+    logger.debug("brain scope hook install skipped: %s", exc)

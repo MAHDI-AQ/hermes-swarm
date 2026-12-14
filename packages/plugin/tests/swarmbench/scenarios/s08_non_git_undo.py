@@ -15,7 +15,10 @@ def run(room, case: Case) -> None:
     write_text(room.project, "notes.md", NOTES)
     write_text(room.project, "index.md", INDEX)
     write_text(room.project, "keep.txt", "keep me\n")
-    before = tree_fingerprint(room.project)
+    # `.swarm/` is durable swarm metadata (excluded by shadow_git itself); this row
+    # proves byte-exact restore of the user's project content.
+    ignore = (".git", ".swarm")
+    before = tree_fingerprint(room.project, ignore=ignore)
     case.check("pre_state_captured", len(before) >= 3, f"files={sorted(before)}")
 
     shadow = room.shadow_repo("undo")
@@ -38,7 +41,7 @@ def run(room, case: Case) -> None:
     submit = room.submit("coder-1", summary="rewrote notes, added summary, dropped index", files=["notes.md", "summary.md"])
     case.check("submit_ok", bool(submit.get("ok")), as_json(submit)[:300])
 
-    mid = tree_fingerprint(room.project)
+    mid = tree_fingerprint(room.project, ignore=ignore)
     case.check("work_changed_the_folder", mid != before, f"files={sorted(mid)}")
     case.check("undo_has_something_to_do", bool(shadow_git.changed_paths(git_dir, work_tree)), "shadow sees a delta")
 
@@ -72,6 +75,6 @@ def run(room, case: Case) -> None:
     case.check("undo_removes_added_paths", sorted(undo.get("removed") or []) == ["changelog.md", "summary.md"], as_json(undo.get("removed"))[:300])
     case.check("undo_reports_restored_paths", "index.md" in str(undo.get("paths") or []), as_json(undo.get("paths"))[:300])
 
-    after = tree_fingerprint(room.project)
+    after = tree_fingerprint(room.project, ignore=ignore)
     case.check("exact_restore", after == before, f"added={sorted(set(after) - set(before))} removed={sorted(set(before) - set(after))}")
     case.check("content_bytes_identical", after == before, "sha256 per path compared")

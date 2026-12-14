@@ -24,6 +24,58 @@ def _hooks_telemetry():
     return None
 
 
+def _hooks_lifecycle():
+    """Resolve ``_hooks.lifecycle`` lazily for the Wave 28.4 brain fold-up helper."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    names = [f"{pkg}._hooks.lifecycle"] if pkg else []
+    names += ["hermes_swarm._hooks.lifecycle", "plugin._hooks.lifecycle", "_hooks.lifecycle"]
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    for name in names:
+        if not name or name.startswith("."):
+            continue
+        with contextlib.suppress(Exception):
+            return importlib.import_module(name)
+    if not pkg:
+        return None
+    with contextlib.suppress(Exception):
+        return importlib.import_module(".._hooks.lifecycle", package=pkg)
+    return None
+
+
+def _fold_brain_lease(
+    conn: Any,
+    scope_id: str,
+    step: Any,
+    *,
+    role_profile: str,
+    reason: str,
+    outcome: str,
+    summary: str,
+) -> dict[str, Any]:
+    """Wave 28.4: fold the Worker/Judge Tier-3 lease on terminal submit (fail-safe)."""
+    lc = _hooks_lifecycle()
+    fn = getattr(lc, "_brain_fold_member_lease", None) if lc is not None else None
+    if not callable(fn):
+        return {}
+    try:
+        res = fn(
+            conn,
+            scope_id,
+            step,
+            role_profile=role_profile,
+            reason=reason,
+            outcome=outcome,
+            summary=summary,
+        )
+        return dict(res) if isinstance(res, dict) else {}
+    except Exception as exc:
+        _t.logger.debug("brain fold on submit skipped (%s): %s", scope_id, exc)
+        return {}
+
+
 def _note_evidence_rejection(conn: Any, scope_id: str, step: Any, session_id: str, attempt: Any = 0) -> None:
     """FRIC-04 + OBS-09: a submission that failed the evidence gate arms the turn flag and counts.
 
@@ -1195,6 +1247,16 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 f"[{verdict_val}] {summary}",
                 ctx,
             )
+        if not judge_without_own_step:
+            _fold_brain_lease(
+                conn,
+                scope_id,
+                step,
+                role_profile=str(caller_role or (step_prof.name if step_prof is not None else step_role) or ""),
+                reason="done" if verdict_val == "PASS" else "replaced",
+                outcome=str(verdict_val or "").lower() or "verdict",
+                summary=summary,
+            )
         return _t._ok(
             scope_id=scope_id,
             step_id=step_id,
@@ -1476,6 +1538,17 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     else "Run verification checks after your latest edits and retry hive_submit."
                 ),
             )
+
+    if status_norm in ("done", "failed"):
+        _fold_brain_lease(
+            conn,
+            scope_id,
+            step,
+            role_profile=str(step_role or (step_prof.name if step_prof is not None else "") or ""),
+            reason="done" if status_norm == "done" else "replaced",
+            outcome=status_norm,
+            summary=summary,
+        )
 
     if status_norm == "done":
         rel_member_fn = getattr(_t._bus, "claim_release_for_member", None)
