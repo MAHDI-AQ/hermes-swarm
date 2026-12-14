@@ -767,8 +767,17 @@ v27.0.0
 **The tagged tree's gates** (CI run [49189565557](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49189565557),
 `headSha` `5aad76d…`, all six jobs `success`, read back with `gh run view --json jobs`): ubuntu
 `1668 passed, 29 skipped`, macOS `1669 passed, 28 skipped`, Windows `1676 passed, 21 skipped`, `1697`
-collected; desktop browser `97` surface checks plus `12` `LaneDetail` checks; host doctor `27.0.0` with
-9 tools and 18 hooks; docs consistency `OK`. Nothing was pushed between the run and the tag.
+collected; desktop `138` SSR surface checks (`12` of them `LaneDetail`) plus `135` headless-Chromium
+checks; host doctor `27.0.0` with 9 tools and 18 hooks; docs consistency `OK`. Nothing was pushed
+between the run and the tag.
+
+**Count correction (2026-12-14, post-tag).** The gate sentence above first read `97` surface checks with no
+Chromium figure. Read back from the run's own job logs (`gh run view 49189565557 --log`), the ubuntu
+`Desktop SSR surface checks` step prints `138` lines beginning `ok` (`12` of them name `LaneDetail`) and the
+desktop-browser `Headless Chromium verification` step prints `135`; the post-tag docs commit reports the same
+pair in run [49192119733](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49192119733). The annotated
+tag message was cut at `5aad76d` before this correction, so it still quotes `97`; the tag object `08c9372` is
+left untouched and this entry is the corrected reading.
 
 **Receipt.** The runner measured the clean tagged tree — the tag object already existed, so `tag_commit` is
 the real commit rather than an empty string:
