@@ -1,6 +1,6 @@
 # v27 — engine perfection
 
-> **Status: release candidate.** All five waves are recorded in
+> **Status: released — annotated tag `v27.0.0` at `5aad76d`.** All five waves are recorded in
 > [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) with the command that produced each claim. Wave 1 is
 > `done` — CI run
 > [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) at `2f502a2`,
@@ -23,8 +23,18 @@
 > headless-browser CI gates, the release-document sweep and the `27.0.0` lockstep. CI run
 > [49172018320](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49172018320) at `07026e2`
 > is green 5/5 on the tree this prep starts from.
-> **No `v27.0.0` tag exists**: the annotated tag is the one release step not taken, and nothing in this
-> directory claims a tagged release.
+> **`v27.0.0` is tagged**: annotated tag object `08c9372`
+> (`08c9372b6972e7335b9dcf72afcb717d0ccdbb9d`) at commit
+> `5aad76d` (`5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e`), pushed to `origin` and read back as
+> `08c9372` → `5aad76d`; `git describe --tags --always --dirty` on the tagged tree prints exactly
+> `v27.0.0` (no `-dirty`). That exact tree is CI run
+> [49189565557](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49189565557) — all six jobs green
+> (ubuntu `1668 passed, 29 skipped`, macOS `1669/28`, Windows `1676/21` over `1697` collected; desktop
+> browser 97 surface + 12 LaneDetail checks; host doctor `27.0.0`, 9 tools, 18 hooks; docs consistency
+> `OK`) — and the tagged-run receipt is
+> [`receipts/swarmbench-v27.0.0-5aad76d.json`](receipts/swarmbench-v27.0.0-5aad76d.json), `tag_commit`
+> `5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e`, `git_describe` `v27.0.0`, `15/15` rows `PASS`. The tag is
+> the release: no GitHub Release object and no marketplace listing accompanies it.
 > Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the annotated `v26.0.0` tag
 > (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not
 > recorded there with its command and output, it did not happen.
@@ -83,7 +93,7 @@ Recorded: Wave 1 `done` (CI `49091393606`); Wave 2 `done` — 2A/2B/2C landed, C
 for 2A/2B, 2C local-only; Wave 3 `done` (CI `49137394440` for 3.1–3.3, 3.4 local-only); Wave 4 `done
 locally` (no CI run of its own, zero new failures against `c38fd4c`); Wave 5 `done` — **5A** receipt
 privacy and reproducibility, **5B** CI gate parity, the release-document sweep and the `27.0.0`
-lockstep, with the annotated `v27.0.0` tag left for the release step. Rows, evidence and the named
+lockstep, and **5C** the annotated `v27.0.0` tag at `5aad76d` plus its tagged-run receipt. Rows, evidence and the named
 caveats: [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 
 ## Read order
