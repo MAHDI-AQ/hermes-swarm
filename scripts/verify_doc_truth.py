@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Assert the documents describe the tree that is actually here.
+
+Three claims are checked, because each one has been wrong in a shipped release:
+
+1. **Schema versions.**  Every ``SCHEMA_VERSION`` / ``LINEAGE_SCHEMA_VERSION`` a
+   document claims *about the current tree* must equal ``store_schema.py``.
+2. **Tag existence.**  No document may claim a ``vX.Y.Z`` tag is missing when
+   ``git tag -l`` lists it (``docs/v27`` shipped a log that said the tag it was
+   describing did not exist).
+3. **§2 inventory.**  ``docs/ARCHITECTURE.md`` carries a generated module/LOC/table
+   inventory, stamped with the commit it was measured at.  The block below the
+   ``BEGIN GENERATED INVENTORY`` marker must equal a fresh measurement.
+
+A claim is *about the current tree* unless the document says otherwise.  A document
+whose title names an older release (``docs/BOARD-API.md`` — "v25.0.0 Reference"), a
+section whose heading names one (``docs/ARCHITECTURE.md`` §2.2 — "v23 baseline"), or
+the claim's own line naming one is a historical record: it is reported as
+``skipped`` with its reason and never rewritten.  Nothing is skipped silently — the
+run prints every claim it checked and every claim it skipped.
+
+Usage::
+
+    python scripts/verify_doc_truth.py            # check (exit 0 = true)
+    python scripts/verify_doc_truth.py --write    # regenerate the ARCHITECTURE block
+    python scripts/verify_doc_truth.py --root DIR # check another checkout
+
+Exit codes: 0 true, 1 drift, 2 a required input is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+BEGIN_MARK = "<!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py"
+END_MARK = "<!-- END GENERATED INVENTORY -->"
+
+#: Docs scanned for current-state claims.  ``docs/consultation/**`` is excluded: it is an
+#: audit record that *quotes* the wrong text it found, so it must keep the quotation.
+#: ``CHANGELOG.md`` is a record of past releases (each entry describes the tree it shipped
+#: at), so it is swept for tag claims only — never for "the schema is N" claims.
+DOC_GLOBS = ("README.md", "docs/**/*.md")
+CHANGELOG = "CHANGELOG.md"
+EXCLUDED_PREFIXES = ("docs/consultation/",)
+
+#: Areas measured for the §2 inventory: (label, directory, glob, recursive).
+AREAS = (
+    ("`packages/plugin/*.py` (top level)", "packages/plugin", "*.py", False),
+    ("`_bus/`", "packages/plugin/_bus", "*.py", True),
+    ("`_board/`", "packages/plugin/_board", "*.py", True),
+    ("`_guard/`", "packages/plugin/_guard", "*.py", True),
+    ("`_hooks/`", "packages/plugin/_hooks", "*.py", True),
+    ("`_hub/`", "packages/plugin/_hub", "*.py", True),
+    ("`_oracles/`", "packages/plugin/_oracles", "*.py", True),
+    ("`_policies/`", "packages/plugin/_policies", "*.py", True),
+    ("`_runner/`", "packages/plugin/_runner", "*.py", True),
+    ("`_tools/`", "packages/plugin/_tools", "*.py", True),
+    ("`_watchdog/`", "packages/plugin/_watchdog", "*.py", True),
+    ("`dashboard/`", "packages/plugin/dashboard", "*.py", True),
+    ("`scripts/`", "scripts", "*.py", True),
+    ("`packages/desktop/src/`", "packages/desktop/src", "*.js", True),
+    ("`packages/plugin/tests/`", "packages/plugin/tests", "*.py", True),
+)
+
+_VERSION_RE = re.compile(r"\bv(\d+)\.(\d+)\.(\d+)\b")
+_BARE_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
+_SCHEMA_CLAIM_RE = re.compile(r"\b(LINEAGE_SCHEMA_VERSION|SCHEMA_VERSION)\b[^0-9\n]{0,40}?(\d+)\b")
+_NEGATIONS = (
+    "not cut",
+    "not tagged",
+    "never tagged",
+    "untagged",
+    "does not exist",
+    "do not exist",
+    "isn't cut",
+    "is not a tag",
+    "not a tag",
+    "no such tag",
+    "no tag",
+)
+
+
+class Missing(Exception):
+    """A required input (manifest, schema module, git) is absent: exit 2."""
+
+
+# ── small helpers ───────────────────────────────────────────────────────────
+
+
+def git(root: Path, *args: str) -> str | None:
+    """Return stdout of ``git -C root ...`` or ``None`` when git is unusable there."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip()
+
+
+def version_tuple(text: str) -> tuple[int, int, int] | None:
+    match = _VERSION_RE.search(text.replace("`", ""))
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def current_version(root: Path) -> tuple[int, int, int]:
+    """Read the canonical version out of ``plugin.yaml`` without needing PyYAML."""
+    path = root / "packages/plugin/plugin.yaml"
+    if not path.is_file():
+        raise Missing(f"missing manifest: {path}")
+    match = re.search(r'^version:\s*["\']?([0-9][0-9.]*)', path.read_text(encoding="utf-8"), re.M)
+    if not match:
+        raise Missing(f"no version line in {path}")
+    bare = _BARE_VERSION_RE.search(match.group(1))
+    if not bare:
+        raise Missing(f"unparseable version in {path}: {match.group(1)!r}")
+    return (int(bare.group(1)), int(bare.group(2)), int(bare.group(3)))
+
+
+def load_store_schema(root: Path):
+    path = root / "packages/plugin/store_schema.py"
+    if not path.is_file():
+        raise Missing(f"missing schema module: {path}")
+    spec = importlib.util.spec_from_file_location("_doc_truth_store_schema", path)
+    if spec is None or spec.loader is None:  # pragma: no cover - defensive
+        raise Missing(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def docs_to_scan(root: Path, include_changelog: bool = False) -> list[Path]:
+    seen: dict[Path, None] = {}
+    patterns = (*DOC_GLOBS, CHANGELOG) if include_changelog else DOC_GLOBS
+    for pattern in patterns:
+        for path in sorted(root.glob(pattern)):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if any(rel.startswith(prefix) for prefix in EXCLUDED_PREFIXES):
+                continue
+            if "__pycache__" in rel or "/node_modules/" in rel:
+                continue
+            seen[path] = None
+    return list(seen)
+
+
+_SCOPE_PREFIXES = ("repository:", "scope:", "baseline:", "audience:")
+
+
+def doc_is_snapshot(text: str, version: tuple[int, int, int]) -> str:
+    """Return the reason this document is a historical record, or ``""`` when it is live.
+
+    Two things make a document a record: its title names an older release, or the
+    ``**Repository:**`` / ``**Scope:**`` line of its header block does (every dossier in
+    ``docs/architecture/`` declares the release it was measured against).  A blockquote
+    that merely *mentions* an older release — `docs/ARCHITECTURE.md`'s canonical-baseline
+    note — does not make the document historical.
+    """
+    lines = text.splitlines()
+    first_heading = next((line for line in lines if line.startswith("# ")), "")
+    stamped = version_tuple(first_heading)
+    if stamped and stamped < version:
+        return f"document title names an older release: {first_heading.strip('# ').strip()!r}"
+    for line in lines[:24]:
+        if line.startswith("## "):
+            break
+        stripped = line.lstrip("-* ").strip()
+        if not stripped.lower().startswith(_SCOPE_PREFIXES):
+            continue
+        stamped = version_tuple(stripped)
+        if stamped and stamped < version:
+            label = "v" + ".".join(str(n) for n in stamped)
+            return f"header scope line names {label}: {stripped[:70]!r}"
+    return ""
+
+
+_PATH_VERSION_RE = re.compile(r"^v(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-._]|$)")
+
+
+def path_is_snapshot(rel: str, version: tuple[int, int, int]) -> str:
+    """A document that lives under ``docs/v26/`` or is named ``v24-sprint-report.md`` is a record.
+
+    Frozen release directories are history by location: ``docs/v27/**`` describes the
+    release it shipped (the current one), ``docs/v26/**`` describes v26 and must not be
+    rewritten to match a later tree.
+    """
+    for part in rel.split("/"):
+        match = _PATH_VERSION_RE.match(part)
+        if not match:
+            continue
+        stamped = (int(match.group(1)), int(match.group(2) or 0), int(match.group(3) or 0))
+        if stamped < version:
+            label = "v" + ".".join(str(n) for n in stamped)
+            return f"path marks it as a {label} record: {part!r}"
+        return ""
+    return ""
+
+
+def snapshot_reason(rel: str, text: str, version: tuple[int, int, int]) -> str:
+    return path_is_snapshot(rel, version) or doc_is_snapshot(text, version)
+
+
+def section_is_snapshot(
+    lines: list[str], index: int, version: tuple[int, int, int], claim_pos: int = -1
+) -> str:
+    """Return the reason the enclosing section/line is historical, or ``""``.
+
+    A version token only scopes a claim when it precedes it ("at `v25.0.0` the schema is 8").
+    A token after the claim is usually a diff range or a link target on the same line
+    (`git diff --stat v26.0.0..HEAD`), which says nothing about *this* claim.
+    """
+    head = lines[index] if claim_pos < 0 else lines[index][:claim_pos]
+    stamped = version_tuple(head)
+    if stamped and stamped < version:
+        return f"claim line names an older release: v{stamped[0]}.{stamped[1]}.{stamped[2]}"
+    for line in reversed(lines[:index]):
+        if line.startswith("#"):
+            stamped = version_tuple(line)
+            if stamped and stamped < version:
+                return f"section heading names an older release: {line.strip('# ').strip()!r}"
+            break
+    return ""
+
+
+# ── check 1: schema claims ──────────────────────────────────────────────────
+
+
+def check_schema_claims(root: Path, version: tuple[int, int, int], schema) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    notes: list[str] = []
+    expected = {
+        "SCHEMA_VERSION": int(schema.SCHEMA_VERSION),
+        "LINEAGE_SCHEMA_VERSION": int(schema.LINEAGE_SCHEMA_VERSION),
+    }
+    for path in docs_to_scan(root):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        reason = snapshot_reason(rel, text, version)
+        if reason:
+            notes.append(f"skipped  {rel}: {reason}")
+            continue
+        lines = text.splitlines()
+        for index, line in enumerate(lines):
+            for match in _SCHEMA_CLAIM_RE.finditer(line):
+                name, value = match.group(1), int(match.group(2))
+                reason = section_is_snapshot(lines, index, version, match.start())
+                if reason:
+                    notes.append(f"skipped  {rel}:{index + 1} {name} = {value} — {reason}")
+                    continue
+                if value != expected[name]:
+                    problems.append(
+                        f"{rel}:{index + 1}: claims {name} = {value}, "
+                        f"store_schema.py says {expected[name]}"
+                    )
+                else:
+                    notes.append(f"ok       {rel}:{index + 1} {name} = {value}")
+    return problems, notes
+
+
+# ── check 2: tag-existence claims ───────────────────────────────────────────
+
+
+def _current_release_indexes(lines: list[str]) -> range:
+    """The CHANGELOG entry that describes *this* release: the first ``## [`` section.
+
+    Older entries are records of releases that shipped, so a "not tagged yet" sentence
+    inside one is history.  The top entry is the live claim a reader checks against
+    ``git tag -l``, which is the defect ``docs/v27`` shipped (D3).
+    """
+    heads = [i for i, line in enumerate(lines) if line.startswith("## [")]
+    if not heads:
+        return range(len(lines))
+    end = heads[1] if len(heads) > 1 else len(lines)
+    return range(heads[0], end)
+
+
+def check_tag_claims(root: Path, version: tuple[int, int, int]) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    notes: list[str] = []
+    if git(root, "rev-parse", "--git-dir") is None:
+        notes.append("skipped  tag claims: not a git repository")
+        return problems, notes
+    tags = set((git(root, "tag", "-l") or "").splitlines())
+    for path in docs_to_scan(root, include_changelog=True):
+        rel = path.relative_to(root).as_posix()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if rel == CHANGELOG:
+            indexes: range = _current_release_indexes(lines)
+        else:
+            reason = snapshot_reason(rel, "\n".join(lines), version)
+            if reason:
+                notes.append(f"skipped  {rel}: {reason}")
+                continue
+            indexes = range(len(lines))
+        for index in indexes:
+            line = lines[index]
+            plain = line.replace("`", "").replace("*", "").replace("_", "").lower()
+            if not any(negation in plain for negation in _NEGATIONS):
+                continue
+            for match in _VERSION_RE.finditer(plain):
+                tag = "v" + ".".join(match.groups())
+                if tag in tags:
+                    problems.append(
+                        f"{rel}:{index + 1}: says {tag} does not exist, but `git tag -l {tag}` lists it"
+                    )
+                else:
+                    notes.append(f"ok       {rel}:{index + 1} {tag} is genuinely absent")
+    return problems, notes
+
+
+# ── check 3: the generated §2 inventory ─────────────────────────────────────
+
+
+def _files(directory: Path, pattern: str, recursive: bool) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    found = directory.rglob(pattern) if recursive else directory.glob(pattern)
+    return sorted(p for p in found if p.is_file() and "__pycache__" not in p.parts)
+
+
+def _loc(path: Path) -> int:
+    """Lines in ``path`` counted from bytes, so CRLF checkouts measure identically."""
+    data = path.read_bytes()
+    return data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
+
+
+def measure(root: Path) -> tuple[dict[str, tuple[int, int]], int, int, int, int]:
+    rows: dict[str, tuple[int, int]] = {}
+    for label, directory, pattern, recursive in AREAS:
+        files = _files(root / directory, pattern, recursive)
+        rows[label] = (len(files), sum(_loc(p) for p in files))
+    # Runtime = every Python module the plugin ships, i.e. the plugin package without its
+    # test package. Measured from the tree rather than summed from the rows above, because
+    # the rows are display groups and a new group would silently drop out of the total.
+    plugin = root / "packages/plugin"
+    runtime = [
+        path
+        for path in _files(plugin, "*.py", True)
+        if "tests" not in path.relative_to(plugin).parts
+    ]
+    schema = load_store_schema(root)
+    tables = len(getattr(schema, "ALL_TABLES", ()))
+    return rows, len(runtime), sum(_loc(p) for p in runtime), tables, int(schema.SCHEMA_VERSION)
+
+
+def render_inventory(root: Path, sha: str) -> str:
+    rows, runtime_files, runtime_loc, tables, schema_version = measure(root)
+    lineage_version = int(load_store_schema(root).LINEAGE_SCHEMA_VERSION)
+    lines = [
+        f"{BEGIN_MARK} — do not edit by hand) -->",
+        f"**Measured inventory, `git rev-parse --short HEAD` = `{sha}`.** This block is generated from the",
+        "tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails",
+        "when it disagrees with the checkout. Line counts are bytes-counted `\\n`, so a CRLF checkout",
+        "measures the same as an LF one.",
+        "",
+        "| Area | Files | LOC |",
+        "|---|---:|---:|",
+    ]
+    for label, (files, loc) in rows.items():
+        lines.append(f"| {label} | {files} | {loc:,} |")
+    lines.append(f"| **runtime Python (no tests)** | **{runtime_files}** | **{runtime_loc:,}** |")
+    lines += [
+        "",
+        f"`store_schema.py`: `SCHEMA_VERSION = {schema_version}`, "
+        f"`LINEAGE_SCHEMA_VERSION = {lineage_version}`, "
+        f"`{tables}` tables in `ALL_TABLES` (measured by import, not transcribed).",
+        END_MARK,
+    ]
+    return "\n".join(lines)
+
+
+def _inventory_drift(committed: str, measured: str) -> list[str]:
+    """Name the rows that moved, so a reader sees *what* changed, not just that it did."""
+
+    def rows(text: str) -> dict[str, str]:
+        parsed: dict[str, str] = {}
+        for line in text.splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            parsed[cells[0]] = " | ".join(cells[1:])
+        return parsed
+
+    old, new = rows(committed), rows(measured)
+    drift: list[str] = []
+    for key in sorted(set(old) | set(new)):
+        if old.get(key) != new.get(key):
+            drift.append(f"{key}: committed {old.get(key, '(missing)')} · measured {new.get(key, '(missing)')}")
+    return drift[:12]
+
+
+def _block(text: str) -> tuple[int, int] | None:
+    start = text.find(BEGIN_MARK)
+    end = text.find(END_MARK)
+    if start < 0 or end < 0 or end < start:
+        return None
+    return start, end + len(END_MARK)
+
+
+def check_inventory(root: Path) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    notes: list[str] = []
+    path = root / "docs/ARCHITECTURE.md"
+    if not path.is_file():
+        raise Missing(f"missing document: {path}")
+    text = path.read_text(encoding="utf-8")
+    span = _block(text)
+    if span is None:
+        return [f"docs/ARCHITECTURE.md: no `{BEGIN_MARK}` … `{END_MARK}` block to check"], notes
+    block = text[span[0] : span[1]]
+    stamped = re.search(r"`git rev-parse --short HEAD` = `([0-9a-f]{7,40})`", block)
+    if not stamped:
+        return ["docs/ARCHITECTURE.md: the inventory block carries no measured-SHA stamp"], notes
+    sha = stamped.group(1)
+    if git(root, "cat-file", "-e", f"{sha}^{{commit}}") is None:
+        problems.append(
+            f"docs/ARCHITECTURE.md: inventory is stamped `{sha}`, which is not a commit in this repository"
+        )
+    expected = render_inventory(root, sha)
+    if block.strip() != expected.strip():
+        problems.append(
+            "docs/ARCHITECTURE.md: the §2 inventory does not match this tree "
+            "(regenerate with `python scripts/verify_doc_truth.py --write`)"
+        )
+        problems.extend(f"    {row}" for row in _inventory_drift(block, expected))
+    else:
+        notes.append(f"ok       docs/ARCHITECTURE.md §2 inventory measured at {sha}")
+    return problems, notes
+
+
+def write_inventory(root: Path) -> int:
+    path = root / "docs/ARCHITECTURE.md"
+    if not path.is_file():
+        raise Missing(f"missing document: {path}")
+    sha = git(root, "rev-parse", "--short", "HEAD")
+    if not sha:
+        raise Missing("cannot stamp the inventory without a git HEAD")
+    text = path.read_text(encoding="utf-8")
+    span = _block(text)
+    fresh = render_inventory(root, sha)
+    if span is None:
+        raise Missing(f"docs/ARCHITECTURE.md has no `{BEGIN_MARK}` … `{END_MARK}` block to replace")
+    path.write_text(text[: span[0]] + fresh + text[span[1] :], encoding="utf-8")
+    print(f"wrote docs/ARCHITECTURE.md §2 inventory measured at {sha}")
+    return 0
+
+
+# ── main ────────────────────────────────────────────────────────────────────
+
+
+def run(root: Path, write: bool = False) -> int:
+    version = current_version(root)
+    schema = load_store_schema(root)
+    print(f"tree: {root}")
+    print(
+        f"canonical: plugin.yaml version {'.'.join(map(str, version))}, "
+        f"store_schema SCHEMA_VERSION {schema.SCHEMA_VERSION} / "
+        f"LINEAGE_SCHEMA_VERSION {schema.LINEAGE_SCHEMA_VERSION}"
+    )
+    if write:
+        return write_inventory(root)
+
+    problems: list[str] = []
+    for check in (lambda: check_schema_claims(root, version, schema), lambda: check_tag_claims(root, version),
+                  lambda: check_inventory(root)):
+        found, notes = check()
+        problems.extend(found)
+        for note in notes:
+            print(f"  {note}")
+    if problems:
+        print("doc truth: FAILED")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
+    print("doc truth: OK (schema versions, tag claims and the §2 inventory all match this tree)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, default=REPO_ROOT, help="checkout to verify (default: this repo)")
+    parser.add_argument("--write", action="store_true", help="regenerate the docs/ARCHITECTURE.md §2 block")
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    try:
+        return run(root, write=args.write)
+    except Missing as exc:
+        print(f"MISSING INPUT: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

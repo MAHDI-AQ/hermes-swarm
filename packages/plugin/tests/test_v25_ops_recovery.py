@@ -174,14 +174,32 @@ def _write_live_pid(home: Path, pid: int) -> None:
     )
 
 
+#: Directories a checkout may contain that must never be walked into when the
+#: candidate tree is copied.  ``pytest-of-*`` / ``swarmbench-run-*`` are this
+#: suite's own temp roots: without them a run without ``--basetemp`` copies the
+#: tree that pytest is currently filling, which recurses into itself forever.
+CANDIDATE_TREE_IGNORE = (
+    "pytest-of-*",
+    "swarmbench-run-*",
+    ".git",
+    "__pycache__",
+    ".venv*",
+    "*.pyc",
+    "*.pyo",
+    "node_modules",
+    "tests",
+    ".pytest_cache",
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+)
+
+
 @pytest.fixture(scope="session")
 def candidate_tree(tmp_path_factory) -> Path:
     """A copy of this checkout with a bumped version — the "newer" release for drills."""
     base = tmp_path_factory.mktemp("candidate") / "tree"
-    ignore = shutil.ignore_patterns(
-        "__pycache__", "*.pyc", "*.pyo", ".git", "node_modules", "tests", ".pytest_cache",
-        ".venv", ".venv-test", "*.db", "*.db-wal", "*.db-shm",
-    )
+    ignore = shutil.ignore_patterns(*CANDIDATE_TREE_IGNORE)
     shutil.copytree(REPO_ROOT, base, ignore=ignore)
     current = canonical_version()
     bumped = "24.99.0"

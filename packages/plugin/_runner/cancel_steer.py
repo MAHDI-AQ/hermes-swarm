@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import sys
@@ -274,6 +275,50 @@ def _get_executor(ctx: Any = None) -> Any:
         return _PLUGIN_EXECUTOR
 
 
+# ── TOOL-06 (second half): dev-server daemon reaping on the runner side ───────
+#
+# A lane's dev server is usually detached from the turn that started it, so closing/cancelling
+# the runner does not stop it and the leased port stays bound. These thin wrappers reach the
+# reaper that owns the port leases (`_tools/common.py`) without the runner importing the tools
+# package at load time, and are called on retire and on scope close — always *before* the
+# leases are handed back.
+def _tools_common_module() -> Any:
+    pkg = (__package__ or "").rpartition(".")[0]
+    names = [f"{pkg}._tools.common"] if pkg else []
+    names += ["hermes_swarm._tools.common", "plugin._tools.common", "_tools.common"]
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    if not pkg:
+        return None
+    with contextlib.suppress(Exception):
+        return importlib.import_module(".._tools.common", package=pkg)
+    return None
+
+
+def reap_lane_dev_servers(scope_id: str, lane_key: str = "", *, sessions: Any = ()) -> dict[str, Any]:
+    """Terminate one lane's dev server(s) before its port lease is released (TOOL-06)."""
+    mod = _tools_common_module()
+    fn = getattr(mod, "reap_lane_dev_servers", None) if mod is not None else None
+    if not callable(fn):
+        return {"ok": True, "skipped": "reaper_unavailable", "reaped": [], "pids": []}
+    with contextlib.suppress(Exception):
+        return dict(fn(scope_id, lane_key, sessions=sessions) or {})
+    return {"ok": False, "error": "reap_failed", "reaped": [], "pids": []}
+
+
+def reap_scope_dev_servers(scope_id: str, *, lane_keys: Any = (), sessions: Any = ()) -> dict[str, Any]:
+    """Terminate every known lane dev server of a scope (scope close/cancel path, TOOL-06)."""
+    mod = _tools_common_module()
+    fn = getattr(mod, "reap_scope_dev_servers", None) if mod is not None else None
+    if not callable(fn):
+        return {"ok": True, "skipped": "reaper_unavailable", "reaped": [], "pids": []}
+    with contextlib.suppress(Exception):
+        return dict(fn(scope_id, lane_keys=lane_keys, sessions=sessions) or {})
+    return {"ok": False, "error": "reap_failed", "reaped": [], "pids": []}
+
+
 def reset_runtime_for_start() -> None:
     """Clear teardown flag when plugin registers or reloads."""
     with _EXECUTOR_LOCK:
@@ -312,6 +357,10 @@ def _schedule_retire_grace_cancel(scope_id: str, child_session: str, reason: str
             still_same = bool(cur_rec and cur_rec.get("run_token") == tok and not cur_rec.get("exiting"))
         if still_same:
             cancel_active_runner(scope_id, child_session, reason=reason)
+        # TOOL-06: a retired lane's detached dev server is reaped before its port lease is
+        # handed back, keyed on the session marker the lane's children carry.
+        with contextlib.suppress(Exception):
+            reap_lane_dev_servers(scope_id, sessions=(child_session,))
 
     tm = threading.Timer(max(0.1, float(delay_s or 3.0)), _fire)
     tm.daemon = True
@@ -935,6 +984,14 @@ def cancel_scope_runners(
             grace_s=max(0.0, float(kill_grace_s)),
             reason=reason,
         )
+    # TOOL-06: reaping runs before the ports are handed back, and is independent of the process-tree
+    # kill above because a dev server is often detached from the turn that started it (or from a
+    # previous turn whose tree is already gone).
+    dev_report: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        dev_report = reap_scope_dev_servers(
+            scope_id, lane_keys=sorted({cs for (_sc, cs) in keys} | set(still_registered))
+        )
     with _RUNNERS_LOCK:
         _CANCEL_REPORTS[str(scope_id)] = {
             "ts": time.time(),
@@ -943,6 +1000,7 @@ def cancel_scope_runners(
             "still_registered": still_registered,
             "cancelled_while_running": bool(still_registered),
             "kill": kill_report,
+            "dev_servers": dev_report,
             "enforced": bool(kill_tree),
             "abandoned": list(stuck_report.get("detached") or []),
         }

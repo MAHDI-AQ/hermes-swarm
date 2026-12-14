@@ -619,6 +619,43 @@ def test_api06_events_honors_the_viewer_token_header(env, monkeypatch):
         assert "text/event-stream" not in str(refused.headers.get("content-type") or "")
 
 
+def _hub_subscriber_count(env) -> int:
+    hub, _ = env["auth"]._event_hub(env["auth"]._board_state())
+    if hub is None:
+        return 0
+    lock = getattr(hub, "_lock", None)
+    if lock is None:
+        return len(getattr(hub, "_subs", {}) or {})
+    with lock:
+        return len(getattr(hub, "_subs", {}) or {})
+
+
+def test_api06d_closed_events_stream_releases_its_hub_subscription(env):
+    """A closed ``/events`` stream must unsubscribe — the invariant behind the SSE hang.
+
+    Two ``?viewer=`` SSE cases hung on Windows CPython 3.14 because the response
+    generator never finished, so closing the stream waited on a task that never
+    returned. The deterministic statement of that defect is "the hub subscription is
+    still registered after the client hung up": no timeout, no platform branch, no
+    deselect. Three open/close cycles prove the generator's ``finally`` runs every time.
+    """
+    client = _client(env)
+    owner_a, room_a = env["owner_a"], env["room_a"]
+    before = _hub_subscriber_count(env)
+
+    for _ in range(3):
+        status, ctype, first = _first_sse_frame(
+            client,
+            {"viewer": owner_a, "swarm": room_a},
+            {"x-test-host-session": owner_a},
+        )
+        assert status == 200, first
+        assert "text/event-stream" in ctype, ctype
+        assert str(first).startswith("retry:"), first
+
+    assert _hub_subscriber_count(env) == before
+
+
 # ── API-06e: every approval failure is self-describing ──────────────────────
 
 

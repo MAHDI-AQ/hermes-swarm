@@ -1,11 +1,61 @@
 """Swarm tools submodule: submit."""
 from __future__ import annotations
 
-import contextlib, json, os, re, subprocess, time
+import contextlib, importlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 from typing import Any
 
 from ._ref import tools_ref as _t
+
+
+def _hooks_telemetry():
+    """Resolve ``_hooks.telemetry_budget`` lazily (tools must not import hooks at load time)."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    names = [f"{pkg}._hooks.telemetry_budget"] if pkg else []
+    names += ["hermes_swarm._hooks.telemetry_budget", "plugin._hooks.telemetry_budget", "_hooks.telemetry_budget"]
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    if not pkg:
+        return None
+    with contextlib.suppress(Exception):
+        return importlib.import_module(".._hooks.telemetry_budget", package=pkg)
+    return None
+
+
+def _note_evidence_rejection(conn: Any, scope_id: str, step: Any, session_id: str, attempt: Any = 0) -> None:
+    """FRIC-04 + OBS-09: a submission that failed the evidence gate arms the turn flag and counts.
+
+    ``hive_submit`` has just told the worker "run verification first". Arming the one-shot flag
+    keyed on the step attempt is what stops ``_hooks/post_tool._on_pre_verify`` from appending its
+    own "you modified files and cannot finish yet" continue for the same turn — while a genuine
+    retry turn (nothing armed) is still nudged. The rejection is also wasted work, so it is
+    counted where it happens.
+    """
+    step_row = step if isinstance(step, dict) else {}
+    try:
+        canon = str(step_row.get("child_session") or session_id or "").strip()
+        epoch = max(1, int(step_row.get("attempt") or attempt or 1))
+    except (TypeError, ValueError):
+        canon, epoch = str(session_id or "").strip(), 1
+    telemetry = _hooks_telemetry()
+    if canon and telemetry is not None:
+        arm = getattr(telemetry, "note_submit_evidence_rejection", None)
+        if callable(arm):
+            with contextlib.suppress(Exception):
+                arm(canon, epoch)
+    sid = str(scope_id or "").strip()
+    if conn is None or not sid:
+        return
+    record_metric = getattr(telemetry, "record_scope_metric", None) if telemetry is not None else None
+    if callable(record_metric):
+        with contextlib.suppress(Exception):
+            record_metric(conn, sid, "submit_rejections", inc=1)
+    refresh_ratio = getattr(telemetry, "record_wasted_turn_ratio", None) if telemetry is not None else None
+    if callable(refresh_ratio):
+        with contextlib.suppress(Exception):
+            refresh_ratio(conn, sid)
 
 def _validate_citation_oracle_claims(
     conn: Any,
@@ -1306,6 +1356,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     else:
                         headline = "Automatic verification failed"
                     msg = f"{headline} (exit {rc_auto})" + (f": {detail}" if detail else "")
+                    _note_evidence_rejection(conn, scope_id, step, canon_caller or session_id, attempt_cur)
                     return _t._fail(
                         msg[:1600],
                         error_code="verification_failed",
@@ -1331,6 +1382,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         ),
                     )
                 else:
+                    _note_evidence_rejection(conn, scope_id, step, canon_caller or session_id, attempt_cur)
                     return _t._fail(
                         f"Run verification checks ({step.get('evidence_cmd') or 'tests/checks'}) after your latest edits "
                         "before calling hive_submit(outcome='done').",
@@ -1410,6 +1462,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         ):
             runner_miss = bool(isinstance(gate, dict) and gate.get("runner_evidence_required"))
             code_kw = {"error_code": "evidence_not_verification"} if runner_miss else {}
+            _note_evidence_rejection(conn, scope_id, step, canon_caller or session_id, attempt_cur)
             return _t._fail(
                 str(gate.get("reason") or "missing valid exit=0 evidence"),
                 **code_kw,

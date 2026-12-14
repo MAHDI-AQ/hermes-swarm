@@ -1413,17 +1413,29 @@ def allocate_lane_port(
         return lease
 
 
-def release_lane_port(scope_id: str, lane_key: str) -> bool:
-    """Drop one lane's lease (safe to call twice / for an unknown lane)."""
+def release_lane_port(scope_id: str, lane_key: str, *, reap: bool = True) -> bool:
+    """Drop one lane's lease (safe to call twice / for an unknown lane).
+
+    TOOL-06: the lease is only a claim on the ports; the dev server that was started under it
+    is a *separate* process and usually outlives the turn. Reaping runs before the lease is
+    handed back so the next lane can actually bind — see ``reap_lane_dev_servers``.
+    """
+    if reap:
+        with contextlib.suppress(Exception):
+            reap_lane_dev_servers(scope_id, lane_key)
     with _PORT_LEASE_LOCK:
         return _LANE_PORT_LEASES.pop(_lane_lease_key(scope_id, lane_key), None) is not None
 
 
-def release_scope_port_leases(scope_id: str) -> int:
+def release_scope_port_leases(scope_id: str, *, reap: bool = True) -> int:
     """Drop every lease of a scope at close/retire time; returns how many were released."""
     sc = str(scope_id or "").strip()
     with _PORT_LEASE_LOCK:
         keys = [k for k in _LANE_PORT_LEASES if k[0] == sc]
+    if reap:
+        with contextlib.suppress(Exception):
+            reap_scope_dev_servers(sc, lane_keys=[k[1] for k in keys])
+    with _PORT_LEASE_LOCK:
         for k in keys:
             _LANE_PORT_LEASES.pop(k, None)
     return len(keys)
@@ -1432,6 +1444,369 @@ def release_scope_port_leases(scope_id: str) -> int:
 def reset_port_leases_for_tests() -> None:
     with _PORT_LEASE_LOCK:
         _LANE_PORT_LEASES.clear()
+
+
+def scope_lane_port_leases(scope_id: str) -> list[dict[str, Any]]:
+    """Every live lease of one scope (used by reaping before a scope-wide release)."""
+    sc = str(scope_id or "").strip()
+    if not sc:
+        return []
+    with _PORT_LEASE_LOCK:
+        return [dict(v) for k, v in _LANE_PORT_LEASES.items() if k[0] == sc]
+
+
+# ── TOOL-06 (second half): deterministic dev-server daemon reaping ────────────
+#
+# A lease is a claim on the ports, not on the process. `npm run dev` / `vite` / a python
+# http.server started under a lane usually survives the turn that launched it (it is detached
+# on purpose), so dropping the lease without reaping leaves the port bound by a server nobody
+# owns: the next lane that hashes onto 47000+ cannot bind, `SWARM_DEV_URL` points at a stale
+# tree, and the swarm starts losing lanes to a port fight it created itself.
+#
+# Reaping therefore runs *before* a lease is handed back, at step retire and at scope close, and
+# is driven only by evidence that ties a process to this lane: the leased ports
+# (`SWARM_PORT` / `SWARM_PORT_EXTRA`), the leased URL (`SWARM_DEV_URL`), or the lane marker in
+# the child environment (`SWARM_LANE_ID`, and the `HERMES_SWARM_LANE_ID=<scope>:<session>` that
+# `_runner/proc_tree.py` stamps today). Nothing is killed on a guess: a port nobody listens on
+# short-circuits the whole sweep, so the common case costs one loopback bind and no fork.
+_DEV_SERVER_LANE_ENV_NAMES: tuple[str, ...] = ("SWARM_LANE_ID", "HERMES_SWARM_LANE_ID")
+_DEV_SERVER_PORT_ENV_NAMES: tuple[str, ...] = ("SWARM_PORT", "SWARM_PORT_EXTRA", "SWARM_DEV_URL")
+_DEV_SERVER_REAP_GRACE_S = 1.5
+_DEV_SERVER_ENVIRON_LIMIT = 256 * 1024
+_DEV_SERVER_MAX_PIDS = 512
+#: Injectable seams (tests prove the decision; production leaves them ``None``).
+_DEV_SERVER_LISTENERS: Any = None  # callable() -> dict[pid, set[int]] of listening pids
+_DEV_SERVER_ENV_PIDS: Any = None  # callable(markers: dict[str, set[str]]) -> list[int]
+_DEV_SERVER_KILL: Any = None  # callable(pid, grace_s) -> dict[str, Any]
+
+
+def _dev_server_own_pids() -> set[int]:
+    """PIDs reaping must never touch: this process, its parent, and the plugin executor's."""
+    out: set[int] = set()
+    for val in (os.getpid(), os.getppid()):
+        try:
+            if int(val) > 0:
+                out.add(int(val))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _proc_tree_module() -> Any:
+    """Resolve ``_runner.proc_tree`` lazily (never imported at tools import time)."""
+    with contextlib.suppress(Exception):
+        from .._runner import proc_tree as _pt  # type: ignore[import-not-found]
+
+        return _pt
+    for name in ("proc_tree", "hermes_swarm._runner.proc_tree", "_runner.proc_tree"):
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    return None
+
+
+def _dev_server_listeners() -> dict[int, set[int]]:
+    """``pid -> {listening ports}`` for this machine (one fork; ``{}`` when unknowable)."""
+    if _DEV_SERVER_LISTENERS is not None:
+        with contextlib.suppress(Exception):
+            raw = _DEV_SERVER_LISTENERS() or {}
+            return {int(p): {int(x) for x in (ports or ())} for p, ports in dict(raw).items()}
+        return {}
+    table: dict[int, set[int]] = {}
+    try:
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10.0,
+            )
+            for line in str(proc.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+                    continue
+                tail = parts[1].rsplit(":", 1)
+                pid_txt = parts[-1]
+                if len(tail) < 2 or not tail[1].isdigit() or not pid_txt.isdigit():
+                    continue
+                pid = int(pid_txt)
+                if pid > 0:
+                    table.setdefault(pid, set()).add(int(tail[1]))
+            return table
+        proc = subprocess.run(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+        )
+        pid = 0
+        for line in str(proc.stdout or "").splitlines():
+            if line.startswith("p") and line[1:].strip().isdigit():
+                pid = int(line[1:].strip())
+            elif line.startswith("n") and pid > 0:
+                sock = line[1:].strip()
+                port_txt = sock.rsplit(":", 1)[-1]
+                if port_txt.isdigit():
+                    table.setdefault(pid, set()).add(int(port_txt))
+    except Exception:
+        return table
+    return table
+
+
+def _dev_server_env_pids(markers: dict[str, set[str]]) -> list[int]:
+    """PIDs whose *environment* carries one of *markers* (POSIX only).
+
+    Windows has no ``/proc``; there the listener table plus the lane's registered process
+    tree (``_runner/proc_tree``) is the evidence, and a process we cannot identify is never
+    killed.
+    """
+    if _DEV_SERVER_ENV_PIDS is not None:
+        with contextlib.suppress(Exception):
+            return [int(p) for p in (_DEV_SERVER_ENV_PIDS(markers) or []) if str(p).strip().isdigit()]
+        return []
+    if os.name == "nt":
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    wanted = {name: {str(v) for v in values if str(v).strip()} for name, values in markers.items()}
+    wanted = {name: values for name, values in wanted.items() if values}
+    if not wanted:
+        return []
+    own = _dev_server_own_pids()
+    found: list[int] = []
+    try:
+        entries = sorted(
+            (p for p in proc_root.iterdir() if p.name.isdigit() and int(p.name) not in own),
+            key=lambda p: int(p.name),
+        )
+    except Exception:
+        return []
+    for entry in entries[:_DEV_SERVER_MAX_PIDS]:
+        try:
+            raw = (entry / "environ").read_bytes()[:_DEV_SERVER_ENVIRON_LIMIT]
+        except Exception:
+            continue
+        if not raw:
+            continue
+        try:
+            pairs = raw.split(b"\0")
+        except Exception:
+            continue
+        for pair in pairs:
+            if not pair or b"=" not in pair:
+                continue
+            key_b, _, val_b = pair.partition(b"=")
+            try:
+                key_s = key_b.decode("utf-8", "replace").strip()
+                val_s = val_b.decode("utf-8", "replace").strip()
+            except Exception:
+                continue
+            if val_s and val_s in wanted.get(key_s, ()):
+                found.append(int(entry.name))
+                break
+    return found
+
+
+def _dev_server_kill_one(pid: int, *, grace_s: float = _DEV_SERVER_REAP_GRACE_S) -> dict[str, Any]:
+    """Terminate one dev-server process (whole tree), never a protected pid."""
+    target = int(pid or 0)
+    if target <= 0 or target in _dev_server_own_pids():
+        return {"pid": target, "ok": False, "error": "protected_or_invalid_pid"}
+    if _DEV_SERVER_KILL is not None:
+        with contextlib.suppress(Exception):
+            res = _DEV_SERVER_KILL(target, grace_s)
+            if isinstance(res, dict):
+                return dict(res)
+        return {"pid": target, "ok": False, "error": "injected_kill_failed"}
+    proc_tree = _proc_tree_module()
+    kill_fn = getattr(proc_tree, "kill_process_tree", None) if proc_tree is not None else None
+    if callable(kill_fn):
+        try:
+            return dict(kill_fn(target, grace_s=float(grace_s), reason="dev_server_reap") or {})
+        except Exception as exc:
+            return {"pid": target, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(target), "/T", "/F"], capture_output=True, timeout=10.0
+            )
+        else:
+            os.kill(target, 15)
+            deadline = time.monotonic() + max(0.0, float(grace_s))
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(target, 0)
+                except OSError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(target, 9)
+    except Exception as exc:
+        return {"pid": target, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    return {"pid": target, "ok": True, "method": "fallback"}
+
+
+def _dev_server_markers(
+    scope_id: str,
+    *,
+    lane_keys: Any = (),
+    sessions: Any = (),
+    leases: Any = (),
+) -> dict[str, set[str]]:
+    """Environment marker values that identify *these* lanes' dev servers."""
+    sc = str(scope_id or "").strip()
+    lanes = {str(v).strip().lstrip("@").lower() for v in (lane_keys or ()) if str(v or "").strip()}
+    sess = {str(v).strip() for v in (sessions or ()) if str(v or "").strip()}
+    lane_ids = {f"{sc}:{v}" for v in (lanes | sess)} if sc else set()
+    ports: set[str] = set()
+    urls: set[str] = set()
+    for lease in leases or ():
+        if not isinstance(lease, dict):
+            continue
+        for key in ("port", "extra"):
+            val = str(lease.get(key) or "").strip()
+            if val.isdigit():
+                ports.add(val)
+        url = str(lease.get("url") or "").strip()
+        if url:
+            urls.add(url)
+    out: dict[str, set[str]] = {name: set(lane_ids) for name in _DEV_SERVER_LANE_ENV_NAMES}
+    out["SWARM_PORT"] = set(ports)
+    out["SWARM_PORT_EXTRA"] = set(ports)
+    out["SWARM_DEV_URL"] = set(urls)
+    return {k: v for k, v in out.items() if v}
+
+
+def reap_lane_dev_servers(
+    scope_id: str,
+    lane_key: str = "",
+    *,
+    lease: dict[str, Any] | None = None,
+    sessions: Any = (),
+    grace_s: float | None = None,
+    kill: Any = None,
+) -> dict[str, Any]:
+    """Terminate the dev server(s) a lane left holding its leased ports; never raises.
+
+    Returns ``{"ok", "reaped": [{"pid", ...}], "pids", "ports", "reason"}``. A lane with no
+    lease, no listeners and no marker-carrying process is a no-op — reaping never hunts.
+    """
+    sc = str(scope_id or "").strip()
+    lane = str(lane_key or "").strip().lstrip("@").lower()
+    out: dict[str, Any] = {"ok": True, "scope_id": sc, "lane_key": lane, "reaped": [], "pids": [], "ports": []}
+    if not sc:
+        out.update({"ok": False, "reason": "no_scope"})
+        return out
+    try:
+        if isinstance(lease, dict):
+            live_leases = [dict(lease)]
+        elif lane:
+            one = dict(lane_port_lease(sc, lane) or {})
+            live_leases = [one] if one else []
+        else:
+            # No lane named (retire / cancel): the evidence is the scope's own leases, so a
+            # session sweep can still name the ports a leftover dev server would be holding.
+            live_leases = scope_lane_port_leases(sc)
+    except Exception:
+        live_leases = []
+    ports: set[int] = set()
+    for row in live_leases:
+        for key in ("port", "extra"):
+            with contextlib.suppress(TypeError, ValueError):
+                val = int(row.get(key) or 0)
+                if val > 0:
+                    ports.add(val)
+    out["ports"] = sorted(ports)
+    busy = {p for p in ports if not _port_is_free(p)}
+    if not busy and not sessions:
+        # Nothing holds the leased ports and no session sweep was asked for: the cheap
+        # loopback bind already proved there is no dev server to reap, so no process table
+        # is read (this runs on every retire/close).
+        out["reason"] = "ports_free"
+        return out
+    listeners = _dev_server_listeners() if (busy or ports or sessions) else {}
+    candidates: set[int] = set()
+    for pid, pid_ports in listeners.items():
+        if pid_ports & (busy or ports):
+            candidates.add(int(pid))
+    # A process is a *dev server* only when it claims a **leased port**: it is bound to one (the
+    # listener table above) or its environment names one (``SWARM_PORT`` / ``SWARM_PORT_EXTRA`` /
+    # ``SWARM_DEV_URL``).
+    #
+    # Lane identity (`HERMES_SWARM_LANE_ID` / `SWARM_LANE_ID`) is deliberately NOT evidence on its
+    # own: every process a lane spawns carries it, so matching on it alone turned a retire sweep
+    # into "kill this lane's test runner, browser and background jobs", and made a lane's process
+    # attribution depend on whether a reap had run — a suite-level, order-dependent failure.
+    # Reaping is now a pure function of the leased ports, so it can never change who owns what.
+    port_markers = {
+        k: v
+        for k, v in _dev_server_markers(
+            sc, lane_keys=[lane] if lane else [], sessions=sessions, leases=live_leases
+        ).items()
+        if k in _DEV_SERVER_PORT_ENV_NAMES and v
+    }
+    if port_markers:
+        candidates.update(_dev_server_env_pids(port_markers))
+    own = _dev_server_own_pids()
+    targets = sorted(p for p in candidates if p > 0 and p not in own)
+    out["pids"] = targets
+    if not targets:
+        out["reason"] = "no_dev_server"
+        return out
+    kill_fn = kill or _dev_server_kill_one
+    grace = _DEV_SERVER_REAP_GRACE_S if grace_s is None else max(0.0, float(grace_s))
+    for pid in targets:
+        with contextlib.suppress(Exception):
+            out["reaped"].append(dict(kill_fn(pid, grace_s=grace) or {"pid": pid}))
+    out["ok"] = not any(not r.get("ok") for r in out["reaped"])
+    out["reason"] = "reaped" if out["ok"] else "partial"
+    out["survivors"] = [int(r.get("pid") or 0) for r in out["reaped"] if not r.get("ok")]
+    return out
+
+
+def reap_scope_dev_servers(
+    scope_id: str,
+    *,
+    lane_keys: Any = (),
+    sessions: Any = (),
+    grace_s: float | None = None,
+) -> dict[str, Any]:
+    """Reap every known lane dev server of a scope (scope close / cancel path)."""
+    sc = str(scope_id or "").strip()
+    out: dict[str, Any] = {"ok": True, "scope_id": sc, "lanes": [], "reaped": [], "pids": []}
+    if not sc:
+        out.update({"ok": False, "reason": "no_scope"})
+        return out
+    with _PORT_LEASE_LOCK:
+        leased = [dict(v) for k, v in _LANE_PORT_LEASES.items() if k[0] == sc]
+    lanes = {str(v or "").strip().lstrip("@").lower() for v in (lane_keys or ()) if str(v or "").strip()}
+    lanes |= {str(v.get("lane_key") or "") for v in leased if str(v.get("lane_key") or "").strip()}
+    for lane in sorted(l for l in lanes if l):
+        try:
+            res = reap_lane_dev_servers(sc, lane, sessions=sessions, grace_s=grace_s)
+        except Exception as exc:  # a reaper must never break a close
+            res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200], "lane_key": lane}
+        out["lanes"].append({"lane_key": lane, "ok": bool(res.get("ok")), "reason": res.get("reason")})
+        reaped_rows = res.get("reaped")
+        pids_hit = res.get("pids")
+        out["reaped"].extend(list(reaped_rows) if isinstance(reaped_rows, list) else [])
+        out["pids"].extend(list(pids_hit) if isinstance(pids_hit, list) else [])
+    if not lanes:
+        # No lease map entry (e.g. a restarted process): still sweep by session marker.
+        markers = _dev_server_markers(sc, sessions=sessions)
+        pids = sorted(set(_dev_server_env_pids(markers))) if markers else []
+        for pid in pids:
+            with contextlib.suppress(Exception):
+                out["reaped"].append(dict(_dev_server_kill_one(pid) or {"pid": pid}))
+            out["pids"].append(pid)
+        out["reason"] = "session_marker_sweep" if pids else "no_lease"
+    out["ok"] = not any(not r.get("ok") for r in out["reaped"])
+    return out
 
 
 # ── TOOL-05: inline multimodal image handoff for vision roles ─────────────────

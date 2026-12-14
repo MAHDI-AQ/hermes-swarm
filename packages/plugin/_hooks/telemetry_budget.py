@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -318,6 +319,159 @@ def _clear_failure_streak_for_session(*session_ids: str) -> None:
             _rs._FAILURE_STREAK.pop(k, None)
         for k in [k for k in _rs._CONSEC_ERR if k[0] in sids]:
             _rs._CONSEC_ERR.pop(k, None)
+
+
+def _failure_streak_reset_session(*session_ids: str) -> int:
+    """FRIC-03: drop every loop-entropy failure streak owned by these sessions.
+
+    The breaker answers "did this *identical* call fail the same way three times?" — an edit
+    landing between two runs changes the world behind those identical arguments, so an
+    `edit → pytest(fail) → edit → pytest(fail)` TDD loop must never accumulate into
+    ``CIRCUIT_BREAKER_THRESHOLD`` and block the legitimate retry. Called from the post-tool
+    hook the moment a workspace write succeeds; returns how many streaks were cleared.
+    """
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return 0
+    with _rs._STREAK_LOCK:
+        keys = [k for k in _rs._FAILURE_STREAK if k[0] in sids]
+        for k in keys:
+            _rs._FAILURE_STREAK.pop(k, None)
+    return len(keys)
+
+
+def _note_workspace_write_success(*session_ids: str) -> int:
+    """FRIC-03 entry point: a landed workspace write resets this session's failed-call streaks."""
+    return _failure_streak_reset_session(*session_ids)
+
+
+# ── FRIC-04: "hive_submit already told this worker, this turn" ────────────────
+#
+# `hive_submit` rejects a submission with "run verification first"; `_on_pre_verify` then wants
+# to append its own "you modified files and cannot finish yet" continue. Both are the same
+# instruction in the same turn, so the worker used to read it twice. `hive_submit` cannot know
+# the host's own turn counter, so it arms this one-shot flag keyed on ``(child_session,
+# step attempt)``; pre-verify consumes it and stays silent for that turn.
+#
+# One-shot on purpose: a *retry* turn must still be nudged (the v23 C4-REG contract). The flag
+# says "a tool call in the turn that just ended already said this", not "never nag again".
+#
+# Turn scoping: the arming key is the step attempt (a tool handler cannot see the host's turn
+# counter), so a bare key would let an arm from turn N silence every later turn of the same
+# attempt. Each arm therefore also records the turn marker that was live when it was set
+# (``runtime_state``'s pinned turn epoch/start, refreshed by ``subagent_start``); an arm whose
+# marker no longer matches the current turn is stale and is dropped, never honoured.
+_SUBMIT_NUDGE_LOCK = threading.Lock()
+_SUBMIT_NUDGE_TTL_S = 180.0
+_SUBMIT_NUDGE_CAP = 512
+_SUBMIT_NUDGED: dict[tuple[str, str], tuple[float, tuple[Any, Any]]] = {}
+
+
+def _turn_marker(session_id: str) -> tuple[Any, Any]:
+    """The turn identity of a session (``(epoch, start_ts)``); ``(None, None)`` when unknown."""
+    try:
+        epoch, started = _rs._turn_epoch_pinned(session_id)
+    except Exception:
+        return (None, None)
+    return (epoch, started)
+
+
+def swarm_turn_nudge_key(turn_epoch: Any) -> str:
+    """Canonical per-turn arming key (``ep:<step attempt>``); the one submit can compute."""
+    try:
+        epoch = max(1, int(turn_epoch or 1))
+    except (TypeError, ValueError):
+        epoch = 1
+    return f"ep:{epoch}"
+
+
+def note_submit_evidence_rejection(session_id: str, turn_epoch: Any = 0) -> None:
+    """FRIC-04: arm the one-shot flag so pre_verify does not repeat this rejection."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    key = (sid, swarm_turn_nudge_key(turn_epoch))
+    now = time.monotonic()
+    marker = _turn_marker(sid)
+    with _SUBMIT_NUDGE_LOCK:
+        if len(_SUBMIT_NUDGED) > _SUBMIT_NUDGE_CAP:
+            horizon = now - _SUBMIT_NUDGE_TTL_S
+            for stale in [k for k, v in _SUBMIT_NUDGED.items() if float(v[0]) < horizon]:
+                _SUBMIT_NUDGED.pop(stale, None)
+        _SUBMIT_NUDGED[key] = (now, marker)
+
+
+def submit_evidence_nudge_armed(session_id: str, turn_epoch: Any = 0) -> bool:
+    """FRIC-04: consume the flag; ``True`` means a submit *in this turn* already said it.
+
+    An arm that was recorded in an earlier turn is stale even when the step attempt has not
+    moved: the retry turn must be nudged (v23 C4-REG).
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    key = (sid, swarm_turn_nudge_key(turn_epoch))
+    now = time.monotonic()
+    with _SUBMIT_NUDGE_LOCK:
+        armed = _SUBMIT_NUDGED.pop(key, None)
+    if armed is None:
+        return False
+    ts, marker = armed[0], armed[1]
+    if (now - float(ts or 0.0)) >= _SUBMIT_NUDGE_TTL_S:
+        return False
+    return marker == _turn_marker(sid)
+
+
+def reset_submit_evidence_nudges_for_tests() -> None:
+    with _SUBMIT_NUDGE_LOCK:
+        _SUBMIT_NUDGED.clear()
+
+
+def record_scope_metric(conn: Any, scope_id: str, key: str, *, inc: float = 1.0, value: float | None = None) -> dict[str, Any]:
+    """OBS-09: bump/set one per-scope metric through the bus owner; never raises."""
+    fn = getattr(_rs._bus_mod(), "record_scope_metric", None)
+    if not callable(fn) or conn is None or not str(scope_id or "").strip():
+        return {"ok": False, "error": "metrics_unavailable"}
+    try:
+        return dict(fn(conn, str(scope_id).strip(), str(key), inc=inc, value=value) or {})
+    except Exception as exc:  # a counter must never break the turn it is measuring
+        return {"ok": False, "error": f"metrics_write_failed: {type(exc).__name__}"}
+
+
+def _scope_turn_total(conn: Any, scope_id: str) -> int:
+    """How many teammate turns this scope has actually run (one per roster wake)."""
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(wake_count), 0) FROM roster WHERE scope_id = ?",
+            (str(scope_id or "").strip(),),
+        ).fetchone()
+        return max(0, int((row or [0])[0] or 0))
+    except Exception:
+        return 0
+
+
+def record_wasted_turn_ratio(conn: Any, scope_id: str) -> dict[str, Any]:
+    """OBS-09: refresh ``wasted_turn_ratio`` = ``(gate_blocks + submit_rejections) / turns``.
+
+    ``turns`` is the scope's own wake count, floored by the block counts themselves: a block or
+    a rejected submit is proof that at least that many turns ran, so the ratio stays a ratio
+    (``<= 1``) even before the roster numbers settle. Both counters are the recorded ones
+    (``record_scope_metric``), never re-derived from event payloads.
+    """
+    sid = str(scope_id or "").strip()
+    if conn is None or not sid:
+        return {"ok": False, "error": "metrics_unavailable"}
+    blocks = rejects = 0
+    try:
+        stored = _rs._bus_mod().runtime_kv_get(conn, sid, "scope_metrics", default={}) or {}
+        if isinstance(stored, dict):
+            blocks = int(float(stored.get("gate_blocks") or 0))
+            rejects = int(float(stored.get("submit_rejections") or 0))
+    except Exception:
+        blocks = rejects = 0
+    wasted = max(0, blocks) + max(0, rejects)
+    turns = max(1, _scope_turn_total(conn, sid), wasted)
+    return record_scope_metric(conn, sid, "wasted_turn_ratio", value=round(wasted / turns, 3))
 
 
 def _check_budget_and_record_span(

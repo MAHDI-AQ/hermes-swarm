@@ -23,7 +23,7 @@ files that appear in the working tree without an evidence row do not change a st
 
 | Wave | Scope | Status | Commit | CI run | Tests | Notes |
 |---|---|---|---|---|---|---|
-| **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | not started | — | — | — | First wave; starts from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). |
+| **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | in progress — CI pending | pending receipt | pending | `python -m pytest packages/plugin/tests -q` → `1712 passed, 17 skipped in 542.24s` (Windows, Python 3.14.9, pytest 9.2.0, no `--deselect`, no `--basetemp`); `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` | First wave; starts from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). Local-only `-n auto`/3.11–3.13 parity is not claimed: this host has no `xdist` and no 3.11–3.13 environment carrying the plugin's dependencies, so that half is the CI matrix's job (3.11/3.13/3.14). |
 | **28.1** | Official Hermes Plugin SDK foundation: manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id` bindings, zero core/`Popen` monkeypatching, Catalog Rules 6/8/9/11/12 | not started | — | — | — | — |
 | **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | not started | — | — | — | — |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | not started | — | — | — | — |
@@ -62,5 +62,57 @@ files that appear in the working tree without an evidence row do not change a st
 
 ## Wave evidence
 
-No wave has started. This section fills one subsection per wave, with the command that produced each
-claim, as the wave lands.
+### Wave 28.0 — `v27.0.0` residual closure, harness and CI truth gates
+
+One landing commit on `v28-master`. The wave lives in two halves of one file —
+`packages/plugin/tests/test_v28_00_v27_residuals.py`: **Part B** (the first twelve cases) makes the suite
+and the gates tell the truth about themselves (`HARN-01/02`, `CI-01`, `DOC-01`), **Part A** wires the
+deferred v27 turn-loop, daemon and metric items (`MOD-05`, `FRIC-03/04/05/07`, `TOOL-06`, `OBS-09`).
+
+- [x] `MOD-05` — a `ContextWindowExceeded` turn is parked for compaction or a step split and never burns
+      `step.attempt`; the live caller is `_runner/child_turn._submit_persistent_child_turn` →
+      `context_overflow_recovery` → `_pause_for_context_overflow` (`test_mod05_*`, 3 cases).
+- [x] `FRIC-04` — `hive_submit`'s evidence rejection and `_on_pre_verify` share one **turn-scoped**
+      one-shot arm: the arm records the turn marker that was live when it was set and is dropped when the
+      turn changes, so it suppresses only a duplicate nag in the same turn. The per-turn LRU key carries
+      the same marker, so two turns that share a step attempt are no longer conflated
+      (`test_fric04_arm_never_outlives_the_turn_that_armed_it`;
+      `test_v23_production_hardening.py::test_v23_c4_reg_pre_verify_sqlite_only_and_retry_persistence`).
+- [x] `FRIC-03` — a landed workspace write resets the loop-entropy failure streak for its own sessions
+      only (`test_fric03_workspace_write_resets_the_loop_entropy_streak`).
+- [x] `FRIC-05` — the 30-phrase natural opt-in corpus arms on launch phrasings and never on hyphenated
+      package ids (`test_fric05_*`, 2 cases).
+- [x] `FRIC-07` — 1.5s cross-sender coordinator wake coalescing that keeps `CTX-05`; priority directives
+      are never swallowed (`test_fric07_*`, 3 cases).
+- [x] `TOOL-06` — the dev server holding a lane's leased ports is reaped **before** the lease is released,
+      at retire and at scope close. Reaping is now a pure function of the leased ports: a listener on a
+      leased port or a `SWARM_PORT`/`SWARM_PORT_EXTRA`/`SWARM_DEV_URL` claim. Lane identity
+      (`HERMES_SWARM_LANE_ID` / `SWARM_LANE_ID`) is deliberately *not* evidence on its own — every child
+      carries it, so matching on it turned a retire sweep into "kill this lane's test runner" and made
+      process attribution depend on whether a reap had run (the full-suite-only
+      `test_v25_os_process_registry.py::test_two_concurrent_lanes_never_share_process_attribution`
+      failure). Four cases, including
+      `test_tool06_lane_identity_alone_is_never_evidence_for_a_kill`.
+- [x] `OBS-09` — live write sites for `time_to_first_edit_ms` (once per step), `wasted_turn_ratio`
+      (`(gate_blocks + submit_rejections) / max(1, turns)`), and `evidence_substituted_by_verdict` (a PASS
+      bought with an independent verdict and no exit=0 evidence, idempotent per `(step, attempt)`). The
+      last key was added to `_bus/scope_ops.SCOPE_METRIC_KEYS`, so the Board/HUD metric row carries it
+      (`test_obs09_*`, 3 cases).
+- [x] `HARN-01`/`HARN-02`/`CI-01`/`DOC-01` — `candidate_tree` never copies pytest's own temp roots, so a
+      run without `--basetemp` cannot recurse into itself; no test reaches into the removed
+      `threading.Timer._is_stopped`; `scripts/check_tool_namespaces.py` performs a real `9 + 7, 0
+      collisions` check against a static bridge fixture and still fails on a collision;
+      `scripts/verify_doc_truth.py` is true on this tree and is proven to fail on a stale
+      `SCHEMA_VERSION` claim, a tag that exists claimed missing, a stale `§2` inventory and a stamp that
+      is not a commit.
+- [x] Full suite, no `--deselect`, no `--basetemp`:
+      `python -m pytest packages/plugin/tests -q` → **`1712 passed, 17 skipped in 542.24s`**
+      (Windows, Python 3.14.9, pytest 9.2.0).
+- [x] Desktop contract: `node packages/desktop/build.mjs` → bundle byte-identical;
+      `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED`.
+- [x] CI truth gates in `.github/workflows/ci.yml` — `v28-*` branch trigger, Python `3.13`/`3.14` legs
+      beside `3.11`, the namespace gate run with `--theirs` plus greps that fail on `SKIP` or a changed
+      count, and a `Doc truth` step running `scripts/verify_doc_truth.py`.
+- [ ] CI run for the landing SHA — `pending`. The wave stays `in progress` until that pushed run is green;
+      no local-only `-n auto` or 3.11–3.13 run is claimed (this host has no `xdist` and no 3.11–3.13
+      environment with the plugin's dependencies installed).

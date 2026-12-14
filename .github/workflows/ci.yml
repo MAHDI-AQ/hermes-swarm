@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "v25-production-readiness", "v26-*", "v27-*"]
+    branches: [main, master, "v25-production-readiness", "v26-*", "v27-*", "v28-*"]
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +23,16 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.11"]
+        # v27's two local-only failure families (a removed `threading.Timer` private
+        # attribute, and a `copytree` that recursed into pytest's own temp roots) were
+        # invisible because the matrix only ran 3.11. These legs are blocking: a suite
+        # that only passes on the interpreter CI happens to use will eventually hide a
+        # real incompatibility in the plugin, not just in the tests.
+        include:
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: ubuntu-latest
+            python: "3.14"
     defaults:
       run:
         shell: bash
@@ -55,8 +65,25 @@ jobs:
       # swarm bridge: ours must stay `hive_*` and the two lists must not intersect.
       # The script exits 2 when a manifest is missing and 1 on a collision, so a
       # broken gate fails here instead of passing quietly.
+      #
+      # `--theirs` names a static 7-tool fixture (packages/plugin/tests/fixtures): the
+      # real bridge is never installed on a runner, so without it this gate printed
+      # `SKIP` on every OS and proved nothing. With it, each job runs the real
+      # `9 + 7, 0 collisions` check — and the greps below make a regression back to
+      # `SKIP`, or a silently changed count, fail loudly.
       - name: Tool namespace gate
-        run: python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
+        run: |
+          set -o pipefail
+          python scripts/check_tool_namespaces.py \
+            --ours packages/plugin/plugin.yaml \
+            --theirs packages/plugin/tests/fixtures/antigravity_bridge_plugin.yaml \
+            | tee "$RUNNER_TEMP/namespaces.txt"
+          grep -q "OK disjoint" "$RUNNER_TEMP/namespaces.txt"
+          grep -q "9 + 7 tools, 0 collisions" "$RUNNER_TEMP/namespaces.txt"
+          if grep -q "SKIP" "$RUNNER_TEMP/namespaces.txt"; then
+            echo "::error::The namespace gate skipped instead of checking both manifests."
+            exit 1
+          fi
 
       - name: Build the desktop bundle
         run: node packages/desktop/build.mjs
@@ -527,3 +554,12 @@ jobs:
               sys.exit(1)
           print("docs consistency: OK")
           PY
+
+      # Three claims have been wrong in a shipped release: a `SCHEMA_VERSION` no
+      # `store_schema.py` carried, a tag described as missing when it was cut, and a §2
+      # module inventory frozen for two releases. This gate reads the tree, not the prose:
+      # schema claims must equal `store_schema.py`, no document may call an existing tag
+      # absent, and the generated §2 block must equal a fresh measurement. Run it locally
+      # with `python scripts/verify_doc_truth.py`; `--write` regenerates the block.
+      - name: Doc truth (schema versions, tag claims, §2 inventory)
+        run: python scripts/verify_doc_truth.py

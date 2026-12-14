@@ -5,9 +5,12 @@ stays empty. Wave 1 is recorded from its CI run. Wave 2 is recorded from its thr
 (**2A**, **2B**, **2C**) and the CI run that covers 2A/2B; 2C is local-only and the row says so. Wave 3
 is recorded the same way from **3.1**–**3.4** (3.4 local-only). Wave 4 is recorded from its own local
 runs and has no CI run of its own — the gaps are named in the rows, not hidden. Wave 5 is recorded in
-**5A** (receipt privacy and reproducibility) and **5B** (CI gate parity, the release-document sweep and
-the `27.0.0` version lockstep). The annotated `v27.0.0` tag is **not** cut; it is the one step this log
-does not and must not claim.
+**5A** (receipt privacy and reproducibility), **5B** (CI gate parity, the release-document sweep and
+the `27.0.0` version lockstep) and **5C** (the annotated tag and the tagged-run receipt). The annotated
+`v27.0.0` tag **is cut**: tag object `08c9372`, peeling to commit `5aad76d`, pushed to origin, with the
+receipt commit landing after it. Until 5C landed this paragraph said the tag was not cut: true when it
+was written, false the moment the tag was cut. `scripts/verify_doc_truth.py` now fails when a document
+claims a tag is missing while `git tag -l` lists it, so the sentence cannot rot back.
 
 Plan, wave definitions and invariants: [`README.md`](README.md) ·
 [`docs/consultation/v27.md`](../consultation/v27.md) · [`docs/ROADMAP.md`](../ROADMAP.md).

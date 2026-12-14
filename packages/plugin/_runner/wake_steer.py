@@ -150,6 +150,120 @@ _DIRECTIVE_KINDS = frozenset({"steer", "need_decision", "contract", "verdict"})
 _DIRECTIVE_SENDER_NAMES = frozenset({"owner", "primary", "human", "user"})
 
 
+# ── FRIC-07: cross-sender coordinator wake coalescing ────────────────────────
+#
+# A fan-out pod finishes its lanes within a second of each other and every completion wakes
+# `@coordinator`. Each wake rebuilds the coordinator's context to read the same inbox, so a
+# 6-lane pod costs six wake ups for one "read your inbox" signal. These are batched: wakes aimed
+# at the same `(scope_id, resolved_target)` inside a 1.5s quiet window collapse into the first.
+#
+# CTX-05 is never weakened by this. Coalescing happens *before* `wake_teammate`, so a suppressed
+# wake cannot move `last_wake_seq` at all, and a target with an unread priority directive
+# (steer / need_decision / contract / direct owner order) is excluded from batching outright:
+# a directive always gets its own wake and therefore its own watermark advance. Messages stay
+# durable in the inbox — only the duplicate "read it" signal is dropped.
+COORD_WAKE_CROSS_SENDER_WINDOW_S = 1.5
+_CROSS_WAKE_LOCK = threading.Lock()
+_CROSS_WAKE_CAP = 512
+#: ``(scope_id, resolved_target) -> {"ts", "senders", "coalesced"}`` for the open batch window.
+_RECENT_CROSS_SENDER_WAKES: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _target_has_unread_directive(conn: Any, member: Any, scope: Any) -> bool:
+    """True when the wake target still has an unread steer/decision/owner order (CTX-05).
+
+    Batching is disabled while this is true: the directive must be woken for its own watermark
+    advance, otherwise a human steer could sit behind a coalesced "read your inbox" signal.
+    """
+    if conn is None or member is None:
+        return False
+    canon_sid = str((member or {}).get("child_session") or "").strip()
+    m_scope = str((member or {}).get("scope_id") or "").strip()
+    if not canon_sid or not m_scope:
+        return False
+    with contextlib.suppress(Exception):
+        unread = _bus.unread_mentions_for(conn, m_scope, canon_sid, include_broadcast=False)
+        owners = _wake_owner_sessions(scope)
+        return any(_is_priority_directive(m, owners=owners) for m in unread or ())
+    return False
+
+
+def _cross_wake_key(scope_id: str, target: str) -> tuple[str, str]:
+    return (str(scope_id or "").strip(), str(target or "").strip())
+
+
+def _cross_wake_peek(key: tuple[str, str], now: float) -> dict[str, Any] | None:
+    """The open batch window for *key*, pruned of everything older than the window."""
+    with _CROSS_WAKE_LOCK:
+        if len(_RECENT_CROSS_SENDER_WAKES) > _CROSS_WAKE_CAP:
+            horizon = now - COORD_WAKE_CROSS_SENDER_WINDOW_S * 8.0
+            for stale in [k for k, v in _RECENT_CROSS_SENDER_WAKES.items() if float(v.get("ts") or 0.0) < horizon]:
+                _RECENT_CROSS_SENDER_WAKES.pop(stale, None)
+        rec = _RECENT_CROSS_SENDER_WAKES.get(key)
+        if rec is None:
+            return None
+        if (now - float(rec.get("ts") or 0.0)) >= COORD_WAKE_CROSS_SENDER_WINDOW_S:
+            return None
+        return dict(rec)
+
+
+def _cross_wake_record(key: tuple[str, str], *, now: float, sender: str, coalesced: bool) -> None:
+    """Open / extend the batch window for *key*."""
+    with _CROSS_WAKE_LOCK:
+        rec = _RECENT_CROSS_SENDER_WAKES.get(key) or {"ts": now, "senders": [], "coalesced": 0}
+        senders = {str(s) for s in (rec.get("senders") or ()) if str(s or "").strip()}
+        if sender:
+            senders.add(str(sender))
+        rec["senders"] = sorted(senders)
+        rec["ts"] = now
+        if coalesced:
+            rec["coalesced"] = int(rec.get("coalesced") or 0) + 1
+        _RECENT_CROSS_SENDER_WAKES[key] = rec
+
+
+def _cross_wake_should_coalesce(
+    scope_id: str,
+    target: str,
+    sender: str,
+    *,
+    now: float | None = None,
+    priority_probe: Any = None,
+) -> tuple[bool, str]:
+    """Decide (and record) whether this sender's wake is redundant inside the batch window.
+
+    Returns ``(coalesce, reason)``. A batch is only joined across *different* senders: one
+    sender's repeated wake for the same step is already handled by the per-sender rule, and a
+    priority directive disables batching for that wake entirely.
+    """
+    key = _cross_wake_key(scope_id, target)
+    if not key[0] or not key[1]:
+        return False, "no_key"
+    ts = float(now if now is not None else time.monotonic())
+    rec = _cross_wake_peek(key, ts)
+    if rec is None:
+        _cross_wake_record(key, now=ts, sender=sender, coalesced=False)
+        return False, "fresh"
+    prior_senders = {str(s) for s in (rec.get("senders") or ()) if str(s or "").strip()}
+    if sender and prior_senders and prior_senders == {str(sender)}:
+        # The per-sender path owns this shape; do not swallow a distinct step's completion here.
+        return False, "same_sender"
+    pending_directive = False
+    if callable(priority_probe):
+        with contextlib.suppress(Exception):
+            pending_directive = bool(priority_probe())
+    if pending_directive:
+        # CTX-05: a directive must get a real wake (and therefore a real watermark advance).
+        _cross_wake_record(key, now=ts, sender=sender, coalesced=False)
+        return False, "priority_directive"
+    _cross_wake_record(key, now=ts, sender=sender, coalesced=True)
+    return True, "coalesced_cross_sender_coordinator_wake"
+
+
+def reset_cross_sender_wakes_for_tests() -> None:
+    with _CROSS_WAKE_LOCK:
+        _RECENT_CROSS_SENDER_WAKES.clear()
+
+
 def _wake_owner_sessions(scope: Any) -> frozenset[str]:
     """Owner/primary session ids that speak with directive authority in this scope."""
     owners: set[str] = set()
@@ -1238,6 +1352,33 @@ def notify_owner_or_wake(
         else _bus.roster_find_by_session(conn, scope_id, resolved_target)
     )
     if member is not None:
+        # FRIC-07: batch completion wakes aimed at the same coordinator inside one quiet window.
+        # Only unticketed coordination wakes are batched (a ticket is a specific message), only
+        # when a real sender is known, and never when the target has an unread directive pending
+        # — that check is the CTX-05 watermark guarantee, not an optimisation.
+        if (
+            not bypass_dedup
+            and ticket_int <= 0
+            and by_session
+            and conn is not None
+            and is_coordinator_role(str(member.get("role_profile") or ""))
+        ):
+            coalesce, why = _cross_wake_should_coalesce(
+                scope_id,
+                resolved_target,
+                by_session,
+                priority_probe=lambda: _target_has_unread_directive(conn, member, scope),
+            )
+            if coalesce:
+                return {
+                    "ok": True,
+                    "woke": False,
+                    "coalesced": True,
+                    "reason": why,
+                    "scope_id": scope_id,
+                    "target": resolved_target,
+                    "board_seq": bseq,
+                }
         res = wake_teammate(
             root_id,
             str(member["scope_id"]),
