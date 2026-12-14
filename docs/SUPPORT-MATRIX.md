@@ -4,9 +4,10 @@ This matrix records what was actually executed against this tree, not what is in
 current release is the annotated tag
 [`v27.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v27.0.0) (tag object `08c9372`, peeling to
 commit `5aad76d`) on branch `v27-engine-perfection`; that tagged tree is CI-green on all six jobs with
-SwarmBench `15/15` and no open production gaps. Three documentation commits follow the tag —
-`ec91377`, `03e994f`, `b1bd28b` — without moving it. GitHub Releases for this repository is empty and
-there is no marketplace listing, so install from a tag (`git checkout v27.0.0`) or from a checkout. The
+SwarmBench `15/15` and no open production gaps. Documentation commits follow the tag —
+`ec91377`, `03e994f`, `b1bd28b` and the docs corrections after them — without moving it. GitHub
+Releases for this repository is empty and there is no marketplace listing, so install from a tag
+(`git checkout v27.0.0`) or from a checkout. The
 release before it is the annotated tag **`v26.0.0`** on `v25.1-invisible-plumbing`; before that, the
 annotated tag **`v25.0.0` at `d13d2d5`** on branch `v25-production-readiness`.
 

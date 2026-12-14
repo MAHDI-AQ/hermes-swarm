@@ -893,8 +893,8 @@ likely to be quoted second-hand, the measured facts are restated here:
   no schema bump was needed. The **code was right; the prose was wrong.**
 - The annotated tag object `08c9372` still carries the sentence *"Additive persistence 9 → 10"*. It is
   immutable and deliberately **not** rewritten, so its message is **not authoritative** for the
-  persistence contract. The tag still peels to `5aad76d`, and `git describe` on the documentation head
-  reads `v27.0.0-3-gb1bd28b`.
+  persistence contract. The tag still peels to `5aad76d`, so `git rev-parse 'v27.0.0^{commit}'` always
+  answers `5aad76d` while `git describe` counts the docs-only commits that follow it.
 
 Corrected documents in that docs-only commit (no code, no test, no tag change):
 
