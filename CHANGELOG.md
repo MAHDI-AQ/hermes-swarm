@@ -3,16 +3,16 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
-## [27.0.0] — Engine perfection: ground-truth verification, agent experience, lifecycle integrity and a fifteen-row SwarmBench
+## [0.27.0] — Engine perfection: ground-truth verification, agent experience, lifecycle integrity and a fifteen-row SwarmBench
 
-**Release date:** 2026-12-14. **Status:** release candidate on branch `v27-engine-perfection`.
-Every document, the version lockstep and the CI gates are prepared on this commit; the annotated
-`v27.0.0` tag is cut on it, so **no tag and no GitHub Release exist for `27.0.0` yet** — `v26.0.0`
-remains the newest tag until that happens. CI run **49172018320** at `07026e2` is green on all five
-jobs (Windows, macOS, Linux, host-doctor, docs) with SwarmBench `15/15` and no production gap open.
+**Release date:** 2026-12-14. **Status:** released as the annotated tag `v0.27.0` (pre-1.0 semver)
+with a published GitHub Release. The v27 code was CI-green on all six jobs at `5aad76d` (legacy tag
+`v27.0.0`) — Windows, macOS, Linux, desktop browser, host-doctor and docs — with SwarmBench `15/15`
+and no production gap open. This release commit carries the `0.27.0` version renumbering, the rebuilt
+desktop bundle and the corrected release documents over that code commit.
 
-Release lockstep for the `v27-engine-perfection` branch, which was cut from `4d85bad` on the annotated
-`v26.0.0` tag. The version is `27.0.0` in `plugin.yaml`, `packages/desktop/.hermes-package.json`, both
+Release lockstep on the v27 release commit, whose code was cut from `4d85bad` on the annotated
+`v26.0.0` tag. The version is `0.27.0` in `plugin.yaml`, `packages/desktop/.hermes-package.json`, both
 bundled skill frontmatters, the generated `plugin.js` (`PLUGIN_VERSION_FALLBACK`, rebuilt from 29
 modules), and every Python manifest-version fallback (`_policies/config.py`, `_bus/pool.py`,
 `_hooks/state.py`, `_board/room_auth.py`). All changes stay plugin-only: `hermes-agent` core is
@@ -65,7 +65,7 @@ Board API stays `"v": 3`, and every v25/v26 database opens in place with no migr
   the real bundle in headless Chromium, `v27-*` branch triggers, and a host-doctor receipt that records
   the real `hermes` version instead of `CLI missing`.
 - **Verification:** five CI jobs green (Windows, macOS, Linux, host-doctor, docs); SwarmBench `15/15`
-  with `production_gaps_open: 0`; desktop bundle rebuilt (`v27.0.0`, 29 modules, `node --check OK`),
+  with `production_gaps_open: 0`; desktop bundle rebuilt (`v0.27.0`, 29 modules, `node --check OK`),
   SSR surface and headless browser checks pass; `install.py --dry-run/--verify` pass in a throwaway
   `HERMES_HOME`. Per-run suite counts and run ids live in `docs/SUPPORT-MATRIX.md`; per-wave commands
   and outputs live in `docs/v27/IMPLEMENTATION-LOG.md`, and the tagged-run receipts in

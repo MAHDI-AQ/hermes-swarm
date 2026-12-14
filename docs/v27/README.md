@@ -1,6 +1,6 @@
 # v27 — engine perfection
 
-> **Status: release candidate.** All five waves are recorded in
+> **Status: released — `v0.27.0` (pre-1.0 semver); the v27 code is tagged at `5aad76d` (legacy `v27.0.0`).** All five waves are recorded in
 > [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) with the command that produced each claim. Wave 1 is
 > `done` — CI run
 > [49091393606](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49091393606) at `2f502a2`,
@@ -23,8 +23,22 @@
 > headless-browser CI gates, the release-document sweep and the `27.0.0` lockstep. CI run
 > [49172018320](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49172018320) at `07026e2`
 > is green 5/5 on the tree this prep starts from.
-> **No `v27.0.0` tag exists**: the annotated tag is the one release step not taken, and nothing in this
-> directory claims a tagged release.
+> **`v27.0.0` is tagged**: annotated tag object `08c9372`
+> (`08c9372b6972e7335b9dcf72afcb717d0ccdbb9d`) at commit
+> `5aad76d` (`5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e`), pushed to `origin` and read back as
+> `08c9372` → `5aad76d`; `git describe --tags --always --dirty` on the tagged tree prints exactly
+> `v27.0.0` (no `-dirty`). That exact tree is CI run
+> [49189565557](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49189565557) — all six jobs green
+> (ubuntu `1668 passed, 29 skipped`, macOS `1669/28`, Windows `1676/21` over `1697` collected; desktop
+> `138` SSR surface checks (`12` of them `LaneDetail`) plus `135` headless-Chromium checks; host doctor
+> `27.0.0`, 9 tools, 18 hooks; docs consistency `OK`) — and the tagged-run receipt is
+> [`receipts/swarmbench-v27.0.0-5aad76d.json`](receipts/swarmbench-v27.0.0-5aad76d.json), `tag_commit`
+> `5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e`, `git_describe` `v27.0.0`, `15/15` rows `PASS`. The tag is
+> the release: no GitHub Release object and no marketplace listing accompanies it.
+> **Count correction (2026-12-14, post-tag).** The tag message was cut at `5aad76d` before this reading was
+> fixed, so it still quotes the earlier `97` surface-check figure and omits the headless-Chromium count.
+> The tag object `08c9372` is deliberately not edited; the counts above are the ones the desktop job logs
+> actually print.
 > Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the annotated `v26.0.0` tag
 > (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not
 > recorded there with its command and output, it did not happen.
@@ -47,8 +61,16 @@ A wave that breaks any row is rejected regardless of what it buys. These hold fo
 |---|---|---|
 | **Exactly nine public tools** | `PUBLIC_HIVE_TOOL_NAMES` stays `hive_scope`, `hive_spawn`, `hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`, `hive_submit`. New capability is an `action` enum value, a gateway route under `/api/plugins/hermes-swarm/`, or a `/swarm <subcommand>` — never a tenth tool. | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` |
 | **100% plugin-only** | Zero edits to `hermes-agent` core, zero import of or coupling to `antigravity-hermes-bridge`. Host capability is feature-detected with a stock-host fallback. | `git ls-files` (no core/bridge files); import scan under `packages/` |
-| **Additive persistence only (`9 → 10`)** | `SCHEMA_VERSION` moves `9 → 10` through idempotent `CREATE TABLE IF NOT EXISTS` / `_apply_additive_columns` in `store_schema.py`; `LINEAGE_SCHEMA_VERSION` stays `2`. Every v25/v26 database upgrades in place with zero data loss. Board API stays `"v": 3` and only gains keys. | Re-apply the migration on a `v9` fixture twice; byte-identical rows; older cockpit payload still renders |
+| **Additive persistence only (`SCHEMA_VERSION` stays `9`)** | v27 adds no table and no column: `SCHEMA_VERSION` stays `9` and `store_schema.py` carries **no v27 migration** (`git diff --stat v26.0.0..HEAD -- packages/plugin/store_schema.py` is empty); `LINEAGE_SCHEMA_VERSION` stays `2`. New v27 state lives in existing surfaces — `runtime_kv` (`scope_metrics_json`, the campaign round fence), `steps.status`/`spec_json` (pause) and existing JSON columns — so every v25/v26 database opens in place with no migration step and zero data loss. Board API stays `"v": 3` and only gains keys. | `python -c "import store_schema as s; print(s.SCHEMA_VERSION, s.LINEAGE_SCHEMA_VERSION)"` prints `9 2`; the diff above is empty; older cockpit payload still renders |
 | **The 20 `SOLID` surfaces stay solid** | No regression of `TOPO-04`, `TOPO-09`, `PROJ-01`, `PROJ-03`, `PROJ-04`, `MOD-01`, `MOD-03`, `MOD-07`, `MOD-08`, `CTX-02`, `FRIC-06`, `VER-04`, `UX-04`, `SILENT-10`, `LIFE2-01`, `LIFE2-04`, `LIFE2-06`, `OBS-01`, `OBS-08`, `SIMP-06`. Each keeps its current behaviour and its existing test. | The discovery classification in [`summary-scorecard.json`](../v27-discovery/summary-scorecard.json), re-checked per wave |
+
+> **Erratum — the tag message's persistence claim is stale.** The annotated `v27.0.0` tag object
+> `08c9372` still says *"Additive persistence 9 → 10"*. It did not: `SCHEMA_VERSION` is `9`,
+> `LINEAGE_SCHEMA_VERSION` is `2`, and no v27 migration exists. The tag is immutable and was
+> deliberately not rewritten, so **the tag message is not authoritative for the persistence contract**
+> — the invariant row above, `packages/plugin/store_schema.py` and `CHANGELOG.md` are. Recorded as
+> finding `D1` in the [v27 completion report](../consultation/07-v27-completion.md), which carries a
+> matching erratum at its end.
 
 Also unchanged from v26, and equally non-negotiable: fail-safe handlers (never raise; return
 `{"ok": false, "error": …}`), hooks that are no-ops without a swarm, independent read-only verdicts, no
@@ -83,7 +105,7 @@ Recorded: Wave 1 `done` (CI `49091393606`); Wave 2 `done` — 2A/2B/2C landed, C
 for 2A/2B, 2C local-only; Wave 3 `done` (CI `49137394440` for 3.1–3.3, 3.4 local-only); Wave 4 `done
 locally` (no CI run of its own, zero new failures against `c38fd4c`); Wave 5 `done` — **5A** receipt
 privacy and reproducibility, **5B** CI gate parity, the release-document sweep and the `27.0.0`
-lockstep, with the annotated `v27.0.0` tag left for the release step. Rows, evidence and the named
+lockstep, and **5C** the annotated `v27.0.0` tag at `5aad76d` plus its tagged-run receipt. Rows, evidence and the named
 caveats: [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 
 ## Read order
@@ -98,7 +120,7 @@ caveats: [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md).
 ## Not in v27
 
 - A tenth public tool, any host-core edit, or any dependency on `antigravity-hermes-bridge`.
-- A schema rewrite or a Board API version bump. `SCHEMA_VERSION` moves `9 → 10`, additively; Board API
-  stays `"v": 3`.
+- A schema rewrite or a Board API version bump. `SCHEMA_VERSION` stays `9` (no migration) and Board
+  API stays `"v": 3`; see the erratum above.
 - Deleting features to save effort: half-wired capabilities are finished end-to-end instead.
 - Line-count work of any kind — splitting, inlining, or "reduce LOC" targets.

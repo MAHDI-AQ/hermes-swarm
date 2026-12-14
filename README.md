@@ -6,7 +6,7 @@ A **100% plugin-only** multi-agent orchestration plugin for Hermes Agent. Your c
 gates every landing. Everything runs with your own tools, models, and Git — nothing to host, nothing
 to patch.
 
-**Current version:** `27.0.0`, released as the annotated tag `v27.0.0`. Install from a checkout — see
+**Current version:** `0.27.0`, released as the annotated tag `v0.27.0`. Install from a checkout — see
 [Try it in 60 seconds](#try-it-in-60-seconds) — and check
 [Compatibility and support](#compatibility-and-support) for tested hosts.
 
@@ -99,7 +99,7 @@ It is not a hosted service, a replacement for Hermes Agent, or a general workflo
 
 ## Try it in 60 seconds
 
-First clone the repository (the default branch carries the `27.0.0` tree), then install the plugin
+First clone the repository (the default branch carries the `0.27.0` tree), then install the plugin
 (Python with `PyYAML` is the only extra prerequisite beyond Hermes Agent):
 
 ```bash
@@ -175,7 +175,7 @@ what is stored and how to remove it.
 |---|---|---|
 | **v25.0.0** | Shipped (`v25.0.0` tag) | Production-readiness gate: plugin-only Primary, storage/security/worktree hardening, install matrix, operations tooling. See [docs/v25/plan.md](docs/v25/plan.md). |
 | **v26.0.0** | Shipped (`v26.0.0` tag) | Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and proof capsules, and the SwarmBench verification suite. See [docs/v26/AUTONOMIC-SWARM-PLAN.md](docs/v26/AUTONOMIC-SWARM-PLAN.md). |
-| **v27.0.0** | Shipped (`v27.0.0` tag) | Engine perfection: ground-truth verification, agent-experience upgrades, lifecycle integrity, CLI/Desktop parity, and a broader SwarmBench. See [docs/v27/README.md](docs/v27/README.md). |
+| **v0.27.0** | Shipped (`v0.27.0` tag) | Engine perfection: ground-truth verification, agent-experience upgrades, lifecycle integrity, CLI/Desktop parity, and a broader SwarmBench. See [docs/v27/README.md](docs/v27/README.md). |
 | **v28.0** | **In development** on `v28-master` | Plugin SDK and marketplace foundation, `.swarm/` project architecture, 3-tier file brain, long-horizon focus and orchestration upgrades. Wave 28.0 is done; Waves 28.1–28.3 have landed locally and await pushed CI; Waves 28.4–28.23 are not started. See [docs/v28/README.md](docs/v28/README.md). |
 
 The full horizon index, gates, and standing constraints live in [docs/ROADMAP.md](docs/ROADMAP.md).
