@@ -1,12 +1,14 @@
 # Hermes Swarm (`hermes-swarm`)
 
 A **100% plugin-only** multi-agent orchestration plugin for Hermes Agent. Your chat session stays the
-**Vision-Only Primary** that owns the goal and the final call; a `@coordinator` plans the work, spawns
-specialist teammates in parallel, and independent verification gates every landing. Everything runs
-locally on your host's own tools, models, and Git — nothing to host, nothing to patch.
+**Vision-Only Primary** — it owns the goal and the final call without editing code itself — while a
+`@coordinator` plans the work, spawns specialist teammates in parallel, and independent verification
+gates every landing. Everything runs with your own tools, models, and Git — nothing to host, nothing
+to patch.
 
-**Current version:** `27.0.0`, released as the annotated tag `v27.0.0`. Install from a checkout of the
-tagged tree; see [Compatibility and support](#compatibility-and-support) for tested hosts.
+**Current version:** `27.0.0`, released as the annotated tag `v27.0.0`. Install from a checkout — see
+[Try it in 60 seconds](#try-it-in-60-seconds) — and check
+[Compatibility and support](#compatibility-and-support) for tested hosts.
 
 ---
 
@@ -71,7 +73,7 @@ tagged tree; see [Compatibility and support](#compatibility-and-support) for tes
   graph and flamegraph views, settings, and RTL support.
 - The tools and hooks work fully from the Hermes CLI and gateway without the cockpit.
 
-### Marketplace-ready install
+### Packaging and installation
 
 - One manifest (`packages/plugin/plugin.yaml`) declares the tools, hooks, commands, config schema, and
   bundled skills; the desktop half is a separate, versioned Hermes Desktop package.
@@ -97,9 +99,12 @@ It is not a hosted service, a replacement for Hermes Agent, or a general workflo
 
 ## Try it in 60 seconds
 
-From the repository root, install the plugin (Python with `PyYAML` is the only prerequisite):
+First clone the repository (the default branch carries the `27.0.0` tree), then install the plugin
+(Python with `PyYAML` is the only extra prerequisite beyond Hermes Agent):
 
 ```bash
+git clone https://github.com/MAHDI-AQ/hermes-swarm.git
+cd hermes-swarm
 python scripts/install.py
 ```
 
@@ -117,7 +122,7 @@ A knowledge-work goal works the same way:
 
 That is the whole contract. `/swarm status` says where it is, `/swarm pause` gives you your own tools
 back, `/swarm resume` carries on, and `/swarm stop` ends it. You can close the chat while it works —
-the Swarm panel flags anything that needs you. New here?
+the optional Swarm panel flags anything that needs you. New here?
 [docs/QUICKSTART.md](docs/QUICKSTART.md) is the five-minute walkthrough.
 
 ## Prerequisites
@@ -171,7 +176,7 @@ what is stored and how to remove it.
 | **v25.0.0** | Shipped (`v25.0.0` tag) | Production-readiness gate: plugin-only Primary, storage/security/worktree hardening, install matrix, operations tooling. See [docs/v25/plan.md](docs/v25/plan.md). |
 | **v26.0.0** | Shipped (`v26.0.0` tag) | Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and proof capsules, and the SwarmBench verification suite. See [docs/v26/AUTONOMIC-SWARM-PLAN.md](docs/v26/AUTONOMIC-SWARM-PLAN.md). |
 | **v27.0.0** | Shipped (`v27.0.0` tag) | Engine perfection: ground-truth verification, agent-experience upgrades, lifecycle integrity, CLI/Desktop parity, and a broader SwarmBench. See [docs/v27/README.md](docs/v27/README.md). |
-| **v28.0** | **In development** on `v28-master` | Plugin SDK and marketplace foundation, `.swarm/` project architecture, 3-tier file brain, long-horizon focus and orchestration upgrades. Wave 28.0 is done; Waves 28.1–28.3 are in progress. See [docs/v28/README.md](docs/v28/README.md). |
+| **v28.0** | **In development** on `v28-master` | Plugin SDK and marketplace foundation, `.swarm/` project architecture, 3-tier file brain, long-horizon focus and orchestration upgrades. Wave 28.0 is done; Waves 28.1–28.3 have landed locally and await pushed CI; Waves 28.4–28.23 are not started. See [docs/v28/README.md](docs/v28/README.md). |
 
 The full horizon index, gates, and standing constraints live in [docs/ROADMAP.md](docs/ROADMAP.md).
 Release-by-release behaviour changes are in [CHANGELOG.md](CHANGELOG.md).
