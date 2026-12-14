@@ -1153,3 +1153,80 @@ def _on_session_reset(*, session_id: str = "", old_session_id: str = "", session
                 _rs._clear_member_stream_immediate(*clear_targets, root_swarm_id=r_id, scope_id=sc_id, reason="session_reset")
     except Exception as exc:
         logger.debug("on_session_reset cleanup skipped: %s", exc)
+
+
+# ── Wave 28.3: deleted chats purge their unpinned ephemeral Topic Spaces ─────
+_spaces_resolver_cache: Any = None
+_spaces_resolver_probed = False
+
+
+def _spaces_resolver_mod() -> Any:
+    """Import ``_spaces.resolver`` through the package facade, or ``None``."""
+    global _spaces_resolver_cache, _spaces_resolver_probed
+    if _spaces_resolver_probed:
+        return _spaces_resolver_cache
+    _spaces_resolver_probed = True
+    try:
+        _spaces_resolver_cache = _import_plugin_module(__package__, "_spaces.resolver")
+    except Exception:
+        _spaces_resolver_cache = None
+    return _spaces_resolver_cache
+
+
+def purge_ephemeral_spaces_on_session_delete(
+    *, session_id: str = "", conversation_id: str = ""
+) -> dict[str, Any]:
+    """Purge this chat's unpinned ephemeral Topic Space; Named Spaces stay."""
+    try:
+        mod = _spaces_resolver_mod()
+        fn = getattr(mod, "purge_ephemeral_spaces_for_conversation", None) if mod is not None else None
+        if callable(fn):
+            res = fn(conversation_id=conversation_id, session_id=session_id)
+            return dict(res) if isinstance(res, Mapping) else {"ok": False, "purged": [], "count": 0}
+    except Exception as exc:
+        logger.debug("on_session_delete space purge skipped: %s", exc)
+    return {"ok": False, "purged": [], "count": 0}
+
+
+def _install_session_delete_space_purge() -> bool:
+    """Wrap ``_hooks.session_maps._on_session_delete`` so deletions purge spaces.
+
+    The session-delete hook is owned by ``session_maps``; Wave 28.3 adds the space purge
+    without editing that module, wrapping the registered callable once and keeping the
+    original tombstone behaviour first. The conversation id is captured before the
+    original clears the room bindings.
+    """
+    try:
+        from . import session_maps as _sm  # type: ignore[import-not-found]
+    except Exception:
+        try:
+            _sm = _import_plugin_module(__package__, "_hooks.session_maps")
+        except Exception:
+            return False
+    orig = getattr(_sm, "_on_session_delete", None)
+    if not callable(orig) or getattr(orig, "_spaces_purge_wrapped", False):
+        return callable(orig)
+
+    def _on_session_delete_wrapped(*, session_id: str = "", conversation_id: str = "", **kwargs: Any) -> Any:
+        sid = str(session_id or "").strip()
+        conv = str(conversation_id or "").strip()
+        if not conv and sid:
+            with contextlib.suppress(Exception):
+                room_fn = getattr(_rs, "_room_key_for_session", None)
+                if callable(room_fn):
+                    conv = str(room_fn(sid) or "").strip()
+        try:
+            return orig(session_id=session_id, conversation_id=conversation_id, **kwargs)
+        finally:
+            purge_ephemeral_spaces_on_session_delete(session_id=sid, conversation_id=conv)
+
+    _on_session_delete_wrapped._spaces_purge_wrapped = True  # type: ignore[attr-defined]
+    _on_session_delete_wrapped._spaces_original = orig  # type: ignore[attr-defined]
+    _sm._on_session_delete = _on_session_delete_wrapped
+    return True
+
+
+try:
+    _install_session_delete_space_purge()
+except Exception as exc:  # pragma: no cover - hooks must never fail plugin load
+    logger.debug("session-delete space purge install skipped: %s", exc)

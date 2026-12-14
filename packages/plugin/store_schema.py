@@ -13,9 +13,10 @@ from typing import Any
 
 SCHEMA_VERSION = 9
 #: Additive lineage revision. v1 = zero-payload routing; v2 adds ``swarm_catalog`` and
-#: ``workspace_locks`` for cross-session history and the same-repo collision guard. The v2 DDL lives
-#: in ``_bus/lineage.py`` (``ensure_lineage_v2``) so it has exactly one owner; this module keeps the
-#: base routing statements and the version every reader must agree on.
+#: ``workspace_locks`` for cross-session history and the same-repo collision guard (plus the
+#: additive Wave 28.3 ``space_bindings`` table for conversation -> Topic/Named Space bindings).
+#: The v2 DDL lives in ``_bus/lineage.py`` (``ensure_lineage_v2``) so it has exactly one owner;
+#: this module keeps the base routing statements and the version every reader must agree on.
 LINEAGE_SCHEMA_VERSION = 2
 LINEAGE_TABLES = (
     "session_routes",
@@ -23,6 +24,7 @@ LINEAGE_TABLES = (
     "scope_routes",
     "swarm_catalog",
     "workspace_locks",
+    "space_bindings",
 )
 LINEAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS session_routes (

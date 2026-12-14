@@ -791,6 +791,17 @@ _LINEAGE_V2_STATEMENTS: tuple[str, ...] = (
         boot_epoch_id TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS idx_workspace_locks_owner ON workspace_locks(owner_session, acquired_ts DESC)",
+    # Wave 28.3: conversation_id -> Topic/Named Space binding (folderless chats never collide).
+    """CREATE TABLE IF NOT EXISTS space_bindings (
+        conversation_id TEXT PRIMARY KEY,
+        space_path TEXT NOT NULL,
+        space_name TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'topic',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created_ts REAL NOT NULL DEFAULT 0.0,
+        updated_ts REAL NOT NULL DEFAULT 0.0
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_space_bindings_path ON space_bindings(space_path)",
 )
 
 #: A crash that never released its lock must not wedge a repository forever; the row is still
@@ -1167,6 +1178,164 @@ def catalog_delete(
     with _lineage_write(lpath) as conn:
         cur = conn.execute("DELETE FROM swarm_catalog WHERE root_swarm_id=?", (rid,))
         return int(cur.rowcount or 0)
+
+
+# --------------------------------------------------------------------------- #
+# Wave 28.3 (v28.3): conversation_id -> Topic/Named Space bindings
+# --------------------------------------------------------------------------- #
+_SPACE_BINDING_FIELDS = (
+    "conversation_id",
+    "space_path",
+    "space_name",
+    "kind",
+    "pinned",
+    "created_ts",
+    "updated_ts",
+)
+
+
+def _space_binding_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out: dict[str, Any] = {k: row[k] for k in row.keys() if k in _SPACE_BINDING_FIELDS}
+    out["pinned"] = bool(out.get("pinned"))
+    for key in ("created_ts", "updated_ts"):
+        try:
+            out[key] = float(out.get(key) or 0.0)
+        except (TypeError, ValueError):
+            out[key] = 0.0
+    return out
+
+
+def space_binding_set(
+    conversation_id: str,
+    space_path: str,
+    *,
+    space_name: str = "",
+    kind: str = "topic",
+    pinned: bool = False,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Upsert the ``conversation_id -> space_path`` binding in ``session_lineage.db``."""
+    cid = str(conversation_id or "").strip()
+    sp = str(space_path or "").strip()
+    if not cid or not sp:
+        return None
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    now = float(_b._now()) if callable(getattr(_b, "_now", None)) else float(__import__("time").time())
+    with _lineage_write(lpath) as conn:
+        ensure_lineage_v2(conn)
+        existing = conn.execute(
+            "SELECT created_ts FROM space_bindings WHERE conversation_id=?", (cid,)
+        ).fetchone()
+        try:
+            created = float(existing[0]) if existing is not None and existing[0] else now
+        except (TypeError, ValueError):
+            created = now
+        conn.execute(
+            "INSERT INTO space_bindings(conversation_id, space_path, space_name, kind, pinned, created_ts, updated_ts) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(conversation_id) DO UPDATE SET "
+            "space_path=excluded.space_path, space_name=excluded.space_name, kind=excluded.kind, "
+            "pinned=excluded.pinned, updated_ts=excluded.updated_ts",
+            (
+                cid,
+                sp,
+                str(space_name or "").strip()[:128],
+                str(kind or "topic").strip().lower()[:32] or "topic",
+                1 if pinned else 0,
+                created,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM space_bindings WHERE conversation_id=?", (cid,)
+        ).fetchone()
+        return _space_binding_row(row)
+
+
+def space_binding_get(
+    conversation_id: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Read-only lookup of one conversation's bound space; never creates the DB."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return None
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return None
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+    except Exception:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT * FROM space_bindings WHERE conversation_id=?", (cid,)
+        ).fetchone()
+        return _space_binding_row(row)
+    except sqlite3.Error:
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def space_binding_delete(
+    conversation_id: str,
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Delete one conversation's binding (used by detach / session-delete purge)."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return False
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return False
+    try:
+        with _lineage_write(lpath) as conn:
+            ensure_lineage_v2(conn)
+            cur = conn.execute(
+                "DELETE FROM space_bindings WHERE conversation_id=?", (cid,)
+            )
+            return int(cur.rowcount or 0) > 0
+    except Exception:
+        return False
+
+
+def space_binding_list(
+    *,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
+    """All space bindings, newest first; read-only and empty when absent."""
+    lpath = lineage_db_path(_catalog_base(base_db_path=base_db_path))
+    if not lpath.is_file():
+        return []
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+    except Exception:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT * FROM space_bindings ORDER BY updated_ts DESC, conversation_id ASC"
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = _space_binding_row(row)
+        if item is not None:
+            out.append(item)
+    return out
 
 
 def lineage_db_for_relpath(
