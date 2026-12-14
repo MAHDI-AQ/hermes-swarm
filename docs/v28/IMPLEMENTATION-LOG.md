@@ -23,7 +23,7 @@ files that appear in the working tree without an evidence row do not change a st
 
 | Wave | Scope | Status | Commit | CI run | Tests | Notes |
 |---|---|---|---|---|---|---|
-| **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | in progress — CI pending | pending receipt | pending | `python -m pytest packages/plugin/tests -q` → `1713 passed, 17 skipped in 562.51s` (Windows, Python 3.14.9, pytest 9.2.0, no `--deselect`, no `--basetemp`); `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` | First wave; starts from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). Local-only `-n auto`/3.11–3.13 parity is not claimed: this host has no `xdist` and no 3.11–3.13 environment carrying the plugin's dependencies, so that half is the CI matrix's job (3.11/3.13/3.14). |
+| **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | done | `d46ab78` (landing) + `ef773d4`, `37bc57c`, `c163f11`, `63c94f7` (CI-driven fixes) | [run 49234907483](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483) at `63c94f7`, 8/8 jobs success — the wave's landing commit is the first of its five commits | `python -m pytest packages/plugin/tests -q` → `1713 passed, 17 skipped in 562.51s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); CI at `63c94f7`: ubuntu 3.11 `1701 passed, 29 skipped`, 3.13 `1701 passed, 29 skipped`, 3.14 `1701 passed, 29 skipped`, macos 3.11 `1702 passed, 28 skipped`, windows 3.11 `1709 passed, 21 skipped` | First wave; started from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). No local `-n auto`/3.11–3.13 claim: this host has no `xdist` and no 3.11–3.13 environment with the plugin's dependencies, which is why those legs are the CI matrix's job and why the matrix is now blocking on them. |
 | **28.1** | Official Hermes Plugin SDK foundation: manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id` bindings, zero core/`Popen` monkeypatching, Catalog Rules 6/8/9/11/12 | not started | — | — | — | — |
 | **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | not started | — | — | — | — |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | not started | — | — | — | — |
@@ -142,6 +142,10 @@ deferred v27 turn-loop, daemon and metric items (`MOD-05`, `FRIC-03/04/05/07`, `
       published, then the row is parked on the detach path) and the test's connection could hold a WAL
       read snapshot from its earlier reads. The case now waits (5s) for both facts on a re-read
       snapshot, so a genuinely unreleased row still fails while the ordering of two writers does not.
-- [ ] CI run for the landing SHA — `pending`. The wave stays `in progress` until that pushed run is green;
-      no local-only `-n auto` or 3.11–3.13 run is claimed (this host has no `xdist` and no 3.11–3.13
-      environment with the plugin's dependencies installed).
+- [x] CI run [`49234907483`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483) at
+      `63c94f7` — 8/8 jobs success: `ubuntu 3.11` `1701 passed, 29 skipped`, `ubuntu 3.13` `1701 passed,
+      29 skipped`, `ubuntu 3.14` `1701 passed, 29 skipped`, `macos 3.11` `1702 passed, 28 skipped`,
+      `windows 3.11` `1709 passed, 21 skipped`, plus `host doctor`, `desktop browser` and `docs
+      consistency`. The three runs before it (`49218382833`, `49221541466`, `49227651037`) each found one
+      real defect, listed above; no local-only `-n auto` or 3.11–3.13 run is claimed (this host has no
+      `xdist` and no 3.11–3.13 environment with the plugin's dependencies installed).
