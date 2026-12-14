@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import os
 import threading
 import time
 import traceback
@@ -83,6 +84,54 @@ from .cancel_steer import (
     stamp_step_run_generation,
     unregister_active_child,
 )
+
+
+def _lane_conversation_id(*objs: Any) -> str:
+    """The host's conversation root for this lane turn (``""`` when the host reports none).
+
+    The lease's room identity must survive semantic compaction, which rotates the session id
+    inside one conversation. Hosts report it on the agent (``conversation_id``); older hosts and
+    headless workers report nothing, and the caller then falls back to the session id.
+    """
+    for obj in objs:
+        if obj is None:
+            continue
+        if isinstance(obj, dict):
+            val = obj.get("conversation_id") or obj.get("conversation")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            continue
+        for attr in ("conversation_id", "_conversation_id"):
+            try:
+                val = getattr(obj, attr, "")
+            except Exception:
+                continue
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    try:
+        return str(os.environ.get("HERMES_CONVERSATION_ID") or "").strip()
+    except Exception:
+        return ""
+
+
+def _lane_process_env(member: dict | None, scope: dict | None) -> dict[str, str]:
+    """The lane env this turn binds for its session.
+
+    Seeded from the env the child agent itself was launched with (workspace root, leased dev
+    ports, scratch dir — ``_runner/spawn.py`` exports them), then the worktree/project root is
+    made explicit so a lane's tools never inherit the gateway daemon's directory.
+    """
+    env: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        env.update(_proc_tree.own_process_lane_env())
+    for src in (member or {}, scope or {}):
+        if not isinstance(src, dict):
+            continue
+        root = str(src.get("worktree_path") or src.get("project_root") or "").strip()
+        if root:
+            env.setdefault("SWARM_WORKSPACE_ROOT", root)
+            break
+    return env
 
 
 def _escalate_runner_failure(
@@ -1001,11 +1050,17 @@ def _submit_persistent_child_turn(
             # R-08: bind this run generation to the steps it now owns and carry the token
             # in a contextvar for the whole turn so hive_submit can fence stale owners.
             run_context_token = RUN_TOKEN_CTX.set(int(run_token or 0))
-            # OS-05: open the lane's OS process lease for the whole turn so every shell,
-            # server and browser this lane spawns is registered and cancel can kill its tree.
+            # OS-05 / v28 Wave 28.1B: open the lane's OS process lease for the whole turn AND
+            # bind the lane env the host injects into every tool child of this session. The lease
+            # is attribution; the env is what a cancel/close sweep can actually find.
             with contextlib.suppress(Exception):
                 lane_lease = _proc_tree.begin_lane_run(
-                    scope_id, canon_sid, run_token=int(run_token or 0), label="persistent-lane"
+                    scope_id,
+                    canon_sid,
+                    run_token=int(run_token or 0),
+                    label="persistent-lane",
+                    env=_lane_process_env(m_now, sc_now),
+                    conversation_id=_lane_conversation_id(active_child, p_agent, m_now, ctx),
                 )
             with contextlib.suppress(Exception):
                 stamp_step_run_generation(conn, scope_id, canon_sid, run_token)

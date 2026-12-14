@@ -1,16 +1,151 @@
-"""Read-only dashboard HTTP routes: ``/telemetry``, ``/state``, ``/brief``, ``/audit/verify``, ``/replay``, ``/flamegraph``, ``/transcript``."""
+"""Read-only dashboard HTTP routes: ``/telemetry``, ``/state``, ``/brief``, ``/audit/verify``, ``/replay``, ``/flamegraph``, ``/transcript``.
+
+Wave 28.1A: the host session store is read through ``_host/sdk_compat`` (``StateReader`` /
+``open_readonly_connection`` / ``file_safety``), so this module carries no ``state.db`` SQL, no
+hand-built ``mode=ro`` URI and no direct ``sqlite3.connect`` of the host's store. The plugin's
+own ``swarm_bus.db`` still goes through ``auth._open_ro`` (it is this plugin's database, not the
+host's).
+"""
 
 from __future__ import annotations
 
 import collections
+import importlib
+import importlib.util
 import json
 import os
 import sqlite3
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from . import auth as _auth
 from .auth import Request, Response
+
+#: One stable ``sys.modules`` key for the SDK glue, shared with ``_runner.host_adapter``.
+_SDK_MODULE_KEY = "hermes_swarm_sdk_compat"
+_SDK_TARGET = Path(__file__).resolve().parent.parent / "_host" / "sdk_compat.py"
+
+
+def _sdk_module() -> Any:
+    """``_host/sdk_compat`` for this process (package import first, then one path load)."""
+    cached = sys.modules.get(_SDK_MODULE_KEY)
+    if cached is not None:
+        return cached
+    pkg = str(__package__ or "")
+    if pkg.endswith(".dashboard"):
+        pkg = pkg[: -len(".dashboard")]
+    if pkg:
+        try:
+            mod = importlib.import_module(f"{pkg}._host.sdk_compat")
+            sys.modules[_SDK_MODULE_KEY] = mod
+            return mod
+        except Exception:
+            pass
+    for name in ("_host.sdk_compat", "packages.plugin._host.sdk_compat"):
+        mod = sys.modules.get(name)
+        if mod is not None:
+            sys.modules[_SDK_MODULE_KEY] = mod
+            return mod
+    if not _SDK_TARGET.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(_SDK_MODULE_KEY, _SDK_TARGET)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[_SDK_MODULE_KEY] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(_SDK_MODULE_KEY, None)
+            return None
+        return mod
+    except Exception:
+        return None
+
+
+def _state_db_path() -> Path:
+    """``<hermes home>/state.db`` from the SDK seam, with ``auth``'s resolver as fallback.
+
+    The SDK answer wins (it honours the host's context-local profile), but when that path holds no
+    store *and* the pre-28 resolver names one that does, the store this plugin read before wave 28
+    stays the one it reads now.
+    """
+    legacy = _auth._state_db()
+    sdk = _sdk_module()
+    fn = getattr(sdk, "state_db_path", None) if sdk is not None else None
+    if callable(fn):
+        try:
+            path = fn()
+            if path is not None:
+                candidate = Path(path)
+                if candidate.is_file() or not legacy.is_file():
+                    return candidate
+        except Exception:
+            pass
+    return legacy
+
+
+def _open_state() -> sqlite3.Connection:
+    """A read-only handle on the host ``state.db`` through the SDK seam.
+
+    ``file_safety`` is consulted first: a path the host refuses to read is not opened at all, so
+    the route answers "unavailable" instead of probing a blocked file.
+    """
+    path = _state_db_path()
+    sdk = _sdk_module()
+    if sdk is not None:
+        blocked = getattr(sdk, "get_read_block_error", None)
+        if callable(blocked):
+            try:
+                if blocked(path):
+                    raise sqlite3.OperationalError(f"state store read blocked: {path.name}")
+            except sqlite3.Error:
+                raise
+            except Exception:
+                pass
+        opener = getattr(sdk, "open_readonly_connection", None)
+        if callable(opener):
+            conn = opener(path, timeout=5.0)
+            if conn is not None:
+                conn.row_factory = sqlite3.Row
+                return conn
+    # No SDK glue on this host: the pre-28 handle (still read-only, still bounded).
+    return _auth._open_ro(path)
+
+
+def _state_reader(state: Any) -> Any:
+    """A ``StateReader`` over the caller's handle (``None`` when it is not a store)."""
+    if state is None:
+        return None
+    sdk = _sdk_module()
+    fn = getattr(sdk, "reader_for", None) if sdk is not None else None
+    if not callable(fn):
+        return None
+    try:
+        return fn(state)
+    except Exception:
+        return None
+
+
+def _redact(text: Any) -> str:
+    """Host redactor when a plugin context is reachable, then this build's home/secret scrub.
+
+    The seam's ``redact_text`` returns the caller's text unchanged without a granted host
+    redactor (never a half-scrubbed shape), so the local scrub is what actually protects the
+    payload today and stays the floor when a future wave passes ``ctx`` in.
+    """
+    sdk = _sdk_module()
+    fn = getattr(sdk, "redact_text", None) if sdk is not None else None
+    host = ""
+    if callable(fn):
+        try:
+            host = str(fn(text))
+        except Exception:
+            host = ""
+    return _auth._redact_error_text(host or text)
 
 
 def _archive_viewer_or_error(
@@ -405,7 +540,7 @@ def telemetry(
 
     ref = (swarm or "").strip()
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
-    state_path = _auth._state_db()
+    state_path = _state_db_path()
     if bus_path is None or not bus_path.exists():
         return _auth._error_payload("no_room", "telemetry unavailable: bus store not found")
 
@@ -415,9 +550,9 @@ def telemetry(
         try:
             bus = _auth._open_ro(bus_path)
             if state_path.exists():
-                state_conn = _auth._open_state()
+                state_conn = _open_state()
         except sqlite3.Error as exc:
-            return _auth._error_payload("unavailable", f"telemetry unavailable: {_auth._redact_error_text(exc)}")
+            return _auth._error_payload("unavailable", f"telemetry unavailable: {_redact(exc)}")
 
         board = _auth._board_state()
         root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
@@ -483,7 +618,7 @@ def state(
     try:
         conn = _auth._open_ro(bus_path)
     except Exception as exc:
-        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"bus unavailable: {_redact(exc)}")
     try:
         root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:
@@ -511,7 +646,7 @@ def state(
         )
         return payload
     except Exception as exc:
-        return _auth._error_payload("internal", f"state read failed: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("internal", f"state read failed: {_redact(exc)}")
     finally:
         _auth._close_quietly(conn)
 
@@ -549,7 +684,7 @@ def brief(
     try:
         conn = _auth._open_ro(bus_path)
     except Exception as exc:
-        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"bus unavailable: {_redact(exc)}")
     state_conn = None
     try:
         root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
@@ -595,9 +730,9 @@ def brief(
             except Exception:
                 morning_digest = ""
 
-        if _auth._state_db().exists():
+        if _state_db_path().is_file():
             try:
-                state_conn = _auth._open_state()
+                state_conn = _open_state()
             except Exception:
                 state_conn = None
         tele = _telemetry_for_conn(
@@ -623,7 +758,7 @@ def brief(
         }
     except Exception as exc:
         return _auth._error_payload(
-            "internal", f"brief read failed: {_auth._redact_error_text(exc)}", response=response
+            "internal", f"brief read failed: {_redact(exc)}", response=response
         )
     finally:
         _auth._close_quietly(state_conn, conn)
@@ -675,7 +810,7 @@ def audit_verify_endpoint(
             "anomalies": [],
         }
     except Exception as exc:
-        return _auth._error_payload("internal", f"audit verify failed: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("internal", f"audit verify failed: {_redact(exc)}")
     finally:
         _auth._close_quietly(conn)
 
@@ -776,7 +911,7 @@ def replay_endpoint(
         }
     except Exception as exc:
         return _auth._error_payload(
-            "internal", f"replay failed: {_auth._redact_error_text(exc)}", response=response
+            "internal", f"replay failed: {_redact(exc)}", response=response
         )
     finally:
         _auth._close_quietly(conn)
@@ -837,8 +972,8 @@ def flamegraph_endpoint(
 
         state_conn = None
         try:
-            if _auth._state_db().exists():
-                state_conn = _auth._open_state()
+            if _state_db_path().is_file():
+                state_conn = _open_state()
         except Exception:
             state_conn = None
         try:
@@ -1063,7 +1198,7 @@ def flamegraph_endpoint(
             "retry_spans": retry_spans,
         }
     except Exception as exc:
-        return _auth._error_payload("internal", f"flamegraph failed: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("internal", f"flamegraph failed: {_redact(exc)}")
     finally:
         _auth._close_quietly(conn)
 
@@ -1300,29 +1435,32 @@ def _transcript_for_conn(
         except Exception:
             goal = ""
 
+    # The host store is read through the SDK seam from here on: no SQL in this module.
+    reader = _state_reader(state)
+
     model = ""
-    if state is not None:
-        model_row = state.execute("SELECT model FROM sessions WHERE id=?", (state_session_id,)).fetchone()
-        if model_row is None and state_session_id != member_id:
-            model_row = state.execute("SELECT model FROM sessions WHERE id=?", (member_id,)).fetchone()
-        model = str(model_row[0] or "") if model_row else ""
+    if reader is not None:
+        models = reader.session_models((state_session_id, member_id)) or {}
+        model = str(models.get(state_session_id) or models.get(member_id) or "")
 
     after_id = max(0, int(after or 0))
     before_id = max(0, int(before or 0))
     lim = max(1, min(int(limit or 100), 500))
     budget = max(2000, min(int(max_bytes or 512_000), 2_000_000))
 
-    msg_cols = _state_table_columns(state, "messages") if state is not None else set()
-    select_exprs = [col if col in msg_cols else f"NULL AS {col}" for col in _TRANSCRIPT_FIELDS]
-    role_filter = "" if include_tools else " AND (role IS NULL OR role!='tool')"
-    total_count = 0
-    if state is not None:
-        total_count = int(
-            state.execute(
-                f"SELECT COUNT(*) FROM messages WHERE session_id=?{role_filter}",
-                (state_session_id,),
-            ).fetchone()[0]
+    page: dict[str, Any] = {}
+    if reader is not None:
+        page = (
+            reader.transcript_page(
+                state_session_id,
+                limit=lim,
+                after_id=after_id,
+                before_id=before_id,
+                include_tools=include_tools,
+            )
+            or {}
         )
+    total_count = int(page.get("total_count") or 0)
     if total_count == 0:
         # Wave 2.2: the host store pruned this lane's rows (compaction, "Delete chat", retention).
         # Answer from the close capsule instead of claiming the member never spoke.
@@ -1353,45 +1491,14 @@ def _transcript_for_conn(
             return cap
     if state is None:
         # No host store at all: the capsule (when the member has one) already answered above.
-        ordered_rows: list[Any] = []
-    elif after_id > 0 and before_id <= 0:
-        ordered_rows = list(
-            state.execute(
-                f"SELECT {', '.join(select_exprs)} FROM messages "
-                f"WHERE session_id=? AND id>?{role_filter} ORDER BY id ASC LIMIT ?",
-                (state_session_id, after_id, lim),
-            )
-        )
-    elif before_id > 0:
-        where_extra = " AND id>? AND id<?" if after_id > 0 else " AND id<?"
-        q_params: tuple[Any, ...] = (
-            (state_session_id, after_id, before_id, lim + 1)
-            if after_id > 0
-            else (state_session_id, before_id, lim + 1)
-        )
-        raw_rows = list(
-            state.execute(
-                f"SELECT {', '.join(select_exprs)} FROM messages "
-                f"WHERE session_id=?{where_extra}{role_filter} ORDER BY id DESC LIMIT ?",
-                q_params,
-            )
-        )
-        ordered_rows = list(reversed(raw_rows[:lim]))
+        ordered_rows: list[dict[str, Any]] = []
     else:
-        raw_rows = list(
-            state.execute(
-                f"SELECT {', '.join(select_exprs)} FROM messages "
-                f"WHERE session_id=?{role_filter} ORDER BY id DESC LIMIT ?",
-                (state_session_id, lim + 1),
-            )
-        )
-        ordered_rows = list(reversed(raw_rows[:lim]))
+        ordered_rows = [dict(r) for r in (page.get("rows") or []) if isinstance(r, dict)]
 
     items: list[dict[str, Any]] = []
     spent = 0
     truncated_by = ""
-    for raw_r in ordered_rows:
-        md = dict(zip(_TRANSCRIPT_FIELDS, raw_r))
+    for md in ordered_rows:
         role = str(md.get("role") or "")
         if role == "tool" and not include_tools:
             continue
@@ -1459,25 +1566,14 @@ def _transcript_for_conn(
         if truncated_by:
             break
 
-    head = int(
-        state.execute(
-            "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (state_session_id,)
-        ).fetchone()[0]
-    ) if state is not None else 0
+    head = int(page.get("head") or 0)
     live_stream = _auth._live_stream_for_member(
         board,
         tuple(dict.fromkeys(s for s in (state_session_id, member_id, canon_session_id) if s)),
         life=life,
     )
     oldest_id = int(items[0]["id"]) if items else 0
-    has_more_older = bool(
-        state is not None
-        and items
-        and state.execute(
-            f"SELECT 1 FROM messages WHERE session_id=? AND id<?{role_filter} LIMIT 1",
-            (state_session_id, oldest_id),
-        ).fetchone()
-    )
+    has_more_older = bool(items) and bool(page.get("has_more_older"))
     return {
         "ok": True,
         "swarm_id": root_id,
@@ -1547,7 +1643,7 @@ def transcript(
         return limited
 
     bus_path, _, _ = _auth._resolve_viewer_db(aliases)
-    state_path = _auth._state_db()
+    state_path = _state_db_path()
     if bus_path is None or not bus_path.exists():
         return _auth._error_payload("no_room", "transcript unavailable: bus store not found")
     # v9: a missing host store is no longer fatal — the close capsule still holds the lane's tail.
@@ -1560,9 +1656,9 @@ def transcript(
 
     try:
         bus = _auth._open_ro(bus_path)
-        state_conn = _auth._open_state() if state_available else None
+        state_conn = _open_state() if state_available else None
     except sqlite3.Error as exc:
-        return _auth._error_payload("unavailable", f"transcript unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"transcript unavailable: {_redact(exc)}")
 
     try:
         board = _auth._board_state()
@@ -1594,7 +1690,7 @@ def transcript(
                 response.status_code = _auth._ERROR_STATUS.get(code, 200)
         return out
     except sqlite3.Error as exc:
-        return _auth._error_payload("unavailable", f"transcript unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"transcript unavailable: {_redact(exc)}")
     finally:
         _auth._close_quietly(bus, state_conn)
 
@@ -1678,7 +1774,7 @@ def swarms(
         )
     except Exception as exc:
         return _auth._error_payload(
-            "internal", f"history read failed: {_auth._redact_error_text(exc)}", response=response
+            "internal", f"history read failed: {_redact(exc)}", response=response
         )
     finally:
         _auth._close_quietly(identity_conn)
@@ -1768,7 +1864,7 @@ def swarms_detail(
         )
     except Exception as exc:
         return _auth._error_payload(
-            "internal", f"archive inspect failed: {_auth._redact_error_text(exc)}", response=response
+            "internal", f"archive inspect failed: {_redact(exc)}", response=response
         )
     finally:
         _auth._close_quietly(identity_conn)

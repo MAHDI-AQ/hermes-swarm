@@ -240,7 +240,7 @@ def _allowed_attachment_roots(
 
     eff_ws_candidates: list[str] = []
     if not scoped_ws_roots:
-        fallbacks = (ctx_cwd, os.getcwd()) if allow_cwd_fallback else (ctx_cwd,)
+        fallbacks = (ctx_cwd, _t.resolve_agent_cwd()) if allow_cwd_fallback else (ctx_cwd,)
         for fb in fallbacks:
             if fb and _is_valid_ws_str(fb):
                 eff_ws_candidates.append(fb)

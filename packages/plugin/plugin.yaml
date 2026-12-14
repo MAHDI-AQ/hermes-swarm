@@ -1,10 +1,31 @@
 name: hermes-swarm
 version: "27.0.0"
+# Manifest v2 (Wave 28.1A). ``manifest_version`` versions this file's format; ``api_version`` is
+# the runtime plugin-API generation the code targets. Both are additive: a v1 host ignores them.
+manifest_version: 2
+api_version: 1
 description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (time-travel replay & counterfactual fork, flamegraph, pod steering, Artifact Studio, Contract-Net affinity, and opt-in playbooks) across 9 static hive_* tools."
 author: Hermes Swarm Contributors
 license: MIT
+homepage: https://github.com/MAHDI-AQ/hermes-swarm
 kind: standalone
 requires_hermes: ">=0.21.4"
+# Optional capabilities (manifest v2): declared so the host can show a consent screen and so a
+# granted build may use them. Every call site degrades cleanly when ungranted — no capability is
+# required for the 9 hive_* tools, the 20 hooks or the 6 commands.
+capabilities:
+  - llm.side_question
+  - llm.session_fork
+  - gateway.platform_actions
+# Host config this plugin reads (dotted paths, two or more segments). Advisory: it only tells the
+# host which config keys this plugin understands.
+config_keys:
+  - delegation.backends
+# Advisory load order only. Neither companion is required: a missing one warns once at load and
+# never fails, and each is probed at runtime (ctx.has_plugin / ctx.has_capability) before use.
+requires_plugins:
+  - id: quota
+  - id: advanced-delegation
 provides_tools:
   - hive_scope
   - hive_spawn
@@ -32,6 +53,8 @@ provides_hooks:
   - agent_loop_stopped
   - on_interim_message
   - on_session_reset
+  - on_session_delete
+  - on_session_finalize
   - pre_approval_request
   - post_approval_response
 provides_commands:
@@ -45,7 +68,7 @@ provides_skills:
   - swarm
   - swarm-cooperation
 requires_env: []
-tags: [multi-agent, subagents, delegation, swarm, cooperation]
+tags: [orchestration, multi-agent, swarm, verification, workflows]
 config_schema:
   activation_mode:
     type: string

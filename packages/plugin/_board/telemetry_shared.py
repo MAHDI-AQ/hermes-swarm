@@ -1,10 +1,19 @@
-"""Unified room telemetry, live activity/stream snapshots, state.db LRU, and cross-process sidecar."""
+"""Unified room telemetry, live activity/stream snapshots, state.db LRU, and cross-process sidecar.
+
+Wave 28.1A: every host session-store read goes through ``_host/sdk_compat``
+(``StateReader``), so this module carries no ``state.db`` SQL, no hand-built ``mode=ro`` URI
+and no ``sqlite3.connect`` of its own. A host that ships ``open_persistence_reader`` is read
+through the public repositories; one that predates it (or a pruned/test-shaped store) falls
+back to the bounded read-only legacy read inside ``sdk_compat`` — one capability degrades,
+this module never changes.
+"""
 
 from __future__ import annotations
 
 from collections import OrderedDict
-import os
-import sqlite3
+import importlib
+import importlib.util
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +25,91 @@ from .room_auth import (
     _state_db_path,
     _table_columns,
 )
+
+#: One stable ``sys.modules`` key for the SDK glue, shared with ``_runner.host_adapter``.
+_SDK_MODULE_KEY = "hermes_swarm_sdk_compat"
+_SDK_TARGET = Path(__file__).resolve().parent.parent / "_host" / "sdk_compat.py"
+
+
+def _sdk_module() -> Any:
+    """``_host/sdk_compat`` for this process (package import first, then one path load)."""
+    cached = sys.modules.get(_SDK_MODULE_KEY)
+    if cached is not None:
+        return cached
+    pkg = str(__package__ or "")
+    if pkg.endswith("._board"):
+        pkg = pkg[: -len("._board")]
+    if pkg:
+        try:
+            mod = importlib.import_module(f"{pkg}._host.sdk_compat")
+            sys.modules[_SDK_MODULE_KEY] = mod
+            return mod
+        except Exception:
+            pass
+    for name in ("_host.sdk_compat", "packages.plugin._host.sdk_compat"):
+        mod = sys.modules.get(name)
+        if mod is not None:
+            sys.modules[_SDK_MODULE_KEY] = mod
+            return mod
+    if not _SDK_TARGET.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(_SDK_MODULE_KEY, _SDK_TARGET)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[_SDK_MODULE_KEY] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(_SDK_MODULE_KEY, None)
+            return None
+        return mod
+    except Exception:
+        return None
+
+
+def _state_store_path() -> Path:
+    """``<hermes home>/state.db`` from the SDK seam, with the board's own resolver as fallback.
+
+    The SDK answer wins (it honours the host's context-local profile), but when that path holds no
+    store *and* the pre-28 resolver names one that does, the store this plugin read before wave 28
+    is still the store it reads now — a host profile override must not hide it.
+    """
+    legacy = _state_db_path()
+    sdk = _sdk_module()
+    fn = getattr(sdk, "state_db_path", None) if sdk is not None else None
+    if callable(fn):
+        try:
+            path = fn()
+            if path is not None:
+                candidate = Path(path)
+                if candidate.is_file() or not legacy.is_file():
+                    return candidate
+        except Exception:
+            pass
+    return legacy
+
+
+def _state_reader(state_conn: Any | None) -> tuple[Any, bool]:
+    """``(reader, owned)`` over a caller's handle or a read-only handle on ``state.db``.
+
+    ``(None, False)`` when the glue cannot load or the host store does not exist: this module
+    then answers exactly like a missing ``state.db`` always did (empty, never raising).
+    """
+    sdk = _sdk_module()
+    if sdk is None:
+        return None, False
+    try:
+        if state_conn is not None:
+            return sdk.reader_for(state_conn), False
+        path = _state_store_path()
+        if not path.is_file():
+            return None, False
+        return sdk.state_reader(path), True
+    except Exception:
+        return None, False
+
 
 def get_live_rev() -> int:
     """Return the monotonic live activity/telemetry/event-hub revision if loaded."""
@@ -227,8 +321,9 @@ def collect_room_telemetry(
     extra_live_payloads: list[dict[str, Any]] | None = None,
     tip_to_canonical: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Canonical room telemetry rollup: ``state.db`` filtered by ``WHERE session_id IN (...)``
-    (both ``child_session`` and ``tip_session_id``) merged with ``LIVE_TELEMETRY`` and optional sidecar."""
+    """Canonical room telemetry rollup: host session usage for this room's sessions (``child_session``
+    and ``tip_session_id``, read through ``_host/sdk_compat.StateReader``) merged with ``LIVE_TELEMETRY``
+    and an optional cross-process sidecar."""
     rid = str(root_id or "").strip()
     sids_list = [str(s) for s in (scope_ids or ()) if s]
     if not sids_list and bus_conn is not None and rid:
@@ -300,109 +395,53 @@ def collect_room_telemetry(
             if tip_k not in lst:
                 lst.append(tip_k)
 
-    # 1. Read state.db strictly filtered with WHERE session_id IN (...)
+    # 1. Read the host session store strictly filtered to this room's sessions
     db_by_raw: dict[str, dict[str, Any]] = {}
     s_list = sorted(s for s in all_sessions if s)
-    owned_sconn = False
-    sconn = state_conn
-    if s_list and sconn is None:
-        state_path = _state_db_path()
-        if state_path.exists():
-            try:
-                sconn = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
-                sconn.execute("PRAGMA busy_timeout=5000")
-                owned_sconn = True
-            except Exception:
-                sconn = None
-
-    if s_list and sconn is not None:
-        marks = ",".join("?" * len(s_list))
+    reader, owned_reader = _state_reader(state_conn) if s_list else (None, False)
+    if s_list and reader is not None:
         try:
-            smu_cols = _table_columns(sconn, "session_model_usage")
-            if smu_cols and "session_id" in smu_cols:
-                mod_sel = "model" if "model" in smu_cols else "''"
-                inp_sel = "COALESCE(SUM(input_tokens),0)" if "input_tokens" in smu_cols else "0"
-                cr_sel = "COALESCE(SUM(cache_read_tokens),0)" if "cache_read_tokens" in smu_cols else "0"
-                cw_sel = "COALESCE(SUM(cache_write_tokens),0)" if "cache_write_tokens" in smu_cols else "0"
-                out_sel = "COALESCE(SUM(output_tokens),0)" if "output_tokens" in smu_cols else "0"
-                reas_sel = "COALESCE(SUM(reasoning_tokens),0)" if "reasoning_tokens" in smu_cols else "0"
-                calls_sel = "COALESCE(SUM(api_call_count),0)" if "api_call_count" in smu_cols else "0"
-                cost_sel = "COALESCE(SUM(estimated_cost_usd),0.0)" if "estimated_cost_usd" in smu_cols else "0.0"
-                first_sel = "MIN(first_seen)" if "first_seen" in smu_cols else "NULL"
-                last_sel = "MAX(last_seen)" if "last_seen" in smu_cols else "NULL"
-                grp = "GROUP BY session_id, model" if "model" in smu_cols else "GROUP BY session_id"
-                try:
-                    for sid, model, pure, cached, cwrite, out_t, reasoning, calls, cost_v, first_v, last_v in sconn.execute(
-                        f"SELECT session_id, {mod_sel}, {inp_sel}, {cr_sel}, {cw_sel}, {out_sel}, "
-                        f"{reas_sel}, {calls_sel}, {cost_sel}, {first_sel}, {last_sel} "
-                        f"FROM session_model_usage WHERE session_id IN ({marks}) {grp}",
-                        s_list,
-                    ):
-                        entry = db_by_raw.setdefault(str(sid), _new_tele_entry(str(sid)))
-                        if model and str(model) not in entry["models"]:
-                            entry["models"].append(str(model))
-                        entry["pure"] += int(pure or 0)
-                        entry["cached"] += int(cached or 0)
-                        entry["cacheWrite"] += int(cwrite or 0)
-                        entry["out"] += int(out_t or 0)
-                        entry["reasoning"] += int(reasoning or 0)
-                        entry["calls"] += int(calls or 0)
-                        entry["cost"] += float(cost_v or 0.0)
-                        if first_v is not None:
-                            entry["first"] = min(x for x in (entry["first"], first_v) if x is not None)
-                        if last_v is not None:
-                            entry["last"] = max(x for x in (entry["last"], last_v) if x is not None)
-                except Exception:
-                    pass
-
-            sess_cols_st = _table_columns(sconn, "sessions")
-            if "id" in sess_cols_st:
-                select_cols = ["id"]
-                for col in (
-                    "model",
-                    "tool_call_count",
-                    "estimated_cost_usd",
-                    "input_tokens",
-                    "cache_read_tokens",
-                    "cache_write_tokens",
-                    "output_tokens",
-                    "reasoning_tokens",
+            for sid, per_model in (reader.usage_by_session_model(s_list) or {}).items():
+                entry = db_by_raw.setdefault(str(sid), _new_tele_entry(str(sid)))
+                for row in per_model or ():
+                    model = str(row.get("model") or "")
+                    if model and model not in entry["models"]:
+                        entry["models"].append(model)
+                    entry["pure"] += int(row.get("input_tokens") or 0)
+                    entry["cached"] += int(row.get("cache_read_tokens") or 0)
+                    entry["cacheWrite"] += int(row.get("cache_write_tokens") or 0)
+                    entry["out"] += int(row.get("output_tokens") or 0)
+                    entry["reasoning"] += int(row.get("reasoning_tokens") or 0)
+                    entry["calls"] += int(row.get("api_call_count") or 0)
+                    entry["cost"] += float(row.get("estimated_cost_usd") or 0.0)
+                    if row.get("first_seen") is not None:
+                        entry["first"] = min(x for x in (entry["first"], row["first_seen"]) if x is not None)
+                    if row.get("last_seen") is not None:
+                        entry["last"] = max(x for x in (entry["last"], row["last_seen"]) if x is not None)
+            for sid, row in (reader.session_rows(s_list) or {}).items():
+                entry = db_by_raw.setdefault(str(sid), _new_tele_entry(str(sid)))
+                s_model = str(row.get("model") or "").strip()
+                if s_model and s_model not in entry["models"]:
+                    entry["models"].append(s_model)
+                if "tool_call_count" in row:
+                    entry["tool_calls"] = max(int(entry.get("tool_calls") or 0), int(row.get("tool_call_count") or 0))
+                if "estimated_cost_usd" in row:
+                    entry["cost"] = max(float(entry.get("cost") or 0.0), float(row.get("estimated_cost_usd") or 0.0))
+                for k_dst, k_col in (
+                    ("pure", "input_tokens"),
+                    ("cached", "cache_read_tokens"),
+                    ("cacheWrite", "cache_write_tokens"),
+                    ("out", "output_tokens"),
+                    ("reasoning", "reasoning_tokens"),
                 ):
-                    if col in sess_cols_st:
-                        select_cols.append(col)
-                if len(select_cols) > 1:
-                    try:
-                        for srow in sconn.execute(
-                            f"SELECT {', '.join(select_cols)} FROM sessions WHERE id IN ({marks})",
-                            s_list,
-                        ):
-                            sd = dict(zip(select_cols, srow))
-                            sid_k = str(sd["id"])
-                            entry = db_by_raw.setdefault(sid_k, _new_tele_entry(sid_k))
-                            s_model = str(sd.get("model") or "").strip()
-                            if s_model and s_model not in entry["models"]:
-                                entry["models"].append(s_model)
-                            if "tool_call_count" in sd:
-                                entry["tool_calls"] = max(int(entry.get("tool_calls") or 0), int(sd.get("tool_call_count") or 0))
-                            if "estimated_cost_usd" in sd:
-                                entry["cost"] = max(float(entry.get("cost") or 0.0), float(sd.get("estimated_cost_usd") or 0.0))
-                            for k_dst, k_col in (
-                                ("pure", "input_tokens"),
-                                ("cached", "cache_read_tokens"),
-                                ("cacheWrite", "cache_write_tokens"),
-                                ("out", "output_tokens"),
-                                ("reasoning", "reasoning_tokens"),
-                            ):
-                                if k_col in sd:
-                                    entry[k_dst] = max(int(entry.get(k_dst) or 0), int(sd.get(k_col) or 0))
-                    except Exception:
-                        pass
+                    if k_col in row:
+                        entry[k_dst] = max(int(entry.get(k_dst) or 0), int(row.get(k_col) or 0))
             for entry in db_by_raw.values():
                 _finalize_tele_entry(entry)
         finally:
-            if owned_sconn:
+            if owned_reader:
                 try:
-                    sconn.close()
+                    reader.close()
                 except Exception:
                     pass
 
@@ -566,8 +605,27 @@ def _build_cache_efficiency_summary(
 
 
 _STATE_MODEL_LRU_MAX = 512
+#: A cached model answer goes stale on ``deadline_clock``: the host can prune or re-model a
+#: session, so the entry is re-read after this many suspend-aware seconds (never wall-clock).
+_STATE_MODEL_TTL_S = 1800.0
 _STATE_MODEL_LRU_LOCK = threading.RLock()
-_STATE_MODEL_LRU: OrderedDict[tuple[str, str], str] = OrderedDict()
+_STATE_MODEL_LRU: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+
+
+def _deadline_now() -> float:
+    """``hermes_time.deadline_clock`` through the seam (``time.monotonic`` as the fallback).
+
+    Never persisted and never compared with ``time.time()``: this clock only measures how long
+    this process has been running, including time the machine spent asleep.
+    """
+    sdk = _sdk_module()
+    fn = getattr(sdk, "deadline_clock", None) if sdk is not None else None
+    if callable(fn):
+        try:
+            return float(fn())
+        except Exception:
+            pass
+    return time.monotonic()
 
 
 def _session_models_and_activity_from_state_db(
@@ -581,64 +639,64 @@ def _session_models_and_activity_from_state_db(
     all_s = model_sessions | activity_sessions
     if not all_s:
         return models_out, ts_out
-    state_path = _state_db_path()
-    if not state_path.exists():
+    state_path = _state_store_path()
+    if not state_path.is_file():
         return models_out, ts_out
     sp_key = str(state_path)
+    now_clock = _deadline_now()
     missing_model_sessions: list[str] = []
     if model_sessions:
         with _STATE_MODEL_LRU_LOCK:
             for sid in sorted(s for s in model_sessions if s):
-                cached = _STATE_MODEL_LRU.get((sp_key, sid))
-                if cached:
-                    _STATE_MODEL_LRU.move_to_end((sp_key, sid))
-                    models_out[sid] = cached
-                else:
-                    missing_model_sessions.append(sid)
+                key = (sp_key, sid)
+                hit = _STATE_MODEL_LRU.get(key)
+                if hit is not None:
+                    stamp, cached_model = hit
+                    age = now_clock - float(stamp)
+                    # A stamp "from the future" means the clock source changed (monotonic vs the
+                    # host's deadline clock): treat it as fresh instead of thrashing the store.
+                    if age < 0.0 or age <= _STATE_MODEL_TTL_S:
+                        _STATE_MODEL_LRU.move_to_end(key)
+                        models_out[sid] = str(cached_model)
+                        continue
+                    _STATE_MODEL_LRU.pop(key, None)  # stale: re-read from the store below
+                missing_model_sessions.append(sid)
     need_activity = bool(activity_sessions and bin_end_ts > bin_start_ts)
     if not missing_model_sessions and not need_activity:
         return models_out, ts_out
+    reader, owned_reader = _state_reader(None)
+    if reader is None:
+        return models_out, ts_out
     try:
-        sconn = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
-        sconn.execute("PRAGMA busy_timeout=5000")
-        try:
-            if missing_model_sessions:
-                marks = ",".join("?" * len(missing_model_sessions))
-                fetched_models: list[tuple[str, str]] = []
-                for sid, model in sconn.execute(
-                    f"SELECT id, model FROM sessions WHERE id IN ({marks})",
-                    missing_model_sessions,
-                ):
-                    if model:
-                        m_str = str(model)
-                        s_str = str(sid)
-                        models_out[s_str] = m_str
-                        fetched_models.append((s_str, m_str))
-                if fetched_models:
-                    with _STATE_MODEL_LRU_LOCK:
-                        for s_str, m_str in fetched_models:
-                            k = (sp_key, s_str)
-                            _STATE_MODEL_LRU[k] = m_str
-                            _STATE_MODEL_LRU.move_to_end(k)
-                            while len(_STATE_MODEL_LRU) > _STATE_MODEL_LRU_MAX:
-                                _STATE_MODEL_LRU.popitem(last=False)
-            if need_activity:
-                a_list = sorted(s for s in activity_sessions if s)
-                if a_list:
-                    marks = ",".join("?" * len(a_list))
-                    for sid, ts_val in sconn.execute(
-                        f"SELECT session_id, timestamp FROM messages "
-                        f"WHERE session_id IN ({marks}) AND timestamp>=? AND timestamp<=?",
-                        (*a_list, float(bin_start_ts), float(bin_end_ts)),
-                    ):
+        if missing_model_sessions:
+            fetched_models: list[tuple[str, str]] = []
+            for sid, model in (reader.session_models(missing_model_sessions) or {}).items():
+                if model:
+                    m_str = str(model)
+                    s_str = str(sid)
+                    models_out[s_str] = m_str
+                    fetched_models.append((s_str, m_str))
+            if fetched_models:
+                with _STATE_MODEL_LRU_LOCK:
+                    for s_str, m_str in fetched_models:
+                        k = (sp_key, s_str)
+                        _STATE_MODEL_LRU[k] = (now_clock, m_str)
+                        _STATE_MODEL_LRU.move_to_end(k)
+                        while len(_STATE_MODEL_LRU) > _STATE_MODEL_LRU_MAX:
+                            _STATE_MODEL_LRU.popitem(last=False)
+        if need_activity:
+            a_list = sorted(s for s in activity_sessions if s)
+            if a_list:
+                for sid, stamps in (reader.message_timestamps(a_list, bin_start_ts, bin_end_ts) or {}).items():
+                    for ts_val in stamps or ():
                         if ts_val is not None:
                             ts_out.setdefault(str(sid), []).append(float(ts_val))
-        except sqlite3.OperationalError:
-            pass
-        finally:
-            sconn.close()
-    except Exception:
-        pass
+    finally:
+        if owned_reader:
+            try:
+                reader.close()
+            except Exception:
+                pass
     return models_out, ts_out
 
 

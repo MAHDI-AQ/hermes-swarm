@@ -271,8 +271,18 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
             "hermes-swarm: cannot start a swarm from this command in this chat.\n"
             "  Send the goal as a normal chat message instead."
         )
-    inject = getattr(ctx, "inject_message", None)
-    if inject is None:
+    # v28 Wave 28.1B: delivery goes through the isolation-aware seam. ``in_process`` uses
+    # ``ctx.inject_message`` (a scheduled turn); ``plugins.isolation: host`` only offers
+    # ``ctx.emit_to_session``, and a command that assumed the former simply failed there.
+    has_delivery = callable(getattr(ctx, "inject_message", None)) or callable(
+        getattr(ctx, "emit_to_session", None)
+    )
+
+    def _deliver(content: str) -> bool:
+        res = _rs._deliver_to_session(ctx, route_key, content)
+        return bool(res.get("ok"))
+
+    if not has_delivery:
         return (
             "hermes-swarm: this host cannot start a swarm from a command.\n"
             "  Send the goal as a normal chat message instead."
@@ -315,16 +325,16 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
                 f"({reason}).\n  /swarm status shows the board."
             )
         try:
-            if bool(inject(content, session_key=route_key)):
+            if _deliver(content):
                 return head
         except Exception as exc:  # noqa: BLE001
-            _rs.logger.warning("hermes-swarm launch inject failed: %s", exc)
+            _rs.logger.warning("hermes-swarm launch delivery failed: %s", exc)
 
     content = _SWARM_LAUNCH_TEXT.format(target=target)
     try:
-        accepted = bool(inject(content, session_key=route_key))
+        accepted = _deliver(content)
     except Exception as exc:
-        _rs.logger.warning("hermes-swarm launch inject failed: %s", exc)
+        _rs.logger.warning("hermes-swarm launch delivery failed: %s", exc)
         accepted = False
     if accepted:
         return (
@@ -819,6 +829,29 @@ def _profile_line(info: Mapping[str, Any]) -> str:
     if seats:
         label += f" · {seats} seat{'s' if seats != 1 else ''}"
     return f"Profile    {label}"
+
+
+def _tools_module() -> Any:
+    """The ``tools`` facade module, resolved by name (never by attribute)."""
+    name = f"{__package__}.tools" if __package__ else "tools"
+    try:
+        return importlib.import_module(name)
+    except Exception:  # pragma: no cover - a host without the facade keeps the process cwd
+        return None
+
+
+def _agent_cwd() -> Path:
+    """The user session's working directory, not the gateway daemon's (v28 Wave 28.1B)."""
+    mod = _tools_module()
+    fn = getattr(mod, "resolve_agent_cwd", None) if mod is not None else None
+    if callable(fn):
+        try:
+            text = str(fn() or "").strip()
+            if text:
+                return Path(text)
+        except Exception:  # pragma: no cover - fall through to the process cwd
+            pass
+    return Path.cwd()
 
 
 def _watchdog_module() -> Any:
@@ -1614,7 +1647,7 @@ def _export_text(ctx: Any, session: str, rest: str) -> str:
             res = mod.export_snapshot(conn, scope_id)
             if not res.get("ok"):
                 return f"hermes-swarm: export failed ({res.get('error') or 'unknown error'})."
-            out_path = Path(target).expanduser() if target else Path.cwd() / f"{_rs._short_id(scope_id) or 'swarm'}-snapshot.json"
+            out_path = Path(target).expanduser() if target else _agent_cwd() / f"{_rs._short_id(scope_id) or 'swarm'}-snapshot.json"
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(res["snapshot"], ensure_ascii=False, indent=2), encoding="utf-8")
             counts = res.get("counts") or {}

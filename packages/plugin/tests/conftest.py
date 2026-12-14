@@ -275,14 +275,24 @@ def _plugin_module(suffix: str) -> tuple[str, Any]:
 
 
 # Modules whose module-level globals are process-wide runtime state: the runner's
-# lane registry and the ``subprocess.Popen`` capture patch installed by
-# ``_install_spawn_capture``. A test that spawns a lane (or a hook that does) could
-# leave both behind; the next test then attributes its own spawns to a dead lane,
-# or keeps a patched ``Popen`` after the module that owns it is forgotten.
+# lane registry, the lane env a lease binds for its session, and the Windows selection
+# caches. A test that opens a lane (or a hook that does) could leave all of it behind; the
+# next test then attributes its own processes to a dead lane or reads a stale PEB scan.
 _PLUGIN_GLOBAL_MODULES = (
     (
         "_runner.proc_tree",
-        ("_ACTIVE_LANES", "_LANE_PROCESSES", "_CAPTURE_ACTIVE", "_ORIG_POPEN_INIT", "@lane_binding"),
+        (
+            "_ACTIVE_LANES",
+            "_LANE_PROCESSES",
+            # v28 Wave 28.1B: the lane env a lease binds for its session, plus the two
+            # conversation maps that keep it alive across a compaction rotation.
+            "_LANE_ENV",
+            "_LANE_ENV_BY_CONVERSATION",
+            "_CONVERSATION_OF_SESSION",
+            "_WIN_LANE_PIDS",
+            "_WIN_SELECTION_CACHE",
+            "@lane_binding",
+        ),
     ),
 )
 

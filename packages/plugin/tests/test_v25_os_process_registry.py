@@ -1,16 +1,23 @@
-"""OS-05: lane process registration is wired into the real lane lifecycle.
+"""OS-05: lane process attribution through the host-injected lane env (v28 Wave 28.1B).
 
-Before this fix ``register_lane_process`` had no production caller, so a cancel/close/shutdown
+Before v25 ``register_lane_process`` had no production caller, so a cancel/close/shutdown
 killed nothing (every report said ``attempted=0``) and ``lane_cancel_status`` reported
-``safe_to_delete=True`` under a live child. These tests drive the production entry points:
+``safe_to_delete=True`` under a live child. v25 answered that with a process-wide
+``subprocess.Popen.__init__`` patch; v28 Wave 28.1B removed the patch (Catalog Rule 9) and
+attributes by the **environment** the host injects into every tool child of a session:
 
 * ``begin_lane_run`` / ``end_lane_run`` - the lease the persistent-runner child turn opens and
-  closes around a lane's whole turn (``_runner/child_turn.py``); while it is open every
-  ``subprocess.Popen`` the lane creates is registered against ``(scope, session)``.
+  closes around a lane's whole turn (``_runner/child_turn.py``); it also binds the lane's
+  ``SWARM_LANE_ID`` / workspace / port env for the session.
+* ``ctx.register_session_env`` -> ``lane_env_resolver`` - the ``< 0.1 ms`` resolver the host calls
+  for every ``terminal``/``execute_code`` child.
+* ``adopt_lane_processes`` / ``sweep_lane_processes`` - the marker scan that turns that env back
+  into registered pids a cancel can kill, including a ``cmd /c start`` detached child.
 * ``cancel_scope_runners(kill_tree=True)`` - the real cancel path, which must terminate the
-  registered tree and report what died.
-* the ``cmd /c start`` detached child - the launcher exits immediately, so the child is adopted
-  by parent-id after the fact and must still be killed.
+  lane's tree and report what died.
+
+A spawn that was **not** given the lane env is never attributed: attribution is evidence, not a
+guess about "the only lane that happens to be running".
 """
 
 from __future__ import annotations
@@ -163,11 +170,31 @@ def _write_script(path: Path, body: str) -> str:
     return str(path)
 
 
-def _spawn(script: str, *args: str) -> subprocess.Popen:
+def _lane_spawn_env(session_id: str) -> dict[str, str]:
+    """The environment the host hand-off produces for a lane session's tool child.
+
+    ``ctx.register_session_env(SWARM_LANE_ID, ...)`` makes the host resolve these names for the
+    session and merge them into the child env; the test does exactly that merge.
+    """
+    env = {str(k): str(v) for k, v in os.environ.items()}
+    env.update(loop_driver.session_lane_env(session_id) or {})
+    return env
+
+
+def _adopt(scope_id: str, session_id: str) -> list[int]:
+    """Collect the lane's processes by marker (the production `cancel` path does this first)."""
+    rep = loop_driver.adopt_lane_processes(scope_id, (session_id,))
+    if rep.get("error"):
+        print(f"[adopt] {scope_id}/{session_id}: {rep}")
+    return [int(p) for p in (loop_driver.lane_process_pids(scope_id).get((scope_id, session_id)) or [])]
+
+
+def _spawn(script: str, *args: str, env: dict[str, str] | None = None) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, script, *args],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
 
@@ -176,7 +203,7 @@ def _spawn(script: str, *args: str) -> subprocess.Popen:
 # Registration from the real lane-run lease
 # ---------------------------------------------------------------------------
 def test_lane_turn_registers_spawned_processes_and_cancel_kills_the_tree(rel_env):
-    """A lane turn's shell + its grandchild are registered, and cancel kills both."""
+    """A lane turn's shell + its grandchild are attributed, and cancel kills both."""
     conn = rel_env["conn"]
     tmp = rel_env["tmp"]
     sid = "sw-os05-tree"
@@ -200,15 +227,20 @@ def test_lane_turn_registers_spawned_processes_and_cancel_kills_the_tree(rel_env
         # This is what _runner/child_turn.py does around every persistent child turn.
         lease = loop_driver.begin_lane_run(sid, sess, run_token=11, label="persistent-lane")
         assert lease
-        assert loop_driver.spawn_capture_active() is True
+        # No process-wide patch: the host resolves the lane env per session instead.
+        assert loop_driver.spawn_capture_active() is False
+        assert loop_driver.popen_patch_installed() is False
+        lane_env = loop_driver.session_lane_env(sess)
+        assert lane_env.get("SWARM_LANE_ID") == f"{sid}:{sess}", lane_env
 
-        launcher_proc = _spawn(launcher)
+        launcher_proc = _spawn(launcher, env=_lane_spawn_env(sess))
         grandchild_pid = int(_wait_file(grandchild_pid_file))
 
-        # Registration happened at spawn time, without any tool calling register_lane_process.
-        registered = loop_driver.lane_process_pids(sid)
-        assert registered.get((sid, sess)), registered
-        assert launcher_proc.pid in registered[(sid, sess)], registered
+        # Attribution is collected from the inherited marker, without any tool registering.
+        assert _wait(lambda: launcher_proc.pid in _adopt(sid, sess)), "the lane's marked spawn was not attributed"
+        registered = _adopt(sid, sess)
+        assert registered, loop_driver.lane_process_pids(sid)
+        assert launcher_proc.pid in registered, registered
         assert loop_driver.pid_alive(grandchild_pid) is True
 
         # A wedged runner still blocks worktree deletion.
@@ -252,12 +284,13 @@ def test_safe_to_delete_flips_only_after_the_runner_unregisters(rel_env):
     try:
         lease = loop_driver.begin_lane_run(sid, sess, run_token=23)
         loop_driver.register_active_child(sid, sess, object(), run_token=23)
-        proc = _spawn(sleeper)
-        assert _wait(lambda: loop_driver.lane_processes_alive(sid)), "lane spawn was not registered"
+        proc = _spawn(sleeper, env=_lane_spawn_env(sess))
+        assert _wait(lambda: proc.pid in _adopt(sid, sess)), "the lane's marked spawn was not attributed"
+        assert loop_driver.lane_processes_alive(sid) is True
         assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
 
         loop_driver.cancel_scope_runners(sid, reason="scope_closed", drain_s=0.1, kill_tree=True, kill_grace_s=0.3)
-        assert _wait(lambda: proc.poll() is not None), "cancel must kill the registered process"
+        assert _wait(lambda: proc.poll() is not None), "cancel must kill the attributed process"
         assert loop_driver.lane_cancel_status(sid)["lane_pids"] == {}
         # The runner record is still there: deleting its worktree would race a live agent turn.
         assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
@@ -277,37 +310,41 @@ def test_lane_lease_closes_at_turn_end_and_leaves_no_capture(rel_env):
     tmp = rel_env["tmp"]
     sid = "sw-os05-lease"
     sess = "w_lease"
-    quick = _write_script(tmp / "quick.py", "import time; time.sleep(0.2)\n")
+    quick = _write_script(tmp / "quick.py", "import time; time.sleep(6)\n")
     proc = None
     try:
         lease = loop_driver.begin_lane_run(sid, sess, run_token=5)
         assert loop_driver.active_lane_runs().get(lease, {}).get("session_id") == sess
-        proc = _spawn(quick)
-        assert _wait(lambda: loop_driver.lane_processes_alive(sid)), "spawn must register inside the lease"
-        proc.wait(timeout=20)
+        proc = _spawn(quick, env=_lane_spawn_env(sess))
+        assert _wait(lambda: proc.pid in _adopt(sid, sess)), "the lane spawn must be attributed"
+        proc.wait(timeout=30)
 
         closed = loop_driver.end_lane_run(sid, sess, lease=lease)
         assert closed["closed"] is True and closed["pruned"] >= 1, closed
         assert loop_driver.active_lane_runs() == {}
         assert loop_driver.spawn_capture_active() is False
+        assert loop_driver.popen_patch_installed() is False
         assert loop_driver.lane_process_pids(sid) == {}
 
-        # Outside a lane lease nothing is registered (no global leak into the host).
+        # A spawn without the lane env is never attributed — no global leak into the host.
         stray = _spawn(quick)
-        stray.wait(timeout=20)
+        stray.wait(timeout=30)
         assert loop_driver.lane_process_pids(sid) == {}
+        assert _adopt(sid, sess) == [], "an unmarked process must stay unattributed"
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
 
 
 def test_protected_self_pid_is_never_registered_or_killed_inside_a_lease(rel_env):
-    """The lane boundary still refuses our own process even with capture armed."""
+    """The lane boundary still refuses our own process, and no patch exists to widen it."""
     sid = "sw-os05-self"
     sess = "w_self"
     lease = loop_driver.begin_lane_run(sid, sess, run_token=1)
     try:
-        assert loop_driver.spawn_capture_active() is True
+        assert loop_driver.spawn_capture_active() is False
+        assert loop_driver.popen_patch_installed() is False
+        assert subprocess.Popen.__init__.__name__ == "__init__", "Popen.__init__ must stay stock"
         assert loop_driver.register_lane_process(sid, sess, os.getpid(), label="self") is False
         res = loop_driver.kill_process_tree(os.getpid())
         assert res["ok"] is False and "protected" in str(res.get("error") or "")
@@ -318,7 +355,7 @@ def test_protected_self_pid_is_never_registered_or_killed_inside_a_lease(rel_env
 
 
 def test_two_concurrent_lanes_never_share_process_attribution(rel_env):
-    """With two live lanes each thread's spawn is registered only against its own lane."""
+    """With two live lanes, each lane's marked spawn is attributed only to its own lane."""
     tmp = rel_env["tmp"]
     script = _write_script(tmp / "hold.py", "import time; time.sleep(120)\n")
     sid = "sw-os05-two"
@@ -332,11 +369,23 @@ def test_two_concurrent_lanes_never_share_process_attribution(rel_env):
             lease = loop_driver.begin_lane_run(sid, sess, run_token=1)
             try:
                 ready.wait(timeout=20)
-                proc = _spawn(script)
+                env = _lane_spawn_env(sess)
+                proc = _spawn(script, env=env)
                 try:
                     release.wait(timeout=20)
                 finally:
-                    results[sess] = {"pid": proc.pid, "registered": dict(loop_driver.lane_process_pids(sid))}
+                    # Give the marker scan a bounded window to see this lane's own spawn.
+                    for _ in range(100):
+                        loop_driver.adopt_lane_processes(sid, ("w_a", "w_b"))
+                        mine = loop_driver.lane_process_pids(sid).get((sid, sess)) or []
+                        if proc.pid in mine:
+                            break
+                        time.sleep(0.1)
+                    results[sess] = {
+                        "pid": proc.pid,
+                        "marker": env.get("SWARM_LANE_ID"),
+                        "registered": dict(loop_driver.lane_process_pids(sid)),
+                    }
                     proc.kill()
                     proc.wait(timeout=20)
             finally:
@@ -355,6 +404,7 @@ def test_two_concurrent_lanes_never_share_process_attribution(rel_env):
             t.join(timeout=30)
     assert errors == [], [repr(e) for e in errors]
     for sess in ("w_a", "w_b"):
+        assert results[sess]["marker"] == f"{sid}:{sess}", results
         pids = results[sess]["registered"].get((sid, sess)) or []
         assert results[sess]["pid"] in pids, results
         other = "w_b" if sess == "w_a" else "w_a"
@@ -381,11 +431,13 @@ def test_detached_start_child_is_adopted_and_killed(rel_env):
     try:
         lease = loop_driver.begin_lane_run(sid, sess, run_token=3)
         # ``start`` hands the child to a new (or reused) console and the cmd launcher exits at
-        # once, so the child can only be found through its recorded parent id.
+        # once, so the child is only findable through the marker it inherited from this env.
+        lane_env = _lane_spawn_env(sess)
         launcher = subprocess.Popen(
             ["cmd", "/c", "start", "", "/b", sys.executable, inner],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=lane_env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         launcher.wait(timeout=20)
@@ -393,10 +445,9 @@ def test_detached_start_child_is_adopted_and_killed(rel_env):
         assert loop_driver.pid_alive(detached_pid) is True, "start did not detach a live child"
 
         assert _wait(
-            lambda: bool(loop_driver.lane_process_pids(sid)),
+            lambda: detached_pid in _adopt(sid, sess),
             timeout=20.0,
         ), "a detached child must stay attributed to the lane after its launcher exits"
-        assert detached_pid in (loop_driver.lane_process_pids(sid).get((sid, sess)) or [])
         assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
 
         loop_driver.cancel_scope_runners(sid, reason="scope_closed", drain_s=0.0, kill_tree=True, kill_grace_s=0.2)
@@ -461,27 +512,35 @@ def _registered_pids(sid: str) -> set[int]:
 
 
 def test_lane_marker_is_injected_only_inside_a_lease(rel_env, monkeypatch):
-    """Every lane spawn carries ``HERMES_SWARM_LANE_ID``; outside a lease nothing is stamped."""
+    """The resolver stamps the lane marker for a leased session, and nothing for a plain child."""
     monkeypatch.delenv(_LANE_ID_ENV, raising=False)
+    monkeypatch.delenv("SWARM_LANE_ID", raising=False)
     tmp = rel_env["tmp"]
     sid, sess = "sw-os05b-env", "w_env"
     probe = _write_script(
         tmp / "env_probe.py",
-        "import os\nprint(os.environ.get('HERMES_SWARM_LANE_ID', ''), end='')\n",
+        "import os\nprint(os.environ.get('SWARM_LANE_ID', ''), end='')\n",
     )
     lease = loop_driver.begin_lane_run(sid, sess, run_token=7)
     try:
+        # This is the host's seam: `register_session_env` asks the resolver per session.
+        resolved = loop_driver.lane_env_resolver(sess) or {}
+        assert resolved.get("SWARM_LANE_ID") == f"{sid}:{sess}", resolved
+        assert loop_driver.lane_env_resolver("not-a-lane") is None
+        env = {str(k): str(v) for k, v in os.environ.items()}
+        env.update(resolved)
         inside = subprocess.run(
             [sys.executable, probe],
             capture_output=True,
             text=True,
             timeout=120,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         assert inside.stdout.strip() == f"{sid}:{sess}", inside
     finally:
         loop_driver.end_lane_run(sid, sess, lease=lease)
-    # Capture is uninstalled with the lease, so the host's own processes are never stamped.
+    # No process-wide patch: a child this plugin did not hand the env to is never stamped.
     outside = subprocess.run(
         [sys.executable, probe],
         capture_output=True,
@@ -490,6 +549,7 @@ def test_lane_marker_is_injected_only_inside_a_lease(rel_env, monkeypatch):
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     assert outside.stdout.strip() == "", outside
+    assert loop_driver.popen_patch_installed() is False
 
 
 @pytest.mark.skipif(os.name == "nt", reason="setsid/double-fork is a POSIX escape")
@@ -511,14 +571,14 @@ def test_setsid_detached_grandchild_is_reaped_on_stop(rel_env):
     detached_pid = 0
     try:
         lease = loop_driver.begin_lane_run(sid, sess, run_token=9)
-        proc = _spawn(launcher)
+        proc = _spawn(launcher, env=_lane_spawn_env(sess))
         detached_pid = int(_wait_file(pid_file))
         proc.wait(timeout=60)
         assert _wait(lambda: loop_driver.pid_alive(detached_pid)), "the setsid child must be live"
 
-        # The escape is real: the launcher is gone, the child has its own session, and the
-        # registry only ever knew the launcher's pid.
-        assert detached_pid not in _registered_pids(sid), loop_driver.lane_process_pids(sid)
+        # The escape is real: the launcher is gone, the child has its own session, and nothing
+        # registered it at spawn time — only the inherited marker can find it now.
+        assert _registered_pids(sid) == set(), loop_driver.lane_process_pids(sid)
         assert detached_pid in loop_driver.lane_orphan_pids(sid, (sess,)), "marker scan missed it"
         assert loop_driver.lane_cancel_status(sid)["safe_to_delete"] is False
 
@@ -884,23 +944,26 @@ def test_windows_lane_job_reaps_a_detached_grandchild_on_stop(rel_env):
     grandchild_pid = 0
     try:
         lease = loop_driver.begin_lane_run(sid, sess, run_token=13)
-        launcher_proc = _spawn(launcher)
+        launcher_proc = _spawn(launcher, env=_lane_spawn_env(sess))
         grandchild_pid = int(_wait_file(pid_file))
         launcher_proc.wait(timeout=60)
         assert _wait(lambda: loop_driver.pid_alive(grandchild_pid)), "detached grandchild must be live"
+        # Attribution first: the marker the grandchild inherited is the only handle a stop has.
+        assert _wait(
+            lambda: grandchild_pid in _adopt(sid, sess)
+        ), "the detached grandchild must be attributable to its lane"
 
         loop_driver.cancel_scope_runners(
             sid, reason="scope_closed", drain_s=0.0, kill_tree=True, kill_grace_s=0.2
         )
         assert _wait(lambda: _dead(grandchild_pid), timeout=30), "job containment failed"
-        sweep = (loop_driver.scope_cancel_report(sid).get("kill") or {}).get("sweep") or {}
-        # The job is the containment primitive; the inherited lane marker is the documented
-        # best-effort fallback for a grandchild the job could not adopt (a launcher shim can
-        # spawn it before the assignment lands). Either way the pid is reported as killed.
-        assert sweep.get("method", "").startswith("job_object") or sweep.get("method") == "env_sweep", sweep
-        assert int(sweep.get("killed") or 0) >= 1, sweep
+        assert loop_driver.scope_cancel_report(sid).get("enforced") is True
+        # The job is the containment primitive (closing it kills the member tree); the marker
+        # sweep is the documented fallback for a child the job could not adopt. Either way the
+        # observable contract is the same: no lane-marked process survives the stop.
         # Nothing that still carries this scope's lane marker may be left alive.
         assert loop_driver.lane_orphan_pids(sid, ()) == [], "a lane-marked process survived stop"
+        assert loop_driver.lane_cancel_status(sid)["orphan_pids"] == []
     finally:
         if launcher_proc is not None and launcher_proc.poll() is None:
             launcher_proc.kill()

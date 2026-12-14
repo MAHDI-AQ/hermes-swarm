@@ -667,6 +667,26 @@ def _resolve_reasoning_effort(
     return prof_effort or None
 
 
+def _ctx_agent(ctx: Any) -> Any:
+    """The host agent a context carries, read through public attributes only.
+
+    Why not ``ctx._manager._cli_ref``: the host binds ``_cli_ref`` for the interactive CLI
+    only — its own ``PluginContext.dispatch_tool`` says *"in gateway mode ``_cli_ref`` is
+    None — tools degrade gracefully"* — so the private read bought nothing in the gateway,
+    ``hermes chat -q`` or kanban workers, and it breaks outright if the host renames a
+    private attribute. The supported surfaces are the context's own agent slot and the
+    ``subagent_lifecycle`` registry above; a tool handler that needs the parent agent gets
+    it from ``ctx.dispatch_tool``, which resolves it host-side (v28 SDK-01).
+    """
+    if ctx is None:
+        return None
+    for attr in ("agent", "parent_agent"):
+        ag = getattr(ctx, attr, None)
+        if ag is not None:
+            return ag
+    return None
+
+
 def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any], root_swarm_id: str = "") -> Any:
     if "parent_enabled_toolsets" in overrides:
         return overrides["parent_enabled_toolsets"]
@@ -685,13 +705,7 @@ def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any], root_swarm_id:
         if ts is not None:
             return ts
     if ctx is not None:
-        cli_ref = getattr(getattr(ctx, "_manager", None), "_cli_ref", None)
-        agent = getattr(cli_ref, "agent", None) if cli_ref is not None else None
-        if agent is not None:
-            ts = getattr(agent, "enabled_toolsets", None)
-            if ts is not None:
-                return ts
-        direct_ag = getattr(ctx, "agent", None)
+        direct_ag = _ctx_agent(ctx)
         if direct_ag is not None:
             ts = getattr(direct_ag, "enabled_toolsets", None)
             if ts is not None:
@@ -729,11 +743,16 @@ def _resolve_live_parent_agent(ctx: Any, root_swarm_id: str) -> Any:
     root = ref() if callable(ref) else None
     if _is_real_ai_agent(root) and getattr(root, "persistence", None) is not None:
         return root
-    if ctx is not None:
-        cli_ref = getattr(getattr(ctx, "_manager", None), "_cli_ref", None)
-        ag = getattr(cli_ref, "agent", None) if cli_ref is not None else None
-        if _is_real_ai_agent(ag):
-            return ag
+    ag = _ctx_agent(ctx)
+    if _is_real_ai_agent(ag):
+        return ag
+    # No live host agent: report it against the profile the host names (``ctx.profile_name`` is
+    # derived from HERMES_HOME, unlike ``_cli_ref`` which only exists in the interactive CLI).
+    logger.debug(
+        "hermes-swarm: no live parent agent for scope %s (profile %r); the caller falls back",
+        root_swarm_id,
+        str(getattr(ctx, "profile_name", "") or "") if ctx is not None else "",
+    )
     return None
 
 

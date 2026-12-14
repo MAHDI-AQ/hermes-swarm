@@ -535,6 +535,13 @@ def kill_lane_processes(
 ) -> dict[str, Any]:
     """Kill every registered lane process for a scope (and sweep what escaped the tree)."""
     keep_set = {int(x) for x in (keep or ()) if str(x).strip().isdigit()}
+    # v28 Wave 28.1B: nothing registers a spawn any more, so the kill is where attribution is
+    # *collected* — one marker scan (bounded, selection-cached) turns the lane env the host
+    # injected into registered pids, which then get the exact tree kill and, on Windows, the
+    # lane's Job Object. The sweep below still runs for anything that escaped the tree.
+    if str(scope_id or "").strip():
+        # Never raises; a failure here is reported in the returned kill report's sweep half.
+        adopt_lane_processes(scope_id, sessions)
     targets = lane_process_pids(scope_id, sessions)
     killed: list[dict[str, Any]] = []
     attempted_pids: set[int] = set()
@@ -580,29 +587,26 @@ def kill_lane_processes(
 
 
 # ---------------------------------------------------------------------------
-# Lane run binding & spawn capture (OS-05 production wiring)
+# Lane run binding & env-marker attribution (OS-05, v28 Wave 28.1B)
 # ---------------------------------------------------------------------------
-# ``register_lane_process`` needs a caller. A lane's shell/browser is spawned by the host's
-# own tool backends, so a plugin cannot wrap the tool entry point without touching core. The
-# plugin-owned seam is process creation itself: while at least one lane turn is running, the
-# lane's worker thread is bound to (scope, session) and every ``subprocess.Popen`` created
-# from that thread — or from anything it hands its context to — is registered.
+# ``register_lane_process`` needs a caller. A lane's shell/browser is spawned by the host's own
+# tool backends, so a plugin cannot wrap the tool entry point without touching core — and the
+# previous answer, a process-wide ``subprocess.Popen.__init__`` patch, is a core override
+# (Catalog Rule 9): it ran inside *every* subprocess the host created, needed a re-arm dance
+# across plugin package aliases, and could not be proven live.
 #
-# TOOL-07: attribution is *evidence only*. Three sources, in order: the lease bound to this
-# thread, the lane ContextVar (which asyncio tasks and executor hops inherit), and the
-# ``HERMES_SWARM_LANE_ID`` env marker. The old last resort — "this process has exactly one
-# active lane, so a spawn from any thread must be its" — is gone: it attributed a cron job, a
-# watchdog sweep or a second plugin's subprocess to whichever lane happened to be alone,
-# and a cancel/retire then killed an unrelated process tree (or adopted it into the lane's
-# worktree accounting). An unattributable spawn is now simply not registered.
+# v28 Wave 28.1B therefore attributes by the child **environment**, which the host itself
+# propagates: ``ctx.register_session_env`` makes Hermes resolve ``SWARM_LANE_ID`` (plus the
+# lane's workspace root, dev ports, lease dir and ssh options) for every ``terminal``,
+# background and ``execute_code`` child of that session, and the marker is then read back
+# from ``/proc/<pid>/environ`` (POSIX) or the target's PEB (Windows) at sweep time. Nothing is
+# patched, nothing is guessed: a process without the marker is not a lane process.
+#
+# TOOL-07 still holds: attribution is *evidence only*, in order: the lease bound to this
+# thread, the lane ContextVar (inherited by asyncio tasks and executor hops), and the env
+# marker. "This process has exactly one active lane, so a spawn must be its" stays gone.
 _CAPTURE_LOCK = threading.RLock()
-_CAPTURE_ACTIVE = False
-_ORIG_POPEN_INIT: Any = None
-#: The ``Popen.__init__`` wrapper *this* module installed, so arming can be verified against the
-#: live callable instead of a flag a sibling module copy may have invalidated (TOOL-07).
-_CAPTURE_WRAPPER: Any = None
 _LANE_BINDING = threading.local()  # .leases: list[str], .cv_tokens: list[contextvars.Token]
-_CAPTURE_SUSPEND = threading.local()  # .depth: int
 _ACTIVE_LANES: dict[str, dict[str, Any]] = {}
 _LEASE_SEQ = itertools.count(1)
 
@@ -618,26 +622,17 @@ def _lane_context() -> contextvars.ContextVar[tuple[tuple[str, str], ...]]:
 _LANE_CONTEXT: contextvars.ContextVar[tuple[tuple[str, str], ...]] | None = None
 #: Upper bound on how long one lane lease may stay open (a turn that never reached its finally).
 MAX_LANE_LEASE_S = 6 * 3600.0
-CAPTURE_ENV_FLAG = "HERMES_SWARM_PROC_CAPTURE"
-_CAPTURE_OFF = frozenset({"0", "off", "false", "no"})
-
-
-def _capture_enabled() -> bool:
-    try:
-        return str(os.environ.get(CAPTURE_ENV_FLAG, "1")).strip().lower() not in _CAPTURE_OFF
-    except Exception:
-        return True
 
 
 @contextlib.contextmanager
 def _capture_suppressed():
-    """Suspend capture for the current thread (kill helpers must not register their own kills)."""
-    depth = int(getattr(_CAPTURE_SUSPEND, "depth", 0) or 0)
-    _CAPTURE_SUSPEND.depth = depth + 1
-    try:
-        yield
-    finally:
-        _CAPTURE_SUSPEND.depth = max(0, int(getattr(_CAPTURE_SUSPEND, "depth", 1) or 1) - 1)
+    """Legacy no-op seam: nothing is captured process-wide since v28 Wave 28.1B.
+
+    ``_taskkill``/``_run_probe`` still wrap their own helper spawns in it, so the intent
+    ("this child is the plugin's own bookkeeping, never lane work") stays explicit and a
+    future capture seam cannot silently start registering kill helpers.
+    """
+    yield
 
 
 def _spawn_label(args: Any, kwargs: Any = None) -> str:
@@ -672,9 +667,13 @@ def _context_lane() -> tuple[str, str] | None:
 
 
 def _env_lane() -> tuple[str, str] | None:
-    """The lane this *process* was started for (``HERMES_SWARM_LANE_ID=<scope>:<session>``)."""
+    """The lane this *process* was started for (``SWARM_LANE_ID`` / legacy marker)."""
+    raw = ""
     try:
-        raw = str(os.environ.get(LANE_ID_ENV, "") or "").strip()
+        for name in LANE_MARKER_NAMES:
+            raw = str(os.environ.get(name, "") or "").strip()
+            if raw:
+                break
     except Exception:
         return None
     if not raw:
@@ -705,99 +704,306 @@ def _bound_lane() -> tuple[str, str] | None:
     return _env_lane()
 
 
-def _note_spawn(pid: int, label: str = "", lane: tuple[str, str] | None = None) -> None:
-    """Register one freshly spawned OS process (and any descendants it already forked)."""
-    if int(getattr(_CAPTURE_SUSPEND, "depth", 0) or 0) > 0:
+# ---------------------------------------------------------------------------
+# Lane environment registry + ``ctx.register_session_env`` resolver
+# ---------------------------------------------------------------------------
+# The seven names the plugin declares to the host. Never a reserved ``HERMES_*`` name:
+# ``register_session_env`` refuses that (those belong to core), so the lane marker it exports is
+# ``SWARM_LANE_ID``; ``HERMES_SWARM_LANE_ID`` stays the *legacy/inherited* marker that a lane's
+# own child process still carries, and the sweeps accept either.
+LANE_ENV_NAMES: tuple[str, ...] = (
+    "SWARM_LANE_ID",
+    "SWARM_WORKSPACE_ROOT",
+    "SWARM_PORT",
+    "SWARM_PORT_EXTRA",
+    "SWARM_DEV_URL",
+    "SWARM_LEASE_DIR",
+    "SWARM_SSH_OPTS",
+)
+#: The lane marker core injects into every tool child of a session (``_env_key`` upper-cases on
+#: Windows, so matching stays case-insensitive there).
+SWARM_LANE_ID_ENV = "SWARM_LANE_ID"
+_LANE_ENV_LOCK = threading.RLock()
+#: session_id -> {name: value} (frozen dicts: readers never need the lock)
+_LANE_ENV: dict[str, dict[str, str]] = {}
+#: conversation_id -> {name: value}: a compaction-rotated session keeps its lane identity
+_LANE_ENV_BY_CONVERSATION: dict[str, dict[str, str]] = {}
+#: session_id -> conversation_id (the compression-lineage root the host reports)
+_CONVERSATION_OF_SESSION: dict[str, str] = {}
+MAX_LANE_ENV_ENTRIES = 8192
+
+
+def _clean_lane_env(env: Any) -> dict[str, str]:
+    """Only the declared ``SWARM_*`` names, values coerced to ``str`` (``""`` means unset)."""
+    out: dict[str, str] = {}
+    if not isinstance(env, dict):
+        return out
+    for name in LANE_ENV_NAMES:
+        val = env.get(name)
+        if val is None:
+            continue
+        text = str(val).strip()
+        if text:
+            out[name] = text
+    return out
+
+
+def own_process_lane_env() -> dict[str, str]:
+    """The lane vars this *process* was started with (the lane's own child agent case)."""
+    out: dict[str, str] = {}
+    try:
+        raw = {str(k): str(v) for k, v in os.environ.items()}
+    except Exception:
+        return out
+    for name in LANE_ENV_NAMES:
+        val = raw.get(name)
+        if val is None and os.name == "nt":
+            val = raw.get(name.upper())
+        if val is not None and str(val).strip():
+            out[name] = str(val).strip()
+    return out
+
+
+def _publish_conversation_room(session_id: str, conversation_id: str, *, forget: bool = False) -> None:
+    """Mirror the conversation binding into the session-map room registry.
+
+    The lane env lives here (the sweep reads it) and room routing lives in
+    ``_hooks/session_maps``; publishing keeps the two from disagreeing after a compaction
+    rotation. Loaded lazily through the facade so ``_runner`` never imports ``_hooks``.
+    """
+    if not session_id or not conversation_id:
         return
     try:
-        p = int(pid or 0)
-    except (TypeError, ValueError):
-        return
-    if p <= 0:
-        return
-    if lane is None:
-        lane = _bound_lane()
-    if lane is None:
-        return
-    if not register_lane_process(lane[0], lane[1], p, label=label):
+        from .state import _load_plugin_sibling
+
+        rs = _load_plugin_sibling("runtime_state", required=False)
+        if rs is None:
+            return
+        if forget:
+            forget_fn = getattr(rs, "_forget_conversation_rooms", None)
+            if callable(forget_fn):
+                forget_fn(session_id, conversation_id=conversation_id)
+            return
+        bind_fn = getattr(rs, "_bind_conversation_room", None)
+        if callable(bind_fn):
+            bind_fn(session_id, conversation_id)
+    except Exception:
         return
 
 
-def _install_spawn_capture() -> bool:
-    """Patch ``subprocess.Popen`` to attribute lane spawns (no-op when disabled or patched).
+def register_lane_env(
+    scope_id: str,
+    session_id: str,
+    env: Any = None,
+    *,
+    conversation_id: str = "",
+) -> dict[str, str]:
+    """Bind a lane's ``SWARM_*`` values to ``session_id`` (and its conversation root).
 
-    TOOL-07 removal note: attribution can no longer fall back to "this process has exactly one
-    lane, so the spawn must be its", so the patch has to be *actually live* whenever a lease is
-    open. Cheap bookkeeping is not proof: the plugin is loaded under more than one package alias
-    in a test/install matrix, and each copy owns ``_ORIG_POPEN_INIT``. A copy that uninstalls
-    restores the original ``Popen.__init__`` underneath a sibling copy that still believes it is
-    installed — which used to be masked by the single-lane guess and left every later spawn
-    unattributed. The identity of the live callable is the only reliable answer, so re-arm on top
-    of whatever is live now instead of trusting the flag.
+    Seeded from this process's own lane env so a lane's child agent keeps the workspace/ports it
+    was launched with, then overlaid with ``env``. ``SWARM_LANE_ID`` is always derived from
+    ``(scope_id, session_id)`` so a caller cannot drift from the sweep's marker. Empty values are
+    dropped, never injected as empty strings (a ``""`` would look like a valid lane id downstream).
     """
-    global _CAPTURE_ACTIVE, _ORIG_POPEN_INIT, _CAPTURE_WRAPPER
-    with _CAPTURE_LOCK:
-        if not _capture_enabled():
-            return False
-        live = subprocess.Popen.__init__
-        if live is _CAPTURE_WRAPPER:
-            # Our wrapper is the live one; only the flag needs re-stating.
-            _CAPTURE_ACTIVE = True
-            return False
-        orig = live
-
-        def _capturing_init(self, *args, **kwargs):
-            lane = None
-            try:
-                lane = _bound_lane()
-                if lane is not None:
-                    # Stamp the spawn *before* it exists: the lane marker must be in the child's
-                    # environment from exec on, so a detached grandchild inherits it and a later
-                    # stop/retire/cancel can find it without any PPID chain.
-                    _apply_lane_env(lane, kwargs)
-            except Exception:
-                lane = None
-            orig(self, *args, **kwargs)
-            try:
-                _note_spawn(int(getattr(self, "pid", 0) or 0), _spawn_label(args, kwargs), lane=lane)
-            except Exception:
-                pass
-            try:
-                if lane is not None and os.name == "nt":
-                    _win_assign_lane_job(lane, int(getattr(self, "pid", 0) or 0))
-            except Exception:
-                pass
-
-        _ORIG_POPEN_INIT = orig
-        _CAPTURE_WRAPPER = _capturing_init
-        try:
-            subprocess.Popen.__init__ = _capturing_init
-        except Exception:
-            _ORIG_POPEN_INIT = None
-            _CAPTURE_WRAPPER = None
-            return False
-        _CAPTURE_ACTIVE = True
-        return True
+    sid = str(session_id or "").strip()
+    sc = str(scope_id or "").strip()
+    if not sid or not sc:
+        return {}
+    values = own_process_lane_env()
+    values.update(_clean_lane_env(env))
+    marker = lane_id(sc, sid)
+    if marker:
+        values[SWARM_LANE_ID_ENV] = marker
+    conv = str(conversation_id or "").strip()
+    frozen = {k: str(v) for k, v in values.items() if str(v or "").strip()}
+    with _LANE_ENV_LOCK:
+        _LANE_ENV[sid] = frozen
+        if conv:
+            _CONVERSATION_OF_SESSION[sid] = conv
+            _LANE_ENV_BY_CONVERSATION[conv] = frozen
+        while len(_LANE_ENV) > MAX_LANE_ENV_ENTRIES:
+            _LANE_ENV.pop(next(iter(_LANE_ENV)), None)
+        while len(_LANE_ENV_BY_CONVERSATION) > MAX_LANE_ENV_ENTRIES:
+            _LANE_ENV_BY_CONVERSATION.pop(next(iter(_LANE_ENV_BY_CONVERSATION)), None)
+        while len(_CONVERSATION_OF_SESSION) > MAX_LANE_ENV_ENTRIES:
+            _CONVERSATION_OF_SESSION.pop(next(iter(_CONVERSATION_OF_SESSION)), None)
+    if conv:
+        _publish_conversation_room(sid, conv)
+    return dict(frozen)
 
 
-def _uninstall_spawn_capture() -> None:
-    """Drop our patch, but only when our wrapper is still the live one.
+def clear_lane_env(session_id: str = "", *, conversation_id: str = "") -> int:
+    """Drop a session's (or a conversation's) lane env; returns how many bindings were removed."""
+    sid = str(session_id or "").strip()
+    conv = str(conversation_id or "").strip()
+    removed = 0
+    with _LANE_ENV_LOCK:
+        if sid:
+            if _LANE_ENV.pop(sid, None) is not None:
+                removed += 1
+            conv = conv or str(_CONVERSATION_OF_SESSION.pop(sid, "") or "")
+            _LANE_ENV_BY_CONVERSATION.pop(sid, None)
+        if conv:
+            for key in [k for k, v in _CONVERSATION_OF_SESSION.items() if v == conv]:
+                _CONVERSATION_OF_SESSION.pop(key, None)
+                if _LANE_ENV.pop(key, None) is not None:
+                    removed += 1
+            if _LANE_ENV_BY_CONVERSATION.pop(conv, None) is not None:
+                removed += 1
+    if removed and conv and sid:
+        _publish_conversation_room(sid, conv, forget=True)
+    return removed
 
-    A copy that already lost the patch to a sibling copy must not overwrite whatever is live
-    now: restoring *our* captured original there would silently disable a wrapper we do not own.
+
+def conversation_of_session(session_id: str) -> str:
+    """The conversation root recorded for ``session_id`` (``""`` when none was ever seen)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    return str(_CONVERSATION_OF_SESSION.get(sid) or "")
+
+
+def session_lane_env(session_id: str) -> dict[str, str]:
+    """``session_id`` -> its lane's ``SWARM_*`` values. Pure dict reads: well under 0.1 ms.
+
+    Resolution order, each a single dict lookup:
+
+    1. the session itself (bound at spawn/lease open),
+    2. the session's conversation root (a compaction-rotated id keeps the lane),
+    3. this process's own lane env, when the question is about *this* session.
+
+    ``{}`` means "this session is not a lane" — the host then injects nothing at all.
     """
-    global _CAPTURE_ACTIVE, _ORIG_POPEN_INIT
-    with _CAPTURE_LOCK:
-        if _ORIG_POPEN_INIT is not None and subprocess.Popen.__init__ is _CAPTURE_WRAPPER:
-            with contextlib.suppress(Exception):
-                subprocess.Popen.__init__ = _ORIG_POPEN_INIT
-        _ORIG_POPEN_INIT = None
-        _CAPTURE_ACTIVE = False
+    sid = str(session_id or "").strip()
+    if not sid:
+        return {}
+    found = _LANE_ENV.get(sid)
+    if found is not None:
+        return dict(found)
+    conv = _CONVERSATION_OF_SESSION.get(sid)
+    if conv:
+        shared = _LANE_ENV_BY_CONVERSATION.get(conv)
+        if shared is not None:
+            return dict(shared)
+    own = own_process_lane_env()
+    if not own.get(SWARM_LANE_ID_ENV):
+        return {}
+    try:
+        process_sid = str(os.environ.get("HERMES_SESSION_ID") or "").strip()
+    except Exception:
+        process_sid = ""
+    # Only answer for the session this process IS; a child must never relabel a sibling's tools.
+    if process_sid and process_sid != sid:
+        return {}
+    return own
+
+
+def lane_env_resolver(session_id: str) -> dict[str, str] | None:
+    """``ctx.register_session_env`` resolver: the lane values for one session, or ``None``."""
+    try:
+        values = session_lane_env(session_id)
+    except Exception:
+        return None
+    return values or None
+
+
+def lane_env_snapshot() -> dict[str, dict[str, str]]:
+    """Diagnostic copy of the lane env bindings (tests, ``/swarm doctor``)."""
+    with _LANE_ENV_LOCK:
+        return {k: dict(v) for k, v in _LANE_ENV.items()}
 
 
 def spawn_capture_active() -> bool:
-    with _CAPTURE_LOCK:
-        return bool(_CAPTURE_ACTIVE)
+    """Always ``False``: since v28 Wave 28.1B no process-wide ``Popen`` patch exists.
+
+    Kept as an explicit answer (instead of deleting the name) so a caller that probed the old
+    seam reads "not patched" rather than tripping over a missing attribute.
+    """
+    return False
+
+
+#: The stock ``subprocess.Popen.__init__`` this module imported at load: identity is the proof
+#: that nothing (this plugin included) patched it process-wide.
+_STOCK_POPEN_INIT = subprocess.Popen.__init__
+
+
+def popen_patch_installed() -> bool:
+    """True when *anything* replaced the stock ``subprocess.Popen.__init__`` (Catalog Rule 9)."""
+    try:
+        return subprocess.Popen.__init__ is not _STOCK_POPEN_INIT
+    except Exception:
+        return False
+
+
+def adopt_lane_processes(
+    scope_id: str,
+    sessions: Any = (),
+    *,
+    assign_job: bool = True,
+) -> dict[str, Any]:
+    """Find lane processes by their env marker and take ownership of them for clean cleanup.
+
+    The replacement for the removed spawn-time patch, using no third-party dependency:
+
+    * POSIX — one ``/proc`` directory listing plus an ``environ`` read per own-uid pid (or a
+      single whole-table ``ps -axeww`` on macOS/BSD), matching ``SWARM_LANE_ID`` /
+      ``HERMES_SWARM_LANE_ID``; every match is registered against its lane so a later
+      cancel/close kills the exact tree it belongs to.
+    * Windows — the same marker is read from each candidate's PEB, and each match is assigned to
+      the lane's Job Object (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``) so closing the job kills the
+      whole helper subtree, including a detached grandchild.
+
+    Never raises: every failure is reported in the returned dict.
+    """
+    sid = str(scope_id or "").strip()
+    out: dict[str, Any] = {
+        "scope_id": sid,
+        "adopted": [],
+        "method": "",
+        "job_assigned": 0,
+        "error": "",
+    }
+    if not sid:
+        out["error"] = "no scope_id"
+        return out
+    lane_ids, prefix = _sweep_selection(sid, sessions)
+    if not lane_ids and not prefix:
+        out["error"] = "no lane selected"
+        return out
+    try:
+        if os.name == "nt":
+            out["method"] = "job_object+env"
+            found: list[tuple[str, int]] = []
+            with _SWEEP_LOCK:
+                tracked = [
+                    (lid, int(pid))
+                    for lid, pids in _WIN_LANE_PIDS.items()
+                    if lid in lane_ids or (prefix and lid.startswith(prefix))
+                    for pid in pids
+                ]
+            found.extend(tracked)
+            for pid in _win_lane_pids(lane_ids, prefix, fresh=True):
+                lid = _win_marker_lane(pid, lane_ids, prefix) or next(iter(lane_ids), prefix.rstrip(":"))
+                found.append((lid, pid))
+            for lid, pid in found:
+                lscope, _, lsession = lid.partition(":")
+                if not register_lane_process(lscope or sid, lsession, pid, label="lane-adopted"):
+                    continue
+                if assign_job and _win_assign_lane_job((lscope or sid, lsession), pid):
+                    out["job_assigned"] += 1
+                out["adopted"].append({"pid": int(pid), "lane_id": lid})
+            return out
+        out["method"] = "proc_environ" if _proc_available() else "ps_environ"
+        scratch = _sweep_scratch(sid, sessions)
+        for pid in _posix_lane_pids(lane_ids, prefix, scratch, max_age_s=0.0):
+            lid = _posix_marker_lane(pid, lane_ids, prefix)
+            lscope, _, lsession = lid.partition(":") if lid else (sid, "", "")
+            if not register_lane_process(lscope or sid, lsession, pid, label="lane-adopted"):
+                continue
+            out["adopted"].append({"pid": int(pid), "lane_id": lid})
+    except Exception as exc:  # never break a stop/close on an adoption sweep
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
 
 
 def begin_lane_run(
@@ -806,11 +1012,15 @@ def begin_lane_run(
     *,
     run_token: int = 0,
     label: str = "",
+    env: Any = None,
+    conversation_id: str = "",
 ) -> str:
     """Open the OS process lease for one lane turn and return its lease id.
 
-    Every process the lane spawns while the lease is open is registered against
-    ``(scope_id, session_id)`` so cancel/close/shutdown can terminate it.
+    The lease is the *attribution* half (which lane a diagnostic belongs to); the **cleanup**
+    half is the lane env this call binds for ``session_id``, which the host injects into every
+    tool child of the session, so a cancel/close can find the lane's processes without any
+    process-wide ``Popen`` patch (v28 Wave 28.1B).
     """
     try:
         tok = int(run_token or 0)
@@ -826,8 +1036,8 @@ def begin_lane_run(
         "thread": threading.get_ident(),
     }
     with _CAPTURE_LOCK:
-        # A lease that outlived its turn (process killed mid-`run`, no finally) must not keep
-        # capture armed forever; anything older than the cap is abandoned, not authoritative.
+        # A lease that outlived its turn (process killed mid-`run`, no finally) must not stay
+        # authoritative forever; anything older than the cap is abandoned, not trusted.
         cutoff = time.time() - MAX_LANE_LEASE_S
         for stale in [k for k, v in _ACTIVE_LANES.items() if float(v.get("ts") or 0.0) < cutoff]:
             _ACTIVE_LANES.pop(stale, None)
@@ -845,7 +1055,10 @@ def begin_lane_run(
         _LANE_BINDING.cv_tokens = toks
     with contextlib.suppress(Exception):
         toks.append(_lane_context().set((*_lane_context().get(), (rec["scope_id"], rec["session_id"]))))
-    _install_spawn_capture()
+    # The cleanup half: bind this lane's SWARM_* env for the session so the host injects the
+    # marker into every tool child. Attribution (above) is evidence; this is what a sweep finds.
+    with contextlib.suppress(Exception):
+        register_lane_env(rec["scope_id"], rec["session_id"], env, conversation_id=conversation_id)
     return lease
 
 
@@ -868,8 +1081,6 @@ def end_lane_run(scope_id: str, session_id: str, *, lease: str = "") -> dict[str
         stack = getattr(_LANE_BINDING, "leases", None)
         if isinstance(stack, list) and key in stack:
             stack.remove(key)
-        if not _ACTIVE_LANES:
-            _uninstall_spawn_capture()
     toks = getattr(_LANE_BINDING, "cv_tokens", None)
     if isinstance(toks, list) and toks:
         with contextlib.suppress(Exception):
@@ -907,7 +1118,10 @@ def reset_process_registry_for_tests() -> None:
         with contextlib.suppress(Exception):
             _LANE_BINDING.cv_tokens = []
             _lane_context().set(())
-        _uninstall_spawn_capture()
+    with _LANE_ENV_LOCK:
+        _LANE_ENV.clear()
+        _LANE_ENV_BY_CONVERSATION.clear()
+        _CONVERSATION_OF_SESSION.clear()
     with _LOCK:
         _LANE_PROCESSES.clear()
     with _SWEEP_LOCK:
@@ -915,6 +1129,7 @@ def reset_process_registry_for_tests() -> None:
         _SCOPE_SCRATCH.clear()
         _WIN_LANE_PIDS.clear()
         _SELECTION_CACHE.clear()
+        _WIN_SELECTION_CACHE.clear()
         for handle in list(_WIN_JOBS.values()):
             with contextlib.suppress(Exception):
                 _win_close_job(handle)
@@ -956,6 +1171,9 @@ _WIN_JOBS: dict[str, int] = {}
 #: Shortest scratch path we will trust as a cmdline/cwd match (never match a bare ``/tmp``).
 _MIN_SCRATCH_MATCH_LEN = 12
 _ENVIRON_READ_LIMIT = 256 * 1024
+#: Upper bound on one PEB environment read on Windows. The read stops at the environment's own
+#: allocation boundary, so this is a ceiling, not a per-process cost.
+_WIN_ENVIRON_READ_CAP = 128 * 1024
 _MAX_SWEEP_PIDS = 512
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 #: Deliberately NOT ``SILENT_BREAKAWAY_OK``: that flag makes a job member's children
@@ -1000,29 +1218,6 @@ def lane_scratch_dirs(scope_id: str, session_id: str = "") -> list[str]:
         if cs:
             return sorted(_LANE_SCRATCH.get((sid, cs), set()))
         return sorted(_SCOPE_SCRATCH.get(sid, set()))
-
-
-def _apply_lane_env(lane: tuple[str, str], kwargs: dict[str, Any]) -> None:
-    """Put the lane marker into a child's environment (before it is created)."""
-    try:
-        lid = lane_id(lane[0], lane[1])
-        if not lid:
-            return
-        raw = kwargs.get("env")
-        if raw is None:
-            env = {str(k): str(v) for k, v in os.environ.items()}
-        else:
-            env = {str(k): str(v) for k, v in dict(raw).items()}
-        env[LANE_ID_ENV] = lid
-        with _SWEEP_LOCK:
-            scratch = sorted(_LANE_SCRATCH.get((str(lane[0] or ""), str(lane[1] or "")), set()))
-        if scratch:
-            env[LANE_SCRATCH_ENV] = scratch[0]
-        kwargs["env"] = env
-    except Exception:
-        # Never break a spawn because attribution failed: the caller's kwargs stay untouched
-        # because ``env`` is only written after it has been built successfully.
-        return
 
 
 def _win_kernel32() -> Any:
@@ -1180,6 +1375,32 @@ def _win_read_process_memory(handle: int, address: int, size: int) -> bytes:
     return buf.raw[: int(read.value)]
 
 
+def _win_read_pages(handle: int, address: int, size: int) -> bytes:
+    """Read ``size`` bytes from another process without crossing a page boundary in one call.
+
+    ``ReadProcessMemory`` fails (or short-reads) when a request straddles an unmapped page, and
+    ``RTL_USER_PROCESS_PARAMETERS`` routinely ends exactly on one: a 0x100-byte struct read came
+    back 0x88 bytes long, which zeroed the ``Environment`` pointer and made every lane marker
+    invisible. Reading page by page keeps each call inside one mapped page.
+    """
+    out = b""
+    addr = int(address or 0)
+    remaining = max(0, int(size or 0))
+    if not addr or not remaining:
+        return b""
+    while remaining > 0:
+        chunk = min(remaining, 0x1000 - (addr & 0xFFF))
+        part = _win_read_process_memory(handle, addr, chunk)
+        if not part:
+            break
+        out += part
+        addr += len(part)
+        remaining -= len(part)
+        if len(part) < chunk:
+            break
+    return out
+
+
 def _win_lane_env_blocks(pid: int) -> list[bytes]:
     """Environment blocks of another process (UTF-16LE), read out of its PEB.
 
@@ -1241,22 +1462,28 @@ def _win_lane_env_blocks(pid: int) -> list[bytes]:
                 break
         if not params:
             return []
-        fields = _win_read_process_memory(handle, params, 0x180)
+        fields = _win_read_pages(handle, params, 0x180)
+        # ``RTL_USER_PROCESS_PARAMETERS::Environment`` appears in two layouts: a ``UNICODE_STRING``
+        # (length, maximum, pointer at +8) and, on some builds, the raw buffer pointer. The
+        # declared length is *not* trustworthy — a 33 KiB Hermes environment declared 10 KiB and
+        # truncated every ``SWARM_*`` marker past the cut. So read from the documented pointer
+        # slots as raw pointers and let the byte-level marker search decide.
         blocks: list[bytes] = []
-        for off in range(0x30, max(0, len(fields) - 16), 8):
-            chunk = fields[off : off + 16]
-            length = int.from_bytes(chunk[0:2], "little")
-            maxlen = int.from_bytes(chunk[2:4], "little")
-            ptr = int.from_bytes(chunk[8:16], "little")
-            if not ptr or not (0 < length <= maxlen <= 0x40000):
+        seen: set[int] = set()
+        for off in (0x80, 0x78, 0x88, 0x90):
+            if off + 8 > len(fields):
                 continue
-            block = _win_read_process_memory(handle, ptr, min(max(maxlen, length), 0x8000))
+            ptr = int.from_bytes(fields[off : off + 8], "little")
+            if ptr < 0x10000 or ptr in seen:
+                continue
+            seen.add(ptr)
+            block = _win_read_pages(handle, ptr, _WIN_ENVIRON_READ_CAP)
             if len(block) < 16:
                 continue
-            head_text = block[:240].decode("utf-16-le", "ignore")
-            if "=" in head_text and "\x00" in head_text:
-                blocks.append(block)
-            if len(blocks) >= 4:
+            blocks.append(block)
+            if any(_win_marker_bytes(name) in block for name in LANE_MARKER_NAMES):
+                break
+            if len(blocks) >= 2:
                 break
         return blocks
     finally:
@@ -1264,27 +1491,62 @@ def _win_lane_env_blocks(pid: int) -> list[bytes]:
             k32.CloseHandle(ctypes.c_void_p(int(handle)))
 
 
+def _win_marker_bytes(name: str) -> bytes:
+    """``NAME=`` as UTF-16LE — the byte form an environment block stores it in."""
+    return (name + "=").encode("utf-16-le")
+
+
+def _win_block_lane(block: bytes, lane_ids: set[str], prefix: str) -> str:
+    """The lane id a raw PEB environment block names, or ``""``.
+
+    A byte search, not a decode: a scan reads hundreds of environments, and decoding each one
+    (33 KiB of UTF-16) cost more than every other part of the sweep combined.
+    """
+    for name in LANE_MARKER_NAMES:
+        needle = _win_marker_bytes(name)
+        start = block.find(needle)
+        while start >= 0:
+            pos = start + len(needle)
+            end = pos
+            while end + 1 < len(block) and block[end : end + 2] != b"\x00\x00":
+                end += 2
+            value = block[pos:end].decode("utf-16-le", "ignore").strip()
+            if value and (value in lane_ids or (prefix and value.startswith(prefix))):
+                return value
+            start = block.find(needle, start + 1)
+    return ""
+
+
 def _win_pid_matches_lane(pid: int, lane_ids: set[str], prefix: str) -> bool:
     """True when a Windows process's environment names one of the swept lanes."""
-    marker = LANE_ID_ENV + "="
+    return bool(_win_marker_lane(pid, lane_ids, prefix))
+
+
+def _win_marker_lane(pid: int, lane_ids: set[str], prefix: str) -> str:
+    """The lane id in a Windows process's PEB that this sweep selected (``""`` when none)."""
     for block in _win_lane_env_blocks(pid):
-        for part in block.decode("utf-16-le", "ignore").split("\x00"):
-            if not part.startswith(marker):
-                continue
-            value = part[len(marker) :].strip()
-            if not value:
-                continue
-            if value in lane_ids:
-                return True
-            if prefix and value.startswith(prefix):
-                return True
-    return False
+        value = _win_block_lane(block, lane_ids, prefix)
+        if value:
+            return value
+    return ""
 
 
-def _win_lane_pids(lane_ids: set[str], prefix: str) -> list[int]:
-    """Windows processes whose inherited lane marker matches the sweep (bounded)."""
+def _win_lane_pids(lane_ids: set[str], prefix: str, *, fresh: bool = False) -> list[int]:
+    """Windows processes whose inherited lane marker matches the sweep (bounded, 1 s cached).
+
+    One scan reads every candidate's PEB environment, so a status poll loop must not repeat it:
+    the same 1 s window the POSIX selection cache uses applies here. ``fresh=True`` is for the
+    kill/close paths, where a process started a moment ago must not be hidden by that window.
+    """
     if os.name != "nt":
         return []
+    key = (frozenset(lane_ids), str(prefix or ""))
+    now = time.monotonic()
+    if not fresh:
+        with _SWEEP_LOCK:
+            hit = _WIN_SELECTION_CACHE.get(key)
+            if hit is not None and (now - float(hit.get("ts") or 0.0)) < _PS_SELECTION_CACHE_TTL_S:
+                return [int(p) for p in (hit.get("pids") or [])]
     protected = _protected_pids()
     out: list[int] = []
     for pid, _ppid in _win_process_rows():
@@ -1294,6 +1556,10 @@ def _win_lane_pids(lane_ids: set[str], prefix: str) -> list[int]:
             break
         if _win_pid_matches_lane(pid, lane_ids, prefix):
             out.append(pid)
+    with _SWEEP_LOCK:
+        _WIN_SELECTION_CACHE[key] = {"ts": now, "pids": list(out)}
+        while len(_WIN_SELECTION_CACHE) > _MAX_SELECTION_CACHE:
+            _WIN_SELECTION_CACHE.pop(next(iter(_WIN_SELECTION_CACHE)), None)
     return out
 
 
@@ -1375,13 +1641,20 @@ _PS_BULK_FORMS: tuple[tuple[str, ...], ...] = (
 #: ``NAME=value`` at a token boundary - proof that this ``ps`` printed environments.
 _PS_ENV_TOKEN_RE = re.compile(r"(?:^|[\s\0])[A-Za-z_][A-Za-z0-9_]{2,}=")
 _PROBE_TIMEOUT_S = 5.0
+#: The marker names a lane child can carry: ``SWARM_LANE_ID`` is the host-injected name
+#: (``ctx.register_session_env``, v28) and ``HERMES_SWARM_LANE_ID`` the legacy marker a lane's
+#: own child process inherits. A sweep accepts either, on both platforms.
+LANE_MARKER_NAMES: tuple[str, ...] = (SWARM_LANE_ID_ENV, LANE_ID_ENV)
 _LANE_MARKER_BYTES = (LANE_ID_ENV + "=").encode()
+_LANE_MARKER_PREFIXES: tuple[bytes, ...] = tuple((name + "=").encode() for name in LANE_MARKER_NAMES)
 #: A repeated stop/poll call inside this window reuses one selection instead of rescanning the
 #: table (a ``lane_cancel_status`` poll loop otherwise pays a process-table read per poll).
 _PS_SELECTION_CACHE_TTL_S = 1.0
 _MAX_SELECTION_CACHE = 32
 #: (exact lane ids, scope prefix, scratch dirs) -> (monotonic ts, selected pids)
 _SELECTION_CACHE: dict[tuple[frozenset[str], str, frozenset[str]], tuple[float, list[int]]] = {}
+#: Windows marker-selection cache, same TTL: one PEB scan per lane selection per second.
+_WIN_SELECTION_CACHE: dict[tuple[frozenset[str], str], dict[str, Any]] = {}
 
 
 def _ps_env_text(pid: int) -> str:
@@ -1464,19 +1737,28 @@ def _posix_cmdline_text(pid: int) -> str:
     return f"{cmd} {_ps_cwd(int(pid))}"
 
 
+def _lanes_in_marker_text(environ: bytes, lane_ids: set[str], prefix: str) -> str:
+    """The lane id this NUL-separated environment selects, under either marker name."""
+    for chunk in environ.split(b"\0"):
+        for marker in _LANE_MARKER_PREFIXES:
+            if not chunk.startswith(marker):
+                continue
+            value = chunk[len(marker) :].decode("utf-8", "replace").strip()
+            if not value:
+                continue
+            if value in lane_ids or (prefix and value.startswith(prefix)):
+                return value
+    return ""
+
+
 def _lane_marker_match(environ: bytes, lane_ids: set[str], prefix: str) -> bool:
     """True when a NUL-separated environment carries a lane id this sweep selected."""
-    for chunk in environ.split(b"\0"):
-        if not chunk.startswith(_LANE_MARKER_BYTES):
-            continue
-        value = chunk[len(_LANE_MARKER_BYTES) :].decode("utf-8", "replace").strip()
-        if not value:
-            continue
-        if value in lane_ids:
-            return True
-        if prefix and value.startswith(prefix):
-            return True
-    return False
+    return bool(_lanes_in_marker_text(environ, lane_ids, prefix))
+
+
+def _posix_marker_lane(pid: int, lane_ids: set[str], prefix: str) -> str:
+    """The lane id in ``pid``'s environment that this sweep selected (``""`` when none)."""
+    return _lanes_in_marker_text(_posix_environ_bytes(pid), lane_ids, prefix)
 
 
 def _posix_pid_matches_lane(pid: int, lane_ids: set[str], prefix: str, scratch: set[str]) -> bool:
@@ -1609,7 +1891,9 @@ def _ps_text_matches_lane(
     """Marker/scratch match against one bulk ``ps`` row (``ps`` space-joins the environment)."""
     if not text:
         return False
-    if LANE_ID_ENV in text and _lane_marker_match(_env_from_ps_text(text), lane_ids, prefix):
+    if any(name in text for name in LANE_MARKER_NAMES) and _lane_marker_match(
+        _env_from_ps_text(text), lane_ids, prefix
+    ):
         return True
     return bool(scratch) and any(d in text for d in scratch)
 
@@ -1662,6 +1946,7 @@ def clear_selection_cache() -> None:
     """Drop cached sweep selections (tests, and callers that just changed what a lane owns)."""
     with _SWEEP_LOCK:
         _SELECTION_CACHE.clear()
+        _WIN_SELECTION_CACHE.clear()
 
 
 def _posix_select_lane_pids(
@@ -1755,7 +2040,7 @@ def lane_orphan_pids(scope_id: str, sessions: Any = ()) -> list[int]:
                 if lid in lane_ids or (prefix and lid.startswith(prefix))
                 for p in pids
             }
-        candidates = tracked | set(_win_lane_pids(lane_ids, prefix))
+        candidates = tracked | set(_win_lane_pids(lane_ids, prefix, fresh=True))
         return sorted(p for p in candidates if pid_alive(p) and p not in registered)
     scratch = _sweep_scratch(sid, sessions)
     # Freshness matters most here: this scan decides ``safe_to_delete`` for a worktree, so it
@@ -1849,7 +2134,7 @@ def sweep_lane_processes(
         # already gone - the inherited lane marker is the only handle left.
         seen = {int(d["pid"]) for d in details}
         env_hits = 0
-        for pid_env in _win_lane_pids(lane_ids, prefix):
+        for pid_env in _win_lane_pids(lane_ids, prefix, fresh=True):
             if pid_env in keep_set or pid_env in protected or pid_env in seen:
                 continue
             res_env = kill_process_tree(

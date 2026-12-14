@@ -57,6 +57,7 @@ AREAS = (
     ("`_board/`", "packages/plugin/_board", "*.py", True),
     ("`_guard/`", "packages/plugin/_guard", "*.py", True),
     ("`_hooks/`", "packages/plugin/_hooks", "*.py", True),
+    ("`_host/`", "packages/plugin/_host", "*.py", True),
     ("`_hub/`", "packages/plugin/_hub", "*.py", True),
     ("`_oracles/`", "packages/plugin/_oracles", "*.py", True),
     ("`_policies/`", "packages/plugin/_policies", "*.py", True),

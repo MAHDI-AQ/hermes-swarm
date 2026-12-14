@@ -195,25 +195,35 @@ def test_runtime_caches_are_clean_after_polluter():
     assert "polluted-home" not in os.environ.get("HERMES_HOME", "")
 
 
-# ── order independence: lane leases + the Popen capture patch ────────────────
+# ── order independence: lane leases (no process-wide patch exists to leak) ────
 
 
 def test_polluter_lane_lease_and_popen_patch():
+    """Leave an open lane lease + its session env behind, and prove no Popen patch exists."""
     assert proc_tree.spawn_capture_active() is False
     lease = proc_tree.begin_lane_run(PROBE, PROBE, label="v27 probe lane")
-    assert lease and proc_tree.spawn_capture_active() is True
+    assert lease
     assert any(rec.get("scope_id") == PROBE for rec in proc_tree._ACTIVE_LANES.values())
-    assert proc_tree._ORIG_POPEN_INIT is not None
+    # v28 Wave 28.1B: attribution is the host-injected env, so the lease binds one for the
+    # session and *nothing* patches ``subprocess.Popen`` (Catalog Rule 9).
+    assert proc_tree.session_lane_env(PROBE).get("SWARM_LANE_ID") == f"{PROBE}:{PROBE}"
+    assert proc_tree.spawn_capture_active() is False
+    assert proc_tree.popen_patch_installed() is False
+    assert not hasattr(proc_tree, "_ORIG_POPEN_INIT"), "the removed Popen patch must not come back"
     # Deliberately no end_lane_run(): that is exactly the leak the conftest must repair.
 
 
 def test_lane_lease_and_popen_patch_are_clean_after_polluter():
     assert proc_tree.spawn_capture_active() is False
-    assert proc_tree._ORIG_POPEN_INIT is None
+    assert proc_tree.popen_patch_installed() is False
     assert (
         getattr(subprocess.Popen.__init__, "__name__", "") != "_capturing_init"
-    ), "the lane-attribution Popen patch survived teardown"
+    ), "a lane-attribution Popen patch survived teardown"
+    assert not hasattr(proc_tree, "_ORIG_POPEN_INIT")
+    # The leaked lease *and* the lane env it bound are both gone.
     assert [r for r in proc_tree._ACTIVE_LANES.values() if r.get("scope_id") == PROBE] == []
+    assert proc_tree.session_lane_env(PROBE) == {}
+    assert proc_tree.lane_env_snapshot() == {}
     assert PROBE not in (getattr(proc_tree._LANE_BINDING, "leases", None) or [])
     # A later lane turn must start from a clean registry, not inherit the probe lease.
     assert all(rec.get("scope_id") != PROBE for rec in proc_tree._ACTIVE_LANES.values())
