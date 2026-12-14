@@ -67,15 +67,33 @@ _OPT_IN_QUESTION_RE = _OPT_IN_DIAGNOSTIC_QUESTION_RE
 _OPT_IN_LAUNCH_RE = re.compile(
     r"(?:"
     r"\b(?:use|start|launch|run|create|spin\s+up|open|invoke|activate|trigger|deploy)\s+"
-    r"(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm\b"
+    r"(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm(?!-[\w])"
     r"|\b(?:run|build|implement|fix|refactor|ship|do|solve|handle|execute|audit|review|write|make|work\s+on)\b[^.\n?!]{0,60}"
-    r"\b(?:with|via|using|as)\s+(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm\b"
+    r"\b(?:with|via|using|as)\s+(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm(?!-[\w])"
     r"|\bswarm\s+(?:this|it|them|the\s+(?:task|project|repo|app|codebase)|our\s+agents|a\s+team)\b"
     # COLD-05: a bare `swarm mode` is Docker/Kubernetes product vocabulary, never a request.
     # Only the Hermes-qualified form ("hermes swarm mode" / "hermes-swarm mode") may arm.
     r"|\bhermes[- ]?swarm\s+(?:edition|mode)\b"
     # `swarm edition` stays a Hermes-only product label (v22 A3); no Docker/K8s product says it.
     r"|\bswarm\s+edition\b"
+    # FRIC-05: natural launch phrasings. "spawn/assemble/get/have a swarm", "put a swarm on it".
+    # `(?!-[\w])` keeps hyphenated package identifiers (`swarm-js`, `swarm-cli`, `swarm-*`) out:
+    # "npm i swarm-js" is a dependency, not a request. A closed negative list keeps the idioms
+    # ("a swarm of bees", "a swarm of errors") from arming a launch.
+    r"|\b(?:spawn|assemble|convene|stand\s+up|put(?:\s+together)?|bring\s+up|get|have|form|raise)\s+"
+    r"(?:(?:me|us|myself)\s+)?(?:(?:a|the|an|this|that|our|my|new|whole)\s+){0,2}(?:hermes[- ]?)?swarm(?!-[\w])"
+    r"(?!\s+of\s+(?:bees?|birds?|errors?|bugs?|issues?|alerts?|notifications?|warnings?|"
+    r"messages?|emails?|tweets?|prompts?|requests?|tests?|failures?|problems?)\b)"
+    # FRIC-05: "a swarm of <roles>" / "a swarm of 5 agents" — the role noun is what makes it a
+    # crew request rather than scenery, so the list is closed on purpose.
+    r"|\b(?:(?:a|the|an|this|that|our|my|new|whole)\s+)?swarm\s+of\s+"
+    r"(?:\d+\s+|a\s+few\s+|several\s+)?(?:agents?|sub-?agents?|teammates?|coders?|developers?|"
+    r"engineers?|workers?|helpers?|specialists?|researchers?|reviewers?|verifiers?|testers?|analysts?)\b"
+    # FRIC-05: "put a team of agents on it" — the same intent expressed without the word swarm.
+    r"|\b(?:put|set|task|have|get|assemble|spin\s+up|stand\s+up|organi[sz]e|form|create|build|manage)\s+"
+    r"(?:(?:me|us)\s+)?(?:(?:a|the|an|this|that|our|my|new)\s+)?team\s+of\s+"
+    r"(?:\d+\s+|several\s+|a\s+few\s+|three\s+|four\s+|five\s+)?(?:\w+\s+){0,2}?"
+    r"(?:agents?|sub-?agents?|teammates?|coders?|developers?|engineers?)\b"
     r")",
     re.IGNORECASE,
 )

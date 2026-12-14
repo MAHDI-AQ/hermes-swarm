@@ -1,0 +1,18 @@
+# Static stand-in for the antigravity-hermes-bridge manifest.
+#
+# The bridge is never installed on a CI runner (it needs a live Hermes host), so
+# `scripts/check_tool_namespaces.py` used to print SKIP there — a gate that proves
+# nothing. CI passes this file as `--theirs` instead, which runs the real two-manifest
+# check (`9 + 7, 0 collisions`) on Windows, macOS and Linux. Keep this list equal to
+# the bridge's `provides_tools`; ours must stay `hive_*` and the two must not intersect.
+name: antigravity-hermes-bridge
+version: "0.0.0-fixture"
+kind: standalone
+provides_tools:
+  - swarm_channel
+  - swarm_claim
+  - swarm_post
+  - swarm_read
+  - swarm_release
+  - swarm_status
+  - swarm_wait

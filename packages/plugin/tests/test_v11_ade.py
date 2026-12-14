@@ -400,8 +400,19 @@ def test_v11_zombie_nudger_persisted_mute_progress_epoch_and_runtime_silence(v11
     assert bus.member_row(conn, child_sid, "w_child")["state"] == "retired"
     assert bus.step_list(conn, child_sid)[0]["status"] == "skipped"
     assert conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=?", (sid,)).fetchone()[0] == 0
-    assert tm_settled._is_stopped or True
+    # CPython 3.14 removed the private `Timer` field `_is_stopped`; state the same fact
+    # through the public API. `cancel()` sets the public `finished` flag immediately, and a
+    # started timer's thread then exits, so `join()` makes the state deterministic.
     tm_settled.cancel()
+    assert tm_settled.finished.is_set()
+    assert not tm_settled.is_alive()
+    started = threading.Timer(60.0, lambda: fired.append("should_cancel"))
+    started.start()
+    started.cancel()
+    started.join(5.0)
+    assert started.finished.is_set()
+    assert not started.is_alive()
+    assert fired == []
 
     # _delayed_wake aborts safely if cooldown timer fires after scope closed/cancelled
     monkeypatch.setattr(loop_driver, "MIN_WAKE_COOLDOWN_S", 60.0)

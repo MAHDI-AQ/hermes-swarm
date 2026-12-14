@@ -7,7 +7,7 @@
 > those boundaries — no tenth tool, no hook removal, no schema migration, no new module boundary — and
 > the desktop bundle now builds from `29` modules (`packages/desktop/src/*` → `plugin.js`).
 >
-> **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` (module measurements) · manifest `version: "25.0.0"` after that release's lockstep (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`. **The §2 inventory below is the `cf2d47e` measurement and has not been re-measured for v26 or v27**: read it for module shape and ownership, not as current line counts.
+> **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` (module measurements) · manifest `version: "25.0.0"` at the `v25.0.0` lockstep (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`. **`§2.1` is generated from the tree it is committed in** by `scripts/verify_doc_truth.py --write` and CI fails when it drifts; the `cf2d47e` measurement is kept as the v25 record in `§2.2`, so read *that* for module shape and ownership, not for current line counts.
 >
 > **v25 status:** V25.1 plugin-only Primary fallback and V25.2 separation-of-concerns splits are implemented on the branch; `watchdog.py`/`event_hub.py`/`policies.py` are now 24/25/22-line facades over `_watchdog/`, `_hub/`, `_policies/`. The version is `25.0.0`; the release gate passes with one signed P1 exception (OS-02) — see `docs/v25/release-gate.md` and `docs/v25/exceptions.yaml`.
 
@@ -29,7 +29,42 @@
 
 ## 2. File & LOC Inventory
 
-### 2.1 Current inventory at `cf2d47e` (authoritative)
+### 2.1 Measured inventory (generated)
+
+The block below is generated from this checkout, not transcribed, and it is checked by CI:
+`python scripts/verify_doc_truth.py` fails when it disagrees with the tree, and
+`--write` regenerates it. Counts are per-file `\n` counts over the files that ship, so a
+CRLF checkout measures exactly like an LF one.
+
+<!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
+**Measured inventory, `git rev-parse --short HEAD` = `5e83f07`.** This block is generated from the
+tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
+when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
+measures the same as an LF one.
+
+| Area | Files | LOC |
+|---|---:|---:|
+| `packages/plugin/*.py` (top level) | 19 | 6,680 |
+| `_bus/` | 24 | 24,879 |
+| `_board/` | 14 | 11,143 |
+| `_guard/` | 9 | 6,836 |
+| `_hooks/` | 17 | 15,099 |
+| `_hub/` | 5 | 3,017 |
+| `_oracles/` | 6 | 3,134 |
+| `_policies/` | 6 | 2,544 |
+| `_runner/` | 18 | 20,073 |
+| `_tools/` | 13 | 17,108 |
+| `_watchdog/` | 7 | 4,332 |
+| `dashboard/` | 7 | 6,550 |
+| `scripts/` | 8 | 5,016 |
+| `packages/desktop/src/` | 29 | 26,389 |
+| `packages/plugin/tests/` | 152 | 70,786 |
+| **runtime Python (no tests)** | **145** | **121,395** |
+
+`store_schema.py`: `SCHEMA_VERSION = 9`, `LINEAGE_SCHEMA_VERSION = 2`, `22` tables in `ALL_TABLES` (measured by import, not transcribed).
+<!-- END GENERATED INVENTORY -->
+
+### 2.2 Current inventory at `cf2d47e` (the v25 record, superseded by §2.1)
 
 **Runtime baseline:** `85,876` L of backend Python across `133` modules, `23,748` L of Desktop ES source across `23` modules (`plugin.js` is the same `23,748` L bundled), `3,692` L of packaging scripts across `7` files, and `44,434` L across `83` pytest files (`78` `test_*.py` modules) plus `3` Node/Playwright harnesses (`surface.test.mjs` `2,472`, `browser_verify.mjs` `4,733`, `live_e2e.mjs` `895`). Counts are `git archive cf2d47e` measurements, not working-tree estimates (test counts name their own run SHA in the table below).
 
@@ -59,7 +94,7 @@
 
 **Largest modules:** `_hooks/pre_tool.py` `3,078`, `_bus/capacity.py` `2,814`, `_guard/shell_lex.py` `2,240`; next are `dashboard/auth.py` `1,335` and `_tools/spawn.py` `1,327`, and the remaining `128` modules are `<=1,273` L. The three split facades are `24`/`25`/`22` L. `plugin.yaml` (`208` L) declares `version: "25.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys.
 
-#### 2.1.1 v25 work-in-progress (implemented, not released)
+#### 2.2.1 v25 work-in-progress (implemented, not released)
 
 | Area | v24 | v25 branch (measured at `cf2d47e`) | Max module |
 |---|---:|---:|---:|
@@ -76,11 +111,11 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 
 **Skills, packaging & tests:** `161` L across `8` skill files; `3,692` L across `7` scripts (`install.py` 1,500, `rollback.py` 674, `uninstall.py` 671, `support_bundle.py` 356, `audit_score.py` 337, `check_tool_namespaces.py` 91, `_prereq.py` 63); `1,068` collected tests at `66c2e70` (last recorded run `1,057 passed, 11 skipped` locally on Windows; CI `1,055 passed, 13 skipped` on Windows, `1,050 / 18` on macOS and `1,049 / 19` on Linux in run `48940243523`), `surface.test.mjs` 2,472, `browser_verify.mjs` 4,733, `live_e2e.mjs` 895, and `live_gateway_e2e.py` (real `uvicorn` + HTTP/WS/SSE/Chromium E2E).
 
-### 2.2 v23 baseline inventory (historical, pre-decomposition)
+### 2.3 v23 baseline inventory (historical, pre-decomposition)
 
 **Runtime & packaging baseline:** `82,701` LOC (`82,711` current line count across runtime/packaging files on `HEAD 87df413`, plus `30` pytest modules and `2` Node/Playwright JS test harnesses).
 
-#### 2.2.1 Backend Plugin (`packages/plugin/` — `20` Python files + `plugin.yaml`) — v23
+#### 2.3.1 Backend Plugin (`packages/plugin/` — `20` Python files + `plugin.yaml`) — `v23.0.0`
 
 | File | LOC | Responsibility |
 |---|---:|---|
@@ -108,7 +143,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 | `plugin.yaml` | 208 | Canonical manifest (`version: "25.0.0"`, `9` tools, `18` hooks, `6` commands, `2` skills, `28` `config_schema` keys) |
 | `dashboard/manifest.json` | 4 | Gateway plugin router registration (`"api": "plugin_api.py"`) |
 
-#### 2.2.2 Desktop Cockpit (`packages/desktop/` — `14` JS modules -> `plugin.js`) — v23
+#### 2.3.2 Desktop Cockpit (`packages/desktop/` — `14` JS modules -> `plugin.js`) — `v23.0.0`
 
 | File | LOC | Bytes | Responsibility |
 |---|---:|---:|---|
@@ -128,7 +163,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 | `src/14-index.js` | 170 | 5,749 | `register(ctx)` host slot bindings + `ctx.onEvent('*')` router |
 | **Concatenated `plugin.js`** | **24,321** | **1,003,262** | Zero-dep output of `build.mjs` (`35` L) + `.hermes-package.json` (`6` L); `24,356` L dossier baseline |
 
-#### 2.2.3 Skills, Packaging & Verification Suite — v23
+#### 2.3.3 Skills, Packaging & Verification Suite — `v23.0.0`
 
 - **Bundled Skills (`packages/plugin/skills/` — `161` L across `8` files; `156` L baseline; `16,224` chars / `~4,056` est. tokens):** `swarm/SKILL.md` (`22` L), `swarm-cooperation/SKILL.md` (`13` L), plus `6` on-demand `swarm/references/*.md` files (`topologies.md` `25` L, `campaigns-and-epochs.md` `26` L, `worktrees-and-oracles.md` `18` L, `domain-playbooks.md` `22` L, `qa-and-verification.md` `18` L, `ade-mission-control.md` `17` L).
 - **Packaging & Gates (`scripts/` — `494` L across `3` files):** `install.py` (`392` L: idempotent Windows-safe mirroring via `dirs_exist_ok=True`, backup-protected line-patching of `config.yaml`, `--dry-run`, `--verify`, `--uninstall`), `check_tool_namespaces.py` (`80` L: `hive_*` vs `swarm_*` disjointness gate), `uninstall.py` (`22` L).
@@ -174,7 +209,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
    - On a host whose `register_tool` has no `defer` parameter, the plugin registers normally, records that fact (`_hooks._set_host_tool_defer_support`, `_hooks/pre_llm.py:862-865`), and adds a `<=400`-char prompt section telling Primary to reach `hive_*` in one hop instead of calling `tool_search` first (`__init__.py:217-219`; section at `_hooks/pre_llm.py:945`, hint text at `:855-880`). The schemas are Loose-In either way.
    - `tools.py` implements Loose-In / Strict-Out execution: argument unwrapping/aliasing, partitioned DB routing, `B5` attachment/path confinement, and non-raising JSON envelopes (`_ok` / `_fail` with scrubbed paths and typed `error_code`s).
 4. **Storage, Bus, DAG, Claims & Playbooks (`store_schema.py`, `bus.py`, `playbooks.py`, `legacy_v6_migrate.py`):**
-   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 8`, `21` base tables + `facts_fts` FTS5 virtual table, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
+   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 9`, `22` base tables + `facts_fts` FTS5 virtual table, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
    - `session_lineage.db` (`3` tables) routes `session_id`, compacted `tip_session_id`, and `scope_id` to owner-partitioned DBs via `?mode=ro` cold lookups.
    - `claims` + `claim_history` normalize paths across OSes (`claim_normalize_path`, 2D glob overlap DP) and carve subtrees atomically on `claim_transfer`. `audit_chain` links every audited decision via SHA-256 hashes and flags denial spikes (`>=5` in `60s`). `playbooks.db` isolates opt-in Reflexion rules (`<=3` rules / `120` tokens, skipped for blinded judges).
 5. **Execution Runner, Worktrees, Watchdog, `DomainPack`s & `EventHub` (`loop_driver.py`, `watchdog.py`, `domain_packs.py`, `event_hub.py`):**
@@ -214,7 +249,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 - **Subsystem Architecture Dossiers (`docs/architecture/`):**
   1. [`00-v24-decomposition-map.md`](architecture/00-v24-decomposition-map.md) — **authoritative v24 facade map**, old→new module mapping, import rules, measured deltas, verification receipt.
   2. [`01-runtime-hooks-and-guards.md`](architecture/01-runtime-hooks-and-guards.md) — Runtime lifecycle, `18` hooks, opt-in/cold isolation, `intent_guard.py`, `policies.py`, `commands.py`.
-  3. [`02-storage-bus-dag-claims.md`](architecture/02-storage-bus-dag-claims.md) — `SCHEMA_VERSION = 8` (`21` base tables + `facts_fts`), `session_lineage.db`, `playbooks.db`, CAS blobs, DAG, claims, `audit_chain`.
+  3. [`02-storage-bus-dag-claims.md`](architecture/02-storage-bus-dag-claims.md) — `v23.0.0` baseline: `SCHEMA_VERSION = 8` (`21` base tables + `facts_fts`), `session_lineage.db`, `playbooks.db`, CAS blobs, DAG, claims, `audit_chain`.
   4. [`03-execution-runner-worktrees-watchdog.md`](architecture/03-execution-runner-worktrees-watchdog.md) — `PersistentRunner`, `state.db` resume, steer/tail-drain, AIMD, Git worktrees/merge queue, `watchdog.py`, `DomainPack`s, `EventHub`.
   5. [`04-tools-schemas-and-skills.md`](architecture/04-tools-schemas-and-skills.md) — `9` `hive_*` tools, trimmed schemas (only `hive_scope` eager at `defer="never"`; `2,709.5` est. tok for all nine), `B5` attachment confinement, `C1`/`B4`/`E1–E3`/`D1–D2`, `2` skills + `6` references.
   6. [`05-board-api-transport-telemetry.md`](architecture/05-board-api-transport-telemetry.md) — `board_state.py`, `plugin_api.py`, WS/SSE/Desktop bridge push architecture, `LIVE_TELEMETRY` ⋈ `state.db`, `/flamegraph`, `/replay`/`/fork`.

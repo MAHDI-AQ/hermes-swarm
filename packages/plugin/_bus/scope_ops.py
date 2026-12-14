@@ -1260,6 +1260,10 @@ SCOPE_METRIC_KEYS: tuple[str, ...] = (
     "worktree_conflicts",
     "steers_delivered",
     "wasted_turn_ratio",
+    # OBS-09: a PASS allowed to stand in for exit=0 evidence (independent judge verdict) is
+    # counted by ``_bus.verification.step_qa_gate``; it lives in this tuple so the row is
+    # readable from the Board/HUD like every other metric.
+    "evidence_substituted_by_verdict",
 )
 
 

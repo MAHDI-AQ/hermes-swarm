@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import threading
 import time
 import traceback
 import uuid
@@ -69,6 +70,7 @@ from .hermes_bridge import (
     _with_parent_disabled_toolsets,
     bind_scope_owner,
     classify_provider_outage,
+    context_overflow_recovery,
     verify_host_internals,
 )
 from .work_packet import _clip, _steps_in_scope, compile_work_packet
@@ -273,6 +275,148 @@ def _pause_for_provider_outage(
                         conn, root_swarm_id, scope_id, holder, question, ctx=ctx, audience="primary"
                     )
     return True
+
+
+#: Scope watchdog-state slot that explains a lane paused by a context-window overflow (MOD-05).
+_CONTEXT_PAUSE_KEY = "context_pause"
+
+
+def _lane_step_row_for_overflow(conn: Any, scope_id: str, canon_sid: str) -> dict[str, Any]:
+    """The lane's current step (active first) so context recovery reshapes the right one."""
+    if conn is None or not scope_id or not canon_sid:
+        return {}
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? AND child_session = ? "
+            "ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
+            (scope_id, canon_sid),
+        ).fetchone()
+        return dict(row) if row is not None else {}
+    return {}
+
+
+def _pause_for_context_overflow(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    canon_sid: str,
+    recovery: dict[str, Any],
+    *,
+    ctx: Any = None,
+    member: dict | None = None,
+    scope: dict | None = None,
+) -> bool:
+    """MOD-05: park a lane whose turn overflowed the model window WITHOUT burning ``step.attempt``.
+
+    A ``ContextWindowExceeded`` is a *shape* problem, not a failed attempt: the host compacts the
+    transcript (or ``reshape_step_for_failure`` already split the step), and the lane simply
+    re-dispatches. Counting it as an attempt would spend the step's retry budget on a turn that
+    never failed on its merits and could escalate a perfectly healthy lane.
+
+    Returns True when the recovery was applied (the generic failure path must then not run).
+    """
+    if conn is None or not scope_id or not canon_sid:
+        return False
+    action = str((recovery or {}).get("action") or "compact")
+    step_row = _lane_step_row_for_overflow(conn, scope_id, canon_sid)
+    step_id = int(step_row.get("step_id") or 0)
+    attempt = max(1, int(step_row.get("attempt") or 1))
+    # 1. Park as waiting + wants-a-wake and release claims so peers are not blocked by a lane
+    #    that is waiting on compaction. Nothing here touches steps.attempt.
+    park_fn = getattr(_bus, "roster_park", None)
+    if callable(park_fn):
+        with contextlib.suppress(Exception):
+            park_fn(
+                conn,
+                scope_id,
+                canon_sid,
+                release_claims=True,
+                next_state="waiting",
+                summary=f"context_window_exceeded on attempt {attempt}: {action}"[:300],
+            )
+    with contextlib.suppress(Exception):
+        _db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE roster SET pending_wake=1, stopped_ts=NULL "
+                "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (scope_id, canon_sid),
+            ),
+        )
+    # 2. Record the recovery on the scope so the Board and the watchdog can explain the pause.
+    st_get = getattr(_bus, "scope_watchdog_state_get", None)
+    st_set = getattr(_bus, "scope_watchdog_state_set", None)
+    if callable(st_get) and callable(st_set):
+        with contextlib.suppress(Exception):
+            st = dict(st_get(conn, scope_id) or {})
+            children = [
+                int(c.get("step_id") or 0)
+                for c in ((recovery or {}).get("reshape") or {}).get("children") or []
+                if isinstance(c, dict) and int(c.get("step_id") or 0) > 0
+            ]
+            st[_CONTEXT_PAUSE_KEY] = {
+                "action": action,
+                "step_id": step_id,
+                "attempt": attempt,
+                "children": children,
+                "payload_chars": int((recovery or {}).get("payload_chars") or 0),
+                "lane": canon_sid,
+                "ts": time.time(),
+                "resume": "auto_compact",
+            }
+            st_set(conn, scope_id, st)
+    with contextlib.suppress(Exception):
+        _publish_lifecycle_event(
+            "lifecycle.context_overflow",
+            root_swarm_id,
+            scope_id,
+            canon_sid,
+            {"action": action, "step_id": step_id, "attempt": attempt, "burns_attempt": False},
+        )
+    # 3. Re-dispatch. A reshape handed the work to new child steps, so the coordinator owns the
+    #    next move; a compaction is this lane's own turn, re-woken once the worker has unwound
+    #    (never from inside the failing turn: that would re-enter the same runner).
+    if action != "reshape":
+        _schedule_context_compact_rewake(root_swarm_id, scope_id, canon_sid, ctx=ctx, step_id=step_id)
+    return True
+
+
+def _schedule_context_compact_rewake(
+    root_swarm_id: str,
+    scope_id: str,
+    canon_sid: str,
+    *,
+    ctx: Any = None,
+    step_id: int = 0,
+    delay_s: float = 2.5,
+) -> None:
+    """Re-wake a compacted lane after its worker has fully unwound (MOD-05 auto re-dispatch)."""
+
+    def _fire() -> None:
+        if _SHUTTING_DOWN:
+            return
+        with contextlib.suppress(Exception):
+            from . import wake_steer as _ws
+
+            _ws.wake_teammate(
+                root_swarm_id,
+                scope_id,
+                canon_sid,
+                "Context window exceeded on the previous turn (step #%d). The host compacts the "
+                "transcript, so continue from where you stopped; do not resend the same oversized "
+                "payload, and split the work via hive_task if it overflows again." % int(step_id or 0),
+                ctx=ctx,
+                conn=None,
+                by_session="system",
+                reason="context_compact",
+                step_id=int(step_id or 0),
+                bypass_breaker=True,
+            )
+
+    with contextlib.suppress(Exception):
+        timer = threading.Timer(max(0.5, float(delay_s or 2.5)), _fire)
+        timer.daemon = True
+        timer.start()
 
 
 def resume_after_provider_outage(
@@ -941,6 +1085,24 @@ def _submit_persistent_child_turn(
                 # the watchdog and never burn step.attempt. Quota keeps its model-fallback
                 # path above; if that path is unavailable the pause catches it here.
                 outage = classify_provider_outage(exc)
+                if outage is not None and str(outage.get("kind") or "") == "context_window_exceeded":
+                    # MOD-05 live caller: a context overflow is a *shape* problem. Decide between
+                    # compaction and a step split, park the lane without touching step.attempt,
+                    # and never fall through to the generic failure path (which would burn the
+                    # attempt and escalate a lane that simply had too much history).
+                    cw_step = _lane_step_row_for_overflow(err_conn, scope_id, canon_sid)
+                    cw_recovery = context_overflow_recovery(
+                        err_conn,
+                        scope_id,
+                        int(cw_step.get("step_id") or 0),
+                        exc,
+                        actor_session=canon_sid,
+                    )
+                    if _pause_for_context_overflow(
+                        err_conn, root_swarm_id, scope_id, canon_sid, cw_recovery, ctx=ctx,
+                        member=m_now, scope=sc_now,
+                    ):
+                        return
                 if outage is not None:
                     if _pause_for_provider_outage(
                         err_conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, outage, ctx=ctx

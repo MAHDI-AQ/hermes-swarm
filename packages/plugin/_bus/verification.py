@@ -1678,6 +1678,60 @@ def step_skip_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]
     }
 
 
+# ── OBS-09: a PASS bought without exit=0 evidence must be visible ─────────────
+#
+# `step_qa_gate` deliberately lets an independent judge PASS stand in for a green command. That
+# is sound policy, but it is also the one path where "verified" means "a model said so", so the
+# scope has to carry the count. The counter lives in the same `scope_metrics` runtime_kv dict the
+# other OBS-09 metrics use, and is idempotent per (step, attempt): the gate is evaluated from the
+# Board, from close and from submit, and a reader must never inflate a counter.
+_EVIDENCE_SUBSTITUTED_METRIC = "evidence_substituted_by_verdict"
+_EVIDENCE_SUBSTITUTED_SEEN = "_evidence_substituted_keys"
+_EVIDENCE_SUBSTITUTED_SEEN_CAP = 256
+
+
+def record_evidence_substituted(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    step_id: int = 0,
+    attempt: int = 0,
+    inc: float = 1.0,
+) -> dict[str, Any]:
+    """Count one step that closed on an independent verdict with no exit=0 evidence.
+
+    Idempotent per ``(step_id, attempt)``. Never raises: a counter must not break a close.
+    """
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "no_scope"}
+    marker = f"{int(step_id or 0)}@{int(attempt or 0)}"
+
+    def _op() -> dict[str, Any]:
+        cur = _b.runtime_kv_get(conn, sid, "scope_metrics", default={}) or {}
+        cur_d = dict(cur) if isinstance(cur, dict) else {}
+        seen = [str(x) for x in (cur_d.get(_EVIDENCE_SUBSTITUTED_SEEN) or []) if str(x).strip()]
+        if int(step_id or 0) > 0 and marker in seen:
+            return {"ok": True, "already": True, "value": cur_d.get(_EVIDENCE_SUBSTITUTED_METRIC, 0)}
+        try:
+            prev = float(cur_d.get(_EVIDENCE_SUBSTITUTED_METRIC) or 0.0)
+        except (TypeError, ValueError):
+            prev = 0.0
+        cur_d[_EVIDENCE_SUBSTITUTED_METRIC] = round(prev + float(inc or 1.0), 3)
+        if int(step_id or 0) > 0:
+            cur_d[_EVIDENCE_SUBSTITUTED_SEEN] = (seen + [marker])[-_EVIDENCE_SUBSTITUTED_SEEN_CAP:]
+        now_fn = getattr(_b, "_now", None)
+        cur_d["updated_ts"] = now_fn() if callable(now_fn) else 0.0
+        _b.runtime_kv_set(conn, sid, "scope_metrics", cur_d)
+        return {"ok": True, "already": False, "value": cur_d[_EVIDENCE_SUBSTITUTED_METRIC]}
+
+    try:
+        run_immediate = getattr(_b, "_run_immediate", None)
+        return dict(run_immediate(conn, _op)) if callable(run_immediate) else _op()
+    except Exception as exc:  # never raise out of a metrics counter
+        return {"ok": False, "error": f"metrics_write_failed: {type(exc).__name__}"}
+
+
 def step_qa_gate(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -1764,12 +1818,18 @@ def step_qa_gate(
         ok = bool(verdict_ok)
     else:
         ok = bool((evidence_ok or verdict_ok) and (verdict_ok or not requires_verdict))
+    substituted = bool(ok and not evidence_ok and verdict_ok)
+    if substituted:
+        # OBS-09: a PASS standing in for a green command is allowed, never silent.
+        with contextlib.suppress(Exception):
+            record_evidence_substituted(conn, scope_id, step_id=step_id, attempt=attempt)
     return {
         **base,
         "ok": ok,
         "applicable": True,
         "evidence_ok": evidence_ok,
         "verdict_ok": verdict_ok,
+        "evidence_substituted": substituted,
         "judge_session": judge_session,
         "judges_passed": judges_passed[:6],
         "judges_failed": judges_failed[:6],

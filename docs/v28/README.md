@@ -1,11 +1,12 @@
 # v28 — master plan
 
-> **Status: in progress — no wave has started.** Branch `v28-master`, cut from `d1bdff5` (the post-tag
-> documentation head of `v27-engine-perfection`; the `v27.0.0` tag itself is `5aad76d`). Nothing in this
-> directory describes shipped behaviour: `Waves 28.0`–`28.23` are all `not started`, the version carriers
-> still read `27.0.0`, and there is **no `v28.0.0` tag, no GitHub Release and no marketplace listing**.
-> Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there
-> with its commit, its CI run and its command output, it did not happen.
+> **Status: in progress — Wave 28.0 has landed locally.** Branch `v28-master`, cut from `d1bdff5` (the
+> post-tag documentation head of `v27-engine-perfection`; the `v27.0.0` tag itself is `5aad76d`). Wave
+> `28.0` (the `v27` residual closure, harness and CI truth gates) is committed and green on the local
+> suite; it is **not** `done` — its pushed CI run is `pending`. `Waves 28.1`–`28.23` are `not started`,
+> the version carriers still read `27.0.0`, and there is **no `v28.0.0` tag, no GitHub Release and no
+> marketplace listing**. Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a
+> wave is not recorded there with its commit, its CI run and its command output, it did not happen.
 
 **Source plan:** [`V28-MASTER-PLAN.md`](V28-MASTER-PLAN.md) — the complete, unified `v28.0` master
 engineering and orchestrator execution plan (`Wave 28.0` through `Wave 28.23`), reconciled against the
@@ -53,13 +54,14 @@ are restated, with more detail, in [§0.2 of the plan](V28-MASTER-PLAN.md#02-ten
 
 ## Wave sequence
 
-Statuses are the honest value for this tree: every wave is `not started`. The theme is a pointer; the
-binding scope, exit gate and pod dispatch for each wave are in
+Statuses are the honest value for this tree: `28.0` has landed locally and is waiting on the CI run that
+measures its landing SHA; every later wave is `not started`. The theme is a pointer; the binding scope,
+exit gate and pod dispatch for each wave are in
 [the plan](V28-MASTER-PLAN.md#0-master-orchestrator-playbook-subagent-dispatch--non-negotiable-engineering-laws).
 
 | Wave | Theme | Status |
 |---|---|---|
-| **28.0** | `v27.0.0` residual closure, Python 3.14 / harness cleanup, CI truth gates | not started |
+| **28.0** | `v27.0.0` residual closure, Python 3.14 / harness cleanup, CI truth gates | `in progress` — local suite green, CI pending |
 | **28.1** | Official Hermes Plugin SDK and marketplace foundation | not started |
 | **28.2** | Lean companion ecosystem bridges (quota, delegation, `ctx.llm`, ACP) | not started |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade, Topic Spaces | not started |

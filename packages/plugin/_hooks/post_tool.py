@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -24,6 +25,8 @@ from .opt_in import _find_role_as_tool_name, _iter_wrapped_tool_calls, _parse_js
 from .telemetry_budget import (
     _args_hash, _check_budget_and_record_span, _consec_err_clear_session, _consec_err_update,
     _extract_error_text, _extract_lockout_path, _failure_streak_update, _is_stale_write_lockout_result,
+    _note_workspace_write_success, record_scope_metric, record_wasted_turn_ratio,
+    submit_evidence_nudge_armed,
 )
 
 
@@ -674,6 +677,12 @@ def _on_post_tool_call(
                     root_swarm_id=coords[0], scope_id=coords[1], keep_since_ts=False, min_interval_s=0.0, ok=True,
                 )
             _failure_streak_update(canon_hint, resolved_tool, _args_hash(eff_args), failed)
+            wrote_ok = any(em["is_write"] and not failed for em in entry_meta)
+            if wrote_ok:
+                # FRIC-03: an edit that landed changes the tree behind a "same args" retry, so the
+                # loop-entropy breaker must start from zero again (edit → pytest → edit → pytest is
+                # a legitimate TDD loop, not a stuck one).
+                _note_workspace_write_success(canon_hint, session_id)
             if any(em["name"] in ("hive_post", "hive_escalate") or (em["is_write"] and not failed) for em in entry_meta):
                 _consec_err_clear_session(canon_hint, session_id)
             else:
@@ -954,6 +963,89 @@ def _has_open_need_decision(conn: Any, scope_id: str, canon_sid: str, session_id
         return False
 
 
+# ── FRIC-04 + OBS-09: shared turn key and first-edit metric ─────────────────────
+#: OBS-09 ``time_to_first_edit_ms`` is written once per (scope, step): the stat answers "how long
+#: until this lane touched the workspace at all", so re-writing it on every later turn would turn
+#: it into "time to latest edit". A small LRU keeps the hook from re-reading the metric row.
+_FIRST_EDIT_LOCK = threading.Lock()
+_FIRST_EDIT_DONE: dict[tuple[str, int], float] = {}
+
+
+def _pre_verify_turn_keys(
+    turn_epoch: Any,
+    attempt: Any = 0,
+    turn_id: Any = "",
+    *,
+    marker: tuple[Any, Any] | None = None,
+) -> list[str]:
+    """Per-turn LRU keys: the host attempt keeps a retry turn separately deduped (v23 C4-REG).
+
+    FRIC-04's "a submit already told this worker" signal is NOT part of this key: it is a
+    one-shot flag (``_hooks/telemetry_budget.submit_evidence_nudge_armed``) that this hook
+    consumes once, so a genuine retry turn is still nudged.
+
+    ``marker`` is the live turn identity (``_rs._turn_epoch_pinned``). Without it the key would
+    conflate two different turns that share a step attempt, and the second one would be silenced
+    for the LRU's whole TTL — the "first turn of a retry answers None" regression.
+    """
+    try:
+        epoch = max(1, int(turn_epoch or 1))
+    except (TypeError, ValueError):
+        epoch = 1
+    try:
+        att = max(0, int(attempt or 0))
+    except (TypeError, ValueError):
+        att = 0
+    keys = [f"ep:{epoch}:att:{att}"]
+    tid = str(turn_id or "").strip()
+    if tid and tid not in keys:
+        keys.append(tid)
+    if marker is not None and (marker[0] is not None or marker[1] is not None):
+        keys = [f"turn:{marker[0]}@{marker[1]}|{k}" for k in keys]
+    return keys
+
+
+def _record_first_edit_ms(conn: Any, scope_id: str, step: Mapping[str, Any] | None) -> int:
+    """OBS-09: write ``time_to_first_edit_ms`` (this turn's wall clock minus the step's start)."""
+    try:
+        step_id = int((step or {}).get("step_id") or 0)
+    except (TypeError, ValueError):
+        step_id = 0
+    sid = str(scope_id or "").strip()
+    if conn is None or not sid or step_id <= 0 or not step:
+        return 0
+    try:
+        started = float((step or {}).get("started_ts") or 0.0)
+    except (TypeError, ValueError):
+        started = 0.0
+    if started <= 0.0:
+        return 0
+    key = (sid, step_id)
+    with _FIRST_EDIT_LOCK:
+        if key in _FIRST_EDIT_DONE:
+            return 0
+        if len(_FIRST_EDIT_DONE) > 512:
+            _FIRST_EDIT_DONE.clear()
+        _FIRST_EDIT_DONE[key] = -1.0  # claim before writing, so two threads cannot double-write
+    ms = max(0, int(round((time.time() - started) * 1000.0)))
+    res = record_scope_metric(conn, sid, "time_to_first_edit_ms", value=ms)
+    with _FIRST_EDIT_LOCK:
+        if res.get("ok"):
+            _FIRST_EDIT_DONE[key] = float(ms)
+        else:  # transient write failure: leave it writable for the next mutating turn
+            _FIRST_EDIT_DONE.pop(key, None)
+    return ms
+
+
+def _record_gate_block(conn: Any, scope_id: str) -> None:
+    """OBS-09: count a terminal turn the gate refused and refresh ``wasted_turn_ratio``."""
+    sid = str(scope_id or "").strip()
+    if conn is None or not sid:
+        return
+    record_scope_metric(conn, sid, "gate_blocks", inc=1)
+    record_wasted_turn_ratio(conn, sid)
+
+
 def _on_pre_verify(
     *,
     session_id: str = "",
@@ -1018,6 +1110,11 @@ def _on_pre_verify(
         req_cmd = step_req_cmd if step_active else ""
         needs_ev = bool(profile.requires_evidence_by_default or step_req_cmd)
 
+        if step_active:
+            # OBS-09: this hook only reaches here on a mutating turn of an active step, so the
+            # first time it does IS the first workspace edit — write the stat once per step.
+            _record_first_edit_ms(conn, scope_id, step)
+
         if not needs_ev:
             ev_ok = True
         elif step_active:
@@ -1054,10 +1151,19 @@ def _on_pre_verify(
         if not missing:
             return None
 
-        # Per-turn LRU: max 1 nudge per turn without killing verification on retries
-        turn_key = str(kwargs.get("turn_id") or f"ep:{turn_epoch}:att:{int(attempt or 0)}")
-        if _rs._nudged_turn_check_and_mark(canon_sid, turn_key):
+        # Per-turn LRU: max 1 nudge per turn without killing verification on retries.
+        # FRIC-04: if `hive_submit` already rejected this turn for missing evidence, the worker
+        # has been told — consume the one-shot flag and stay quiet rather than appending a second
+        # continue. A genuine retry turn arms nothing, so it is still nudged (v23 C4-REG).
+        if submit_evidence_nudge_armed(canon_sid, turn_epoch):
             return None
+        turn_keys = _pre_verify_turn_keys(
+            turn_epoch, attempt, kwargs.get("turn_id"), marker=_rs._turn_epoch_pinned(canon_sid)
+        )
+        if any(_rs._nudged_turn_check_and_mark(canon_sid, k) for k in turn_keys):
+            return None
+        # OBS-09: a terminal turn this gate refused is wasted work — count it and refresh the ratio.
+        _record_gate_block(conn, scope_id)
 
         label = str((step or {}).get("name") or "").strip() or profile.name
         count = len(changed_paths) if changed_paths else 1
