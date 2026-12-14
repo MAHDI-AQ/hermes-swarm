@@ -9,8 +9,9 @@ reader can tell a refactor from a semantic break.
 `08c9372b6972e7335b9dcf72afcb717d0ccdbb9d`) on commit `5aad76d`, pushed to `origin` and read back as
 `08c9372` → `5aad76d`. The tagged tree is CI run **49189565557**, green on all six jobs (Windows,
 macOS, Linux, desktop browser, host-doctor, docs) with SwarmBench `15/15` and no production gap open.
-Three documentation commits follow the tag — `ec91377` (tag and tagged-run receipt), `03e994f`
-(desktop counts), `b1bd28b` (completion report) — so this entry describes the tree at `b1bd28b`.
+Documentation commits follow the tag — `ec91377` (tag and tagged-run receipt), `03e994f` (desktop
+counts), `b1bd28b` (completion report), then the docs corrections — so this entry describes the tree at
+`b1bd28b` plus those corrections.
 **No GitHub Release and no marketplace listing** — the tag is the artifact. The tag message's
 "Additive persistence 9 → 10" line is stale: `SCHEMA_VERSION` stays `9` and no migration exists; see
 the erratum in [`docs/v27/README.md`](docs/v27/README.md).

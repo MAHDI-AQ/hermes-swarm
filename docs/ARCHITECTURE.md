@@ -1,7 +1,7 @@
 # Architecture — `hermes-swarm`
 
 > **Current tree:** `27.0.0` — **tagged** as the annotated `v27.0.0` (tag object `08c9372`, peeling to
-> commit `5aad76d`; head `b1bd28b` is three docs-only commits later). The public surface is unchanged
+> commit `5aad76d`; the docs-only head is later). The public surface is unchanged
 > from v26: `9` `hive_*` tools, `18` host hooks, `6` commands, `2` skills, `Board API "v": 3`,
 > `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2`. The v27 waves changed behaviour *inside*
 > those boundaries — no tenth tool, no hook removal, no schema migration, no new module boundary — and

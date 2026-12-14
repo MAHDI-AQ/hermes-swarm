@@ -14,7 +14,8 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > desktop browser, host-doctor, docs); SwarmBench is `15/15` with no production gap open. The version
 > is in lockstep across `plugin.yaml`, both bundled skills, the desktop package manifest, the generated
 > `plugin.js` and every Python manifest-version fallback at the documentation head, which is three
-> docs-only commits after the tag (`ec91377`, `03e994f`, `b1bd28b`). There is **no GitHub Release and
+> docs-only commits after the tag (`ec91377`, `03e994f`, `b1bd28b` and the docs corrections that
+> followed them). There is **no GitHub Release and
 > no marketplace listing**, so the release is not published to any registry: install from a checkout
 > of the tag (`git checkout v27.0.0`).
 > The previous release is the annotated tag `v26.0.0`; the tag before it is `v25.0.0` on
@@ -225,8 +226,8 @@ pretend otherwise.
 ## Known limitations
 
 - **v27.0.0 is tagged and is not published to a registry.** The annotated tag `v27.0.0` (`08c9372`)
-  peels to `5aad76d`, and three docs-only commits follow it (`ec91377`, `03e994f`, `b1bd28b`) without
-  moving the tag. GitHub Releases and the marketplace listing are still empty, so a tag is the
+  peels to `5aad76d`, and docs-only commits follow it (`ec91377`, `03e994f`, `b1bd28b`, then the docs
+  corrections) without moving the tag. GitHub Releases and the marketplace listing are still empty, so a tag is the
   artifact: install with `git checkout v27.0.0` or from a checkout. The tag message's
   "Additive persistence 9 → 10" line is stale — `SCHEMA_VERSION` stays `9` and no migration was
   needed; see the erratum in [docs/v27/README.md](docs/v27/README.md).
