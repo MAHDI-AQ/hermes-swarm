@@ -55,6 +55,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "max_cost_usd_default": 0.0,
     "default_epoch_cap": 10,
     "auto_model_routing": False,
+    "delegation_provider_opt_in": False,
     "notify_on_complete": True,
     "isolation_mode": "auto",
     "tier3_overnight_policy": "queue",

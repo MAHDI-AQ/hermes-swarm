@@ -770,6 +770,28 @@ def _run_scope(
     return actions
 
 
+def _wake_due_quota_timers(conn: sqlite3.Connection, *, ctx: Any = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Wave 28.2A: fire ``paused_quota_timer`` wakes via ``_host/quota_bridge`` (fail-open)."""
+    qb: Any = None
+    with contextlib.suppress(Exception):
+        from .._host import quota_bridge as qb  # type: ignore[import-not-found]
+    if qb is None:
+        with contextlib.suppress(Exception):
+            import importlib
+
+            qb = importlib.import_module("_host.quota_bridge")
+    fn = getattr(qb, "wake_due_quota_pauses", None) if qb is not None else None
+    if not callable(fn):
+        return []
+    try:
+        return list(
+            fn(conn, ctx=ctx, now=now, bus_mod=_state._bus(), loop_driver=_state._loop_driver()) or []
+        )
+    except Exception as exc:  # noqa: BLE001 - one alarm must never break the sweep
+        _state._log.debug("watchdog quota wake pass skipped: %s", exc)
+        return []
+
+
 def _scope_key(scope: dict[str, Any]) -> tuple[float, float, str]:
     """Deterministic resume-cursor key; matches ``ORDER BY depth, created_ts`` plus scope_id."""
     return (float(scope.get("depth") or 0.0), float(scope.get("created_ts") or 0.0), str(scope.get("scope_id") or ""))
@@ -990,6 +1012,10 @@ def run_once(
     ]
     open_scopes.sort(key=_scope_key)
     all_actions: list[dict[str, Any]] = []
+    # Wave 28.2A: persisted paused_quota_timer alarms fire at reset_at + 60s even when the
+    # scope's watchdog is muted (the pause itself mutes stall rules, not the alarm clock).
+    with contextlib.suppress(Exception):
+        all_actions.extend(_wake_due_quota_timers(conn, ctx=eff_ctx, now=now_ts))
     replayed_roots: set[str] = set()
     truncated = False
     visited = 0

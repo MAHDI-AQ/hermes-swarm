@@ -339,7 +339,13 @@ def register(ctx: Any) -> None:
                 section_reg(section_id, section_fn, **section_kw)
             except Exception as exc:
                 _rs.logger.warning("hermes-swarm prompt section %s registration skipped: %s", section_id, exc)
-    _hooks._register_delegation_provider(ctx)
+    # v28 Wave 28.2B: advanced-delegation owns delegation routing; the legacy swarm
+    # DelegationProvider is opt-in only (``delegation_provider_opt_in: true``).
+    try:
+        if bool(_rs.get_runtime_config().get("delegation_provider_opt_in")):
+            _hooks._register_delegation_provider(ctx)
+    except Exception as exc:
+        _rs.logger.debug("hermes-swarm DelegationProvider gate skipped: %s", exc)
 
     for hook_name, fn in (
         ("subagent_start", _hooks._on_subagent_start), ("subagent_stop", _hooks._on_subagent_stop),

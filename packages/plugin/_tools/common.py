@@ -68,10 +68,21 @@ def _host_resolve_agent_cwd_fn() -> Any:
 def resolve_agent_cwd(ctx: Any = None) -> str:
     """The agent session's working directory, never the gateway daemon's own.
 
-    Resolution order, cheapest first: the host's public resolver, the plugin context's session
-    cwd, the lane's ``SWARM_WORKSPACE_ROOT``, then this process's cwd as the last resort. Always
-    returns a non-empty absolute string; never raises.
+    Resolution order, cheapest first: the plugin context's session cwd, the host's public
+    resolver, the lane's ``SWARM_WORKSPACE_ROOT``, then this process's cwd as the last resort.
+    The context's session folder is authoritative for the turn; a host resolver that falls back
+    to the daemon's launch directory must never override it. Always returns a non-empty absolute
+    string; never raises.
     """
+    ctx_obj = ctx if ctx is not None else getattr(_t, "get_ctx", lambda: None)()
+    getter = getattr(ctx_obj, "session_cwd", None) if ctx_obj is not None else None
+    if callable(getter):
+        try:
+            text = str(getter() or "").strip()
+        except Exception:
+            text = ""
+        if text and os.path.isdir(text):
+            return text
     fn = _host_resolve_agent_cwd_fn()
     if callable(fn):
         # Hosts differ on whether the resolver takes the context; try both, cheapest first.
@@ -85,15 +96,6 @@ def resolve_agent_cwd(ctx: Any = None) -> str:
             text = str(value or "").strip()
             if text and os.path.isdir(text):
                 return text
-    ctx_obj = ctx if ctx is not None else getattr(_t, "get_ctx", lambda: None)()
-    getter = getattr(ctx_obj, "session_cwd", None) if ctx_obj is not None else None
-    if callable(getter):
-        try:
-            text = str(getter() or "").strip()
-        except Exception:
-            text = ""
-        if text and os.path.isdir(text):
-            return text
     for name in ("SWARM_WORKSPACE_ROOT", "HERMES_SESSION_CWD"):
         text = str(os.environ.get(name) or "").strip()
         if text and os.path.isdir(text):

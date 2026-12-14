@@ -50,6 +50,98 @@ export const SWARM_QUICK_SETTING_FALLBACK = {
   }
 }
 
+export const DELEGATION_CONFIG_COMMAND = 'hermes delegation config'
+
+const SWARM_DELEGATION_VIEW_EMPTY = () => ({
+  activeBackend: 'default',
+  defaultProfile: '',
+  defaultRoute: '',
+  profiles: [],
+  routes: [],
+  source: 'unavailable'
+})
+
+function delegationBackendBlocksOf(raw) {
+  if (!raw || typeof raw !== 'object') return { backend: '', blocks: {} }
+  const section = raw.delegation && typeof raw.delegation === 'object' ? raw.delegation : raw
+  if (section.backends && typeof section.backends === 'object') {
+    return { backend: String(section.backend || raw.active_backend || ''), blocks: section.backends }
+  }
+  if (raw.model_map || raw.profile_routes || raw.active_backend) {
+    return { backend: String(raw.active_backend || raw.backend || ''), blocks: raw }
+  }
+  return { backend: String(section.backend || ''), blocks: section }
+}
+
+/**
+ * Read-only projection of `delegation.backends.{model_map,profile_routes}`. Secret values
+ * (`api_key`, tokens) are never copied into the UI model; only a `hasKey` boolean survives.
+ */
+export function normalizeDelegationRoutes(raw) {
+  const { backend, blocks } = delegationBackendBlocksOf(raw)
+  const modelMap = blocks && blocks.model_map && typeof blocks.model_map === 'object' ? blocks.model_map : {}
+  const profileRoutes = blocks && blocks.profile_routes && typeof blocks.profile_routes === 'object' ? blocks.profile_routes : {}
+  const rawOptions = Array.isArray(modelMap.options) ? modelMap.options : []
+  const routes = rawOptions
+    .filter(entry => entry && typeof entry === 'object' && String(entry.name || '').trim())
+    .map(entry => ({
+      description: String(entry.description || ''),
+      hasKey: Boolean(entry.api_key || entry.has_api_key),
+      model: String(entry.model || ''),
+      name: String(entry.name).trim(),
+      provider: String(entry.provider || ''),
+      reasoningEffort: String(entry.reasoning_effort || ''),
+      serviceTier: String(entry.service_tier || '')
+    }))
+  const rawProfiles = Array.isArray(profileRoutes.profiles) ? profileRoutes.profiles : []
+  const profiles = rawProfiles
+    .filter(entry => entry && typeof entry === 'object' && String(entry.name || entry.profile || '').trim())
+    .map(entry => ({
+      description: String(entry.description || ''),
+      name: String(entry.name || entry.profile).trim()
+    }))
+  return {
+    activeBackend: String(backend || 'default').trim() || 'default',
+    defaultProfile: String(profileRoutes.default || '').trim(),
+    defaultRoute: String(modelMap.default || '').trim(),
+    profiles,
+    routes
+  }
+}
+
+async function fetchDelegationRoutes() {
+  if (!host || typeof host.request !== 'function') return { ...SWARM_DELEGATION_VIEW_EMPTY(), ok: false }
+  try {
+    const res = await host.request('plugin.hermes-swarm.delegation_routes', {})
+    const raw = res && (res.snapshot || res)
+    const parsed = normalizeDelegationRoutes(raw)
+    if (parsed.routes.length || parsed.profiles.length) {
+      return { ...parsed, ok: true, source: 'plugin.rpc' }
+    }
+  } catch {
+    /* older host or stopped backend: try the settings/list door below */
+  }
+  try {
+    const res = await host.request('plugins.manage', { action: 'list' })
+    const row = swarmPluginRowOf(res)
+    const raw = row && (row.delegation_routes || row.advanced_delegation || (row.settings && row.settings.delegation) || null)
+    if (raw) return { ...normalizeDelegationRoutes(raw), ok: true, source: 'plugins.manage' }
+  } catch {
+    /* fall through to config.get */
+  }
+  try {
+    const res = await host.request('config.get', { key: 'full' })
+    const raw = res && (res.config || res)
+    const parsed = normalizeDelegationRoutes(raw)
+    if (parsed.routes.length || parsed.profiles.length) {
+      return { ...parsed, ok: true, source: 'config.get' }
+    }
+  } catch {
+    /* the gateway may not expose delegation config through config.get */
+  }
+  return { ...SWARM_DELEGATION_VIEW_EMPTY(), ok: false, source: 'unavailable' }
+}
+
 const SWARM_SETTINGS_CACHE_KEY = 'settings.schema.v2'
 
 const SWARM_SETTING_TYPES = new Set(['boolean', 'enum', 'json', 'number', 'secret', 'string'])
@@ -299,9 +391,22 @@ export function SwarmSettingsPage({ ctx }) {
   const [draft, setDraft] = useState({})
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [status, setStatus] = useState({ kind: 'idle', text: '' })
+  const [delegation, setDelegation] = useState(() => ({ ...SWARM_DELEGATION_VIEW_EMPTY(), loaded: false }))
 
   const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
   const allFields = useMemo(() => [...groups.quick, ...groups.advanced], [groups])
+
+  useEffect(() => {
+    let live = true
+    ;(async () => {
+      const res = await fetchDelegationRoutes()
+      if (!live) return
+      setDelegation({ ...res, loaded: true })
+    })()
+    return () => {
+      live = false
+    }
+  }, [ctx])
 
   useEffect(() => {
     let live = true
@@ -468,6 +573,148 @@ export function SwarmSettingsPage({ ctx }) {
           ]
         },
         'advanced'
+      ),
+      jsxs(
+        'section',
+        {
+          className: 'hsw-settings-group hsw-settings-delegation',
+          'aria-labelledby': 'hsw-settings-delegation',
+          'data-hsw-delegation-routes': 'readonly',
+          children: [
+            jsx(
+              'h3',
+              { id: 'hsw-settings-delegation', className: 'hsw-section-label', children: 'Advanced Delegation Routes (read-only)' },
+              'h'
+            ),
+            jsx(
+              'div',
+              {
+                className: 'hsw-dim hsw-settings-hint',
+                children: 'Active routes are owned by Hermes advanced-delegation (delegation.backends). They are shown here read-only.'
+              },
+              'hint'
+            ),
+            delegation.routes.length
+              ? jsx(
+                  'div',
+                  {
+                    className: 'hsw-settings-delegation-list',
+                    'data-hsw-delegation-list': 'routes',
+                    children: delegation.routes.map(route =>
+                      jsx(
+                        'div',
+                        {
+                          className: 'hsw-settings-row',
+                          'data-hsw-delegation-route': route.name,
+                          children: [
+                            jsx(
+                              'div',
+                              {
+                                className: 'hsw-settings-row-label',
+                                children: [
+                                  jsx(
+                                    'div',
+                                    {
+                                      className: 'hsw-settings-label',
+                                      children: `${route.name}${route.name === delegation.defaultRoute ? ' · default' : ''}`
+                                    },
+                                    'name'
+                                  ),
+                                  jsx(
+                                    'div',
+                                    {
+                                      className: 'hsw-settings-desc hsw-dim',
+                                      children: [
+                                        route.description,
+                                        route.model ? `${route.provider ? route.provider + '/' : ''}${route.model}` : '',
+                                        route.reasoningEffort ? `reasoning ${route.reasoningEffort}` : '',
+                                        route.serviceTier ? `tier ${route.serviceTier}` : ''
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')
+                                    },
+                                    'desc'
+                                  )
+                                ]
+                              },
+                              'lbl'
+                            )
+                          ]
+                        },
+                        route.name
+                      )
+                    )
+                  },
+                  'routes'
+                )
+              : jsx(
+                  'div',
+                  {
+                    className: 'hsw-dim hsw-settings-hint',
+                    'data-hsw-delegation-empty': 'true',
+                    children:
+                      delegation.loaded && delegation.source === 'unavailable'
+                        ? 'No active routes were exposed by this gateway; configure them in Hermes.'
+                        : 'No active model_map routes configured.'
+                  },
+                  'noroutes'
+                ),
+            delegation.profiles.length
+              ? jsx(
+                  'div',
+                  {
+                    className: 'hsw-settings-delegation-list',
+                    'data-hsw-delegation-list': 'profiles',
+                    children: delegation.profiles.map(profile =>
+                      jsx(
+                        'div',
+                        {
+                          className: 'hsw-settings-row',
+                          'data-hsw-delegation-profile': profile.name,
+                          children: [
+                            jsx(
+                              'div',
+                              {
+                                className: 'hsw-settings-row-label',
+                                children: [
+                                  jsx(
+                                    'div',
+                                    {
+                                      className: 'hsw-settings-label',
+                                      children: `${profile.name}${profile.name === delegation.defaultProfile ? ' · default' : ''}`
+                                    },
+                                    'name'
+                                  ),
+                                  profile.description
+                                    ? jsx('div', { className: 'hsw-settings-desc hsw-dim', children: profile.description }, 'desc')
+                                    : null
+                                ]
+                              },
+                              'lbl'
+                            )
+                          ]
+                        },
+                        profile.name
+                      )
+                    )
+                  },
+                  'profiles'
+                )
+              : null,
+            jsxs(
+              'div',
+              {
+                className: 'hsw-settings-delegation-command',
+                children: [
+                  jsx('span', { className: 'hsw-dim', children: 'Configure in Hermes: ' }, 'lbl'),
+                  jsx('code', { className: 'hsw-mono', 'data-hsw-delegation-command': DELEGATION_CONFIG_COMMAND, children: DELEGATION_CONFIG_COMMAND }, 'cmd')
+                ]
+              },
+              'cmd'
+            )
+          ]
+        },
+        'delegation'
       ),
       jsxs(
         'div',

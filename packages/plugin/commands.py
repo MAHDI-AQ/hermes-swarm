@@ -188,6 +188,90 @@ def _swarm_usage(alias: str = "") -> str:
         return _SWARM_USAGE + "\n(`/swarm-status` is the long spelling of `/swarm status`.)\n"
     return _SWARM_USAGE
 
+
+def _host_extension_module(name: str) -> Any:
+    """Resolve ``_host/<name>.py`` for package, test-kit, or bare import modes (fail-safe)."""
+    candidates: list[str] = []
+    if __package__:
+        candidates.append(f"{__package__}._host.{name}")
+    candidates.extend((f"_host.{name}", f"packages.plugin._host.{name}"))
+    for modname in candidates:
+        mod = sys.modules.get(modname)
+        if mod is not None:
+            return mod
+    for modname in candidates:
+        try:
+            return importlib.import_module(modname)
+        except Exception:
+            continue
+    for modname, mod in list(sys.modules.items()):
+        if modname.endswith(f"._host.{name}") or modname == f"_host.{name}":
+            return mod
+    return None
+
+
+def _ensure_v28_services(ctx: Any) -> dict[str, Any]:
+    """Idempotent plugin-registration side effects for Wave 28.2B (never raises).
+
+    * registers the plugin's one-shot auxiliary LLM tasks with ``ctx.register_auxiliary_task``;
+    * installs the ``hive_spawn`` route/profile_route bridge;
+    * registers the read-only ``plugin.hermes-swarm.delegation_routes`` RPC used by the
+      Cockpit settings page;
+    * never registers a competing ``DelegationProvider`` (advanced-delegation stays the owner).
+    """
+    out: dict[str, Any] = {}
+    try:
+        acp_mod = _host_extension_module("acp_worker")
+        if acp_mod is not None and callable(getattr(acp_mod, "register_ctx_services", None)):
+            out["acp"] = acp_mod.register_ctx_services(ctx)
+    except Exception as exc:
+        _log = getattr(_rs, "logger", None)
+        if _log is not None:
+            _log.debug("hermes-swarm auxiliary task registration skipped: %s", exc)
+    try:
+        dc_mod = _host_extension_module("delegation_compat")
+        if dc_mod is not None and callable(getattr(dc_mod, "install_spawn_bridge", None)):
+            out["delegation"] = dc_mod.install_spawn_bridge(ctx)
+        register_rpc = getattr(ctx, "register_rpc", None)
+        if callable(register_rpc) and dc_mod is not None and callable(getattr(dc_mod, "active_routes_snapshot", None)):
+            if id(ctx) not in _V28_RPC_REGISTERED:
+                def _delegation_routes_rpc(params: Any = None, *, session_id: str = "", **kwargs: Any) -> dict[str, Any]:
+                    return dc_mod.active_routes_snapshot(ctx)
+
+                try:
+                    register_rpc("delegation_routes", _delegation_routes_rpc)
+                    _V28_RPC_REGISTERED.add(id(ctx))
+                    out["delegation_routes_rpc"] = True
+                except Exception as exc:
+                    _log = getattr(_rs, "logger", None)
+                    if _log is not None:
+                        _log.debug("hermes-swarm delegation routes RPC skipped: %s", exc)
+    except Exception as exc:
+        _log = getattr(_rs, "logger", None)
+        if _log is not None:
+            _log.debug("hermes-swarm delegation route bridge skipped: %s", exc)
+    return out
+
+
+_V28_RPC_REGISTERED: set[int] = set()
+
+
+def _delegation_routes_text(ctx: Any) -> str:
+    """Read-only route/profile table shown by ``/swarm routes`` (advanced-delegation reuse)."""
+    dc = _host_extension_module("delegation_compat")
+    fn = getattr(dc, "format_routes_text", None) if dc is not None else None
+    if callable(fn):
+        try:
+            return str(fn(ctx) or "")
+        except Exception as exc:
+            _log = getattr(_rs, "logger", None)
+            if _log is not None:
+                _log.debug("hermes-swarm delegation routes text failed: %s", exc)
+    return (
+        "hermes-swarm delegation routes: advanced-delegation reader unavailable.\n"
+        "  Configure routes in Hermes: hermes delegation config"
+    )
+
 _SWARM_LAUNCH_TEXT = (
     "Start a persistent-teammate swarm for {target} (see the `hermes-swarm:swarm` skill)."
 )
@@ -2346,6 +2430,7 @@ def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
 
 def _make_swarm_launch_handler(ctx: Any):
     """`/swarm <goal|status|pause|resume|stop|help>` — one verb per intention."""
+    _ensure_v28_services(ctx)
 
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
         raw = (raw_args or "").strip()
@@ -2353,6 +2438,8 @@ def _make_swarm_launch_handler(ctx: Any):
         session = (session_id or "").strip() or _rs._session_env_session()
         if not raw or low in {"help", "?"}:
             return _swarm_usage()
+        if low in {"routes", "delegation", "delegation routes", "delegation --show"}:
+            return _delegation_routes_text(ctx)
         hist = _history_rest(raw)
         if hist is not None:
             return _history_text(ctx, session, hist)

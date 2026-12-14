@@ -184,6 +184,24 @@ def test_resolve_agent_cwd_prefers_the_session_folder_over_the_daemon_cwd(tmp_pa
     assert Path(fallback).is_absolute()
 
 
+def test_resolve_agent_cwd_host_resolver_cannot_override_the_session_folder(tmp_path, monkeypatch):
+    """A host resolver that falls back to the daemon launch dir must not hide the session cwd."""
+    tools = load("tools")
+    common = sys.modules[tools.resolve_agent_cwd.__module__]
+    session_dir = tmp_path / "session-project"
+    session_dir.mkdir()
+    monkeypatch.setattr(common, "_HOST_RESOLVE_PROBED", True)
+    monkeypatch.setattr(common, "_HOST_RESOLVE_AGENT_CWD", lambda: Path(os.getcwd()))
+
+    class _SessionCtx:
+        def session_cwd(self):
+            return str(session_dir)
+
+    assert Path(tools.resolve_agent_cwd(_SessionCtx())) == session_dir
+    # Without a session cwd, the host resolver is still the next-best answer.
+    assert Path(tools.resolve_agent_cwd()) == Path(os.getcwd())
+
+
 def test_delivery_prefers_emit_to_session_for_plugins_isolation_host():
     """``plugins.isolation: host`` only offers ``emit_to_session``; both modes deliver."""
     host_ctx = _Ctx()
