@@ -122,7 +122,27 @@ def bind_scope_owner(root_swarm_id: str):
     yield None
 
 
-def _resolve_model_tier_spec(ctx: Any, tier_name: str) -> dict[str, Any]:
+def _resolve_model_tier_spec(
+    ctx: Any,
+    tier_name: str,
+    *,
+    role_profile: str = "",
+    scope_id: str = "",
+    fanout: int = 0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Resolve tier route at 28.2A: raw config → quota fallback (>=90%) → budget downshift."""
+    out = _model_tier_spec_raw(ctx, tier_name)
+    out = _apply_quota_tier_fallback(
+        ctx, out, tier_name=tier_name, role_profile=role_profile, scope_id=scope_id, fanout=fanout, now=now
+    )
+    out = _apply_budget_to_tier_spec(
+        ctx, out, tier_name=tier_name, role_profile=role_profile, scope_id=scope_id, now=now
+    )
+    return out
+
+
+def _model_tier_spec_raw(ctx: Any, tier_name: str) -> dict[str, Any]:
     """Resolve model, provider, reasoning_effort, and service_tier from swarm_model_tiers and plugin config."""
     out: dict[str, Any] = {"model": None, "provider": None, "reasoning_effort": None, "service_tier": None}
     norm_tier = str(tier_name or "").strip().lower()
@@ -168,6 +188,397 @@ def _resolve_model_tier_spec(ctx: Any, tier_name: str) -> dict[str, Any]:
                 if val and _apply_entry(val):
                     return out
     return out
+
+
+# ── Wave 28.2A: quota route fallback, credential rotation & budget reserve ────
+QUOTA_HIGH_FANOUT_MIN = 4
+
+
+def _load_plugin_submodule(dotted: str) -> Any:
+    """Resolve a sibling plugin submodule (``_host.quota_bridge``, ``_hooks.telemetry_budget``)."""
+    names = [f"{_PLUGIN_PKG}.{dotted}"] if _PLUGIN_PKG else []
+    names.append(dotted)
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+        with contextlib.suppress(Exception):
+            return importlib.import_module(name)
+    with contextlib.suppress(Exception):
+        plugin_dir = str(_PLUGIN_DIR)
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
+        return importlib.import_module(dotted)
+    return None
+
+
+def _load_quota_bridge() -> Any:
+    return _load_plugin_submodule("_host.quota_bridge")
+
+
+def _load_telemetry_budget() -> Any:
+    return _load_plugin_submodule("_hooks.telemetry_budget")
+
+
+def _quota_default_provider(ctx: Any, spec: dict[str, Any] | None = None) -> str:
+    prov = str((spec or {}).get("provider") or "").strip()
+    if prov:
+        return prov
+    if ctx is not None and hasattr(ctx, "get_config"):
+        with contextlib.suppress(Exception):
+            prov = str(ctx.get_config("provider", "") or "").strip()
+    if not prov and ctx is not None:
+        prov = str(getattr(ctx, "provider", "") or "").strip()
+    return prov
+
+
+def _apply_quota_tier_fallback(
+    ctx: Any,
+    out: dict[str, Any],
+    *,
+    tier_name: str = "",
+    role_profile: str = "",
+    scope_id: str = "",
+    fanout: int = 0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Step a child route down when its provider is at/above 90% headroom (cache-only)."""
+    qb = _load_quota_bridge()
+    if qb is None:
+        return out
+    provider = _quota_default_provider(ctx, out)
+    if not provider:
+        return out
+    model = str(out.get("model") or "")
+    override: dict[str, Any] | None = None
+    with contextlib.suppress(Exception):
+        override = qb.route_override_for(provider, scope_id=scope_id, now=now)
+    if isinstance(override, dict) and override.get("new_provider"):
+        # Self-heal: once the cache shows the provider below 90% again, drop the override.
+        with contextlib.suppress(Exception):
+            hd = qb.read_provider_headroom(provider, ctx=ctx, now=now, allow_host=False)
+            used = hd.get("used_percent")
+            if hd.get("available") and used is not None and float(used) < qb.QUOTA_EXHAUSTED_PERCENT:
+                qb.clear_route_downshift(provider, scope_id=scope_id)
+                override = None
+    if isinstance(override, dict) and override.get("new_provider"):
+        out["provider"] = str(override.get("new_provider") or out.get("provider") or "") or None
+        if override.get("new_model"):
+            out["model"] = str(override["new_model"])
+        if override.get("reasoning_effort"):
+            out["reasoning_effort"] = str(override["reasoning_effort"])
+        if override.get("service_tier"):
+            out["service_tier"] = str(override["service_tier"])
+        out["quota_fallback"] = {
+            "action": "downshift",
+            "from_provider": provider,
+            "route": str(override.get("route") or ""),
+            "provider": out["provider"],
+            "model": out["model"],
+            "reason": "route_override",
+        }
+        return out
+    high_fanout = bool(fanout and int(fanout) >= QUOTA_HIGH_FANOUT_MIN)
+    try:
+        decision = qb.route_fallback_decision(
+            provider,
+            "",
+            ctx=ctx,
+            current_model=model,
+            now=now,
+            allow_host=False,
+            high_fanout=high_fanout,
+        )
+    except Exception:
+        return out
+    if not isinstance(decision, dict):
+        return out
+    action = str(decision.get("action") or "")
+    if action == "downshift":
+        if decision.get("new_provider"):
+            out["provider"] = str(decision["new_provider"])
+        if decision.get("new_model"):
+            out["model"] = str(decision["new_model"])
+        if decision.get("reasoning_effort"):
+            out["reasoning_effort"] = str(decision["reasoning_effort"])
+        if decision.get("service_tier"):
+            out["service_tier"] = str(decision["service_tier"])
+        out["quota_fallback"] = {
+            "action": "downshift",
+            "from_provider": provider,
+            "route": str(decision.get("route") or ""),
+            "provider": out.get("provider"),
+            "model": out.get("model"),
+            "used_percent": decision.get("used_percent"),
+            "reason": str(decision.get("reason") or "quota_90"),
+        }
+        with contextlib.suppress(Exception):
+            qb.record_route_downshift(
+                provider,
+                {
+                    "route": decision.get("route"),
+                    "provider": decision.get("new_provider"),
+                    "model": decision.get("new_model"),
+                    "reasoning_effort": decision.get("reasoning_effort"),
+                    "service_tier": decision.get("service_tier"),
+                },
+                scope_id=scope_id,
+                ts=now,
+            )
+    elif action == "park":
+        out["quota_park"] = {
+            "park": decision.get("park") or "paused_quota_timer",
+            "provider": provider,
+            "used_percent": decision.get("used_percent"),
+            "reset_at": decision.get("reset_at"),
+            "wake_at": decision.get("wake_at"),
+        }
+    return out
+
+
+def _apply_budget_to_tier_spec(
+    ctx: Any,
+    out: dict[str, Any],
+    *,
+    tier_name: str = "",
+    role_profile: str = "",
+    scope_id: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Downshift helpers to the fast route and clamp effort per the scope's budget phase."""
+    tb = _load_telemetry_budget()
+    if tb is None:
+        return out
+    try:
+        sid = scope_id
+        if not sid:
+            fn = getattr(tb, "active_budget_scope", None)
+            sid = str(fn() or "") if callable(fn) else ""
+        adj = tb.downshift_for_budget(sid, role_profile, now=now)
+    except Exception:
+        return out
+    if not isinstance(adj, dict):
+        return out
+    out["budget_phase"] = adj.get("phase")
+    if adj.get("downshift"):
+        out["budget_downshift"] = True
+    if adj.get("use_fast_route") and tier_name != "fast":
+        with contextlib.suppress(Exception):
+            fast = _model_tier_spec_raw(ctx, "fast")
+            for key in ("model", "provider", "reasoning_effort", "service_tier"):
+                val = fast.get(key)
+                if val:
+                    out[key] = val
+    effort = str(out.get("reasoning_effort") or "").strip().lower()
+    steps = int(adj.get("effort_steps_down") or 0)
+    if effort and steps > 0:
+        with contextlib.suppress(Exception):
+            out["reasoning_effort"] = tb.step_down_effort(
+                effort, steps=steps, model=str(out.get("model") or ""), provider=str(out.get("provider") or "")
+            )
+        out["_budget_effort_clamped"] = True
+    if adj.get("allowed") is False:
+        out["budget_locked"] = True
+        out["budget_message"] = str(adj.get("message") or "")
+    if sid:
+        out["_budget_scope_id"] = sid
+    return out
+
+
+def quota_route_decision(
+    ctx: Any,
+    *,
+    provider: str = "",
+    account_label: str = "",
+    model: str = "",
+    role_profile: str = "",
+    scope_id: str = "",
+    fanout: int = 0,
+    routes: Any = None,
+    now: float | None = None,
+    allow_host: bool = False,
+) -> dict[str, Any]:
+    """Wave 28.2A spawn-time guard: ``keep`` / ``downshift`` / ``park`` on >=90% headroom."""
+    qb = _load_quota_bridge()
+    high_fanout = bool(fanout and int(fanout) >= QUOTA_HIGH_FANOUT_MIN)
+    if qb is None:
+        return {
+            "ok": False,
+            "action": "keep",
+            "reason": "quota_bridge_unavailable",
+            "provider": str(provider or ""),
+            "model": str(model or ""),
+            "fanout": int(fanout or 0),
+            "high_fanout": high_fanout,
+        }
+    prov = str(provider or _quota_default_provider(ctx)).strip()
+    if not prov:
+        return {
+            "ok": False,
+            "action": "keep",
+            "reason": "no_provider",
+            "provider": "",
+            "model": str(model or ""),
+            "fanout": int(fanout or 0),
+            "high_fanout": high_fanout,
+        }
+    dec = qb.route_fallback_decision(
+        prov,
+        account_label,
+        ctx=ctx,
+        current_model=model,
+        routes=routes,
+        now=now,
+        allow_host=allow_host,
+        high_fanout=high_fanout,
+    )
+    out = dict(dec) if isinstance(dec, dict) else {"ok": False, "action": "keep", "reason": "no_decision"}
+    if out.get("action") == "downshift":
+        with contextlib.suppress(Exception):
+            qb.record_route_downshift(prov, out.get("route_spec") or {}, scope_id=scope_id, ts=now)
+    return out
+
+
+def quota_429_decision(
+    provider: str,
+    *,
+    account_label: str = "",
+    model: str = "",
+    ctx: Any = None,
+    scope_id: str = "",
+    retry_after_s: float = 0.0,
+    now: float | None = None,
+    routes: Any = None,
+    pool_loader: Any = None,
+    allow_host: bool = False,
+) -> dict[str, Any]:
+    """Wave 28.2A HTTP 429 path: healthier route → credential rotation → paused_quota_timer."""
+    qb = _load_quota_bridge()
+    prov = str(provider or _quota_default_provider(ctx)).strip()
+    now_ts = float(now) if now is not None else time.time()
+    try:
+        retry_s = float(retry_after_s or 0.0)
+    except (TypeError, ValueError):
+        retry_s = 0.0
+    if qb is None:
+        return {"ok": False, "action": "backoff", "provider": prov, "reason": "quota_bridge_unavailable"}
+    dec = qb.route_fallback_decision(
+        prov,
+        account_label,
+        ctx=ctx,
+        current_model=model,
+        routes=routes,
+        now=now_ts,
+        allow_host=allow_host,
+        high_fanout=False,
+    )
+    if not isinstance(dec, dict):
+        dec = {"action": "backoff", "provider": prov, "reason": "no_decision"}
+    action = str(dec.get("action") or "")
+    if action == "downshift":
+        with contextlib.suppress(Exception):
+            qb.record_route_downshift(
+                prov,
+                {
+                    "route": dec.get("route"),
+                    "provider": dec.get("new_provider"),
+                    "model": dec.get("new_model"),
+                    "reasoning_effort": dec.get("reasoning_effort"),
+                    "service_tier": dec.get("service_tier"),
+                },
+                scope_id=scope_id,
+                ts=now_ts,
+            )
+        return {**dec, "status_code": 429, "retry_after_s": retry_s}
+    rot: dict[str, Any] = {}
+    if prov:
+        with contextlib.suppress(Exception):
+            rot = qb.rotate_credential_pool(prov, model=model, pool_loader=pool_loader)
+    if isinstance(rot, dict) and rot.get("rotated"):
+        return {
+            "ok": True,
+            "action": "rotate",
+            "provider": prov,
+            "model": str(model or ""),
+            "credential_id": rot.get("credential_id"),
+            "reason": "credential_rotated",
+            "status_code": 429,
+            "used_percent": dec.get("used_percent"),
+            "considered": dec.get("considered") or [],
+            "rotation": rot,
+        }
+    reset_at = dec.get("reset_at")
+    if reset_at is None and retry_s > 0.0:
+        reset_at = now_ts + retry_s
+    if reset_at is not None:
+        return {
+            "ok": True,
+            "action": "park",
+            "park": qb.PAUSED_QUOTA_TIMER,
+            "provider": prov,
+            "account_label": str(account_label or ""),
+            "model": str(model or ""),
+            "used_percent": dec.get("used_percent"),
+            "reset_at": reset_at,
+            "wake_at": qb.wake_at_for_reset(reset_at),
+            "reason": "all_routes_exhausted",
+            "status_code": 429,
+            "retry_after_s": retry_s,
+            "headroom": dec.get("headroom"),
+            "considered": dec.get("considered") or [],
+            "rotation": rot,
+        }
+    return {
+        "ok": True,
+        "action": "backoff",
+        "provider": prov,
+        "model": str(model or ""),
+        "reason": "quota_no_reset_known",
+        "status_code": 429,
+        "retry_after_s": retry_s,
+        "used_percent": dec.get("used_percent"),
+        "headroom": dec.get("headroom"),
+        "considered": dec.get("considered") or [],
+    }
+
+
+def park_for_quota_timer(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    decision: Any = None,
+    *,
+    lanes: Any = (),
+    ctx: Any = None,
+    bus_mod: Any = None,
+) -> dict[str, Any]:
+    """Park matching lanes in ``paused_quota_timer`` with the persisted watchdog wake alarm."""
+    qb = _load_quota_bridge()
+    if qb is None or conn is None or not str(scope_id or "").strip():
+        return {"ok": False, "error": "quota_bridge_or_conn_unavailable"}
+    lane_list = [str(x) for x in (lanes or ()) if str(x or "").strip()]
+    dec = dict(decision) if isinstance(decision, dict) else {}
+    with contextlib.suppress(Exception):
+        for extra_lane in qb.scope_lanes(conn, str(scope_id), provider=str(dec.get("provider") or "")):
+            if extra_lane not in lane_list:
+                lane_list.append(extra_lane)
+    res = qb.park_quota_timer(
+        conn,
+        str(scope_id),
+        root_swarm_id=str(root_swarm_id or scope_id),
+        lanes=lane_list,
+        provider=str(dec.get("provider") or ""),
+        account_label=str(dec.get("account_label") or ""),
+        used_percent=dec.get("used_percent"),
+        reset_at=dec.get("reset_at"),
+        wake_at=dec.get("wake_at"),
+        reason=str(dec.get("reason") or "all_routes_exhausted"),
+        route=str(dec.get("route") or ""),
+        bus_mod=bus_mod,
+    )
+    if isinstance(res, dict) and res.get("ok"):
+        res["park"] = qb.PAUSED_QUOTA_TIMER
+    return res
 
 
 def _is_quota_or_rate_error(exc: Any) -> bool:
@@ -641,6 +1052,45 @@ def apply_provider_switch_to_runner(
 
 
 def _resolve_reasoning_effort(
+    ctx: Any,
+    profile: RoleProfile,
+    tier_spec: dict[str, Any] | None = None,
+    *,
+    overrides: dict[str, Any] | None = None,
+    packet: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve reasoning effort then clamp it down when the scope is in a budget band."""
+    effort = _base_reasoning_effort(ctx, profile, tier_spec, overrides=overrides, packet=packet)
+    ts = tier_spec or {}
+    if not effort:
+        return effort
+    ts_effort = str(ts.get("reasoning_effort") or "").strip().lower()
+    if ts_effort and ts.get("_budget_effort_clamped"):
+        return effort
+    tb = _load_telemetry_budget()
+    if tb is None:
+        return effort
+    try:
+        sid = str(ts.get("_budget_scope_id") or "")
+        if not sid:
+            fn = getattr(tb, "active_budget_scope", None)
+            sid = str(fn() or "") if callable(fn) else ""
+        adj = tb.downshift_for_budget(sid, str(getattr(profile, "name", "") or ""))
+    except Exception:
+        return effort
+    steps = int(adj.get("effort_steps_down") or 0) if isinstance(adj, dict) else 0
+    if steps <= 0:
+        return effort
+    try:
+        clamped = tb.step_down_effort(
+            effort, steps=steps, model=str(ts.get("model") or ""), provider=str(ts.get("provider") or "")
+        )
+        return clamped or effort
+    except Exception:
+        return effort
+
+
+def _base_reasoning_effort(
     ctx: Any,
     profile: RoleProfile,
     tier_spec: dict[str, Any] | None = None,

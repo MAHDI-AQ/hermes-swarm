@@ -34,13 +34,16 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "AcpClient",
     "ChildRunner",
     "DaemonExecutor",
+    "Delegation",
     "DYNAMIC_HOST_PATHS",
     "EventSink",
     "HostAdapter",
     "HostSdk",
     "HostSeam",
+    "PluginLlm",
     "SDK_MODULE_KEY",
     "SessionPersistence",
     "STATIC_HOST_IMPORTS",
@@ -613,8 +616,101 @@ class EventSink(HostSeam):
         return _import_host_module("gateway.session_context")
 
 
+class Delegation(HostSeam):
+    """Optional companion surface: ``advanced-delegation`` config + backend listing.
+
+    Read-only by design: the swarm never registers a competing ``DelegationProvider``; it reads
+    ``ctx.delegation_backends.list_backends()`` / ``hermes_cli.config.load_config_readonly`` so
+    ``/delegation`` and ``delegate_task`` prompt caching stay undisturbed.
+    """
+
+    name = "delegation"
+
+    def list_backends(self, ctx: Any = None) -> list[dict[str, Any]]:
+        """Registered delegation backends (``ctx.delegation_backends`` first), plain data."""
+        raw: Any = None
+        facade = getattr(ctx, "delegation_backends", None) if ctx is not None else None
+        lister = getattr(facade, "list_backends", None) if facade is not None else None
+        if callable(lister):
+            with contextlib.suppress(Exception):
+                raw = lister()
+        if raw is None:
+            lister = self.symbol("agent.delegation_backends", "list_backends")
+            if callable(lister):
+                with contextlib.suppress(Exception):
+                    raw = lister()
+        out: list[dict[str, Any]] = []
+        if not isinstance(raw, (list, tuple)):
+            return out
+        for item in raw:
+            if isinstance(item, Mapping):
+                name = str(item.get("name") or "").strip()
+                label = str(item.get("label") or name).strip()
+                desc = str(item.get("description") or "").strip()
+                available = bool(item.get("available", True))
+                reason = str(item.get("reason") or "").strip()
+                keys = item.get("route_keys") or ()
+            else:
+                name = str(getattr(item, "name", "") or "").strip()
+                label = str(getattr(item, "label", name) or name).strip()
+                desc = str(getattr(item, "description", "") or "").strip()
+                available = bool(getattr(item, "available", True))
+                reason = str(getattr(item, "reason", "") or "").strip()
+                keys = getattr(item, "route_keys", ()) or ()
+            if not name:
+                continue
+            out.append(
+                {
+                    "name": name,
+                    "label": label,
+                    "description": desc,
+                    "available": available,
+                    "reason": reason,
+                    "route_keys": [str(k) for k in keys if isinstance(k, str) and k.strip()],
+                }
+            )
+        return out
+
+    def load_config_readonly(self) -> dict[str, Any]:
+        """``hermes_cli.config.load_config_readonly()`` result, or ``{}`` when unavailable."""
+        fn = self.symbol("hermes_cli.config", "load_config_readonly")
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                data = fn()
+                if isinstance(data, Mapping):
+                    return dict(data)
+        return {}
+
+
+class AcpClient(HostSeam):
+    """Optional ``agent.acp_client`` seam (per-seat ``driver='acp'`` execution)."""
+
+    name = "acp_client"
+
+    def client_class(self) -> Any:
+        """``agent.acp_client.ACPClient`` when this host ships it, else ``None``."""
+        return self.symbol("agent.acp_client", "ACPClient")
+
+    def available(self) -> bool:
+        return callable(self.client_class())
+
+
+class PluginLlm(HostSeam):
+    """Optional ``ctx.llm`` / ``agent.plugin_llm`` seam for one-shot micro-calls."""
+
+    name = "plugin_llm"
+
+    def trust_error_class(self) -> Any:
+        return self.symbol("agent.plugin_llm", "PluginLlmTrustError")
+
+    def complete_fn(self, ctx: Any = None) -> Any:
+        llm = getattr(ctx, "llm", None) if ctx is not None else None
+        fn = getattr(llm, "complete", None) if llm is not None else None
+        return fn if callable(fn) else None
+
+
 class HostAdapter:
-    """The five host interfaces, plus one diagnostic that says what this host still provides."""
+    """The five host interfaces, plus optional Wave 28.2 companion seams and diagnostics."""
 
     def __init__(self) -> None:
         self.child_runner = ChildRunner()
@@ -623,6 +719,11 @@ class HostAdapter:
         self.daemon_executor = DaemonExecutor()
         self.event_sink = EventSink()
         self.sdk = HostSdk()
+        # Optional companion-plugin / SDK surfaces (Wave 28.2B). Kept out of ``seams()`` so the
+        # five-interface contract and its probe counts stay stable; each degrades to None/[].
+        self.delegation = Delegation()
+        self.acp_client = AcpClient()
+        self.plugin_llm = PluginLlm()
 
     def seams(self) -> tuple[HostSeam, ...]:
         """The five *host-interface* seams (the SDK glue is separate: see :attr:`sdk`)."""

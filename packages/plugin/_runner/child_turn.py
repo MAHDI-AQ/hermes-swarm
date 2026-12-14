@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import importlib
+import inspect
 import os
+import sys
 import threading
 import time
 import traceback
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .state import (
@@ -84,6 +88,148 @@ from .cancel_steer import (
     stamp_step_run_generation,
     unregister_active_child,
 )
+
+
+def _host_extension_module(name: str) -> Any:
+    """Resolve ``_host/<name>.py`` in package/test-kit/bare load modes (``None`` if absent)."""
+    pkg = str(__package__ or "")
+    if pkg.endswith("._runner"):
+        pkg = pkg[: -len("._runner")]
+    candidates: list[str] = []
+    if pkg:
+        candidates.append(f"{pkg}._host.{name}")
+    candidates.extend((f"_host.{name}", f"packages.plugin._host.{name}"))
+    for modname in candidates:
+        mod = sys.modules.get(modname)
+        if mod is not None:
+            return mod
+    for modname in candidates:
+        try:
+            return importlib.import_module(modname)
+        except Exception:
+            continue
+    for modname, mod in list(sys.modules.items()):
+        if modname.endswith(f"._host.{name}") or modname == f"_host.{name}":
+            return mod
+    return None
+
+
+def _lane_step_row(conn: Any, scope_id: str, canon_sid: str) -> dict[str, Any]:
+    """Current step row for a lane (active first), or ``{}`` when unavailable."""
+    if conn is None or not scope_id or not canon_sid:
+        return {}
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? AND child_session = ? "
+            "ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
+            (scope_id, canon_sid),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+    return {}
+
+
+def _resolve_turn_seat_binding(
+    ctx: Any,
+    conn: Any,
+    scope_id: str,
+    canon_sid: str,
+    m_now: dict[str, Any] | None,
+    sc_now: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Resolve the lane's route/profile_route/driver binding from its packet & project config."""
+    step = _lane_step_row(conn, scope_id, canon_sid)
+    packet = _json_loads((step or {}).get("work_packet_json"), {}) if step else {}
+    if not isinstance(packet, dict):
+        packet = {}
+    dc = _host_extension_module("delegation_compat")
+    if dc is None or not callable(getattr(dc, "resolve_seat_binding", None)):
+        return (
+            {
+                "ok": True,
+                "kind": "none",
+                "route": "",
+                "profile_route": "",
+                "driver": str(packet.get("driver") or "").strip().lower(),
+            },
+            step,
+            packet,
+        )
+    scope_lp = _json_loads((sc_now or {}).get("loop_spec_json"), {})
+    if not isinstance(scope_lp, dict):
+        scope_lp = {}
+    project_root = str(
+        scope_lp.get("project_root")
+        or scope_lp.get("cwd")
+        or packet.get("project_root")
+        or packet.get("cwd")
+        or (m_now or {}).get("worktree_path")
+        or ""
+    ).strip()
+    role = str((m_now or {}).get("role_profile") or (step or {}).get("role_profile") or "").strip()
+    try:
+        binding = dc.resolve_seat_binding(
+            role_profile=role,
+            route=str(packet.get("route") or ""),
+            profile_route=str(packet.get("profile_route") or ""),
+            driver=str(packet.get("driver") or ""),
+            ctx=ctx,
+            project_root=project_root,
+            packet=packet,
+            member=m_now,
+            include_secrets=True,
+        )
+    except Exception as exc:
+        logger.debug("seat route binding failed (%s / %s): %s", scope_id, canon_sid, exc)
+        binding = {
+            "ok": False,
+            "kind": "none",
+            "route": str(packet.get("route") or ""),
+            "profile_route": str(packet.get("profile_route") or ""),
+            "driver": str(packet.get("driver") or "").strip().lower(),
+            "error": str(exc),
+        }
+    return binding if isinstance(binding, dict) else {"ok": True, "kind": "none", "driver": ""}, step, packet
+
+
+def _apply_route_child_kwargs(kwargs: dict[str, Any], build_fn: Any, binding: Any) -> dict[str, Any]:
+    """Add advanced-delegation route/profile kwargs the host child builder accepts."""
+    if not isinstance(binding, dict) or not binding.get("ok"):
+        return kwargs
+    kind = str(binding.get("kind") or "")
+    extra: dict[str, Any] = {}
+    if kind == "route":
+        if binding.get("base_url"):
+            extra["override_base_url"] = str(binding.get("base_url"))
+        if binding.get("api_key"):
+            extra["override_api_key"] = str(binding.get("api_key"))
+        if binding.get("api_mode"):
+            extra["override_api_mode"] = str(binding.get("api_mode"))
+        if isinstance(binding.get("request_overrides"), dict):
+            extra["override_request_overrides"] = dict(binding["request_overrides"])
+        if isinstance(binding.get("fallback_providers"), list):
+            extra["routing_cfg"] = {"fallback_providers": list(binding["fallback_providers"])}
+        if binding.get("reasoning_effort"):
+            extra["override_reasoning_effort"] = str(binding.get("reasoning_effort"))
+        if binding.get("service_tier"):
+            extra["override_service_tier"] = str(binding.get("service_tier"))
+    elif kind == "profile_route":
+        home = str(binding.get("profile_home") or "").strip()
+        if home and Path(home).is_dir():
+            extra["profile_home"] = Path(home)
+    if not extra:
+        return kwargs
+    out = dict(kwargs)
+    try:
+        params = inspect.signature(build_fn).parameters
+        accepts_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        accepts_varkw = True
+    for key, val in extra.items():
+        if accepts_varkw or key in params:
+            out[key] = val
+    return out
 
 
 def _lane_conversation_id(*objs: Any) -> str:
@@ -878,6 +1024,121 @@ def _submit_persistent_child_turn(
             if not m_now or m_now.get("state") != "active":
                 return
 
+            # Wave 28.2B: advanced-delegation route/profile binding and optional ACP seat driver.
+            seat_binding, seat_step, seat_packet = _resolve_turn_seat_binding(
+                ctx, conn, scope_id, canon_sid, m_now, sc_now
+            )
+            seat_driver = str(seat_binding.get("driver") or "").strip().lower()
+            requested_binding = bool(seat_binding.get("route") or seat_binding.get("profile_route"))
+            if requested_binding and not seat_binding.get("ok"):
+                err_msg = str(seat_binding.get("error") or "invalid route/profile binding")
+                rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                if callable(rollback_fn):
+                    with contextlib.suppress(Exception):
+                        rollback_fn(conn, scope_id, canon_sid, next_state="error", summary=err_msg[:300])
+                else:
+                    with contextlib.suppress(Exception):
+                        _bus.roster_park(conn, scope_id, canon_sid, release_claims=True, next_state="error", summary=err_msg[:300])
+                _escalate_runner_failure(conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, err_msg, ctx=ctx)
+                return
+
+            if seat_driver == "acp":
+                acp_mod = _host_extension_module("acp_worker")
+                run_token = register_active_child(
+                    scope_id, canon_sid, None, subagent_id=subagent_id, run_token=wake_token
+                )
+                run_context_token = RUN_TOKEN_CTX.set(int(run_token or 0))
+                with contextlib.suppress(Exception):
+                    lane_lease = _proc_tree.begin_lane_run(
+                        scope_id,
+                        canon_sid,
+                        run_token=int(run_token or 0),
+                        label="acp-lane",
+                        env=_lane_process_env(m_now, sc_now),
+                        conversation_id=_lane_conversation_id(None, m_now, ctx),
+                    )
+                with contextlib.suppress(Exception):
+                    stamp_step_run_generation(conn, scope_id, canon_sid, run_token)
+                seat_cwd = str(
+                    (m_now or {}).get("worktree_path")
+                    or (seat_packet or {}).get("worktree_path")
+                    or (seat_step or {}).get("worktree_path")
+                    or ""
+                ).strip()
+                if acp_mod is None or not callable(getattr(acp_mod, "run_acp_seat", None)):
+                    acp_res = {
+                        "ok": False,
+                        "driver": "acp",
+                        "error": "acp worker module unavailable",
+                        "error_code": "acp_unavailable",
+                    }
+                else:
+                    acp_res = acp_mod.run_acp_seat(
+                        ctx,
+                        scope_id=scope_id,
+                        child_session=canon_sid,
+                        member=m_now,
+                        scope=sc_now,
+                        step=seat_step or {},
+                        packet=seat_packet or {},
+                        prompt=effective_wake_text,
+                        context=str((m_now or {}).get("context") or ""),
+                        cwd=seat_cwd,
+                        depth=1,
+                        conn=conn,
+                    )
+                if isinstance(acp_res, dict) and acp_res.get("ok"):
+                    verification = acp_res.get("verification") if isinstance(acp_res.get("verification"), dict) else {}
+                    with contextlib.suppress(Exception):
+                        _publish_lifecycle_event(
+                            "lifecycle.acp_turn",
+                            root_swarm_id,
+                            scope_id,
+                            canon_sid,
+                            {
+                                "driver": "acp",
+                                "cwd": str(acp_res.get("cwd") or ""),
+                                "verified": bool(verification.get("ok")),
+                                "verification_kind": str(verification.get("kind") or ""),
+                                "depth": int(acp_res.get("depth") or 1),
+                            },
+                            root_owner_session=root_owner_session,
+                        )
+                    with contextlib.suppress(Exception):
+                        note_request_success(ctx, conn=conn)
+                    park_fn = getattr(_bus, "roster_park", None)
+                    if callable(park_fn):
+                        with contextlib.suppress(Exception):
+                            park_fn(
+                                conn,
+                                scope_id,
+                                canon_sid,
+                                release_claims=True,
+                                next_state="waiting",
+                                summary="acp turn complete and verified",
+                            )
+                else:
+                    acp_dict = acp_res if isinstance(acp_res, dict) else {}
+                    err_msg = str(acp_dict.get("error") or "acp seat turn failed")
+                    with contextlib.suppress(Exception):
+                        _publish_lifecycle_event(
+                            "lifecycle.error",
+                            root_swarm_id,
+                            scope_id,
+                            canon_sid,
+                            {"error": err_msg[:300], "driver": "acp"},
+                            root_owner_session=root_owner_session,
+                        )
+                    rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                    if callable(rollback_fn):
+                        with contextlib.suppress(Exception):
+                            rollback_fn(conn, scope_id, canon_sid, next_state="error", summary=err_msg[:300])
+                    else:
+                        with contextlib.suppress(Exception):
+                            _bus.roster_park(conn, scope_id, canon_sid, release_claims=True, next_state="error", summary=err_msg[:300])
+                    _escalate_runner_failure(conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, err_msg, ctx=ctx)
+                return
+
             p_agent = parent_agent if _is_real_ai_agent(parent_agent) else _resolve_live_parent_agent(None, root_swarm_id)
             if p_agent is None and allow_stand_in:
                 stand_in_parent, stand_in_store = _build_stand_in_parent(m_now, sc_now)
@@ -1007,27 +1268,49 @@ def _submit_persistent_child_turn(
                 res_tier_spec = _resolve_model_tier_spec(ctx, orig_prof.default_model_tier)
                 res_effort = _resolve_reasoning_effort(ctx, orig_prof, res_tier_spec)
                 res_svc_tier = str(res_tier_spec.get("service_tier") or "").strip() or None
+                # Wave 28.2B: an explicit advanced-delegation route/profile overrides the
+                # default tier spec; a profile route leaves route resolution to the host's
+                # delegated profile scope (profile_home) instead of overriding its model.
+                if isinstance(seat_binding, dict) and seat_binding.get("ok"):
+                    kind = str(seat_binding.get("kind") or "")
+                    if kind == "route":
+                        if seat_binding.get("model"):
+                            orig_model = str(seat_binding.get("model") or "").strip() or orig_model
+                        if seat_binding.get("provider"):
+                            orig_provider = str(seat_binding.get("provider") or "").strip() or orig_provider
+                        if seat_binding.get("base_url") and orig_provider:
+                            orig_endpoint = (orig_provider, str(seat_binding.get("base_url")))
+                        if seat_binding.get("reasoning_effort"):
+                            res_effort = str(seat_binding.get("reasoning_effort") or "").strip() or res_effort
+                        if seat_binding.get("service_tier"):
+                            res_svc_tier = str(seat_binding.get("service_tier") or "").strip() or res_svc_tier
+                    elif kind == "profile_route":
+                        orig_model = None
+                        orig_provider = None
+                        orig_endpoint = None
+                        res_effort = None
+                        res_svc_tier = None
                 p_enabled_res = getattr(p_agent, "enabled_toolsets", None)
                 disallowed_res = disallowed_parent_mcp_toolsets(p_enabled_res, orig_prof, explicit_toolsets=orig_toolsets)
                 run_subagent_id = f"sa-0-{uuid.uuid4().hex[:8]}"
+                seat_child_kwargs = _build_child_kwargs(
+                    goal=orig_goal,
+                    context=orig_ctx,
+                    toolsets=list(orig_toolsets) if orig_toolsets else None,
+                    model=orig_model,
+                    parent_agent=p_agent,
+                    override_provider=orig_provider,
+                    override_reasoning_effort=res_effort,
+                    override_service_tier=res_svc_tier,
+                    disabled_toolsets=disallowed_res or None,
+                    role=orig_role,
+                    subagent_id=run_subagent_id,
+                    session_id=None if cold_relaunch else tip_sid,
+                    expect_endpoint=None if cold_relaunch else orig_endpoint,
+                )
+                seat_child_kwargs = _apply_route_child_kwargs(seat_child_kwargs, build_fn, seat_binding)
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False), _with_parent_disabled_toolsets(p_agent, disallowed_res):
-                    active_child = build_fn(
-                        **_build_child_kwargs(
-                            goal=orig_goal,
-                            context=orig_ctx,
-                            toolsets=list(orig_toolsets) if orig_toolsets else None,
-                            model=orig_model,
-                            parent_agent=p_agent,
-                            override_provider=orig_provider,
-                            override_reasoning_effort=res_effort,
-                            override_service_tier=res_svc_tier,
-                            disabled_toolsets=disallowed_res or None,
-                            role=orig_role,
-                            subagent_id=run_subagent_id,
-                            session_id=None if cold_relaunch else tip_sid,
-                            expect_endpoint=None if cold_relaunch else orig_endpoint,
-                        )
-                    )
+                    active_child = build_fn(**seat_child_kwargs)
                     _promote_direct_hive_tools(
                         active_child,
                         role_profile=orig_prof.name,

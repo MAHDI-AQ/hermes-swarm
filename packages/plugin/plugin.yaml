@@ -187,6 +187,11 @@ config_schema:
     label: "Swarm Model Tiers"
     description: "Optional mapping of tier names (reasoning, coding, fast, vision) to {provider, model, reasoning_effort, service_tier} specs."
     default: {}
+  delegation_provider_opt_in:
+    type: boolean
+    label: "Opt-In Swarm DelegationProvider"
+    description: "Advanced: register the legacy hermes-swarm DelegationProvider for swarm_model_tiers role routing. Off by default so advanced-delegation stays the sole owner of delegation routing."
+    default: false
   notify_on_complete:
     type: boolean
     label: "Notify on Completion"

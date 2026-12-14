@@ -445,6 +445,9 @@ def _apply_config(ctx: Any) -> None:
     eff_cost_cap = _path_utils.clamp_nonneg_float(_cfg_get("max_cost_usd_default", 0.0), 0.0, allow_zero_unlimited=True, max_val=None)
     eff_epoch_cap = _path_utils.clamp_nonneg_int(_cfg_get("default_epoch_cap", 10), 10, allow_zero_unlimited=True, max_val=None)
     eff_auto_route = _coerce_bool(_cfg_get("auto_model_routing", False), False)
+    # v28 Wave 28.2B: the swarm must not register a competing DelegationProvider by default
+    # (advanced-delegation owns delegation routing); the legacy model-tiers provider is opt-in.
+    eff_delegation_provider_opt_in = _coerce_bool(_cfg_get("delegation_provider_opt_in", False), False)
     eff_notify = _coerce_bool(_cfg_get("notify_on_complete", True), True)
     raw_iso = str(_cfg_get("isolation_mode", "auto") or "auto").strip().lower()
     eff_iso = raw_iso if raw_iso in _ISOLATION_MODES else "auto"
@@ -486,6 +489,7 @@ def _apply_config(ctx: Any) -> None:
                 "max_cost_usd_default": eff_cost_cap,
                 "default_epoch_cap": eff_epoch_cap,
                 "auto_model_routing": eff_auto_route,
+                "delegation_provider_opt_in": eff_delegation_provider_opt_in,
                 "swarm_model_tiers": dict(eff_tiers),
                 "notify_on_complete": eff_notify,
                 "isolation_mode": eff_iso,

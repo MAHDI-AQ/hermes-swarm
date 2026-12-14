@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import importlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -474,6 +477,775 @@ def record_wasted_turn_ratio(conn: Any, scope_id: str) -> dict[str, Any]:
     return record_scope_metric(conn, sid, "wasted_turn_ratio", value=round(wasted / turns, 3))
 
 
+# ── Wave 28.2A: lean scope budget cap + 15% verification close reserve ────────
+#
+# A non-zero scope ceiling (``max_cost_usd``/``max_tokens`` on the scope, or the plugin's
+# ``max_cost_usd_default``/``max_tokens_default``; ``0`` = unlimited) locks 15% for the
+# close: @verifier/@judge roles and @synthesizer may spend the reserve while builders stop
+# expanding at 85%. At 75% helpers are downshifted (fast route + clamped effort); at 85%
+# the wrap-up directive is recorded and builders are refused further spend.
+
+BUDGET_CLOSE_RESERVE_FRACTION = 0.15
+BUDGET_DOWNSHIFT_FRACTION = 0.75
+BUDGET_WRAPUP_FRACTION = 0.85
+BUDGET_HELPER_ROLES = frozenset(
+    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "planner", "librarian"}
+)
+BUDGET_RESERVE_ROLES = frozenset(
+    {"verifier", "judge", "reviewer", "tester", "qa", "critic", "auditor", "breaker", "synthesizer", "synth", "distiller"}
+)
+_BUDGET_EFFORT_LADDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_BUDGET_MIN_EFFORT_FLOOR = "low"
+_BUDGET_TOKEN_OFF = frozenset({"", "0", "off", "none", "unlimited", "false", "no", "disable", "disabled"})
+_ROOT_PKG = (__package__ or "").rpartition(".")[0]
+_BUDGET_RAM_LOCK = threading.Lock()
+_BUDGET_RAM: dict[str, dict[str, Any]] = {}
+_BUDGET_PHASE_RECORDED: dict[str, str] = {}
+_BUDGET_WRAPUP_NOTIFIED: set[str] = set()
+_ACTIVE_BUDGET_SCOPE = ""
+
+
+def _coerce_nonneg_float(raw: Any, default: float = 0.0) -> float:
+    if raw is None or isinstance(raw, bool):
+        return float(default)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _coerce_nonneg_int(raw: Any, default: int = 0) -> int:
+    if raw is None or isinstance(raw, bool):
+        return int(default)
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _parse_token_limit(raw: Any, default: int = 0) -> int:
+    """Parse a token ceiling; ``0``/``off``/``unlimited`` = ``0`` (unlimited)."""
+    if raw is None or isinstance(raw, bool):
+        return int(default)
+    if isinstance(raw, (int, float)):
+        return max(0, int(raw))
+    text = str(raw).strip().lower()
+    if text in _BUDGET_TOKEN_OFF:
+        return 0
+    mult = 1
+    if text.endswith("k"):
+        mult, text = 1000, text[:-1].strip()
+    elif text.endswith("m"):
+        mult, text = 1_000_000, text[:-1].strip()
+    try:
+        return max(0, int(float(text) * mult))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _runtime_config_snapshot() -> dict[str, Any]:
+    fn = getattr(_rs, "get_runtime_config", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            cfg = fn()
+            if isinstance(cfg, Mapping):
+                return dict(cfg)
+    return {}
+
+
+def _cfg_ctx(ctx: Any, key: str) -> Any:
+    fn = getattr(ctx, "get_config", None) if ctx is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return fn(key, None)
+    return None
+
+
+def _explicit_tokens_default(runtime_cfg: Any = None, ctx: Any = None) -> int:
+    rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else _runtime_config_snapshot()
+    if "max_tokens_default" in rc and rc.get("max_tokens_default") is not None:
+        return _parse_token_limit(rc.get("max_tokens_default"), 0)
+    ctx_val = _cfg_ctx(ctx, "max_tokens_default")
+    if ctx_val is not None:
+        return _parse_token_limit(ctx_val, 0)
+    env_raw = os.environ.get("HERMES_SWARM_MAX_TOKENS")
+    if env_raw is not None and str(env_raw).strip() != "":
+        return _parse_token_limit(env_raw, 0)
+    return 0
+
+
+def _host_module(name: str) -> Any:
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    with contextlib.suppress(Exception):
+        return importlib.import_module(name)
+    return None
+
+
+def _plugin_module(dotted: str) -> Any:
+    names = [f"{_ROOT_PKG}.{dotted}"] if _ROOT_PKG else []
+    names.append(dotted)
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+        with contextlib.suppress(Exception):
+            return importlib.import_module(name)
+    with contextlib.suppress(Exception):
+        plugin_dir = str(Path(__file__).resolve().parent.parent)
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
+        return importlib.import_module(dotted)
+    return None
+
+
+def resolve_scope_budget_cap(limits: Any = None, *, runtime_cfg: Any = None, ctx: Any = None) -> dict[str, Any]:
+    """Effective scope ceilings: scope limits override plugin defaults; ``0`` = unlimited."""
+    lim = limits if isinstance(limits, Mapping) else {}
+    rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else _runtime_config_snapshot()
+    scope_cost = _coerce_nonneg_float(lim.get("max_cost_usd"), 0.0)
+    if "max_cost_usd_default" in rc:
+        default_cost = _coerce_nonneg_float(rc.get("max_cost_usd_default"), 0.0)
+    else:
+        default_cost = _coerce_nonneg_float(_cfg_ctx(ctx, "max_cost_usd_default"), 0.0)
+    cost_cap = scope_cost if scope_cost > 0.0 else default_cost
+    scope_tokens = 0
+    for key in ("max_tokens", "max_uncached_tokens"):
+        val = _parse_token_limit(lim.get(key), 0)
+        if val > 0:
+            scope_tokens = val
+            break
+    token_cap = scope_tokens if scope_tokens > 0 else _explicit_tokens_default(rc, ctx)
+    has_cap = bool(cost_cap > 0.0 or token_cap > 0)
+    return {
+        "max_cost_usd": cost_cap,
+        "max_tokens": token_cap,
+        "cost_unlimited": bool(cost_cap <= 0.0),
+        "tokens_unlimited": bool(token_cap <= 0),
+        "reserve_active": has_cap,
+        "reserve_fraction": BUDGET_CLOSE_RESERVE_FRACTION if has_cap else 0.0,
+        "builder_fraction": 1.0 - BUDGET_CLOSE_RESERVE_FRACTION,
+        "cost_reserve_usd": round(cost_cap * BUDGET_CLOSE_RESERVE_FRACTION, 6) if cost_cap > 0 else 0.0,
+        "cost_builder_cap_usd": round(cost_cap * (1.0 - BUDGET_CLOSE_RESERVE_FRACTION), 6) if cost_cap > 0 else 0.0,
+        "tokens_reserve": int(token_cap * BUDGET_CLOSE_RESERVE_FRACTION) if token_cap > 0 else 0,
+        "tokens_builder_cap": int(token_cap * (1.0 - BUDGET_CLOSE_RESERVE_FRACTION)) if token_cap > 0 else 0,
+        "cost_source": "scope" if scope_cost > 0 else ("config" if cost_cap > 0 else "unlimited"),
+        "tokens_source": "scope" if scope_tokens > 0 else ("config" if token_cap > 0 else "unlimited"),
+    }
+
+
+def evaluate_scope_budget(
+    usage: Any = None,
+    limits: Any = None,
+    *,
+    runtime_cfg: Any = None,
+    ctx: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Classify a scope's usage: ``ok`` → ``downshift`` (75%) → ``wrapup`` (85%) → ``exhausted``."""
+    cap = resolve_scope_budget_cap(limits, runtime_cfg=runtime_cfg, ctx=ctx)
+    u = usage if isinstance(usage, Mapping) else {}
+    cost_used = _coerce_nonneg_float(u.get("cost_usd"), 0.0)
+    tok_raw = u.get("uncached_tokens") if u.get("uncached_tokens") is not None else u.get("tokens")
+    tok_used = _coerce_nonneg_int(tok_raw, 0)
+    cost_ratio = (cost_used / cap["max_cost_usd"]) if cap["max_cost_usd"] > 0 else None
+    tok_ratio = (tok_used / cap["max_tokens"]) if cap["max_tokens"] > 0 else None
+    ratios = [r for r in (cost_ratio, tok_ratio) if r is not None]
+    ratio = max(ratios) if ratios else None
+    if ratio is None:
+        phase = "unlimited"
+    elif ratio >= 1.0:
+        phase = "exhausted"
+    elif ratio >= BUDGET_WRAPUP_FRACTION:
+        phase = "wrapup"
+    elif ratio >= BUDGET_DOWNSHIFT_FRACTION:
+        phase = "downshift"
+    else:
+        phase = "ok"
+    return {
+        "ok": True,
+        "limits": cap,
+        "usage": {"cost_usd": round(cost_used, 6), "tokens": tok_used},
+        "cost_ratio": (round(cost_ratio, 6) if cost_ratio is not None else None),
+        "token_ratio": (round(tok_ratio, 6) if tok_ratio is not None else None),
+        "ratio": (round(ratio, 6) if ratio is not None else None),
+        "percent": (round(ratio * 100.0, 2) if ratio is not None else None),
+        "phase": phase,
+        "reserve_active": bool(cap["reserve_active"]),
+        "reserve_fraction": BUDGET_CLOSE_RESERVE_FRACTION if cap["reserve_active"] else 0.0,
+        "builder_fraction": (1.0 - BUDGET_CLOSE_RESERVE_FRACTION) if cap["reserve_active"] else 1.0,
+        "builder_cap_usd": cap["cost_builder_cap_usd"],
+        "builder_cap_tokens": cap["tokens_builder_cap"],
+        "verifier_cap_usd": cap["max_cost_usd"],
+        "verifier_cap_tokens": cap["max_tokens"],
+        "reserve_remaining_usd": (
+            round(max(0.0, cap["max_cost_usd"] - cost_used), 6) if cap["max_cost_usd"] > 0 else None
+        ),
+        "reserve_remaining_tokens": (max(0, cap["max_tokens"] - tok_used) if cap["max_tokens"] > 0 else None),
+        "downshift": phase in ("downshift", "wrapup", "exhausted"),
+        "wrapup": phase in ("wrapup", "exhausted"),
+        "ts": float(now) if now is not None else time.time(),
+    }
+
+
+def is_reserve_role(role_profile: Any) -> bool:
+    """True for the close roles that may spend the 15% reserve (judges/verifier/synthesizer)."""
+    raw = str(role_profile or "").strip().lower().lstrip("@")
+    if not raw:
+        return False
+    if raw in BUDGET_RESERVE_ROLES:
+        return True
+    pol = _plugin_module("policies")
+    fn = getattr(pol, "resolve_role_profile", None) if pol is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            prof = fn(raw)
+            if bool(getattr(prof, "can_judge", False)):
+                return True
+            if str(getattr(prof, "name", "") or "").lower() == "synthesizer":
+                return True
+    return False
+
+
+def is_helper_role(role_profile: Any) -> bool:
+    """True for helper seats that downshift first when a scope reaches 75% spend."""
+    raw = str(role_profile or "").strip().lower().lstrip("@")
+    return bool(raw and raw in BUDGET_HELPER_ROLES)
+
+
+def budget_wrapup_directive(snapshot: Any = None) -> str:
+    sn = snapshot if isinstance(snapshot, Mapping) else {}
+    limits = sn.get("limits") if isinstance(sn.get("limits"), Mapping) else {}
+    reserve = limits.get("cost_reserve_usd") if isinstance(limits, Mapping) else None
+    tail = f" (reserve ${float(reserve):.2f})." if isinstance(reserve, (int, float)) and reserve > 0 else "."
+    return (
+        "[budget] Scope spend reached 85% of its ceiling. The final 15% close reserve is locked "
+        "for @verifier/@judge and @synthesizer; builders must stop expanding scope and start "
+        "graceful synthesis/verification wrap-up now" + tail
+    )
+
+
+def decide_budget_for_role(snapshot: Any, role_profile: Any = "") -> dict[str, Any]:
+    """Role-aware decision: builders stop at 85%, reserve roles may spend the final 15%."""
+    sn = snapshot if isinstance(snapshot, Mapping) else evaluate_scope_budget()
+    phase = str(sn.get("phase") or "unlimited")
+    reserve = is_reserve_role(role_profile)
+    helper = is_helper_role(role_profile)
+    if phase == "unlimited":
+        return {"allowed": True, "phase": phase, "reserve_role": reserve, "helper": helper,
+                "downshift": False, "wrapup": False, "reason": "unlimited", "message": "", "snapshot": dict(sn)}
+    if phase == "exhausted":
+        return {"allowed": False, "phase": phase, "reserve_role": reserve, "helper": helper,
+                "downshift": True, "wrapup": True, "reason": "budget_exhausted",
+                "message": "[budget] Scope budget cap reached (100%). Report what landed; no further spend is allowed.",
+                "snapshot": dict(sn)}
+    if phase == "wrapup":
+        if reserve:
+            return {"allowed": True, "phase": phase, "reserve_role": True, "helper": helper,
+                    "downshift": False, "wrapup": True, "reason": "reserve_role_allowed",
+                    "message": "[budget] 85% reached: the final 15% close reserve is available to "
+                               "@verifier/@judge and @synthesizer; finish verification and synthesis.",
+                    "snapshot": dict(sn)}
+        return {"allowed": False, "phase": phase, "reserve_role": False, "helper": helper,
+                "downshift": True, "wrapup": True, "reason": "reserve_locked",
+                "message": budget_wrapup_directive(sn), "snapshot": dict(sn)}
+    if phase == "downshift":
+        return {"allowed": True, "phase": phase, "reserve_role": reserve, "helper": helper,
+                "downshift": True, "wrapup": False, "reason": "downshift_75",
+                "message": "[budget] 75% of the scope ceiling reached: helpers downshift to the fast route "
+                           "and reasoning effort is clamped; wrap-up starts at 85%.",
+                "snapshot": dict(sn)}
+    return {"allowed": True, "phase": phase, "reserve_role": reserve, "helper": helper,
+            "downshift": False, "wrapup": False, "reason": "ok", "message": "", "snapshot": dict(sn)}
+
+
+def step_down_effort(
+    effort: Any, *, steps: int = 1, model: str = "", provider: str = "", base_url: str = ""
+) -> str:
+    """Clamp reasoning effort down *steps* on the ladder via public ``agent.reasoning_effort``."""
+    req = str(effort or "").strip().lower()
+    if not req or int(steps or 0) <= 0:
+        return req
+    if req not in _BUDGET_EFFORT_LADDER:
+        return req
+    mod = _host_module("agent.reasoning_effort")
+    supported: tuple[str, ...] = ()
+    offered = getattr(mod, "offered_effort_levels", None) if mod is not None else None
+    if callable(offered):
+        with contextlib.suppress(Exception):
+            supported = tuple(
+                str(x).strip().lower() for x in (offered(provider or None, model or None, base_url or None) or ())
+            )
+    ladder = _BUDGET_EFFORT_LADDER
+    floor_idx = ladder.index(_BUDGET_MIN_EFFORT_FLOOR)
+    cur_idx = ladder.index(req)
+    target_idx = max(0, cur_idx - int(steps))
+    if cur_idx >= floor_idx:
+        target_idx = max(target_idx, floor_idx)
+    target = ladder[target_idx]
+    clamp = getattr(mod, "clamp_effort", None) if mod is not None else None
+    if callable(clamp) and supported:
+        with contextlib.suppress(Exception):
+            clamped = clamp(target, supported)
+            if clamped:
+                target = str(clamped).strip().lower()
+    return target
+
+
+def price_usage_via_host(
+    usage_dict: Mapping[str, Any],
+    *,
+    model: str = "",
+    response_model: str = "",
+    provider: str = "",
+    base_url: str = "",
+    api_mode: str = "",
+) -> dict[str, Any]:
+    """Price one request through public ``agent.usage_pricing.CostResult`` / ``aux_accounting``."""
+    eff_model = str(response_model or model or "").strip()
+    if not eff_model or not isinstance(usage_dict, Mapping):
+        return {"ok": False, "cost_usd": None, "reason": "no_model_or_usage"}
+    pricing = _host_module("agent.usage_pricing")
+    if pricing is None:
+        return {"ok": False, "cost_usd": None, "reason": "usage_pricing_unavailable"}
+    try:
+        canonical_cls = getattr(pricing, "CanonicalUsage", None)
+        estimate = getattr(pricing, "estimate_usage_cost", None)
+        normalize = getattr(pricing, "normalize_usage", None)
+        if not callable(estimate) or canonical_cls is None:
+            return {"ok": False, "cost_usd": None, "reason": "usage_pricing_incomplete"}
+        in_tok = _coerce_nonneg_int(usage_dict.get("input_tokens"), 0)
+        out_tok = _coerce_nonneg_int(usage_dict.get("output_tokens"), 0)
+        cr_tok = _coerce_nonneg_int(usage_dict.get("cache_read_tokens"), 0)
+        cw_tok = _coerce_nonneg_int(usage_dict.get("cache_write_tokens"), 0)
+        rs_tok = _coerce_nonneg_int(usage_dict.get("reasoning_tokens"), 0)
+        if in_tok or out_tok or cr_tok or cw_tok:
+            cu = canonical_cls(
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cr_tok,
+                cache_write_tokens=cw_tok,
+                reasoning_tokens=rs_tok,
+                request_count=max(1, _coerce_nonneg_int(usage_dict.get("request_count"), 1)),
+            )
+        elif callable(normalize):
+            cu = normalize(dict(usage_dict), provider=provider or None, api_mode=api_mode or None)
+        else:
+            return {"ok": False, "cost_usd": None, "reason": "no_usage"}
+        api_key: Any = None
+        aux = _host_module("agent.aux_accounting")
+        main_key_fn = getattr(aux, "main_endpoint_pricing_key", None) if aux is not None else None
+        if callable(main_key_fn) and base_url:
+            with contextlib.suppress(Exception):
+                api_key = main_key_fn(base_url or None)
+        try:
+            result = estimate(
+                eff_model, cu, provider=provider or None, base_url=base_url or None, api_key=api_key
+            )
+        except TypeError:
+            result = estimate(eff_model, cu, provider=provider or None, base_url=base_url or None)
+        amount = getattr(result, "amount_usd", None)
+        return {
+            "ok": True,
+            "cost_usd": (float(amount) if amount is not None else None),
+            "status": str(getattr(result, "status", "") or ""),
+            "source": str(getattr(result, "source", "") or ""),
+            "label": str(getattr(result, "label", "") or ""),
+            "pricing_key": bool(api_key),
+        }
+    except Exception as exc:
+        return {"ok": False, "cost_usd": None, "reason": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+def note_scope_budget_snapshot(scope_id: str, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Cache the latest evaluated budget snapshot in RAM for route/effort downshift lookups."""
+    sid = str(scope_id or "").strip()
+    if not sid or not isinstance(snapshot, Mapping):
+        return {}
+    rec = dict(snapshot)
+    with _BUDGET_RAM_LOCK:
+        if len(_BUDGET_RAM) > 512:
+            _BUDGET_RAM.clear()
+            _BUDGET_PHASE_RECORDED.clear()
+        _BUDGET_RAM[sid] = rec
+    return rec
+
+
+def budget_snapshot_for_scope(scope_id: str) -> dict[str, Any] | None:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return None
+    with _BUDGET_RAM_LOCK:
+        rec = _BUDGET_RAM.get(sid)
+        return dict(rec) if rec is not None else None
+
+
+def active_budget_scope() -> str:
+    """The most recently observed scope id (fallback when a caller has no scope context)."""
+    return _ACTIVE_BUDGET_SCOPE
+
+
+def set_active_budget_scope(scope_id: str) -> str:
+    global _ACTIVE_BUDGET_SCOPE
+    sid = str(scope_id or "").strip()
+    if sid:
+        _ACTIVE_BUDGET_SCOPE = sid
+    return _ACTIVE_BUDGET_SCOPE
+
+
+def reset_budget_state_for_tests() -> None:
+    """Clear the in-RAM budget snapshot/phase registry (tests only)."""
+    global _ACTIVE_BUDGET_SCOPE
+    with _BUDGET_RAM_LOCK:
+        _BUDGET_RAM.clear()
+        _BUDGET_PHASE_RECORDED.clear()
+        _BUDGET_WRAPUP_NOTIFIED.clear()
+    _ACTIVE_BUDGET_SCOPE = ""
+
+
+def scope_budget_snapshot(
+    conn: Any,
+    scope_id: str,
+    *,
+    pending_cost: float = 0.0,
+    pending_tokens: int = 0,
+    runtime_cfg: Any = None,
+    ctx: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Read ``scopes.budget_json`` (+ pending RAM deltas) and evaluate the reserve bands."""
+    sid = str(scope_id or "").strip()
+    usage: dict[str, Any] = {}
+    limits: dict[str, Any] = {}
+    if conn is not None and sid:
+        try:
+            row = conn.execute("SELECT budget_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()
+            raw = None
+            if row is not None:
+                raw = row["budget_json"] if hasattr(row, "keys") else row[0]
+            bud = json.loads(raw) if isinstance(raw, str) and raw.strip() else (dict(raw) if isinstance(raw, Mapping) else {})
+            if isinstance(bud, Mapping):
+                if isinstance(bud.get("usage"), Mapping):
+                    usage = dict(bud["usage"])
+                if isinstance(bud.get("limits"), Mapping):
+                    limits = dict(bud["limits"])
+        except Exception:
+            usage, limits = {}, {}
+    usage["cost_usd"] = _coerce_nonneg_float(usage.get("cost_usd"), 0.0) + max(0.0, float(pending_cost or 0.0))
+    usage["uncached_tokens"] = _coerce_nonneg_int(usage.get("uncached_tokens"), 0) + max(0, int(pending_tokens or 0))
+    sn = evaluate_scope_budget(usage, limits, runtime_cfg=runtime_cfg, ctx=ctx, now=now)
+    note_scope_budget_snapshot(sid, sn)
+    return sn
+
+
+def _buffer_budget_snapshot(scope_id: str, *, ctx: Any = None) -> dict[str, Any] | None:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return None
+    buf: Any = None
+    with contextlib.suppress(Exception):
+        buf = _rs._SCOPE_USAGE_BUFFER.snapshot_for(sid)
+    if not isinstance(buf, Mapping):
+        return None
+    base_usage = dict(buf.get("usage") or {}) if isinstance(buf.get("usage"), Mapping) else {}
+    limits = dict(buf.get("limits") or {}) if isinstance(buf.get("limits"), Mapping) else {}
+    usage = {
+        "cost_usd": _coerce_nonneg_float(base_usage.get("cost_usd"), 0.0)
+        + _coerce_nonneg_float(buf.get("cost_usd"), 0.0),
+        "uncached_tokens": _coerce_nonneg_int(base_usage.get("uncached_tokens"), 0)
+        + _coerce_nonneg_int(buf.get("uncached_tokens"), 0),
+    }
+    return evaluate_scope_budget(usage, limits, ctx=ctx)
+
+
+def _notify_budget_wrapup(
+    conn: Any, scope_id: str, root_id: str, snapshot: Mapping[str, Any], *, ctx: Any = None
+) -> bool:
+    sid = str(scope_id or "").strip()
+    with _BUDGET_RAM_LOCK:
+        if sid in _BUDGET_WRAPUP_NOTIFIED:
+            return False
+        _BUDGET_WRAPUP_NOTIFIED.add(sid)
+    ld_fn = getattr(_rs, "_loop_driver", None)
+    ld = ld_fn() if callable(ld_fn) else None
+    fn = getattr(ld, "notify_owner_or_wake", None) if ld is not None else None
+    if not callable(fn) or conn is None:
+        return False
+    owner = ""
+    with contextlib.suppress(Exception):
+        bus = _rs._bus_mod()
+        scope_fn = getattr(bus, "scope_get", None) if bus is not None else None
+        scope = scope_fn(conn, sid) if callable(scope_fn) else None
+        owner = str((scope or {}).get("owner_session") or "")
+    if not owner:
+        return False
+    try:
+        fn(
+            conn,
+            str(root_id or sid),
+            sid,
+            owner,
+            budget_wrapup_directive(snapshot),
+            ctx=ctx if ctx is not None else _rs.get_plugin_ctx(),
+            audience="coordinator",
+        )
+        return True
+    except Exception:
+        return False
+
+
+def record_scope_budget_phase(
+    conn: Any,
+    scope_id: str,
+    snapshot: Mapping[str, Any],
+    *,
+    root_id: str = "",
+    ctx: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Persist a 75%/85% phase transition once (watchdog state + wrap-up event/directive)."""
+    sid = str(scope_id or "").strip()
+    sn = dict(snapshot) if isinstance(snapshot, Mapping) else {}
+    phase = str(sn.get("phase") or "unlimited")
+    if not sid:
+        return {"ok": False, "error": "scope_id required"}
+    note_scope_budget_snapshot(sid, sn)
+    with _BUDGET_RAM_LOCK:
+        prev = str(_BUDGET_PHASE_RECORDED.get(sid) or "")
+        _BUDGET_PHASE_RECORDED[sid] = phase
+    if phase == prev:
+        return {"ok": True, "changed": False, "phase": phase}
+    record = {
+        "phase": phase,
+        "ratio": sn.get("ratio"),
+        "percent": sn.get("percent"),
+        "reserve_fraction": sn.get("reserve_fraction"),
+        "reserve_active": sn.get("reserve_active"),
+        "builder_cap_usd": sn.get("builder_cap_usd"),
+        "verifier_cap_usd": sn.get("verifier_cap_usd"),
+        "builder_cap_tokens": sn.get("builder_cap_tokens"),
+        "verifier_cap_tokens": sn.get("verifier_cap_tokens"),
+        "reserve_remaining_usd": sn.get("reserve_remaining_usd"),
+        "downshift": bool(sn.get("downshift")),
+        "wrapup": bool(sn.get("wrapup")),
+        "directive": budget_wrapup_directive(sn) if phase in ("wrapup", "exhausted") else "",
+        "ts": float(now) if now is not None else time.time(),
+    }
+    if conn is not None and phase in ("downshift", "wrapup"):
+        bus = _rs._bus_mod()
+        get_fn = getattr(bus, "scope_watchdog_state_get", None) if bus is not None else None
+        set_fn = getattr(bus, "scope_watchdog_state_set", None) if bus is not None else None
+        if callable(get_fn) and callable(set_fn):
+            with contextlib.suppress(Exception):
+                st = dict(get_fn(conn, sid) or {})
+                st["budget_reserve"] = record
+                set_fn(conn, sid, st)
+        if phase == "wrapup":
+            ev_fn = getattr(bus, "event_append", None) if bus is not None else None
+            if callable(ev_fn):
+                with contextlib.suppress(Exception):
+                    ev_fn(
+                        conn,
+                        sid,
+                        "scope.budget_wrapup",
+                        actor="budget",
+                        payload={
+                            k: record[k]
+                            for k in ("phase", "percent", "builder_cap_usd", "verifier_cap_usd", "directive")
+                        },
+                        ts=record["ts"],
+                    )
+            _notify_budget_wrapup(conn, sid, root_id, sn, ctx=ctx)
+    return {"ok": True, "changed": True, "phase": phase, "record": record}
+
+
+def downshift_for_budget(
+    scope_id: str,
+    role_profile: Any = "",
+    *,
+    conn: Any = None,
+    now: float | None = None,
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Route/effort adjustment for a seat under the scope's current budget phase."""
+    sid = str(scope_id or "").strip() or active_budget_scope()
+    sn = budget_snapshot_for_scope(sid) if sid else None
+    if sn is None and sid and conn is not None:
+        sn = scope_budget_snapshot(conn, sid, ctx=ctx, now=now)
+    if sn is None:
+        sn = evaluate_scope_budget()
+    dec = decide_budget_for_role(sn, role_profile)
+    phase = str(sn.get("phase") or "unlimited")
+    reserve = bool(dec.get("reserve_role"))
+    helper = bool(dec.get("helper"))
+    use_fast = bool(dec.get("downshift") and not reserve and (helper or phase in ("wrapup", "exhausted")))
+    steps = 0
+    if dec.get("downshift") and not reserve:
+        if phase == "downshift":
+            steps = 1
+        elif phase in ("wrapup", "exhausted"):
+            steps = 1 if helper else 2
+    return {
+        "ok": True,
+        "scope_id": sid,
+        "phase": phase,
+        "ratio": sn.get("ratio"),
+        "percent": sn.get("percent"),
+        "allowed": bool(dec.get("allowed")),
+        "reserve_role": reserve,
+        "helper": helper,
+        "downshift": bool(dec.get("downshift")),
+        "use_fast_route": use_fast,
+        "effort_steps_down": steps,
+        "wrapup": bool(dec.get("wrapup")),
+        "reason": str(dec.get("reason") or ""),
+        "message": str(dec.get("message") or ""),
+        "reserve_fraction": sn.get("reserve_fraction"),
+        "builder_cap_usd": sn.get("builder_cap_usd"),
+        "verifier_cap_usd": sn.get("verifier_cap_usd"),
+        "builder_cap_tokens": sn.get("builder_cap_tokens"),
+        "verifier_cap_tokens": sn.get("verifier_cap_tokens"),
+    }
+
+
+def _note_pre_api_budget(scope_id: str, session_id: str, *, canon_sid: str = "") -> dict[str, Any]:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}
+    set_active_budget_scope(sid)
+    sn = _buffer_budget_snapshot(sid, ctx=_rs.get_plugin_ctx())
+    if sn is None:
+        return {}
+    note_scope_budget_snapshot(sid, sn)
+    if not sn.get("downshift"):
+        return sn
+    role = ""
+    with contextlib.suppress(Exception):
+        role = str(_rs._get_session_role_profile(canon_sid or session_id) or "")
+    dec = decide_budget_for_role(sn, role)
+    if not dec.get("allowed"):
+        logger.warning("hermes-swarm scope %s budget gate (%s): %s", sid, dec.get("reason"), dec.get("message"))
+    return sn
+
+
+def _note_post_api_budget(
+    session_id: str, canon_sid: str, root_id: str, scope_id: str, cost_delta: float, uncached_tok: int
+) -> dict[str, Any]:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}
+    set_active_budget_scope(sid)
+    sn = _buffer_budget_snapshot(sid, ctx=_rs.get_plugin_ctx())
+    if sn is None:
+        return {}
+    note_scope_budget_snapshot(sid, sn)
+    phase = str(sn.get("phase") or "unlimited")
+    with _BUDGET_RAM_LOCK:
+        prev = str(_BUDGET_PHASE_RECORDED.get(sid) or "")
+        if phase not in ("downshift", "wrapup"):
+            if sid not in _BUDGET_PHASE_RECORDED:
+                _BUDGET_PHASE_RECORDED[sid] = phase
+            return sn
+    if prev == phase:
+        return sn
+    conn = None
+    must_close = False
+    try:
+        conn, must_close = _rs._open_unpooled(session_id)
+    except Exception:
+        conn = None
+    try:
+        if conn is not None:
+            record_scope_budget_phase(conn, sid, sn, root_id=root_id, ctx=_rs.get_plugin_ctx())
+        else:
+            with _BUDGET_RAM_LOCK:
+                _BUDGET_PHASE_RECORDED[sid] = phase
+    except Exception as exc:
+        logger.debug("hermes-swarm budget phase persist skipped (%s): %s", sid, exc)
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                _rs._close_conn(conn, force_close=must_close)
+    return sn
+
+
+def _handle_quota_429(
+    session_id: str,
+    root_id: str,
+    scope_id: str,
+    canon_sid: str,
+    *,
+    provider: str = "",
+    model: str = "",
+    retry_after_s: float = 0.0,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Wave 28.2A 429 path: downshift route, rotate credential, or park paused_quota_timer."""
+    bridge = _plugin_module("_runner.hermes_bridge")
+    if bridge is None:
+        return {"ok": False, "error": "hermes_bridge_unavailable"}
+    ctx = _rs.get_plugin_ctx()
+    decision = bridge.quota_429_decision(
+        provider,
+        model=model,
+        ctx=ctx,
+        scope_id=scope_id,
+        retry_after_s=retry_after_s,
+        now=None,
+    )
+    if not isinstance(decision, Mapping):
+        return {"ok": False, "error": "no_decision"}
+    action = str(decision.get("action") or "")
+    out: dict[str, Any] = {"ok": True, **dict(decision), "reason_text": str(reason or "")[:120]}
+    if action not in ("downshift", "park") or not scope_id or not session_id:
+        return out
+    conn = None
+    must_close = False
+    try:
+        conn, must_close = _rs._open_unpooled(session_id)
+    except Exception:
+        conn = None
+    try:
+        if conn is None:
+            return out
+        if action == "downshift":
+            bus = _rs._bus_mod()
+            get_fn = getattr(bus, "scope_watchdog_state_get", None) if bus is not None else None
+            set_fn = getattr(bus, "scope_watchdog_state_set", None) if bus is not None else None
+            if callable(get_fn) and callable(set_fn):
+                with contextlib.suppress(Exception):
+                    st = dict(get_fn(conn, scope_id) or {})
+                    st["quota_route_downshift"] = {
+                        "provider": decision.get("provider"),
+                        "route": decision.get("route"),
+                        "new_provider": decision.get("new_provider"),
+                        "new_model": decision.get("new_model"),
+                        "reasoning_effort": decision.get("reasoning_effort"),
+                        "used_percent": decision.get("used_percent"),
+                        "ts": time.time(),
+                    }
+                    set_fn(conn, scope_id, st)
+        elif action == "park":
+            if callable(getattr(bridge, "park_for_quota_timer", None)):
+                res = bridge.park_for_quota_timer(
+                    conn,
+                    str(root_id or scope_id),
+                    scope_id,
+                    decision,
+                    lanes=[canon_sid] if canon_sid else [],
+                    ctx=ctx,
+                )
+                out["parked"] = res
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"[:160]
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                _rs._close_conn(conn, force_close=must_close)
+    return out
+
+
 def _check_budget_and_record_span(
     sid: str,
     coords: tuple[str, str] | None,
@@ -566,6 +1338,7 @@ def _on_pre_api_request(*, session_id: str = "", **_: Any) -> None:
             _rs._set_scope_budget_frozen(coords[1], freeze_msg)
         else:
             _rs._set_scope_budget_frozen(coords[1], "")
+        _note_pre_api_budget(coords[1], sid, canon_sid=canon)
         _rs._clear_if_settled_stream(canon, sid if sid != canon else "", root_swarm_id=coords[0], scope_id=coords[1], reason="next_turn")
         snap_fn = getattr(_event_hub, "stream_snapshot", None)
         hub = getattr(_event_hub, "EVENT_HUB", None)
@@ -606,6 +1379,20 @@ def _on_post_api_request(
             provider=str(provider or ""), base_url=str(kwargs.get("base_url") or ""),
             api_mode=str(kwargs.get("api_mode") or ""), session_ids=(sid_str, canon_sid),
         )
+        if cost_info is None:
+            priced = price_usage_via_host(
+                u,
+                model=str(model or ""),
+                response_model=str(kwargs.get("response_model") or ""),
+                provider=str(provider or ""),
+                base_url=str(kwargs.get("base_url") or ""),
+                api_mode=str(kwargs.get("api_mode") or ""),
+            )
+            if isinstance(priced, Mapping) and priced.get("ok") and priced.get("cost_usd") is not None:
+                try:
+                    cost_info = ("delta", float(priced["cost_usd"]))
+                except (TypeError, ValueError):
+                    cost_info = None
         eff_sid = canon_sid or sid_str
         in_tok = max(0, int(u.get("input_tokens") or 0))
         out_tok = max(0, int(u.get("output_tokens") or 0))
@@ -666,6 +1453,7 @@ def _on_post_api_request(
                 uncached_tokens=uncached_tok,
                 emit_span=(t0 is not None),
             )
+            _note_post_api_budget(eff_sid, canon_sid, root_id, scope_id, cost_delta, uncached_tok)
     except Exception as exc:
         _rs._log_hook_warning("hermes-swarm post_api_request telemetry failed: %s", exc)
 
@@ -717,14 +1505,25 @@ def _on_api_request_error(
         if is_429:
             ld = _rs._loop_driver()
             backoff_fn = getattr(ld, "note_rate_limit_backoff", None) if ld is not None else None
+            try:
+                ra = float(kwargs.get("retry_after_s") or kwargs.get("retry_after") or 0.0)
+            except (TypeError, ValueError):
+                ra = 0.0
             if callable(backoff_fn):
-                try:
-                    ra = float(kwargs.get("retry_after_s") or kwargs.get("retry_after") or 0.0)
-                except (TypeError, ValueError):
-                    ra = 0.0
                 try:
                     backoff_fn(_rs.get_plugin_ctx(), retry_after_s=ra)
                 except Exception:
                     pass
+            with contextlib.suppress(Exception):
+                _handle_quota_429(
+                    sid_str,
+                    root_id,
+                    scope_id,
+                    canon_sid,
+                    provider=str(provider or ""),
+                    model=str(model or ""),
+                    retry_after_s=ra,
+                    reason=str(reason or err_msg or ""),
+                )
     except Exception as exc:
         _rs._log_hook_warning("hermes-swarm api_request_error telemetry failed: %s", exc)

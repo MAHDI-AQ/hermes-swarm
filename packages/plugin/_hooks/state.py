@@ -166,6 +166,7 @@ _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "max_cost_usd_default": float(_POLICY_DEFAULTS.get("max_cost_usd_default", 0.0)),
     "default_epoch_cap": int(_POLICY_DEFAULTS.get("default_epoch_cap", 10)),
     "auto_model_routing": bool(_POLICY_DEFAULTS.get("auto_model_routing", False)),
+    "delegation_provider_opt_in": bool(_POLICY_DEFAULTS.get("delegation_provider_opt_in", False)),
     "swarm_model_tiers": dict(_POLICY_DEFAULTS.get("swarm_model_tiers", {}) or {}),
     "notify_on_complete": bool(_POLICY_DEFAULTS.get("notify_on_complete", True)),
     "isolation_mode": str(_POLICY_DEFAULTS.get("isolation_mode", "auto")),
