@@ -101,7 +101,7 @@ reads; `install.py` imports it unconditionally.
 
 | Host / surface | Status | Notes |
 |---|---|---|
-| Hermes Agent `1.0.0` (Windows) | **Tested (install-time)** | Host reports `v1.0.0 (2026.9.24)`; `hermes plugins doctor <path> --ci` exits `0` against the repository and against an installed copy in a throwaway `HERMES_HOME`, registering 9 tools and 18 hooks. |
+| Hermes Agent `1.0.0` (Windows) | **Tested (install-time)** | Host reports `v1.0.0 (2026.9.24)`; `hermes plugins doctor <path> --ci` exits `0` against the repository and against an installed copy in a throwaway `HERMES_HOME`, registering 9 tools and 20 hooks. |
 | Hermes Agent `>=0.21.4`, `<1.0.0` | **Unverified** | Manifest declares `requires_hermes: ">=0.21.4"`; no older host was run. |
 | Hermes Agent `<0.21.4` | **Unsupported** | Excluded by the manifest requirement. |
 | Hermes CLI / gateway | **Tested at process level only** | The host process runs; live Board API/SSE/WS E2E was not run in this pass. |
