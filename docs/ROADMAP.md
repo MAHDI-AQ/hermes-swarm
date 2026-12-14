@@ -11,6 +11,7 @@ the only roadmap; sprint detail lives in the per-release plans it links to.
 | **v26.0** | Elastic auto-sizing, autonomic failure reshaping, reversible landing, proof capsules, repo flywheel | **tagged [`v26.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0)** — annotated tag on the release commit; CI-green on all five jobs; SwarmBench `15/15`; no open production gaps; **no GitHub Release and no marketplace listing** | Wave 3/4 exit targets; SwarmBench `15/15` green | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-3-v260-elastic-auto-sizing-autonomic-self-healing-and-reversibility) |
 | **v27.0** | Engine perfection across three layers: verification ground truth (judges test the real candidate/integrated tree), agent experience (tools, skills, MCP, context, topologies, models) and user experience (CLI/SSH parity, Cockpit hardening, fast tests) | **tagged `v27.0.0` at `5aad76d`** — annotated tag object `08c9372`, pushed and read back on `origin`, peels to `5aad76d`; the tagged tree is CI run `49189565557`, six jobs green, SwarmBench `15/15`; post-tag documentation commits follow it (`ec91377`, `03e994f`, `b1bd28b`, then docs corrections); **no GitHub Release and no marketplace listing** | Waves 1–5 each landed with its own recorded evidence in the implementation log; CI runs the unit suite on three OSes, the desktop build/SSR/browser checks and `check_tool_namespaces.py`; SwarmBench `15/15` | [`docs/v27/README.md`](v27/README.md), [`docs/v27/IMPLEMENTATION-LOG.md`](v27/IMPLEMENTATION-LOG.md) |
 | **v27 discovery** | Read-only 120-question universal-harness discovery: 12 domains across tools, topologies, projects, context, models, silent bugs, friction, lifecycle, verification, UX, observability and simplification | **discovery complete** — three reports, the merged scorecard and the executive summary are in the directory and are the evidence base for the v27.0 plan; both entry gates were closed before it ran | 120/120 answered with `file:line` evidence; 3 reports + scorecard returned to the external consultant | [`docs/v27-discovery/README.md`](v27-discovery/README.md), [`QUESTION-BANK.md`](v27-discovery/QUESTION-BANK.md) |
+| **v28.0** | All-worlds orchestration engine: `v27` residual closure, official Hermes Plugin SDK foundation, `.swarm/` project architecture and 3-tier file brain, all 12 industry topologies, Direct-SSH devbox and CI/DevOps enforcers, memory immunity, Steward RSI, `SkillsBench` skills, Radix prefix KV engineering and marketplace readiness | **in progress** — branch `v28-master` cut from `d1bdff5`; waves `28.0`–`28.23` are `not started` and no code has moved, so every version carrier still reads `27.0.0`; **no `v28.0.0` tag, no GitHub Release and no marketplace listing** | Each wave lands alone: its commit pushed and green on its own CI run before the next wave starts, recorded in the implementation log; the release gate is the 12-item sign-off checklist plus `SwarmBench v28` `46/46` | [`docs/v28/README.md`](v28/README.md), [`docs/v28/V28-MASTER-PLAN.md`](v28/V28-MASTER-PLAN.md) |
 | **SwarmBench** | Continuous end-to-end verification suite: 10 scripted scenarios, deterministic mock model in CI, real models in release labs | **implemented and green** — `15/15` (ten scenarios + five suite checks) in the `v26.0.0` tag, no production gaps open; CI runs it and uploads the records; **grows with every wave** | 10/10 scenarios green on the release candidate | [`docs/v26/AUTONOMIC-SWARM-PLAN.md`](v26/AUTONOMIC-SWARM-PLAN.md#wave-4-swarmbench-continuous-verification-suite) |
 
 ## The one rule
@@ -61,6 +62,13 @@ the release commit of `v25.1-invisible-plumbing`.
   caller, and the three trees with no CI run at their own SHA). The tag message's
   "Additive persistence 9 → 10" line is stale — `SCHEMA_VERSION` stays `9`, no migration; see the
   erratum in [`docs/v27/README.md`](v27/README.md).
+- **v28 is in progress on `v28-master`, cut from `d1bdff5`** — the post-tag documentation head of
+  `v27-engine-perfection` (`v27.0.0` itself is `5aad76d`). The governing plan is
+  [`docs/v28/V28-MASTER-PLAN.md`](v28/V28-MASTER-PLAN.md), indexed by [`docs/v28/README.md`](v28/README.md),
+  with per-wave evidence in [`docs/v28/IMPLEMENTATION-LOG.md`](v28/IMPLEMENTATION-LOG.md). **No wave has
+  started**: the branch carries documentation only, `packages/plugin/plugin.yaml` still reads `27.0.0`,
+  `SCHEMA_VERSION` is still `9`, and **no `v28.0.0` tag, GitHub Release or marketplace listing exists**.
+  The v27 record above is unchanged by this row.
 - Work that would only make sense after v26 (capacity shapes beyond the host profile, distributed
   execution, hosted sync) is **not** on this roadmap and must not be pre-built behind flags.
 
@@ -95,6 +103,9 @@ the release commit of `v25.1-invisible-plumbing`.
 | [`docs/v27-discovery/QUESTION-BANK.md`](v27-discovery/QUESTION-BANK.md) | The 120-question, 12-domain discovery bank and agent prompt |
 | [`docs/v27/README.md`](v27/README.md) | The v27 engine-perfection wave map, hard invariants and read order |
 | [`docs/v27/IMPLEMENTATION-LOG.md`](v27/IMPLEMENTATION-LOG.md) | Per-wave evidence skeleton: scope, owner, files, tests, CI, status |
+| [`docs/v28/README.md`](v28/README.md) | The v28 wave sequence, hard invariants and read order (`v28-master`, in progress) |
+| [`docs/v28/V28-MASTER-PLAN.md`](v28/V28-MASTER-PLAN.md) | The complete `v28.0` master plan: waves `28.0`–`28.23`, pod table, ten laws, sign-off checklist |
+| [`docs/v28/IMPLEMENTATION-LOG.md`](v28/IMPLEMENTATION-LOG.md) | Per-wave record for v28: scope, status, commit, CI run, tests |
 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | How the current system is built |
 | [`docs/BOARD-API.md`](BOARD-API.md) | Board API v3 contract the desktop cockpit consumes |
 | [`docs/PROFILES.md`](PROFILES.md) | Role profiles and capability flags the elastic sizing builds on |
