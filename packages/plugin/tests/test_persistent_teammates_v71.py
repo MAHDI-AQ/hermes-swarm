@@ -192,7 +192,15 @@ def test_scenario_a_persistent_lifecycle_find_or_spawn_and_concurrent_reserve(v7
     assert sp_reuse["status"] == "reused"
     roster_cnt = c2.execute("SELECT COUNT(*) FROM roster WHERE scope_id=? AND lower(role_name)='cli'", (sid,)).fetchone()[0]
     assert roster_cnt == 1
-    assert bus.member_row(c2, sid, "cli_sess")["wake_count"] == 1
+    # The reuse must claim the parked teammate for exactly one wake. Two outcomes are both
+    # correct and which one happens is a CAS race, not a product difference: the wake either
+    # wins the roster CAS (`wake_count + 1`) or loses it and is recorded as a durable
+    # `pending_wake` the watchdog/replay path drains. Asserting only `wake_count == 1` was a
+    # timing assertion — it failed on the 3.14 CI leg (run 49221541466) while passing on 3.11
+    # and 3.13 of the same commit. A silent drop (neither) still fails here.
+    reused_row = bus.member_row(c2, sid, "cli_sess")
+    claimed = int(reused_row["wake_count"] or 0) + (1 if int(reused_row.get("pending_wake") or 0) else 0)
+    assert claimed == 1, reused_row
     assert bus.member_row(c2, sid, "cli_sess")["goal"] == "Build CLI v1"  # Turn-1 KV prefix preserved!
 
     # 5. Explicit retire transitions permanently to retired
