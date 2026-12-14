@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
 import os
 import sys
@@ -85,6 +87,379 @@ def _board_bus_module(filename: str) -> Any:
         return import_module(f"_bus.{filename}")
     except Exception:
         return None
+
+
+# ── Wave 28.4: 3-Tier File Brain / Lease board slice ─────────────────────────
+_BRAIN_SUBMODULES = ("", "layout", "lease_desk", "fold_up", "ledger")
+_BRAIN_MODS_CACHE: dict[str, tuple[tuple[str, ...], list[Any]]] = {}
+
+
+def _brain_reset_cache() -> None:
+    _BRAIN_MODS_CACHE.clear()
+
+
+def _brain_pkg_roots() -> list[str]:
+    roots: list[str] = []
+    pkg = str(__package__ or "")
+    if pkg:
+        root = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
+        roots.append(root)
+    # Keep this plugin's own package root first so a ``plugin._brain`` loaded by a
+    # different harness cannot shadow the sibling brain mounted on our package.
+    for name in list(sys.modules.keys()):
+        if "._brain" in name:
+            root = name.split("._brain", 1)[0]
+            if root and root not in roots:
+                roots.append(root)
+    for cand in ("hermes_swarm", "plugin", "packages.plugin"):
+        if cand not in roots:
+            roots.append(cand)
+    return roots
+
+
+def _brain_modules() -> list[Any]:
+    for root in _brain_pkg_roots():
+        loaded_key = tuple(
+            sorted(n for n in sys.modules if n == f"{root}._brain" or n.startswith(f"{root}._brain."))
+        )
+        cached = _BRAIN_MODS_CACHE.get(root)
+        if cached is not None and cached[0] == loaded_key:
+            if cached[1]:
+                return list(cached[1])
+            continue
+        found: list[Any] = []
+        seen: set[int] = set()
+        for sub in _BRAIN_SUBMODULES:
+            mname = f"{root}._brain" + (f".{sub}" if sub else "")
+            mod = sys.modules.get(mname)
+            if mod is None:
+                try:
+                    mod = importlib.import_module(mname)
+                except Exception:
+                    mod = None
+            if mod is not None and id(mod) not in seen:
+                seen.add(id(mod))
+                found.append(mod)
+        _BRAIN_MODS_CACHE[root] = (loaded_key, found)
+        if found:
+            return found
+    return []
+
+
+def _brain_fn(*names: str) -> Any:
+    for mod in _brain_modules():
+        for name in names:
+            fn = getattr(mod, name, None)
+            if callable(fn):
+                return fn
+    return None
+
+
+def _brain_invoke(fn: Any, candidates: dict[str, Any], positional_variants: tuple[tuple[Any, ...], ...] = ()) -> Any:
+    if not callable(fn):
+        return None
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            try:
+                return fn(**candidates)
+            except Exception:
+                pass
+        kw: dict[str, Any] = {}
+        for p in params:
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) and p.name in candidates:
+                kw[p.name] = candidates[p.name]
+        missing = [
+            p
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            and p.default is inspect.Parameter.empty
+            and p.name not in kw
+        ]
+        if not missing:
+            try:
+                return fn(**kw)
+            except Exception:
+                pass
+        kw_only = {p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY}
+        for pos in positional_variants:
+            try:
+                return fn(*pos, **{k: v for k, v in kw.items() if k in kw_only})
+            except Exception:
+                continue
+        if kw:
+            try:
+                return fn(**kw)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    for pos in positional_variants:
+        try:
+            return fn(*pos)
+        except Exception:
+            continue
+    try:
+        return fn(**candidates)
+    except Exception:
+        return None
+
+
+def _brain_path_of(result: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(result, dict):
+        for key in keys:
+            val = result.get(key)
+            if val:
+                return str(val)
+    elif isinstance(result, (str, os.PathLike)):
+        return str(result)
+    return ""
+
+
+def _brain_scope_root(row: Any, fallback: Any = None) -> str:
+    for src in (row, fallback):
+        if not isinstance(src, dict):
+            continue
+        ls = src.get("loop_spec_json")
+        if isinstance(ls, str):
+            try:
+                ls = json.loads(ls or "{}")
+            except Exception:
+                ls = {}
+        if isinstance(ls, dict):
+            for key in ("project_root", "cwd", "space_path"):
+                val = str(ls.get(key) or "").strip()
+                if val:
+                    return val
+        for key in ("project_root", "cwd", "space_path"):
+            val = str(src.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _build_brain_slice(
+    conn: Any,
+    scope_id: str,
+    active_row: Any,
+    root_scope: Any,
+    raw_steps: Any,
+) -> dict[str, Any]:
+    """Expose Tier-1 brain + Tier-2 workstream desks + Tier-3 lease paths for the Cockpit."""
+    out: dict[str, Any] = {
+        "available": False,
+        "scope_id": str(scope_id or ""),
+        "project_root": "",
+        "project_dir": "",
+        "project_brain_dir": "",
+        "exists": False,
+        "mission_root": "",
+        "mission_dir": "",
+        "workstreams_dir": "",
+        "workstream_dirs": {},
+        "leases": [],
+        "lease_count": 0,
+        "leases_on_disk": 0,
+        "ledger": {"path": "", "total": 0, "passed": 0, "items": []},
+        "handover_path": "",
+        "domains_count": 0,
+    }
+    try:
+        mods = _brain_modules()
+        out["available"] = bool(mods)
+        project_root = _brain_scope_root(active_row, root_scope)
+        out["project_root"] = project_root
+        brain_dir = ""
+        if project_root:
+            dir_fn = _brain_fn("project_brain_dir", "brain_dir", "project_brain_path")
+            if dir_fn is not None:
+                brain_dir = _brain_path_of(
+                    _brain_invoke(
+                        dir_fn,
+                        {
+                            "project_root": project_root,
+                            "project_root_or_space": project_root,
+                            "root": project_root,
+                            "project": project_root,
+                            "scope_id": scope_id,
+                        },
+                        ((project_root,),),
+                    ),
+                    ("project_dir", "brain_dir", "path"),
+                )
+            if not brain_dir:
+                brain_dir = os.path.join(project_root, ".swarm", "brain")
+            out["project_dir"] = brain_dir
+            out["project_brain_dir"] = brain_dir
+            out["exists"] = os.path.isdir(brain_dir)
+            ledger_path = os.path.join(brain_dir, "ledger.json")
+            out["ledger"]["path"] = ledger_path
+            handover = os.path.join(brain_dir, "HANDOVER.md")
+            out["handover_path"] = handover if os.path.isfile(handover) else ""
+            domains_dir = os.path.join(brain_dir, "domains")
+            if os.path.isdir(domains_dir):
+                with _suppress():
+                    out["domains_count"] = sum(
+                        1 for name in os.listdir(domains_dir) if os.path.isdir(os.path.join(domains_dir, name))
+                    )
+            read_fn = _brain_fn("read_ledger", "ledger_read", "load_ledger", "read")
+            if read_fn is not None:
+                entries_raw = _brain_invoke(
+                    read_fn,
+                    {
+                        "target": project_root,
+                        "project_root": project_root,
+                        "root": project_root,
+                        "path": ledger_path,
+                    },
+                    ((project_root,), (ledger_path,)),
+                )
+                entries: list[Any] = []
+                if isinstance(entries_raw, dict):
+                    for key in ("items", "entries", "ledger", "requirements"):
+                        if isinstance(entries_raw.get(key), list):
+                            entries = list(entries_raw[key])
+                            break
+                elif isinstance(entries_raw, (list, tuple)):
+                    entries = list(entries_raw)
+                passed = sum(1 for e in entries if isinstance(e, dict) and e.get("passes"))
+                out["ledger"].update(
+                    {
+                        "total": len(entries),
+                        "passed": passed,
+                        "items": [
+                            {
+                                "id": str(e.get("id") or ""),
+                                "domain": str(e.get("domain") or ""),
+                                "passes": bool(e.get("passes")),
+                            }
+                            for e in entries[:50]
+                            if isinstance(e, dict)
+                        ],
+                    }
+                )
+        if scope_id:
+            mission_fn = _brain_fn("mission_root", "mission_dir", "mission_path")
+            mission = ""
+            if mission_fn is not None:
+                mission = _brain_path_of(
+                    _brain_invoke(
+                        mission_fn,
+                        {"bus_root": None, "scope_id": scope_id, "scope": scope_id},
+                        ((scope_id,),),
+                    ),
+                    ("mission_root", "mission_dir", "path", "dir"),
+                )
+            if not mission:
+                home = str(os.environ.get("HERMES_HOME") or "").strip()
+                if not home and os.name == "nt":
+                    local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+                    if local_app:
+                        home = os.path.join(local_app, "hermes")
+                if home:
+                    mission = os.path.join(home, "plugin-data", "hermes-swarm", "missions", str(scope_id))
+            out["mission_root"] = mission
+            out["mission_dir"] = mission
+            if mission:
+                out["workstreams_dir"] = os.path.join(mission, "workstreams")
+
+        # Workstream desks + lease dirs for the scope's raw steps.
+        ws_fn = _brain_fn("workstream_dir", "workstream_path", "ws_dir")
+        lease_fn = _brain_fn("lease_dir", "lease_path", "lease_folder")
+        steps_list = [s for s in (raw_steps or []) if isinstance(s, dict)]
+        scope_steps = [s for s in steps_list if str(s.get("scope_id") or scope_id) == str(scope_id or "")]
+        if not scope_steps:
+            scope_steps = steps_list
+        ws_dirs: dict[str, str] = {}
+        leases: list[dict[str, Any]] = []
+        for st in scope_steps:
+            pkt_raw = st.get("work_packet_json")
+            pkt: dict[str, Any] = {}
+            if isinstance(pkt_raw, str) and pkt_raw.strip():
+                try:
+                    parsed = json.loads(pkt_raw)
+                    if isinstance(parsed, dict):
+                        pkt = parsed
+                except Exception:
+                    pkt = {}
+            elif isinstance(pkt_raw, dict):
+                pkt = pkt_raw
+            ws_name = str(pkt.get("workstream") or "").strip()
+            if ws_name and ws_name not in ws_dirs:
+                ws_dir = ""
+                if ws_fn is not None:
+                    ws_dir = _brain_path_of(
+                        _brain_invoke(
+                            ws_fn,
+                            {
+                                "bus_root": None,
+                                "scope_id": str(scope_id or ""),
+                                "scope": str(scope_id or ""),
+                                "workstream": ws_name,
+                                "ws": ws_name,
+                                "ws_slug": ws_name,
+                                "slug": ws_name,
+                            },
+                            ((None, str(scope_id or ""), ws_name), (str(scope_id or ""), ws_name), (ws_name,)),
+                        ),
+                        ("workstream_dir", "ws_dir", "path", "dir"),
+                    )
+                if not ws_dir and out["workstreams_dir"]:
+                    ws_dir = os.path.join(out["workstreams_dir"], ws_name)
+                ws_dirs[ws_name] = ws_dir
+            step_id = int(st.get("step_id") or 0)
+            role = str(st.get("role_profile") or pkt.get("brain_requested_role") or pkt.get("role_profile") or "worker").strip().lower()
+            if str(pkt.get("brain_seat_tier") or "").strip().lower() in ("helper", "coordinator"):
+                continue
+            if role in ("coordinator", "lead", "briefer", "chore", "toolsmith", "secretary", "refinery", "helper") or role.startswith("steward"):
+                continue
+            lease_path = str(pkt.get("brain_lease_dir") or pkt.get("lease_dir") or "").strip()
+            if not lease_path and lease_fn is not None and step_id:
+                lease_path = _brain_path_of(
+                    _brain_invoke(
+                        lease_fn,
+                        {
+                            "bus_root": None,
+                            "scope_id": str(scope_id or ""),
+                            "scope": str(scope_id or ""),
+                            "step_id": step_id,
+                            "step": step_id,
+                            "role": role,
+                            "role_profile": role,
+                            "role_name": str(st.get("lane_key") or st.get("name") or role),
+                            "workstream": ws_name,
+                        },
+                        ((None, str(scope_id or ""), step_id, role), (str(scope_id or ""), step_id, role)),
+                    ),
+                    ("lease_dir", "lease_path", "path", "dir"),
+                )
+            if not lease_path:
+                continue
+            exists = os.path.isdir(lease_path)
+            leases.append(
+                {
+                    "step_id": step_id,
+                    "lane_key": str(st.get("lane_key") or st.get("name") or ""),
+                    "role_profile": role,
+                    "workstream": ws_name,
+                    "lease_dir": lease_path,
+                    "exists": exists,
+                }
+            )
+        out["workstream_dirs"] = ws_dirs
+        out["leases"] = leases
+        out["lease_count"] = len(leases)
+        out["leases_on_disk"] = sum(1 for l in leases if l.get("exists"))
+    except Exception:
+        pass
+    return out
+
+
+def _suppress():
+    import contextlib
+
+    return contextlib.suppress(Exception)
 
 
 def _scope_metrics_payload(conn: Any, scope_id: str) -> dict[str, Any]:
@@ -855,8 +1230,16 @@ def state_payload(
     )
     scope_metrics_payload = _scope_metrics_payload(conn, active_scope_id)
     config_warnings = _config_warning_payload()
+    brain_payload = _build_brain_slice(
+        conn,
+        active_scope_id,
+        active_row,
+        root_scope,
+        all_steps_dicts or steps,
+    )
     slice_revs["waiting_reason"] = _slice_hash(waiting_reason)
     slice_revs["scope_metrics"] = _slice_hash(scope_metrics_payload)
+    slice_revs["brain"] = _slice_hash(brain_payload)
 
     payload_out = {
         "ok": True,
@@ -867,6 +1250,7 @@ def state_payload(
         "live_rev": eff_live_rev,
         "slice_revs": slice_revs,
         "capacity": capacity_payload,
+        "brain": brain_payload,
         "ui_prefs": ui_prefs,
         "campaign": campaign_summary,
         "domain_pack": v19_meta["domain_pack"],
@@ -894,6 +1278,15 @@ def state_payload(
             "members_active": members_active,
             "members_total": len(members),
             "members_pending": members_pending,
+            "brain": {
+                "available": bool(brain_payload.get("available")),
+                "project_dir": str(brain_payload.get("project_dir") or ""),
+                "mission_dir": str(brain_payload.get("mission_dir") or ""),
+                "lease_count": int(brain_payload.get("lease_count") or 0),
+                "leases_on_disk": int(brain_payload.get("leases_on_disk") or 0),
+                "ledger_passed": int((brain_payload.get("ledger") or {}).get("passed") or 0),
+                "ledger_total": int((brain_payload.get("ledger") or {}).get("total") or 0),
+            },
             "head_seq": scope_bseq_max,
             "raw_head_seq": scope_msg_max,
             "board_head_seq": board_head_seq,

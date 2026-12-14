@@ -227,9 +227,11 @@ def test_undo_scope_git_restores_a_non_git_scope_through_shadow_git(env):
     project.mkdir()
     _write(project, "notes.md", "# Plan\n")
     _write(project, "index.md", "# Index\n")
-    before = _fingerprint(project)
     sid = "sw-undo-nongit"
     _open_scope(conn, sid, project)
+    # Tier-1 brain metadata under `.swarm/` is durable swarm state (shadow git excludes it),
+    # so the pre-work snapshot is taken after scope setup.
+    before = _fingerprint(project)
     bus_root = os.path.dirname(os.path.abspath(env["db"]))
     info = shadow_git.ensure_shadow_repo(str(project), bus_root, sid)
     assert info["ok"] is True, info

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 
 import pytest
@@ -430,7 +431,9 @@ def test_missing_workspace_pauses_mutations(env):
     scope = "sw-w23-missing"
     _open_scope(conn, scope, project, "owner_missing")
     _member(conn, scope, "cs_coder2", role="coder", root=project)
-    project.rmdir()
+    # Scope open now materializes the durable Tier-1 project brain (`.swarm/brain`)
+    # inside the workspace; simulate a vanished workspace by removing the whole tree.
+    shutil.rmtree(project)
 
     res = pre_tool._on_pre_tool_call(
         tool_name="write_file",
