@@ -1,11 +1,11 @@
 # Architecture — `hermes-swarm`
 
-> **Current tree:** `27.0.0` — the v27.0.0 release candidate on `v27-engine-perfection` (the annotated
-> `v27.0.0` tag does not exist yet). The public surface is unchanged from v26: `9` `hive_*` tools, `18`
-> host hooks, `6` commands, `2` skills, `Board API "v": 3`, `SCHEMA_VERSION = 9` and
-> `LINEAGE_SCHEMA_VERSION = 2`. The v27 waves changed behaviour *inside* those boundaries — no tenth
-> tool, no hook removal, no schema migration, no new module boundary — and the desktop bundle now
-> builds from `29` modules (`packages/desktop/src/*` → `plugin.js`).
+> **Current tree:** `0.27.0` — released as the annotated `v0.27.0` (pre-1.0 semver; the legacy
+> `v27.0.0` tag names the underlying code commit `5aad76d`). The public surface is unchanged
+> from v26: `9` `hive_*` tools, `18` host hooks, `6` commands, `2` skills, `Board API "v": 3`,
+> `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2`. The v27 waves changed behaviour *inside*
+> those boundaries — no tenth tool, no hook removal, no schema migration, no new module boundary — and
+> the desktop bundle now builds from `29` modules (`packages/desktop/src/*` → `plugin.js`).
 >
 > **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` (module measurements) · manifest `version: "25.0.0"` after that release's lockstep (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`. **The §2 inventory below is the `cf2d47e` measurement and has not been re-measured for v26 or v27**: read it for module shape and ownership, not as current line counts.
 >

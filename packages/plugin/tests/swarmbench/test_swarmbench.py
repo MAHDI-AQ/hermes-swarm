@@ -153,7 +153,13 @@ def test_wave5_rows_record_no_production_gaps(record_dir):
 
 
 def test_archived_receipt_matches_the_committed_records():
-    """An archived receipt is proof, not a stale file: it must agree with the records beside it."""
+    """An archived receipt is proof, not a stale file: it must agree with the records beside it.
+
+    A release line keeps two receipts — the pre-tag proof and the tagged one measured at the tag
+    commit — while the fifteen sidecars beside them can only describe one tree (the live one). So the
+    cross-file comparison runs against the receipt that measured that tree, and every other receipt
+    must still describe itself honestly: its rows, its embedded records and its own commit.
+    """
     receipts_dir = record_mod.REPO_ROOT / "docs" / "v27" / "receipts"
     receipts = sorted(receipts_dir.glob("swarmbench-v*.json"))
     if not receipts:
@@ -163,6 +169,13 @@ def test_archived_receipt_matches_the_committed_records():
     except ImportError:
         jsonschema = None
     numbers = list(range(1, record_mod.MAX_SCENARIO + 1))
+    sidecars = {number: receipts_dir / f"swarmbench-{number:02d}.json" for number in numbers}
+    assert all(path.is_file() for path in sidecars.values()), sorted(
+        name for name, path in sidecars.items() if not path.is_file()
+    )
+    sidecar_commits = {json.loads(sidecars[number].read_text(encoding="utf-8"))["commit"] for number in numbers}
+    assert len(sidecar_commits) == 1, f"sidecars mix commits: {sorted(sidecar_commits)}"
+    live = 0
     for path in receipts:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if jsonschema is not None:
@@ -186,12 +199,15 @@ def test_archived_receipt_matches_the_committed_records():
         assert payload["tag_commit"] == "" or len(payload["tag_commit"]) >= 7, path.name
         embedded = {int(rec["swarmbench"]["scenario"]): rec for rec in payload["records"]}
         assert sorted(embedded) == numbers, path.name
+        # The receipt's own evidence must carry the commit the receipt claims to have measured.
+        assert {rec["commit"] for rec in embedded.values()} == {payload["commit"]}, path.name
+        if payload["commit"] not in sidecar_commits:
+            continue  # a historical measurement keeps its embedded copy; nothing else can back it
+        live += 1
         for number, rec in embedded.items():
-            sidecar = receipts_dir / f"swarmbench-{number:02d}.json"
-            assert sidecar.is_file(), sidecar.name
-            assert json.loads(sidecar.read_text(encoding="utf-8")) == rec, sidecar.name
-            assert rec["commit"] == payload["commit"], sidecar.name
-            assert rec["findings"][0]["question_id"] == f"BENCH-{number:02d}", sidecar.name
+            assert json.loads(sidecars[number].read_text(encoding="utf-8")) == rec, sidecars[number].name
+            assert rec["findings"][0]["question_id"] == f"BENCH-{number:02d}", sidecars[number].name
+    assert live == 1, f"{live} archived receipts claim the recorded tree: {[path.name for path in receipts]}"
 
 
 def test_partial_run_archives_no_receipt(tmp_path, capsys, monkeypatch):

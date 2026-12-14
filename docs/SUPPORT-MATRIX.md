@@ -2,21 +2,21 @@
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
 current release is the annotated tag
-[`v26.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v26.0.0) on the release commit from branch
-`v25.1-invisible-plumbing`; that tagged tree is CI-green on all five jobs with SwarmBench `15/15` and
-no open production gaps. **`27.0.0` is the release candidate** prepared on branch
-`v27-engine-perfection`: the version lockstep, the documents and the CI gates are release-ready, and
-the annotated `v27.0.0` tag is cut after that commit is reviewed — **no `v27.0.0` tag exists yet**.
-GitHub Releases for this repository is empty and there is no marketplace listing, so install from a
-tag (`git checkout v26.0.0` today) or from a checkout. The release before `v26.0.0` is the
-annotated tag **`v25.0.0` at `d13d2d5`** on branch `v25-production-readiness`.
+[`v0.27.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.27.0) with a published GitHub Release;
+that tagged tree carries the v27 code measured at commit `5aad76d` (legacy tag `v27.0.0`), which is
+CI-green on all six jobs with SwarmBench `15/15` and no open production gaps. Documentation commits
+and the pre-1.0 version renumbering follow the underlying code commit without changing its behaviour.
+Install from a tag (`git checkout v0.27.0`) or from a checkout. The
+release before it is **`v0.26.0`** (legacy tag `v26.0.0`) on `v25.1-invisible-plumbing`; before that,
+**`v0.25.0`** (legacy tag `v25.0.0` at `d13d2d5`) on branch `v25-production-readiness`.
 
-Evidence for the `27.0.0` release candidate is CI run **49172018320** on `v27-engine-perfection` at
-`07026e2` (green on Windows, macOS, Linux, host-doctor and docs; every job also builds the desktop
-bundle, runs the SSR surface checks and installs into a throwaway `HERMES_HOME` with `--verify`).
-That run collected `1674` tests and recorded `1653 passed, 21 skipped` on Windows, `1646 passed,
-28 skipped` on macOS and `1645 passed, 29 skipped` on Linux; SwarmBench is `15/15` green on the same
-tree.
+Evidence for the tagged `0.27.0` release is CI run **49189565557** at `5aad76d` (green on Windows,
+macOS, Linux, desktop browser, host-doctor and docs; every matrix job also builds the desktop bundle,
+runs the SSR surface checks and installs into a throwaway `HERMES_HOME` with `--verify`). That run
+collected `1697` tests and recorded `1676 passed, 21 skipped` on Windows, `1669 passed, 28 skipped` on
+macOS and `1668 passed, 29 skipped` on Linux, plus `138` SSR surface checks and `135` headless-Chromium
+checks; SwarmBench is `15/15` green on the same tree. The pre-tag run **49172018320** at `07026e2`
+(`1674 collected`, Windows `1653 passed, 21 skipped`) stays as the Wave 5A tree's own evidence.
 
 Evidence for the `26.0.0` release is CI run **49063519352** on `v25.1-invisible-plumbing`, the
 last run before the `v26.0.0` tag, which recorded `1330 passed, 21 skipped` on Windows, `1325 passed,
@@ -55,7 +55,7 @@ passed, 19 skipped`) and its local Windows pass was `1057 passed, 11 skipped` (`
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `27.0.0` (release candidate on `v27-engine-perfection`; no `v27.0.0` tag yet), CI-green on all five jobs at `07026e2`, SwarmBench `15/15`, no open production gaps; **no GitHub Release and no marketplace listing**. Current release: annotated tag `v26.0.0`. Previous release: `v25.0.0` at `d13d2d5` |
+| Hermes Swarm | `0.27.0` (annotated tag `v0.27.0`; code tagged at `5aad76d` as legacy `v27.0.0`), CI-green on all six jobs at the code tree, SwarmBench `15/15`, no open production gaps; published as a GitHub Release. Previous release: `v0.26.0` (legacy `v26.0.0`). Before that: `v0.25.0` at `d13d2d5` |
 
 ## Support tiers
 
@@ -114,11 +114,11 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 
 | Component | Status | Evidence |
 |---|---|---|
-| Python plugin test suite | **Tested (CI)** | CI run 49172018320 at `07026e2` (v27 release candidate): Windows `1653 passed, 21 skipped` (`1674 collected`). The `v26.0.0` figure was CI run 49063519352 at `v25.1-invisible-plumbing`: `1330 passed, 21 skipped`. |
-| Python plugin test suite on macOS / Linux | **Tested (CI)** | CI run 49172018320 at `07026e2`: `1646 passed, 28 skipped` on macOS, `1645 passed, 29 skipped` on Linux. The `v26.0.0` figures were `1325 passed, 26 skipped` / `1324 passed, 27 skipped`. |
+| Python plugin test suite | **Tested (CI)** | Tagged tree CI run 49189565557 at `5aad76d` (`v0.27.0` code): Windows `1676 passed, 21 skipped` (`1697 collected`), macOS `1669 passed, 28 skipped`, Linux `1668 passed, 29 skipped`. The pre-tag run 49172018320 at `07026e2` recorded Windows `1653 passed, 21 skipped` (`1674 collected`). The `v26.0.0` figure was CI run 49063519352 at `v25.1-invisible-plumbing`: `1330 passed, 21 skipped`. |
+| Python plugin test suite on macOS / Linux | **Tested (CI)** | Tagged tree CI run 49189565557 at `5aad76d`: `1669 passed, 28 skipped` on macOS, `1668 passed, 29 skipped` on Linux. The pre-tag run 49172018320 at `07026e2`: `1646 passed, 28 skipped` / `1645 passed, 29 skipped`. The `v26.0.0` figures were `1325 passed, 26 skipped` / `1324 passed, 27 skipped`. |
 | Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks) locally (Node 26.4.0) and in CI (Node 20). |
 | Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at `d13d2d5` (run 48961535052). |
-| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v27.0.0`, 29 modules, 26,568 lines, 1,165,781 bytes, `node --check OK` (rebuilt for the `27.0.0` lockstep; the `26.0.0` lockstep rebuilt 25 modules with only the injected version changed). |
+| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v0.27.0`, 29 modules, `node --check OK` (rebuilt for the `0.27.0` lockstep; the `26.0.0` lockstep rebuilt 25 modules with only the injected version changed). |
 | Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED`, including the capacity/profile strip and windowed member grid. Now a CI gate (`desktop-browser` job, ubuntu-latest) as well as a local run. A real Hermes Desktop app mount remains unverified. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
@@ -144,7 +144,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Verified** | `test_v25_install_matrix.py` holds a real open handle and asserts exit 3 (`PARTIAL_LOCKED`) with siblings preserved; part of the suite at `d13d2d5`. |
 | macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `d13d2d5`. |
-| CI matrix (Windows/macOS/Linux) | **Verified** | All five jobs green on the `27.0.0` release candidate (run **49172018320** at `07026e2`) and on the `v26.0.0` tagged tree (run **49063519352**). Run **48961535052** at `d13d2d5` (the `v25.0.0` tagged release commit): all five jobs green. |
+| CI matrix (Windows/macOS/Linux) | **Verified** | All six jobs green on the tagged `0.27.0` code tree (run **49189565557** at `5aad76d`) and all five green on the pre-tag run **49172018320** at `07026e2`; all five green on the `v26.0.0` tagged tree (run **49063519352**). Run **48961535052** at `d13d2d5` (the `v25.0.0` tagged release commit): all five jobs green. |
 
 ## How to reproduce the tested rows
 

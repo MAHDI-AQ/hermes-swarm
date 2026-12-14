@@ -24,7 +24,7 @@ honest value until then. `Status` is one of `not recorded` (no evidence row yet)
 | **2** | Ground-truth verification and anti-gaming (`VER-01`–`VER-10`, `CTX-08/09`, `PROJ-06/08`, `MOD-10`, `TOPO-05`, `SILENT-03`) | `wave-2a`, `wave-2b`, `wave-2c`, `wave-2c-2` | `packages/plugin/_bus/verification.py`, `_bus/profiles.py`, `_bus/reviews.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_runner/worktrees_handback.py`, `_tools/spawn.py`, `_tools/submit.py`, `_tools/messaging.py`, `_oracles/builtins.py`, `_oracles/visual.py` (new), `_policies/config.py`, `domain_packs.py`, `tests/test_v27_wave2a_judge_ground_truth.py`, `tests/test_v27_wave2b_ground_truth.py`, `tests/test_v27_wave2c_blinding_quorum.py` (new), `tests/test_v27_wave2c_domain_visual_oracles.py` (new), `tests/swarmbench/scenarios/s04_non_git_knowledge.py` | `pytest .../test_v27_wave2a_judge_ground_truth.py` → `11 passed`; `...test_v27_wave2b_ground_truth.py` → `51 passed`; `...test_v27_wave2c_blinding_quorum.py` → `14 passed`; `...test_v27_wave2c_domain_visual_oracles.py` → `22 passed`; the five `test_v27_*` files together → `111 passed in 30.82s`; `pytest packages/plugin/tests/swarmbench` → `15 passed in 55.07s`; full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1443 passed, 17 skipped, 2 deselected in 540.95s` | run [49100718766](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49100718766) @ `4bdf1fe` — 5/5 jobs success, covers **2A/2B** (`1405 passed, 21 skipped` Windows, `1400/26` macOS, `1399/27` Linux); **2C is local only** — no CI run covers the 2C commit yet | done |
 | **3** | Agent experience: tools, topology, context, models, friction (`TOOL`, `TOPO`, `PROJ`, `MOD`, `CTX`, `FRIC`) — landed segments **3.1** (`CTX-05`, `CTX-03`), **3.2** (`CTX-01`, `CTX-10`, `FRIC-01`), **3.3** (`TOOL-01`–`TOOL-04`, `TOOL-07`, `TOOL-09`, `TOOL-10`), **3.4A** (`TOPO-02/03`, `TOOL-05/06`, `CTX-04/06/07`, `MOD-02/04/06/09`, `FRIC-02/08/09`, `MOD-05` classifier, `hive_spawn` toolset report) and **3.4B** (`TOPO-06/07/08/10`, `PROJ-02/07/09/10`) | `wave-3.1`, `wave-3.2`, `wave-3.3`, `wave-3.4a`, `wave-3.4b` | `packages/plugin/schemas.py`, `packages/plugin/__init__.py`, `packages/plugin/_hooks/pre_llm.py`, `_hooks/pre_tool.py`, `_hooks/post_tool.py`, `_policies/profiles.py`, `_policies/capability.py`, `_guard/storage_paths.py`, `_runner/wake_steer.py`, `_runner/cancel_steer.py`, `_runner/proc_tree.py`, `_runner/host_adapter.py` (new), `tests/test_v27_wave31_ax.py` (new), `tests/test_v27_wave32_cold_chat_diet.py` (new), `tests/test_v27_wave3_tool_universality.py` (new), `tests/test_v27_wave34a_resilience.py` (new), `tests/test_v27_wave34_topologies.py` (new), `_bus/scope_ops.py`, `_bus/steps.py`, `_bus/steps_dag.py`, `_bus/playbooks.py`, `_guard/paths.py`, `_runner/hermes_bridge.py`, `_runner/outer_loop.py`, `_runner/spawn.py`, `_runner/work_packet.py`, `_runner/worktrees_git.py`, `_tools/common.py`, `_tools/scope.py`, `_tools/spawn.py`, `_tools/tasks.py`, `_watchdog/discovery.py`, `_watchdog/sweep.py`, `tests/test_v12_flagship_ade.py`, `tests/test_v24_wave0_nondeferred_primary.py`, `tests/test_v25_arch_fixes.py`, `tests/test_v25_plugin_only_core.py`, `tests/test_v25_policies_facade.py`, `tests/test_v80_hardening.py`, `tests/conftest.py` | `pytest .../test_v27_wave31_ax.py` → `6 passed`; `...test_v27_wave32_cold_chat_diet.py` → `7 passed`; `...test_v27_wave3_tool_universality.py` → `62 passed`; the three together → `75 passed in 9.28s`; per-file sweep of all 111 modules → 110 exit `0`, 1 is the pre-existing `test_api06_events_*` SSE hang (its other 11 tests pass); full suite `pytest packages/plugin/tests -q` (two local SSE cases deselected) → `1520 passed, 15 skipped, 2 deselected in 562.97s`; **3.4** adds `pytest .../test_v27_wave34a_resilience.py` → `37 passed`, `...test_v27_wave34_topologies.py` → `33 passed`, `...test_v27_wave32_cold_chat_diet.py` → `7 passed` (schema discoverability + budget), and the full suite after 3.4 `pytest packages/plugin/tests -q` (two local SSE cases deselected, this host, Python 3.14.9 / pytest 9.2.0) → `26 failed, 1560 passed, 17 skipped, 2 deselected, 2 errors in 523.51s`, with the failure set diffed against a `17166c6` worktree run (`28 failed, 1488 passed, 17 skipped, 2 deselected, 2 errors in 564.89s`): **zero new failures**, and every one of the 26 also fails at `17166c6` (`1560 = 1488 + 70 new tests + 2 baseline-worktree artifacts`) | run [49137394440](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49137394440) @ `049236d` — **5/5 jobs success** (Windows `1586 passed, 21 skipped`, macOS `1579/28`, Linux `1578/29`, plus docs consistency and host doctor); the `17166c6` run [49123968871](https://github.com/MAHDI-AQ/hermes-swarm-native/actions/runs/49123968871) was 5/5 at `1516/21`, `1511/26`, `1510/27`, so 3.4 adds 70 tests and keeps every job green — the 26 local failures are Python 3.14.9/pytest 9.2.0 environment artifacts that do not reproduce on CI | in progress (3.1–3.4 landed and green on CI; `FRIC-03/04/05/07` and the `MOD-05` live caller remain) |
 | **4** | Lifecycle integrity, silent bugs, CLI parity, Cockpit (`SILENT`, `LIFE2`, `UX`, `OBS`, `SIMP-03/07`) | `wave-4a`, `wave-4b`, `wave-4c` | Per-item paths are named in the Wave 4 section; the new desktop modules are `00-notify.js`, `00-rtl.js`, `11b-resilience.js`, `13b-settings.js`, and the tests are `tests/test_v27_wave4a_backend.py`, `test_v27_wave4a_campaigns.py`, `test_v27_wave4a_pool.py`, `test_v27_wave4a_watchdog.py`, `test_v27_wave4b_cli_steering.py`, `packages/desktop/tests/wave4c.test.mjs` | `pytest .../test_v27_wave4a_backend.py test_v27_wave4a_campaigns.py test_v27_wave4a_pool.py test_v27_wave4a_watchdog.py test_v27_wave4b_cli_steering.py -q` → `57 passed in 9.5s` (5/5 repeats); full suite locally → `5 failed, 1642 passed, 17 skipped`, against `6 failed, 1584 passed, 17 skipped` on a `c38fd4c` worktree = **zero new failures** | local only — no CI run covers `5762499`; the next run is 49172018320 @ `07026e2` on top of it | done (local only) |
-| **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release — segments **5A** (receipt privacy and reproducibility) and **5B** (CI gates, release documents, `27.0.0` lockstep) | `wave-5a`, `wave-5b` | `packages/plugin/tests/swarmbench/redact.py` (new), `record.py`, `runner.py`, `test_receipt_redaction.py` (new), `test_swarmbench.py`, `.github/workflows/ci.yml`, `packages/plugin/plugin.yaml`, `_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`, `_board/room_auth.py`, both `skills/*/SKILL.md`, `packages/desktop/.hermes-package.json`, `packages/desktop/plugin.js`, `CHANGELOG.md`, `README.md`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.gitignore`, `docs/ROADMAP.md`, `docs/SUPPORT-MATRIX.md`, `docs/ARCHITECTURE.md`, `docs/SWARMBENCH.md`, `docs/v27/README.md`, `docs/v27/receipts/*` | see the 5A and 5B sections: `pytest packages/plugin/tests/swarmbench -q` → `46 passed`; the run receipt → 15/15 `PASS`, `production_gaps_open 0`; 5B → bundle `v27.0.0` from 29 modules, SSR `ALL CHECKS PASSED`, headless Chromium `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), namespace gate `OK disjoint — 9 + 7 tools, 0 collisions`, `install.py --dry-run`/install/`--verify` exit `0` (`version=27.0.0, files=165`), docs consistency `OK` | run 49172018320 @ `07026e2` is green 5/5 and is the base of this prep; the prep commit has no run of its own yet | done (tag not cut) |
+| **5** | `SwarmBench` 10 → 15, CI gate parity, `v27.0.0` release — segments **5A** (receipt privacy and reproducibility), **5B** (CI gates, release documents, `27.0.0` lockstep) and **5C** (annotated tag, tagged-run receipt) | `wave-5a`, `wave-5b`, `wave-5c` | `packages/plugin/tests/swarmbench/redact.py` (new), `record.py`, `runner.py`, `test_receipt_redaction.py` (new), `test_swarmbench.py`, `.github/workflows/ci.yml`, `packages/plugin/plugin.yaml`, `_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`, `_board/room_auth.py`, both `skills/*/SKILL.md`, `packages/desktop/.hermes-package.json`, `packages/desktop/plugin.js`, `CHANGELOG.md`, `README.md`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.gitignore`, `docs/ROADMAP.md`, `docs/SUPPORT-MATRIX.md`, `docs/ARCHITECTURE.md`, `docs/SWARMBENCH.md`, `docs/v27/README.md`, `docs/v27/receipts/*` | see the 5A and 5B sections: `pytest packages/plugin/tests/swarmbench -q` → `46 passed`; the run receipt → 15/15 `PASS`, `production_gaps_open 0`; 5B → bundle `v27.0.0` from 29 modules, SSR `ALL CHECKS PASSED`, headless Chromium `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), namespace gate `OK disjoint — 9 + 7 tools, 0 collisions`, `install.py --dry-run`/install/`--verify` exit `0` (`version=27.0.0, files=165`), docs consistency `OK` | run 49172018320 @ `07026e2` is green 5/5 and is the base of this prep; the tagged commit `5aad76d` is run [49189565557](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49189565557) — six jobs success (ubuntu `1668 passed, 29 skipped`, macOS `1669/28`, Windows `1676/21`, `1697` collected); 5C tagged that tree and archived `swarmbench-v27.0.0-5aad76d.json` (15/15 `PASS`, `tag_commit` `5aad76d…`) | done (tag `v27.0.0` cut at `5aad76d`) |
 
 ## How a row is filled
 
@@ -645,7 +645,7 @@ was deleted, not edited, in the same change.
 - No CI run covers this commit yet; every number above is this host, Python 3.14.9 (`.venv-check`),
   pytest 9.2.0.
 
-#### Wave 5B — CI gate parity, release documents and the `27.0.0` lockstep (`done`; tag not cut)
+#### Wave 5B — CI gate parity, release documents and the `27.0.0` lockstep (`done`; tag cut in 5C)
 
 **Version lockstep `26.0.0` → `27.0.0`.** `packages/plugin/plugin.yaml` is the source of truth and the other copies
 follow it: both bundled `skills/*/SKILL.md` frontmatters, `packages/desktop/.hermes-package.json`, the four Python
@@ -721,9 +721,9 @@ in `docs/SUPPORT-MATRIX.md`. CI run 49172018320 at `07026e2` is the green 5/5 ba
 
 **Residual caveats.**
 
-- The annotated `v27.0.0` tag is not cut, and no `v27.0.0` receipt exists. Cutting the tag and writing that receipt
-  (which lands beside `swarmbench-v27.0.0-wave5-07026e2.json`, per `docs/v27/receipts/README.md`) is the release
-  step that follows this commit.
+- **Resolved in 5C**: the annotated `v27.0.0` tag and its receipt. The tag now exists (object `08c9372` at
+  `5aad76d`) and `receipts/swarmbench-v27.0.0-5aad76d.json` is the tagged-run proof — see the Wave 5C section
+  below. This caveat is kept in its original tense so the 5B record still reads as it was written.
 - `desktop-browser` runs on ubuntu-latest only. The SSR surface contract is the cross-platform gate (three OSes) and
   Chromium's layout engine is what the browser harness tests, so one OS covers the check without tripling the
   Chromium download on every run.
@@ -731,3 +731,88 @@ in `docs/SUPPORT-MATRIX.md`. CI run 49172018320 at `07026e2` is the green 5/5 ba
   (`v27-*`), which is also the first time `desktop-browser` and the namespace step execute on GitHub runners.
 - The Wave 4 row remains local-only; run 49172018320 at `07026e2` is the first CI coverage of a tree containing Wave
   4, but the commit that *landed* Wave 4 (`5762499`) has no run of its own.
+
+#### Wave 5C — the annotated `v27.0.0` tag and the tagged-run receipt (`done`)
+
+**Tag.** Cut at the commit the green run measured, and pushed as an explicit refspec so nothing else could
+ride along:
+
+```bash
+$ git rev-parse HEAD
+5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e
+$ git status --porcelain            # empty: the tree is clean, so describe cannot say -dirty
+$ git tag -l 'v27*'                 # empty before the cut
+$ git tag -a v27.0.0 5aad76d -F <release message>
+$ git push origin refs/tags/v27.0.0
+ * [new tag]         v27.0.0 -> v27.0.0
+```
+
+Read back on both sides — the object is annotated, its peeled commit is the release commit, and the remote
+holds the same object:
+
+```bash
+$ git cat-file -t v27.0.0
+tag
+$ git rev-parse v27.0.0
+08c9372b6972e7335b9dcf72afcb717d0ccdbb9d
+$ git rev-parse 'v27.0.0^{commit}'
+5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e
+$ git ls-remote --tags origin 'refs/tags/v27.0.0*'
+08c9372b6972e7335b9dcf72afcb717d0ccdbb9d    refs/tags/v27.0.0
+5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e    refs/tags/v27.0.0^{}
+$ git describe --tags --always --dirty
+v27.0.0
+```
+
+**The tagged tree's gates** (CI run [49189565557](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49189565557),
+`headSha` `5aad76d…`, all six jobs `success`, read back with `gh run view --json jobs`): ubuntu
+`1668 passed, 29 skipped`, macOS `1669 passed, 28 skipped`, Windows `1676 passed, 21 skipped`, `1697`
+collected; desktop `138` SSR surface checks (`12` of them `LaneDetail`) plus `135` headless-Chromium
+checks; host doctor `27.0.0` with 9 tools and 18 hooks; docs consistency `OK`. Nothing was pushed
+between the run and the tag.
+
+**Count correction (2026-12-14, post-tag).** The gate sentence above first read `97` surface checks with no
+Chromium figure. Read back from the run's own job logs (`gh run view 49189565557 --log`), the ubuntu
+`Desktop SSR surface checks` step prints `138` lines beginning `ok` (`12` of them name `LaneDetail`) and the
+desktop-browser `Headless Chromium verification` step prints `135`; the post-tag docs commit reports the same
+pair in run [49192119733](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49192119733). The annotated
+tag message was cut at `5aad76d` before this correction, so it still quotes `97`; the tag object `08c9372` is
+left untouched and this entry is the corrected reading.
+
+**Receipt.** The runner measured the clean tagged tree — the tag object already existed, so `tag_commit` is
+the real commit rather than an empty string:
+
+```bash
+$ python3 packages/plugin/tests/swarmbench/runner.py --receipts docs/v27/receipts --tag v27.0.0
+SwarmBench summary
+01 PASS … 15 PASS            (15/15 rows, production_gaps_open 0)
+receipt: docs/v27/receipts/swarmbench-v27.0.0-5aad76d.json
+```
+
+`tag` `v27.0.0`, `tag_commit` `5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e`, `commit` the same SHA, `git_describe`
+`v27.0.0`, `generated_at` `2026-12-14T01:24:23Z`, `suite` `{scenarios_total: 15, passed: 15, failed: 0,
+all_passed: true, production_gaps_open: 0}`, 15 rows and 15 embedded records, `316/316` checks passed.
+
+**Sanitisation.** Every embedded record carries `swarmbench.redaction = {version: 1, home: <home>, temp:
+<tmp>, user: <user>}`. A scan of all 17 archived JSON files for `C:\Users`, `C:/Users`, `/home/`, `/Users/`,
+`AppData`, `pytest-of`, the host user name and credential-shaped tokens (`ghp_…`, `sk-…`, private-key
+headers) returns **zero hits**, and each of the fifteen sidecars is byte-identical to the record embedded in
+the tagged receipt (`test_receipt_redaction.py` → `21 passed`).
+
+**The archive check had to learn the second receipt.** `test_archived_receipt_matches_the_committed_records`
+compared *every* archived receipt against the fifteen sidecars, which can only describe one tree — so the
+pre-tag receipt (`…-wave5-07026e2.json`, commit `07026e2`, `tag_commit` empty by design) failed the moment the
+tagged run rewrote the sidecars. Deleting the pre-tag proof was not acceptable, and pointing the sidecars at
+it would have been a lie about which tree was measured. The test now (a) still requires the receipt that
+measured the sidecar tree to match all fifteen sidecars byte-for-byte, (b) requires **exactly one** receipt to
+claim that tree, so a stale *live* receipt still fails, and (c) requires every older receipt to stay
+internally consistent and to carry the commit its own embedded records name.
+
+```bash
+$ python3 -m pytest packages/plugin/tests/swarmbench -q
+46 passed, 1 warning in 94.60s
+```
+
+**Not claimed.** No GitHub Release object and no marketplace listing accompany the tag. The release is the tag,
+the green run at that commit, and the archived receipt; the post-tag documentation commit sits on top of
+`5aad76d` and leaves the tag where it is.
