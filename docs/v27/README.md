@@ -30,11 +30,15 @@
 > `v27.0.0` (no `-dirty`). That exact tree is CI run
 > [49189565557](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49189565557) — all six jobs green
 > (ubuntu `1668 passed, 29 skipped`, macOS `1669/28`, Windows `1676/21` over `1697` collected; desktop
-> browser 97 surface + 12 LaneDetail checks; host doctor `27.0.0`, 9 tools, 18 hooks; docs consistency
-> `OK`) — and the tagged-run receipt is
+> `138` SSR surface checks (`12` of them `LaneDetail`) plus `135` headless-Chromium checks; host doctor
+> `27.0.0`, 9 tools, 18 hooks; docs consistency `OK`) — and the tagged-run receipt is
 > [`receipts/swarmbench-v27.0.0-5aad76d.json`](receipts/swarmbench-v27.0.0-5aad76d.json), `tag_commit`
 > `5aad76d8494d0cd96eb57eee0ef50c8fe1e9065e`, `git_describe` `v27.0.0`, `15/15` rows `PASS`. The tag is
 > the release: no GitHub Release object and no marketplace listing accompanies it.
+> **Count correction (2026-12-14, post-tag).** The tag message was cut at `5aad76d` before this reading was
+> fixed, so it still quotes the earlier `97` surface-check figure and omits the headless-Chromium count.
+> The tag object `08c9372` is deliberately not edited; the counts above are the ones the desktop job logs
+> actually print.
 > Branch `v27-engine-perfection` was cut from `4d85bad`, which sits on the annotated `v26.0.0` tag
 > (`5e80efb`). Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not
 > recorded there with its command and output, it did not happen.
