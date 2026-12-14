@@ -23,7 +23,7 @@ files that appear in the working tree without an evidence row do not change a st
 
 | Wave | Scope | Status | Commit | CI run | Tests | Notes |
 |---|---|---|---|---|---|---|
-| **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | in progress — CI pending | pending receipt | pending | `python -m pytest packages/plugin/tests -q` → `1712 passed, 17 skipped in 542.24s` (Windows, Python 3.14.9, pytest 9.2.0, no `--deselect`, no `--basetemp`); `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` | First wave; starts from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). Local-only `-n auto`/3.11–3.13 parity is not claimed: this host has no `xdist` and no 3.11–3.13 environment carrying the plugin's dependencies, so that half is the CI matrix's job (3.11/3.13/3.14). |
+| **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | in progress — CI pending | pending receipt | pending | `python -m pytest packages/plugin/tests -q` → `1713 passed, 17 skipped in 555.46s` (Windows, Python 3.14.9, pytest 9.2.0, no `--deselect`, no `--basetemp`); `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` | First wave; starts from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). Local-only `-n auto`/3.11–3.13 parity is not claimed: this host has no `xdist` and no 3.11–3.13 environment carrying the plugin's dependencies, so that half is the CI matrix's job (3.11/3.13/3.14). |
 | **28.1** | Official Hermes Plugin SDK foundation: manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id` bindings, zero core/`Popen` monkeypatching, Catalog Rules 6/8/9/11/12 | not started | — | — | — | — |
 | **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | not started | — | — | — | — |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | not started | — | — | — | — |
@@ -106,13 +106,23 @@ deferred v27 turn-loop, daemon and metric items (`MOD-05`, `FRIC-03/04/05/07`, `
       `SCHEMA_VERSION` claim, a tag that exists claimed missing, a stale `§2` inventory and a stamp that
       is not a commit.
 - [x] Full suite, no `--deselect`, no `--basetemp`:
-      `python -m pytest packages/plugin/tests -q` → **`1712 passed, 17 skipped in 542.24s`**
+      `python -m pytest packages/plugin/tests -q` → **`1713 passed, 17 skipped in 555.46s`**
       (Windows, Python 3.14.9, pytest 9.2.0).
 - [x] Desktop contract: `node packages/desktop/build.mjs` → bundle byte-identical;
       `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED`.
 - [x] CI truth gates in `.github/workflows/ci.yml` — `v28-*` branch trigger, Python `3.13`/`3.14` legs
       beside `3.11`, the namespace gate run with `--theirs` plus greps that fail on `SKIP` or a changed
-      count, and a `Doc truth` step running `scripts/verify_doc_truth.py`.
+      count, a `Doc truth` step running `scripts/verify_doc_truth.py`, and `fetch-depth: 0` on the two
+      checkouts that run it (the stamp is an ancestor commit).
+- [x] **CI caught one real gate defect on the first pushed run** (`49218382833`, six test jobs plus the
+      docs job, all failing the same assertion): `docs/ARCHITECTURE.md: inventory is stamped 5e83f07,
+      which is not a commit in this repository`. The stamp is the commit the inventory was measured at,
+      so it is by definition the *parent* of the commit that carries it, and CI's default
+      `fetch-depth: 1` cannot resolve an ancestor. The gate now reports that case as
+      `outside this shallow checkout; cannot verify it here` and keeps failing a fabricated stamp in a
+      complete repository (`test_doc_truth_cannot_call_a_shallow_ancestor_stamp_fabricated`, which
+      builds a real `--depth 1 --no-local` clone), and both jobs that run the gate check out with full
+      history.
 - [ ] CI run for the landing SHA — `pending`. The wave stays `in progress` until that pushed run is green;
       no local-only `-n auto` or 3.11–3.13 run is claimed (this host has no `xdist` and no 3.11–3.13
       environment with the plugin's dependencies installed).

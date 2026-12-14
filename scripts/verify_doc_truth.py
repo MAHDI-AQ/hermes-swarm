@@ -426,9 +426,19 @@ def check_inventory(root: Path) -> tuple[list[str], list[str]]:
         return ["docs/ARCHITECTURE.md: the inventory block carries no measured-SHA stamp"], notes
     sha = stamped.group(1)
     if git(root, "cat-file", "-e", f"{sha}^{{commit}}") is None:
-        problems.append(
-            f"docs/ARCHITECTURE.md: inventory is stamped `{sha}`, which is not a commit in this repository"
-        )
+        # A shallow checkout (CI's default `fetch-depth: 1`) contains only the tip, so an
+        # ancestor stamp cannot be resolved there. That is "unverifiable", not "wrong": failing
+        # on it made the gate accuse a correct document, and being lenient unconditionally would
+        # let a fabricated stamp through. The distance from the tip is the honest discriminator.
+        if git(root, "rev-parse", "--is-shallow-repository") == "true":
+            notes.append(
+                f"docs/ARCHITECTURE.md: stamp `{sha}` is outside this shallow checkout; "
+                "cannot verify it here (CI checks it with full history)"
+            )
+        else:
+            problems.append(
+                f"docs/ARCHITECTURE.md: inventory is stamped `{sha}`, which is not a commit in this repository"
+            )
     expected = render_inventory(root, sha)
     if block.strip() != expected.strip():
         problems.append(
