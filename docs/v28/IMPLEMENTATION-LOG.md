@@ -23,7 +23,7 @@ files that appear in the working tree without an evidence row do not change a st
 
 | Wave | Scope | Status | Commit | CI run | Tests | Notes |
 |---|---|---|---|---|---|---|
-| **28.0** | `v27.0.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | done | `d46ab78` (landing) + `ef773d4`, `37bc57c`, `c163f11`, `63c94f7` (CI-driven fixes) | [run 49234907483](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483) at `63c94f7`, 8/8 jobs success — the wave's landing commit is the first of its five commits | `python -m pytest packages/plugin/tests -q` → `1713 passed, 17 skipped in 562.51s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); CI at `63c94f7`: ubuntu 3.11 `1701 passed, 29 skipped`, 3.13 `1701 passed, 29 skipped`, 3.14 `1701 passed, 29 skipped`, macos 3.11 `1702 passed, 28 skipped`, windows 3.11 `1709 passed, 21 skipped` | First wave; started from the `v27.0.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). No local `-n auto`/3.11–3.13 claim: this host has no `xdist` and no 3.11–3.13 environment with the plugin's dependencies, which is why those legs are the CI matrix's job and why the matrix is now blocking on them. |
+| **28.0** | `v0.27.0` residual closure: live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server daemon reaping on leased ports, `OBS-09` metric write sites, local Python 3.11–3.14 zero-deselect `pytest -n auto`, and CI truth gates | done | `d46ab78` (landing) + `ef773d4`, `37bc57c`, `c163f11`, `63c94f7` (CI-driven fixes) | [run 49234907483](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483) at `63c94f7`, 8/8 jobs success — the wave's landing commit is the first of its five commits | `python -m pytest packages/plugin/tests -q` → `1713 passed, 17 skipped in 562.51s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); CI at `63c94f7`: ubuntu 3.11 `1701 passed, 29 skipped`, 3.13 `1701 passed, 29 skipped`, 3.14 `1701 passed, 29 skipped`, macos 3.11 `1702 passed, 28 skipped`, windows 3.11 `1709 passed, 21 skipped` | First wave; started from the `v0.27.0` tag at `5aad76d` plus the post-tag documentation commits (`d1bdff5`). No local `-n auto`/3.11–3.13 claim: this host has no `xdist` and no 3.11–3.13 environment with the plugin's dependencies, which is why those legs are the CI matrix's job and why the matrix is now blocking on them. |
 | **28.1** | Official Hermes Plugin SDK foundation: manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id` bindings, zero core/`Popen` monkeypatching, Catalog Rules 6/8/9/11/12 | in progress | `ba49c35` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1707 passed, 18 skipped, 26 failed in 512.37s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); Python 3.11.15 leg in *Wave evidence*; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED` | Two halves, two test files (`test_v28_01a_sdk_foundation.py` = 28.1A, `test_v28_01_sdk_foundation.py` = 28.1B). All 26 local failures reproduce on a HEAD-only worktree in this same host; the one wave-caused failure (stale `§2` inventory) is fixed. `provides_locales` and the installer-only `provides_commands`/`provides_skills` keys are deferred/deliberate - see *Wave evidence*. |
 | **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | in progress | `9951340` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1731 passed, 18 skipped, 27 failed, 2 errors in 420.29s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests on Python 3.14.9 -> `35 passed`; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`; `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED` (zero console/page errors) | Two halves, two test files (`test_v28_02a_quota_budget.py` = 28.2A, `test_v28_02b_delegation_acp.py` = 28.2B). Legacy `DelegationProvider` is opt-in only (default off, `delegation_provider_opt_in: false`) so `advanced-delegation` owns delegation routing. Failure set is a strict subset of HEAD's (zero wave-caused failures after fixes); stale `§2` inventory regenerated last. |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | in progress | `794c6cd` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1740 passed, 18 skipped, 27 failed, 2 errors in 439.14s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Six new `_spaces/*.py` modules plus `test_v28_03_spaces_and_cascade.py`; `space_bindings` is an additive `CREATE TABLE IF NOT EXISTS` table in `session_lineage.db` at unchanged `LINEAGE_SCHEMA_VERSION = 2`. All 29 failure entries reproduce at `86df2f0` in this environment (zero wave-caused failures); stale `§2` inventory regenerated last. |
@@ -46,7 +46,7 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.20** | Zero-fatigue review UX: anti-gold-plating gate, 🔴/🟡/🟢 attention-zone receipt, interactive diff workbench, visual outbox staging tray, `/swarm undo --external` | not started | — | — | — | — |
 | **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | not started | — | — | — | — |
 | **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | not started | — | — | — | — |
-| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | not started | — | — | — | Final wave; needs the 12-item sign-off checklist in the plan to be fully `[x]`. |
+| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v0.28.0` tag and catalog admission | not started | — | — | — | Final wave; needs the 12-item sign-off checklist in the plan to be fully `[x]`. |
 
 ## How a row is filled
 
@@ -62,7 +62,7 @@ files that appear in the working tree without an evidence row do not change a st
 
 ## Wave evidence
 
-### Wave 28.0 — `v27.0.0` residual closure, harness and CI truth gates
+### Wave 28.0 — `v0.27.0` residual closure, harness and CI truth gates
 
 One landing commit on `v28-master`. The wave lives in two halves of one file —
 `packages/plugin/tests/test_v28_00_v27_residuals.py`: **Part B** (the first twelve cases) makes the suite
@@ -155,7 +155,7 @@ deferred v27 turn-loop, daemon and metric items (`MOD-05`, `FRIC-03/04/05/07`, `
 
 Two halves, one landing commit on `v28-master`: `packages/plugin/tests/test_v28_01a_sdk_foundation.py`
 (`SDK-01`…`SDK-09`, 28.1A) and `packages/plugin/tests/test_v28_01_sdk_foundation.py` (lane env, gateway
-cwd, conversation rooms, 28.1B). The version stays `27.0.0`; no tag, Release or catalog entry is cut by
+cwd, conversation rooms, 28.1B). The version stays `0.27.1`; no tag, Release or catalog entry is cut by
 this wave.
 
 - [x] `SDK-01` — **one seam, and no host internals.** `host_adapter().sdk` is `_host/sdk_compat.py` (one
@@ -252,7 +252,7 @@ this wave.
 Two halves, one landing commit `9951340` on `v28-master`; this documentation commit follows it. The wave
 lives in `packages/plugin/tests/test_v28_02a_quota_budget.py` (`9` cases) and
 `packages/plugin/tests/test_v28_02b_delegation_acp.py` (`17` cases), plus one regression case added to
-`test_v28_01_sdk_foundation.py`. The version stays `27.0.0`; no tag, Release or catalog entry is cut.
+`test_v28_01_sdk_foundation.py`. The version stays `0.27.1`; no tag, Release or catalog entry is cut.
 
 - [x] 28.2A quota headroom — `_host/quota_bridge.py` reads `$HERMES_HOME/quota_cache.json` (freshness
       TTL, rolling windows, reset timestamps, special-reset windows) and otherwise calls the host's
@@ -335,7 +335,7 @@ One landing commit `794c6cd` on `v28-master`; this documentation commit follows 
 `_bus/lineage.py` (`space_bindings`), `_hooks/lifecycle.py` (session-delete purge wrapper),
 `_tools/scope.py` (folderless scope-open binding + shadow repo), `commands.py`
 (`/swarm space|init|pack`) and `store_schema.py` (`LINEAGE_TABLES` metadata). The version stays
-`27.0.0`; no tag, Release or catalog entry is cut.
+`0.27.1`; no tag, Release or catalog entry is cut.
 
 - [x] Homeless/default-directory isolation — `_spaces/resolver.py` classifies unset/`$HERMES_HOME`/
       `$HERMES_HOME/workspace`/`$HOME`/OS temp roots/`/` as `homeless_default`; every conversation is

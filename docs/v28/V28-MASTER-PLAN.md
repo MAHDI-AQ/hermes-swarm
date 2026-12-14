@@ -1,4 +1,4 @@
-# Master Engineering & Orchestrator Execution Plan: `hermes-swarm v28.0`
+# Master Engineering & Orchestrator Execution Plan: `hermes-swarm v0.28.0`
 **`v27` Residual Closure, Official Hermes Plugin SDK Foundation, Long-Horizon 3-Tier File Brain, All-12 Industry Orchestration Topologies, Radix Cross-Agent KV-Prefix Engineering, `SkillsBench` L3 Discipline, All-Worlds Workflows, Direct-SSH & CI/DevOps, AX v2, Memory Immune System, Steward RSI & Official Hermes Marketplace Readiness**
 
 ---
@@ -6,7 +6,7 @@
 ## 0. Master Orchestrator Playbook, Subagent Dispatch & Non-Negotiable Engineering Laws
 
 ### 0.1 How the Orchestrator Agent Must Execute This Master Plan
-Execute this specification **strictly sequentially wave-by-wave (`Wave 28.0` → `Wave 28.23`)** on top of the tagged `v27.0.0` (`5aad76d` / post-tag docs head) baseline. **Never** combine multiple waves into one giant unverified commit, and **never** leave a wave’s landing commit without its own pushed green CI run.
+Execute this specification **strictly sequentially wave-by-wave (`Wave 28.0` → `Wave 28.23`)** on top of the tagged `v0.27.0` (`5aad76d` / post-tag docs head) baseline. **Never** combine multiple waves into one giant unverified commit, and **never** leave a wave’s landing commit without its own pushed green CI run.
 
 Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-stage loop:
 
@@ -55,7 +55,7 @@ Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-s
    * Never access `ctx._cli_ref` (`None` in gateway, `hermes chat -q`, and kanban workers); always use `ctx.profile_name` and `ctx.dispatch_tool`.
 7. **9 Public `hive_*` Tools & Truthful Additive Storage/API Compatibility:**
    * Keep `PUBLIC_HIVE_TOOL_NAMES` at **exactly 9 tools** (`hive_scope`, `hive_spawn`, `hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`, `hive_submit`), 100% disjoint from `antigravity-hermes-bridge`’s 7 `swarm_*` tools.
-   * **`v27.0.0` baseline is `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2`** (`store_schema.py` was unchanged in v27). Bump to `10` (or `3`) **only** when a `v28` wave adds actual SQLite tables/columns—never claim a schema bump in docs or tag messages unless `store_schema.py` changed. Keep `Board API v3` (`"v": 3`) strictly additive.
+   * **`v0.27.0` baseline is `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2`** (`store_schema.py` was unchanged in v27). Bump to `10` (or `3`) **only** when a `v28` wave adds actual SQLite tables/columns—never claim a schema bump in docs or tag messages unless `store_schema.py` changed. Keep `Board API v3` (`"v": 3`) strictly additive.
 8. **Board Visual Identity Preservation:**
    * Keep 100% of the native Hermes Swarm Cockpit `Board` design language (`08-board.js` structured `BoardCard` layout, `--ui-*` host tokens, clean technical/editorial typography). Never reskin the Board into consumer messenger speech bubbles and never use consumer chat-app names anywhere in code, filenames, skills, prompts, or UI strings.
 9. **Zero Write-Only Plumbing (The E2E Law):**
@@ -65,8 +65,8 @@ Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-s
 
 ---
 
-### 0.3 Existing `v27.0.0` Baseline Modules — Extend In Place, Never Duplicate!
-`v27.0.0` (`5aad76d`) already created and verified the following modules, UI wrappers, and CI jobs. Every `v28` wave **must extend these existing implementations** rather than creating competing duplicates:
+### 0.3 Existing `v0.27.0` Baseline Modules — Extend In Place, Never Duplicate!
+`v0.27.0` (`5aad76d`) already created and verified the following modules, UI wrappers, and CI jobs. Every `v28` wave **must extend these existing implementations** rather than creating competing duplicates:
 * **Host Adapter Seam:** `packages/plugin/_runner/host_adapter.py` (5 declared seams: `ChildRunner`, `SessionPersistence`, `ToolRegistry`, `DaemonExecutor`, `EventSink`) → extend directly in `Waves 28.1–28.2`.
 * **Workflow Catalogue & `.swarm/workflows/*.yaml` Override Loader:** Shipped in `v27` Wave 3.4B (`TOPO-10`: `tdd`, `bugfix-fast`, `security-audit`, `map-reduce`, `race-best-of-3`, `research-brief`) → extend this exact catalogue and loader in `Waves 28.9–28.12`.
 * **Cold-Chat Eager Door, Pack Oracles & Visual Renderer:** `EAGER_HIVE_TOOL_NAMES = ("hive_scope",)` and `_cold_boot_has_bus_state` in `packages/plugin/__init__.py`; `oracle_specs` in `domain_packs.py`; `run_pack_checks` in `_oracles/builtins.py`; and `packages/plugin/_oracles/visual.py`.
@@ -76,8 +76,8 @@ Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-s
 
 ---
 
-## Wave 28.0 — `v27.0.0` Residual Closure, Local Python 3.14 / Test-Harness Cleanup & CI Truth Gates
-*Architectural Purpose: Close every named deferral, half-wired edge, local Python 3.14 test flake, and doc-truth gap recorded in the `v27.0.0` completion audit (`docs/consultation/07-v27-completion.md`) so `Waves 28.1–28.23` build on a 100% flake-free, zero-debt foundation.*
+## Wave 28.0 — `v0.27.0` Residual Closure, Local Python 3.14 / Test-Harness Cleanup & CI Truth Gates
+*Architectural Purpose: Close every named deferral, half-wired edge, local Python 3.14 test flake, and doc-truth gap recorded in the `v0.27.0` completion audit (`docs/consultation/07-v27-completion.md`) so `Waves 28.1–28.23` build on a 100% flake-free, zero-debt foundation.*
 
 * **Pod Dispatch:** `@runner_hooks_specialist` (`_runner/{child_turn.py,wake_steer.py,cancel_steer.py}`, `_hooks/{opt_in.py,post_tool.py,telemetry_budget.py}`, `_tools/{common.py,submit.py}`), `@bus_schema_specialist` (`_bus/verification.py`), `@chore_integrator` (`.github/workflows/ci.yml`, `scripts/verify_doc_truth.py`, `docs/ARCHITECTURE.md`, `docs/v27/IMPLEMENTATION-LOG.md`), `@blinded_wave_verifier` (`tests/test_v25_ops_recovery.py`, `tests/test_v11_ade.py`, `tests/test_v25_api_residuals.py`, `tests/fixtures/antigravity_bridge_plugin.yaml`, `tests/test_v28_00_v27_residuals.py`).
 * **Step-by-Step Implementation Blueprint:**
@@ -545,10 +545,10 @@ Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-s
 * **Verification Gate:** `hermes plugins doctor packages/plugin --ci` and `hermes plugins validate packages/plugin --install-deps` both exit `0` with zero errors across CI.
 
 ---
-## Wave 28.23 — Starter `.swarmpack` Gallery (12 Editable Packs), `SwarmBench v28` (46 E2E Scenarios), Multi-Domain Live Lab & `v28.0.0` Official Marketplace Release
-*Architectural Purpose: Ship 12 customizable domain packs, prove the complete `v28` engine across 46 deterministic `SwarmBench` scenarios (privacy-sanitized via `v27`’s `redact.py`) plus real-model live runs, cut the annotated `v28.0.0` tag with zero doc/tag drift, and submit to the official Hermes Marketplace.*
+## Wave 28.23 — Starter `.swarmpack` Gallery (12 Editable Packs), `SwarmBench v28` (46 E2E Scenarios), Multi-Domain Live Lab & `v0.28.0` Official Marketplace Release
+*Architectural Purpose: Ship 12 customizable domain packs, prove the complete `v28` engine across 46 deterministic `SwarmBench` scenarios (privacy-sanitized via `v27`’s `redact.py`) plus real-model live runs, cut the annotated `v0.28.0` tag with zero doc/tag drift, and submit to the official Hermes Marketplace.*
 
-* **Pod Dispatch:** `@surface_ui_specialist` (`packages/plugin/packs/*`), `@chore_integrator` (lockstep `28.0.0`, `CHANGELOG.md`, `ARCHITECTURE.md`, `SUPPORT-MATRIX.md`, `MARKETPLACE-CHECKLIST.md`, `ROADMAP.md`, `docs/v28/plugin-catalog-entry.yaml`), `@blinded_wave_verifier` (`packages/plugin/tests/swarmbench/`).
+* **Pod Dispatch:** `@surface_ui_specialist` (`packages/plugin/packs/*`), `@chore_integrator` (lockstep `0.28.0`, `CHANGELOG.md`, `ARCHITECTURE.md`, `SUPPORT-MATRIX.md`, `MARKETPLACE-CHECKLIST.md`, `ROADMAP.md`, `docs/v28/plugin-catalog-entry.yaml`), `@blinded_wave_verifier` (`packages/plugin/tests/swarmbench/`).
 * **Step-by-Step Implementation Blueprint:**
   1. **Bundle 12 Editable `.swarmpack` Blueprints (`packages/plugin/packs/`):**
      * Ship 12 production-tested, plain-YAML/Markdown blueprints ready to import or customize via `/swarm pack import <name>` or Primary chat:
@@ -606,16 +606,16 @@ Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-s
        3. **Pyramid Chain-of-Command Steering Lab:** Multi-workstream `P7` build where the human talks exclusively to `Vision-Only Primary` in `pyramid` mode, issues a mid-flight course correction, reviews the 🔴/🟡/🟢 receipt, quick-edits 1 line in Cockpit Diff Workbench, and tests `/swarm undo`.
        4. **`SkillsBench` `/swarm eval` & Steward RSI Lab:** Two consecutive runs proving `/swarm eval` paired comparison and `@coach`/`@cartographer`/`@warden` cutting Run #2 turns within the `<= 3%` RSI budget.
 
-  4. **Zero-Drift Release Commit, Annotated `v28.0.0` Tag & Marketplace Catalog PR:**
+  4. **Zero-Drift Release Commit, Annotated `v0.28.0` Tag & Marketplace Catalog PR:**
      * **Prevent `v27` `D1–D4` Release-Doc Drift:**
-       1. Bump all lockstep version carriers (`packages/plugin/plugin.yaml`, `packages/plugin/pyproject.toml`, `packages/desktop/.hermes-package.json`, both `skills/*/SKILL.md` frontmatters, rebuilt `desktop/plugin.js`, and Python manifest fallbacks) to `28.0.0`.
+       1. Bump all lockstep version carriers (`packages/plugin/plugin.yaml`, `packages/plugin/pyproject.toml`, `packages/desktop/.hermes-package.json`, both `skills/*/SKILL.md` frontmatters, rebuilt `desktop/plugin.js`, and Python manifest fallbacks) to `0.28.0`.
        2. Update `CHANGELOG.md`, `README.md`, `SECURITY.md`, `PRIVACY.md`, `docs/ARCHITECTURE.md` (auto-regenerated §2 inventory), `docs/SUPPORT-MATRIX.md`, `docs/SWARMBENCH.md`, `docs/MARKETPLACE-CHECKLIST.md` (`36/36 PASS`), and `docs/ROADMAP.md` so every `SCHEMA_VERSION`, desktop check count, and status line matches the exact code tree (`scripts/verify_doc_truth.py` exit `0`!).
        3. Push the release-prep commit and wait for **all CI jobs** (`test` × 3 OSes + Python 3.13/3.14, `desktop-browser`, `host-doctor` incl. `hermes plugins validate --install-deps`, and `docs`) to finish **green**.
-       4. Cut the annotated `v28.0.0` tag (`git tag -a v28.0.0 <green_sha>`) with a tag message whose schema version, check counts, and scope match `scripts/verify_doc_truth.py` verbatim; archive the tagged-run sanitized receipt (`docs/v28/receipts/swarmbench-v28.0.0-<sha>.json`) in a single post-tag receipt commit; publish the GitHub Release; and open the pinned 40-char SHA pull request for `plugin-catalog/hermes-swarm.yaml` in `NousResearch/hermes-agent`.
+       4. Cut the annotated `v0.28.0` tag (`git tag -a v0.28.0 <green_sha>`) with a tag message whose schema version, check counts, and scope match `scripts/verify_doc_truth.py` verbatim; archive the tagged-run sanitized receipt (`docs/v28/receipts/swarmbench-v0.28.0-<sha>.json`) in a single post-tag receipt commit; publish the GitHub Release; and open the pinned 40-char SHA pull request for `plugin-catalog/hermes-swarm.yaml` in `NousResearch/hermes-agent`.
 
 ---
 
-## Final `v28.0.0` Master Sign-Off Checklist (All 12 Must Be `[x]` Before Tagging)
+## Final `v0.28.0` Master Sign-Off Checklist (All 12 Must Be `[x]` Before Tagging)
 
 - [ ] **1. Zero `v27` Debt:** `MOD-05` live caller, `FRIC-03/04/05/07`, `TOOL-06` daemon reaping, `OBS-09` write sites, and Python 3.11–3.14 local zero-deselect `pytest -n auto` all green (`Wave 28.0`).
 - [ ] **2. Official Hermes SDK & Zero Core Overrides:** Manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id`, and zero `Popen`/core monkeypatches (`Wave 28.1`).

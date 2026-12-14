@@ -163,7 +163,7 @@ what is stored and how to remove it.
   `>=0.21.4` below `1.0.0`. macOS TCC-protected paths (`~/Documents`, `~/Library/...`) are a known
   best-effort limitation; see [docs/v25/os02-tcc-exception.md](docs/v25/os02-tcc-exception.md).
 - **Not supported:** Hermes Agent `<0.21.4`, a Python environment without `PyYAML`, and releases below
-  `25.0.0`.
+  `0.25.0`.
 - **Privacy:** no analytics, telemetry, or phone-home behavior; all swarm state is local. See
   [PRIVACY.md](PRIVACY.md).
 - **Security:** see [SECURITY.md](SECURITY.md) for supported versions, scope, and how to report a
@@ -173,10 +173,10 @@ what is stored and how to remove it.
 
 | Horizon | Status | What it delivered or is building |
 |---|---|---|
-| **v25.0.0** | Shipped (`v25.0.0` tag) | Production-readiness gate: plugin-only Primary, storage/security/worktree hardening, install matrix, operations tooling. See [docs/v25/plan.md](docs/v25/plan.md). |
-| **v26.0.0** | Shipped (`v26.0.0` tag) | Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and proof capsules, and the SwarmBench verification suite. See [docs/v26/AUTONOMIC-SWARM-PLAN.md](docs/v26/AUTONOMIC-SWARM-PLAN.md). |
-| **v0.27.0** | Shipped (`v0.27.0` tag) | Engine perfection: ground-truth verification, agent-experience upgrades, lifecycle integrity, CLI/Desktop parity, and a broader SwarmBench. See [docs/v27/README.md](docs/v27/README.md). |
-| **v28.0** | **In development** on `v28-master` | Plugin SDK and marketplace foundation, `.swarm/` project architecture, 3-tier file brain, long-horizon focus and orchestration upgrades. Wave 28.0 is done; Waves 28.1–28.3 have landed locally and await pushed CI; Waves 28.4–28.23 are not started. See [docs/v28/README.md](docs/v28/README.md). |
+| **v0.25.0** | Shipped (`v0.25.0` tag) | Production-readiness gate: plugin-only Primary, storage/security/worktree hardening, install matrix, operations tooling. See [docs/v25/plan.md](docs/v25/plan.md). |
+| **v0.26.0** | Shipped (`v0.26.0` tag) | Autonomic swarm: elastic auto-sizing, failure reshaping, reversible landing and proof capsules, and the SwarmBench verification suite. See [docs/v26/AUTONOMIC-SWARM-PLAN.md](docs/v26/AUTONOMIC-SWARM-PLAN.md). |
+| **v0.27.1** | Shipped (`v0.27.1` tag) | Engine perfection: ground-truth verification, agent-experience upgrades, lifecycle integrity, CLI/Desktop parity, and a broader SwarmBench; the `v0.27.1` patch fixes the global-memory guard false positive. See [docs/v27/README.md](docs/v27/README.md). |
+| **v0.28.0** | **In development** on `v28-master` | Plugin SDK and marketplace foundation, `.swarm/` project architecture, 3-tier file brain, long-horizon focus and orchestration upgrades. Wave 28.0 is done; Waves 28.1–28.3 have landed locally and await pushed CI; Waves 28.4–28.23 are not started. See [docs/v28/README.md](docs/v28/README.md). |
 
 The full horizon index, gates, and standing constraints live in [docs/ROADMAP.md](docs/ROADMAP.md).
 Release-by-release behaviour changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -197,6 +197,7 @@ Release-by-release behaviour changes are in [CHANGELOG.md](CHANGELOG.md).
 | [docs/SUPPORT-BUNDLE.md](docs/SUPPORT-BUNDLE.md) | Redacted diagnostics bundle and its limits |
 | [docs/v27/README.md](docs/v27/README.md) | v27 wave map, invariants, and read order |
 | [docs/v28/README.md](docs/v28/README.md) | v28 in-development plan, waves, and hard invariants |
+| [docs/VERSION-MAP.md](docs/VERSION-MAP.md) | Legacy version labels mapped to canonical pre-1.0 tags |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, test commands, and PR expectations |
 
 ## Contributing, versions, and license
