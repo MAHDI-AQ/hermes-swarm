@@ -499,9 +499,26 @@ def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypat
         assert record["slot_released"] is True
         assert cancel_steer._LEAF_CONCURRENCY_SEM.active_count() == max(0, before - 1)  # noqa: SLF001
         # Roster row released: the lane is parked, so a retry/close is admitted immediately.
-        member = bus.member_row(conn, scope_id, coder)
+        # Abandonment is asynchronous — the record is published, then the row is parked on the
+        # detach path — and the test connection can hold a WAL read snapshot from earlier reads.
+        # Wait for both observable facts on a re-read snapshot instead of sampling each once:
+        # which writer parks the row first is a race (Windows reported the flag late, macOS the
+        # row late), and a genuinely unreleased row still fails after the deadline.
+        deadline = time.time() + 5.0
+        member: dict = {}
+        record: dict = {}
+        while time.time() < deadline:
+            try:
+                conn.rollback()  # end any pinned read transaction so the park is visible
+            except Exception:
+                pass
+            member = bus.member_row(conn, scope_id, coder) or {}
+            record = cancel_steer.abandoned_threads().get(key) or {}
+            if str(member.get("state") or "") != "active" and record.get("roster_released") is True:
+                break
+            time.sleep(0.02)
         assert str(member.get("state") or "") != "active", member
-        assert record["roster_released"] is True
+        assert record.get("roster_released") is True, record
         # …and the flag states an outcome, not "this call was the one that parked it":
         # re-releasing an already-parked row still reports released (a loaded runner
         # reported False here while the row itself was parked).
