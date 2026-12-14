@@ -41,6 +41,40 @@ Record the evidence, tear down the test profile/VM, and leave no credentials or 
 suite is not a live-swarm proof, and a live-swarm proof is not a reason to leave the isolated environment
 running.
 
+### Real-model WSL live-lab workflow (release gate for v28.0.0)
+
+A real-model live lab is a **release gate for v28.0.0**; unit tests, SwarmBench, and CI are not a
+substitute. Follow the full runbook and report template in
+[`docs/v28/LIVE-LAB-WORKFLOW.md`](docs/v28/LIVE-LAB-WORKFLOW.md):
+
+1. Use only the dedicated WSL2 distro `hermes-lab` with a fresh throwaway `HERMES_HOME` per run
+   (`$HOME/lab/<run-id>/hermes-home`); never the primary Hermes install, `~/.hermes`, or its profile.
+2. Install from the repo checkout with `python3 scripts/install.py --hermes-home "$HERMES_HOME"`,
+   check `--verify`, and run `HERMES_HOME="$HERMES_HOME" hermes plugins doctor hermes-swarm --ci`
+   (exit `0`).
+3. Use the host's configured model route (the current lab route is DeepSeek 4.1 Flash) by copying
+   only the route config/credentials from the primary home into the throwaway home at runtime, then
+   `chmod 600`; never hardcode provider/model IDs, base URLs, credentials, personal data, or model
+   capability values in the plugin repo.
+4. Run a real project task end to end in a throwaway git repo and capture plugin/gateway logs,
+   bus/board state, `hive_scope` `status` and `history`, agent transcripts, and a sanitized report
+   (no personal paths, usernames, emails, or keys) at `docs/v28/live-lab-report.md`.
+5. Tear down: stop lab processes, delete the throwaway home (it holds copied credentials), project,
+   scratch, and any lab-only secrets, and confirm the primary Hermes install was untouched.
+
+## CRITICAL: Versioning and release naming
+
+**hermes-swarm uses pre-1.0 semver `0.<minor>.<patch>` permanently.** It never uses a major version `>= 1` and never uses legacy `27.0.0` / `28.0.0`-style numbers.
+
+- **Patch octet for fixes**: `0.28.0 -> 0.28.1` for fixes; do not bump the middle number on every change.
+- **Release tags**: `v0.<minor>.<patch>` (for example `v0.28.0`).
+- **Legacy tags** are mapped in [`docs/VERSION-MAP.md`](docs/VERSION-MAP.md); old tags (`v27.0.0`, `v28.0.0`, …) are aliases/replacements, not separate releases.
+- **Lockstep**: update every version carrier in lockstep (`packages/plugin/plugin.yaml` is canonical; keep `__init__.py`, `bus.py`, `skills/*/SKILL.md`, and `packages/desktop/.hermes-package.json` aligned) and bump only when the release wave requires it.
+
+## Durable rules belong in AGENTS.md
+
+Any convention meant to survive sessions must be written here, not just stated in chat. A rule that lives only in a conversation is not durable.
+
 ## Invariants
 
 - **100% Plugin-Only**: Zero edits to `hermes-agent` core. A plugin loads once per session: code changes require a new chat, config changes require a gateway restart.
