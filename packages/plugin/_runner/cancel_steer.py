@@ -189,7 +189,14 @@ def detach_stuck_runner_threads(
 
 
 def _release_abandoned_roster(scope_id: str, child_session: str) -> bool:
-    """Park an abandoned lane's roster row so retry/close is admitted immediately."""
+    """Park an abandoned lane's roster row so retry/close is admitted immediately.
+
+    The answer is the *outcome*, not the attempt: a park can raise on a transient lock, and the
+    cancel path may already have parked the row before it was detached. Reporting "not released"
+    because this call was not the one that parked it made the abandonment record lie (and made
+    the v27 Wave-3 case fail on a loaded Windows runner while every assertion about the row
+    itself passed). A row that is not ``active``/``spawning`` IS released.
+    """
     if not (scope_id and child_session):
         return False
     conn = None
@@ -199,15 +206,21 @@ def _release_abandoned_roster(scope_id: str, child_session: str) -> bool:
         park_fn = getattr(_bus, "roster_park", None)
         if not callable(park_fn):
             return False
-        park_fn(
-            conn,
-            scope_id,
-            child_session,
-            release_claims=True,
-            next_state=str(getattr(_bus, "STATE_ERROR", "error")),
-            summary="runner thread detached after cancel (stuck in blocking I/O)",
-        )
-        return True
+        with contextlib.suppress(Exception):
+            park_fn(
+                conn,
+                scope_id,
+                child_session,
+                release_claims=True,
+                next_state=str(getattr(_bus, "STATE_ERROR", "error")),
+                summary="runner thread detached after cancel (stuck in blocking I/O)",
+            )
+        row_fn = getattr(_bus, "member_row", None)
+        row = row_fn(conn, scope_id, child_session) if callable(row_fn) else None
+        if not isinstance(row, dict):
+            return False
+        state = str(row.get("state") or "").strip().lower()
+        return state not in ("active", "spawning")
     except Exception as exc:
         logger.debug("abandoned roster release skipped for %s/%s: %s", scope_id, child_session, exc)
         return False

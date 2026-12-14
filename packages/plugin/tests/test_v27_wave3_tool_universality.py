@@ -502,6 +502,10 @@ def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypat
         member = bus.member_row(conn, scope_id, coder)
         assert str(member.get("state") or "") != "active", member
         assert record["roster_released"] is True
+        # …and the flag states an outcome, not "this call was the one that parked it":
+        # re-releasing an already-parked row still reports released (a loaded runner
+        # reported False here while the row itself was parked).
+        assert cancel_steer._release_abandoned_roster(scope_id, coder) is True  # noqa: SLF001
         # Runtime health surfaces the abandonment.
         snap = cancel_steer.get_runtime_liveness_snapshot()
         assert key in snap["abandoned_threads"]
