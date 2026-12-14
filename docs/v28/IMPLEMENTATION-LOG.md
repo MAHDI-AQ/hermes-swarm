@@ -27,7 +27,7 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.1** | Official Hermes Plugin SDK foundation: manifest v2, `hermes_yaml`, `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id` bindings, zero core/`Popen` monkeypatching, Catalog Rules 6/8/9/11/12 | in progress | `ba49c35` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1707 passed, 18 skipped, 26 failed in 512.37s` (Windows, Python 3.14.9, no `--deselect`, no `--basetemp`); Python 3.11.15 leg in *Wave evidence*; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED` | Two halves, two test files (`test_v28_01a_sdk_foundation.py` = 28.1A, `test_v28_01_sdk_foundation.py` = 28.1B). All 26 local failures reproduce on a HEAD-only worktree in this same host; the one wave-caused failure (stale `§2` inventory) is fixed. `provides_locales` and the installer-only `provides_commands`/`provides_skills` keys are deferred/deliberate - see *Wave evidence*. |
 | **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | in progress | `9951340` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1731 passed, 18 skipped, 27 failed, 2 errors in 420.29s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests on Python 3.14.9 -> `35 passed`; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`; `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED` (zero console/page errors) | Two halves, two test files (`test_v28_02a_quota_budget.py` = 28.2A, `test_v28_02b_delegation_acp.py` = 28.2B). Legacy `DelegationProvider` is opt-in only (default off, `delegation_provider_opt_in: false`) so `advanced-delegation` owns delegation routing. Failure set is a strict subset of HEAD's (zero wave-caused failures after fixes); stale `§2` inventory regenerated last. |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | in progress | `794c6cd` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1740 passed, 18 skipped, 27 failed, 2 errors in 439.14s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Six new `_spaces/*.py` modules plus `test_v28_03_spaces_and_cascade.py`; `space_bindings` is an additive `CREATE TABLE IF NOT EXISTS` table in `session_lineage.db` at unchanged `LINEAGE_SCHEMA_VERSION = 2`. All 29 failure entries reproduce at `86df2f0` in this environment (zero wave-caused failures); stale `§2` inventory regenerated last. |
-| **28.4** | 3-tier file-backed cognitive brain and lease fold-up: single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / `workstreams/<ws>/` / `leases/<step>/`, stateless helpers, zero dead lease directories after `scope_close` | not started | — | — | — | — |
+| **28.4** | 3-tier file-backed cognitive brain and lease fold-up: single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / `workstreams/<ws>/` / `leases/<step>/`, stateless helpers, zero dead lease directories after `scope_close` | in progress | `3c75d89` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1758 passed, 18 skipped, 27 failed, 2 errors in 451.44s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `18 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Five new `_brain/*.py` modules plus two test files; scope open/close, spawn/child_turn/wake_steer lease env, submit fold-up, projection and Desktop Brain row wired; no schema or version change. Legacy failures are host-environment only (ruamel, MSYS `0xC0000022`, temp-dir ACL); zero wave-caused failures after fixing the missing-root guard, sibling-root precedence, and `.swarm` metadata-aware undo assertions. |
 | **28.5** | Long-horizon focus and anti-drift: recency-window goal recitation, shift-handover rituals (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited` on every threshold, zero command-count blocks on productive SSH work | not started | — | — | — | — |
 | **28.6** | Dual human interaction modes (`pyramid` default, `room` opt-in), Primary concierge, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice` | not started | — | — | — | — |
 | **28.7** | Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`, mid-turn `⚠️ discovery_alert` steer, collapsed side huddles, zero-token reactions, 100% `BoardCard` UI preserved | not started | — | — | — | — |
@@ -417,3 +417,105 @@ One landing commit `794c6cd` on `v28-master`; this documentation commit follows 
   `AGENTS.md`/`CLAUDE.md`/`.cursorrules` files.
 - `_LINEAGE_V2_STATEMENTS` grows a third table while `LINEAGE_SCHEMA_VERSION` remains `2`; an older
   plugin build reading a migrated DB ignores `space_bindings` (no existing statements were altered).
+
+### Wave 28.4 — the 3-tier file-backed cognitive brain and lease fold-up
+
+One landing commit `3c75d89` on `v28-master`; this documentation commit follows it. New code lives in
+`packages/plugin/_brain/{__init__,layout,ledger,lease_desk,fold_up}.py` (`5` modules, `3,023` lines) with
+`packages/plugin/tests/test_v28_04_three_tier_file_brain.py` (`9` cases, `644` lines) and
+`packages/plugin/tests/test_v28_04_brain_wiring.py` (`9` cases, `557` lines), plus edits to
+`_hooks/lifecycle.py`, `_runner/{spawn,child_turn,wake_steer}.py`, `_tools/submit.py`,
+`_board/projection.py`, `packages/desktop/src/11-panel.js` and the rebuilt
+`packages/desktop/plugin.js`. The version stays `27.0.0`; `SCHEMA_VERSION = 9` and
+`LINEAGE_SCHEMA_VERSION = 2` are untouched, and no tag, Release or catalog entry is cut.
+
+- [x] Tier 1 durable project brain — `_brain/layout.py` resolves `<project_or_space>/.swarm/brain/` with
+      `NORTH_STAR.md` (single writer: Primary), `ledger.json` (single transactional writer:
+      `_brain/ledger.py`), `HANDOVER.md` (rolling window, default `10`, `0 = unlimited`) and
+      `domains/<slug>/BRIEF.md`. `ensure_project_brain` is idempotent and never clobbers an existing
+      Primary edit; a missing/non-directory root is a hard no-op that never creates the workspace
+      (`test_tier_layout_ensure_brain_and_ownership_keys`,
+      `test_ensure_project_brain_is_noop_for_missing_or_non_directory_root`).
+- [x] Single-writer ownership and atomic IO — every file has exactly one owner key
+      (`primary`, `coordinator`, `lead:<ws>`, `worker:<lease>`), cross-owner writes raise
+      `PermissionError`, and `primary`/`@coordinator`/3 `@lead`s/12 `@worker`s run 17 concurrent
+      writers with zero lost writes or content leaks
+      (`test_zero_file_write_collisions_across_primary_coordinator_leads_and_workers`); atomic file
+      locks live outside the user's git tree and `_brain_add_git_exclude` keeps `.swarm/brain/` out
+      of a git project's diff.
+- [x] Anti-amnesia ledger — structured JSON requirement rows with atomic concurrent flips from 8
+      threads, verified-only `passes: false -> true`, refusal to delete or rewrite `requirement`
+      text, and typed `LedgerError`/`LedgerIntegrityError` failures
+      (`test_ledger_is_atomic_and_blocks_deletion_and_rewrite`).
+- [x] Helpers are stateless; Workers and Judges get Tier-3 flight-recorder leases — `@briefer`,
+      `@chore`, `@toolsmith`, `@secretary`, `@refinery`, `@stewards` create zero lease directories;
+      Workers/Judges get `missions/<scope_id>/leases/<step>_<role>_<hash4>/` with `COMPASS.md`,
+      `CHECKLIST.json`, `NOTES.md`, `raw_logs/` and `SWARM_LEASE_DIR`
+      (`test_helpers_are_stateless_and_create_zero_lease_dirs`,
+      `test_worker_and_judge_get_lease_helpers_stay_stateless`,
+      `test_wake_binds_lease_dir_through_register_session_env`).
+- [x] Fold-up and GC — terminal submit/retire folds a lease into workstream `RESEARCH.md`/`EVIDENCE.md`,
+      deletes the disposable lease directory immediately, carries Ruled-Out Dead Ends into Attempt 2
+      (`COMPASS.md` plus the step packet), and `scope_close` folds verified workstreams into
+      `HANDOVER.md`, flips verified ledger items, calls an optional cartographer hook and removes the
+      mission tree (`test_attempt_two_receives_attempt_one_ruled_out_dead_ends`,
+      `test_scope_close_leaves_zero_lease_folders_and_domain_knowledge`,
+      `test_hive_submit_done_folds_lease_and_persists_dead_ends`,
+      `test_scope_close_folds_flips_invokes_cartographer_and_removes_mission`). Fold-up fails safe for
+      missing leases, helper seats and an unavailable `_brain` package
+      (`test_fold_up_is_failsafe_for_missing_and_helper_leases`,
+      `test_fail_safe_when_brain_is_unavailable`).
+- [x] Lifecycle/surface wiring — `bus.scope_open`/`scope_close`/`scope_cancel` wrappers drive brain
+      open/close folds; `subagent_start/stop` ensure seats and fold departing leases;
+      `spawn`/`child_turn`/`wake_steer` bind `SWARM_LEASE_DIR` through `ctx.register_session_env` and
+      `proc_tree`; `hive_submit` folds on terminal verdict/status; board projection exposes
+      `brain`/leases/ledger; the Cockpit renders the compact `BrainLeaseRow`
+      (`test_scope_open_creates_project_brain`, `test_bus_scope_close_wrapper_runs_close_fold`,
+      `test_board_projection_exposes_brain_and_lease_paths`; Desktop `surface.test.mjs` and
+      `browser_verify.mjs` pass with zero console/page errors).
+- [x] Combined-diff review and integration fixes — the three lazy `_brain` adapters now keep the owning
+      package root first so a `plugin._brain` loaded by another harness cannot shadow the sibling
+      package (fixing the full-suite-only wiring failures); `ensure_project_brain` and
+      `_brain_ensure_project` reject missing/unwritable roots without creating `.swarm`; the
+      durable `.swarm/brain` metadata is accounted for in legacy assertions — the missing-workspace
+      pause contract removes the whole tree before probing (assertions unchanged), the non-git undo
+      test snapshots after scope setup, and SwarmBench scenario 08 ignores `.swarm/` in its
+      fingerprint exactly as shadow git excludes it. No duplicate cascade resolver or second ledger
+      writer was introduced.
+- [x] New wave tests: `.venv311` Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_04_brain_wiring.py
+      packages/plugin/tests/test_v28_04_three_tier_file_brain.py -q` -> `18 passed`.
+- [x] Full suite, no `--deselect`, no `--basetemp`, Python `3.11.15`: `python -m pytest
+      packages/plugin/tests -q` -> **`27 failed, 1758 passed, 18 skipped, 1 warning, 2 errors in
+      451.44s`** (after the §2 inventory regeneration; `test_doc_truth_gate_is_true_on_this_tree`
+      passes). Failure classification against `062abc9` and the prior `python 3.11` baseline log:
+      every remaining failure is host-environment only — 2 `ModuleNotFoundError: ruamel` imports
+      from the host's `hermes-agent`, MSYS `NtCreateDirectoryObject(...): 0xC0000022` failures for
+      python-spawned `git`/`bash`, repo-root temp-dir ACL errors (`Errno 13`), and the
+      checkout-path-dependent `test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions`;
+      zero wave-caused failures. Before the integration fixes the same run had 38 failed including
+      the six full-suite wiring shadowing cases, the missing-workspace/undo `.swarm` cases and
+      scenario 08 — all fixed and re-verified.
+- [x] Desktop bundle and checks: `node packages/desktop/build.mjs` -> `plugin.js` v27.0.0 (29 modules,
+      `node --check OK`); `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`;
+      `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED`
+      (zero console/page errors).
+- [x] Doc truth — `scripts/verify_doc_truth.py` failed only on the stale `§2` inventory before
+      regeneration; regenerated last with `scripts/verify_doc_truth.py --write` -> `doc truth: OK`,
+      and `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
+
+**Residual deferrals (named, not silent).**
+
+- The wave is `in progress`, not `done`: neither `3c75d89` nor this documentation commit has a pushed
+  CI run yet; by the sequential rule, `done` needs a green run measuring that SHA.
+- The lazy `_brain` adapters (`_brain_pkg_roots`/`_brain_modules`/`_brain_fn`/`_brain_invoke`) are
+  repeated in `_hooks/lifecycle.py`, `_runner/spawn.py`, `_board/projection.py` and `_tools/submit.py`
+  instead of living in one shared helper; they stay fail-safe and lazy, but a follow-up can consolidate
+  them behind one accessor.
+- Attempt-2 dead-end persistence rides on the step packet (`brain_ruled_out_dead_ends`); the `ledger`
+  and `HANDOVER` readers are in place, but Wave 28.5 owns recency-window recitation, shift handovers and
+  spin detection (`_brain/recitation.py`, `shift_ritual.py`, `spin_detector.py` are not added here).
+- `_brain_cartographer_hook` invokes `@cartographer` only when that optional hook exists; the Steward
+  Guild that owns a real `_stewards.cartographer` lands in Wave 28.16.
+- Brain writes are fail-safe no-ops when the `_brain` package is unavailable; the board slice then
+  reports `available: false` and zero leases rather than degrading submit/close behavior.

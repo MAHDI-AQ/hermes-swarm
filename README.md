@@ -27,10 +27,11 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > residual closure) landed at `d46ab78` and its landing commit carries a green 8/8 CI run;
 > `Wave 28.1` (one SDK seam, manifest v2, gateway-safe cwd, conversation rooms) landed at `ba49c35`,
 > `Wave 28.2` (quota/budget reserve, advanced-delegation reuse, `ctx.llm` micro-calls and optional
-> `agent.acp_client` workers) landed at `9951340`, and `Wave 28.3` (`.swarm/` project tree, 3-layer
-> hot-reload cascade, isolated folderless Topic Spaces and `.swarmpack` bundles) landed at `794c6cd`;
-> all three are verified locally on `v28-master` and remain `in progress` until their own pushed CI
-> runs measure them. No v28 wave cuts a tag, a GitHub Release or a marketplace listing —
+> `agent.acp_client` workers) landed at `9951340`, `Wave 28.3` (`.swarm/` project tree, 3-layer
+> hot-reload cascade, isolated folderless Topic Spaces and `.swarmpack` bundles) landed at `794c6cd`,
+> and `Wave 28.4` (3-tier file-backed project/domain brain, single-writer ownership, stateless helpers
+> and lease fold-up GC) landed at `3c75d89`; all four are verified locally on `v28-master` and remain
+> `in progress` until their own pushed CI runs measure them. No v28 wave cuts a tag, a GitHub Release or a marketplace listing —
 > [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) is the authoritative status.
 >
 > **How v27 got here.** Five waves, all recorded in
