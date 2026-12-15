@@ -29,8 +29,10 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > `Wave 28.2` (quota/budget reserve, advanced-delegation reuse, `ctx.llm` micro-calls and optional
 > `agent.acp_client` workers) landed at `9951340`, `Wave 28.3` (`.swarm/` project tree, 3-layer
 > hot-reload cascade, isolated folderless Topic Spaces and `.swarmpack` bundles) landed at `794c6cd`,
-> and `Wave 28.4` (3-tier file-backed project/domain brain, single-writer ownership, stateless helpers
-> and lease fold-up GC) landed at `3c75d89`; all four are verified locally on `v28-master` and remain
+> `Wave 28.4` (3-tier file-backed project/domain brain, single-writer ownership, stateless helpers
+> and lease fold-up GC) landed at `3c75d89`, and `Wave 28.5` (long-horizon focus and anti-drift:
+> recency-window goal recitation, shift handovers and zero-progress spin detection) landed at
+> `c4e0832`; all five are verified locally on `v28-master` and remain
 > `in progress` until their own pushed CI runs measure them. No v28 wave cuts a tag, a GitHub Release or a marketplace listing —
 > [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) is the authoritative status.
 >
