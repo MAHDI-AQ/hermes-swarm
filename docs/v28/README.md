@@ -6,9 +6,10 @@
 > `63c94f7`, and its CI run [`49234907483`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49234907483)
 > is 8/8 green. `Wave 28.1` (SDK foundation, landing `ba49c35`), `Wave 28.2` (lean companion
 > ecosystem bridges, landing `9951340`), `Wave 28.3` (`.swarm/` project architecture, 3-layer
-> cascade and Topic Spaces, landing `794c6cd`) and `Wave 28.4` (3-tier file-backed cognitive brain
-> and lease fold-up, landing `3c75d89`) are `in progress` in this tree — locally verified, awaiting
-> their own pushed CI runs; `Waves 28.5`–`28.23` are `not started`. The version carriers still read `27.0.0`, and
+> cascade and Topic Spaces, landing `794c6cd`), `Wave 28.4` (3-tier file-backed cognitive brain
+> and lease fold-up, landing `3c75d89`) and `Wave 28.5` (long-horizon focus and anti-drift engine,
+> landing `c4e0832`) are `in progress` in this tree — locally verified, awaiting
+> their own pushed CI runs; `Waves 28.6`–`28.23` are `not started`. The version carriers still read `27.0.0`, and
 > there is **no `v28.0.0` tag, no GitHub Release and no marketplace listing**. Results live only in
 > [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there with its commit, its
 > CI run and its command output, it did not happen.
@@ -71,7 +72,7 @@ exit gate and pod dispatch for each wave are in
 | **28.2** | Lean companion ecosystem bridges (quota, delegation, `ctx.llm`, ACP) | `in progress` — local verification only, awaiting pushed CI run |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade, Topic Spaces | `in progress` — landing `794c6cd`, local verification only |
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up | `in progress` — landing `3c75d89`, local verification only |
-| **28.5** | Long-horizon focus and anti-drift engine | not started |
+| **28.5** | Long-horizon focus and anti-drift engine | `in progress` — landing `c4e0832`, local verification only |
 | **28.6** | `pyramid` default vs. `room` opt-in, Primary concierge | not started |
 | **28.7** | Board 2.0: `@mentions`, scoped channels, huddles, interrupts | not started |
 | **28.8** | Orchestration 2.0: coupling-aware scaling, workstreams, bounties | not started |
@@ -91,8 +92,8 @@ exit gate and pod dispatch for each wave are in
 | **28.22** | Marketplace validation and catalog admission gate | not started |
 | **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `v28.0.0` release | not started |
 
-Recorded: `Wave 28.0`–`Wave 28.4` are logged in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code,
-config, schema or version has moved off `27.0.0` and no wave has a pushed green CI run for its 28.1/28.2/28.3/28.4
+Recorded: `Wave 28.0`–`Wave 28.5` are logged in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code,
+config, schema or version has moved off `27.0.0` and no wave has a pushed green CI run for its 28.1/28.2/28.3/28.4/28.5
 landing yet.
 
 ## Read order

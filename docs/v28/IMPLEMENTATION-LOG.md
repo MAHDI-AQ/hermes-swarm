@@ -28,7 +28,7 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.2** | Lean companion ecosystem bridges: `rarf/hermes-quota-plugin` quota cache and paused-timer automatic wake, `NousResearch/advanced-delegation` route/profile reuse, `ctx.llm` micro-calls, worktree-clamped `agent.acp_client`, `15%` `@verifier` budget reserve | in progress | `9951340` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1731 passed, 18 skipped, 27 failed, 2 errors in 420.29s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests on Python 3.14.9 -> `35 passed`; `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`; `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED` (zero console/page errors) | Two halves, two test files (`test_v28_02a_quota_budget.py` = 28.2A, `test_v28_02b_delegation_acp.py` = 28.2B). Legacy `DelegationProvider` is opt-in only (default off, `delegation_provider_opt_in: false`) so `advanced-delegation` owns delegation routing. Failure set is a strict subset of HEAD's (zero wave-caused failures after fixes); stale `§2` inventory regenerated last. |
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | in progress | `794c6cd` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1740 passed, 18 skipped, 27 failed, 2 errors in 439.14s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Six new `_spaces/*.py` modules plus `test_v28_03_spaces_and_cascade.py`; `space_bindings` is an additive `CREATE TABLE IF NOT EXISTS` table in `session_lineage.db` at unchanged `LINEAGE_SCHEMA_VERSION = 2`. All 29 failure entries reproduce at `86df2f0` in this environment (zero wave-caused failures); stale `§2` inventory regenerated last. |
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up: single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / `workstreams/<ws>/` / `leases/<step>/`, stateless helpers, zero dead lease directories after `scope_close` | done | `3c75d89` (landing) + `7eaad89`, `4c5e4ff` (docs) | [run 49422655154](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49422655154) — 8/8 jobs green (measured `4c5e4ff`) | `python -m pytest packages/plugin/tests -q` -> `1758 passed, 18 skipped, 27 failed, 2 errors in 451.44s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `18 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Five new `_brain/*.py` modules plus two test files; scope open/close, spawn/child_turn/wake_steer lease env, submit fold-up, projection and Desktop Brain row wired; no schema or version change. Legacy failures are host-environment only (ruamel, MSYS `0xC0000022`, temp-dir ACL); zero wave-caused failures after fixing the missing-root guard, sibling-root precedence, and `.swarm` metadata-aware undo assertions. |
-| **28.5** | Long-horizon focus and anti-drift: recency-window goal recitation, shift-handover rituals (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited` on every threshold, zero command-count blocks on productive SSH work | not started | — | — | — | — |
+| **28.5** | Long-horizon focus and anti-drift: recency-window goal recitation, shift-handover rituals (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited` on every threshold, zero command-count blocks on productive SSH work | in progress | `c4e0832` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1767 passed, 18 skipped, 27 failed, 1 warning, 2 errors in 477.24s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Three new `_brain/*.py` modules plus `test_v28_05_recitation_and_handover.py`; recitation pulses, spill/compaction triggers, shift handovers and deterministic shift-start packet, identical-tuple spin breaker, checklist early-victory gate; no schema or version change. All 27 legacy failures and 2 errors reproduce at `4ff0cb9`; zero wave-caused failures after fixing auto-seed objective matching and skipping the shift-start packet on `/swarm` slash turns. |
 | **28.6** | Dual human interaction modes (`pyramid` default, `room` opt-in), Primary concierge, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice` | not started | — | — | — | — |
 | **28.7** | Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`, mid-turn `⚠️ discovery_alert` steer, collapsed side huddles, zero-token reactions, 100% `BoardCard` UI preserved | not started | — | — | — | — |
 | **28.8** | Orchestration 2.0: coupling-aware scaling, first-class workstreams, contracts, Open Bounty racing, shared Turn-0 context pack, `@chore` pit crew, partial harvest | not started | — | — | — | — |
@@ -520,3 +520,91 @@ One landing commit `3c75d89` on `v28-master`; this documentation commit follows 
   Guild that owns a real `_stewards.cartographer` lands in Wave 28.16.
 - Brain writes are fail-safe no-ops when the `_brain` package is unavailable; the board slice then
   reports `available: false` and zero leases rather than degrading submit/close behavior.
+
+### Wave 28.5 — Long-Horizon Focus & Anti-Drift Engine: recency-window recitation, shift handovers and zero-progress spin detection
+
+One landing commit `c4e0832` on `v28-master`; this documentation commit follows it. New code lives in
+`packages/plugin/_brain/{recitation,spin_detector,shift_ritual}.py` (`3` modules, `1,798` lines) with
+`packages/plugin/tests/test_v28_05_recitation_and_handover.py` (`9` cases, `588` lines), plus edits to
+`_hooks/{pre_llm,post_tool,pre_tool}.py` and `_tools/submit.py`. The version stays `27.0.0`;
+`SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2` are untouched, and no tag, Release or catalog
+entry is cut.
+
+- [x] Manus-style recency-window goal recitation — `_brain/recitation.py` counts tool calls per session
+      (deduped by `tool_call_id`, scope-bound so a scope switch resets the window), fires a compact
+      `<= 160`-token `[COMPASS & FOCUS PULSE]` every `recitation_interval_calls` (default `5`,
+      **`0 = off`**) or immediately after a compaction (`note_compaction`) or a `> 12 KB` spilled
+      terminal output (`note_spill` / spill markers, threshold `log_spill_threshold_chars`). Pulses are
+      seat-specific (Primary `NORTH_STAR.md` + ledger counts, `@coordinator` `FOCUS.md`/plan,
+      `@lead` `WS_PLAN.md` + lane statuses, Worker `COMPASS.md` + `CHECKLIST.json` + ruled-out dead
+      ends). `_hooks/pre_llm.py` injects them only through the ephemeral `{"context": ...}` return, so
+      the system prompt and persisted history stay byte-stable
+      (`test_sixty_distinct_ssh_commands_zero_blocks_with_focus_pulses`,
+      `test_spill_over_12kb_forces_immediate_pulse`, `test_post_compaction_handover_and_immediate_pulse`).
+- [x] Pure zero-progress spin detection — `_brain/spin_detector.py` intervenes only when the **identical**
+      `(normalized tool, normalized args/cmd, normalized failure signature)` repeats
+      `repeat_error_threshold` consecutive times (default `4`, **`0 = unlimited/off`**) with no
+      intervening progress; distinct `ssh`/`scp`/`docker`/compiler/benchmark commands are exempt
+      (`is_freedom_command`), so 60 distinct SSH commands produce zero blocks and zero rabbit-hole
+      warnings. The pivot prompt names `NOTES.md` / `Ruled-Out Dead Ends` and
+      `hive_post(kind='blocker')`, and editing `NOTES.md`/`CHECKLIST.json` clears it
+      (`test_four_identical_failing_commands_trigger_spin_pivot`,
+      `test_repeat_error_threshold_zero_disables_spin_intervention`,
+      `test_same_command_with_different_failure_signatures_does_not_spin`). `@coordinator` gets only
+      the advisory `[ORCHESTRATOR FOCUS REMINDER]` after 5 solo shell commands, never a block
+      (`test_orchestrator_anti_hero_nudge_is_advisory`).
+- [x] Shift-handover ritual and deterministic shift-start packet — `_brain/shift_ritual.py` writes
+      `HANDOVER.md` entries (rolling window `handover_max_entries`, default `10`) on scope
+      close/suspend/pause/wrap from `post_tool_call`, on `/swarm pause` / `/swarm wrap` turns, and on
+      `post_compaction`; dead ends accumulate across entries, and a new non-subagent session in the
+      same project gets the `[SHIFT-START ORIENTATION]` packet exactly once per `(session, brain)`
+      (`test_multi_session_handover_preserves_dead_ends_and_shift_start`). `/swarm ...` command turns
+      deliberately receive no packet, preserving the v13 command-layer semantics.
+- [x] Early-victory checklist gate — Worker `hive_submit(done)` is refused with a typed
+      `checklist_incomplete` error and fix example while `CHECKLIST.json` has unfinished items, unless
+      the submit carries an explicit `partial`/`blocker` explanation; the auto-seeded objective
+      placeholder (`create_lease(checklist=None)`, matched by step name/lane key/work-packet
+      objective) never blocks a legacy lane
+      (`test_checklist_gate_blocks_premature_done_and_names_item`).
+- [x] Wiring and fail-safe review — `pre_tool.py` keeps the breaker identical-tuple-only and adds the
+      `pre_tool_block` pending intervention; `post_tool.py` records calls (deduped against the
+      pre-tool attempt counter), observes spills/spin/anti-hero and writes scope-end handovers;
+      `pre_llm.py` emits pulses and shift packets; `submit.py` runs the checklist gate. Every adapter
+      is lazy and `fail-safe` (missing `_brain` or exceptions are no-ops) and no handler raises.
+- [x] New wave tests: `.venv311` Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_05_recitation_and_handover.py -q` -> `9 passed`.
+- [x] Full suite, no `--deselect`, no `--basetemp`, Python `3.11.15`: `python -m pytest
+      packages/plugin/tests -q` -> **`27 failed, 1767 passed, 18 skipped, 1 warning, 2 errors in
+      477.24s`** (after the `§2` inventory regeneration; `test_doc_truth_gate_is_true_on_this_tree`
+      passes). Failure classification against `4ff0cb9`: a clean worktree at `4ff0cb9` in the same
+      `.venv311` ran the same 30 failure/error node ids and returned `27 failed, 2 errors, 1 passed`
+      (`test_doc_truth_cannot_call_a_shallow_ancestor_stamp_fabricated` included); every remaining
+      failure is host-environment only (2 `ModuleNotFoundError: ruamel` imports from the host's
+      `hermes-agent`, MSYS `NtCreateDirectoryObject(...): 0xC0000022` failures for python-spawned
+      `git`/`bash`, repo-root temp-dir ACL errors, and the checkout-path-dependent
+      `test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions`). Zero wave-caused failures.
+- [x] Integration fixes after the first full run (`43 failed`): (1) the checklist gate's auto-seed
+      exemption compared only step name/lane key, so 15 existing tests that submit with a fresh
+      objective-seeded lease failed (`swarmbench` scenarios/receipts, `v13`, `v14`, `v25_profile_e2e`
+      `P5`/`P7`, `v90`, `e2e_v7`); it now also matches the work-packet `objective`/`brief`; (2) the
+      shift-start packet leaked into `/swarm ...` Turn-1 slash turns and duplicated the command
+      layer (`v13` KV-cache sticky test); it is now skipped for slash-swarm messages. The only other
+      wave-caused failure was the stale `§2` inventory, fixed by regeneration.
+- [x] Doc truth — regenerated `docs/ARCHITECTURE.md` §2 last with
+      `python scripts/verify_doc_truth.py --write` -> `doc truth: OK`, and
+      `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
+
+**Residual deferrals (named, not silent).**
+
+- The wave is `in progress`, not `done`: landing commit `c4e0832` and this documentation commit have
+  no pushed CI run yet; by the sequential rule, `done` needs a green run measuring that SHA.
+- The lazy loaders `_brain_focus_module` (repeated in `_hooks/{pre_llm,post_tool,pre_tool}.py`) and
+  `_brain_shift_module` (`_tools/submit.py`) duplicate the fail-safe adapter pattern already deferred
+  by Wave 28.4; a follow-up can consolidate them behind one accessor (the mode adapters remain
+  deliberately independent so a missing `_brain` never breaks a hook).
+- Recitation pulses are in-process RAM only; they do not persist across a process restart, and
+  `repeat_error_threshold` / `recitation_interval_calls` / spill-threshold overrides are read from
+  env/ctx/config at call time.
+- The `§2` inventory areas in `scripts/verify_doc_truth.py` still enumerate the pre-28.3 functional
+  directories and do not include `_brain/` or `_spaces/`; measuring them is a script follow-up, not a
+  Wave 28.5 code change.
