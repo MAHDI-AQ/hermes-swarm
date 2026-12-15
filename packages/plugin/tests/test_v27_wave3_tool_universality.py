@@ -463,8 +463,19 @@ def test_spawn_capture_rearms_after_a_sibling_copy_restores_popen(w33_env):
 def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypatch):
     scope_id, coder = w33_env.scope_id, w33_env.coder
     conn = w33_env.conn
-    monkeypatch.setattr(cancel_steer, "_connect_for_scope", lambda _db: (conn, False))
     monkeypatch.setattr(cancel_steer, "_db_for_scope_or_conn", lambda **_kw: "fake-db")
+    # The detach timer runs on its own thread and, like production, opens its own connection.
+    # Sharing the test fixture's connection across the two threads made the test's reads and
+    # rollbacks race the detach path's write transaction (it could undo the park or raise
+    # sqlite3.InterfaceError), which is what made this case flaky on loaded runners.
+    detach_conns: list = []
+
+    def _detach_connect(_db: str):
+        fresh = bus.connect(w33_env.db_file, pooled=False)
+        detach_conns.append(fresh)
+        return fresh, True
+
+    monkeypatch.setattr(cancel_steer, "_connect_for_scope", _detach_connect)
 
     registered = threading.Event()
     release = threading.Event()
@@ -499,9 +510,30 @@ def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypat
         assert record["slot_released"] is True
         assert cancel_steer._LEAF_CONCURRENCY_SEM.active_count() == max(0, before - 1)  # noqa: SLF001
         # Roster row released: the lane is parked, so a retry/close is admitted immediately.
-        member = bus.member_row(conn, scope_id, coder)
+        # Abandonment is asynchronous — the record is published, then the row is parked on the
+        # detach path — and the test connection can hold a WAL read snapshot from earlier reads.
+        # Wait for both observable facts on a re-read snapshot instead of sampling each once:
+        # which writer parks the row first is a race (Windows reported the flag late, macOS the
+        # row late), and a genuinely unreleased row still fails after the deadline.
+        deadline = time.time() + 5.0
+        member: dict = {}
+        record: dict = {}
+        while time.time() < deadline:
+            try:
+                conn.rollback()  # end any pinned read transaction so the park is visible
+            except Exception:
+                pass
+            member = bus.member_row(conn, scope_id, coder) or {}
+            record = cancel_steer.abandoned_threads().get(key) or {}
+            if str(member.get("state") or "") != "active" and record.get("roster_released") is True:
+                break
+            time.sleep(0.02)
         assert str(member.get("state") or "") != "active", member
-        assert record["roster_released"] is True
+        assert record.get("roster_released") is True, record
+        # …and the flag states an outcome, not "this call was the one that parked it":
+        # re-releasing an already-parked row still reports released (a loaded runner
+        # reported False here while the row itself was parked).
+        assert cancel_steer._release_abandoned_roster(scope_id, coder) is True  # noqa: SLF001
         # Runtime health surfaces the abandonment.
         snap = cancel_steer.get_runtime_liveness_snapshot()
         assert key in snap["abandoned_threads"]
@@ -509,6 +541,9 @@ def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypat
     finally:
         release.set()
         th.join(10)
+        for dc in detach_conns:
+            with contextlib.suppress(Exception):
+                dc.close()
         cancel_steer.clear_abandoned_threads(scope_id)
 
 
