@@ -45,6 +45,86 @@ def _hooks_lifecycle():
     return None
 
 
+def _brain_shift_module():
+    """Resolve ``_brain.shift_ritual`` lazily for the Wave 28.5 early-victory gate."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    names = [f"{pkg}._brain.shift_ritual"] if pkg else []
+    names += ["hermes_swarm._brain.shift_ritual", "plugin._brain.shift_ritual", "_brain.shift_ritual"]
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    for name in names:
+        if not name or name.startswith("."):
+            continue
+        with contextlib.suppress(Exception):
+            return importlib.import_module(name)
+    if not pkg:
+        return None
+    with contextlib.suppress(Exception):
+        return importlib.import_module(".._brain.shift_ritual", package=pkg)
+    return None
+
+
+def _checklist_early_victory_gate(
+    conn: Any,
+    scope_id: str,
+    step: Any,
+    step_pkt: Any,
+    step_id: int,
+    step_role: str,
+    summary: str,
+    args: Any,
+) -> str | None:
+    """Wave 28.5: reject Worker ``hive_submit(done)`` while CHECKLIST.json has unfinished items."""
+    shift = _brain_shift_module()
+    if shift is None:
+        return None
+    try:
+        pkt = step_pkt if isinstance(step_pkt, dict) else {}
+        lease_dir = shift.resolve_lease_dir(
+            step_pkt=pkt,
+            scope_id=scope_id,
+            step_id=step_id,
+            role=step_role or str(pkt.get("role_profile") or pkt.get("role") or "worker"),
+        )
+        gate = shift.check_checklist_gate(
+            lease_dir=lease_dir,
+            step_pkt=pkt,
+            scope_id=scope_id,
+            step_id=step_id,
+            role=step_role,
+            summary=summary,
+            args=args,
+            auto_seed_tokens=[
+                str((step or {}).get("name") or ""),
+                str((step or {}).get("lane_key") or ""),
+                str(pkt.get("objective") or ""),
+                str(pkt.get("brief") or ""),
+            ],
+        )
+    except Exception as exc:
+        _t.logger.debug("checklist early-victory gate skipped: %s", exc)
+        return None
+    if not isinstance(gate, dict) or gate.get("ok", True):
+        return None
+    msg = str(gate.get("message") or "CHECKLIST.json still has unfinished items")
+    return _t._fail(
+        msg,
+        error_code="checklist_incomplete",
+        scope_id=scope_id,
+        step_id=step_id,
+        unfinished=gate.get("unfinished") or [],
+        checklist=gate.get("checklist") or [],
+        fix_example=gate.get("fix_example") or "",
+        reminder=msg,
+        next=(
+            "Complete and mark the unfinished checklist item(s) done with proof in CHECKLIST.json, "
+            "or resubmit with partial=True / blocker='...' explaining what remains."
+        ),
+    )
+
+
 def _fold_brain_lease(
     conn: Any,
     scope_id: str,
@@ -1312,6 +1392,19 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         allowed_paths=step_pkt.get("allowed_paths"),
         read_only=step_pkt.get("read_only"),
     )
+    if (
+        status_norm == "done"
+        and not step_is_coord
+        and not is_judge_role
+        and not caller_is_coord
+        and not judge_without_own_step
+        and not raw_verdict
+    ):
+        checklist_block = _checklist_early_victory_gate(
+            conn, scope_id, step, step_pkt, step_id, step_role, summary, args
+        )
+        if checklist_block:
+            return checklist_block
     need_cmd = str(step.get("evidence_cmd") or "").strip()
     auto_verified: dict[str, Any] | None = None
     if (

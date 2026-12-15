@@ -409,6 +409,21 @@ def _on_transform_terminal_output(
         _terminal_capture(task_id, str(tool_call_id or ""), command, int(returncode))
     except Exception as exc:
         logger.warning("hermes-swarm transform_terminal_output capture failed: %s", exc)
+    try:
+        rec_mod = _brain_focus_module("recitation")
+        if rec_mod is not None:
+            spill_thr = int(rec_mod.get_spill_threshold_chars())
+            if spill_thr > 0 and len(str(output or "")) > spill_thr:
+                tcid_s = str(tool_call_id or "").strip()
+                task_s = str(task_id or "").strip()
+                if tcid_s:
+                    rec_mod.note_spill_marker(f"tcid:{tcid_s}")
+                if task_s:
+                    rec_mod.note_spill_marker(f"task:{task_s}")
+                    with contextlib.suppress(Exception):
+                        rec_mod.note_spill(task_s)
+    except Exception as exc:
+        logger.debug("spill recitation mark skipped: %s", exc)
     return None
 
 
@@ -538,6 +553,158 @@ def _is_non_evidence_shell_cmd(cmd: str) -> bool:
     return False
 
 
+def _brain_focus_module(name: str) -> Any:
+    """Lazy, fail-safe loader for the Wave 28.5 ``_brain`` focus engines."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, f"_brain.{name}")
+    return None
+
+
+def _result_text_size(result: Any) -> int:
+    if result is None:
+        return 0
+    if isinstance(result, Mapping):
+        total = 0
+        for key in ("output", "stdout", "stderr", "error", "message", "content", "text", "result", "body"):
+            val = result.get(key)
+            if isinstance(val, str):
+                total = max(total, len(val))
+        with contextlib.suppress(Exception):
+            total = max(total, len(json.dumps(result, default=str)))
+        return total
+    if isinstance(result, str):
+        return len(result)
+    return len(str(result))
+
+
+def _result_mapping(result: Any) -> dict[str, Any]:
+    if isinstance(result, Mapping):
+        return dict(result)
+    parsed = _parse_json_mapping(result)
+    return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+
+def _observe_focus_after_tool(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    entry_meta: list[dict[str, Any]],
+    result: Any,
+    status: str,
+    tcid: str,
+    task_id: str = "",
+) -> None:
+    """Wave 28.5: count calls, run spin/anti-hero detection, mark spills, write shift handovers."""
+    rec_mod = _brain_focus_module("recitation")
+    spin_mod = _brain_focus_module("spin_detector")
+    shift_mod = _brain_focus_module("shift_ritual")
+    if rec_mod is None and spin_mod is None and shift_mod is None:
+        return
+    if rec_mod is not None:
+        with contextlib.suppress(Exception):
+            if coords:
+                rec_mod.bind_scope(session_id, coords[1])
+            rec_mod.record_tool_call(session_id, tcid)
+            spill_thr = int(rec_mod.get_spill_threshold_chars())
+            spilled = bool(spill_thr > 0 and _result_text_size(result) > spill_thr)
+            for marker in (f"tcid:{tcid}" if tcid else "", f"task:{task_id}" if task_id else ""):
+                if marker and rec_mod.consume_spill_marker(marker):
+                    spilled = True
+            if spilled:
+                rec_mod.note_spill(session_id)
+    if spin_mod is None and shift_mod is None:
+        return
+    conn, must_close = _rs._open_hook_conn(session_id)
+    if conn is None:
+        return
+    try:
+        scope_id = str(coords[1] if coords else "") or (_rs._resolve_scope_for_session(conn, session_id) or "")
+        scope = _rs._scope_get(conn, scope_id) if scope_id else None
+        member = _rs._roster_row(conn, scope_id, session_id) if scope_id else None
+        canon_sid = str((member or {}).get("child_session") or session_id)
+        step = _rs._step_for_session(conn, scope_id, canon_sid) if scope_id else None
+        role_profile = str(
+            (member or {}).get("role_profile") or (step or {}).get("role_profile") or ""
+        ).strip()
+        role_name = str((member or {}).get("role_name") or "").strip()
+        is_owner = bool(scope and str((scope or {}).get("owner_session") or "") == session_id)
+        if rec_mod is not None:
+            role_kind = str(
+                rec_mod.classify_role_kind(
+                    role_profile, role_name, is_owner=is_owner, has_member=member is not None
+                )
+            )
+        else:
+            role_kind = "worker"
+        if role_profile:
+            with contextlib.suppress(Exception):
+                _rs._record_session_role_profile(session_id, role_profile)
+        if spin_mod is not None:
+            with contextlib.suppress(Exception):
+                spin_mod.bind_scope(session_id, scope_id)
+        for em in entry_meta:
+            em_name = str(em.get("name") or "")
+            em_args = em.get("args")
+            em_failed = _result_is_error(em_name, result, status, em.get("term_rc"))
+            if spin_mod is not None:
+                if role_kind == "worker":
+                    with contextlib.suppress(Exception):
+                        obs = spin_mod.observe_result(
+                            session_id,
+                            tool_name=em_name,
+                            args=em_args,
+                            result=result,
+                            failed=em_failed,
+                            status=status,
+                            term_rc=em.get("term_rc"),
+                            role_kind=role_kind,
+                            is_write=bool(em.get("is_write")),
+                            is_shell=bool(em.get("is_shell")),
+                        )
+                        if isinstance(obs, Mapping) and obs.get("intervene") and obs.get("prompt"):
+                            _rs._role_hint_put(session_id, str(obs["prompt"]))
+                elif role_kind == "coordinator":
+                    with contextlib.suppress(Exception):
+                        reminder = spin_mod.observe_orchestrator(
+                            session_id,
+                            role_kind=role_kind,
+                            tool_name=em_name,
+                            args=em_args,
+                            failed=em_failed,
+                        )
+                        if reminder:
+                            _rs._role_hint_put(session_id, str(reminder))
+            if shift_mod is not None and em_name == "hive_scope" and not em_failed:
+                with contextlib.suppress(Exception):
+                    d = _rs._args_dict(em_args)
+                    action = str(d.get("action") or "").strip().lower()
+                    if action in ("close", "suspend", "pause", "wrap"):
+                        rmap = _result_mapping(result)
+                        if rmap.get("ok") is False:
+                            continue
+                        event = "scope_close" if action == "close" else (
+                            "pause" if action in ("suspend", "pause") else "wrap"
+                        )
+                        project_root = shift_mod.resolve_project_root(conn, scope_id, scope)
+                        if not project_root:
+                            continue
+                        summary = str(
+                            d.get("summary") or d.get("reason") or rmap.get("summary") or f"Scope {action}"
+                        )
+                        dead = d.get("dead_ends") if d.get("dead_ends") is not None else rmap.get("dead_ends")
+                        shift_mod.write_handover_entry(
+                            project_root=project_root,
+                            event=event,
+                            scope_id=scope_id,
+                            summary=summary,
+                            state=f"scope {scope_id} action={action}",
+                            dead_ends=dead,
+                            next_priority=str(d.get("next_priority") or rmap.get("next_priority") or ""),
+                        )
+    finally:
+        with contextlib.suppress(Exception):
+            _rs._close_conn(conn, force_close=must_close)
+
+
 def _result_is_error(tool_name: str, result: Any, status: str, term_rc: int | None) -> bool:
     if term_rc is not None and term_rc != 0:
         return True
@@ -638,6 +805,12 @@ def _on_post_tool_call(
                     _rs._record_scope_browser_urls(coords[1], em["args"], result)
             canon_hint = _rs._tip_alias_get(session_id) or session_id
             failed = any(_result_is_error(em["name"], result, status, em["term_rc"]) for em in entry_meta)
+            try:
+                _observe_focus_after_tool(
+                    session_id, coords, entry_meta, result, status, tcid, str(task_id or "")
+                )
+            except Exception as exc:
+                logger.debug("hermes-swarm focus observation skipped: %s", exc)
             with _rs._SPAN_TIMING_LOCK:
                 t0 = _rs._TOOL_START_TS.pop((session_id, tcid), None)
             if t0 is not None or failed:

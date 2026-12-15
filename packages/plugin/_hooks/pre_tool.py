@@ -88,6 +88,13 @@ _TOOL_METADATA: dict[str, Any] = {}
 _SHADOW_GIT_MOD: Any = None
 
 
+def _brain_focus_module(name: str) -> Any:
+    """Lazy, fail-safe loader for the Wave 28.5 ``_brain`` focus engines."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, f"_brain.{name}")
+    return None
+
+
 def register_tool_metadata(names_meta: Mapping[str, Any] | None) -> None:
     """Register per-tool metadata (e.g. MCP ``readOnlyHint``) for the unknown-tool gate."""
     if not isinstance(names_meta, Mapping):
@@ -3374,7 +3381,14 @@ def _on_pre_tool_call(
             if _rs._mark_tool_call_counted(session_id, tcid):
                 _rs._telemetry_bump_tool_call(session_id, tool_kind=ak)
 
-        # 1. In-RAM Loop-Entropy Circuit Breaker
+        # 1. In-RAM Loop-Entropy Circuit Breaker (Wave 28.5: identical-tuple spin only)
+        if is_swarm and session_id:
+            with contextlib.suppress(Exception):
+                _rec_mod = _brain_focus_module("recitation")
+                if _rec_mod is not None and coords:
+                    _rec_mod.bind_scope(session_id, coords[1])
+                    if tcid:
+                        _rec_mod.record_tool_call(session_id, tcid)
         if (
             is_swarm and session_id and tool_name
             and tool_name not in ("hive_post", "hive_escalate")
@@ -3382,29 +3396,71 @@ def _on_pre_tool_call(
         ):
             canon_hint = _rs._tip_alias_get(session_id) or session_id
             ah = _args_hash(eff_args)
-            breaker_candidates: list[tuple[str, str]] = [(tool_name, ah)]
+            breaker_candidates: list[tuple[str, str, Any]] = [(tool_name, ah, eff_args)]
             for wn, wa in wrapped_calls:
                 if wn and wn != tool_name:
-                    breaker_candidates.append((wn, _args_hash(wa)))
-            for b_tool, b_ah in breaker_candidates:
-                streak = max(_failure_streak_get(canon_hint, b_tool, b_ah), _failure_streak_get(session_id, b_tool, b_ah))
-                if streak >= _rs.CIRCUIT_BREAKER_THRESHOLD:
-                    return _block_pre_tool_call(
-                        session_id, coords, b_tool,
-                        f"[swarm] `{b_tool}` failed {streak} consecutive times with identical arguments. "
-                        "Try a different approach, or raise the blocker via `hive_post(message=..., decision=True)`.",
-                    )
-                c_cnt, c_snip = _consec_err_get(canon_hint, b_tool)
-                s_cnt, s_snip = _consec_err_get(session_id, b_tool) if canon_hint != session_id else (0, "")
-                err_streak = max(c_cnt, s_cnt)
-                err_snip = c_snip if c_cnt >= s_cnt else s_snip
-                if err_streak >= _rs.CIRCUIT_BREAKER_THRESHOLD:
-                    hint = f" ({err_snip})" if err_snip else ""
-                    return _block_pre_tool_call(
-                        session_id, coords, b_tool,
-                        f"[swarm] `{b_tool}` repeated the same normalized error {err_streak} consecutive times{hint}. "
-                        "Switch strategy, inspect the root cause, or escalate via `hive_post(message=..., decision=True)`.",
-                    )
+                    breaker_candidates.append((wn, _args_hash(wa), wa))
+            spin_mod = _brain_focus_module("spin_detector")
+            threshold = 4
+            if spin_mod is not None:
+                with contextlib.suppress(Exception):
+                    threshold = int(spin_mod.get_repeat_error_threshold())
+            _role_low = str(_rs._get_session_role_profile(session_id) or "").strip().lower()
+            _is_coord_break = "coordinator" in _role_low or "orchestrator" in _role_low
+            # ``repeat_error_threshold=0`` = unlimited/off: no spin intervention at all.
+            # @coordinator gets the advisory anti-hero nudge, never a blocking breaker.
+            if threshold > 0 and not _is_coord_break:
+                for b_tool, b_ah, b_args in breaker_candidates:
+                    streak = max(_failure_streak_get(canon_hint, b_tool, b_ah), _failure_streak_get(session_id, b_tool, b_ah))
+                    c_cnt, c_snip = _consec_err_get(canon_hint, b_tool)
+                    s_cnt, s_snip = _consec_err_get(session_id, b_tool) if canon_hint != session_id else (0, "")
+                    err_streak = max(c_cnt, s_cnt)
+                    err_snip = c_snip if c_cnt >= s_cnt else s_snip
+                    # Current attempt counts as the repeating command: 3 prior identical failures + this
+                    # call == the 4th repeat (default threshold), matching the old circuit breaker's timing.
+                    # The failure signature must also repeat: same command with a different error is
+                    # still investigating, not spinning.
+                    if (
+                        streak >= 1
+                        and (streak + 1) >= threshold
+                        and err_streak >= 1
+                        and (err_streak + 1) >= threshold
+                    ):
+                        if spin_mod is not None:
+                            with contextlib.suppress(Exception):
+                                _cmd = spin_mod.normalize_tool_args(b_tool, b_args)
+                                _msg = spin_mod.build_pivot_prompt(b_tool, _cmd, err_snip, streak + 1)
+                                return _block_pre_tool_call(session_id, coords, b_tool, _msg)
+                        return _block_pre_tool_call(
+                            session_id, coords, b_tool,
+                            f"[swarm] `{b_tool}` failed {streak + 1} consecutive times with identical arguments. "
+                            "SPIN DETECTED — log the ruled-out hypothesis in NOTES.md under 'Ruled-Out Dead Ends', "
+                            "pivot strategy, or raise the blocker via `hive_post(kind='blocker', to='@lead', message=...)`.",
+                        )
+                    # Legacy semantic normalized-error breaker. Wave 28.5 guarantees it NEVER counts
+                    # distinct ssh/scp/docker/compiler/benchmark commands: those are advancing work.
+                    exempt = False
+                    if spin_mod is not None:
+                        with contextlib.suppress(Exception):
+                            exempt = bool(spin_mod.is_freedom_command(b_tool, b_args))
+                    if exempt:
+                        continue
+                    if err_streak >= max(threshold - 1, 1):
+                        hint = f" ({err_snip})" if err_snip else ""
+                        return _block_pre_tool_call(
+                            session_id, coords, b_tool,
+                            f"[swarm] `{b_tool}` repeated the same normalized error {err_streak} consecutive times{hint}. "
+                            "SPIN DETECTED — log the ruled-out hypothesis in NOTES.md under 'Ruled-Out Dead Ends' "
+                            "and pivot strategy; do not repeat this command. If blocked, call "
+                            "`hive_post(kind='blocker', to='@lead', message=...)`.",
+                        )
+                # A Worker spin intervention recorded by post_tool blocks only the NEXT identical tuple.
+                if spin_mod is not None:
+                    for b_tool, _b_ah, b_args in breaker_candidates:
+                        with contextlib.suppress(Exception):
+                            pending_msg = spin_mod.pre_tool_block(session_id, b_tool, b_args)
+                            if pending_msg:
+                                return _block_pre_tool_call(session_id, coords, b_tool, pending_msg)
 
         # 1b. B1-SEC: Role-as-Tool Interceptor — rewrite in-place and ALWAYS continue through all downstream gates!
         if (

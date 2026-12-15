@@ -32,6 +32,51 @@ _SCOPE_READY_RE = re.compile(r"^\[Scope\s+Ready\]", re.IGNORECASE)
 # The `/swarm` and `/swarm-goal` commands are consumed by the command layer; `/swarm-status`,
 # `/swarm off`, `/swarm stop`, `/swarm suspend|resume` never match this shape.
 _SLASH_SWARM_CMD_RE = re.compile(r"^/swarm(?:-goal)?(?:\s|$)", re.IGNORECASE)
+_HANDOVER_PAUSE_RE = re.compile(r"^/swarm(?:-pause|\s+pause)\b", re.IGNORECASE)
+_HANDOVER_WRAP_RE = re.compile(r"^/swarm\s+wrap\b", re.IGNORECASE)
+
+
+def _brain_focus_module(name: str) -> Any:
+    """Lazy, fail-safe loader for the Wave 28.5 ``_brain`` focus engines."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, f"_brain.{name}")
+    return None
+
+
+def _focus_project_root_hint(kwargs: Mapping[str, Any]) -> str:
+    """Best-effort project root for Turn-1 shift-start orientation (read-only)."""
+    for key in ("project_root", "cwd", "workdir", "workspace_root", "session_cwd"):
+        val = kwargs.get(key)
+        if callable(val):
+            with contextlib.suppress(Exception):
+                val = val()
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    with contextlib.suppress(Exception):
+        ctx = _rs.get_plugin_ctx()
+        getter = getattr(ctx, "session_cwd", None)
+        if callable(getter):
+            val = getter()
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        elif isinstance(getter, str) and getter.strip():
+            return getter.strip()
+    with contextlib.suppress(Exception):
+        import os as _os
+
+        return _os.getcwd()
+    return ""
+
+
+def _handover_event_for_message(user_message: Any) -> str:
+    text = _extract_message_text(user_message, 512).strip()
+    if not text:
+        return ""
+    if _HANDOVER_PAUSE_RE.match(text):
+        return "pause"
+    if _HANDOVER_WRAP_RE.match(text):
+        return "wrap"
+    return ""
 
 
 def _is_slash_swarm_command_message(user_message: Any) -> bool:
@@ -392,12 +437,30 @@ def _on_pre_llm_call(
         if is_subagent or "user_message" in kwargs:
             _rs._record_live_llm_session(session_id)
 
+        project_root_hint = _focus_project_root_hint(kwargs)
+        shift_packet = ""
+        try:
+            shift_mod = _brain_focus_module("shift_ritual")
+            # `/swarm ...` turns are answered by the command layer: returning a
+            # context block here would duplicate it (v13 slash-command semantics).
+            is_slash_swarm_cmd = "user_message" in kwargs and _is_slash_swarm_command_message(user_msg)
+            if shift_mod is not None and project_root_hint and not is_slash_swarm_cmd:
+                shift_packet = str(
+                    shift_mod.shift_start_packet_for_session(
+                        session_id, project_root=project_root_hint, is_subagent=is_subagent
+                    )
+                    or ""
+                )
+        except Exception as exc:
+            logger.debug("shift-start packet skipped: %s", exc)
+
         # CS-2: O(1) RAM cold-session short-circuit before scanning hist[-120:] or stat'ing config.yaml
         if (
             not is_subagent
             and not rearmed
             and not role_hint
             and not has_notice
+            and not shift_packet
             and _rs._is_known_cold_session(session_id)
             and not _rs._is_opted_in_ram(session_id)
             and not _rs._is_discovery_locked(session_id)
@@ -513,6 +576,7 @@ def _on_pre_llm_call(
             or role_hint
             or has_notice
             or explicit_opt_in
+            or shift_packet
             or _rs._is_opted_in_ram(session_id)
             or _rs._is_discovery_locked(session_id)
         ):
@@ -528,7 +592,7 @@ def _on_pre_llm_call(
         # read-only handle never runs schema init/CREATE TABLE on first use.
         conn, must_close = _rs._open_hook_conn(session_id, read_only=True)
         if conn is None:
-            parts = [p for p in (role_hint, rearmed) if p]
+            parts = [p for p in (role_hint, rearmed, shift_packet) if p]
             return {"context": "\n\n".join(parts)[: _rs.REARM_MAX_CHARS * 2]} if parts else None
         try:
             stale_reason = _stale_notice_block_reason(conn, session_id, user_msg)
@@ -634,6 +698,116 @@ def _on_pre_llm_call(
                         order = _rs._flat(str(row["body"] or "").replace(_rs.DATA_PREFIX, "[mail]"), 1600)
                         steer_line = f'{_rs.DATA_PREFIX} Update from {sender}: "{order}"'
 
+            # Wave 28.5: deterministic shift-end handover on `/swarm pause` / `/swarm wrap`.
+            handover_event = _handover_event_for_message(user_msg) if "user_message" in kwargs else ""
+            if handover_event:
+                try:
+                    shift_mod_ev = _brain_focus_module("shift_ritual")
+                    if shift_mod_ev is not None:
+                        proj_ev = (
+                            shift_mod_ev.resolve_project_root(conn, scope_id, scope)
+                            if scope_id
+                            else ""
+                        ) or project_root_hint
+                        if proj_ev and shift_mod_ev.mark_event_once(
+                            f"{session_id}|{handover_event}|{scope_id or proj_ev}"
+                        ):
+                            shift_mod_ev.write_handover_entry(
+                                project_root=proj_ev,
+                                event=handover_event,
+                                scope_id=scope_id or "",
+                                summary=f"User requested /swarm {handover_event} before shift end",
+                                state=f"session={session_id} scope={scope_id or '(none)'}",
+                                next_priority="Resume from the latest HANDOVER entry and continue the active lane.",
+                            )
+                except Exception as exc:
+                    logger.debug("shift-end handover skipped: %s", exc)
+
+            # Wave 28.5: Manus-style recency-window `[COMPASS & FOCUS PULSE]` recitation.
+            pulse_line = ""
+            try:
+                rec_mod = _brain_focus_module("recitation")
+                shift_mod = _brain_focus_module("shift_ritual")
+                scope_active = bool(
+                    scope_id
+                    and scope
+                    and str(scope.get("state") or "open") != "closed"
+                    and not scope.get("closed_ts")
+                )
+                if rec_mod is not None and scope_active:
+                    rec_mod.bind_scope(session_id, scope_id)
+                    if rec_mod.maybe_take_pulse(session_id):
+                        member_p = _rs._roster_row(conn, scope_id, session_id)
+                        canon_p = str((member_p or {}).get("child_session") or session_id)
+                        step_p = _rs._step_for_session(conn, scope_id, canon_p)
+                        role_profile = str(
+                            (member_p or {}).get("role_profile")
+                            or (step_p or {}).get("role_profile")
+                            or ""
+                        )
+                        role_name = str((member_p or {}).get("role_name") or "")
+                        is_owner = str((scope or {}).get("owner_session") or "") == session_id
+                        role_kind = rec_mod.classify_role_kind(
+                            role_profile,
+                            role_name,
+                            is_owner=is_owner,
+                            has_member=member_p is not None,
+                        )
+                        pkt = shift_mod.step_packet(step_p) if shift_mod is not None else {}
+                        project_root_p = (
+                            shift_mod.resolve_project_root(conn, scope_id, scope)
+                            if shift_mod is not None
+                            else ""
+                        ) or project_root_hint
+                        mission_dir_p = (
+                            str(shift_mod.resolve_mission_dir(None, scope_id) or "")
+                            if shift_mod is not None
+                            else ""
+                        )
+                        lease_dir_p = ""
+                        workstream_dir_p = ""
+                        lane_statuses_p = ""
+                        if role_kind in ("worker", "helper"):
+                            if shift_mod is not None:
+                                lease_dir_p = shift_mod.resolve_lease_dir(
+                                    step_pkt=pkt,
+                                    scope_id=scope_id,
+                                    step_id=(step_p or {}).get("step_id") or 0,
+                                    role=role_profile or role_name or "worker",
+                                )
+                        elif role_kind == "lead":
+                            if shift_mod is not None:
+                                workstream_dir_p = shift_mod.resolve_workstream_dir(
+                                    step_pkt=pkt, scope_id=scope_id
+                                )
+                            try:
+                                step_rows = conn.execute(
+                                    "SELECT name, status FROM steps WHERE scope_id=? ORDER BY step_id LIMIT 12",
+                                    (scope_id,),
+                                ).fetchall()
+                                labels = []
+                                for r in step_rows:
+                                    if hasattr(r, "keys"):
+                                        labels.append(f"{r['name']}={r['status']}")
+                                    else:
+                                        labels.append(f"{r[0]}={r[1]}")
+                                lane_statuses_p = ", ".join(labels)
+                            except Exception:
+                                lane_statuses_p = ""
+                        pulse_line = rec_mod.build_pulse(
+                            str(role_kind),
+                            project_root=project_root_p,
+                            mission_dir=mission_dir_p,
+                            lease_dir=lease_dir_p,
+                            workstream_dir=workstream_dir_p,
+                            scope=scope,
+                            member=member_p,
+                            step=step_p,
+                            lane_statuses=lane_statuses_p,
+                        )
+            except Exception as exc:
+                logger.debug("focus pulse skipped: %s", exc)
+
             dyn_reminder = ""
             if not is_subagent:
                 with _rs._OPT_IN_LOCK:
@@ -656,7 +830,18 @@ def _on_pre_llm_call(
                             _rs._DYN_REMINDER_SENT[session_id] = "closed"
                         dyn_reminder = _rs._DYNAMIC_POST_CLOSE_REMINDER
 
-            ctx_parts = [p for p in (role_hint, rearmed, dyn_reminder, steer_line[: _rs.REARM_MAX_CHARS] if steer_line else "") if p]
+            ctx_parts = [
+                p
+                for p in (
+                    role_hint,
+                    rearmed,
+                    shift_packet,
+                    pulse_line,
+                    dyn_reminder,
+                    steer_line[: _rs.REARM_MAX_CHARS] if steer_line else "",
+                )
+                if p
+            ]
             if ctx_parts:
                 combined = "\n\n".join(ctx_parts)
                 return {"context": combined[: max(256, _rs.REARM_MAX_CHARS * 2)]}
@@ -833,6 +1018,10 @@ def _on_post_compaction(
                     continue
                 root_id = str(scope.get("root_swarm_id") or scope_id)
                 _rs._session_coords_set(sid, root_id, scope_id)
+                with contextlib.suppress(Exception):
+                    _rec_comp = _brain_focus_module("recitation")
+                    if _rec_comp is not None:
+                        _rec_comp.note_compaction(sid)
                 if old_session_id and session_id and old_session_id != session_id:
                     lin_reg = getattr(bus_m, "lineage_register", None)
                     if callable(lin_reg):
@@ -914,6 +1103,22 @@ def _on_post_compaction(
 
                 digest = f"{_rs.DATA_PREFIX} Context summary after compaction: " + " · ".join(parts)
                 _rearm_put(sid, _rs._flat(digest, _rs.REARM_MAX_CHARS))
+                with contextlib.suppress(Exception):
+                    _shift_comp = _brain_focus_module("shift_ritual")
+                    if _shift_comp is not None:
+                        _proj_comp = _shift_comp.resolve_project_root(conn, scope_id, scope)
+                        if _proj_comp:
+                            _shift_comp.write_handover_entry(
+                                project_root=_proj_comp,
+                                event="post_compaction",
+                                scope_id=scope_id,
+                                summary=str(digest)[:1200],
+                                state=(
+                                    f"session={sid} kind={kind or ''} reason={reason or ''} "
+                                    f"messages_removed={messages_removed or 0}"
+                                ),
+                                next_priority="Continue the active lane from the post-compaction digest.",
+                            )
         finally:
             _rs._close_conn(conn, force_close=must_close)
     except Exception as exc:
