@@ -29,7 +29,7 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.3** | `.swarm/` project architecture, 3-layer config cascade (`Global → Project → Run`) with mtime hot-reload, folderless "Topic Spaces", Ghost Mode leaving zero files in `project_root` | in progress | `794c6cd` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1740 passed, 18 skipped, 27 failed, 2 errors in 439.14s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Six new `_spaces/*.py` modules plus `test_v28_03_spaces_and_cascade.py`; `space_bindings` is an additive `CREATE TABLE IF NOT EXISTS` table in `session_lineage.db` at unchanged `LINEAGE_SCHEMA_VERSION = 2`. All 29 failure entries reproduce at `86df2f0` in this environment (zero wave-caused failures); stale `§2` inventory regenerated last. |
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up: single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / `workstreams/<ws>/` / `leases/<step>/`, stateless helpers, zero dead lease directories after `scope_close` | done | `3c75d89` (landing) + `7eaad89`, `4c5e4ff` (docs) | [run 49422655154](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49422655154) — 8/8 jobs green (measured `4c5e4ff`) | `python -m pytest packages/plugin/tests -q` -> `1758 passed, 18 skipped, 27 failed, 2 errors in 451.44s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `18 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Five new `_brain/*.py` modules plus two test files; scope open/close, spawn/child_turn/wake_steer lease env, submit fold-up, projection and Desktop Brain row wired; no schema or version change. Legacy failures are host-environment only (ruamel, MSYS `0xC0000022`, temp-dir ACL); zero wave-caused failures after fixing the missing-root guard, sibling-root precedence, and `.swarm` metadata-aware undo assertions. |
 | **28.5** | Long-horizon focus and anti-drift: recency-window goal recitation, shift-handover rituals (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited` on every threshold, zero command-count blocks on productive SSH work | in progress | `c4e0832` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1767 passed, 18 skipped, 27 failed, 1 warning, 2 errors in 477.24s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Three new `_brain/*.py` modules plus `test_v28_05_recitation_and_handover.py`; recitation pulses, spill/compaction triggers, shift handovers and deterministic shift-start packet, identical-tuple spin breaker, checklist early-victory gate; no schema or version change. All 27 legacy failures and 2 errors reproduce at `4ff0cb9`; zero wave-caused failures after fixing auto-seed objective matching and skipping the shift-start packet on `/swarm` slash turns. |
-| **28.6** | Dual human interaction modes (`pyramid` default, `room` opt-in), Primary concierge, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice` | not started | — | — | — | — |
+| **28.6** | Dual human interaction modes (`pyramid` default, `room` opt-in), Primary concierge, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice`, `hive_scope(action='capabilities')` | in progress | `f892e7d` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1789 passed, 18 skipped, 28 failed, 1 warning, 2 errors in 490.26s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`; pre-`§2` regeneration — `test_doc_truth_gate_is_true_on_this_tree` passes after the regeneration, leaving the 27 host-baseline failures); new wave tests -> `23 passed`; `node packages/desktop/build.mjs` -> rebuilt v27.0.0; surface/wave4c/browser checks -> `ALL CHECKS PASSED`; `scripts/verify_doc_truth.py` -> `doc truth: OK` | New `_policies/feature_catalog.py` + `test_v28_06a_interaction_modes.py`/`test_v28_06b_help_qol.py`; config parity (`_RUNTIME_CONFIG_DEFAULTS` + `_hooks/config.py`), `hive_scope` schema `capabilities`/`intent`, `busy_policy="dispatch"` registration, pre-LLM directive gating; no version/schema-DDL change. Dashboard room mode lacks `project_root` resolution (residual). |
 | **28.7** | Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`, mid-turn `⚠️ discovery_alert` steer, collapsed side huddles, zero-token reactions, 100% `BoardCard` UI preserved | not started | — | — | — | — |
 | **28.8** | Orchestration 2.0: coupling-aware scaling, first-class workstreams, contracts, Open Bounty racing, shared Turn-0 context pack, `@chore` pit crew, partial harvest | not started | — | — | — | — |
 | **28.9** | The 12 canonical industry orchestration topologies over one graph runtime, `CriticalSteps` and `parallel_speedup_factor` telemetry | not started | — | — | — | — |
@@ -608,3 +608,80 @@ entry is cut.
 - The `§2` inventory areas in `scripts/verify_doc_truth.py` still enumerate the pre-28.3 functional
   directories and do not include `_brain/` or `_spaces/`; measuring them is a script follow-up, not a
   Wave 28.5 code change.
+
+### Wave 28.6 — Dual Human Interaction Modes (`Pyramid` default vs. `Room` opt-in), Primary Concierge & `/swarm help` QoL
+
+One landing commit `f892e7d` on `v28-master`; this documentation commit follows it. New code:
+`packages/plugin/_policies/feature_catalog.py` (`753` lines), plus interaction/concierge policy in
+`packages/plugin/_policies/config.py`, directives in `_hooks/pre_llm.py`, `hive_scope(action='capabilities')`
+in `_tools/scope.py`, the Master Table/QoL command suite in `commands.py`, room settings in
+`dashboard/routes_write.py`, and the cockpit composer/explorer in `packages/desktop/src/{08-board.js,11-panel.js}`
+(rebuilt `plugin.js`, `29` modules, `v27.0.0`). Tests: `test_v28_06a_interaction_modes.py` (`8` cases,
+`457` lines) and `test_v28_06b_help_qol.py` (`15` cases, `525` lines). The version stays `27.0.0`;
+`SCHEMA_VERSION` and `LINEAGE_SCHEMA_VERSION` are untouched and no tag/Release/catalog entry is cut.
+
+- [x] `interaction_mode: pyramid` (default) vs `room` (opt-in) declared in `plugin.yaml`,
+      `_policies/config.CONFIG_CHOICES`/`CONFIG_DEFAULTS`, `.swarm` cascade defaults and per-run
+      `--room`/`--pyramid` flags; `proactive_suggestions: smart|frequent|off`. Pyramid keeps human
+      contact strictly `User <-> Primary <-> @coordinator`; room unlocks direct human/group interaction
+      (`/swarm say @agent|all`). Precedence: per-run > local > project > global > plugin config > default.
+- [x] Primary concierge pitch (`feature_catalog.primary_pitch`) emits 2–3 concrete options for
+      open-ended requests under `smart`/`frequent`, never under `off`; pre-LLM directives are plain
+      ephemeral `{"context": ...}` returns and never mutate persisted history.
+- [x] `hive_scope(action='capabilities', intent=..., query=...)` sub-5 ms DB-free catalog lookup over
+      six user intents, and a completeness test tying manifest commands/tools, workflows, domain packs,
+      `.swarm/` dirs, config choices and directive families to the catalog.
+- [x] `/swarm help` Master Table (6 intent rows, <=14 lines), `/swarm help <topic>` typo repair,
+      `/swarm suggest` (five tailored commands), `/swarm dry-run <goal>` zero-token preview,
+      `/swarm why`, interactive `/swarm init` via `ctx.ask_choice` persisting `interaction_mode: room`,
+      and `/swarm say` with pyramid refusal / room delivery; desktop Capability & Recipe Explorer mirrors
+      the same six intents and Room composer gating.
+- [x] Config parity and schema gaps closed: `interaction_mode`/`proactive_suggestions` added to
+      `_hooks/state.py::_RUNTIME_CONFIG_DEFAULTS` and `_hooks/config.py` live refresh (with invalid values
+      falling back), `policies._plugin_config_section` no longer lets a default runtime value shadow an
+      explicit `config.yaml` setting; `schemas.HIVE_SCOPE` declares the `capabilities` action and `intent`
+      property; `busy_policy="dispatch"` is now wired through `__init__.py`'s
+      `register_command(..., **supported_kwargs)` for all six swarm commands (no host without the kwarg
+      is broken).
+- [x] Pre-LLM interaction/concierge injection is scoped to actually armed sessions or teammates: it is
+      skipped for `/swarm ...` slash turns, `steer` delivery envelopes (keeps SEC-03's single data-only
+      prompt-injection envelope), and swarm/sender notice frames; an armed-state snapshot is taken before
+      the hook auto-arms a bare open scope so cold/baseline scope rows keep returning `None`
+      (`v82` stale-notice/lifecycle and `v722` scoped-bseq tests stay green).
+- [x] New wave tests: `.venv311` Python `3.11.15`: `python -m pytest
+      packages/plugin/tests/test_v28_06a_interaction_modes.py packages/plugin/tests/test_v28_06b_help_qol.py
+      -q` -> `23 passed`.
+- [x] Desktop rebuilt (`node packages/desktop/build.mjs`, `29` modules, `node --check OK`) and
+      `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`,
+      `node packages/desktop/tests/wave4c.test.mjs` -> `ALL WAVE 4C CHECKS PASSED`,
+      `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED`.
+- [x] Full suite, no `--deselect`, no `--basetemp`, Python `3.11.15`: `python -m pytest
+      packages/plugin/tests -q` -> **`28 failed, 1789 passed, 18 skipped, 1 warning, 2 errors in
+      490.26s`** before the `§2` regeneration; the only wave-caused failure was the stale `§2`
+      inventory gate (now passing after regeneration), and the remaining `27 failed` / `2 errors`
+      node IDs are identical to the `08475d0` baseline run (host-environment only: `ruamel` imports,
+      MSYS `NtCreateDirectoryObject(...): 0xC0000022`, repo-root temp-dir ACL errors, and the
+      checkout-path-dependent v14 test). Zero wave-caused failures remain.
+- [x] Integration fixes without weakening tests: updated the stale legacy help assertions in
+      `test_v12_flagship_ade.py` and `test_e2e_v7.py` to the new canonical `/swarm status` contract
+      (Master Table intentionally no longer advertises `/swarm-status`), added the new `capabilities`
+      action / `hive_scope` property to the cold-chat schema budget test (`44` props, still inside
+      budget), and updated `test_v25_policies_facade.py`'s exact `CONFIG_CHOICES` set for the two new
+      keys.
+- [x] Doc truth — regenerated `docs/ARCHITECTURE.md` §2 last with
+      `python scripts/verify_doc_truth.py --write`, and
+      `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
+
+**Residual deferrals (named, not silent).**
+
+- The wave is `in progress`, not `done`: landing commit `f892e7d` and this documentation commit have no
+  pushed CI run yet; by the sequential rule, `done` needs a green run measuring that SHA.
+- **Dashboard room mode lacks `project_root` resolution:** the gateway room settings/`/say` path resolves
+  `interaction_mode` from explicit payload/env/plugin config/runtime state but does not resolve a
+  per-room `project_root` (or the project-scoped `.swarm/project.yaml` cascade) for room mode; wiring a
+  room-scoped project root is a follow-up on the Board 2.0/room surface.
+- The desktop Capability & Recipe Explorer mirrors the six intents and titles from
+  `commands.HELP_INTENTS` in plain JS (enforced by `test_v28_06b_help_qol.py`); a future intent addition
+  must update both sides together rather than sharing generated data.
+- Legacy slash-command help copy (`/swarm-status help`) now renders the Master Table without advertising
+  the alias; scripts that scraped the old `/swarm-status` usage line must use `/swarm status`.
