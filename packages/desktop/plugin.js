@@ -14007,6 +14007,190 @@ const KIND_FILTERS = [
   { id: 'verdict', key: 'feed.filterVerdicts' }
 ]
 
+// ── Wave 28.6B: Pyramid (default) vs Room (opt-in) interaction mode ──────────
+// Pyramid keeps the human with Primary and tucks every direct say bar away; Room exposes the
+// live multi-agent composer on the Board. The mode is read from the board payload defensively:
+// any missing field means pyramid, so an older gateway or a plain chat never grows a room bar.
+
+function resolveInteractionMode(data) {
+  const d = data && typeof data === 'object' ? data : {}
+  const candidates = [
+    d.interaction_mode,
+    d.swarm && d.swarm.interaction_mode,
+    d.root_swarm && d.root_swarm.interaction_mode,
+    d.active_scope && d.active_scope.loop_spec && d.active_scope.loop_spec.interaction_mode,
+    d.active_scope && d.active_scope.interaction_mode,
+    d.loop_spec && d.loop_spec.interaction_mode,
+    d.config && d.config.interaction_mode,
+    d.settings && d.settings.interaction_mode,
+    d.meta && d.meta.interaction_mode,
+    d.ui_prefs && d.ui_prefs.interaction_mode
+  ]
+  for (const raw of candidates) {
+    const value = String(raw || '').trim().toLowerCase()
+    if (value === 'room' || value === 'pyramid') return value
+  }
+  return 'pyramid'
+}
+
+const BOARD_ROOM_TEXT = {
+  en: {
+    mode: 'Room mode',
+    roomOn: 'Room mode is ON',
+    roomOff: 'Room mode is OFF',
+    hint: 'Direct chat is on — talk to a specialist or the whole room.',
+    targetAll: '@all',
+    placeholder: 'Say something to @all or pick a specialist…',
+    placeholderTo: name => `Say something to @${name}…`,
+    send: 'Send to room',
+    sending: 'Sending…',
+    sent: 'Sent to the room',
+    failed: 'Could not post to the room',
+    needViewer: 'Open this chat as its owner to speak in the room',
+    pyramidNote: 'Direct chat is off in Pyramid mode — you talk to Primary.'
+  },
+  ar: {
+    mode: 'وضع الغرفة',
+    roomOn: 'وضع الغرفة مُفعّل',
+    roomOff: 'وضع الغرفة متوقف',
+    hint: 'الدردشة المباشرة مفعّلة — تحدّث مع مختص أو الغرفة كاملة.',
+    targetAll: '@all',
+    placeholder: 'اكتب رسالة إلى @all أو اختر مختصًا…',
+    placeholderTo: name => `اكتب رسالة إلى @${name}…`,
+    send: 'أرسل إلى الغرفة',
+    sending: 'جارٍ الإرسال…',
+    sent: 'تم الإرسال إلى الغرفة',
+    failed: 'تعذّر الإرسال إلى الغرفة',
+    needViewer: 'افتح هذه الدردشة بصفتك مالكها للتحدث في الغرفة',
+    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع Primary.'
+  }
+}
+
+function boardRoomText(dir) {
+  return dir === 'rtl' ? BOARD_ROOM_TEXT.ar : BOARD_ROOM_TEXT.en
+}
+
+const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, members = [], dir = 'ltr', onMutate = null }) {
+  const copy = boardRoomText(dir)
+  const [text, setText] = useState('')
+  const [target, setTarget] = useState('all')
+  const [sending, setSending] = useState(false)
+  const [status, setStatus] = useState('')
+
+  const targets = useMemo(() => {
+    const out = [{ id: 'all', label: copy.targetAll }]
+    for (const mem of members) {
+      const name = cleanHandle(label(mem))
+      if (!name || out.some(item => item.id === name)) continue
+      out.push({ id: name, label: `@${name}` })
+    }
+    return out.slice(0, 9)
+  }, [members, copy])
+
+  const canSend = Boolean(viewer && String(text || '').trim() && !sending && ctx && typeof ctx.rest === 'function')
+
+  const send = useCallback(async () => {
+    const body = String(text || '').trim()
+    if (!body || sending || !viewer || !ctx || typeof ctx.rest !== 'function') return
+    setSending(true)
+    setStatus('')
+    try {
+      const payload = withStoredSessionBody(viewer, {
+        viewer,
+        scope_id: scopeId && scopeId !== 'all' ? scopeId : '',
+        body,
+        kind: 'info',
+        direct: true
+      })
+      if (target && target !== 'all') payload.to = target
+      const res = await ctx.rest('/say', { method: 'POST', body: payload })
+      if (res && res.ok) {
+        setText('')
+        setStatus(copy.sent)
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        const why = res && (res.error || res.message) ? String(res.error || res.message) : copy.failed
+        setStatus(why)
+      }
+    } catch {
+      setStatus(copy.failed)
+    }
+    setSending(false)
+  }, [text, sending, viewer, ctx, scopeId, target, copy, onMutate])
+
+  return jsxs('div', {
+    className: 'hsw-room-composer',
+    'data-hsw-room-composer': '1',
+    'data-hsw-room-mode': 'room',
+    dir: dir === 'rtl' ? 'rtl' : 'ltr',
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '6px',
+      padding: '8px 14px',
+      borderTop: '1px solid var(--ui-stroke-tertiary)',
+      background: 'var(--ui-bg-secondary)'
+    },
+    children: [
+      jsxs('div', {
+        className: 'hsw-room-composer-head',
+        style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+        children: [
+          jsx('span', { className: 'hsw-chip is-kind-woke', children: copy.mode }, 'mode'),
+          jsx('span', { className: 'hsw-dim', children: copy.hint }, 'hint')
+        ]
+      }, 'head'),
+      jsx('div', {
+        className: 'hsw-room-targets',
+        role: 'group',
+        'aria-label': copy.mode,
+        style: { display: 'flex', gap: '4px', flexWrap: 'wrap' },
+        children: targets.map(item =>
+          jsx('button', {
+            type: 'button',
+            className: cn('hsw-filter-pill', target === item.id && 'is-on'),
+            'aria-pressed': target === item.id,
+            onClick: () => setTarget(item.id),
+            children: item.label
+          }, item.id)
+        )
+      }, 'targets'),
+      jsxs('div', {
+        className: 'hsw-room-composer-row',
+        style: { display: 'flex', alignItems: 'center', gap: '6px' },
+        children: [
+          jsx('input', {
+            type: 'text',
+            className: 'hsw-room-input',
+            value: text,
+            placeholder: target === 'all' ? copy.placeholder : copy.placeholderTo(target),
+            'aria-label': copy.mode,
+            disabled: !viewer,
+            style: { flex: '1 1 auto', minWidth: 0 },
+            onChange: ev => setText(ev.target.value),
+            onKeyDown: ev => {
+              if (ev.key === 'Enter') {
+                ev.preventDefault()
+                send()
+              }
+            }
+          }, 'input'),
+          jsx('button', {
+            type: 'button',
+            className: 'hsw-link-btn hsw-room-send',
+            disabled: !canSend,
+            onClick: send,
+            children: sending ? copy.sending : copy.send
+          }, 'send')
+        ]
+      }, 'row'),
+      status || !viewer
+        ? jsx('div', { className: 'hsw-dim hsw-mono', role: 'status', children: status || copy.needViewer }, 'status')
+        : null
+    ]
+  })
+})
+
 function resolveSenderLabel(m, memberBySession) {
   if (m.sender_label) return String(m.sender_label)
   const mem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
@@ -14162,7 +14346,10 @@ const Board = memo(function Board({
   onClearHighlight,
   onLoadOlderBoard = null,
   workstreamFilter = 'all',
-  onWorkstreamFilter = null
+  onWorkstreamFilter = null,
+  dir = 'ltr',
+  interactionMode = '',
+  onMutate = null
 }) {
   const [query, setQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
@@ -14187,6 +14374,9 @@ const Board = memo(function Board({
   const isAllView = (data.scopes_tree || []).length > 1
   const boardHasOlder = Boolean(data.board_has_older)
   const boardLoadingOlder = Boolean(data.board_loading_older)
+  // Wave 28.6B: Room only. Pyramid (the default) renders no composer at all — direct bars stay tucked.
+  const resolvedMode = String(interactionMode || '').trim().toLowerCase() || resolveInteractionMode(data)
+  const roomMode = resolvedMode === 'room'
 
   const memberBySession = useMemo(() => {
     const map = new Map()
@@ -14565,6 +14755,9 @@ const Board = memo(function Board({
             'filter-bar'
           )
         : null,
+      roomMode
+        ? jsx(RoomComposer, { t, ctx, viewer, scopeId, members, dir, onMutate }, 'room-composer')
+        : null,
       jsxs(
         'div',
         {
@@ -14673,9 +14866,9 @@ const Board = memo(function Board({
   })
 })
 
-return { resolveSenderLabel, resolveToLabel, BoardCard, Board }
+return { resolveInteractionMode, resolveSenderLabel, resolveToLabel, BoardCard, Board }
 })()
-const { resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_18
+const { resolveInteractionMode, resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_18
 
 // ── module 09a-members-transcript.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_19 = (() => {
@@ -21437,6 +21630,142 @@ function renameDetail(item, info) {
   return pct > 0 && pct <= 100 ? `${Math.round(pct)}%` : ''
 }
 
+// ── Wave 28.6B: Cockpit Capability & Recipe Explorer (mirrors commands.HELP_INTENTS) ─────────
+// Same six intent ids, titles, command spellings and recipe commands as the Python Master Table
+// (`commands.HELP_INTENTS`); the Wave 28.6B test pins this parity.
+
+const PANEL_COPY = {
+  en: {
+    commandPalette: 'Command palette',
+    explorer: 'Capability & Recipe Explorer',
+    explorerTitle: 'Capability & Recipe Explorer',
+    explorerHint: 'Every intent, command and recipe — pick one to drop it in the composer.',
+    sectionRecipes: 'Recipes',
+    sectionCommands: 'Commands',
+    searchPlaceholder: 'Search commands and recipes…',
+    all: 'All',
+    insert: 'Use',
+    empty: 'No command or recipe matches that search.',
+    close: 'Close',
+    recipePalette: 'Recipe palette (Ctrl+K or ?)',
+    roomOn: 'Room composer is on',
+    roomOff: 'Room composer is tucked in Pyramid mode'
+  },
+  ar: {
+    commandPalette: 'لوحة الأوامر',
+    explorer: 'مستكشف القدرات والوصفات',
+    explorerTitle: 'مستكشف القدرات والوصفات',
+    explorerHint: 'كل نية وأمر ووصفة — اختر واحدة لإدراجها في المحرر.',
+    sectionRecipes: 'وصفات',
+    sectionCommands: 'أوامر',
+    searchPlaceholder: 'ابحث في الأوامر والوصفات…',
+    all: 'الكل',
+    insert: 'استخدم',
+    empty: 'لا يوجد أمر أو وصفة تطابق البحث.',
+    close: 'إغلاق',
+    recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
+    roomOn: 'محرر الغرفة مُفعّل',
+    roomOff: 'محرر الغرفة مخفي في وضع الهرم'
+  }
+}
+
+const CAPABILITY_INTENTS = [
+  {
+    id: 'code_ssh_architecture',
+    title: 'Code & SSH/Architecture',
+    commands: [
+      ['/swarm <goal>', 'hand one goal to a verified team; Primary stays your planning partner'],
+      ['/swarm dry-run <goal>', '2-second zero-token preview: cast, mode, rubric, estimated spend'],
+      ['/swarm status', 'where things stand and what needs you (--verbose = full board)'],
+      ['/swarm harvest', 'land verified lanes now'],
+      ['/swarm undo', "revert only this swarm's landed commits"]
+    ],
+    recipes: [
+      ['Add a feature with tests', '/swarm add a settings page with tests'],
+      ['Tune a remote GPU kernel', '/swarm tune the attention kernel on the gpu box with a benchmark']
+    ]
+  },
+  {
+    id: 'devops_incidents',
+    title: 'DevOps & Incidents',
+    commands: [
+      ['/swarm status --verbose', 'full board: lanes, checks, claims and blockers'],
+      ['/swarm pause', 'give me my tools back while the team holds'],
+      ['/swarm resume', 'carry on where the team paused'],
+      ['/swarm stop', 'end the swarm here and show what changed'],
+      ['/swarm retire <@lane> [reason]', 'retire a lane that is stuck or finished'],
+      ['/swarm nudge <@lane> [message]', 'nudge a lane back to its task']
+    ],
+    recipes: [
+      ['Fix a red pipeline', '/swarm fix the failing CI job and verify with pytest'],
+      ['Recover a crashed service', '/swarm check the service logs on the devbox and fix the crash']
+    ]
+  },
+  {
+    id: 'research_synthesis',
+    title: 'Research & Synthesis',
+    commands: [
+      ['/swarm export', 'write a proof capsule of what landed'],
+      ['/swarm history', 'past swarms here (--all, --inspect <id>)'],
+      ['/swarm pod pause / resume / steer <pod> [message]', 'control a pod of lanes as one group'],
+      ['/swarm pin [<swarm-id>]', 'keep this swarm (or an archived one) pinned']
+    ],
+    recipes: [
+      ['Compare options from sources', '/swarm research and compare the top three approaches with citations'],
+      ['Brief a long document', '/swarm read the sources and write a one page brief with citations']
+    ]
+  },
+  {
+    id: 'decide_debate',
+    title: 'Decide & Debate',
+    commands: [
+      ['/swarm reply <#id or @lane> <answer>', 'answer a question from a lane; it resumes'],
+      ['/swarm approve <#id>', 'settle a pending approval'],
+      ['/swarm reject <#id> [reason]', 'settle a pending approval with a reason'],
+      ['/swarm fork [seq] [goal]', 'branch a new swarm from this one or an earlier point']
+    ],
+    recipes: [
+      ['Weigh two designs', '/swarm debate the two designs and recommend one with tradeoffs'],
+      ['Stress-test a plan', '/swarm run a premortem on the launch plan']
+    ]
+  },
+  {
+    id: 'write_document_craft',
+    title: 'Write & Document Craft',
+    commands: [
+      ['/swarm why', 'explain why the swarm chose this mode, cast and next step'],
+      ['/swarm suggest', 'five commands tailored to this chat and folder'],
+      ['/swarm help <topic>', 'focused help: launch · steering · room · spaces · init · suggest · dry-run · why']
+    ],
+    recipes: [
+      ['Draft a client report', '/swarm draft a client report from the notes and verify the numbers'],
+      ['Edit for tone', '/swarm edit the launch announcement for a calmer tone']
+    ]
+  },
+  {
+    id: 'organize_customize',
+    title: 'Organize & Customize',
+    commands: [
+      ['/swarm init', 'set up .swarm/ for this folder (interactive; --link wires instruction files)'],
+      ['/swarm space list / save <name> / attach <name> / detach', 'Topic Spaces, named spaces and chat binding'],
+      ['/swarm pack export / import <file.swarm.yaml>', 'portable project blueprint'],
+      ['/swarm say @<agent or all> <msg>', 'Room mode only: speak directly to a specialist or the whole room'],
+      ['/swarm help', 'this command and capability Master Table']
+    ],
+    recipes: [
+      ['Set up this project', '/swarm init'],
+      ['Preview before spending', '/swarm dry-run <goal>']
+    ]
+  }
+]
+
+const COCKPIT_RECIPES = CAPABILITY_INTENTS.reduce((acc, intent) => {
+  for (const [label, command] of intent.recipes) {
+    acc.push({ id: `${intent.id}:${command}`, intentId: intent.id, intentTitle: intent.title, label, command })
+  }
+  return acc
+}, [])
+
 const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
   const [filter, setFilter] = useState('all')
   const [query, setQuery] = useState('')
@@ -21885,14 +22214,18 @@ const CommandPalette = memo(function CommandPalette({
   t,
   open,
   data,
+  dir = 'ltr',
   onClose,
   onSelectTab,
   onSelectGraphMode,
   onSelectMember,
   onSelectWorkstream,
   onToggleFx,
-  onExportBundle
+  onExportBundle,
+  onOpenExplorer = null,
+  onInsertCommand = null
 }) {
+  const copy = dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
   const inputRef = useRef(null)
@@ -21937,6 +22270,15 @@ const CommandPalette = memo(function CommandPalette({
       meta: 'JSON',
       run: onExportBundle
     })
+    out.push({
+      id: 'act:explorer',
+      section: copy.commandPalette,
+      label: copy.explorer,
+      meta: '?',
+      run: () => {
+        if (typeof onOpenExplorer === 'function') onOpenExplorer()
+      }
+    })
     for (const ws of deriveWorkstreamsFallback(d)) {
       out.push({
         id: `ws:${ws.id}`,
@@ -21957,8 +22299,33 @@ const CommandPalette = memo(function CommandPalette({
         run: () => onSelectMember(m.session)
       })
     }
+    // Wave 28.6B Recipe Palette: every recipe from the six intents, appended after navigation so
+    // a tab query (e.g. "Files") still lands on its tab first.
+    for (const recipe of COCKPIT_RECIPES) {
+      out.push({
+        id: `recipe:${recipe.id}`,
+        section: `${copy.sectionRecipes} · ${recipe.intentTitle}`,
+        label: recipe.label,
+        meta: recipe.command,
+        run: () => {
+          if (typeof onInsertCommand === 'function') onInsertCommand(recipe.command)
+        }
+      })
+    }
     return out
-  }, [data, t, onSelectTab, onSelectGraphMode, onSelectMember, onSelectWorkstream, onToggleFx, onExportBundle])
+  }, [
+    data,
+    t,
+    copy,
+    onSelectTab,
+    onSelectGraphMode,
+    onSelectMember,
+    onSelectWorkstream,
+    onToggleFx,
+    onExportBundle,
+    onOpenExplorer,
+    onInsertCommand
+  ])
 
   const q = query.trim().toLowerCase()
   const filtered = useMemo(() => {
@@ -21998,7 +22365,9 @@ const CommandPalette = memo(function CommandPalette({
       className: 'hsw-palette-dialog',
       role: 'dialog',
       'aria-modal': 'true',
+      'data-hsw-recipe-palette': '1',
       'aria-label': t('palette.label'),
+      dir: dir === 'rtl' ? 'rtl' : 'ltr',
       onKeyDown: ev => {
         if (ev.key === 'Escape') {
           ev.stopPropagation()
@@ -22076,7 +22445,166 @@ const CommandPalette = memo(function CommandPalette({
           },
           'list'
         ),
-        jsx('div', { className: 'hsw-palette-foot hsw-dim', children: t('palette.hint') }, 'foot')
+        jsx('div', { className: 'hsw-palette-foot hsw-dim', children: `${t('palette.hint')} · ${copy.recipePalette}` }, 'foot')
+      ]
+    })
+  })
+})
+
+// Wave 28.6B — Capability & Recipe Explorer modal (? or palette entry): every intent, command and
+// recipe in one searchable place; picking a row drops it into the composer.
+
+const CapabilityExplorer = memo(function CapabilityExplorer({
+  dir = 'ltr',
+  open,
+  onClose,
+  onInsertCommand = null
+}) {
+  const copy = dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en
+  const [query, setQuery] = useState('')
+  const [intentId, setIntentId] = useState('all')
+  const inputRef = useRef(null)
+
+  useEffect(() => {
+    if (!open) return undefined
+    setQuery('')
+    setIntentId('all')
+    const id =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => inputRef.current && inputRef.current.focus())
+        : null
+    return () => {
+      if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
+    }
+  }, [open])
+
+  if (!open) return null
+  const q = query.trim().toLowerCase()
+  const visible = CAPABILITY_INTENTS.filter(it => intentId === 'all' || it.id === intentId)
+    .map(it => ({
+      ...it,
+      shownCommands: it.commands.filter(([cmd, desc]) => !q || `${cmd} ${desc}`.toLowerCase().includes(q)),
+      shownRecipes: it.recipes.filter(([label, cmd]) => !q || `${label} ${cmd}`.toLowerCase().includes(q))
+    }))
+    .filter(it => it.shownCommands.length || it.shownRecipes.length)
+
+  const use = command => {
+    if (typeof onInsertCommand === 'function') onInsertCommand(command)
+    onClose()
+  }
+
+  return jsx('div', {
+    className: 'hsw-palette-backdrop',
+    role: 'presentation',
+    'data-hsw-explorer': '1',
+    onClick: ev => {
+      if (ev.target === ev.currentTarget) onClose()
+    },
+    children: jsxs('div', {
+      className: 'hsw-palette-dialog hsw-explorer',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': copy.explorerTitle,
+      dir: dir === 'rtl' ? 'rtl' : 'ltr',
+      onKeyDown: ev => {
+        if (ev.key === 'Escape') {
+          ev.stopPropagation()
+          onClose()
+        }
+      },
+      children: [
+        jsxs('div', {
+          className: 'hsw-palette-input-wrap',
+          children: [
+            jsx('span', { className: 'hsw-dim hsw-mono', 'aria-hidden': 'true', children: '?' }, 'ico'),
+            jsx('input', {
+              ref: inputRef,
+              type: 'text',
+              className: 'hsw-palette-input',
+              value: query,
+              placeholder: copy.searchPlaceholder,
+              'aria-label': copy.searchPlaceholder,
+              onChange: ev => setQuery(ev.target.value)
+            }, 'inp'),
+            jsx('button', {
+              type: 'button',
+              className: 'hsw-link-btn',
+              'data-hsw-explorer-close': '1',
+              onClick: onClose,
+              children: copy.close
+            }, 'close')
+          ]
+        }, 'top'),
+        jsxs('div', {
+          className: 'hsw-filter-bar',
+          role: 'group',
+          'aria-label': copy.explorerTitle,
+          children: [
+            jsx('span', { className: 'hsw-filter-label', children: copy.explorerTitle }, 'lbl'),
+            jsx('span', { className: 'hsw-dim', children: copy.explorerHint }, 'hint')
+          ]
+        }, 'intro'),
+        jsx('div', {
+          className: 'hsw-palette-list',
+          role: 'listbox',
+          'aria-label': copy.explorerTitle,
+          children: [
+            jsxs('div', { className: 'hsw-filter-group', children: [
+              jsx('button', {
+                type: 'button',
+                className: cn('hsw-filter-pill', intentId === 'all' && 'is-on'),
+                onClick: () => setIntentId('all'),
+                children: copy.all
+              }, 'all'),
+              ...CAPABILITY_INTENTS.map(it =>
+                jsx('button', {
+                  type: 'button',
+                  className: cn('hsw-filter-pill', intentId === it.id && 'is-on'),
+                  onClick: () => setIntentId(it.id),
+                  children: it.title
+                }, it.id)
+              )
+            ] }, 'intents'),
+            ...visible.flatMap(it => [
+              jsx('div', { className: 'hsw-palette-sec', children: it.title }, `sec:${it.id}`),
+              ...it.shownCommands.map(([cmd, desc]) =>
+                jsxs('button', {
+                  type: 'button',
+                  role: 'option',
+                  className: 'hsw-palette-item',
+                  'data-hsw-explorer-command': cmd,
+                  onClick: () => use(cmd),
+                  children: [
+                    jsx('span', { className: 'hsw-palette-sec', children: copy.sectionCommands }, 'sc'),
+                    jsx('span', { className: 'hsw-palette-lbl', children: cmd }, 'lb'),
+                    jsx('span', { className: 'hsw-palette-meta hsw-mono', children: desc }, 'mt')
+                  ]
+                }, `cmd:${it.id}:${cmd}`)
+              ),
+              ...it.shownRecipes.map(([label, cmd]) =>
+                jsxs('button', {
+                  type: 'button',
+                  role: 'option',
+                  className: 'hsw-palette-item',
+                  'data-hsw-explorer-recipe': cmd,
+                  onClick: () => use(cmd),
+                  children: [
+                    jsx('span', { className: 'hsw-palette-sec', children: copy.sectionRecipes }, 'sc'),
+                    jsx('span', { className: 'hsw-palette-lbl', children: label }, 'lb'),
+                    jsx('span', { className: 'hsw-palette-meta hsw-mono', children: cmd }, 'mt')
+                  ]
+                }, `rec:${it.id}:${cmd}`)
+              )
+            ]),
+            visible.length
+              ? null
+              : jsx('div', { className: 'hsw-palette-empty hsw-dim', children: copy.empty }, 'empty')
+          ]
+        }, 'list'),
+        jsx('div', {
+          className: 'hsw-palette-foot hsw-dim',
+          children: `${copy.explorerTitle} · Ctrl+K · ?`
+        }, 'foot')
       ]
     })
   })
@@ -22155,11 +22683,13 @@ const Panel = memo(function Panel({
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
   const [highlightSeq, setHighlightSeq] = useState(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [explorerOpen, setExplorerOpen] = useState(false)
   const [pastOpen, setPastOpen] = useState(false)
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
   const { mountId } = useContext(PaneContext)
   const fxMode = useFxMode()
+  const interactionMode = resolveInteractionMode(data)
   const ref = useRef(null)
   const dragRef = useRef(null)
   useCelebrationWatcher(ref, data, fxMode)
@@ -22183,6 +22713,7 @@ const Panel = memo(function Panel({
     setWorkstreamFilter('all')
     setHighlightSeq(null)
     setPaletteOpen(false)
+    setExplorerOpen(false)
     setPastOpen(false)
     closeMascotInspector(mountId)
     closeLightbox(mountId)
@@ -22199,6 +22730,22 @@ const Panel = memo(function Panel({
 
   useEffect(() => {
     const onGlobalKey = event => {
+      // Wave 28.6B: `?` opens the Recipe Palette (Ctrl+K does the same); never while typing.
+      if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const target = event.target
+        const typing = target && (/INPUT|TEXTAREA|SELECT/.test(target.tagName || '') || target.isContentEditable)
+        if (typing) return
+        const rootEl = ref.current
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+        const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
+        const isSinglePane = _mountedPanes.size <= 1
+        const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
+        if (!isFocusedHere && !isSinglePane && !isLastActive) return
+        event.preventDefault()
+        event.stopPropagation()
+        setPaletteOpen(true)
+        return
+      }
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k') {
         const rootEl = ref.current
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null
@@ -22227,6 +22774,11 @@ const Panel = memo(function Panel({
   useEffect(() => {
     const onKey = event => {
       if (event.key !== 'Escape') return
+      if (explorerOpen) {
+        event.stopPropagation()
+        setExplorerOpen(false)
+        return
+      }
       if (pastOpen) {
         event.stopPropagation()
         setPastOpen(false)
@@ -22263,7 +22815,7 @@ const Panel = memo(function Panel({
     if (!node) return undefined
     node.addEventListener('keydown', onKey)
     return () => node.removeEventListener('keydown', onKey)
-  }, [pastOpen, paletteOpen, selectedMember, activeWorkstreamId, onClose, onSelectMember, mountId])
+  }, [pastOpen, paletteOpen, explorerOpen, selectedMember, activeWorkstreamId, onClose, onSelectMember, mountId])
 
   const onPointerDown = useCallback(
     event => {
@@ -22328,6 +22880,22 @@ const Panel = memo(function Panel({
     exportSwarmBundle(data, telemetry)
   }, [data, telemetry])
 
+  // Wave 28.6B: a recipe or explorer row drops its command straight into the chat composer.
+  const insertSwarmCommand = useCallback(
+    command => {
+      const text = String(command || '').trim()
+      if (!text || !viewer) return
+      try {
+        const res = host.composer.insertText(viewer, `${text} `, { mode: 'prefix' })
+        if (res && typeof res.catch === 'function') res.catch(() => {})
+        host.composer.focus(viewer)
+      } catch {
+        /* host composer is not available in SSR/stub mode */
+      }
+    },
+    [viewer]
+  )
+
   const handleSelectGraphMode = useCallback(
     modeName => {
       setGraphLaunch(prev => ({ mode: modeName || 'hive', nonce: prev.nonce + 1 }))
@@ -22368,7 +22936,10 @@ const Panel = memo(function Panel({
             onClearHighlight: () => setHighlightSeq(null),
             onLoadOlderBoard,
             workstreamFilter,
-            onWorkstreamFilter: setWorkstreamFilter
+            onWorkstreamFilter: setWorkstreamFilter,
+            dir,
+            interactionMode,
+            onMutate
           })
         : tab === 'members'
           ? jsx(Members, {
@@ -22442,6 +23013,7 @@ const Panel = memo(function Panel({
     'data-hsw-surface': surface,
     'data-hsw-section': 'cockpit',
     'data-hsw-dir': dir,
+    'data-hsw-interaction-mode': interactionMode,
     dir,
     onPointerDownCapture: () => {
       _lastActivePaneId = mountId
@@ -22515,16 +23087,35 @@ const Panel = memo(function Panel({
             t,
             open: paletteOpen,
             data,
+            dir,
             onClose: () => setPaletteOpen(false),
             onSelectTab: onTab,
             onSelectGraphMode: handleSelectGraphMode,
             onSelectMember: openMemberDrawer,
             onSelectWorkstream: openWorkstream,
             onToggleFx: handleToggleFx,
-            onExportBundle: handleExportBundle
+            onExportBundle: handleExportBundle,
+            onOpenExplorer: () => setExplorerOpen(true),
+            onInsertCommand: insertSwarmCommand
           })
         },
         'palette'
+      ),
+      jsx(
+        SwarmSection,
+        {
+          id: 'drawer:explorer',
+          label: (dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en).explorer,
+          resetKey: swarmShort,
+          t,
+          children: jsx(CapabilityExplorer, {
+            dir,
+            open: explorerOpen,
+            onClose: () => setExplorerOpen(false),
+            onInsertCommand: insertSwarmCommand
+          })
+        },
+        'explorer'
       ),
       pastOpen
         ? jsx(
@@ -26857,5 +27448,5 @@ return { __HSW_DEFAULT_EXPORT__ }
 const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_29
 
 // ── exports ──────────────────────────────────────────────────────────────
-export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, LaneDetail, GraphTab, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage }
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage }
 export default __HSW_DEFAULT_EXPORT__

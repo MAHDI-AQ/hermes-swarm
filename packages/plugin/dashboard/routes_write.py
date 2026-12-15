@@ -6,14 +6,97 @@ import contextlib
 import importlib
 import inspect
 import json
+import os
 import sqlite3
 import sys
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from . import attachments as _attachments
 from . import auth as _auth
 from .auth import Request, Response
+
+
+# ── Wave 28.6B: interaction mode (pyramid default vs room opt-in) ────────────
+
+
+def _runtime_state_module() -> Any:
+    """Resolve ``runtime_state`` for the plugin (package, facade or flat load)."""
+    pkg = ""
+    try:
+        bus_mod = _auth._bus_module()
+        pkg = str(getattr(bus_mod, "__name__", "") or "").rpartition(".")[0]
+    except Exception:
+        pkg = ""
+    for cand in ([f"{pkg}.runtime_state"] if pkg else []) + ["hermes_swarm.runtime_state", "runtime_state"]:
+        try:
+            return importlib.import_module(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _dashboard_policies_config() -> Any:
+    """Resolve ``_policies.config`` (Wave 28.6A interaction resolver) for the dashboard."""
+    pkg = ""
+    try:
+        bus_mod = _auth._bus_module()
+        pkg = str(getattr(bus_mod, "__name__", "") or "").rpartition(".")[0]
+    except Exception:
+        pkg = ""
+    for cand in ([f"{pkg}._policies.config"] if pkg else []) + ["hermes_swarm._policies.config", "_policies.config"]:
+        try:
+            return importlib.import_module(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _interaction_mode(payload: Mapping[str, Any] | None = None) -> str:
+    """``pyramid`` (default) or ``room``: explicit body > env > plugin config > runtime config."""
+    explicit = str((payload or {}).get("interaction_mode") or "").strip().lower()
+    if explicit in ("pyramid", "room"):
+        return explicit
+    env = (os.environ.get("HERMES_SWARM_INTERACTION_MODE") or "").strip().lower()
+    if env in ("pyramid", "room"):
+        return env
+    pcfg = _dashboard_policies_config()
+    resolver = getattr(pcfg, "resolve_interaction_mode", None) if pcfg is not None else None
+    if callable(resolver):
+        try:
+            mode = str(resolver(None) or "").strip().lower()
+            if mode in ("pyramid", "room"):
+                return mode
+        except Exception:
+            pass
+    rs = _runtime_state_module()
+    fn = getattr(rs, "get_runtime_config", None) if rs is not None else None
+    if callable(fn):
+        try:
+            cfg = fn() or {}
+            mode = str((cfg.get("interaction_mode") if isinstance(cfg, Mapping) else "") or "").strip().lower()
+            if mode in ("pyramid", "room"):
+                return mode
+        except Exception:
+            pass
+    return "pyramid"
+
+
+def room_settings(payload: dict[str, Any] | None = None, request: Any = None, response: Any = None) -> dict[str, Any]:
+    """Read-only interaction-mode envelope the Cockpit uses to show or tuck the room composer."""
+    mode = _interaction_mode(payload or {})
+    return {
+        "ok": True,
+        "interaction_mode": mode,
+        "room_composer": mode == "room",
+        "direct_say": mode == "room",
+        "hint": (
+            "Room mode: direct @agent chat is on."
+            if mode == "room"
+            else "Pyramid mode: you talk to Primary; the team runs underneath."
+        ),
+    }
 
 
 def _tools_scope_lifecycle() -> Any:
@@ -162,6 +245,17 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 "invalid_request",
                 "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog,"
                 " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, undo_scope, export_capsule",
+                response=response,
+            )
+
+        # Wave 28.6B: a Room-composer message carries ``direct: true``. Pyramid (the default) keeps
+        # the human with Primary; direct room chat only opens when interaction_mode is ``room``.
+        interaction_mode = _interaction_mode(payload)
+        if payload.get("direct") is True and interaction_mode != "room" and action == "say":
+            return _auth._refused_payload(
+                "forbidden",
+                "direct room chat is off in pyramid mode — you talk to Primary and the team runs underneath; "
+                "set interaction_mode: room in .swarm/project.yaml or run /swarm --room <goal>",
                 response=response,
             )
 
@@ -741,6 +835,8 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             "member_state": member_state,
             "resolved": resolved,
             "attachments": resolved_atts,
+            "interaction_mode": interaction_mode,
+            "room_composer": interaction_mode == "room",
         }
     except Exception as exc:
         _auth.logger.debug("_write_say failed: %s", exc)

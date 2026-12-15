@@ -386,7 +386,15 @@ def register(ctx: Any) -> None:
         ("swarm-resume", _commands._make_swarm_campaign_ctl_handler(ctx, "campaign_resume", "resumed"), "Resume a paused campaign (advanced; /swarm resume resumes the swarm).", "none"),
         ("swarm-replay", _commands._make_swarm_replay_handler(ctx), "Replay swarm state at a sequence number (advanced).", "text"),
     ):
-        cmd_kw = _supported_kwargs(ctx.register_command, {"description": desc, "argument_mode": arg_mode})
+        # Wave 28.6B: the six swarm slash commands answer while a turn is running without
+        # touching it; Hermes hosts accept ``busy_policy="dispatch"`` on register_command.
+        busy_policy = getattr(cmd_fn, "busy_policy", None) or getattr(
+            _commands, "SWARM_COMMAND_BUSY_POLICY", {}
+        ).get(cmd_name)
+        candidates: dict[str, Any] = {"description": desc, "argument_mode": arg_mode}
+        if busy_policy:
+            candidates["busy_policy"] = busy_policy
+        cmd_kw = _supported_kwargs(ctx.register_command, candidates)
         try:
             ctx.register_command(cmd_name, cmd_fn, **cmd_kw)
         except Exception as exc:

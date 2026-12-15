@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -35,7 +37,7 @@ _SWARM_USAGE = (
     "  /swarm reply [#id|@lane] <answer>   answer a question here; the lane resumes\n"
     "  /swarm approve <#id> · /swarm reject <#id> [reason]   settle an approval\n"
     "  /swarm nudge <@lane> [message] · /swarm retire <@lane> [reason]\n"
-    "  /swarm pod pause|resume|steer <pod> [message] · /swarm pin [<swarm-id>]\n"
+    "  /swarm pod pause / resume / steer <pod> [message] · /swarm pin [<swarm-id>]\n"
     "  /swarm fork [seq] [goal]   branch a new swarm from this one (or an earlier point)\n"
     "  /swarm pause     give me my tools back · /swarm resume carries on\n"
     "  /swarm stop      end the swarm here (and show what changed)\n"
@@ -291,15 +293,18 @@ _SWARM_LAUNCH_PLANNED = (
 )
 
 
-def _fused_launch(ctx: Any, goal: str, session: str) -> dict[str, Any]:
+def _fused_launch(ctx: Any, goal: str, session: str, *, run_mode: str = "") -> dict[str, Any]:
     """One-call launch: ``hive_scope(action='launch', goal=..., auto_team=True)`` (fail-safe)."""
     dispatch_tool = getattr(ctx, "dispatch_tool", None)
     if not callable(dispatch_tool):
         return {}
+    args: dict[str, Any] = {"action": "launch", "goal": goal, "auto_team": True}
+    if run_mode in ("room", "pyramid"):
+        args["interaction_mode"] = run_mode
     try:
         out = dispatch_tool(
             "hive_scope",
-            {"action": "launch", "goal": goal, "auto_team": True},
+            args,
             session_id=session,
         )
         data = json.loads(out) if isinstance(out, str) else out
@@ -348,7 +353,7 @@ def _launch_progress_lines(
     return "\n".join(lines)
 
 
-def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "") -> str:
+def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "", run_mode: str = "") -> str:
     route_key = (inject_key or "").strip() or _rs._session_env_key()
     if not route_key:
         return (
@@ -376,7 +381,7 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
 
     # v26.0 Wave 3.1: one fused call opens the scope, runs the preflight, sizes the team,
     # plans the initial DAG and dispatches turn 1. The injected turn then only steers.
-    fused = _fused_launch(ctx, goal, session) if goal else {}
+    fused = _fused_launch(ctx, goal, session, run_mode=run_mode) if goal else {}
     if fused:
         profile = fused.get("profile") or {}
         team = fused.get("team") or {}
@@ -400,6 +405,12 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
                 preflight=fused.get("preflight") if isinstance(fused.get("preflight"), Mapping) else {},
                 judges=list(team.get("judges") or []),
             )
+            if run_mode in ("room", "pyramid"):
+                head = head.replace(
+                    "  ✓ Plan —",
+                    f"  ✓ Mode — interaction {run_mode} (this run)\n  ✓ Plan —",
+                    1,
+                )
         else:
             reason = str(dispatch.get("blocked_by") or dispatch.get("reason") or "host refused")
             content = _SWARM_LAUNCH_PLANNED.format(reason=reason, **bits)
@@ -1003,7 +1014,7 @@ def _spaces_direct_rest(raw: str) -> tuple[str, str] | None:
         return None
     if head == "init":
         rest_words = [w.lower() for w in words[1:]]
-        if all(w in ("--link", "link") for w in rest_words):
+        if all(w in ("--link", "link", "--non-interactive", "--yes", "-y") for w in rest_words):
             return "init", " ".join(words[1:]).strip()
         return None
     if head == "pack":
@@ -1014,7 +1025,7 @@ def _spaces_direct_rest(raw: str) -> tuple[str, str] | None:
 
 
 def _space_text(ctx: Any, session: str, rest: str) -> str:
-    """`/swarm space list|save <name>|attach <name>|detach`."""
+    """`/swarm space list / save <name> / attach <name> / detach`."""
     resolver = _spaces_submodule("resolver")
     if resolver is None:
         return "hermes-swarm: Topic Spaces are unavailable in this build (spaces resolver not loaded)."
@@ -1092,20 +1103,95 @@ def _space_text(ctx: Any, session: str, rest: str) -> str:
             return "This chat is not attached to any space."
     except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
         return f"hermes-swarm: space command failed ({_rs._flat(str(exc), 140)})."
-    return "Usage: /swarm space list|save <name>|attach <name>|detach"
+    return "Usage: /swarm space list / save <name> / attach <name> / detach"
+
+
+def _write_project_interaction_mode(swarm_dir: Path, mode: str) -> bool:
+    """Persist ``interaction_mode`` into ``.swarm/project.yaml`` (the live cascade reader)."""
+    target = Path(swarm_dir) / "project.yaml"
+    try:
+        text = target.read_text(encoding="utf-8") if target.is_file() else ""
+    except Exception:
+        text = ""
+    new = re.sub(r"(?m)^interaction_mode:\s*\S+\s*$", f"interaction_mode: {mode}", text)
+    if new == text and "interaction_mode:" not in text:
+        new = text.rstrip() + ("\n" if text.strip() else "") + f"interaction_mode: {mode}\n"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(new, encoding="utf-8")
+    except Exception:
+        return False
+    try:
+        cascade = _spaces_submodule("cascade")
+        invalidate = getattr(cascade, "invalidate_cascade_cache", None) if cascade is not None else None
+        if callable(invalidate):
+            invalidate()
+    except Exception:
+        pass
+    return True
 
 
 def _init_text(ctx: Any, session: str, rest: str) -> str:
-    """`/swarm init [--link]` — create the standard ``.swarm`` tree and detect instructions."""
+    """`/swarm init [--link] [--non-interactive]` — create the ``.swarm`` tree.
+
+    Wave 28.6B: when the host offers ``ctx.ask_choice`` the command asks two quick questions
+    (interaction mode, linking instruction files) and writes the answer into ``project.yaml``.
+    Hosts without it (and ``--non-interactive`` / ``--link``) keep the one-shot behaviour.
+    """
     resolver = _spaces_submodule("resolver")
     if resolver is None:
         return "hermes-swarm: /swarm init is unavailable in this build (spaces resolver not loaded)."
-    link = any(w.lower() in ("--link", "link") for w in (rest or "").split())
+    words = (rest or "").split()
+    link = any(w.lower() in ("--link", "link") for w in words)
+    non_interactive = any(w.lower() in ("--non-interactive", "--yes", "-y") for w in words)
+    ask = getattr(ctx, "ask_choice", None) if ctx is not None else None
+    interactive = callable(ask) and not non_interactive and not link
+    chosen_mode = ""
+    cwd = _command_cwd(ctx)
+    if interactive:
+        try:
+            mode_pick = ask(
+                "Interaction mode for this project?",
+                [
+                    {
+                        "value": "pyramid",
+                        "label": "Pyramid (recommended)",
+                        "description": "You talk only to Primary; the team runs underneath.",
+                    },
+                    {
+                        "value": "room",
+                        "label": "Room",
+                        "description": "Direct group chat with every agent and specialist.",
+                    },
+                ],
+            )
+        except Exception:
+            mode_pick = None
+        if isinstance(mode_pick, str) and mode_pick.strip().lower() in ("pyramid", "room"):
+            chosen_mode = mode_pick.strip().lower()
+        detected_pre: list[str] = []
+        try:
+            detected_pre = list(resolver.detect_instruction_files(cwd) or [])
+        except Exception:
+            detected_pre = []
+        if detected_pre:
+            try:
+                link_pick = ask(
+                    "Link existing instruction files into .swarm/wiki/INSTRUCTIONS.md?",
+                    [
+                        {"value": "link", "label": "Link them", "description": ", ".join(detected_pre)},
+                        {"value": "skip", "label": "Skip", "description": "Leave them untouched"},
+                    ],
+                )
+            except Exception:
+                link_pick = None
+            if isinstance(link_pick, str) and link_pick.strip().lower() in ("link", "yes", "true"):
+                link = True
     conv = _command_conversation_key(session)
     try:
         res = dict(
             resolver.init_space(
-                cwd=_command_cwd(ctx),
+                cwd=cwd,
                 session_id=session,
                 conversation_id=conv,
                 link=link,
@@ -1117,12 +1203,19 @@ def _init_text(ctx: Any, session: str, rest: str) -> str:
         return f"hermes-swarm: init failed ({_rs._flat(str(exc), 140)})."
     if not res.get("ok"):
         return f"hermes-swarm: init failed — {_rs._flat(res.get('error') or 'refused', 160)}."
+    swarm_dir = Path(str(res.get("swarm_dir") or (Path(str(res.get("space_path") or cwd)) / ".swarm")))
+    mode_saved = ""
+    if chosen_mode and _write_project_interaction_mode(swarm_dir, chosen_mode):
+        mode_saved = chosen_mode
     lines = [
         "Swarm workspace initialized",
         f"  kind        {res.get('kind')}",
         f"  space       {res.get('space_path')}",
         f"  control     {res.get('swarm_dir')}",
     ]
+    if mode_saved:
+        note = " (Room: direct @agent chat is on)" if mode_saved == "room" else " (Pyramid: you talk to Primary)"
+        lines.append(f"  mode        {mode_saved} · saved to .swarm/project.yaml{note}")
     if res.get("hidden"):
         lines.append("  storage     hidden_in_bus (zero files written to the project root)")
     detected = list(res.get("detected_instructions") or [])
@@ -2659,16 +2752,934 @@ def _render_close_summary(data: Mapping[str, Any], *, fallback: str = "") -> str
     return "\n".join(lines)
 
 
+# ── Wave 28.6B: /swarm help, QoL commands and Room interaction ──────────────
+
+#: Host slash-command policy: these commands answer while a turn is running and never touch the
+#: running turn (``ctx.register_command(..., busy_policy="dispatch")`` on Hermes hosts).
+QOL_BUSY_POLICY = "dispatch"
+SWARM_COMMAND_BUSY_POLICY: dict[str, str] = {
+    "swarm": QOL_BUSY_POLICY,
+    "swarm-status": QOL_BUSY_POLICY,
+    "swarm-goal": QOL_BUSY_POLICY,
+    "swarm-pause": QOL_BUSY_POLICY,
+    "swarm-resume": QOL_BUSY_POLICY,
+    "swarm-replay": QOL_BUSY_POLICY,
+}
+
+#: Capability Master Table, grouped under the six top-level intents. The Cockpit Capability &
+#: Recipe Explorer (desktop 11-panel.js) mirrors the same intent ids, titles and recipe commands.
+HELP_INTENTS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "code_ssh_architecture",
+        "title": "Code & SSH/Architecture",
+        "commands": (
+            ("/swarm <goal>", "hand one goal to a verified team; Primary stays your planning partner"),
+            ("/swarm dry-run <goal>", "2-second zero-token preview: cast, mode, rubric, estimated spend"),
+            ("/swarm status", "where things stand and what needs you (--verbose = full board)"),
+            ("/swarm harvest", "land verified lanes now"),
+            ("/swarm undo", "revert only this swarm's landed commits"),
+        ),
+        "recipes": (
+            ("Add a feature with tests", "/swarm add a settings page with tests"),
+            ("Tune a remote GPU kernel", "/swarm tune the attention kernel on the gpu box with a benchmark"),
+        ),
+    },
+    {
+        "id": "devops_incidents",
+        "title": "DevOps & Incidents",
+        "commands": (
+            ("/swarm status --verbose", "full board: lanes, checks, claims and blockers"),
+            ("/swarm pause", "give me my tools back while the team holds"),
+            ("/swarm resume", "carry on where the team paused"),
+            ("/swarm stop", "end the swarm here and show what changed"),
+            ("/swarm retire <@lane> [reason]", "retire a lane that is stuck or finished"),
+            ("/swarm nudge <@lane> [message]", "nudge a lane back to its task"),
+        ),
+        "recipes": (
+            ("Fix a red pipeline", "/swarm fix the failing CI job and verify with pytest"),
+            ("Recover a crashed service", "/swarm check the service logs on the devbox and fix the crash"),
+        ),
+    },
+    {
+        "id": "research_synthesis",
+        "title": "Research & Synthesis",
+        "commands": (
+            ("/swarm export", "write a proof capsule of what landed"),
+            ("/swarm history", "past swarms here (--all, --inspect <id>)"),
+            ("/swarm pod pause / resume / steer <pod> [message]", "control a pod of lanes as one group"),
+            ("/swarm pin [<swarm-id>]", "keep this swarm (or an archived one) pinned"),
+        ),
+        "recipes": (
+            ("Compare options from sources", "/swarm research and compare the top three approaches with citations"),
+            ("Brief a long document", "/swarm read the sources and write a one page brief with citations"),
+        ),
+    },
+    {
+        "id": "decide_debate",
+        "title": "Decide & Debate",
+        "commands": (
+            ("/swarm reply <#id or @lane> <answer>", "answer a question from a lane; it resumes"),
+            ("/swarm approve <#id>", "settle a pending approval"),
+            ("/swarm reject <#id> [reason]", "settle a pending approval with a reason"),
+            ("/swarm fork [seq] [goal]", "branch a new swarm from this one or an earlier point"),
+        ),
+        "recipes": (
+            ("Weigh two designs", "/swarm debate the two designs and recommend one with tradeoffs"),
+            ("Stress-test a plan", "/swarm run a premortem on the launch plan"),
+        ),
+    },
+    {
+        "id": "write_document_craft",
+        "title": "Write & Document Craft",
+        "commands": (
+            ("/swarm why", "explain why the swarm chose this mode, cast and next step"),
+            ("/swarm suggest", "five commands tailored to this chat and folder"),
+            ("/swarm help <topic>", "focused help: launch · steering · room · spaces · init · suggest · dry-run · why"),
+        ),
+        "recipes": (
+            ("Draft a client report", "/swarm draft a client report from the notes and verify the numbers"),
+            ("Edit for tone", "/swarm edit the launch announcement for a calmer tone"),
+        ),
+    },
+    {
+        "id": "organize_customize",
+        "title": "Organize & Customize",
+        "commands": (
+            ("/swarm init", "set up .swarm/ for this folder (interactive; --link wires instruction files)"),
+            ("/swarm space list / save <name> / attach <name> / detach", "Topic Spaces, named spaces and chat binding"),
+            ("/swarm pack export / import <file.swarm.yaml>", "portable project blueprint"),
+            ("/swarm say @<agent or all> <msg>", "Room mode only: speak directly to a specialist or the whole room"),
+            ("/swarm help", "this command and capability Master Table"),
+        ),
+        "recipes": (
+            ("Set up this project", "/swarm init"),
+            ("Preview before spending", "/swarm dry-run <goal>"),
+        ),
+    },
+)
+
+HELP_TOPICS: dict[str, dict[str, Any]] = {
+    "launch": {
+        "title": "Starting a swarm",
+        "summary": "Hand one goal to a team; the team runs underneath while you keep working with Primary.",
+        "lines": (
+            "`/swarm <goal>` starts a swarm for a goal in this chat.",
+            "`/swarm dry-run <goal>` previews the cast, mode, rubric and estimated spend with zero tokens.",
+            "`/swarm --room <goal>` starts this run in room mode; `--pyramid` keeps the default.",
+        ),
+        "examples": ("/swarm add a settings page with tests", "/swarm dry-run audit the API for auth gaps"),
+    },
+    "status": {
+        "title": "Checking progress",
+        "summary": "One human summary; the machine board stays behind --verbose.",
+        "lines": (
+            "`/swarm status` shows goal, phase, teammates and what needs you.",
+            "`/swarm status --verbose` prints the full board rows.",
+        ),
+        "examples": ("/swarm status", "/swarm status --verbose"),
+    },
+    "steering": {
+        "title": "Answering and steering lanes",
+        "summary": "Settle decisions and approvals, or nudge a single lane.",
+        "lines": (
+            "`/swarm reply <#id or @lane> <answer>` answers a question here; the lane resumes.",
+            "`/swarm approve <#id>` and `/swarm reject <#id> [reason]` settle an approval.",
+            "`/swarm nudge <@lane> [message]` and `/swarm retire <@lane> [reason]` adjust one lane.",
+            "`/swarm pod pause / resume / steer <pod> [message]` moves a group of lanes together.",
+        ),
+        "examples": ("/swarm reply #12 use the existing schema", "/swarm approve #9"),
+    },
+    "room": {
+        "title": "Pyramid and Room interaction modes",
+        "summary": "Pyramid (default) keeps you with Primary; Room lets you talk to every agent directly.",
+        "lines": (
+            "Pyramid: you talk to Primary, who steers the team; sub-agents never message you directly.",
+            "Room: `/swarm say @<agent or all> <msg>` and the Cockpit room composer steer specialists directly.",
+            "Set it per project with `interaction_mode: room` or `interaction_mode: pyramid` in `.swarm/project.yaml`, or per run (`/swarm --room <goal>`).",
+        ),
+        "examples": ("/swarm say @coordinator keep the API stable", "/swarm --room audit the docs folder"),
+    },
+    "suggest": {
+        "title": "Tailored suggestions",
+        "summary": "Five commands chosen for this chat, folder and swarm state.",
+        "lines": (
+            "`/swarm suggest` reads the folder (git, tests, docs, .swarm/) and any running swarm.",
+            "It prints five copy-pasteable commands with a one-line reason each.",
+        ),
+        "examples": ("/swarm suggest",),
+    },
+    "dry-run": {
+        "title": "Zero-token preview",
+        "summary": "A two-second preview of what a swarm would do before you spend anything.",
+        "lines": (
+            "`/swarm dry-run <goal>` shows the cast, orchestration mode, rubric and estimated spend.",
+            "Nothing is started and no model is called: 0 tokens spent.",
+            "Caps come from `.swarm/project.yaml` or plugin config (`max_cost_usd_default`, 0 = unlimited).",
+        ),
+        "examples": ("/swarm dry-run add a settings page with tests",),
+    },
+    "why": {
+        "title": "Explain the swarm",
+        "summary": "Why the swarm is in this mode, with this cast and these last calls.",
+        "lines": (
+            "`/swarm why` reads the running scope, `.swarm/` cascade and recent decisions.",
+            "It never changes anything; it prints the reasoning trail you can act on.",
+        ),
+        "examples": ("/swarm why",),
+    },
+    "init": {
+        "title": "Setting up .swarm/",
+        "summary": "Create the standard project control tree and choose the interaction mode.",
+        "lines": (
+            "`/swarm init` asks for the interaction mode (pyramid or room) and whether to link AGENTS.md / CLAUDE.md.",
+            "`/swarm init --link` links instruction files without questions; `--non-interactive` skips the prompts.",
+            "Creates project.yaml, local.yaml, PINNED.md, brain/, roles/, workflows/, rubrics/, templates/, wiki/, tools/, outbox/.",
+        ),
+        "examples": ("/swarm init", "/swarm init --link"),
+    },
+    "spaces": {
+        "title": "Topic Spaces and Named Spaces",
+        "summary": "Isolated workspaces for folderless chats and permanent named spaces.",
+        "lines": (
+            "`/swarm space list` shows this chat's space and every named space.",
+            "`/swarm space save <name>` promotes this Topic Space to a permanent Named Space.",
+            "`/swarm space attach <name>` and `/swarm space detach` switch this chat's workspace.",
+        ),
+        "examples": ("/swarm space list", "/swarm space save launch-plan"),
+    },
+    "undo": {
+        "title": "Undo, harvest and export",
+        "summary": "Reversibility controls for what a swarm landed.",
+        "lines": (
+            "`/swarm undo` reverts only this swarm's landed commits (`--keep` keeps paths, `--all` widens).",
+            "`/swarm harvest` lands verified lanes now; `--workstream <slug>` lands one workstream.",
+            "`/swarm export` writes a proof capsule; `/swarm import <file>` rebuilds a swarm from a snapshot.",
+        ),
+        "examples": ("/swarm undo", "/swarm export proof.swarm.yaml"),
+    },
+    "harvest": {
+        "title": "Harvesting verified lanes",
+        "summary": "Land verified lanes before the whole scope closes.",
+        "lines": (
+            "`/swarm harvest` lands every verified lane now.",
+            "`/swarm harvest --workstream <slug>` lands one workstream only.",
+        ),
+        "examples": ("/swarm harvest",),
+    },
+    "history": {
+        "title": "Past swarms",
+        "summary": "Every swarm this repo has run, with proof.",
+        "lines": (
+            "`/swarm history` lists past swarms here; `--all` widens to every repo.",
+            "`/swarm history --inspect <id>` prints goal, verdicts, diffs and landing shas.",
+            "`/swarm pin [<swarm-id>]` keeps a swarm in the history list.",
+        ),
+        "examples": ("/swarm history", "/swarm history --inspect sw-abc123"),
+    },
+    "fork": {
+        "title": "Forking a swarm",
+        "summary": "Branch a new swarm from this one, or from an earlier point.",
+        "lines": (
+            "`/swarm fork` branches a new swarm from the current one.",
+            "`/swarm fork <seq> [goal]` branches from an earlier sequence and optionally re-aims it.",
+        ),
+        "examples": ("/swarm fork", "/swarm fork 12 ship the smaller fix"),
+    },
+    "pause": {
+        "title": "Pause, resume and stop",
+        "summary": "Lifecycle controls for the whole swarm.",
+        "lines": (
+            "`/swarm pause` gives your tools back while the team holds.",
+            "`/swarm resume` carries on from where it paused.",
+            "`/swarm stop` ends the swarm here and shows what changed.",
+        ),
+        "examples": ("/swarm pause", "/swarm resume"),
+    },
+    "pod": {
+        "title": "Pods",
+        "summary": "Move a pod of lanes together.",
+        "lines": (
+            "`/swarm pod list` shows every pod in this swarm.",
+            "`/swarm pod pause|resume <pod>` holds or releases the pod.",
+            "`/swarm pod steer <pod> [message]` sends one steer to every lane in the pod.",
+        ),
+        "examples": ("/swarm pod list", "/swarm pod steer backend focus on the failing test"),
+    },
+    "pack": {
+        "title": "Project packs",
+        "summary": "Portable `.swarm` blueprints without personal data.",
+        "lines": (
+            "`/swarm pack export <file.swarm.yaml>` writes the project's `.swarm/` blueprint.",
+            "`/swarm pack import <file.swarm.yaml>` applies a blueprint here (local.yaml and outbox stay private).",
+        ),
+        "examples": ("/swarm pack export client.swarm.yaml",),
+    },
+    "cockpit": {
+        "title": "Cockpit",
+        "summary": "The desktop board beside your chat.",
+        "lines": (
+            "`Ctrl+K` opens the command palette (navigation plus recipes).",
+            "`?` opens the Capability & Recipe Explorer with every command and recipe per intent.",
+            "The room composer appears on the Board only in Room interaction mode.",
+        ),
+        "examples": ("Ctrl+K", "?"),
+    },
+}
+
+_HELP_TOPIC_ORDER = (
+    "launch", "status", "steering", "room", "suggest", "dry-run", "why", "init", "spaces",
+    "undo", "harvest", "history", "fork", "pause", "pod", "pack", "cockpit",
+)
+
+
+def _edit_distance(a: str, b: str, *, cap: int = 3) -> int:
+    """Small Damerau-Levenshtein distance (adjacent transposition counts as one edit)."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > cap:
+        return cap + 1
+    prev2 = list(range(lb + 1))
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            val = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, prev2[j - 2] + cost)
+            cur[j] = val
+        prev2, prev = prev, cur
+    return prev[lb]
+
+
+def _closest_word(word: str, vocab: tuple[str, ...] | list[str]) -> str:
+    """Closest vocabulary word for a typed token, or ``""`` when it is too far away."""
+    token = (word or "").strip().lower()
+    if not token or len(token) < 4:
+        return ""
+    best, best_d = "", 99
+    for cand in vocab:
+        c = str(cand or "").strip().lower()
+        if not c or c == "?" or len(c) < 3:
+            continue
+        d = _edit_distance(token, c)
+        if d < best_d or (d == best_d and len(c) < len(best)):
+            best, best_d = c, d
+    limit = 1 if len(token) <= 5 else 2
+    return best if best and best_d <= limit else ""
+
+
+_QOL_HEADS = ("help", "suggest", "dry-run", "dryrun", "why", "say")
+_REPAIR_VOCAB: tuple[str, ...] = tuple(
+    dict.fromkeys((*_CANONICAL_VERBS, *_UX_VERBS, "suggest", "dry-run", "why", "say", "init", "space", "pack"))
+)
+_KNOWN_HEADS: frozenset[str] = frozenset(
+    {*_VERB_ALIASES.keys(), *_UX_VERBS, *_QOL_HEADS, "init", "space", "pack", "routes", "delegation"}
+)
+_REPAIR_FOLLOWERS: frozenset[str] = frozenset(
+    {
+        "--verbose", "-v", "--all", "--inspect", "--keep", "--link", "--room", "--pyramid",
+        "--non-interactive", "--yes", "-y", "list", "ls", "save", "attach", "detach", "export",
+        "import", "pause", "resume", "steer", "hold", "unhold",
+    }
+)
+#: Everyday goal verbs that must never be "repaired" into a command verb.
+_GOAL_WORDS: frozenset[str] = frozenset(
+    {
+        "fix", "add", "build", "make", "write", "run", "test", "tests", "check", "review", "plan",
+        "debug", "set", "setup", "ship", "find", "search", "clean", "move", "copy", "update",
+        "create", "refactor", "explain", "summarize", "draft", "audit", "design", "research",
+        "compare", "improve", "remove", "delete", "rename", "split", "tune", "bench", "benchmark",
+        "profile", "deploy", "monitor", "install", "upgrade", "migrate", "document", "read", "open",
+        "start", "verify", "validate", "prove", "ensure", "handle", "solve", "investigate",
+        "analyze", "analyse", "port", "wire", "hook", "patch", "report", "brief", "draft", "edit",
+    }
+)
+_WORDISH_RE = re.compile(r"^[a-z][a-z-]{2,24}$")
+
+
+def _repair_command_head(raw: str) -> tuple[str, str, str] | None:
+    """Auto-repair a mistyped subcommand (``/swarm stauts`` -> ``/swarm status``).
+
+    Only a bare mistyped head (or one followed by a flag, a ``#ref``/``@lane`` or a known
+    sub-action) is repaired, so a real goal sentence is never rewritten into a command.
+    Returns ``(repaired_raw, original_head, repaired_head)`` or ``None``.
+    """
+    words = (raw or "").split()
+    if not words:
+        return None
+    raw_head = words[0]
+    head = raw_head.lower()
+    if not _WORDISH_RE.match(head) or head in _KNOWN_HEADS or head in _GOAL_WORDS:
+        return None
+    rest = words[1:]
+    if rest:
+        nxt = rest[0].lower()
+        if not (nxt.startswith(("-", "#", "@")) or nxt in _REPAIR_FOLLOWERS):
+            return None
+    cand = _closest_word(head.replace("--", "-"), _REPAIR_VOCAB)
+    if not cand or cand == head:
+        return None
+    # "--dryrun" style heads: strip flag dashes before comparing.
+    fixed_head = cand
+    return " ".join([fixed_head, *rest]), raw_head, fixed_head
+
+
+def _strip_interaction_flags(raw: str) -> tuple[str, str]:
+    """Split leading ``--room`` / ``--pyramid`` per-run flags off the argument string."""
+    mode = ""
+    words = (raw or "").split()
+    while words and words[0].lower() in ("--room", "--pyramid"):
+        mode = words[0].lower()[2:]
+        words = words[1:]
+    return mode, " ".join(words).strip()
+
+
+_RUN_INTERACTION_OVERRIDE: dict[str, str] = {}
+
+
+def _interaction_mode_effective(
+    ctx: Any = None,
+    *,
+    session: str = "",
+    run_mode: str = "",
+    cascade_config: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve ``pyramid`` (default) or ``room``: run flag > chat override > env > cascade > config."""
+
+    def _norm(value: Any) -> str:
+        text = str(value or "").strip().lower()
+        return text if text in ("pyramid", "room") else ""
+
+    for candidate in (
+        run_mode,
+        _RUN_INTERACTION_OVERRIDE.get(session, "") if session else "",
+        os.environ.get("HERMES_SWARM_INTERACTION_MODE", ""),
+    ):
+        mode = _norm(candidate)
+        if mode:
+            return mode
+    cfg = cascade_config if isinstance(cascade_config, Mapping) else _cascade_config(ctx)
+    mode = _norm(cfg.get("interaction_mode"))
+    if mode:
+        return mode
+    # Wave 28.6A canonical resolver (.swarm cascade > plugin config > pyramid) when present.
+    pcfg = _policies_config_module()
+    resolver = getattr(pcfg, "resolve_interaction_mode", None) if pcfg is not None else None
+    if callable(resolver):
+        try:
+            mode = _norm(resolver(_command_cwd(ctx)))
+            if mode:
+                return mode
+        except Exception:
+            pass
+    try:
+        rc = _rs.get_runtime_config()
+        mode = _norm((rc or {}).get("interaction_mode") if isinstance(rc, Mapping) else "")
+        if mode:
+            return mode
+    except Exception:
+        pass
+    return "pyramid"
+
+
+def _cascade_config(ctx: Any = None) -> Mapping[str, Any]:
+    """Read-only project cascade config (``{}`` when the spaces engine is unavailable)."""
+    cascade = _spaces_submodule("cascade")
+    if cascade is None:
+        return {}
+    try:
+        snap = cascade.resolve_cascade(project_root=_command_cwd(ctx))
+    except Exception:
+        return {}
+    cfg = snap.get("config") if isinstance(snap, Mapping) else None
+    return cfg if isinstance(cfg, Mapping) else {}
+
+
+_RUBRIC_POSTURES: dict[str, str] = {
+    "flow_off": "flow — no checklist; trust the delivered diff",
+    "standard": "standard — evidence-backed acceptance + an independent @verifier verdict",
+    "strict": "strict — executable oracle, test-tamper lock, independent blinded judge",
+    "paranoid": "paranoid — executable oracle + a second independent judge and outbox review",
+    "dynamic": "dynamic rubric — concrete criteria written at turn 0, then verified",
+    "dynamic_rubric": "dynamic rubric — concrete criteria written at turn 0, then verified",
+    "executable": "executable oracle — declared checks must exit 0 and a judge confirms the proof",
+    "executable_oracle": "executable oracle — declared checks must exit 0 and a judge confirms the proof",
+    "fact_source_check": "fact check — claims must point at tool spans and sources",
+}
+
+
+def _rubric_line(posture: str) -> str:
+    key = str(posture or "standard").strip().lower()
+    return _RUBRIC_POSTURES.get(key, f"{key} — checks declared at turn 0 and confirmed by an independent @verifier")
+
+
+_DRY_RUN_CASTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("ssh", "gpu", "kernel", "cuda", "benchmark", "server", "devbox", "remote", "latency"),
+        ("@coordinator", "@devops", "@coder", "@verifier"),
+    ),
+    (
+        ("test", "tests", "bug", "fix", "refactor", "implement", "code", "api", "feature", "settings"),
+        ("@coordinator", "@coder", "@verifier", "@reviewer"),
+    ),
+    (
+        ("research", "compare", "survey", "literature", "sources", "cite", "citations", "brief"),
+        ("@coordinator", "@researcher", "@analyst", "@verifier"),
+    ),
+    (
+        ("decide", "debate", "council", "options", "tradeoff", "tradeoffs", "choose", "premortem"),
+        ("@coordinator", "@advocate", "@skeptic", "@synthesizer"),
+    ),
+    (
+        ("write", "draft", "edit", "document", "report", "prose", "copy", "announcement"),
+        ("@coordinator", "@writer", "@editor", "@verifier"),
+    ),
+)
+_DRY_RUN_DEFAULT_CAST = ("@coordinator", "@coder", "@verifier")
+_DRY_RUN_BUDGET_S = 2.0
+_DRY_RUN_TOKENS_PER_SEAT = 24000
+_DRY_RUN_LOW_USD_PER_MTOK = 0.20
+_DRY_RUN_HIGH_USD_PER_MTOK = 0.90
+
+
+def _dry_run_cast(goal: str) -> tuple[str, ...]:
+    low = f" {str(goal or '').lower()} "
+    for words, cast in _DRY_RUN_CASTS:
+        if any(f" {w} " in low or low.strip().startswith(w) for w in words):
+            return cast
+    return _DRY_RUN_DEFAULT_CAST
+
+
+def _policies_submodule(name: str) -> Any:
+    """Import ``_policies.<name>`` (package, facade or flat load mode); ``None`` on failure."""
+    root_pkg = (__package__ or "").strip()
+    if root_pkg:
+        try:
+            return importlib.import_module(f"{root_pkg}._policies.{name}")
+        except Exception:
+            pass
+    try:
+        root = str(Path(__file__).resolve().parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module(f"_policies.{name}")
+    except Exception:
+        return None
+
+
+def _feature_catalog_module() -> Any:
+    """The Wave 28.6A feature registry (``_policies/feature_catalog.py``), or ``None``."""
+    return _policies_submodule("feature_catalog")
+
+
+def _policies_config_module() -> Any:
+    """The Wave 28.6A interaction resolution (``_policies/config.py``), or ``None``."""
+    return _policies_submodule("config")
+
+
+def _capability_count() -> int:
+    """Number of capabilities indexed in the feature catalog (0 when it is not loaded)."""
+    catalog = _feature_catalog_module()
+    if catalog is None:
+        return 0
+    fn = getattr(catalog, "catalog_stats", None)
+    try:
+        stats = fn() if callable(fn) else {}
+        total = int((stats or {}).get("total") or 0)
+        if total:
+            return total
+    except Exception:
+        pass
+    return len(getattr(catalog, "ALL_FEATURES", ()) or ())
+
+
+def _help_text(topic: str = "") -> str:
+    """`/swarm help [topic]` — categorized Markdown Master Table or one focused topic."""
+    name = (topic or "").strip().lower().lstrip("#").replace("_", "-")
+    if name:
+        key = name if name in HELP_TOPICS else _closest_word(name, _HELP_TOPIC_ORDER)
+        if not key:
+            return (
+                f"hermes-swarm: no help topic {name!r}.\n"
+                f"  Topics: {' · '.join(_HELP_TOPIC_ORDER)}\n"
+                "  /swarm help shows the full Master Table."
+            )
+        entry = HELP_TOPICS[key]
+        lines = [f"hermes-swarm help — {entry['title']}", f"  {entry['summary']}"]
+        for item in entry.get("lines") or ():
+            lines.append(f"  · {item}")
+        examples = list(entry.get("examples") or ())
+        if examples:
+            lines.append("Examples:")
+            lines.extend(f"  {ex}" for ex in examples)
+        lines.append(f"  Next: /swarm help (Master Table) · topics: {' · '.join(_HELP_TOPIC_ORDER)}")
+        return "\n".join(lines)
+    cap_count = _capability_count()
+    cap_note = f" · {cap_count} capabilities indexed in the catalog" if cap_count else ""
+    lines = [
+        "hermes-swarm — command and capability Master Table",
+        "  Start with `/swarm <goal>` · preview with `/swarm dry-run <goal>` · tailor with `/swarm suggest` · detail with `/swarm help <topic>`"
+        + cap_note,
+        "| intent | commands |",
+        "|---|---|",
+    ]
+    for intent in HELP_INTENTS:
+        cmds = " · ".join(f"`{cmd}`" for cmd, _desc in intent["commands"])
+        lines.append(f"| {intent['title']} | {cmds} |")
+    lines.append(
+        "| Cockpit | `Ctrl+K` command palette (navigation + recipes) · `?` Capability & Recipe Explorer |"
+    )
+    lines.append(
+        "Recipes: "
+        + " · ".join(f"`{recipe}`" for intent in HELP_INTENTS for _label, recipe in intent["recipes"][:1])
+    )
+    lines.append("Topics: " + " · ".join(_HELP_TOPIC_ORDER))
+    return "\n".join(lines)
+
+
+def _suggest_lines(ctx: Any, session: str) -> tuple[str, list[tuple[str, str]]]:
+    """``(folder_label, [(command, reason), ...])`` — five tailors for this chat and folder."""
+    cwd = _command_cwd(ctx)
+    label = str(cwd.name or cwd) or "this folder"
+    cfg = _cascade_config(ctx)
+    mode = _interaction_mode_effective(ctx, session=session, cascade_config=cfg)
+    candidates: list[tuple[str, str]] = []
+    running = _open_scope_for_session(session) if session else ""
+    if running and session:
+        try:
+            awaiting = _board_needs_you(session, running)
+        except Exception:
+            awaiting = {}
+        items = _needs_you_items(awaiting if isinstance(awaiting, Mapping) else {}, scope_id=running)
+        for item in items[:2]:
+            if item.get("kind") == "decision":
+                candidates.append(
+                    (f"/swarm reply #{item['ref']} <your answer>", "settle the open decision so that lane resumes")
+                )
+            else:
+                candidates.append((f"/swarm approve #{item['ref']}", "approve the pending action and unblock the team"))
+        candidates.append(("/swarm status --verbose", "see every lane, check and blocker right now"))
+        candidates.append(("/swarm why", "why the swarm chose this mode, cast and last calls"))
+        if mode == "room":
+            candidates.append(("/swarm say @coordinator <message>", "room mode: steer the team directly"))
+        candidates.append(("/swarm dry-run <next goal>", "preview the cast and spend before starting another"))
+    else:
+        try:
+            names = {p.name.lower() for p in cwd.iterdir()}
+        except Exception:
+            names = set()
+        has_swarm_dir = (cwd / ".swarm").is_dir()
+        if not has_swarm_dir:
+            candidates.append(("/swarm init", "set up .swarm/ here: PINNED.md, brain, roles, rubrics, workflows"))
+        is_git = (cwd / ".git").exists()
+        has_tests = bool(
+            names & {"tests", "test", "pytest.ini", "pyproject.toml", "package.json", "tox.ini", "setup.cfg"}
+        ) or any(cwd.glob("test_*.py"))
+        has_docs = bool(names & {"docs", "readme.md", "readme.rst", "notes.md"}) or any(
+            p.suffix.lower() in (".md", ".mdx", ".rst") for p in list(cwd.glob("*.md"))[:20]
+        )
+        if is_git:
+            candidates.append(
+                (
+                    "/swarm review the uncommitted changes and fix what the checks flag",
+                    "git repo here: review, fix and verify with the test suite",
+                )
+            )
+        if has_tests:
+            candidates.append(
+                (
+                    "/swarm fix the failing tests and verify with the test command",
+                    "tests detected here: red to green with an independent verifier",
+                )
+            )
+        if has_docs:
+            candidates.append(
+                (
+                    "/swarm draft a brief from the docs in this folder and verify the facts",
+                    "docs found here: research, synthesis and a checked draft",
+                )
+            )
+        if mode == "room":
+            candidates.append(("/swarm say @coordinator <message>", "room mode: speak directly to the team"))
+        candidates.append(("/swarm dry-run <goal>", "2s zero-token preview: cast, mode, rubric, estimated spend"))
+        candidates.append(("/swarm help <topic>", "focused help: launch · steering · room · spaces · init · why"))
+    padding: tuple[tuple[str, str], ...] = (
+        ("/swarm status", "where things stand and what needs you"),
+        ("/swarm help", "the full command and capability Master Table"),
+        ("/swarm <goal>", "hand a goal to a verified team"),
+        ("/swarm suggest", "five commands tailored to this chat and folder"),
+        ("/swarm dry-run <goal>", "zero-token preview before spending"),
+    )
+    chosen: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in (*candidates, *padding):
+        cmd = str(item[0] or "").strip()
+        if not cmd or cmd in seen:
+            continue
+        seen.add(cmd)
+        chosen.append((cmd, str(item[1] or "").strip()))
+        if len(chosen) >= 5:
+            break
+    return label, chosen
+
+
+def _suggest_text(ctx: Any, session: str) -> str:
+    """`/swarm suggest` — five commands tailored to this chat and folder."""
+    try:
+        label, items = _suggest_lines(ctx, session)
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        return f"hermes-swarm: could not build suggestions ({_rs._flat(str(exc), 120)})."
+    if not items:
+        return "hermes-swarm: nothing tailored right now — try /swarm help."
+    mode = _session_interaction_mode(ctx, session)
+    lines = [f"hermes-swarm suggestions for {label} ({mode} mode)"]
+    for idx, (cmd, reason) in enumerate(items[:5], start=1):
+        lines.append(f"  {idx}. {cmd}  — {reason}")
+    lines.append("  More: /swarm help (Master Table) · /swarm help <topic>")
+    return "\n".join(lines)
+
+
+def _dry_run_text(ctx: Any, session: str, goal: str) -> str:
+    """`/swarm dry-run <goal>` — two-second, zero-token preview of what a swarm would do."""
+    started = time.monotonic()
+    goal_text = _rs._flat(goal, 140).strip()
+    if not goal_text:
+        return (
+            "Usage: /swarm dry-run <goal>\n"
+            "  Shows the cast, orchestration mode, rubric and estimated spend in ~2 seconds — nothing starts, 0 tokens spent."
+        )
+    cfg = _cascade_config(ctx)
+    mode = _interaction_mode_effective(ctx, session=session, cascade_config=cfg)
+    orch = str(cfg.get("orchestration_mode") or "auto").strip() or "auto"
+    posture = str(cfg.get("verification_posture") or "standard").strip() or "standard"
+    cast = _dry_run_cast(goal_text)
+    seats = len(cast)
+    est_tokens = seats * _DRY_RUN_TOKENS_PER_SEAT
+    low_usd = est_tokens * _DRY_RUN_LOW_USD_PER_MTOK / 1_000_000.0
+    high_usd = est_tokens * _DRY_RUN_HIGH_USD_PER_MTOK / 1_000_000.0
+    cap = 0.0
+    for key in ("max_cost_usd_default", "max_cost_usd", "max_spend_usd"):
+        try:
+            cap = float(cfg.get(key) or 0.0)
+        except Exception:
+            cap = 0.0
+        if cap > 0:
+            break
+    cap_txt = f"${cap:.2f} cap" if cap > 0 else "cap off (0 = unlimited)"
+    interaction_txt = (
+        f"interaction {mode} (direct room chat on)" if mode == "room" else f"interaction {mode} (you talk to Primary)"
+    )
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    lines = [
+        "hermes-swarm dry run — nothing started, 0 tokens spent",
+        f"  goal        {goal_text}",
+        f"  cast        {' · '.join(cast)} ({seats} seats)",
+        f"  mode        {orch} (pyramid) · {interaction_txt}",
+        f"  rubric      {posture} — {_rubric_line(posture)}",
+        f"  spend       ~${low_usd:.2f}–${high_usd:.2f} estimate ({seats} seats) · {cap_txt}",
+        f"  preview     {elapsed_ms} ms (budget {int(_DRY_RUN_BUDGET_S * 1000)} ms, zero tokens)",
+        "  next        /swarm <goal> starts it for real · /swarm suggest for other fits",
+    ]
+    return "\n".join(lines)
+
+
+def _scope_goal(scope: Mapping[str, Any]) -> str:
+    """Human goal text from a scope row (``vision_anchor`` dict or ``vision_anchor_json``)."""
+    raw: Any = scope.get("vision_anchor")
+    if raw is None:
+        raw = scope.get("vision_anchor_json") or scope.get("goal") or ""
+    if isinstance(raw, str) and raw.strip().startswith("{"):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            pass
+    if isinstance(raw, Mapping):
+        for key in ("goal", "summary", "vision", "title"):
+            text = str(raw.get(key) or "").strip()
+            if text:
+                return _rs._flat(text, 110)
+    return _rs._flat(raw if isinstance(raw, str) else "", 110)
+
+
+def _scope_loop_interaction_mode(scope: Any) -> str:
+    """Per-run interaction mode persisted on the scope ``loop_spec`` (Wave 28.6A), or ``\"\"``."""
+    if not isinstance(scope, Mapping):
+        return ""
+    for raw in (scope.get("loop_spec"), scope.get("loop_spec_json")):
+        parsed: Any = raw
+        if isinstance(raw, str) and raw.strip().startswith("{"):
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+        if isinstance(parsed, Mapping):
+            mode = str(parsed.get("interaction_mode") or "").strip().lower()
+            if mode in ("pyramid", "room"):
+                return mode
+    return ""
+
+
+def _session_interaction_mode(ctx: Any, session: str, *, run_mode: str = "") -> str:
+    """Effective mode for a chat: run flag/override > running scope loop_spec > cascade/config."""
+    if run_mode in ("room", "pyramid"):
+        return run_mode
+    if session and session in _RUN_INTERACTION_OVERRIDE:
+        return _RUN_INTERACTION_OVERRIDE[session]
+    if session:
+        try:
+            conn, must_close, _scope_id, _err, scope = _cli_conn(session)
+        except Exception:
+            conn, must_close, scope = None, False, {}
+        if conn is not None:
+            try:
+                mode = _scope_loop_interaction_mode(scope)
+            finally:
+                _rs._close_conn(conn, force_close=must_close)
+            if mode:
+                return mode
+    return _interaction_mode_effective(ctx, session=session)
+
+
+def _why_text(ctx: Any, session: str, ref: str = "") -> str:
+    """`/swarm why` — why the swarm is in this mode, with this cast and these last calls."""
+    conn, must_close, scope_id, _err, scope = _cli_conn(session, ref)
+    if conn is None:
+        return (
+            "hermes-swarm: no swarm is running in this chat, so there is nothing to explain.\n"
+            "  /swarm <goal> starts one · /swarm dry-run <goal> previews what it would do · /swarm help why"
+        )
+    try:
+        cfg = _cascade_config(ctx)
+        goal = _scope_goal(scope)
+        interaction = _session_interaction_mode(ctx, session)
+        orch = str(cfg.get("orchestration_mode") or "auto").strip() or "auto"
+        posture = str(cfg.get("verification_posture") or "standard").strip() or "standard"
+        mode_note = (
+            "direct room chat on" if interaction == "room" else "you talk to Primary; the team runs underneath"
+        )
+        lines = [
+            "hermes-swarm why — what this swarm is doing and why",
+            f"  goal        {goal or '(no goal recorded)'}",
+            f"  mode        {orch} · interaction {interaction} ({mode_note})",
+            f"  rubric      {posture} — {_rubric_line(posture)}",
+        ]
+        cast: list[str] = []
+        bus_mod = _rs._bus_mod()
+        roster_fn = getattr(bus_mod, "roster_list", None) if bus_mod is not None else None
+        if callable(roster_fn):
+            try:
+                for member in roster_fn(conn, scope_id) or []:
+                    if not isinstance(member, Mapping):
+                        continue
+                    name = str(member.get("role_name") or member.get("role_profile") or "").strip()
+                    if name and f"@{name}" not in cast:
+                        cast.append(f"@{name}")
+            except Exception:
+                cast = []
+        lines.append(f"  cast        {' · '.join(cast[:8]) if cast else ' · '.join(_DRY_RUN_DEFAULT_CAST)}")
+        rows: list[Any] = []
+        try:
+            rows = conn.execute(
+                "SELECT kind, sender_name, body FROM messages WHERE scope_id=? "
+                "AND kind IN ('steer','need_decision','verdict','verdict_fail','decision') "
+                "ORDER BY id DESC LIMIT 4",
+                (scope_id,),
+            ).fetchall()
+        except Exception:
+            rows = []
+        if rows:
+            lines.append("  last calls")
+            for row in rows:
+                kind = str(row[0] or "info")
+                who = str(row[1] or "").strip()
+                body = _rs._flat(row[2] or "", 96)
+                lines.append(f"    · [{kind}] {('@' + who + ': ') if who else ''}{body}")
+        else:
+            lines.append("  last calls  none yet — the team is still planning")
+        try:
+            awaiting = _board_needs_you(session, scope_id) if session else {}
+        except Exception:
+            awaiting = {}
+        items = _needs_you_items(awaiting if isinstance(awaiting, Mapping) else {}, scope_id=scope_id)
+        if items:
+            lines.append(f"  needs you   {len(items)} item(s) — /swarm status shows them")
+        lines.append("  next        /swarm status · /swarm suggest · /swarm help why")
+        return "\n".join(lines)
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        return f"hermes-swarm: could not explain this swarm ({_rs._flat(str(exc), 120)})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
+def _say_text(ctx: Any, session: str, target: str, message: str) -> str:
+    """`/swarm say @<agent|all> <msg>` — Room mode only; pyramid keeps you with Primary."""
+    mode = _session_interaction_mode(ctx, session)
+    who = target.strip()
+    bare = who.lower().lstrip("@")
+    if mode != "room":
+        return (
+            "hermes-swarm: direct room chat is off in pyramid mode — you talk to Primary and the team runs underneath.\n"
+            "  turn it on: add `interaction_mode: room` to .swarm/project.yaml, or run /swarm --room <goal>\n"
+            f"  asked for @{bare} · /swarm help room"
+        )
+    if not message:
+        return "Usage: /swarm say @<agent|all> <message>   (room mode)"
+    dispatch_tool = getattr(ctx, "dispatch_tool", None)
+    if not callable(dispatch_tool):
+        return "hermes-swarm: this host cannot post into the room from here."
+    to_arg = "all" if bare in ("all", "here") else who
+    try:
+        out = dispatch_tool("hive_post", {"to": to_arg, "message": message, "kind": "steer"}, session_id=session)
+        data = json.loads(out) if isinstance(out, str) else out
+    except Exception as exc:  # noqa: BLE001
+        return f"hermes-swarm: could not post into the room ({_rs._flat(str(exc), 120)})."
+    if not isinstance(data, Mapping) or not data.get("ok"):
+        detail = _rs._flat((data.get("error") if isinstance(data, Mapping) else "") or "refused", 140)
+        return f"hermes-swarm: room post refused — {detail}."
+    return (
+        f"hermes-swarm: said to @{bare} in the room.\n"
+        "  /swarm status shows the reply; /swarm help room explains the mode."
+    )
+
+
+def _qol_dispatch(ctx: Any, session: str, raw: str) -> str | None:
+    """Dispatch the Wave 28.6B QoL verbs; ``None`` when *raw* is not one of them."""
+    words = (raw or "").split()
+    if not words:
+        return None
+    head = words[0].lower()
+    if head in ("help", "?"):
+        return _help_text(" ".join(words[1:]).strip())
+    if head == "suggest":
+        return _suggest_text(ctx, session)
+    if head in ("dry-run", "dryrun"):
+        return _dry_run_text(ctx, session, " ".join(words[1:]).strip())
+    if head == "why":
+        rest = " ".join(words[1:]).strip()
+        if not rest or rest.startswith("#") or _SWARM_ID_ARG_RE.match(rest.split()[0]) or rest.isdigit():
+            return _why_text(ctx, session, rest.lstrip("#") if rest.startswith("#") else rest)
+        return None
+    if head == "say":
+        target = words[1] if len(words) > 1 else ""
+        if target.lower() in ("all", "here") or target.startswith("@"):
+            return _say_text(ctx, session, target, " ".join(words[2:]).strip())
+        return None
+    return None
+
+
 def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
     """`/swarm-status` — the long spelling of `/swarm status` (also accepts a swarm id)."""
     alias = "swarm-status" if legacy else ""
 
-    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
-        ref = (raw_args or "").strip()
+    def _dispatch(session: str, ref: str) -> str:
         low = ref.lower()
         if low in {"help", "?"}:
-            return _swarm_usage(alias)
-        session = (session_id or "").strip() or _rs._session_env_session()
+            return _help_text("")
+        qol = _qol_dispatch(ctx, session, ref)
+        if qol is not None:
+            return qol
         direct = _spaces_direct_rest(ref)
         if direct is not None:
             dv, drest = direct
@@ -2695,6 +3706,16 @@ def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
             return _swarm_usage(alias)
         return _status_text(ctx, session, ref=ref, show_ref=True)
 
+    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
+        ref = (raw_args or "").strip()
+        session = (session_id or "").strip() or _rs._session_env_session()
+        repair = _repair_command_head(ref)
+        if repair is not None:
+            fixed, orig_head, fixed_head = repair
+            return f"hermes-swarm: auto-corrected `{orig_head}` to `{fixed_head}`\n{_dispatch(session, fixed)}"
+        return _dispatch(session, ref)
+
+    handler.busy_policy = QOL_BUSY_POLICY  # type: ignore[attr-defined]
     return handler
 
 
@@ -2702,12 +3723,13 @@ def _make_swarm_launch_handler(ctx: Any):
     """`/swarm <goal|status|pause|resume|stop|help>` — one verb per intention."""
     _ensure_v28_services(ctx)
 
-    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
-        raw = (raw_args or "").strip()
+    def _dispatch(session: str, session_key: str, raw: str, *, run_mode: str = "") -> str:
         low = raw.lower()
-        session = (session_id or "").strip() or _rs._session_env_session()
         if not raw or low in {"help", "?"}:
-            return _swarm_usage()
+            return _help_text("") if low in {"help", "?"} else _swarm_usage()
+        qol = _qol_dispatch(ctx, session, raw)
+        if qol is not None:
+            return qol
         direct = _spaces_direct_rest(raw)
         if direct is not None:
             dv, drest = direct
@@ -2731,7 +3753,7 @@ def _make_swarm_launch_handler(ctx: Any):
             return _run_ux_verb(ctx, ux[0], session, ux[1])
         verb, verbose = _split_verb(raw)
         if verb == "help":
-            return _swarm_usage()
+            return _help_text("")
         if verb:
             return _run_verb(ctx, verb, session, verbose=verbose, via=low)
 
@@ -2741,8 +3763,29 @@ def _make_swarm_launch_handler(ctx: Any):
             _rs._clear_swarm_discovery(session)
             if not was_armed:
                 _rs._role_hint_put(session, _rs._SWARM_ARMED_HINT)
-        return _launch_swarm(ctx, raw, inject_key=session_key or session, owner_id=session)
+        if run_mode in ("room", "pyramid") and session:
+            _RUN_INTERACTION_OVERRIDE[session] = run_mode
+        return _launch_swarm(ctx, raw, inject_key=session_key or session, owner_id=session, run_mode=run_mode)
 
+    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
+        raw = (raw_args or "").strip()
+        session = (session_id or "").strip() or _rs._session_env_session()
+        run_mode, raw = _strip_interaction_flags(raw)
+        if not raw and run_mode:
+            return (
+                f"hermes-swarm: interaction mode {run_mode} for the next /swarm run.\n"
+                "  add a goal: /swarm " + ("--room" if run_mode == "room" else "--pyramid") + " <goal>"
+            )
+        repair = _repair_command_head(raw)
+        if repair is not None:
+            fixed, orig_head, fixed_head = repair
+            return (
+                f"hermes-swarm: auto-corrected `{orig_head}` to `{fixed_head}`\n"
+                + _dispatch(session, session_key, fixed, run_mode=run_mode)
+            )
+        return _dispatch(session, session_key, raw, run_mode=run_mode)
+
+    handler.busy_policy = QOL_BUSY_POLICY  # type: ignore[attr-defined]
     return handler
 
 
