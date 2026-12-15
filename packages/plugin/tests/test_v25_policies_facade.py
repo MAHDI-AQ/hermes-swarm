@@ -124,6 +124,8 @@ def test_config_choices_and_defaults_parity():
         "activation_mode",
         "claims_enforce",
         "profile",
+        "interaction_mode",
+        "proactive_suggestions",
     }
     # Every configurable key has a default, and every default is a legal choice.
     for key, choices in policies.CONFIG_CHOICES.items():

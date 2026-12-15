@@ -623,7 +623,7 @@ def test_v12_starhop_root_fixes_toolsets_effort_teardown_drain_and_envelope_repa
     assert "/swarm stop" in init._SWARM_USAGE and "/swarm pause" in init._SWARM_USAGE
     assert "/swarm resume" in init._SWARM_USAGE
     assert "/swarm suspend | resume" not in init._SWARM_USAGE, "help advertises one verb per intention"
-    assert "/swarm-status" in (ctx.commands["swarm-status"]["fn"]("help"))
+    assert "/swarm status" in (ctx.commands["swarm-status"]["fn"]("help"))
 
 
 # ── 3. Calm Envelopes, Projections, API & Anti-Leak Hygiene ──────────────────

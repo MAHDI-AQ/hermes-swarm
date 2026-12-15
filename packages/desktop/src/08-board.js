@@ -7,6 +7,190 @@ const KIND_FILTERS = [
   { id: 'verdict', key: 'feed.filterVerdicts' }
 ]
 
+// ── Wave 28.6B: Pyramid (default) vs Room (opt-in) interaction mode ──────────
+// Pyramid keeps the human with Primary and tucks every direct say bar away; Room exposes the
+// live multi-agent composer on the Board. The mode is read from the board payload defensively:
+// any missing field means pyramid, so an older gateway or a plain chat never grows a room bar.
+
+export function resolveInteractionMode(data) {
+  const d = data && typeof data === 'object' ? data : {}
+  const candidates = [
+    d.interaction_mode,
+    d.swarm && d.swarm.interaction_mode,
+    d.root_swarm && d.root_swarm.interaction_mode,
+    d.active_scope && d.active_scope.loop_spec && d.active_scope.loop_spec.interaction_mode,
+    d.active_scope && d.active_scope.interaction_mode,
+    d.loop_spec && d.loop_spec.interaction_mode,
+    d.config && d.config.interaction_mode,
+    d.settings && d.settings.interaction_mode,
+    d.meta && d.meta.interaction_mode,
+    d.ui_prefs && d.ui_prefs.interaction_mode
+  ]
+  for (const raw of candidates) {
+    const value = String(raw || '').trim().toLowerCase()
+    if (value === 'room' || value === 'pyramid') return value
+  }
+  return 'pyramid'
+}
+
+const BOARD_ROOM_TEXT = {
+  en: {
+    mode: 'Room mode',
+    roomOn: 'Room mode is ON',
+    roomOff: 'Room mode is OFF',
+    hint: 'Direct chat is on — talk to a specialist or the whole room.',
+    targetAll: '@all',
+    placeholder: 'Say something to @all or pick a specialist…',
+    placeholderTo: name => `Say something to @${name}…`,
+    send: 'Send to room',
+    sending: 'Sending…',
+    sent: 'Sent to the room',
+    failed: 'Could not post to the room',
+    needViewer: 'Open this chat as its owner to speak in the room',
+    pyramidNote: 'Direct chat is off in Pyramid mode — you talk to Primary.'
+  },
+  ar: {
+    mode: 'وضع الغرفة',
+    roomOn: 'وضع الغرفة مُفعّل',
+    roomOff: 'وضع الغرفة متوقف',
+    hint: 'الدردشة المباشرة مفعّلة — تحدّث مع مختص أو الغرفة كاملة.',
+    targetAll: '@all',
+    placeholder: 'اكتب رسالة إلى @all أو اختر مختصًا…',
+    placeholderTo: name => `اكتب رسالة إلى @${name}…`,
+    send: 'أرسل إلى الغرفة',
+    sending: 'جارٍ الإرسال…',
+    sent: 'تم الإرسال إلى الغرفة',
+    failed: 'تعذّر الإرسال إلى الغرفة',
+    needViewer: 'افتح هذه الدردشة بصفتك مالكها للتحدث في الغرفة',
+    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع Primary.'
+  }
+}
+
+function boardRoomText(dir) {
+  return dir === 'rtl' ? BOARD_ROOM_TEXT.ar : BOARD_ROOM_TEXT.en
+}
+
+const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, members = [], dir = 'ltr', onMutate = null }) {
+  const copy = boardRoomText(dir)
+  const [text, setText] = useState('')
+  const [target, setTarget] = useState('all')
+  const [sending, setSending] = useState(false)
+  const [status, setStatus] = useState('')
+
+  const targets = useMemo(() => {
+    const out = [{ id: 'all', label: copy.targetAll }]
+    for (const mem of members) {
+      const name = cleanHandle(label(mem))
+      if (!name || out.some(item => item.id === name)) continue
+      out.push({ id: name, label: `@${name}` })
+    }
+    return out.slice(0, 9)
+  }, [members, copy])
+
+  const canSend = Boolean(viewer && String(text || '').trim() && !sending && ctx && typeof ctx.rest === 'function')
+
+  const send = useCallback(async () => {
+    const body = String(text || '').trim()
+    if (!body || sending || !viewer || !ctx || typeof ctx.rest !== 'function') return
+    setSending(true)
+    setStatus('')
+    try {
+      const payload = withStoredSessionBody(viewer, {
+        viewer,
+        scope_id: scopeId && scopeId !== 'all' ? scopeId : '',
+        body,
+        kind: 'info',
+        direct: true
+      })
+      if (target && target !== 'all') payload.to = target
+      const res = await ctx.rest('/say', { method: 'POST', body: payload })
+      if (res && res.ok) {
+        setText('')
+        setStatus(copy.sent)
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        const why = res && (res.error || res.message) ? String(res.error || res.message) : copy.failed
+        setStatus(why)
+      }
+    } catch {
+      setStatus(copy.failed)
+    }
+    setSending(false)
+  }, [text, sending, viewer, ctx, scopeId, target, copy, onMutate])
+
+  return jsxs('div', {
+    className: 'hsw-room-composer',
+    'data-hsw-room-composer': '1',
+    'data-hsw-room-mode': 'room',
+    dir: dir === 'rtl' ? 'rtl' : 'ltr',
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '6px',
+      padding: '8px 14px',
+      borderTop: '1px solid var(--ui-stroke-tertiary)',
+      background: 'var(--ui-bg-secondary)'
+    },
+    children: [
+      jsxs('div', {
+        className: 'hsw-room-composer-head',
+        style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+        children: [
+          jsx('span', { className: 'hsw-chip is-kind-woke', children: copy.mode }, 'mode'),
+          jsx('span', { className: 'hsw-dim', children: copy.hint }, 'hint')
+        ]
+      }, 'head'),
+      jsx('div', {
+        className: 'hsw-room-targets',
+        role: 'group',
+        'aria-label': copy.mode,
+        style: { display: 'flex', gap: '4px', flexWrap: 'wrap' },
+        children: targets.map(item =>
+          jsx('button', {
+            type: 'button',
+            className: cn('hsw-filter-pill', target === item.id && 'is-on'),
+            'aria-pressed': target === item.id,
+            onClick: () => setTarget(item.id),
+            children: item.label
+          }, item.id)
+        )
+      }, 'targets'),
+      jsxs('div', {
+        className: 'hsw-room-composer-row',
+        style: { display: 'flex', alignItems: 'center', gap: '6px' },
+        children: [
+          jsx('input', {
+            type: 'text',
+            className: 'hsw-room-input',
+            value: text,
+            placeholder: target === 'all' ? copy.placeholder : copy.placeholderTo(target),
+            'aria-label': copy.mode,
+            disabled: !viewer,
+            style: { flex: '1 1 auto', minWidth: 0 },
+            onChange: ev => setText(ev.target.value),
+            onKeyDown: ev => {
+              if (ev.key === 'Enter') {
+                ev.preventDefault()
+                send()
+              }
+            }
+          }, 'input'),
+          jsx('button', {
+            type: 'button',
+            className: 'hsw-link-btn hsw-room-send',
+            disabled: !canSend,
+            onClick: send,
+            children: sending ? copy.sending : copy.send
+          }, 'send')
+        ]
+      }, 'row'),
+      status || !viewer
+        ? jsx('div', { className: 'hsw-dim hsw-mono', role: 'status', children: status || copy.needViewer }, 'status')
+        : null
+    ]
+  })
+})
+
 function resolveSenderLabel(m, memberBySession) {
   if (m.sender_label) return String(m.sender_label)
   const mem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
@@ -162,7 +346,10 @@ const Board = memo(function Board({
   onClearHighlight,
   onLoadOlderBoard = null,
   workstreamFilter = 'all',
-  onWorkstreamFilter = null
+  onWorkstreamFilter = null,
+  dir = 'ltr',
+  interactionMode = '',
+  onMutate = null
 }) {
   const [query, setQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
@@ -187,6 +374,9 @@ const Board = memo(function Board({
   const isAllView = (data.scopes_tree || []).length > 1
   const boardHasOlder = Boolean(data.board_has_older)
   const boardLoadingOlder = Boolean(data.board_loading_older)
+  // Wave 28.6B: Room only. Pyramid (the default) renders no composer at all — direct bars stay tucked.
+  const resolvedMode = String(interactionMode || '').trim().toLowerCase() || resolveInteractionMode(data)
+  const roomMode = resolvedMode === 'room'
 
   const memberBySession = useMemo(() => {
     const map = new Map()
@@ -564,6 +754,9 @@ const Board = memo(function Board({
             },
             'filter-bar'
           )
+        : null,
+      roomMode
+        ? jsx(RoomComposer, { t, ctx, viewer, scopeId, members, dir, onMutate }, 'room-composer')
         : null,
       jsxs(
         'div',

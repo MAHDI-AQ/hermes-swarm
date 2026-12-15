@@ -297,7 +297,7 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         ctx = FakePluginContext()
         init.register(ctx)
         usage = ctx.commands["swarm-status"]["fn"]("help")
-        assert "/swarm" in usage and "swarm-status" in usage
+        assert "/swarm status" in usage and "/swarm-status" not in usage
 
         # Scope status ref with colon resolves cleanly (does NOT queue another kickoff)
         child = bus.scope_open(

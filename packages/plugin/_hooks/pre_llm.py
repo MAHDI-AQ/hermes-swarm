@@ -43,6 +43,13 @@ def _brain_focus_module(name: str) -> Any:
     return None
 
 
+def _feature_catalog_module() -> Any:
+    """Lazy, fail-safe loader for the Wave 28.6 ``_policies.feature_catalog``."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, "_policies.feature_catalog")
+    return None
+
+
 def _focus_project_root_hint(kwargs: Mapping[str, Any]) -> str:
     """Best-effort project root for Turn-1 shift-start orientation (read-only)."""
     for key in ("project_root", "cwd", "workdir", "workspace_root", "session_cwd"):
@@ -431,14 +438,24 @@ def _on_pre_llm_call(
     try:
         rearmed = _rearm_take(session_id)
         role_hint = _rs._role_hint_take(session_id)
+        # Snapshot whether this session was already armed by the user/command layer before this
+        # hook auto-arms an open owned scope; interaction-mode/concierge context is only for an
+        # actually active swarm session, not a bare open scope row.
+        was_armed_before_hook = bool(
+            _rs._is_opted_in_ram(session_id) or _rs._is_user_armed(session_id)
+        )
         is_subagent = str(platform or "").strip().lower() == "subagent"
         user_msg = kwargs.get("user_message")
         has_notice = _parse_swarm_notice(user_msg) is not None
+        has_sender_notice = (
+            "user_message" in kwargs and not has_notice and _parse_swarm_notice_details(user_msg) is not None
+        )
         if is_subagent or "user_message" in kwargs:
             _rs._record_live_llm_session(session_id)
 
         project_root_hint = _focus_project_root_hint(kwargs)
         shift_packet = ""
+        is_slash_swarm_cmd = False
         try:
             shift_mod = _brain_focus_module("shift_ritual")
             # `/swarm ...` turns are answered by the command layer: returning a
@@ -830,6 +847,84 @@ def _on_pre_llm_call(
                             _rs._DYN_REMINDER_SENT[session_id] = "closed"
                         dyn_reminder = _rs._DYNAMIC_POST_CLOSE_REMINDER
 
+            interaction_line = ""
+            concierge_line = ""
+            try:
+                member_ctx = None
+                if scope_id:
+                    try:
+                        member_ctx = _rs._roster_row(conn, scope_id, session_id)
+                    except Exception:
+                        member_ctx = None
+                teammate = bool(is_subagent or member_ctx is not None)
+                session_armed = bool(was_armed_before_hook)
+                if (
+                    scope_id
+                    and scope
+                    and not pulse_line
+                    and not is_slash_swarm_cmd
+                    and not steer_line
+                    and not has_notice
+                    and not has_sender_notice
+                    and (session_armed or teammate)
+                    and str(scope.get("state") or "open") == "open"
+                    and not scope.get("closed_ts")
+                ):
+                    try:
+                        lp_ctx = json.loads(str(scope.get("loop_spec_json") or "{}"))
+                    except Exception:
+                        lp_ctx = {}
+                    if not isinstance(lp_ctx, dict):
+                        lp_ctx = {}
+                    proj_ctx = str(
+                        lp_ctx.get("project_root") or lp_ctx.get("cwd") or project_root_hint or ""
+                    ).strip()
+                    run_ov_ctx: dict[str, Any] = {}
+                    for _k in ("interaction_mode", "proactive_suggestions"):
+                        if lp_ctx.get(_k) is not None:
+                            run_ov_ctx[_k] = lp_ctx.get(_k)
+                    if kwargs.get("interaction_mode") is not None:
+                        run_ov_ctx["interaction_mode"] = kwargs.get("interaction_mode")
+                    if kwargs.get("proactive_suggestions") is not None:
+                        run_ov_ctx["proactive_suggestions"] = kwargs.get("proactive_suggestions")
+                    resolve_iv_fn = getattr(_policies, "resolve_interaction_mode", None)
+                    mode_eff = (
+                        str(resolve_iv_fn(project_root=proj_ctx, run_override=run_ov_ctx) or "pyramid")
+                        if callable(resolve_iv_fn)
+                        else "pyramid"
+                    )
+                    directive_fn = getattr(_policies, "interaction_mode_directive", None)
+                    if callable(directive_fn):
+                        interaction_line = str(directive_fn(mode_eff, teammate=teammate) or "")
+                    if not teammate:
+                        resolve_ps_fn = getattr(_policies, "resolve_proactive_suggestions", None)
+                        ps_mode = (
+                            str(resolve_ps_fn(project_root=proj_ctx, run_override=run_ov_ctx) or "smart")
+                            if callable(resolve_ps_fn)
+                            else "smart"
+                        )
+                        ps_dir_fn = getattr(_policies, "proactive_suggestions_directive", None)
+                        if callable(ps_dir_fn):
+                            concierge_line = str(ps_dir_fn(ps_mode) or "")
+                        if ps_mode != "off" and "user_message" in kwargs:
+                            fc_mod = _feature_catalog_module()
+                            pitch_fn = getattr(fc_mod, "primary_pitch", None) if fc_mod is not None else None
+                            if callable(pitch_fn):
+                                pitch = pitch_fn(_extract_message_text(user_msg, 800), mode=ps_mode, limit=3)
+                                if isinstance(pitch, dict) and pitch.get("should_pitch"):
+                                    labels: list[str] = []
+                                    for idx_opt, opt in enumerate((pitch.get("options") or [])[:3], 1):
+                                        if isinstance(opt, Mapping):
+                                            labels.append(
+                                                f"{idx_opt}) {opt.get('title')} ({opt.get('invocation')})"
+                                            )
+                                    if labels:
+                                        concierge_line = (
+                                            f"{concierge_line}\nConcierge options: " + "; ".join(labels)
+                                        )
+            except Exception as exc:
+                logger.debug("interaction/concierge context skipped: %s", exc)
+
             ctx_parts = [
                 p
                 for p in (
@@ -838,6 +933,8 @@ def _on_pre_llm_call(
                     shift_packet,
                     pulse_line,
                     dyn_reminder,
+                    interaction_line,
+                    concierge_line,
                     steer_line[: _rs.REARM_MAX_CHARS] if steer_line else "",
                 )
                 if p

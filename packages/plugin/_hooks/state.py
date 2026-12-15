@@ -143,6 +143,10 @@ _MASCOT_MOTIONS = frozenset(_POLICY_CHOICES.get("mascot_motion", ("smooth", "min
 _MEMBERS_DENSITIES = frozenset(_POLICY_CHOICES.get("default_members_density", ("auto", "cards", "matrix"))) | {"auto", "cards", "matrix", "compact", "expanded"}
 _ISOLATION_MODES = frozenset(_POLICY_CHOICES.get("isolation_mode", ("auto", "worktree", "shared_claims"))) | {"auto", "worktree", "shared_claims"}
 _TIER3_OVERNIGHT_POLICIES = frozenset(_POLICY_CHOICES.get("tier3_overnight_policy", ("queue", "block"))) | {"queue", "block"}
+_INTERACTION_MODES = frozenset(_POLICY_CHOICES.get("interaction_mode", ("pyramid", "room"))) | {"pyramid", "room"}
+_PROACTIVE_SUGGESTION_MODES = frozenset(
+    _POLICY_CHOICES.get("proactive_suggestions", ("smart", "frequent", "off"))
+) | {"smart", "frequent", "off"}
 _PROFILE_CHOICES = frozenset(
     _POLICY_CHOICES.get("profile", ("P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"))
 ) | {"P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"}
@@ -171,6 +175,8 @@ _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "notify_on_complete": bool(_POLICY_DEFAULTS.get("notify_on_complete", True)),
     "isolation_mode": str(_POLICY_DEFAULTS.get("isolation_mode", "auto")),
     "tier3_overnight_policy": str(_POLICY_DEFAULTS.get("tier3_overnight_policy", "queue")),
+    "interaction_mode": str(_POLICY_DEFAULTS.get("interaction_mode", "pyramid")),
+    "proactive_suggestions": str(_POLICY_DEFAULTS.get("proactive_suggestions", "smart")),
     "oracle_anti_tamper": bool(_POLICY_DEFAULTS.get("oracle_anti_tamper", True)),
     "playbooks_opt_in": bool(_POLICY_DEFAULTS.get("playbooks_opt_in", False)),
     "enable_flamegraph_spans": bool(_POLICY_DEFAULTS.get("enable_flamegraph_spans", True)),

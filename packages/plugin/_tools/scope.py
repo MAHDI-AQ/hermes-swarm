@@ -9,6 +9,103 @@ from ._ref import tools_ref as _t
 
 _SPACES_RESOLVER: Any = None
 _SPACES_RESOLVER_PROBED = False
+_FEATURE_CATALOG: Any = None
+_FEATURE_CATALOG_PROBED = False
+
+
+def _feature_catalog_module() -> Any:
+    """Lazy ``_policies.feature_catalog`` (Wave 28.6) in package or flat load mode."""
+    global _FEATURE_CATALOG, _FEATURE_CATALOG_PROBED
+    if _FEATURE_CATALOG_PROBED:
+        return _FEATURE_CATALOG
+    _FEATURE_CATALOG_PROBED = True
+    try:
+        _FEATURE_CATALOG = importlib.import_module(
+            "._policies.feature_catalog",
+            package=(__package__ or "").rpartition(".")[0],
+        )
+        return _FEATURE_CATALOG
+    except Exception:
+        pass
+    try:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        _FEATURE_CATALOG = importlib.import_module("_policies.feature_catalog")
+    except Exception:
+        _FEATURE_CATALOG = None
+    return _FEATURE_CATALOG
+
+
+def _scope_interaction_settings(
+    scope: Any = None,
+    *,
+    args: Any = None,
+    project_root: str = "",
+) -> dict[str, Any]:
+    """Resolve interaction mode + concierge policy for a scope and optionally explicit args."""
+    loop_spec: dict[str, Any] = {}
+    if isinstance(scope, dict):
+        raw_lp = scope.get("loop_spec_json")
+        if isinstance(raw_lp, str) and raw_lp.strip():
+            try:
+                parsed = json.loads(raw_lp)
+                if isinstance(parsed, dict):
+                    loop_spec = parsed
+            except Exception:
+                loop_spec = {}
+        elif isinstance(raw_lp, dict):
+            loop_spec = raw_lp
+    root = str(project_root or "").strip()
+    if not root:
+        root = str(loop_spec.get("project_root") or loop_spec.get("cwd") or "").strip()
+    settings_fn = getattr(_t._policies, "resolve_interaction_settings", None)
+    if callable(settings_fn):
+        try:
+            settings = settings_fn(root or None, run_override=args, scope_loop_spec=loop_spec)
+            if isinstance(settings, dict):
+                return settings
+        except Exception:
+            pass
+    mode_fn = getattr(_t._policies, "normalize_interaction_mode", None)
+    mode = str(mode_fn("pyramid") if callable(mode_fn) else "pyramid")
+    return {
+        "interaction_mode": mode,
+        "proactive_suggestions": "smart",
+        "interaction_mode_contract": {},
+        "proactive_suggestions_contract": {},
+    }
+
+
+def _scope_action_capabilities(args: dict[str, Any], *, session_id: str = "", **kwargs: Any) -> str:
+    """``hive_scope(action='capabilities', intent=..., query=...)`` — sub-5ms catalog lookup."""
+    mod = _feature_catalog_module()
+    if mod is None:
+        return _t._fail("feature catalog unavailable in this build", error_code="catalog_unavailable")
+    intent = _t._text(args.get("intent"), "intent", limit=80).strip()
+    query = _t._text(args.get("query"), "query", limit=400).strip()
+    kind = _t._text(args.get("kind"), "kind", limit=32).strip().lower()
+    limit = _t._int(args.get("limit"), 0, low=0)
+    result = mod.lookup(intent=intent, query=query, kind=kind, limit=limit)
+    if not isinstance(result, dict):
+        return _t._fail("feature catalog lookup failed", error_code="catalog_error")
+    project_root = str(
+        args.get("project_root") or kwargs.get("project_root") or kwargs.get("cwd") or ""
+    ).strip()
+    settings = _scope_interaction_settings(None, args=args, project_root=project_root)
+    payload = {k: v for k, v in result.items() if k != "ok"}
+    if intent and not result.get("intent"):
+        payload["hint"] = "Unknown intent; choose one of the six intents returned in `intents`."
+    payload.update(
+        {
+            "session_id_present": bool(str(session_id or "").strip()),
+            "interaction_mode": settings.get("interaction_mode", "pyramid"),
+            "interaction_mode_contract": settings.get("interaction_mode_contract") or {},
+            "proactive_suggestions": settings.get("proactive_suggestions", "smart"),
+            "proactive_suggestions_contract": settings.get("proactive_suggestions_contract") or {},
+        }
+    )
+    return _t._ok(action="capabilities", **payload)
 
 
 def _looks_like_git_project(cwd: str) -> bool:
@@ -236,6 +333,18 @@ def _open_scope_impl(
         vision_anchor["goal"], vision_anchor["constraints"], vision_anchor["acceptance"], explicit_domain, ctx
     )
     loop_spec: dict[str, Any] = {"tier": tier, "domain_profile": eff_domain}
+    # Wave 28.6: per-run interaction flags (`--room` / `--pyramid`, proactive_suggestions)
+    # persist on the scope loop_spec and win over the .swarm cascade for this run.
+    _iv_overrides = getattr(_t._policies, "interaction_overrides", None)
+    if callable(_iv_overrides):
+        try:
+            _iv_map = _iv_overrides(args)
+        except Exception:
+            _iv_map = {}
+        if isinstance(_iv_map, dict):
+            for _iv_key in ("interaction_mode", "proactive_suggestions"):
+                if _iv_map.get(_iv_key):
+                    loop_spec[_iv_key] = _iv_map[_iv_key]
     requested_workflow = _t._text(args.get("workflow"), "workflow", limit=64).strip().lower()
     if requested_workflow:
         # TOPO-10: the workflow is the scope's declared DAG shape, so it is recorded on the
@@ -1321,6 +1430,7 @@ def _scope_action_launch(
         _t._driver.signal_board_event()
     va = _t._driver._json_loads((scope or {}).get("vision_anchor_json"), {})
     lp = _t._driver._json_loads((scope or {}).get("loop_spec_json"), {})
+    iv_launch = _scope_interaction_settings(scope, args=args)
     return _t._ok(
         action="launch",
         scope_id=scope_id,
@@ -1331,6 +1441,10 @@ def _scope_action_launch(
         requested_profile=choice.get("requested"),
         estimate=choice.get("estimate"),
         preflight=preflight,
+        interaction_mode=iv_launch.get("interaction_mode", "pyramid"),
+        proactive_suggestions=iv_launch.get("proactive_suggestions", "smart"),
+        interaction_mode_contract=iv_launch.get("interaction_mode_contract") or {},
+        proactive_suggestions_contract=iv_launch.get("proactive_suggestions_contract") or {},
         team={
             "profile": (team or {}).get("profile"),
             "topology": (team or {}).get("topology"),
@@ -1582,6 +1696,9 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
     action = _t._text(args_u.get("action"), "action").strip().lower()
     if action == "list":
         action = "status"
+    if action == "capabilities":
+        # Wave 28.6: static catalog lookup, intentionally DB-free and sub-5ms.
+        return _scope_action_capabilities(args_u, session_id=session_id, **kwargs)
     if action in ("history", "inspect_archive"):
         # Owner-only, session-independent: a fresh Primary in a later session has no open scope, so
         # these actions resolve the catalog directly instead of going through scope resolution.
@@ -1845,12 +1962,17 @@ def _hive_scope_body(
             if is_child_open
             else "Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...)."
         )
+        iv_open = _scope_interaction_settings(scope, args=args)
         return _t._ok(
             scope_id=scope.get("scope_id"),
             state=scope.get("state") or "open",
             domain=scope.get("domain_profile") or lp.get("domain_profile") or "auto",
             **( {"domain_pack": scope["domain_pack"]} if scope.get("domain_pack") else {}),
             goal=goal_str,
+            interaction_mode=iv_open.get("interaction_mode", "pyramid"),
+            proactive_suggestions=iv_open.get("proactive_suggestions", "smart"),
+            interaction_mode_contract=iv_open.get("interaction_mode_contract") or {},
+            proactive_suggestions_contract=iv_open.get("proactive_suggestions_contract") or {},
             **( {"parent_scope_id": scope["parent_scope_id"]} if scope.get("parent_scope_id") else {}),
             **( {"reused_existing": True} if scope.get("reused_existing") else {"orchestration_guidance": _DYNAMIC_ORCHESTRATION_GUIDANCE}),
             **( {"repo_mode": repo_mode} if repo_mode else {}),
@@ -2430,6 +2552,8 @@ def _hive_scope_body(
             "depth": int(scope.get("depth") or 0),
             "state": scope.get("state") or "open",
             "suspended": bool(isinstance(lp_raw, dict) and lp_raw.get("suspended")),
+            "interaction_mode": _scope_interaction_settings(scope, args=args).get("interaction_mode", "pyramid"),
+            "proactive_suggestions": _scope_interaction_settings(scope, args=args).get("proactive_suggestions", "smart"),
             "head_seq": _t._driver._root_board_head(conn, root_id, scope_id, raw_head),
             "goal_preview": _t._driver._clip(goal_str, 320),
             **({"vision_anchor": va_raw} if _t._parse_bool(args.get("include_vision"), False) else {}),
@@ -2548,5 +2672,5 @@ def _hive_scope_body(
 
     return _t._fail(
         "action must be one of: open, launch, resize, status, suspend, resume, retire, cancel, close, reopen, "
-        "integrate, fork, ack_root_changes, history, inspect_archive"
+        "integrate, fork, ack_root_changes, history, inspect_archive, capabilities"
     )

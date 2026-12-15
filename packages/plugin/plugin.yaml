@@ -76,6 +76,18 @@ config_schema:
     description: "How swarm mode arms for a session (dynamic matches explicit launch requests, explicit requires tool/command, slash_only requires /swarm, off disables swarm activation)."
     choices: [dynamic, explicit, slash_only, "off"]
     default: dynamic
+  interaction_mode:
+    type: string
+    label: "Human Interaction Mode"
+    description: "Who the human interacts with while a swarm runs: pyramid (default) keeps interaction strictly User <-> Primary <-> @coordinator (subagents never message the human directly; needs_you only for genuine ambiguity or Tier-3 approvals), while room (opt-in) unlocks direct human/agent and group-room interaction like /swarm say @agent."
+    choices: [pyramid, room]
+    default: pyramid
+  proactive_suggestions:
+    type: string
+    label: "Proactive Suggestions"
+    description: "How Primary's concierge pitches 2-3 concrete next-step options: smart (default) pitches only for open-ended or ambiguous requests, frequent pitches at most turns, off disables proactive pitches."
+    choices: [smart, frequent, "off"]
+    default: smart
   max_concurrent_children:
     type: integer
     label: "Max Concurrent Workers"

@@ -39,7 +39,7 @@ EXPECTED_PROP_COUNTS = {
     "hive_artifact": 18,
     "hive_task": 23,
     "hive_review": 20,
-    "hive_scope": 43,
+    "hive_scope": 44,
     "hive_spawn": 19,
 }
 
@@ -61,7 +61,7 @@ EXPECTED_ACTIONS = {
         "reopen", "suspend", "resume", "fork", "integrate", "campaign_open",
         "campaign_status", "campaign_next_epoch", "campaign_pause", "campaign_resume",
         "backlog_add", "backlog_list", "audit_verify", "approvals_list",
-        "approval_resolve", "ack_root_changes", "history", "inspect_archive",
+        "approval_resolve", "ack_root_changes", "history", "inspect_archive", "capabilities",
     },
 }
 

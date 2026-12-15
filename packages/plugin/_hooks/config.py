@@ -14,10 +14,11 @@ from typing import Any
 
 from . import logs
 from .state import (
-    _ACTIVATION_MODES, _CLAIMS_ENFORCE_MODES, _CONFIG_LOCK, _DEFAULT_TOPOLOGIES, _ISOLATION_MODES,
-    _MASCOT_MOTIONS, _MEMBERS_DENSITIES, _MODEL_TIERS, _PROFILE_CHOICES, _QA_GATE_MODES, _RUNTIME_CONFIG,
-    _RUNTIME_CONFIG_DEFAULTS, _TIER3_OVERNIGHT_POLICIES, _bus_mod, _hermes_home_dir, _loop_driver,
-    _path_utils, _policies, _rt, get_plugin_ctx, logger,
+    _ACTIVATION_MODES, _CLAIMS_ENFORCE_MODES, _CONFIG_LOCK, _DEFAULT_TOPOLOGIES, _INTERACTION_MODES,
+    _ISOLATION_MODES, _MASCOT_MOTIONS, _MEMBERS_DENSITIES, _MODEL_TIERS, _PROACTIVE_SUGGESTION_MODES,
+    _PROFILE_CHOICES, _QA_GATE_MODES, _RUNTIME_CONFIG, _RUNTIME_CONFIG_DEFAULTS,
+    _TIER3_OVERNIGHT_POLICIES, _bus_mod, _hermes_home_dir, _loop_driver, _path_utils, _policies, _rt,
+    get_plugin_ctx, logger,
 )
 
 #: One stable ``sys.modules`` key for the SDK glue, shared with the runner, board and dashboard.
@@ -453,6 +454,10 @@ def _apply_config(ctx: Any) -> None:
     eff_iso = raw_iso if raw_iso in _ISOLATION_MODES else "auto"
     raw_t3 = str(_cfg_get("tier3_overnight_policy", "queue") or "queue").strip().lower()
     eff_t3 = raw_t3 if raw_t3 in _TIER3_OVERNIGHT_POLICIES else "queue"
+    raw_iv = str(_cfg_get("interaction_mode", "pyramid") or "pyramid").strip().lower()
+    eff_iv = raw_iv if raw_iv in _INTERACTION_MODES else "pyramid"
+    raw_ps = str(_cfg_get("proactive_suggestions", "smart") or "smart").strip().lower()
+    eff_ps = raw_ps if raw_ps in _PROACTIVE_SUGGESTION_MODES else "smart"
     # ``auto`` is a real, advertised choice: keep the literal token instead of coercing it
     # to ``PAUTO``/``P5`` so the launch path and ``/swarm status`` see elastic sizing.
     eff_profile = _profile_config_token(_cfg_get("profile", "P5"))
@@ -494,6 +499,8 @@ def _apply_config(ctx: Any) -> None:
                 "notify_on_complete": eff_notify,
                 "isolation_mode": eff_iso,
                 "tier3_overnight_policy": eff_t3,
+                "interaction_mode": eff_iv,
+                "proactive_suggestions": eff_ps,
                 "oracle_anti_tamper": eff_oracle,
                 "playbooks_opt_in": eff_playbooks,
                 "enable_flamegraph_spans": eff_flame,
