@@ -395,7 +395,10 @@ def yaml_dump_text(data: Any) -> str:
     try:
         sdk = plugin_module("_host.sdk_compat")
         if callable(getattr(sdk, "yaml_safe_dump", None)) and sdk.yaml_available():
-            out = sdk.yaml_safe_dump(data)
+            try:
+                out = sdk.yaml_safe_dump(data, sort_keys=False)
+            except TypeError:
+                out = sdk.yaml_safe_dump(data)
             if out:
                 return out
     except Exception:

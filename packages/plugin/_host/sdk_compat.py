@@ -158,14 +158,17 @@ def yaml_safe_load(stream: Any) -> Any:
     return mod.safe_load(stream)
 
 
-def yaml_safe_dump(data: Any, *, default_flow_style: bool = False) -> str:
+def yaml_safe_dump(data: Any, *, default_flow_style: bool = False, sort_keys: bool | None = None) -> str:
     """``safe_dump`` through the SDK reader, always returning text."""
     mod = yaml_module()
     if mod is None:
         raise YamlUnavailable("no YAML writer available (hermes_yaml or PyYAML is required)")
+    kwargs: dict[str, Any] = {"default_flow_style": default_flow_style}
+    if sort_keys is not None:
+        kwargs["sort_keys"] = sort_keys
     try:
-        out = mod.safe_dump(data, default_flow_style=default_flow_style)
-    except TypeError:  # a writer without the keyword: plain safe_dump
+        out = mod.safe_dump(data, **kwargs)
+    except TypeError:  # a writer without the keyword(s): plain safe_dump
         out = mod.safe_dump(data)
     return "" if out is None else str(out)
 
