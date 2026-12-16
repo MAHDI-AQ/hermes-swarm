@@ -161,7 +161,7 @@ def test_v9_migration_is_additive_and_idempotent(env):
 
     upgraded = bus.connect(env.db)
     try:
-        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION == 11
+        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION == 12
         tables = {str(r[0]) for r in upgraded.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "member_snapshots" in tables
         assert set(store_schema.V9_TABLES) <= tables
