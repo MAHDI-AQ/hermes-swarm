@@ -133,17 +133,220 @@ function buildSplitDiffRows(lines) {
   return rows
 }
 
-const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
+const InlineDiffBlock = memo(function InlineDiffBlock({
+  text,
+  t,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  artifactId = 0,
+  path = '',
+  onMutate = null
+}) {
   const [viewMode, setViewMode] = useState('unified')
   const [expandAllHunks, setExpandAllHunks] = useState(false)
+  const [selected, setSelected] = useState(null)
+  const [draft, setDraft] = useState('')
+  const [comments, setComments] = useState([])
+  const [editing, setEditing] = useState(null)
+  const [editDraft, setEditDraft] = useState('')
+  const [busy, setBusy] = useState('')
+  const [note, setNote] = useState('')
+  const [failedSubmit, setFailedSubmit] = useState(false)
   const lines = useMemo(() => String(text || '').replace(/\r\n/g, '\n').split('\n'), [text])
   const splitRows = useMemo(() => (viewMode === 'split' ? buildSplitDiffRows(lines) : []), [lines, viewMode])
   const hunkWindow = useMemo(() => windowDiffHunks(text), [text])
   const previewLines = hunkWindow.windowed && !expandAllHunks ? windowedDiffLines(hunkWindow) : lines
   const lblUnified = typeof t === 'function' ? t('v20.diffUnified') : 'Unified'
   const lblSplit = typeof t === 'function' ? t('v20.diffSplit') : 'Split'
+  const lblProse = 'Prose'
+  const lblRaw = 'Raw diff'
+  const canPost = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
+
+  const lineMeta = useMemo(() => {
+    let oldNo = 0
+    let newNo = 0
+    return previewLines.map((ln, idx) => {
+      const hunk = String(ln).match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/)
+      if (hunk) {
+        oldNo = Math.max(0, parseInt(hunk[1], 10) - 1)
+        newNo = Math.max(0, parseInt(hunk[2], 10) - 1)
+        return { ln, idx, oldLine: 0, newLine: 0, line: 0, side: 'meta', kind: diffLineKind(ln) }
+      }
+      const kind = diffLineKind(ln)
+      if (kind === 'is-meta' || kind === 'is-hunk') {
+        return { ln, idx, oldLine: 0, newLine: 0, line: 0, side: 'meta', kind }
+      }
+      let oldLine = 0
+      let newLine = 0
+      let side = 'new'
+      if (kind === 'is-del') {
+        oldNo += 1
+        oldLine = oldNo
+        side = 'old'
+      } else if (kind === 'is-add') {
+        newNo += 1
+        newLine = newNo
+      } else {
+        oldNo += 1
+        newNo += 1
+        oldLine = oldNo
+        newLine = newNo
+      }
+      return { ln, idx, oldLine, newLine, line: newLine || oldLine, side, kind }
+    })
+  }, [previewLines])
+
+  const proseNewText = useMemo(
+    () =>
+      lines
+        .filter(ln => !/^(diff |index |\+\+\+|---|@@)/.test(ln))
+        .map(ln => (ln.startsWith('+') || ln.startsWith('-') || ln.startsWith(' ') ? ln.slice(1) : ln))
+        .join('\n'),
+    [lines]
+  )
+  const proseRemoved = useMemo(
+    () => lines.filter(ln => ln.startsWith('-') && !ln.startsWith('---')).map(ln => ln.slice(1)),
+    [lines]
+  )
+
+  const selectLine = meta => {
+    if (!meta || meta.side === 'meta' || !(meta.line > 0)) return
+    setSelected(meta)
+    setEditing(null)
+  }
+
+  const addComment = () => {
+    if (!selected || !draft.trim()) return
+    const body = draft.trim()
+    setComments(prev => [
+      ...prev,
+      {
+        id: `c${prev.length + 1}`,
+        path: path || '',
+        line: Number(selected.line || 0),
+        side: selected.side || 'new',
+        severity: 'nit',
+        body
+      }
+    ])
+    setDraft('')
+    setFailedSubmit(false)
+  }
+
+  const submitChanges = async () => {
+    if (!canPost || !comments.length || busy) return
+    setBusy('comments')
+    setNote('')
+    try {
+      const requestId = `rev-${artifactId || path || 'diff'}-${comments.length}-${comments
+        .map(c => `${c.line}:${c.body}`)
+        .join('|')
+        .slice(0, 120)}`
+      const payload = withStoredSessionBody(viewer, {
+        viewer,
+        scope_id: scopeId || '',
+        action: 'request_changes',
+        artifact_id: artifactId || 0,
+        path: path || '',
+        request_id: requestId,
+        comments: comments.map(c => ({
+          path: c.path || path || '',
+          line: c.line,
+          side: c.side,
+          severity: c.severity,
+          body: c.body
+        }))
+      })
+      const out = await ctx.rest('/say', { method: 'POST', body: payload })
+      if (out && out.ok) {
+        const label = out.label || `[Request Changes (${comments.length} comments)]`
+        setComments([])
+        setDraft('')
+        setSelected(null)
+        setFailedSubmit(false)
+        setNote(label)
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setFailedSubmit(true)
+        setNote((out && out.error) || `${labelFor(comments.length)} failed — retry`)
+      }
+    } catch {
+      setFailedSubmit(true)
+      setNote(`${labelFor(comments.length)} failed — retry`)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const labelFor = n => `[Request Changes (${n} comments)]`
+
+  const startQuickEdit = meta => {
+    if (!meta || meta.side === 'old' || meta.side === 'meta' || !(meta.newLine > 0)) return
+    setEditing(meta)
+    setSelected(meta)
+    setEditDraft(String(meta.ln || '').replace(/^[+\- ]/, ''))
+  }
+
+  const applyQuickEdit = async () => {
+    if (!canPost || !editing || busy) return
+    const lineNo = Number(editing.newLine || editing.line || 0)
+    if (!lineNo) return
+    setBusy('edit')
+    setNote('')
+    try {
+      const body = withStoredSessionBody(viewer, {
+        viewer,
+        scope_id: scopeId || '',
+        artifact_id: artifactId || 0,
+        path: path || '',
+        line: lineNo,
+        new_text: editDraft
+      })
+      let out = null
+      try {
+        out = await ctx.rest('/artifact/inline-edit', { method: 'POST', body })
+      } catch {
+        out = null
+      }
+      if (!out || (out.ok === false && (out.error_code === 'not_found' || out.http_status === 404))) {
+        out = await ctx.rest('/say', {
+          method: 'POST',
+          body: { ...body, action: 'inline_edit' }
+        })
+      }
+      if (out && out.ok) {
+        setNote('Quick edit landed')
+        setEditing(null)
+        setEditDraft('')
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setNote((out && out.error) || 'Quick edit failed')
+      }
+    } catch {
+      setNote('Quick edit failed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const modeBtn = (mode, key, label) =>
+    jsx(
+      'button',
+      {
+        type: 'button',
+        className: cn('hsw-diff-mode-btn', viewMode === mode && 'is-on'),
+        'aria-pressed': viewMode === mode,
+        'data-hsw-diff-mode': mode,
+        onClick: () => setViewMode(mode),
+        children: label
+      },
+      key
+    )
+
   return jsxs('div', {
     className: 'hsw-diff-wrap',
+    'data-hsw-diff-prose-toggle': '1',
     children: [
       jsxs(
         'div',
@@ -152,69 +355,99 @@ const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
           role: 'group',
           'aria-label': 'Diff view mode',
           children: [
-            jsx(
-              'button',
-              {
-                type: 'button',
-                className: cn('hsw-diff-mode-btn', viewMode === 'unified' && 'is-on'),
-                'aria-pressed': viewMode === 'unified',
-                onClick: () => setViewMode('unified'),
-                children: lblUnified
-              },
-              'u'
-            ),
-            jsx(
-              'button',
-              {
-                type: 'button',
-                className: cn('hsw-diff-mode-btn', viewMode === 'split' && 'is-on'),
-                'aria-pressed': viewMode === 'split',
-                onClick: () => setViewMode('split'),
-                children: lblSplit
-              },
-              's'
-            )
+            modeBtn('unified', 'u', lblUnified),
+            modeBtn('split', 's', lblSplit),
+            modeBtn('prose', 'p', viewMode === 'prose' ? lblRaw : lblProse)
           ]
         },
         'bar'
       ),
-      viewMode === 'split'
-        ? jsx(
+      viewMode === 'prose'
+        ? jsxs(
             'div',
             {
-              className: 'hsw-diff-split',
-              children: splitRows.map((row, idx) =>
-                row.kind === 'meta'
-                  ? jsx('div', { className: cn('hsw-diff-line hsw-diff-split-meta', row.cls), children: row.left || ' ' }, `sr-${idx}`)
-                  : jsxs(
+              className: 'hsw-prose-diff',
+              'data-hsw-prose-diff': '1',
+              children: [
+                jsx('div', { className: 'hsw-prose-diff-new', children: jsx(MdText, { text: proseNewText }) }, 'new'),
+                proseRemoved.length
+                  ? jsxs(
                       'div',
                       {
-                        className: 'hsw-diff-split-row',
+                        className: 'hsw-prose-diff-old',
+                        'data-hsw-prose-removed': String(proseRemoved.length),
                         children: [
-                          jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.leftCls), children: row.left || ' ' }, 'l'),
-                          jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.rightCls), children: row.right || ' ' }, 'r')
+                          jsx('div', { className: 'hsw-prose-diff-old-h', children: 'Removed prose' }, 'hd'),
+                          jsx(
+                            'ul',
+                            {
+                              className: 'hsw-prose-diff-old-list',
+                              children: proseRemoved.map((ln, idx) => jsx('li', { children: ln || ' ' }, `pr-${idx}`))
+                            },
+                            'list'
+                          )
                         ]
                       },
-                      `sr-${idx}`
+                      'old'
                     )
-              )
+                  : null
+              ]
             },
-            'split'
+            'prose'
           )
-        : jsx(
-            'pre',
-            {
-              className: 'hsw-diff-block',
-              'data-hsw-diff-windowed': hunkWindow.windowed && !expandAllHunks ? '1' : undefined,
-              children: jsx('code', {
-                className: 'hsw-diff-code',
-                children: previewLines.map((ln, idx) =>
-                  jsx('span', { className: cn('hsw-diff-line', diffLineKind(ln)), children: ln || ' ' }, `dl-${idx}`)
+        : viewMode === 'split'
+          ? jsx(
+              'div',
+              {
+                className: 'hsw-diff-split',
+                children: splitRows.map((row, idx) =>
+                  row.kind === 'meta'
+                    ? jsx('div', { className: cn('hsw-diff-line hsw-diff-split-meta', row.cls), children: row.left || ' ' }, `sr-${idx}`)
+                    : jsxs(
+                        'div',
+                        {
+                          className: 'hsw-diff-split-row',
+                          children: [
+                            jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.leftCls), children: row.left || ' ' }, 'l'),
+                            jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.rightCls), children: row.right || ' ' }, 'r')
+                          ]
+                        },
+                        `sr-${idx}`
+                      )
                 )
-              })
-            },
-            'uni'
-          ),
+              },
+              'split'
+            )
+          : jsx(
+              'pre',
+              {
+                className: 'hsw-diff-block',
+                'data-hsw-diff-windowed': hunkWindow.windowed && !expandAllHunks ? '1' : undefined,
+                children: jsx('code', {
+                  className: 'hsw-diff-code',
+                  children: lineMeta.map(meta =>
+                    jsx(
+                      'span',
+                      {
+                        className: cn(
+                          'hsw-diff-line',
+                          meta.kind,
+                          meta.side !== 'meta' && meta.line > 0 && 'hsw-diff-line-selectable',
+                          selected && selected.idx === meta.idx && 'is-selected'
+                        ),
+                        'data-line': meta.line || undefined,
+                        'data-side': meta.side,
+                        title: meta.line > 0 ? `Line ${meta.line} — click to comment or quick-edit` : undefined,
+                        onClick: () => selectLine(meta),
+                        children: meta.ln || ' '
+                      },
+                      `dl-${meta.idx}`
+                    )
+                  )
+                })
+              },
+              'uni'
+            ),
       hunkWindow.windowed
         ? jsxs(
             'div',
@@ -251,7 +484,167 @@ const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
             },
             'more'
           )
-        : null
+        : null,
+      selected && selected.line > 0
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diff-review',
+              'data-hsw-diff-review': '1',
+              children: [
+                jsxs('div', {
+                  className: 'hsw-diff-review-head',
+                  children: [
+                    jsx('span', { className: 'hsw-mono', children: `${path || 'diff'}:${selected.line}` }, 'loc'),
+                    jsx('span', { className: 'hsw-dim', children: selected.side === 'old' ? ' (removed line)' : '' }, 'sd'),
+                    jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                    selected.side !== 'old'
+                      ? jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'hsw-link',
+                            'data-hsw-quick-edit-open': '1',
+                            onClick: () => startQuickEdit(selected),
+                            children: 'Quick edit'
+                          },
+                          'qe'
+                        )
+                      : null
+                  ]
+                }, 'hd'),
+                editing
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-diff-quick-edit',
+                        'data-hsw-quick-edit': '1',
+                        children: [
+                          jsx('textarea', {
+                            className: 'hsw-diff-comment-input',
+                            value: editDraft,
+                            rows: 2,
+                            'aria-label': 'Quick edit line',
+                            onChange: e => setEditDraft(e.target.value)
+                          }, 'inp'),
+                          jsxs('div', {
+                            className: 'hsw-diff-review-actions',
+                            children: [
+                              jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link',
+                                  disabled: Boolean(busy) || !canPost,
+                                  'data-hsw-quick-edit-apply': '1',
+                                  onClick: applyQuickEdit,
+                                  children: busy === 'edit' ? 'Saving…' : 'Apply quick edit'
+                                },
+                                'apply'
+                              ),
+                              jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link',
+                                  onClick: () => setEditing(null),
+                                  children: 'Cancel'
+                                },
+                                'cancel'
+                              )
+                            ]
+                          }, 'act')
+                        ]
+                      },
+                      'edit'
+                    )
+                  : jsxs(
+                      'div',
+                      {
+                        className: 'hsw-diff-comment-box',
+                        'data-hsw-comment-box': '1',
+                        children: [
+                          jsx('textarea', {
+                            className: 'hsw-diff-comment-input',
+                            value: draft,
+                            rows: 2,
+                            placeholder: 'Line-anchored review comment for @coder…',
+                            'aria-label': 'Review comment',
+                            'data-hsw-comment-input': '1',
+                            onChange: e => setDraft(e.target.value)
+                          }, 'inp'),
+                          jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-link',
+                              disabled: !draft.trim(),
+                              'data-hsw-comment-add': '1',
+                              onClick: addComment,
+                              children: 'Add comment'
+                            },
+                            'add'
+                          )
+                        ]
+                      },
+                      'comment'
+                    )
+              ]
+            },
+            `rv-${selected.idx}`
+          )
+        : null,
+      comments.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diff-comments',
+              'data-hsw-diff-comments': String(comments.length),
+              children: [
+                jsx('ul', {
+                  className: 'hsw-diff-comment-list',
+                  children: comments.map(c =>
+                    jsx(
+                      'li',
+                      {
+                        children: `${c.path || path || 'file'}:${c.line} (${c.side}) ${c.body}`
+                      },
+                      c.id
+                    )
+                  )
+                }, 'list'),
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-esc-btn is-approve',
+                    disabled: Boolean(busy) || !canPost,
+                    'data-hsw-request-changes': String(comments.length),
+                    onClick: submitChanges,
+                    children: busy === 'comments' ? 'Sending…' : labelFor(comments.length)
+                  },
+                  'submit'
+                )
+              ]
+            },
+            'comments'
+          )
+        : null,
+      failedSubmit && comments.length
+        ? jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-link',
+              'data-hsw-request-changes-retry': '1',
+              disabled: Boolean(busy) || !canPost,
+              onClick: submitChanges,
+              children: 'Retry Request Changes'
+            },
+            'retry'
+          )
+        : null,
+      note ? jsx('div', { className: 'hsw-dim hsw-mono hsw-diff-note', 'data-hsw-diff-note': note, children: note }, 'note') : null
     ]
   })
 })
@@ -657,7 +1050,19 @@ const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, viewer = '',
           ? jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.unavailable') }, 'err')
           : bodyText
             ? isDiff
-              ? jsx(InlineDiffBlock, { text: bodyText }, 'diff')
+              ? jsx(
+                  InlineDiffBlock,
+                  {
+                    text: bodyText,
+                    t,
+                    ctx,
+                    viewer: viewer || resolveFallbackViewer(viewer),
+                    scopeId: (att && att.scope_id) || scopeId || '',
+                    artifactId: (att && (att.artifact_id || att.id)) || 0,
+                    path: (att && (att.path || att.name)) || ''
+                  },
+                  'diff'
+                )
               : jsx('pre', { className: cn('hsw-attach-pre', isNote && 'is-note'), children: bodyText }, 'pre')
             : jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.emptyPreview') }, 'emp')
     ]
@@ -931,7 +1336,19 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
                   : jsx('img', { className: 'hsw-lightbox-img', src: content.blobUrl, alt: name }, 'img')
                 : content.text
                   ? isDiffAttachment(att, content.text)
-                    ? jsx(InlineDiffBlock, { text: content.text, t }, 'diff')
+                    ? jsx(
+                        InlineDiffBlock,
+                        {
+                          text: content.text,
+                          t,
+                          ctx,
+                          viewer: itemViewer,
+                          scopeId,
+                          artifactId: (att && (att.artifact_id || att.id)) || 0,
+                          path: (att && (att.path || att.name)) || ''
+                        },
+                        'diff'
+                      )
                     : jsx('pre', { className: 'hsw-attach-pre', children: content.text }, 'pre')
                   : jsx('div', { className: 'hsw-dim', children: t('attachments.unavailable') }, 'err')
           },
