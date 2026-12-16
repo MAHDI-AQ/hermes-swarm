@@ -43,8 +43,8 @@ _SWARM_USAGE = (
     "  /swarm stop      end the swarm here (and show what changed)\n"
     "  /swarm history   past swarms here (--all, --inspect <id>)\n"
     "  /swarm undo      revert only this swarm's landed commits (--keep, --all)\n"
-    "  /swarm harvest   land verified lanes now · /swarm export writes a proof capsule\n"
-    "  /swarm import    rebuild a swarm from a snapshot · /swarm help is this message\n"
+    "  /swarm harvest   land verified lanes now · /swarm land --workstream <slug> · /swarm export writes a proof capsule\n"
+    "  /swarm import    rebuild a swarm from a snapshot · /swarm chore <mode> · /swarm help is this message\n"
 )
 
 # One word per intention. Every other spelling stays a silent alias so old habits,
@@ -1863,7 +1863,7 @@ def _history_text(ctx: Any, session: str, rest: str) -> str:
     return _render_history(data, opts)
 
 
-_REVERSIBILITY_VERBS = frozenset({"undo", "harvest", "export", "import"})
+_REVERSIBILITY_VERBS = frozenset({"undo", "harvest", "land", "export", "import"})
 
 
 def _reversibility_rest(raw: str) -> tuple[str, str] | None:
@@ -1939,7 +1939,9 @@ def _reversibility_conn(session: str, scope_ref: str = ""):
 def _split_rev_args(rest: str) -> tuple[list[str], dict[str, Any]]:
     """Positionals + flags for undo/harvest/export/import (``--keep`` takes a path list)."""
     positional: list[str] = []
-    flags: dict[str, Any] = {"keep": [], "all": False, "force": False, "json": False, "dry_run": False}
+    flags: dict[str, Any] = {
+        "keep": [], "all": False, "force": False, "json": False, "dry_run": False, "workstream": "",
+    }
     words = (rest or "").split()
     idx = 0
     while idx < len(words):
@@ -1953,6 +1955,13 @@ def _split_rev_args(rest: str) -> tuple[list[str], dict[str, Any]]:
             flags["json"] = True
         elif low in ("--dry-run", "--dry"):
             flags["dry_run"] = True
+        elif low in ("--workstream", "-w"):
+            idx += 1
+            if idx < len(words):
+                flags["workstream"] = words[idx].strip()
+            continue
+        elif low.startswith("--workstream="):
+            flags["workstream"] = word.split("=", 1)[1].strip()
         elif low in ("--keep", "-k"):
             idx += 1
             while idx < len(words) and not words[idx].startswith("--"):
@@ -2030,7 +2039,10 @@ def _undo_text(ctx: Any, session: str, rest: str) -> str:
 
 
 def _harvest_text(ctx: Any, session: str, rest: str) -> str:
-    """`/swarm harvest [--keep-going]` — commit verified lanes, cancel the rest, keep the DB."""
+    """`/swarm harvest [--keep-going] [--workstream <slug>]` — commit verified lanes, cancel the rest."""
+    _pos_h, _flags_h = _split_rev_args(rest)
+    if _flags_h.get("workstream"):
+        return _land_text(ctx, session, rest)
     mod = _scope_lifecycle_mod()
     if mod is None or not hasattr(mod, "harvest_partial"):
         return "hermes-swarm: harvest is unavailable in this build (scope_lifecycle not loaded)."
@@ -2062,6 +2074,135 @@ def _harvest_text(ctx: Any, session: str, rest: str) -> str:
         lines.append("  scope cancelled — remaining work parked as follow-ups")
     lines.append(f"  manifest artifact #{res.get('manifest_artifact_id') or '?'}; swarm db kept for inspection")
     return "\n".join(lines)
+
+
+def _land_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm land --workstream <slug>` — one-click partial harvest of ONE workstream branch."""
+    positional, flags = _split_rev_args(rest)
+    slug = str(flags.get("workstream") or "").strip()
+    scope_ref = ""
+    if not slug:
+        for item in positional:
+            if _rs._SWARM_REF_RE.match(item) and not scope_ref:
+                scope_ref = item
+            elif not slug:
+                slug = item
+    if not slug:
+        return "Usage: /swarm land --workstream <slug>"
+    conn, must_close, scope_id, err = _reversibility_conn(session, scope_ref)
+    if conn is None:
+        return f"hermes-swarm: cannot land workstream — {err}."
+    try:
+        bus_m = _rs._bus_mod()
+        land_fn = getattr(bus_m, "workstream_land", None) if bus_m is not None else None
+        if not callable(land_fn):
+            wl = _bus_workstreams_mod()
+            land_fn = getattr(wl, "workstream_land", None) if wl is not None else None
+        if not callable(land_fn):
+            return "hermes-swarm: workstream landing is unavailable in this build."
+        res = land_fn(
+            conn,
+            scope_id,
+            slug,
+            reason="partial harvest from /swarm land --workstream",
+            actor_session=session,
+        )
+    except Exception as exc:
+        return f"hermes-swarm: land workstream failed ({exc})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+    if not res.get("ok"):
+        gate = res.get("contract_gate") if isinstance(res.get("contract_gate"), Mapping) else {}
+        if res.get("error_code") == "contract_gate_locked" and gate:
+            pend = gate.get("pending_message_ids") or []
+            return (
+                f"hermes-swarm: workstream {slug} is contract-locked — approve its kind='contract' "
+                f"artifact(s) with an approved reaction first (pending: {', '.join(f'#{p}' for p in pend) or 'see contract gate'})."
+            )
+        return f"hermes-swarm: cannot land workstream {slug} ({res.get('error') or 'unknown error'})."
+    lines = [
+        f"Land Workstream · {res.get('workstream') or slug} · scope {scope_id}",
+        f"  landed branches: {int(res.get('landed_count') or 0)}",
+    ]
+    for item in (res.get("landed") or [])[:8]:
+        tag = " (already landed)" if item.get("already_landed") else ""
+        lines.append(f"    ✓ {item.get('branch')} @ {str(item.get('commit') or '')[:12]}{tag}")
+    if res.get("conflicts"):
+        lines.append(f"  conflicts: {len(res.get('conflicts') or [])} (aborted, nothing half-merged)")
+    lines.append(f"  state: {res.get('state') or 'landed'} · manifest artifact #{res.get('manifest_artifact_id') or '?'}")
+    lines.append("  other workstreams and the scope stay open for remaining work.")
+    return "\n".join(lines)
+
+
+def _runner_tool_module(name: str) -> Any:
+    """Import ``_runner.<name>`` in package or flat/bare mode (a command must never crash)."""
+    root_pkg = (__package__ or "").strip()
+    if root_pkg:
+        try:
+            return importlib.import_module(f"{root_pkg}._runner.{name}")
+        except Exception:
+            pass
+    try:
+        root = str(Path(__file__).resolve().parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module(f"_runner.{name}")
+    except Exception:
+        return None
+
+
+def _bus_workstreams_mod() -> Any:
+    root_pkg = (__package__ or "").strip()
+    if root_pkg:
+        try:
+            return importlib.import_module(f"{root_pkg}._bus.workstreams")
+        except Exception:
+            pass
+    try:
+        root = str(Path(__file__).resolve().parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module("_bus.workstreams")
+    except Exception:
+        return None
+
+
+def _chore_rest(raw: str) -> tuple[str, str] | None:
+    """``(verb, rest)`` for ``/swarm chore <mode>`` (never mistaken for a goal)."""
+    words = (raw or "").split()
+    if not words:
+        return None
+    if words[0].lower() != "chore":
+        return None
+    return "chore", " ".join(words[1:]).strip()
+
+
+def _chore_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm chore <deps-upgrade|dead-code-prune|lint-debt|docs-sync|changelog-prep>`."""
+    mod = _runner_tool_module("chore_crew")
+    if mod is None:
+        return "hermes-swarm: chore crew is unavailable in this build."
+    words = (rest or "").split()
+    mode = ""
+    apply_flag = False
+    for w in words:
+        low = w.lower()
+        if low in ("--apply", "--yes", "--run"):
+            apply_flag = True
+        elif low in ("--dry-run", "--dry"):
+            apply_flag = False
+        elif not mode and not low.startswith("-"):
+            mode = low
+    if not mode:
+        usage = getattr(mod, "chore_usage", None)
+        return usage() if callable(usage) else "Usage: /swarm chore <mode>"
+    try:
+        res = mod.chore_mode(mode, str(_command_cwd(ctx)), dry_run=not apply_flag)
+    except Exception as exc:
+        return f"hermes-swarm: chore failed ({exc})."
+    if not res.get("ok"):
+        return f"hermes-swarm: {res.get('error') or 'unknown chore mode'}\n{mod.chore_usage() if hasattr(mod, 'chore_usage') else ''}".strip()
+    return str(res.get("text") or res.get("title") or f"Chore · {mode}")
 
 
 def _export_text(ctx: Any, session: str, rest: str) -> str:
@@ -2158,6 +2299,7 @@ def _import_text(ctx: Any, session: str, rest: str) -> str:
 _REVERSIBILITY_RENDERERS = {
     "undo": _undo_text,
     "harvest": _harvest_text,
+    "land": _land_text,
     "export": _export_text,
     "import": _import_text,
 }
@@ -3072,10 +3214,10 @@ def _closest_word(word: str, vocab: tuple[str, ...] | list[str]) -> str:
 
 _QOL_HEADS = ("help", "suggest", "dry-run", "dryrun", "why", "say")
 _REPAIR_VOCAB: tuple[str, ...] = tuple(
-    dict.fromkeys((*_CANONICAL_VERBS, *_UX_VERBS, "suggest", "dry-run", "why", "say", "init", "space", "pack"))
+    dict.fromkeys((*_CANONICAL_VERBS, *_UX_VERBS, "suggest", "dry-run", "why", "say", "init", "space", "pack", "land", "chore"))
 )
 _KNOWN_HEADS: frozenset[str] = frozenset(
-    {*_VERB_ALIASES.keys(), *_UX_VERBS, *_QOL_HEADS, "init", "space", "pack", "routes", "delegation"}
+    {*_VERB_ALIASES.keys(), *_UX_VERBS, *_QOL_HEADS, "init", "space", "pack", "routes", "delegation", "land", "chore"}
 )
 _REPAIR_FOLLOWERS: frozenset[str] = frozenset(
     {
@@ -3727,6 +3869,9 @@ def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
         if rev is not None:
             render = _REVERSIBILITY_RENDERERS.get(rev[0])
             return render(ctx, session, rev[1]) if callable(render) else _swarm_usage(alias)
+        chore = _chore_rest(ref)
+        if chore is not None:
+            return _chore_text(ctx, session, chore[1])
         ux = _ux_rest(ref)
         if ux is not None:
             return _run_ux_verb(ctx, ux[0], session, ux[1])
@@ -3779,6 +3924,9 @@ def _make_swarm_launch_handler(ctx: Any):
         if rev is not None:
             render = _REVERSIBILITY_RENDERERS.get(rev[0])
             return render(ctx, session, rev[1]) if callable(render) else _swarm_usage()
+        chore = _chore_rest(raw)
+        if chore is not None:
+            return _chore_text(ctx, session, chore[1])
         ux = _ux_rest(raw)
         if ux is not None:
             return _run_ux_verb(ctx, ux[0], session, ux[1])

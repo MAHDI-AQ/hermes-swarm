@@ -863,6 +863,374 @@ def current_profile(config: Mapping[str, Any] | None = None) -> ProfilePreset:
 #: Tokens that mean "size the team from the goal at launch".
 _AUTO_TOKENS: frozenset[str] = frozenset({"auto", "autoteam", "adaptive", "elastic", "sizeauto"})
 
+# ── Wave 28.8: Coupling-Aware Topology Law ───────────────────────────────────
+# Score Turn-0 tasks on Parallel Fanout Width vs. Sequential State Coupling:
+#   * trivial -> Solo-Turbo (1 builder, zero handoff)
+#   * tightly-coupled sequential state chain -> P4-Ring (1 continuous builder + 3 read-only scouts/critics)
+#   * wide decomposable -> multi-workstream P7-P16
+_COUPLING_SEQUENTIAL_TOKENS: tuple[str, ...] = (
+    "sequential",
+    "sequentially",
+    "state machine",
+    "state-chain",
+    "state chain",
+    "stateful pipeline",
+    "tightly coupled",
+    "tightly-coupled",
+    "coupled state",
+    "shared mutable state",
+    "one after another",
+    "step by step",
+    "step-by-step",
+    "serial pipeline",
+    "sequential pipeline",
+    "handoff chain",
+    "rides on the previous",
+    "each step depends",
+    "depends on the previous",
+    "same file",
+    "single file state",
+    "lexer parser ast",
+    "compiler pipeline",
+)
+_COUPLING_TRANSITION_TOKENS: tuple[str, ...] = (
+    " then ",
+    " after that",
+    " followed by",
+    " before moving on",
+    " in order",
+    " pass the result",
+    " feeds into",
+)
+_COUPLING_FANOUT_TOKENS: tuple[str, ...] = (
+    "parallel",
+    "in parallel",
+    "independent",
+    "independently",
+    "workstreams",
+    "workstream",
+    "parallel pods",
+    "fan out",
+    "fanout",
+    "fan-out",
+    "across modules",
+    "across packages",
+    "across services",
+    "every module",
+    "each module",
+    "every surface",
+    "all surfaces",
+    "multi-surface",
+    "full-stack",
+    "full stack",
+    "end-to-end",
+    "multiple components",
+    "multiple subsystems",
+    "several features",
+    "per component",
+    "each component",
+)
+_TRIVIAL_COUPLING_TOKENS: tuple[str, ...] = (
+    "typo",
+    "one-line",
+    "one line",
+    "single file",
+    "quick fix",
+    "small bug",
+    "direct question",
+    "explain",
+    "rename",
+    "trivial",
+)
+_P4_RING_COMPOSITION: tuple[dict[str, Any], ...] = (
+    {
+        "role": "builder",
+        "seat": "builder",
+        "slot_class": "worker",
+        "count": 1,
+        "read_only": False,
+        "continuous": True,
+        "label": "1 Continuous Builder (sole writer)",
+    },
+    {
+        "role": "scout",
+        "seat": "scout",
+        "slot_class": "worker",
+        "count": 1,
+        "read_only": True,
+        "continuous": False,
+        "label": "Read-Only Scout (fan-out reconnaissance)",
+    },
+    {
+        "role": "critic",
+        "seat": "critic",
+        "slot_class": "verify",
+        "count": 1,
+        "read_only": True,
+        "continuous": False,
+        "label": "Read-Only Critic (assumption falsifier)",
+    },
+    {
+        "role": "verifier",
+        "seat": "verifier",
+        "slot_class": "verify",
+        "count": 1,
+        "read_only": True,
+        "continuous": False,
+        "label": "Read-Only Verifier (independent evidence scout)",
+    },
+)
+
+
+def score_coupling(
+    goal: Any = "",
+    *,
+    constraints: Any = "",
+    acceptance: Any = "",
+    paths: Any = None,
+    project_root: str = "",
+    file_index: Mapping[str, Any] | None = None,
+    fanout_units: int | None = None,
+) -> dict[str, Any]:
+    """Deterministic Turn-0 score of Parallel Fanout Width vs. Sequential State Coupling.
+
+    Pure function of its inputs (no clock, no randomness, sorted traversal). Returns the raw
+    signals and the chosen coupling-aware topology law (:func:`coupling_topology`).
+    """
+    text = " ".join(str(part or "").strip() for part in (goal, constraints, acceptance)).strip()
+    lowered = f" {text.lower()} "
+    est = estimate_profile(
+        goal,
+        constraints=constraints,
+        acceptance=acceptance,
+        paths=paths,
+        project_root=project_root,
+        file_index=file_index,
+    )
+    explicit = _loose_paths(paths)
+    referenced = sorted({m.group(1) for m in _FILE_REF_RE.finditer(text)})
+    files = sorted({p.lower() for p in (*explicit, *referenced)})
+    file_count = int(est.get("estimated_files") or len(files) or 0)
+    surfaces = list(est.get("surfaces") or [])
+
+    seq_hits = [tok.strip() for tok in _COUPLING_SEQUENTIAL_TOKENS if tok in lowered]
+    trans_hits = [tok.strip() for tok in _COUPLING_TRANSITION_TOKENS if tok in lowered]
+    fan_hits = [tok.strip() for tok in _COUPLING_FANOUT_TOKENS if tok in lowered]
+    trivial_hits = [tok.strip() for tok in _TRIVIAL_COUPLING_TOKENS if tok in lowered]
+
+    # Structural fanout: disjoint top-level path buckets named by the task.
+    buckets: set[str] = set()
+    for p in files:
+        parts = [seg for seg in p.replace("\\", "/").split("/") if seg]
+        if not parts:
+            continue
+        key = "/".join(parts[:2]) if len(parts) > 2 and parts[0] in ("packages", "apps", "src") else parts[0]
+        buckets.add(key)
+    if fanout_units is not None:
+        try:
+            structural_fanout = max(0, int(fanout_units))
+        except (TypeError, ValueError):
+            structural_fanout = len(buckets)
+    else:
+        structural_fanout = max(len(buckets), 1 if files else 0)
+
+    seq_raw = len(seq_hits) + 0.5 * len(trans_hits)
+    sequential_coupling = round(min(1.0, seq_raw * 0.35), 3)
+    fanout_width = max(0, structural_fanout, min(16, len(fan_hits) + len(surfaces)))
+
+    signals: list[str] = []
+    if seq_hits:
+        signals.append(f"sequential:{seq_hits[0]}")
+    if trans_hits:
+        signals.append(f"transitions:{len(trans_hits)}")
+    if fan_hits:
+        signals.append(f"fanout:{fan_hits[0]}")
+    if trivial_hits:
+        signals.append(f"trivial:{trivial_hits[0]}")
+    if files:
+        signals.append(f"files:{file_count}")
+    if surfaces:
+        signals.append(f"surfaces:{len(surfaces)}")
+    signals.append(f"fanout_width:{fanout_width}")
+
+    band = str(est.get("band") or "")
+    strong_sequential = sequential_coupling >= 0.6 or len(seq_hits) >= 2 or any(
+        tok in seq_hits for tok in ("state machine", "state chain", "state-chain", "tightly coupled", "tightly-coupled", "sequential")
+    )
+    strong_fanout = len(fan_hits) >= 2 or (len(surfaces) >= 2 and bool(fan_hits)) or len(buckets) >= 3
+    words = len(text.split())
+
+    if trivial_hits and not seq_raw and not fan_hits or (band == "single" and not seq_raw and fanout_width <= 1 and file_count <= 1 and (words <= 14 or bool(trivial_hits))):
+        law = "solo_turbo"
+        profile, seats, workstreams = "P3", 1, 1
+        topology = "Solo-Turbo"
+        composition = (
+            {
+                "role": "builder",
+                "seat": "builder",
+                "slot_class": "worker",
+                "count": 1,
+                "read_only": False,
+                "continuous": True,
+                "label": "Solo Builder (full tools, zero handoff)",
+            },
+        )
+        reason = "one contained change with no sequential chain or parallel width -> Solo-Turbo"
+    elif strong_sequential and not (strong_fanout and sequential_coupling < 0.6 and len(seq_hits) <= 1):
+        law = "p4_ring"
+        profile, seats, workstreams = "P5", 4, 1
+        topology = "P4-Ring"
+        composition = _P4_RING_COMPOSITION
+        reason = (
+            "tightly-coupled sequential state chain -> P4-Ring: 1 continuous builder + 3 parallel "
+            "read-only scouts/critics (no multi-writer telephone loss)"
+        )
+    elif strong_fanout or band == "multi_surface" or fanout_width >= 2:
+        units = max(2, min(16, fanout_width or (len(surfaces) or 2)))
+        if units <= 2:
+            profile, workstreams = "P7", 2
+        elif units <= 3:
+            profile, workstreams = "P9", 3
+        elif units <= 5:
+            profile, workstreams = "P12", 4
+        else:
+            profile, workstreams = "P16", max(4, min(12, units))
+        seats = int(PROFILES[profile].seats)
+        law = "wide"
+        topology = f"Wide {profile} ({workstreams} workstreams)"
+        composition = (
+            {
+                "role": "coordinator",
+                "seat": "coordinator",
+                "slot_class": "control",
+                "count": 1,
+                "read_only": False,
+                "continuous": True,
+                "label": "Coordinator (multi-workstream fanout/gather)",
+            },
+            {
+                "role": "worker",
+                "seat": "worker",
+                "slot_class": "worker",
+                "count": max(1, seats - 3),
+                "read_only": False,
+                "continuous": False,
+                "label": f"{max(1, seats - 3)} parallel workstream builders",
+            },
+            {
+                "role": "verifier",
+                "seat": "verifier",
+                "slot_class": "verify",
+                "count": 1,
+                "read_only": True,
+                "continuous": False,
+                "label": "Independent verifier",
+            },
+        )
+        reason = f"wide decomposable task (fanout width {fanout_width}) -> multi-workstream {profile} ({workstreams} workstreams)"
+    else:
+        # Multi-file, one surface, no sequential state chain -> small coordinated team.
+        law = "wide" if fanout_width >= 2 or file_count >= 5 else "solo_turbo" if file_count <= 1 else "wide"
+        if law == "solo_turbo":
+            profile, seats, workstreams = "P3", 1, 1
+            topology = "Solo-Turbo"
+            composition = (
+                {
+                    "role": "builder",
+                    "seat": "builder",
+                    "slot_class": "worker",
+                    "count": 1,
+                    "read_only": False,
+                    "continuous": True,
+                    "label": "Solo Builder (full tools, zero handoff)",
+                },
+            )
+            reason = "single-file change with no coupling or fanout -> Solo-Turbo"
+        else:
+            profile, workstreams, seats = "P7", 2, int(PROFILES["P7"].seats)
+            topology = "Wide P7 (2 workstreams)"
+            composition = (
+                {
+                    "role": "coordinator",
+                    "seat": "coordinator",
+                    "slot_class": "control",
+                    "count": 1,
+                    "read_only": False,
+                    "continuous": True,
+                    "label": "Coordinator (multi-workstream fanout/gather)",
+                },
+                {
+                    "role": "worker",
+                    "seat": "worker",
+                    "slot_class": "worker",
+                    "count": max(1, seats - 3),
+                    "read_only": False,
+                    "continuous": False,
+                    "label": f"{max(1, seats - 3)} parallel workstream builders",
+                },
+                {
+                    "role": "verifier",
+                    "seat": "verifier",
+                    "slot_class": "verify",
+                    "count": 1,
+                    "read_only": True,
+                    "continuous": False,
+                    "label": "Independent verifier",
+                },
+            )
+            reason = f"{file_count or 'a few'} files with parallel width {fanout_width} -> multi-workstream {profile}"
+
+    return {
+        "ok": True,
+        "law": law,
+        "topology": topology,
+        "profile": profile,
+        "seats": int(seats),
+        "workstreams": int(workstreams),
+        "fanout_width": int(fanout_width),
+        "sequential_coupling": float(sequential_coupling),
+        "coupling_score": float(sequential_coupling),
+        "composition": [dict(c) for c in composition],
+        "read_only_scouts": sum(int(c.get("count") or 0) for c in composition if c.get("read_only")),
+        "single_writer": law == "p4_ring" or (law == "solo_turbo"),
+        "signals": signals,
+        "band": band,
+        "estimated_files": file_count,
+        "surfaces": surfaces,
+        "reason": reason,
+        "deterministic": True,
+    }
+
+
+def coupling_topology(
+    goal: Any = "",
+    *,
+    constraints: Any = "",
+    acceptance: Any = "",
+    paths: Any = None,
+    project_root: str = "",
+    file_index: Mapping[str, Any] | None = None,
+    fanout_units: int | None = None,
+) -> dict[str, Any]:
+    """The Wave 28.8 Coupling-Aware Topology Law (alias of :func:`score_coupling`)."""
+    return score_coupling(
+        goal,
+        constraints=constraints,
+        acceptance=acceptance,
+        paths=paths,
+        project_root=project_root,
+        file_index=file_index,
+        fanout_units=fanout_units,
+    )
+
+
+#: Convenience aliases.
+topology_for_goal = coupling_topology
+coupling_law = coupling_topology
+
+#: Stable alias for callers that ask \"which topology should this Turn-0 task use?\".
+select_topology = coupling_topology
+
 #: The only ladder the live elastic promotion may climb (plan 3.1: P3 → P5 → P7 → P12).
 PROMOTION_CHAIN: tuple[str, ...] = ("P3", "P5", "P7", "P12")
 
@@ -1472,9 +1840,14 @@ __all__ = [
     "ProfilePreset",
     "Seat",
     "auto_team_plan",
+    "coupling_topology",
+    "coupling_law",
     "current_profile",
     "elastic_resize",
     "estimate_profile",
+    "score_coupling",
+    "select_topology",
+    "topology_for_goal",
     "index_repo",
     "is_auto_profile",
     "is_dual_judge_mode",

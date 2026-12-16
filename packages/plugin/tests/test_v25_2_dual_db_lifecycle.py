@@ -161,7 +161,7 @@ def test_v9_migration_is_additive_and_idempotent(env):
 
     upgraded = bus.connect(env.db)
     try:
-        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION == 10
+        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION == 11
         tables = {str(r[0]) for r in upgraded.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "member_snapshots" in tables
         assert set(store_schema.V9_TABLES) <= tables
@@ -174,7 +174,7 @@ def test_v9_migration_is_additive_and_idempotent(env):
 
         # Re-running is a no-op with identical results.
         store_schema.ensure_schema(upgraded)
-        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == 10
+        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION
         assert upgraded.execute("SELECT COUNT(*) FROM member_snapshots").fetchone()[0] == 0
     finally:
         bus.close_pooled(env.db)

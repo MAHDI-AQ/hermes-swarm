@@ -240,13 +240,50 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             "resume_scope",
             "undo_scope",
             "export_capsule",
+            "land_workstream",
         ):
             return _auth._error_payload(
                 "invalid_request",
                 "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog,"
-                " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, undo_scope, export_capsule",
+                " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, undo_scope, export_capsule,"
+                " land_workstream",
                 response=response,
             )
+
+        # Wave 28.8 one-click [Land Workstream Now] partial harvest (returns before body checks).
+        if action == "land_workstream":
+            slug = str(payload.get("workstream") or payload.get("slug") or "").strip()
+            if not slug:
+                return _auth._error_payload(
+                    "invalid_request",
+                    "workstream (slug) is required for action='land_workstream'",
+                    response=response,
+                )
+            land_fn = getattr(bus_mod, "workstream_land", None)
+            if not callable(land_fn):
+                return _auth._error_payload("unavailable", "workstream_land is unavailable in this bus module")
+            res = land_fn(
+                conn,
+                target_scope,
+                slug,
+                reason="partial harvest from Cockpit Land Workstream Now",
+                actor_session=eff_viewer,
+            )
+            ld = _auth._loop_driver()
+            _auth._signal_board_event(ld)
+            _auth._audit(
+                {
+                    "action": "land_workstream",
+                    "room": root_id,
+                    "scope_id": target_scope,
+                    "workstream": slug,
+                    "ok": bool(isinstance(res, dict) and res.get("ok")),
+                    "viewer": eff_viewer,
+                }
+            )
+            if isinstance(res, dict):
+                return {**res, "swarm": root_id, "room": root_id, "scope_id": target_scope, "workstream": slug, "viewer": eff_viewer}
+            return {"ok": False, "error": "workstream_land returned no result"}
 
         # Wave 28.6B: a Room-composer message carries ``direct: true``. Pyramid (the default) keeps
         # the human with Primary; direct room chat only opens when interaction_mode is ``room``.

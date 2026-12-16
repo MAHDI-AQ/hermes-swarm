@@ -45,6 +45,7 @@ from .watermarks import (
 from .steps_overview import _build_steps_slice
 from .workstreams import (
     _build_overview_tasks_and_threads,
+    _build_registered_workstreams_slice,
     _build_workstreams_slice,
     _resolve_active_domain_pack,
 )
@@ -655,6 +656,7 @@ def state_payload(
         wm["artifacts"],
         wm["facts_reviews"],
         wm["governance"],
+        wm.get("workstreams", ("0",)),
     )
     sc_cache = _get_slice_cache_entry(db_key, db_ino, root_swarm_id, req_scope_key)
 
@@ -987,6 +989,12 @@ def state_payload(
         raw_ev_cnt_by_step=raw_ev_cnt_by_step,
     )
     team_preview = _build_team_preview(members)
+    registered_workstreams = _build_registered_workstreams_slice(
+        conn,
+        active_scope_id,
+        steps=steps,
+        members=members,
+    )
     deliverables, claims_summary, files_payload = _build_unified_files_slice(
         claims=claims,
         artifacts=artifacts,
@@ -1038,6 +1046,7 @@ def state_payload(
         "scope_cancelled": scope_cancelled,
         "summary_progress": summary_progress,
         "workstreams": workstreams,
+        "workstream_records": registered_workstreams,
         "team_preview": team_preview,
         "claims_summary": claims_summary,
         "cache_hit_pct": cache_efficiency["cache_hit_pct"],
@@ -1240,6 +1249,7 @@ def state_payload(
     slice_revs["waiting_reason"] = _slice_hash(waiting_reason)
     slice_revs["scope_metrics"] = _slice_hash(scope_metrics_payload)
     slice_revs["brain"] = _slice_hash(brain_payload)
+    slice_revs["workstreams"] = _slice_hash(registered_workstreams)
 
     payload_out = {
         "ok": True,
@@ -1251,6 +1261,7 @@ def state_payload(
         "slice_revs": slice_revs,
         "capacity": capacity_payload,
         "brain": brain_payload,
+        "workstream_records": registered_workstreams,
         "ui_prefs": ui_prefs,
         "campaign": campaign_summary,
         "domain_pack": v19_meta["domain_pack"],
@@ -1325,6 +1336,7 @@ def state_payload(
             "artifacts": len(trimmed_artifacts),
             "artifacts_total": len(artifacts),
             "threads": len(overview_threads),
+            "workstream_records": len(registered_workstreams),
         },
         "tree_counts": tree_counts,
         "members": members,

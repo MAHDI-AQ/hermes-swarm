@@ -349,6 +349,16 @@ def _fetch_room_watermarks(
         selects.append(f"(SELECT COUNT(*) || '|' || {bi_upd} FROM backlog_items)")
     else:
         selects.append("'0|0'")
+    if "workstreams" in tables:
+        ws_cols = cols_map.get("workstreams", set())
+        ws_upd = "COALESCE(MAX(updated_ts),0)" if "updated_ts" in ws_cols else "0"
+        if "scope_id" in ws_cols:
+            selects.append(f"(SELECT COUNT(*) || '|' || {ws_upd} FROM workstreams WHERE {in_clause})")
+            params.extend(in_params)
+        else:
+            selects.append(f"(SELECT COUNT(*) || '|' || {ws_upd} FROM workstreams)")
+    else:
+        selects.append("'0|0'")
 
     row = conn.execute("SELECT " + ", ".join(selects), tuple(params)).fetchone()
     if row is None:
@@ -361,6 +371,7 @@ def _fetch_room_watermarks(
             "artifacts": ("0", "0"),
             "facts_reviews": ("0", "0"),
             "governance": ("0", "0", "0", "0", "0", "0"),
+            "workstreams": ("0",),
         }
     return {
         "scopes": (str(row[0] or ""),),
@@ -378,6 +389,7 @@ def _fetch_room_watermarks(
             str(row[15] or ""),
             str(row[16] or ""),
         ),
+        "workstreams": (str(row[17] or ""),),
     }
 
 

@@ -143,12 +143,12 @@ def test_v10_migration_from_v9_is_additive_and_idempotent(tmp_path, monkeypatch)
 
     upgraded = bus.connect(db)
     try:
-        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION == 10
+        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION >= 10
         tables = {str(r[0]) for r in upgraded.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "message_reactions" in tables
         assert set(store_schema.V10_TABLES) <= tables
         assert set(store_schema.V10_TABLES) <= set(store_schema.ALL_TABLES)
-        assert len(store_schema.ALL_TABLES) == 23
+        assert len(store_schema.ALL_TABLES) == 24
         cols = {str(r[1]) for r in upgraded.execute("PRAGMA table_info(messages)").fetchall()}
         assert {"channel", "thread_kind", "mentions_json", "cc_mentions_json", "read_by_json", "acted_by_json"} <= cols
         row = upgraded.execute("SELECT body, mentions_json, cc_mentions_json, read_by_json, acted_by_json FROM messages WHERE scope_id='sw_v9_up'").fetchone()
@@ -162,7 +162,7 @@ def test_v10_migration_from_v9_is_additive_and_idempotent(tmp_path, monkeypatch)
         # Idempotent re-run keeps the row and version.
         store_schema.ensure_schema(upgraded)
         store_schema.ensure_v10_board_schema(upgraded)
-        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == 10
+        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION
         assert upgraded.execute("SELECT COUNT(*) FROM messages WHERE scope_id='sw_v9_up'").fetchone()[0] == 1
         assert upgraded.execute("SELECT COUNT(*) FROM message_reactions").fetchone()[0] == 0
     finally:
