@@ -8,6 +8,8 @@ the model's only tool-selection signal in a cold, non-swarm chat.
 
 from __future__ import annotations
 
+import json
+
 TOOLSET_LEAF = "swarm-leaf"
 TOOLSET_COLLAB = "swarm-collab"
 TOOLSET_MANAGE = "swarm-manage"
@@ -61,7 +63,7 @@ _STRUCTURED_VERDICT_PROPS = {
 
 HIVE_SUBMIT = {
     "name": "hive_submit",
-    "description": "Finish a step: report done/pass/fail/blocked (not chatter).",
+    "description": "Finish a step in one call: outcome+summary (+inline artifacts/facts/checklist/handoff).",
     "parameters": {
         "type": "object",
         "properties": {
@@ -214,7 +216,7 @@ _STEP_ITEM_SCHEMA = {"type": "object", "properties": _STEP_ITEM_PROPS, "required
 
 HIVE_TASK = {
     "name": "hive_task",
-    "description": "DAG view; claim/plan/split/reparent/skip/requeue; leases; checkpoint.",
+    "description": "DAG view; claim/plan/split/reparent/skip/requeue; leases; checkpoint; request_helper.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -422,3 +424,144 @@ TOOLSET_SCHEMAS = {
     TOOLSET_COLLAB: COLLAB_SCHEMAS,
     TOOLSET_MANAGE: MANAGE_SCHEMAS,
 }
+
+# ── Wave 28.18 — seat-scoped micro-schemas (< 800 tokens) ────────────────────
+# Small standalone models (``radix_shared_prefix: false``) receive a compact schema per seat;
+# parallel waves keep the full Radix-identical Stratum-0 schemas by default.
+MICRO_SCHEMA_MAX_TOKENS = 800
+
+
+def _micro(name: str, description: str, props: dict, required: tuple[str, ...] = ()) -> dict:
+    return {
+        "name": name,
+        "description": description,
+        "parameters": {"type": "object", "properties": props, "required": list(required)},
+    }
+
+
+MICRO_SUBMIT = _micro(
+    "hive_submit",
+    "Finish in one call: outcome+summary (+inline artifacts/facts/checklist/handoff).",
+    {
+        "outcome": {"type": "string", "enum": ["done", "pass", "fail", "blocked", "needs_info"]},
+        "summary": _s(),
+        "step_id": _i(),
+        "target": _s(),
+        "files": _arr(),
+        "evidence": _arr(),
+        "artifacts": _arr(),
+        "facts": _arr(),
+        "checklist_completed": _arr(),
+        "handoff": _o(),
+        "attachments": _arr(),
+    },
+)
+MICRO_POST = _micro(
+    "hive_post",
+    "Post a message; @name wakes a teammate, @all broadcasts.",
+    {"to": _s(), "message": _s(), "kind": {"type": "string", "enum": ["info", "need_decision", "verdict", "steer"]}, "decision": _b(), "attachments": _arr()},
+)
+MICRO_INBOX = _micro(
+    "hive_inbox",
+    "Read board messages since the last seen seq.",
+    {"since_seq": _i(), "limit": _i(), "channel": _s(), "thread_id": _s(), "compact": _b()},
+)
+MICRO_MEMORY = _micro(
+    "hive_memory",
+    "Query, record, verify, or retract shared facts.",
+    {"action": {"type": "string", "enum": ["query", "put", "verify", "retract"]}, "key": _s(), "value": {}, "kind": _s(), "namespace": _s(), "fact_id": _i(), "verdict": _s(), "query": _s()},
+)
+MICRO_ARTIFACT = _micro(
+    "hive_artifact",
+    "Publish, list, fetch, slice, or annotate artifacts.",
+    {"action": {"type": "string", "enum": ["publish", "list", "fetch", "slice", "annotate"]}, "kind": _s(), "name": _s(), "path": _s(), "content": _s(), "artifact_id": _i(), "body": _s()},
+    ("action",),
+)
+MICRO_TASK = _micro(
+    "hive_task",
+    "DAG view; claim/split/plan_steps/lease/checkpoint/request_helper.",
+    {
+        "action": {"type": "string", "enum": ["dag", "claim", "split", "plan_steps", "lease", "checkpoint", "request_helper", "cancel", "skip", "requeue"]},
+        "filter": {"type": "string", "enum": ["ready", "mine", "all"]},
+        "task": _s(),
+        "step_id": _i(),
+        "helper": {"type": "string", "enum": ["toolsmith", "briefer", "chore"]},
+        "brief": _s(),
+        "summary": _s(),
+        "paths": _arr(),
+        "steps": _arr(),
+        "op": {"type": "string", "enum": ["renew", "release", "transfer", "history", "wait_status", "wait_cancel"]},
+    },
+    ("action",),
+)
+MICRO_REVIEW = _micro(
+    "hive_review",
+    "Peer reviews: blinded voting, change requests, quorum convergence.",
+    {"action": {"type": "string", "enum": ["open", "critique", "vote", "resolve", "status"]}, "review_id": _i(), "artifact_ref": _s(), "decision": {"type": "string", "enum": ["approve", "request_changes", "abstain"]}, "target": _s(), "body": _s(), "verdict_data": _o()},
+    ("action",),
+)
+MICRO_SCOPE = _micro(
+    "hive_scope",
+    "Manage swarms: status/list/close/reopen/resize/retire/approve/campaign.",
+    {"action": {"type": "string", "enum": ["status", "list", "open", "close", "reopen", "retire", "cancel", "resize", "integrate", "approvals_list", "approval_resolve", "history"]}, "target": _s(), "scope_id": _s(), "goal": _s(), "intent": _s(), "summary": _s(), "reason": _s()},
+    ("action",),
+)
+MICRO_SPAWN = _micro(
+    "hive_spawn",
+    "Add a persistent @name teammate (or batch via workers).",
+    {"name": _s(), "role": _s(), "brief": _s(), "paths": _arr(), "workstream": _s(), "read_only": _b(), "workers": _arr(), "scope_id": _s()},
+)
+
+MICRO_SCHEMAS: dict[str, dict] = {
+    "hive_submit": MICRO_SUBMIT,
+    "hive_post": MICRO_POST,
+    "hive_inbox": MICRO_INBOX,
+    "hive_memory": MICRO_MEMORY,
+    "hive_artifact": MICRO_ARTIFACT,
+    "hive_task": MICRO_TASK,
+    "hive_review": MICRO_REVIEW,
+    "hive_scope": MICRO_SCOPE,
+    "hive_spawn": MICRO_SPAWN,
+}
+
+SEAT_MICRO_SCHEMAS: dict[str, tuple[str, ...]] = {
+    "primary": ("hive_scope", "hive_spawn", "hive_post", "hive_inbox", "hive_task"),
+    "coordinator": ("hive_task", "hive_spawn", "hive_post", "hive_inbox", "hive_submit", "hive_scope"),
+    "lead": ("hive_task", "hive_spawn", "hive_post", "hive_inbox", "hive_submit", "hive_scope"),
+    "worker": ("hive_submit", "hive_post", "hive_inbox", "hive_memory", "hive_artifact", "hive_task"),
+    "helper": ("hive_submit", "hive_post", "hive_inbox", "hive_memory"),
+    "judge": ("hive_submit", "hive_inbox", "hive_post", "hive_artifact", "hive_review", "hive_memory"),
+}
+
+TOOLSET_MICRO_SCHEMAS = {
+    TOOLSET_LEAF: (MICRO_SUBMIT,),
+    TOOLSET_COLLAB: (MICRO_POST, MICRO_INBOX, MICRO_MEMORY, MICRO_ARTIFACT, MICRO_TASK, MICRO_REVIEW),
+    TOOLSET_MANAGE: (MICRO_SCOPE, MICRO_SPAWN),
+}
+
+
+def estimate_schema_tokens(schema: object) -> int:
+    """Conservative token estimate (4 chars/token or whitespace words) for a schema object."""
+    text = json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
+    if not text:
+        return 0
+    return max((len(text) + 3) // 4, len(text.split()))
+
+
+def micro_schema(name: str) -> dict:
+    """Return the compact micro-schema for one of the 9 ``hive_*`` tools (or {})."""
+    return dict(MICRO_SCHEMAS.get(str(name or "").strip(), {}))
+
+
+def micro_schemas_for_seat(seat: str) -> tuple[dict, ...]:
+    """Return the seat-scoped micro-schemas (< 800 tokens total) for *seat*."""
+    key = str(seat or "").strip().lower()
+    names = SEAT_MICRO_SCHEMAS.get(key) or SEAT_MICRO_SCHEMAS["worker"]
+    return tuple(MICRO_SCHEMAS[name] for name in names if name in MICRO_SCHEMAS)
+
+
+def seat_schemas(seat: str, *, radix_shared_prefix: bool = True) -> tuple[dict, ...]:
+    """Full Radix-identical schemas by default; seat micro-schemas only when prefix sharing is off."""
+    if radix_shared_prefix:
+        return PUBLIC_SCHEMAS
+    return micro_schemas_for_seat(seat)

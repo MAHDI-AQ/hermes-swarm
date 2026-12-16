@@ -693,8 +693,48 @@ _NEXT_HINTS: dict[str, str] = {
     "rejected": "Read the error text and resend a corrected call.",
 }
 
+_FIX_EXAMPLES: dict[str, dict[str, Any]] = {
+    "summary": {"outcome": "done", "summary": "what changed and how it was verified"},
+    "outcome": {"outcome": "done", "summary": "what changed and how it was verified"},
+    "action": {"action": "dag"},
+    "helper": {"action": "request_helper", "helper": "toolsmith", "brief": "write a small verification script"},
+    "brief": {"action": "request_helper", "helper": "briefer", "brief": "summarize the current board state"},
+    "role": {"name": "api", "role": "coder", "brief": "implement the endpoint"},
+    "name": {"name": "api", "role": "coder", "brief": "implement the endpoint"},
+    "paths": {"paths": ["src/api/**"]},
+    "files": {"outcome": "done", "summary": "changed files", "files": ["src/api/app.py"]},
+    "steps": {"action": "plan_steps", "steps": [{"name": "api", "objective": "implement the endpoint", "role": "coder"}]},
+    "subtasks": {"action": "split", "subtasks": [{"name": "api", "objective": "implement the endpoint"}]},
+    "artifact_id": {"action": "fetch", "artifact_id": 1},
+    "review_id": {"action": "status", "review_id": 1},
+    "step_id": {"outcome": "done", "step_id": 1, "summary": "what changed"},
+    "key": {"action": "put", "key": "env_runtime", "value": "python3.11"},
+    "fact_id": {"action": "verify", "fact_id": 1, "verdict": "confirmed"},
+    "message": {"to": "@coordinator", "message": "status update"},
+    "query": {"action": "query", "query": "auth"},
+}
+
+
+def _fix_example_for(error: str, code: str, extra: dict[str, Any]) -> str:
+    """Concrete JSON call example for every error payload (Loose-In v2 convenience)."""
+    explicit = extra.get("fix_example")
+    if isinstance(explicit, str) and explicit.strip():
+        return _scrub(explicit.strip())
+    low = str(error or "").lower()
+    match = re.search(r"\b([a-z][a-z0-9_]{1,40})\b\s+(?:is required|must be|not found|not provided|is invalid)", low)
+    if match:
+        example = _FIX_EXAMPLES.get(match.group(1))
+        if example is not None:
+            return json.dumps(example, ensure_ascii=False)
+    if code == "no_scope":
+        return json.dumps({"name": "coordinator", "role": "coordinator", "brief": "coordinate this task"})
+    if code in ("missing_param", "invalid_param"):
+        return json.dumps({"outcome": "done", "summary": "what changed and how it was verified"})
+    return json.dumps({"outcome": "done", "summary": "what changed and how it was verified"})
+
+
 def _fail(error: str, **extra: Any) -> str:
-    """Uniform actionable error payload: {ok: False, error, error_code, retryable, hint, next, ...}."""
+    """Uniform actionable error payload: {ok: False, error, error_code, retryable, hint, next, fix_example, ...}."""
     clean = _scrub(error)
     payload: dict[str, Any] = {"ok": False, "error": clean, **extra}
     code, retryable = _classify_error(clean)
@@ -713,6 +753,8 @@ def _fail(error: str, **extra: Any) -> str:
             payload["hint"] = nxt.strip()
         elif retryable:
             payload["hint"] = "Transient condition; retry the same call shortly."
+    # Wave 28.18: 100% of error payloads carry a concrete JSON fix_example string.
+    payload["fix_example"] = _fix_example_for(clean, str(payload.get("error_code") or code), extra)
     return json.dumps(payload)
 
 #: Lenient literal decoding: strict JSON first, then Python literals (single quotes, True/None),
@@ -738,6 +780,66 @@ def _loads_lenient(raw: Any) -> Any:
     return None
 
 
+def _camel_to_snake(key: Any) -> Any:
+    """Coerce a camelCase argument key to snake_case (``stepId`` -> ``step_id``)."""
+    if not isinstance(key, str) or not key or not any(ch.isupper() for ch in key):
+        return key
+    out = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", key)
+    out = re.sub(r"(?<=[A-Z])([A-Z][a-z])", r"_\1", out)
+    return out.lower()
+
+
+def _normalize_arg_keys(args: dict[str, Any]) -> dict[str, Any]:
+    """Loose-In v2: normalize top-level camelCase tool argument keys to snake_case."""
+    if not isinstance(args, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, val in args.items():
+        nk = _camel_to_snake(key)
+        if nk != key and nk in args:
+            nk = key  # an explicit snake_case key always wins
+        out[nk] = val
+    return out
+
+
+def _as_list_arg(value: Any, *, field: str = "list") -> list[Any]:
+    """Coerce a scalar or single object into a list (scalars -> arrays)."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return []
+        if s[0] in "[(" and s[-1] in "])":
+            parsed = _loads_lenient(s)
+            if isinstance(parsed, (list, tuple)):
+                return list(parsed)
+        return [value]
+    if isinstance(value, dict):
+        return [value]
+    return [value]
+
+
+#: Compound hive_submit fields that accept a scalar/single object as a 1-item array.
+_LOOSE_LIST_FIELDS: frozenset[str] = frozenset(
+    {
+        "artifacts", "facts", "checklist_completed", "claims", "artifacts_produced",
+        "reviewers", "rubric", "workers", "backlog_items",
+    }
+)
+
+
+def loose_in_v2(args: dict[str, Any], *, list_fields: Any = _LOOSE_LIST_FIELDS) -> dict[str, Any]:
+    """Loose-In v2 coercion: camelCase->snake_case keys, Python-literal lists, scalars->arrays."""
+    out = _normalize_arg_keys(args if isinstance(args, dict) else {})
+    for field in list_fields or ():
+        if field in out and out[field] is not None and not isinstance(out[field], (list, tuple, set)):
+            out[field] = _as_list_arg(out[field], field=field)
+    return out
+
+
 def _unwrap_args(raw_args: Any, *, strict: bool = False) -> dict[str, Any]:
     """Unwrap accidental {"arguments": {...}} / {"input": {...}} wrappers, JSON or Python-repr.
 
@@ -745,6 +847,8 @@ def _unwrap_args(raw_args: Any, *, strict: bool = False) -> dict[str, Any]:
     caller gets a typed ``ValueError`` that quotes the first characters it could not parse. A
     non-strict caller (a hook or an old handler that cannot return a typed refusal) keeps the
     empty mapping but the parse failure is logged, so it is never invisible.
+    Wave 28.18 Loose-In v2: camelCase keys are coerced to snake_case and single-object
+    ``artifacts``/``facts``/``checklist_completed`` scalars are coerced to arrays.
     """
     if isinstance(raw_args, str):
         parsed = _loads_lenient(raw_args)
@@ -777,8 +881,8 @@ def _unwrap_args(raw_args: Any, *, strict: bool = False) -> dict[str, Any]:
             inner_parsed = _loads_lenient(inner)
             inner = inner_parsed if isinstance(inner_parsed, dict) else None
         if isinstance(inner, dict) and inner and set(raw_args.keys()) <= set(wrap_keys):
-            return dict(inner)
-    return dict(raw_args)
+            return loose_in_v2(dict(inner))
+    return loose_in_v2(dict(raw_args))
 
 def _parse_bool(value: Any, default: bool | None = None, *, field: str = "value") -> bool | None:
     if value is None:

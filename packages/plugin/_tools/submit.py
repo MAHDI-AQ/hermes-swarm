@@ -156,6 +156,323 @@ def _fold_brain_lease(
         return {}
 
 
+# ── Wave 28.18 — compound 1-turn hive_submit helpers ────────────────────────
+def _inline_artifact_items(raw: Any) -> list[Any]:
+    """Normalize inline ``artifacts=[...]`` into ``_ingest_attachments`` items."""
+    items = _t._as_list_arg(raw, field="artifacts") if hasattr(_t, "_as_list_arg") else (raw if isinstance(raw, list) else ([raw] if raw else []))
+    out: list[Any] = []
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            s = item.strip()
+            if not s:
+                continue
+            if os.path.exists(s) or s.startswith(("swarm-blob://", "http://", "https://")):
+                out.append({"path": s})
+            else:
+                out.append({"kind": "report", "name": "artifact.md", "text": s})
+        elif isinstance(item, dict):
+            d = dict(item)
+            entry: dict[str, Any] = {}
+            kind = str(d.get("kind") or d.get("type") or "").strip().lower()
+            if kind:
+                entry["kind"] = kind
+            name = str(d.get("name") or d.get("title") or "").strip()
+            if name:
+                entry["name"] = name
+            path = str(d.get("path") or d.get("file") or "").strip()
+            if path:
+                entry["path"] = path
+            raw_text = d.get("text")
+            if raw_text is None:
+                raw_text = d.get("content")
+            if raw_text is None:
+                raw_text = d.get("body")
+            if raw_text is not None and not path:
+                entry["text"] = str(raw_text)
+                entry.setdefault("kind", "report")
+                entry.setdefault("name", name or "artifact.md")
+            caption = str(d.get("caption") or d.get("description") or "").strip()
+            if caption:
+                entry["caption"] = caption
+            if entry.get("path") or "text" in entry:
+                out.append(entry)
+        elif isinstance(item, int) and not isinstance(item, bool):
+            out.append(item)
+    return out
+
+
+def _inline_checklist_completions(raw: Any) -> list[dict[str, str]]:
+    items = _t._as_list_arg(raw, field="checklist_completed") if hasattr(_t, "_as_list_arg") else (raw if isinstance(raw, list) else ([raw] if raw else []))
+    out: list[dict[str, str]] = []
+    for item in items:
+        if isinstance(item, dict):
+            name = str(item.get("item") or item.get("name") or item.get("title") or "").strip()
+            proof = str(item.get("proof") or item.get("evidence") or item.get("summary") or "").strip()
+            if name:
+                out.append({"item": name, "proof": proof})
+        elif item is not None:
+            s = str(item).strip()
+            if s:
+                out.append({"item": s, "proof": ""})
+    return out
+
+
+def _apply_checklist_completions(
+    conn: Any,
+    scope_id: str,
+    step_pkt: Any,
+    step_id: int,
+    step_role: str,
+    raw: Any,
+    summary: str,
+) -> dict[str, Any]:
+    """Tick lease ``CHECKLIST.json`` items done *before* the early-victory gate runs."""
+    completions = _inline_checklist_completions(raw)
+    if not completions:
+        return {}
+    shift = _brain_shift_module()
+    lease_dir = ""
+    if shift is not None:
+        with contextlib.suppress(Exception):
+            lease_dir = str(
+                shift.resolve_lease_dir(
+                    step_pkt=step_pkt if isinstance(step_pkt, dict) else {},
+                    scope_id=scope_id,
+                    step_id=int(step_id or 0),
+                    role=step_role or "worker",
+                )
+                or ""
+            ).strip()
+    if not lease_dir:
+        return {"completed": [], "skipped": "no lease directory", "requested": [c["item"] for c in completions]}
+    path = Path(lease_dir) / "CHECKLIST.json"
+    items: list[dict[str, Any]] = []
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                loaded = loaded.get("items") or loaded.get("checklist") or []
+            if isinstance(loaded, list):
+                for row in loaded:
+                    if isinstance(row, dict):
+                        items.append(
+                            {
+                                "item": str(row.get("item") or row.get("title") or row.get("text") or "").strip(),
+                                "done": bool(row.get("done")),
+                                "proof": str(row.get("proof") or row.get("evidence") or ""),
+                            }
+                        )
+                    elif str(row or "").strip():
+                        items.append({"item": str(row).strip(), "done": False, "proof": ""})
+        except Exception:
+            items = []
+
+    def _matches(have: str, want: str) -> bool:
+        a, b = str(have or "").strip().lower(), str(want or "").strip().lower()
+        return bool(a and b and (a == b or b in a or a in b))
+
+    done_names: list[str] = []
+    for comp in completions:
+        want = comp["item"]
+        proof = comp["proof"] or str(summary or "")[:400]
+        hit = False
+        for it in items:
+            if _matches(it.get("item", ""), want):
+                it["done"] = True
+                if proof:
+                    it["proof"] = proof
+                done_names.append(str(it.get("item") or want))
+                hit = True
+                break
+        if not hit:
+            items.append({"item": want, "done": True, "proof": proof})
+            done_names.append(want)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except Exception as exc:
+        _t.logger.debug("inline checklist write failed (%s): %s", scope_id, exc)
+        return {"completed": [], "error": str(exc), "path": str(path)}
+    return {"completed": done_names, "path": str(path)}
+
+
+def _record_inline_facts(
+    conn: Any,
+    scope_id: str,
+    raw: Any,
+    *,
+    producer: str,
+    caller_name: str = "",
+    ctx: Any = None,
+) -> list[dict[str, Any]]:
+    """Record inline ``facts=[...]`` through the same bus API as ``hive_memory(action='put')``."""
+    if raw is None:
+        return []
+    entries = _t._as_list_arg(raw, field="facts") if hasattr(_t, "_as_list_arg") else (raw if isinstance(raw, list) else [raw])
+    valid_fn = getattr(_t, "_memory_valid_kinds", None)
+    valid_kinds: set[str] = set()
+    if callable(valid_fn):
+        with contextlib.suppress(Exception):
+            valid_kinds = {str(k).strip().lower() for k in (valid_fn() or ()) if str(k or "").strip()}
+    if not valid_kinds:
+        valid_kinds = {"env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention"}
+    out: list[dict[str, Any]] = []
+    for entry in entries:
+        key, val, kind, namespace, evidence_ref, confidence = "", None, "convention", "workspace", "", None
+        if isinstance(entry, str):
+            s = entry.strip()
+            if "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            key, val = k.strip(), v.strip()
+        elif isinstance(entry, dict):
+            d = dict(entry)
+            if "key" in d:
+                key = str(d.get("key") or "").strip()
+                val = d.get("value")
+                kind = str(d.get("kind") or "convention").strip().lower() or "convention"
+                namespace = str(d.get("namespace") or "workspace").strip().lower() or "workspace"
+                evidence_ref = str(d.get("evidence_ref") or "").strip()
+                confidence = d.get("confidence")
+            elif len(d) == 1:
+                k, v = next(iter(d.items()))
+                key, val = str(k).strip(), v
+        if not key or val is None:
+            continue
+        if isinstance(val, str) and val.strip().startswith(("{", "[")):
+            with contextlib.suppress(Exception):
+                val = json.loads(val)
+        if kind not in valid_kinds:
+            kind = "convention"
+        try:
+            conf = float(confidence) if confidence is not None else 0.8
+        except (TypeError, ValueError):
+            conf = 0.8
+        conf = max(0.0, min(1.0, conf))
+        fn = getattr(_t._bus, "fact_put", None)
+        if not callable(fn):
+            break
+        with contextlib.suppress(Exception):
+            res = fn(
+                conn,
+                scope_id,
+                key,
+                val,
+                kind=kind,
+                namespace=namespace,
+                confidence=conf,
+                author_session=producer,
+                author_name=str(caller_name or producer or "worker"),
+                evidence_ref=evidence_ref,
+            )
+            if isinstance(res, dict) and res.get("id") is not None:
+                out.append(
+                    {
+                        "fact_id": int(res.get("id") or 0),
+                        "key": str(res.get("key") or key),
+                        "kind": str(res.get("kind") or kind),
+                    }
+                )
+                wake_fn = getattr(_t._driver, "wake_fact_subscribers", None)
+                if callable(wake_fn):
+                    with contextlib.suppress(Exception):
+                        wake_fn(ctx, conn, scope_id, res.get("key") or key, res.get("value"))
+    return out
+
+
+def _apply_inline_handoff(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+    raw: Any,
+    *,
+    summary: str,
+    canon_caller: str,
+    session_id: str,
+    caller_name: str,
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Post + persist an inline ``handoff={to, summary}`` in the same submit turn."""
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        data: dict[str, Any] = {"to": "", "summary": raw.strip()}
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        return {}
+    to = str(data.get("to") or data.get("target") or "").strip()
+    h_summary = str(
+        data.get("summary")
+        if data.get("summary") is not None
+        else (data.get("message") if data.get("message") is not None else (data.get("notes") or summary or ""))
+    ).strip()
+    if not h_summary:
+        h_summary = str(summary or "").strip()
+    if not h_summary:
+        return {}
+    to_clean = to.lstrip("@#").strip()
+    target_sess = ""
+    if to_clean.lower() in ("", "coordinator", "parent"):
+        coord = _t._latest_scope_coordinator(conn, scope_id)
+        if coord is not None:
+            target_sess = str(coord["child_session"] or "")
+        to_clean = to_clean or "coordinator"
+    elif to_clean.lower() in ("all", "broadcast"):
+        to_clean = "all"
+    else:
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT child_session FROM roster WHERE scope_id = ? "
+                "AND (LOWER(TRIM(COALESCE(role_name, ''))) = ? OR child_session = ?) "
+                "AND state != 'retired' LIMIT 1",
+                (scope_id, to_clean.lower(), to_clean),
+            ).fetchone()
+            if row is not None:
+                target_sess = str(row["child_session"] or "")
+    sender_label = str(caller_name or canon_caller or session_id or "teammate")
+    body = f"Handoff from @{sender_label} to @{to_clean}: {h_summary}"[:4000]
+    msg_id, bseq = 0, 0
+    with contextlib.suppress(Exception):
+        msg_ref = _t._bus.post_msg(
+            conn,
+            scope_id,
+            sender_session=canon_caller or session_id or "worker",
+            sender_name=sender_label,
+            kind="info",
+            body=body,
+            to_session=target_sess or None,
+            audience="all" if to_clean == "all" else ("coordinator" if target_sess else "all"),
+        )
+        msg_id, bseq = _t._driver._unpack_msg_ref(msg_ref)
+    handover_written = False
+    shift = _brain_shift_module()
+    if shift is not None:
+        with contextlib.suppress(Exception):
+            proj = _t._scope_project_root(conn, scope_id)
+            if proj:
+                res_w = shift.write_handover_entry(
+                    project_root=proj,
+                    event="handoff",
+                    scope_id=scope_id,
+                    summary=h_summary[:1200],
+                    state=f"from @{sender_label} to @{to_clean}",
+                    next_priority=str(data.get("next") or "Continue from the handoff")[:400],
+                )
+                handover_written = bool(res_w) if not isinstance(res_w, dict) else bool(res_w.get("ok", True))
+    return {
+        "to": to_clean,
+        "summary": h_summary[:800],
+        "message_id": int(msg_id or 0),
+        "board_seq": int(bseq or 0),
+        "handover_written": bool(handover_written),
+    }
+
+
 def _note_evidence_rejection(conn: Any, scope_id: str, step: Any, session_id: str, attempt: Any = 0) -> None:
     """FRIC-04 + OBS-09: a submission that failed the evidence gate arms the turn flag and counts.
 
@@ -362,7 +679,7 @@ def _validate_contract_requirements(
             # is satisfiable; previously the wrapper was dropped and the contract could never pass.
             merged[k] = d_val
             merged.update(d_val)
-    for k in ("checks", "artifacts_produced", "files", "files_changed", "evidence", "evidence_refs", "attachments", "summary", "verdict", "outcome", "status"):
+    for k in ("checks", "artifacts_produced", "artifacts", "files", "files_changed", "evidence", "evidence_refs", "attachments", "summary", "verdict", "outcome", "status"):
         if k in args and args[k] is not None and args[k] != "":
             merged.setdefault(k, args[k])
     errors: list[str] = []
@@ -907,6 +1224,43 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     if stored_atts and not evidence_refs:
         evidence_refs = [str(a.get("path") or a.get("uri") or a.get("name") or "") for a in stored_atts if a.get("path") or a.get("uri") or a.get("name")]
 
+    # Wave 28.18 — inline artifacts=[...] published in the same compound submit call.
+    inline_artifacts: list[dict[str, Any]] = []
+    inline_artifact_items = _inline_artifact_items(args.get("artifacts"))
+    if inline_artifact_items:
+        try:
+            inline_artifacts = _t._ingest_attachments(
+                conn,
+                scope_row,
+                scope_id,
+                inline_artifact_items,
+                producer_session=canon_caller or step_owner or "worker",
+                step_id=step_id,
+                attempt=submit_attempt_hint,
+                ctx=ctx,
+            )
+        except ValueError as exc:
+            return _t._fail(
+                f"invalid artifacts: {exc}",
+                error_code="invalid_param",
+                scope_id=scope_id,
+                step_id=step_id,
+                fix_example='{"outcome": "done", "summary": "...", "artifacts": [{"name": "report.md", "kind": "report", "text": "..."}]}',
+            )
+        if inline_artifacts:
+            if not evidence_refs:
+                evidence_refs = [
+                    str(a.get("path") or a.get("uri") or a.get("name") or "")
+                    for a in (*stored_atts, *inline_artifacts)
+                    if a.get("path") or a.get("uri") or a.get("name")
+                ]
+            if not artifacts_produced:
+                artifacts_produced = [
+                    str(a.get("name") or a.get("path") or "") for a in inline_artifacts if a.get("name") or a.get("path")
+                ]
+            if artifacts_produced:
+                structured_bundle["artifacts_produced"] = artifacts_produced
+
     is_judge_role = bool(step_prof.can_judge or caller_is_judge)
     coerced_pass_note = ""
     if not is_judge_role and explicit_target <= 0 and not raw_verdict and raw_status in ("pass", "passed"):
@@ -1392,6 +1746,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         allowed_paths=step_pkt.get("allowed_paths"),
         read_only=step_pkt.get("read_only"),
     )
+    # Wave 28.18 — inline checklist_completed=[...] ticks lease items BEFORE the early-victory gate.
+    inline_checklist: dict[str, Any] = {}
+    if status_norm == "done" and args.get("checklist_completed") is not None:
+        inline_checklist = _apply_checklist_completions(
+            conn, scope_id, step_pkt, step_id, step_role, args.get("checklist_completed"), summary
+        )
     if (
         status_norm == "done"
         and not step_is_coord
@@ -1483,7 +1843,8 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 # non-zero exit returns a typed verification_failed with the stderr tail.
                 auto_res: dict[str, Any] | None = None
                 auto_fn = getattr(_t._bus, "run_step_evidence", None)
-                if callable(auto_fn) and args.get("auto_verify") is not False:
+                _auto_flag = args.get("auto_verify") if args.get("auto_verify") is not None else args.get("auto_oracle")
+                if callable(auto_fn) and _auto_flag is not False:
                     with contextlib.suppress(Exception):
                         auto_res = auto_fn(
                             conn,
@@ -1632,8 +1993,21 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 ),
             )
 
+    # Wave 28.18 — inline facts=[...] recorded in the same compound submit call.
+    facts_recorded: list[dict[str, Any]] = []
+    if status_norm in ("done", "failed", "blocked") and args.get("facts") is not None:
+        facts_recorded = _record_inline_facts(
+            conn,
+            scope_id,
+            args.get("facts"),
+            producer=producer,
+            caller_name=_t._caller_name(conn, scope_id, session_id),
+            ctx=ctx,
+        )
+
+    lease_fold: dict[str, Any] = {}
     if status_norm in ("done", "failed"):
-        _fold_brain_lease(
+        lease_fold = _fold_brain_lease(
             conn,
             scope_id,
             step,
@@ -1680,6 +2054,22 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     float(step.get("started_ts") or 0.0),
                     project_root=proj_root_wt,
                 )
+
+    # Wave 28.18 — inline handoff={to, summary} posted and written in the same compound submit call.
+    inline_handoff: dict[str, Any] = {}
+    if status_norm in ("done", "failed", "blocked") and args.get("handoff") is not None:
+        with contextlib.suppress(Exception):
+            inline_handoff = _apply_inline_handoff(
+                conn,
+                scope_id,
+                scope_row,
+                args.get("handoff"),
+                summary=summary,
+                canon_caller=canon_caller,
+                session_id=session_id,
+                caller_name=_t._caller_name(conn, scope_id, session_id),
+                ctx=ctx,
+            )
 
     _t._driver.signal_board_event()
     # VER-09: if this builder is resubmitting work a judge asked a question about, hand the
@@ -1764,6 +2154,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         **({"handback_files": handback_files} if handback_files else {}),
         **({"merge_queue": merge_q_res} if merge_q_res else {}),
         **({"needs_info": needs_info_reply} if needs_info_reply else {}),
+        **({"inline_artifacts": inline_artifacts} if inline_artifacts else {}),
+        **({"facts_recorded": facts_recorded} if facts_recorded else {}),
+        **({"checklist_completed": inline_checklist.get("completed") or []} if inline_checklist else {}),
+        **({"checklist_skipped": inline_checklist.get("skipped")} if inline_checklist.get("skipped") else {}),
+        **({"handoff": inline_handoff} if inline_handoff else {}),
+        **({"lease_fold": lease_fold} if lease_fold else {}),
         **({"conflict": True, "conflict_files": list(merge_q_res.get("conflict_files") or [])} if (merge_q_res and merge_q_res.get("conflict")) else {}),
         next="End your turn now to wait for review or follow-up updates.",
     )
