@@ -92,17 +92,18 @@ exit gate and pod dispatch for each wave are in
 | **28.15** | Anti-entropy, anti-literalism, `/swarm hygiene` | `in progress` — merge `03643a4` of `8ffe85b`, local verification only |
 | **28.16** | The Steward Guild: 6 `@warden`-governed RSI roles | not started |
 | **28.17** | `SkillsBench` `L3` skills and the `/swarm eval` ablation evaluator | `in progress` — merge `9061b65` of `1852d24`, local verification only |
-| **28.18** | `AX v2`, tools `v2`, skills `v2`, middleware and hooks `v2` | not started |
-| **28.19** | Radix cross-agent 3-strata prefix KV-cache optimization | not started |
+| **28.18** | `AX v2`, tools `v2`, skills `v2`, middleware and hooks `v2` | `in progress` — merges `84cc8a7` (28.18A) + `80fa5c3` (28.18B), local verification only |
+| **28.19** | Radix cross-agent 3-strata prefix KV-cache optimization | `in progress` — merge `4f0f76a` of `60b4134`, local verification only |
 | **28.20** | Zero-fatigue review UX, diff workbench, visual outbox | not started |
 | **28.21** | Native single-user surfaces: `GET /ui`, gateway, Kanban, RTL | not started |
 | **28.22** | Marketplace validation and catalog admission gate | not started |
 | **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `v28.0.0` release | not started |
 
-Recorded: `Wave 28.0`–`Wave 28.8`, `28.11`–`28.13`, `28.15` and `28.17` are logged in
-[`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code, config or version has moved off `27.0.0`
-(schema moved to v10 in Wave 28.7 and v11 in Wave 28.8) and no wave has a pushed green CI run
-for its 28.1/28.2/28.3/28.4/28.5/28.6/28.7/28.8/28.11/28.12/28.13/28.15/28.17 landing yet.
+Recorded: `Wave 28.0`–`Wave 28.8`, `28.11`–`28.13`, `28.15`, `28.17`, `28.18` and `28.19` are logged
+in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code, config or version has moved off `27.0.0`
+(schema moved to v10 in Wave 28.7, v11 in Wave 28.8 and v12 in Waves 28.10/28.16) and no wave has a
+pushed green CI run for its 28.1/28.2/28.3/28.4/28.5/28.6/28.7/28.8/28.11/28.12/28.13/28.15/28.17/28.18/28.19
+landing yet.
 
 ## Read order
 

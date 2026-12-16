@@ -41,8 +41,8 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.15** | Anti-entropy and anti-literalism: typo canonicalizer, utterance-horizon guard, keyed-slot compaction, close-time repo litter janitor, reversible `/swarm hygiene` doctor | in progress | `03643a4` (merge of pod `8ffe85b`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_15a_hygiene_core.py -q` -> `11 passed` (Python 3.11.15) | New `_hygiene/` package (`canonicalizer.py`, `horizon_filter.py`, `budget_compactor.py`, `repo_janitor.py`, `health_doctor.py`, `ref_fsck.py`) exported from `_hygiene/__init__.py`. Deferred: `/swarm hygiene` command, close-time janitor hook and live memory-guard wiring. |
 | **28.16** | "The Steward Guild": 6 specialized `@warden`-governed RSI roles off the critical path, `<= 3%` budget, 3-run canary auto-revert | in progress | `b067490` (merge of pod `332a5e0`; schema v12) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_16a_steward_guild_rsi.py -q` -> `14 passed` (Python 3.11.15) | Schema v12 (`11 -> 12`): `rsi_mutations` canary ledger (`25` tables in `ALL_TABLES`); six steward profiles in `_policies/profiles.py` and `_stewards/*` (`warden`, `canary_ledger`, `fault_locator`, `dispatcher`, six stewards), `<= 3%` budget share and 3-run canary auto-revert. Deferred: scope-close/plugin-hook registration for `dispatcher` and CLI/desktop surfaces for steward proposals. |
 | **28.17** | `SkillsBench` skill engineering: `L3` executable standard, surgical top-2 routing, `/swarm crystallize`, paired ablation evaluator `/swarm eval` | in progress | `9061b65` (merge of pod `1852d24`; YAML-order fix `5f48c12`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_17a_skillsbench_eval.py -q` -> `15 passed, 1 failed` (Python 3.11.15; the lone failure is the host-only MSYS `NtCreateDirectoryObject` `evidence_cmd` shell probe) | `_spaces/crystallizer.py` (`L3` linter/export), `_spaces/skill_router.py` (top-N routing, used by `paired_eval`), `_oracles/paired_eval.py` (paired skill/mode ablation receipts + promotion gate). Deferred: `/swarm crystallize` and `/swarm eval` commands, tool/hook wiring and skill UI. |
-| **28.18** | Agent experience `AX v2`: 6 seat packet composers, compaction-proof active seat capsule, 1-turn compound `hive_submit`, tools `v2`, `ctx.register_skill` skills `v2`, middleware/hooks `v2`, log distillation | in progress | `84cc8a7` (merge of pod `0765d14`, 28.18A only) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py -q` -> `9 passed` (Python 3.11.15) | 28.18A only: six seat packet composers + Active Seat Capsule (`_runner/packets/*`, `work_packet.py`), compound 1-turn `hive_submit`, `hive_task(action='request_helper')`, Loose-In v2 coercion and `fix_example` JSON errors, seat micro-schemas keeping exactly 9 tools. Deferred: 28.18B (post-compaction capsule hook/middleware), skills v2, log distillation and CLI/desktop surfaces; Wave 28.19 remains not started. |
-| **28.19** | DeepSeek / `RadixAttention` cross-agent 3-strata prefix-tree KV-cache optimization, `cross_agent_prefix_share_pct` and `prefill_tokens_saved` telemetry | not started | — | — | — | — |
+| **28.18** | Agent experience `AX v2`: 6 seat packet composers, compaction-proof active seat capsule, 1-turn compound `hive_submit`, tools `v2`, `ctx.register_skill` skills `v2`, middleware/hooks `v2`, log distillation | in progress | `84cc8a7` (merge of pod `0765d14`, 28.18A) + `80fa5c3` (merge of `a28809f`, 28.18B) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py packages/plugin/tests/test_v28_18b_middleware_skills.py -q` -> `18 passed` (Python 3.11.15) | 28.18A: six seat packet composers + Active Seat Capsule (`_runner/packets/*`, `work_packet.py`), compound 1-turn `hive_submit`, `hive_task(action='request_helper')`, Loose-In v2 coercion and `fix_example` JSON errors, seat micro-schemas keeping exactly 9 tools. 28.18B: `_hooks/middleware.py` `tool_request` middleware (pre-guardrail path virtualization into the worktree, role-as-tool repair to `hive_spawn`, bounded `middleware_trace`), Outbox staging of mutating IaC terminal calls with pre-tool fallback, `>12 KB -> <=3 KB` terminal log distillation spill, read-only namespaced `ctx.register_skill` skills v2 with 10 reference cards, and post-compaction Active Seat Capsule restore. Deferred: CLI/desktop surfaces for middleware/outbox/skills and a visual Outbox tray (Wave 28.20). |
+| **28.19** | DeepSeek / `RadixAttention` cross-agent 3-strata prefix-tree KV-cache optimization, `cross_agent_prefix_share_pct` and `prefill_tokens_saved` telemetry | in progress | `4f0f76a` (merge of pod `60b4134`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_19_radix_prefix_caching.py -q` -> `7 passed` (Python 3.11.15) | `_runner/packets/radix.py` three-strata prefix (`Stratum 0` canonical tool-schema + fixed base system, `Stratum 1` shared PINNED/NORTH_STAR/Turn-0 pack free of volatile bytes, `Stratum 2` agent tail; 16 heterogeneous agents share `>= 90%` prefix chars), `schemas.py` canonical schema JSON/digest (`RADIX_SCHEMA_VERSION = 1`), provider-gated sticky scope cache-affinity hint in `_runner/hermes_bridge.py`, warm-teammate preference inside the cache TTL in `_runner/wake_steer.py`, prefix telemetry in `_board/telemetry_shared.py` and desktop `05a-telemetry-hud.js`. No DDL: schema stays v12 / `25` tables. Deferred: live provider/model prefix-cache execution and backend-measured latency/token savings (affinity is provider-gated, telemetry is locally observed), plus CLI surfaces for prefix telemetry. |
 | **28.20** | Zero-fatigue review UX: anti-gold-plating gate, 🔴/🟡/🟢 attention-zone receipt, interactive diff workbench, visual outbox staging tray, `/swarm undo --external` | not started | — | — | — | — |
 | **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | not started | — | — | — | — |
 | **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | not started | — | — | — | — |
@@ -929,9 +929,93 @@ coercion with `fix_example` JSON errors, and seat micro-schemas while preserving
 - [x] New wave tests, Python `3.11.15`:
       `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py -q` -> `9 passed`.
 
-**Deferred segments (named, not silent).** 28.18B (post-compaction Active Seat Capsule hook/middleware),
-`ctx.register_skill` skills v2, middleware/hooks v2 and log distillation are not in this pod, along with
-CLI/desktop surfaces; Wave 28.19 remains `not started`.
+**Deferred segments (named, not silent).** CLI/desktop surfaces for middleware, Outbox staging and
+skills are deferred, along with a visual Outbox tray (Wave 28.20); the 28.18A core and 28.18B segments
+are both unit-verified below.
+
+### Wave 28.18B — `tool_request` middleware, outbox staging, log distillation and L3 skills v2
+
+Integrated as merge `80fa5c3` of pod `a28809f` (28.18B). Adds `_hooks/middleware.py` (`tool_request`
+middleware: pre-guardrail path virtualization from `project_root` into the caller's worktree,
+role-as-tool repair into `hive_spawn`, bounded in-RAM `middleware_trace`), stages mutating IaC terminal
+commands into `<project_root>/.swarm/outbox/` with a non-error `staged_in_outbox` confirmation (and a
+pre-tool blocking fallback), spills terminal outputs above `log_spill_threshold_chars` (default `12000`,
+`0 = off`) to `$SWARM_LEASE_DIR/raw_logs/cmd_<seq>.log` with a `<= 3 KB` failure digest, restores the
+Active Seat Capsule in the post-compaction context, and ships read-only namespaced `ctx.register_skill`
+skills v2 with 10 L3 reference cards. Registration is fail-safe when the host has no
+`register_middleware`.
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_18b_middleware_skills.py -q` -> `9 passed`.
+- [x] Combined 28.18 tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py packages/plugin/tests/test_v28_18b_middleware_skills.py -q`
+      -> `18 passed`.
+
+**Deferred segments (named, not silent).** CLI/desktop surfaces for the middleware trace, Outbox
+entries and skills remain deferred; the visual Outbox tray is Wave 28.20.
+
+### Wave 28.19 — Radix 3-strata cross-agent prefix caching
+
+Integrated as merge `4f0f76a` of pod `60b4134` (28.19). Adds `_runner/packets/radix.py` with the
+byte-ordered three strata: Stratum 0 (canonical sorted-key compact `hive_*` tool-schema JSON from
+`schemas.py` plus a fixed base system block, identical for every seat), Stratum 1 (`PINNED.md`,
+`NORTH_STAR.md`, shared scope vision and the Turn-0 workspace context pack, free of timestamps/UUIDs/
+live counters), and Stratum 2 (agent seat/objective/COMPASS tail). Adds `RADIX_SCHEMA_VERSION = 1`
+and canonical schema JSON/digest helpers in `schemas.py`, a provider-gated sticky scope cache-affinity
+hint in `_runner/hermes_bridge.py`, warm-teammate wake preference inside the cache TTL in
+`_runner/wake_steer.py`, `cross_agent_prefix_share_pct` / `prefill_tokens_saved` telemetry in
+`_board/telemetry_shared.py`, and the matching HUD block in `packages/desktop/src/05a-telemetry-hud.js`.
+No DDL is added: `SCHEMA_VERSION` stays `12` with `25` tables in `ALL_TABLES`.
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_19_radix_prefix_caching.py -q` -> `7 passed`
+      (includes 16 heterogeneous agents sharing `>= 90%` prefix chars, provider-gated affinity, warm
+      wake preference and prefix telemetry).
+- [x] Desktop bundle rebuilt with `node packages/desktop/build.mjs` (`29` modules, `node --check OK`);
+      the rebuilt `plugin.js` is byte-identical to the merged bundle.
+
+**Deferred segments (named, not silent).** Live provider/model prefix-cache execution and
+backend-measured latency/token savings are deferred (the affinity hint is provider-gated and the
+telemetry is locally observed); CLI surfaces for prefix telemetry are deferred.
+
+### Integration verification (waves 28.18B → 28.19)
+
+- [x] Both pod branches merged in order onto `v28-master` from `5f90586` with `--no-ff` merge
+      commits: `80fa5c3` (wave/28.18b, pod `a28809f`) and `4f0f76a` (wave/28.19, pod `60b4134`).
+      Both pods were based on `0765d14` and merged with zero conflicts; the `wave/28.18b` and
+      `wave/28.19` branches are preserved. `master` and all tags were untouched.
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_18b_middleware_skills.py -q` -> `9 passed`;
+      `python -m pytest packages/plugin/tests/test_v28_19_radix_prefix_caching.py -q` -> `7 passed`;
+      `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py packages/plugin/tests/test_v28_18b_middleware_skills.py packages/plugin/tests/test_v28_19_radix_prefix_caching.py -q`
+      -> `25 passed`.
+- [x] Full suite at code head `4f0f76a`, no `--deselect`, no `--basetemp`, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests -q` -> **`3 failed, 2096 passed, 18 skipped, 1 warning
+      in 1137.02s`**. Baseline `5f90586` full suite in a clean worktree, same command and interpreter:
+      **`3 failed, 2080 passed, 18 skipped, 1 warning in 935.38s`**. Classification:
+      - `test_v25_ops_recovery.py::test_missing_yaml_override_is_typed_not_silent` and
+        `test_v27_wave2c_domain_visual_oracles.py::test_visual_helper_reports_a_missing_asset_as_a_warning_not_a_failure`
+        fail on both baseline and integrated head — pre-existing full-suite order interactions in
+        files untouched by these waves (not regressions).
+      - `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` failed only on the
+        stale `§2` inventory before regeneration; it passes after `verify_doc_truth.py --write` below.
+      - `test_v25_policies_facade.py::test_role_profile_objects_round_trip_through_capability_code`
+        failed on baseline `5f90586` but passes on the integrated head — not introduced here.
+      - The pass delta `2080 -> 2096` is exactly the `16` new wave cases (`9` + `7`).
+- [x] Desktop: `node packages/desktop/build.mjs` -> `29` modules, `node --check OK`, rebuilt
+      `plugin.js` byte-identical to the merged bundle; `node packages/desktop/tests/surface.test.mjs`
+      -> `ALL CHECKS PASSED`; `node packages/desktop/tests/wave4c.test.mjs` -> `ALL WAVE 4C CHECKS
+      PASSED`; `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS
+      PASSED`.
+- [x] Schema/doc truth: neither wave adds DDL — `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`
+      and `25` tables in `ALL_TABLES` are unchanged (`RADIX_SCHEMA_VERSION = 1` versions the
+      canonical prompt-schema block, not the SQLite schema). `docs/ARCHITECTURE.md` §2 regenerated
+      last with `python scripts/verify_doc_truth.py --write`; `scripts/verify_doc_truth.py` ->
+      `doc truth: OK`.
+
+**Integration residuals (named, not silent).** Wave rows 28.18 and 28.19 stay `in progress` until
+the pushed CI run measuring this integration docs head is green; deferred segments are named in their
+sections above.
 
 ### Integration verification (waves 28.8 → 28.11 → 28.12 → 28.17 → 28.13 → 28.15)
 
