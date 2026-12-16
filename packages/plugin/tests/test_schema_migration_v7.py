@@ -154,7 +154,7 @@ def test_v7_schema_has_exactly_seven_tables_and_no_triggers_or_views(tmp_path, m
         assert set(store_schema.V18_TABLES) <= tables
         assert set(store_schema.V19_TABLES) <= tables
         assert {"claim_history", "worktrees", "scope_counters", "runtime_kv", "member_snapshots"} <= tables
-        assert len(tables) == len(store_schema.ALL_TABLES) == 22
+        assert len(tables) == len(store_schema.ALL_TABLES) == 23
         assert triggers == []
         assert views == []
         assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION

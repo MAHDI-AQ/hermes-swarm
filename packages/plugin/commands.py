@@ -3644,14 +3644,45 @@ def _say_text(ctx: Any, session: str, target: str, message: str) -> str:
     )
 
 
+def _wrap_text(ctx: Any, session: str, rest: str = "") -> str:
+    """`/swarm wrap [--dry]` — 30s graceful wrap-up synthesis posted as a pinned status card."""
+    dry = any(w.lower() in ("--dry", "--dry-run", "dry") for w in (rest or "").split())
+    conn, must_close, scope_id, err = _reversibility_conn(session)
+    if conn is None:
+        return f"hermes-swarm: /swarm wrap unavailable — {err}."
+    try:
+        mod = _tools_module()
+        fn = getattr(mod, "swarm_wrap_helper", None) if mod is not None else None
+        if not callable(fn):
+            return "hermes-swarm: /swarm wrap is unavailable on this host."
+        raw = fn(conn, scope_id, session_id=session, post_summary=not dry)
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(data, Mapping) or not data.get("ok"):
+            detail = _rs._flat((data.get("error") if isinstance(data, Mapping) else "") or "refused", 140)
+            return f"hermes-swarm: wrap synthesis failed — {detail}."
+        lines = [f"hermes-swarm wrap — {_rs._flat(data.get('summary') or '', 240)}"]
+        if data.get("posted"):
+            lines.append("  pinned status card posted on the board")
+        elif dry:
+            lines.append("  dry preview (nothing posted)")
+        lines.append("  /swarm status shows the full board · /swarm stop ends the swarm")
+        return "\n".join(lines)
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        return f"hermes-swarm: wrap synthesis failed ({_rs._flat(str(exc), 120)})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
 def _qol_dispatch(ctx: Any, session: str, raw: str) -> str | None:
-    """Dispatch the Wave 28.6B QoL verbs; ``None`` when *raw* is not one of them."""
+    """Dispatch the Wave 28.6B/28.7 QoL verbs; ``None`` when *raw* is not one of them."""
     words = (raw or "").split()
     if not words:
         return None
     head = words[0].lower()
     if head in ("help", "?"):
         return _help_text(" ".join(words[1:]).strip())
+    if head == "wrap":
+        return _wrap_text(ctx, session, " ".join(words[1:]).strip())
     if head == "suggest":
         return _suggest_text(ctx, session)
     if head in ("dry-run", "dryrun"):

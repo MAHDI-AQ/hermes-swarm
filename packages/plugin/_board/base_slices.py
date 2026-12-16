@@ -261,6 +261,10 @@ def _load_base_room_slices(
         return round(total, 4)
 
     # Cached per-scope counts across the whole root tree for scopes_tree & tree_counts
+    # Wave 28.7B Board 2.0 base metadata: per-scope channels, semantic kinds, side huddles,
+    # and zero-token reactions. Everything is derived from existing columns/tables discovered
+    # via msg_cols / sqlite_master — no schema DDL is duplicated here. Cached on the message
+    # watermark so step/claim-only edits stay query-free (test_v24_wave2_board_perf).
     msg_cnt_key = (wm["scopes"], wm["messages"])
     msg_cnt_slot = sc_cache.get("msg_cnt_slot") if sc_cache is not None else None
     if msg_cnt_slot is not None and msg_cnt_slot[0] == msg_cnt_key:
@@ -274,6 +278,74 @@ def _load_base_room_slices(
             msg_counts_by_scope[str(mc_row[0])] = int(mc_row[1] or 0)
         if sc_cache is not None:
             sc_cache["msg_cnt_slot"] = (msg_cnt_key, msg_counts_by_scope)
+
+    board_v2_slot = sc_cache.get("board_v2_slot") if sc_cache is not None else None
+    if board_v2_slot is not None and board_v2_slot[0] == msg_cnt_key:
+        (
+            channel_counts_by_scope,
+            kind_counts_by_scope,
+            huddle_counts_by_scope,
+            reaction_counts_by_scope,
+            reaction_kinds_by_scope,
+        ) = board_v2_slot[1]
+    else:
+        chan_expr = "COALESCE(NULLIF(channel,''),'main')" if "channel" in msg_cols else "'main'"
+        channel_counts_by_scope = {}
+        for c_row in conn.execute(
+            f"SELECT scope_id, {chan_expr} AS ch, COUNT(*) FROM messages "
+            f"WHERE scope_id IN ({marks}) GROUP BY scope_id, {chan_expr}",
+            all_scope_ids,
+        ):
+            _c_sk = str(c_row[0])
+            _c_ch = str(c_row[1] or "main")
+            channel_counts_by_scope.setdefault(_c_sk, {})[_c_ch] = int(c_row[2] or 0)
+        kind_col_expr = "COALESCE(NULLIF(kind,''),'info')" if "kind" in msg_cols else "'info'"
+        kind_counts_by_scope = {}
+        for k_row in conn.execute(
+            f"SELECT scope_id, {kind_col_expr} AS kd, COUNT(*) FROM messages "
+            f"WHERE scope_id IN ({marks}) GROUP BY scope_id, {kind_col_expr}",
+            all_scope_ids,
+        ):
+            _k_sk = str(k_row[0])
+            _k_kd = str(k_row[1] or "info")
+            kind_counts_by_scope.setdefault(_k_sk, {})[_k_kd] = int(k_row[2] or 0)
+        huddle_counts_by_scope = {sid: 0 for sid in all_scope_ids}
+        if "thread_kind" in msg_cols and "thread_id" in msg_cols:
+            for h_row in conn.execute(
+                f"SELECT scope_id, COUNT(DISTINCT thread_id) FROM messages "
+                f"WHERE scope_id IN ({marks}) AND LOWER(COALESCE(thread_kind,''))='huddle' "
+                f"AND COALESCE(thread_id,'')!='' GROUP BY scope_id",
+                all_scope_ids,
+            ):
+                huddle_counts_by_scope[str(h_row[0])] = int(h_row[1] or 0)
+        reaction_counts_by_scope = {sid: 0 for sid in all_scope_ids}
+        reaction_kinds_by_scope = {sid: {} for sid in all_scope_ids}
+        has_reactions_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reactions' LIMIT 1"
+        ).fetchone() is not None
+        if has_reactions_tbl:
+            for r_row in conn.execute(
+                f"SELECT scope_id, reaction, COUNT(*) FROM message_reactions "
+                f"WHERE scope_id IN ({marks}) GROUP BY scope_id, reaction",
+                all_scope_ids,
+            ):
+                _r_sk = str(r_row[0])
+                _r_kind = str(r_row[1] or "")
+                _r_n = int(r_row[2] or 0)
+                reaction_counts_by_scope[_r_sk] = reaction_counts_by_scope.get(_r_sk, 0) + _r_n
+                if _r_kind:
+                    reaction_kinds_by_scope.setdefault(_r_sk, {})[_r_kind] = _r_n
+        if sc_cache is not None:
+            sc_cache["board_v2_slot"] = (
+                msg_cnt_key,
+                (
+                    channel_counts_by_scope,
+                    kind_counts_by_scope,
+                    huddle_counts_by_scope,
+                    reaction_counts_by_scope,
+                    reaction_kinds_by_scope,
+                ),
+            )
 
     claim_cnt_key = (wm["scopes"], wm["claims"])
     claim_cnt_slot = sc_cache.get("claim_cnt_slot") if sc_cache is not None else None
@@ -302,6 +374,13 @@ def _load_base_room_slices(
             artifact_counts_by_scope[str(ac_row[0])] = int(ac_row[1] or 0)
         if sc_cache is not None:
             sc_cache["art_cnt_slot"] = (art_cnt_key, artifact_counts_by_scope)
+
+    def _ordered_board_channels(counts: dict[str, int]) -> list[str]:
+        _pref = {"main": 0, "general": 0, "announcements": 1, "contracts": 2, "chore": 3}
+        return sorted(counts.keys(), key=lambda ch: (_pref.get(ch, 4), ch))
+
+    def _kind_total(scope_ids: list[str], kind: str) -> int:
+        return sum(int((kind_counts_by_scope.get(sid) or {}).get(kind, 0)) for sid in scope_ids)
 
     scopes_tree: list[dict[str, Any]] = []
     for sc in raw_scopes:
@@ -337,6 +416,11 @@ def _load_base_room_slices(
                 "active_count": a_cnt,
                 "step_count": len(sc_steps),
                 "message_count": msg_counts_by_scope.get(sid, 0),
+                "channels": _ordered_board_channels(channel_counts_by_scope.get(sid, {})),
+                "channel_counts": dict(channel_counts_by_scope.get(sid, {})),
+                "discovery_alerts": int((kind_counts_by_scope.get(sid) or {}).get("discovery_alert", 0)),
+                "huddles": int(huddle_counts_by_scope.get(sid, 0)),
+                "reactions": int(reaction_counts_by_scope.get(sid, 0)),
                 "claim_count": claim_counts_by_scope.get(sid, 0),
                 "artifact_count": artifact_counts_by_scope.get(sid, 0),
                 "step_counts": {
@@ -360,6 +444,12 @@ def _load_base_room_slices(
         "messages": sum(s["message_count"] for s in scopes_tree),
         "claims": sum(s["claim_count"] for s in scopes_tree),
         "artifacts": sum(s["artifact_count"] for s in scopes_tree),
+        "channels": len({ch for _c in channel_counts_by_scope.values() for ch in _c}),
+        "discovery_alerts": _kind_total(all_scope_ids, "discovery_alert"),
+        "huddles": sum(huddle_counts_by_scope.values()),
+        "reactions": sum(reaction_counts_by_scope.values()),
+        "handoffs": _kind_total(all_scope_ids, "handoff"),
+        "contracts": _kind_total(all_scope_ids, "contract"),
     }
 
     is_all_scopes = req_scope.lower() == "all"
@@ -367,6 +457,20 @@ def _load_base_room_slices(
     active_scope_id = "all" if is_all_scopes else str(active_row["scope_id"])
     target_scope_ids = list(all_scope_ids) if is_all_scopes else [active_scope_id]
     target_marks = ",".join("?" * len(target_scope_ids))
+
+    target_channel_counts: dict[str, int] = {}
+    for _t_sid in target_scope_ids:
+        for _ch, _n in (channel_counts_by_scope.get(_t_sid) or {}).items():
+            target_channel_counts[_ch] = target_channel_counts.get(_ch, 0) + int(_n or 0)
+    target_channels = _ordered_board_channels(target_channel_counts)
+    target_kind_counts: dict[str, int] = {}
+    for _t_sid in target_scope_ids:
+        for _kd, _n in (kind_counts_by_scope.get(_t_sid) or {}).items():
+            target_kind_counts[_kd] = target_kind_counts.get(_kd, 0) + int(_n or 0)
+    base_reaction_kinds: dict[str, int] = {}
+    for _t_sid in target_scope_ids:
+        for _rk, _n in (reaction_kinds_by_scope.get(_t_sid) or {}).items():
+            base_reaction_kinds[_rk] = base_reaction_kinds.get(_rk, 0) + int(_n or 0)
 
     # Build breadcrumbs from root down to active_row
     breadcrumbs: list[dict[str, Any]] = []
@@ -417,6 +521,7 @@ def _load_base_room_slices(
         "watchdog_muted": bool(active_row.get("watchdog_muted")),
         "domain_profile": str(active_row.get("domain_profile") or "auto"),
         "cost_usd": _subtree_cost(str(root_scope["scope_id"]) if is_all_scopes else active_scope_id),
+        "channels": target_channels,
         "breadcrumbs": breadcrumbs,
     }
 
@@ -588,6 +693,14 @@ def _load_base_room_slices(
         "last_msg_by_sender": last_msg_by_sender,
         "cursor_max_by_session": cursor_max_by_session,
         "unread_by_session": unread_by_session,
+        "board_channels": target_channels,
+        "board_channel_counts": target_channel_counts,
+        "channel_counts_by_scope": channel_counts_by_scope,
+        "kind_counts_by_scope": kind_counts_by_scope,
+        "huddle_counts_by_scope": huddle_counts_by_scope,
+        "reaction_counts_by_scope": reaction_counts_by_scope,
+        "board_kind_counts": target_kind_counts,
+        "board_reaction_kinds": base_reaction_kinds,
     }
 
 
@@ -798,7 +911,7 @@ def _compute_slice_revs(
 
     slice_revs = {
         "overview": _slice_hash((overview_for_hash, needs_you, human_escalations, internal_escalations, ui_prefs)),
-        "board": f"{board_head_seq}:{len(messages)}:{total_messages}:{eff_board_before}",
+        "board": f"{board_head_seq}:{len(messages)}:{total_messages}:{eff_board_before}:{_slice_hash(wm['messages'])}",
         "members": _slice_hash([
             (
                 m["session"],

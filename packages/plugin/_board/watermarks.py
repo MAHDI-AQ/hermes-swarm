@@ -220,13 +220,22 @@ def _fetch_room_watermarks(
     )
     params.extend(in_params)
 
-    # 4. messages + cursors
+    # 4. messages + reactions + cursors. Reaction-only mutations (Board 2.0 zero-token
+    # reactions) must advance the messages watermark so the board rev/slices invalidate.
+    react_part = ""
+    if "message_reactions" in tables:
+        react_part = (
+            f" || '|' || COALESCE((SELECT COUNT(*) || ',' || COALESCE(MAX(id),0) "
+            f"FROM message_reactions WHERE {in_clause}), '0,0')"
+        )
     selects.append(
         f"(SELECT COUNT(*) || '|' || COALESCE(MAX(id),0) || '|' || COALESCE(MAX({ms_bseq}),0) || '|' || "
-        f"COALESCE(MAX({ms_res}),0) || '|' || COALESCE(SUM({ms_res_cnt}),0) || '|' || COALESCE(SUM({ms_pin}),0) "
-        f"FROM messages WHERE {in_clause})"
+        f"COALESCE(MAX({ms_res}),0) || '|' || COALESCE(SUM({ms_res_cnt}),0) || '|' || COALESCE(SUM({ms_pin}),0)"
+        f"{react_part} FROM messages WHERE {in_clause})"
     )
     params.extend(in_params)
+    if "message_reactions" in tables:
+        params.extend(in_params)
     if "cursors" in tables:
         selects.append(
             f"(SELECT COUNT(*) || '|' || COALESCE(SUM(last_read),0) || '|' || COALESCE(MAX(last_read),0) "
