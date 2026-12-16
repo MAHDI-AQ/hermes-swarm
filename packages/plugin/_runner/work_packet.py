@@ -2096,19 +2096,21 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(f"Acceptance:\n{acceptance}")
     # Wave 28.8 (Orchestration 2.0): Shared Turn-0 Workspace Context Pack mounted into Stratum 1
     # before any agent-specific assignment details, byte-identical across teammates for the scope.
-    with contextlib.suppress(Exception):
-        from . import shared_context as _shared_context
+    # Blinded judges must never receive the workspace file tree / excerpts.
+    if not is_blinded:
+        with contextlib.suppress(Exception):
+            from . import shared_context as _shared_context
 
-        _sc_targets = _shared_context.scope_target_paths(conn, scope_id)
-        _pack_text = _shared_context.packet_section(
-            conn,
-            scope_id,
-            project_root_pkt,
-            _sc_targets,
-            budget_chars=8000,
-        )
-        if _pack_text:
-            lines.append(_pack_text)
+            _sc_targets = _shared_context.scope_target_paths(conn, scope_id)
+            _pack_text = _shared_context.packet_section(
+                conn,
+                scope_id,
+                project_root_pkt,
+                _sc_targets,
+                budget_chars=8000,
+            )
+            if _pack_text:
+                lines.append(_pack_text)
     if eff.can_write:
         lines.append(f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}")
     else:
