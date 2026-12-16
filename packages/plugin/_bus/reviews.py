@@ -1,7 +1,7 @@
 """Swarm bus submodule: reviews."""
 from __future__ import annotations
 
-import json, re, sqlite3
+import hashlib, json, re, sqlite3
 from typing import Any
 
 from ._ref import bus_ref as _b
@@ -105,6 +105,112 @@ def _redact_sealed_cr_entry(
         cc["findings"] = clean_findings
     return cc
 
+def _rget(row: sqlite3.Row | dict[str, Any], key: str, default: Any = None) -> Any:
+    """Read one optional column from a sqlite Row/dict (pre-migration rows may lack it)."""
+    try:
+        val = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if val is None else val
+
+
+def _json_list(raw: Any) -> list[Any]:
+    val = _b._decode_json_val(raw)
+    return val if isinstance(val, list) else []
+
+
+def review_commitment_hash(summary: str, *, reviewer_session: str = "", round_num: int = 1) -> str:
+    """Deterministic Round-1 commitment hash binding reviewer, round and summary text."""
+    norm = re.sub(r"\s+", " ", str(summary or "").strip())
+    payload = f"r{int(round_num or 1)}:{str(reviewer_session or '').strip()}:{norm}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def review_flip_justification(
+    *,
+    falsifier: str = "",
+    tool_output: str = "",
+    new_evidence: str = "",
+    verified_tool_output: str = "",
+) -> dict[str, Any]:
+    """Wave 28.10 anti-fold gate: a Round-2 flip needs a concrete falsifier or new tool output."""
+    falsifier_clean = str(falsifier or "").strip()[:2000]
+    evidence_clean = str(tool_output or verified_tool_output or new_evidence or "").strip()[:4000]
+    return {
+        "ok": bool(falsifier_clean or evidence_clean),
+        "falsifier": falsifier_clean,
+        "tool_output": evidence_clean,
+        "requires": "a new verified tool output or a concrete falsifier refuting the round-1 objection",
+    }
+
+
+def _compute_dissents(votes: list[Any]) -> list[dict[str, Any]]:
+    """Every Round-1 request_changes objection with no justified Round-2 refutation."""
+    clean_votes = [v for v in votes if isinstance(v, dict)]
+    by_reviewer: dict[str, list[dict[str, Any]]] = {}
+    for v in clean_votes:
+        sess = str(v.get("reviewer_session") or "").strip()
+        if sess:
+            by_reviewer.setdefault(sess, []).append(v)
+    out: list[dict[str, Any]] = []
+    for sess, rows in by_reviewer.items():
+        rows_sorted = sorted(rows, key=lambda x: (int(x.get("round") or 1), float(x.get("ts") or 0.0)))
+        r1_objects = [v for v in rows_sorted if int(v.get("round") or 1) == 1 and str(v.get("decision") or "") == "request_changes"]
+        if not r1_objects:
+            continue
+        r1 = r1_objects[-1]
+        latest = rows_sorted[-1]
+        latest_round = int(latest.get("round") or 1)
+        latest_decision = str(latest.get("decision") or "")
+        refuted = bool(
+            latest_round >= 2
+            and latest_decision == "approve"
+            and (str(latest.get("falsifier") or "").strip() or str(latest.get("tool_output") or "").strip())
+        )
+        if refuted:
+            continue
+        out.append(
+            {
+                "reviewer_session": sess,
+                "reviewer_name": str(r1.get("reviewer_name") or latest.get("reviewer_name") or "").strip()[:128],
+                "round": 1,
+                "objection": str(r1.get("rationale") or r1.get("summary") or "").strip()[:4000],
+                "status": "unrefuted",
+                "final_decision": latest_decision or "request_changes",
+                "final_round": latest_round,
+                "held": bool(latest_decision == "request_changes"),
+                "ts": float(r1.get("ts") or 0.0),
+            }
+        )
+    return out
+
+
+def _format_dissent_box_text(warnings: list[dict[str, Any]]) -> str:
+    """Render the Protected Minority Dissent Box included on final receipts."""
+    bar = "─" * 56
+    lines = [f"┌─ PROTECTED MINORITY DISSENT BOX {bar[:25]}"]
+    if not warnings:
+        lines.append("│ No unrefuted minority dissent.")
+        lines.append(f"└{bar}")
+        return "\n".join(lines)
+    for i, w in enumerate(warnings):
+        if i:
+            lines.append(f"├{bar}")
+        who = str(w.get("reviewer_name") or w.get("reviewer") or w.get("reviewer_session") or "reviewer").strip()
+        if who and not who.startswith("@"):
+            who = f"@{who}"
+        lines.append(
+            f"│ Review #{w.get('review_id', '?')} · {w.get('artifact_ref', '')} · minority {who} · status: {w.get('status', 'unrefuted')}"
+        )
+        objection = str(w.get("objection") or w.get("rationale") or "(no rationale recorded)").strip()
+        lines.append(f"│   Round-1 objection: {objection}")
+        final_dec = str(w.get("final_decision") or "").strip()
+        if final_dec:
+            lines.append(f"│   Final vote: {final_dec} (round {w.get('final_round', '?')})")
+    lines.append(f"└{bar}")
+    return "\n".join(lines)
+
+
 def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *, viewer_session: str = "") -> dict[str, Any]:
     d = dict(r)
     scope_id = str(d["scope_id"])
@@ -125,9 +231,27 @@ def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *,
     all_crs = _b._decode_json_val(d.get("crs_json"))
     if not isinstance(all_crs, list):
         all_crs = []
-    sealed = blind and state == "open"
+    blind_round = bool(int(_rget(d, "blind_round", 0) or 0))
+    # Wave 28.10: ``blind_round`` seals only Round 1 (commit-before-read); Round 2 is an
+    # open cross-examination where peers read each other's Round-1 conclusions.
+    sealed = blind and state == "open" and not (blind_round and cur_round >= 2)
+    protected_dissent = bool(int(_rget(d, "protected_dissent", 0) or 0)) or blind_round
+    all_commitments = _json_list(_rget(d, "commitments_json", "[]"))
+    cur_commitments = [c for c in all_commitments if isinstance(c, dict) and int(c.get("round") or 1) == cur_round]
+    all_dissents = _json_list(_rget(d, "dissents_json", "[]"))
+    if not all_dissents and all_votes:
+        all_dissents = _compute_dissents(all_votes)
     viewer_ids = _review_viewer_aliases(conn, scope_id, viewer_session)
     author_ids = _review_viewer_aliases(conn, scope_id, str(d.get("author_session") or ""))
+    viewer_committed = any(str(c.get("reviewer_session") or "") in viewer_ids for c in cur_commitments) if viewer_ids else False
+    round1_open = bool(blind_round and cur_round == 1 and state == "open")
+    is_peer_viewer = bool(viewer_ids) and not (viewer_ids & author_ids) if author_ids else bool(viewer_ids)
+    commitments_sealed = bool(round1_open and not viewer_committed)
+    commit_required = bool(round1_open and not viewer_committed and is_peer_viewer)
+    if commitments_sealed:
+        visible_commitments = [c for c in cur_commitments if str(c.get("reviewer_session") or "") in viewer_ids]
+    else:
+        visible_commitments = cur_commitments
     cur_round_votes = [v for v in all_votes if isinstance(v, dict) and int(v.get("round") or 1) == cur_round]
     if sealed:
         visible_votes = [v for v in all_votes if isinstance(v, dict) and str(v.get("reviewer_session") or "") in viewer_ids]
@@ -161,6 +285,8 @@ def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *,
         "quorum_met": bool(approvals >= need_approvals and changes == 0),
         "blind": blind,
         "sealed": sealed,
+        "blind_round": blind_round,
+        "protected_dissent": protected_dissent,
         "round": cur_round,
         "max_rounds": max_rounds,
         "state": state,
@@ -168,6 +294,14 @@ def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *,
         "votes_cast_count": len(cur_round_votes),
         "votes_expected": expected_n,
         "change_requests": visible_crs,
+        "commitments": visible_commitments,
+        "commitments_total": len(cur_commitments),
+        "commitments_sealed": commitments_sealed,
+        "viewer_committed": viewer_committed,
+        "commit_required": commit_required,
+        "peer_conclusions_blocked": bool(commitments_sealed),
+        "dissent_warnings": [] if sealed else all_dissents,
+        "dissent_count": 0 if sealed else len(all_dissents),
         "created_ts": float(d.get("created_ts") or 0.0),
         "updated_ts": float(d.get("updated_ts") or 0.0),
     }
@@ -184,8 +318,16 @@ def review_open(
     quorum: dict[str, Any] | None = None,
     blind: bool = True,
     max_rounds: int = 2,
+    blind_round: bool = False,
+    protected_dissent: bool | None = None,
 ) -> dict[str, Any]:
-    """Open a blinded or transparent structured peer review with quorum convergence tracking."""
+    """Open a blinded or transparent structured peer review with quorum convergence tracking.
+
+    ``blind_round=True`` (Wave 28.10) adds commit-before-read Round 1 isolation and an
+    anti-fold Protected Minority Dissent box: peers must persist a Round-1 commitment before
+    reading sibling conclusions, and a Round-2 flip from ``request_changes`` to ``approve``
+    is refused without a concrete falsifier or verified tool output.
+    """
     ref_clean = (artifact_ref or "").strip()[:256]
     if not scope_id or not ref_clean:
         raise ValueError("scope_id and artifact_ref are required")
@@ -208,12 +350,15 @@ def review_open(
         of_n = max(need_app, int(q_raw.get("of") or len(rev_list) or need_app))
         q_obj = {"approve": need_app, "of": of_n}
         now = _b._now()
+        blind_round_flag = bool(blind_round)
+        protect_flag = bool(blind_round_flag if protected_dissent is None else protected_dissent)
         rid = int(conn.execute(
-            "INSERT INTO reviews(scope_id, artifact_ref, author_session, author_name, rubric_json, reviewers_json, quorum_json, blind, round, max_rounds, state, votes_json, crs_json, created_ts, updated_ts)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', '[]', '[]', ?, ?)",
+            "INSERT INTO reviews(scope_id, artifact_ref, author_session, author_name, rubric_json, reviewers_json, quorum_json, blind, round, max_rounds, state, votes_json, crs_json, blind_round, protected_dissent, commitments_json, dissents_json, created_ts, updated_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', '[]', '[]', ?, ?, '[]', '[]', ?, ?)",
             (scope_id, ref_clean, a_canon, a_name, json.dumps([str(x) for x in (rubric or [])], ensure_ascii=False),
              json.dumps(rev_list, ensure_ascii=False), json.dumps(q_obj, ensure_ascii=False),
-             1 if blind else 0, max(1, int(max_rounds or 2)), now, now),
+             1 if blind else 0, max(1, int(max_rounds or 2)), 1 if blind_round_flag else 0,
+             1 if protect_flag else 0, now, now),
         ).lastrowid or 0)
         row = conn.execute("SELECT * FROM reviews WHERE id=?", (rid,)).fetchone()
         assert row is not None
@@ -235,6 +380,210 @@ def _review_listed_aliases(conn: sqlite3.Connection, scope_id: str, raw_reviewer
                     if rm.get(k):
                         aliases.add(str(rm[k]))
     return clean_list, aliases
+
+
+def review_commit(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    review_id: int,
+    *,
+    reviewer_session: str,
+    reviewer_name: str = "",
+    summary: str = "",
+    commit_hash: str = "",
+) -> dict[str, Any]:
+    """Persist a blinded Round-1 commitment (hash + summary) before peers may read siblings."""
+    if not scope_id or int(review_id or 0) <= 0 or not (reviewer_session or "").strip():
+        raise ValueError("scope_id, review_id, and reviewer_session are required")
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"review #{review_id} not found in scope {scope_id!r}", "error_code": "not_found"}
+        if not bool(int(_rget(row, "blind_round", 0) or 0)):
+            return {"ok": False, "error": "review is not blind_round", "error_code": "not_blind_round"}
+        state = str(row["state"] or "")
+        if state != "open":
+            return {"ok": False, "error": f"review #{review_id} is {state}", "error_code": "review_not_open"}
+        cur_round = int(row["round"] or 1)
+        if cur_round != 1:
+            return {"ok": False, "error": "commit-before-read applies to round 1 only", "error_code": "commit_only_round_1"}
+        rm = _b.member_row(conn, scope_id, reviewer_session)
+        canon = str(rm["child_session"]) if rm else str(reviewer_session).strip()
+        caller_ids = _review_viewer_aliases(conn, scope_id, canon) | _review_viewer_aliases(conn, scope_id, reviewer_session)
+        if str(row["author_session"] or "") and (caller_ids & _review_viewer_aliases(conn, scope_id, str(row["author_session"]))):
+            return {"ok": False, "error": "Author cannot commit on own review.", "error_code": "author_cannot_commit"}
+        rev_clean, rev_aliases = _review_listed_aliases(conn, scope_id, row["reviewers_json"])
+        if rev_clean and not (caller_ids & rev_aliases):
+            return {"ok": False, "error": "Only listed reviewers may commit to this review.", "error_code": "not_a_reviewer"}
+        summary_clean = str(summary or "").strip()[:4000]
+        if not summary_clean:
+            return {"ok": False, "error": "a non-empty commitment summary is required", "error_code": "summary_required"}
+        computed = review_commitment_hash(summary_clean, reviewer_session=canon, round_num=1)
+        explicit_hash = str(commit_hash or "").strip()[:128]
+        if explicit_hash and explicit_hash != computed:
+            return {"ok": False, "error": "commit_hash does not match the commitment summary", "error_code": "commit_hash_mismatch"}
+        rname = (reviewer_name or (str(rm.get("role_name") or "") if rm else "")).strip()[:128]
+        commitments = _json_list(_rget(row, "commitments_json", "[]"))
+        existing = next(
+            (
+                c for c in commitments
+                if isinstance(c, dict)
+                and int(c.get("round") or 1) == 1
+                and str(c.get("reviewer_session") or "") == canon
+            ),
+            None,
+        )
+        if existing is not None:
+            updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
+            assert updated is not None
+            out = _format_review(conn, updated, viewer_session=canon)
+            out["commit"] = existing
+            out["committed"] = True
+            out["already_committed"] = True
+            return out
+        now = _b._now()
+        commitment = {
+            "round": 1,
+            "reviewer_session": canon,
+            "reviewer_name": rname,
+            "summary": summary_clean,
+            "commit_hash": computed,
+            "ts": now,
+        }
+        commitments.append(commitment)
+        conn.execute(
+            "UPDATE reviews SET commitments_json=?, updated_ts=? WHERE id=?",
+            (json.dumps(commitments, ensure_ascii=False), now, int(review_id)),
+        )
+        updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
+        assert updated is not None
+        out = _format_review(conn, updated, viewer_session=canon)
+        out["commit"] = commitment
+        out["committed"] = True
+        out["already_committed"] = False
+        return out
+    return _b._run_immediate(conn, _op)
+
+
+def review_read_gate(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    review_id: int,
+    *,
+    viewer_session: str = "",
+) -> dict[str, Any]:
+    """Commit-before-read gate: may *viewer_session* read sibling Round-1 conclusions yet?"""
+    if not scope_id or int(review_id or 0) <= 0:
+        raise ValueError("scope_id and review_id are required")
+    row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
+    if row is None:
+        return {"ok": False, "error": f"review #{review_id} not found in scope {scope_id!r}", "error_code": "not_found"}
+    blind_round = bool(int(_rget(row, "blind_round", 0) or 0))
+    cur_round = int(row["round"] or 1)
+    state = str(row["state"] or "")
+    commitments = _json_list(_rget(row, "commitments_json", "[]"))
+    viewer_ids = _review_viewer_aliases(conn, scope_id, viewer_session)
+    rm = _b.member_row(conn, scope_id, viewer_session) if viewer_session else None
+    if rm is not None and rm.get("child_session"):
+        viewer_ids |= {str(rm["child_session"])}
+    viewer_committed = any(
+        isinstance(c, dict) and int(c.get("round") or 1) == 1 and str(c.get("reviewer_session") or "") in viewer_ids
+        for c in commitments
+    )
+    active = bool(blind_round and cur_round == 1 and state == "open")
+    out: dict[str, Any] = {
+        "ok": True,
+        "scope_id": scope_id,
+        "review_id": int(row["id"]),
+        "blind_round": blind_round,
+        "round": cur_round,
+        "state": state,
+        "committed": bool(viewer_committed),
+        "allowed": True,
+        "blocked": False,
+        "error_code": "",
+        "reason": "",
+        "commitments_total": len(commitments),
+    }
+    if not active:
+        out["reason"] = "blind-round gate is not active for this round/state"
+        return out
+    if viewer_committed:
+        out["reason"] = "round-1 commitment is persisted; sibling conclusions are readable"
+        return out
+    out.update(
+        {
+            "allowed": False,
+            "blocked": True,
+            "error_code": "blind_round_commit_required",
+            "reason": "Round-1 is blind: persist your own commitment hash and summary before reading sibling conclusions.",
+            "required_action": {
+                "action": "commit",
+                "review_id": int(row["id"]),
+                "fields": ["summary"],
+                "next": "Call hive_review action='commit' with your Round-1 summary, then re-read.",
+            },
+        }
+    )
+    return out
+
+
+def review_dissent_box(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    review_id: int = 0,
+    include_descendants: bool = True,
+) -> dict[str, Any]:
+    """Protected Minority Dissent Box: every unrefuted Round-1 objection for a scope tree."""
+    if not scope_id:
+        return {"ok": False, "error": "scope_id is required", "has_dissent": False, "count": 0, "warnings": [], "text": ""}
+    if int(review_id or 0) > 0:
+        rows = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=? ORDER BY id ASC", (scope_id, int(review_id))).fetchall()
+    else:
+        scopes = _review_tree_scope_ids(conn, scope_id) if include_descendants else [scope_id]
+        if not scopes:
+            scopes = [scope_id]
+        ph = ",".join("?" * len(scopes))
+        rows = conn.execute(f"SELECT * FROM reviews WHERE scope_id IN ({ph}) ORDER BY id ASC", tuple(scopes)).fetchall()
+    warnings: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        entries = _json_list(_rget(d, "dissents_json", "[]"))
+        if not entries:
+            entries = _compute_dissents(_json_list(d.get("votes_json")))
+        blind_flag = bool(int(d.get("blind") if d.get("blind") is not None else 1))
+        sealed = bool(blind_flag and str(d.get("state") or "") == "open")
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            w = dict(e)
+            w.update(
+                {
+                    "review_id": int(d["id"]),
+                    "scope_id": str(d.get("scope_id") or scope_id),
+                    "artifact_ref": str(d.get("artifact_ref") or ""),
+                    "state": str(d.get("state") or ""),
+                    "blind_round": bool(int(_rget(d, "blind_round", 0) or 0)),
+                    "protected": True,
+                }
+            )
+            if sealed:
+                w["reviewer_name"] = "minority-reviewer"
+                w["reviewer_session"] = "blinded"
+            warnings.append(w)
+    warnings.sort(key=lambda w: (int(w.get("review_id") or 0), float(w.get("ts") or 0.0)))
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "review_id": int(review_id or 0),
+        "has_dissent": bool(warnings),
+        "count": len(warnings),
+        "box_title": "PROTECTED MINORITY DISSENT BOX",
+        "warnings": warnings,
+        "text": _format_dissent_box_text(warnings),
+    }
+
 
 def review_critique(
     conn: sqlite3.Connection,
@@ -297,8 +646,18 @@ def review_vote(
     reviewer_name: str = "",
     decision: str,
     rationale: str = "",
+    falsifier: str = "",
+    tool_output: str = "",
+    new_evidence: str = "",
+    verified_tool_output: str = "",
+    evidence_ref: str = "",
 ) -> dict[str, Any]:
-    """Cast a sealed-bid blinded vote and automatically evaluate quorum convergence."""
+    """Cast a sealed-bid blinded vote and automatically evaluate quorum convergence.
+
+    On a ``blind_round``/protected-dissent review, a Round-2 flip from ``request_changes``
+    to ``approve`` is refused unless *falsifier* or *tool_output*/*verified_tool_output* is
+    supplied (Wave 28.10 anti-fold gate).
+    """
     if not scope_id or int(review_id or 0) <= 0 or not (reviewer_session or "").strip():
         raise ValueError("scope_id, review_id, and reviewer_session are required")
     d_low = (decision or "").strip().lower()
@@ -327,19 +686,95 @@ def review_vote(
         rname = (reviewer_name or (str(rm.get("role_name") or "") if rm else "")).strip()[:128]
         cur_round = int(row["round"] or 1)
         max_rounds = int(row["max_rounds"] or 2)
+        blind_round = bool(int(_rget(row, "blind_round", 0) or 0))
+        protected_dissent = bool(int(_rget(row, "protected_dissent", 0) or 0)) or blind_round
         votes = _b._decode_json_val(row["votes_json"])
         if not isinstance(votes, list):
             votes = []
+        prior_r1_change = any(
+            isinstance(v, dict)
+            and int(v.get("round") or 1) == 1
+            and str(v.get("reviewer_session") or "") == canon
+            and str(v.get("decision") or "") == "request_changes"
+            for v in votes
+        )
+        justification = review_flip_justification(
+            falsifier=falsifier,
+            tool_output=tool_output,
+            new_evidence=new_evidence,
+            verified_tool_output=verified_tool_output,
+        )
+        if norm_dec == "approve" and cur_round >= 2 and prior_r1_change and protected_dissent and not justification["ok"]:
+            r1_obj = next(
+                (
+                    str(v.get("rationale") or v.get("summary") or "")
+                    for v in votes
+                    if isinstance(v, dict)
+                    and int(v.get("round") or 1) == 1
+                    and str(v.get("reviewer_session") or "") == canon
+                    and str(v.get("decision") or "") == "request_changes"
+                ),
+                "",
+            )
+            return {
+                "ok": False,
+                "error": "Unjustified Round-2 flip toward majority consensus: a Round-1 objection cannot be reversed without a new verified tool output or a concrete falsifier refuting it.",
+                "error_code": "unjustified_flip",
+                "review_id": int(review_id),
+                "round": cur_round,
+                "requires": justification["requires"],
+                "round1_objection": r1_obj.strip()[:1000],
+            }
         votes = [v for v in votes if isinstance(v, dict) and not (int(v.get("round") or 1) == cur_round and str(v.get("reviewer_session") or "") == canon)]
         now = _b._now()
-        votes.append({
+        vote_row: dict[str, Any] = {
             "round": cur_round,
             "reviewer_session": canon,
             "reviewer_name": rname,
             "decision": norm_dec,
             "rationale": (rationale or "").strip()[:4000],
             "ts": now,
-        })
+        }
+        if blind_round and cur_round == 1:
+            commitments = _json_list(_rget(row, "commitments_json", "[]"))
+            existing = next(
+                (
+                    c for c in commitments
+                    if isinstance(c, dict)
+                    and int(c.get("round") or 1) == 1
+                    and str(c.get("reviewer_session") or "") == canon
+                ),
+                None,
+            )
+            if existing is None:
+                summary_for_commit = (rationale or "").strip() or f"{norm_dec} ({rname or canon})"
+                existing = {
+                    "round": 1,
+                    "reviewer_session": canon,
+                    "reviewer_name": rname,
+                    "summary": summary_for_commit[:4000],
+                    "commit_hash": review_commitment_hash(summary_for_commit, reviewer_session=canon, round_num=1),
+                    "ts": now,
+                    "source": "vote",
+                }
+                commitments.append(existing)
+                conn.execute(
+                    "UPDATE reviews SET commitments_json=? WHERE id=?",
+                    (json.dumps(commitments, ensure_ascii=False), int(review_id)),
+                )
+            vote_row["commit_hash"] = existing["commit_hash"]
+            if existing.get("summary"):
+                vote_row["summary"] = existing["summary"]
+        if prior_r1_change and norm_dec == "approve" and cur_round >= 2:
+            vote_row["flipped_from"] = "request_changes"
+            vote_row["flip_justified"] = bool(justification["ok"])
+            if justification["falsifier"]:
+                vote_row["falsifier"] = justification["falsifier"]
+            if justification["tool_output"]:
+                vote_row["tool_output"] = justification["tool_output"]
+            if str(evidence_ref or "").strip():
+                vote_row["evidence_ref"] = str(evidence_ref).strip()[:500]
+        votes.append(vote_row)
         quorum_d = _b._parse_meta(row["quorum_json"])
         rev_list = _b._decode_json_val(row["reviewers_json"])
         if not isinstance(rev_list, list):
@@ -357,9 +792,10 @@ def review_vote(
             new_state = "converged"
         elif changes > (expected_n - need_app) or len(cur_votes) >= expected_n or approvals >= need_app:
             new_state = "escalated" if cur_round >= max_rounds else "changes_requested"
+        dissents = _compute_dissents(votes)
         conn.execute(
-            "UPDATE reviews SET votes_json=?, state=?, updated_ts=? WHERE id=?",
-            (json.dumps(votes, ensure_ascii=False), new_state, now, int(review_id)),
+            "UPDATE reviews SET votes_json=?, state=?, dissents_json=?, updated_ts=? WHERE id=?",
+            (json.dumps(votes, ensure_ascii=False), new_state, json.dumps(dissents, ensure_ascii=False), now, int(review_id)),
         )
         updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
         assert updated is not None
@@ -438,9 +874,10 @@ def review_resolve(
         else:
             new_round = cur_round
             new_state = str(row["state"])
+        dissents = _compute_dissents(_json_list(row["votes_json"]))
         conn.execute(
-            "UPDATE reviews SET crs_json=?, round=?, state=?, updated_ts=? WHERE id=?",
-            (json.dumps(crs, ensure_ascii=False), new_round, new_state, now, int(review_id)),
+            "UPDATE reviews SET crs_json=?, round=?, state=?, dissents_json=?, updated_ts=? WHERE id=?",
+            (json.dumps(crs, ensure_ascii=False), new_round, new_state, json.dumps(dissents, ensure_ascii=False), now, int(review_id)),
         )
         updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
         assert updated is not None
