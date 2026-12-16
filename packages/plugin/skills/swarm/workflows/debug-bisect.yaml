@@ -1,0 +1,35 @@
+name: debug-bisect
+title: Debug & bisect
+summary: Reproduce the defect deterministically, bisect to the first bad change, patch the root cause and verify.
+topology: flat
+first_turn: reproduce
+steps:
+  - name: reproduce
+    role: breaker
+    objective: >-
+      Produce the smallest deterministic reproduction of the defect (failing test or command) and quote its
+      exact output; do not patch anything yet. Goal: {goal}
+  - name: bisect
+    role: debugger
+    depends_on: [reproduce]
+    objective: >-
+      Bisect the history (or narrow the inputs/modules) to the first change or condition that introduces the
+      failure; record the good and bad revisions and the bisect log. Goal: {goal}
+  - name: isolate
+    role: debugger
+    depends_on: [bisect]
+    objective: >-
+      State the root cause with file:line evidence and explain why the reproduced failure follows from it. Goal: {goal}
+  - name: patch
+    role: coder
+    depends_on: [isolate]
+    objective: >-
+      Apply the smallest fix for the confirmed root cause, add or keep the regression test, and run the
+      reproduction plus the surrounding suite. Goal: {goal}
+  - name: verify
+    role: verifier
+    depends_on: [patch]
+    requires_verdict: true
+    objective: >-
+      Re-run the original reproduction and the regression test from a clean state, review the diff and submit
+      PASS or FAIL. Goal: {goal}

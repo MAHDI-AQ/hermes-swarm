@@ -1,0 +1,30 @@
+name: codemod
+title: Codemod
+summary: Mechanical repository-wide refactor with an inventory, isolated transform, behavior tests and independent audit.
+topology: flat
+first_turn: inventory
+steps:
+  - name: inventory
+    role: coder
+    objective: >-
+      Inventory every file/symbol affected by the mechanical refactor, define the exact rewrite rule and list
+      the out-of-scope files that must not change. Goal: {goal}
+  - name: transform
+    role: coder
+    depends_on: [inventory]
+    objective: >-
+      Apply the codemod consistently to the inventoried files only, using the partitioner's coupled clusters so
+      parallel edits never split one coupled unit; report any file the rule could not rewrite. Goal: {goal}
+  - name: regression
+    role: coder
+    depends_on: [transform]
+    objective: >-
+      Run the project's tests and a spot-check diff against the old behavior; fix only mechanical breakages
+      introduced by the rewrite. Goal: {goal}
+  - name: audit
+    role: auditor
+    depends_on: [regression]
+    requires_verdict: true
+    objective: >-
+      Audit the full diff for unexplained semantic changes, missed occurrences and untouched out-of-scope files;
+      submit PASS or FAIL. Goal: {goal}

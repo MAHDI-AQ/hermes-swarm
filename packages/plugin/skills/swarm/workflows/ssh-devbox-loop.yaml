@@ -1,0 +1,32 @@
+name: ssh-devbox-loop
+title: SSH devbox loop
+summary: Direct-SSH remote devbox edit, run, and verify loop with canonical remote path claims and zero local checkout.
+topology: flat
+first_turn: inspect
+steps:
+  - name: inspect
+    role: devops
+    objective: >-
+      Inspect the remote SSH devbox for this goal using `ssh $SWARM_SSH_OPTS <host> 'cd <workdir> && <cmd>'`
+      (no local git checkout): confirm host, workdir, branch and the exact files to touch, and record the
+      remote commands you ran. Goal: {goal}
+  - name: claim-and-edit
+    role: coder
+    depends_on: [inspect]
+    objective: >-
+      Book canonical `(ssh_host, remote_relpath)` claims for every remote file you will modify, then apply the
+      change over SSH without touching files another lane claimed. Goal: {goal}
+  - name: remote-evidence
+    role: devops
+    depends_on: [claim-and-edit]
+    objective: >-
+      Run the evidence command directly over SSH (`ssh $SWARM_SSH_OPTS <host> 'cd <workdir> && <evidence_cmd>'`)
+      and capture remote `git diff` plus sha256 checksums into the verifier packet. Goal: {goal}
+    evidence_cmd: ssh $SWARM_SSH_OPTS "$SWARM_REMOTE_SSH_HOST" 'cd "$SWARM_REMOTE_SSH_WORKDIR" && git diff --check && git status --short'
+  - name: verify
+    role: verifier
+    depends_on: [remote-evidence]
+    requires_verdict: true
+    objective: >-
+      Independently re-run the remote evidence command, inspect the captured remote diff/checksums, release the
+      remote claims and submit PASS or FAIL. Goal: {goal}
