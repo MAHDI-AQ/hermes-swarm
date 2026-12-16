@@ -246,8 +246,8 @@ pretend otherwise.
   corrections) without moving the tag. GitHub Releases and the marketplace listing are still empty, so a tag is the
   artifact: install with `git checkout v27.0.0` or from a checkout. The tag message's
   "Additive persistence 9 → 10" line was stale for the tagged v27.0.0 tree: the schema stayed at v9
-  with no v27 migration; Wave 28.7 later bumped the current schema to v10
-  (`SCHEMA_VERSION` = `10`). See the erratum in [docs/v27/README.md](docs/v27/README.md).
+  with no v27 migration; Wave 28.7 later bumped the current schema to v10 and Wave 28.8 to v11
+  (`SCHEMA_VERSION` = `11`). See the erratum in [docs/v27/README.md](docs/v27/README.md).
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
