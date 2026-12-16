@@ -19,6 +19,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { brotliCompressSync, gzipSync } from 'node:zlib'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC_DIR = join(HERE, 'src')
@@ -27,6 +28,8 @@ const PKG_FILE = join(HERE, '.hermes-package.json')
 const PLUGIN_YAML_FILE = join(HERE, '..', 'plugin', 'plugin.yaml')
 const VERSION_PLACEHOLDER = '__HERMES_SWARM_PLUGIN_VERSION__'
 const ALLOWED_CSS_HEX = new Set(['#0b0b0c', '#d9a441'])
+/** Wave 28.21B — standalone `GET /ui` initial boot budget (compressed). */
+const INITIAL_BOOT_BUDGET_BYTES = 400 * 1024
 
 function fail(msg) {
   console.error(`[build.mjs] ERROR: ${msg}`)
@@ -597,11 +600,27 @@ const lineCount = bundled.split('\n').length - 1
 const privateSymbols = moduleStats.reduce((sum, m) => sum + m.privateCount, 0)
 const sharedSymbols = sharedBy.size
 const widest = moduleStats.reduce((a, b) => (b.bytes > a.bytes ? b : a), moduleStats[0])
+const rawBytes = Buffer.byteLength(bundled)
+const gzipBytes = gzipSync(Buffer.from(bundled)).length
+const brotliBytes = brotliCompressSync(Buffer.from(bundled)).length
+if (gzipBytes > INITIAL_BOOT_BUDGET_BYTES) {
+  fail(
+    `Initial boot budget exceeded: gzip ${gzipBytes} B > ${INITIAL_BOOT_BUDGET_BYTES} B ` +
+      `(lazy tabs: overview eager, board/members/files/graph/past on-demand)`
+  )
+}
+if (!bundled.includes('data-hsw-lazy-tab') || !bundled.includes('data-hsw-hydrated-tabs')) {
+  fail('Lazy tab hydration markers missing from generated plugin.js')
+}
 console.log(
   `Built ${OUT_FILE} v${canonicalVersion} from ${files.length} modules ` +
-    `(${lineCount} lines, ${Buffer.byteLength(bundled)} bytes, ${sharedSymbols} shared + ` +
+    `(${lineCount} lines, ${rawBytes} bytes, ${sharedSymbols} shared + ` +
     `${privateSymbols} private symbols, ${hoisted.length} hoisted live bindings, ` +
     `largest ${widest.name} ${widest.bytes} B, node --check OK)`
+)
+console.log(
+  `Initial boot: gzip ${gzipBytes} B, brotli ${brotliBytes} B ` +
+    `(budget ${INITIAL_BOOT_BUDGET_BYTES} B, lazy tab hydration on-demand)`
 )
 for (const m of moduleStats) {
   console.log(`  ${m.name.padEnd(28)} ${String(m.bytes).padStart(7)} B  shared ${String(m.sharedCount).padStart(3)}  private ${String(m.privateCount).padStart(3)}`)

@@ -1292,6 +1292,17 @@ const CSS = `
 [dir="rtl"] .hsw-mono{letter-spacing:0}
 
 /* ── OBS-03 responsive breakpoints: half-screen IDE splits and the mobile remote view ── */
+/* ── Wave 28.21B: keyboard/ARIA + EN/AR locale chrome ── */
+.hsw-lang-btn{min-width:26px;text-transform:none;letter-spacing:0;font-size:.64rem}
+.hsw-lang-btn[aria-pressed="true"]{color:var(--ui-text-primary);border-color:var(--ui-accent)}
+.hsw-lang-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-body:focus-visible{outline:2px solid var(--ui-accent);outline-offset:-2px;border-radius:4px}
+.hsw-standalone-shell{min-height:100vh;background:var(--ui-bg-base,var(--ui-bg-chrome))}
+.hsw-standalone-shell .hsw-root{max-width:1200px;margin:0 auto}
+@media (prefers-reduced-motion: reduce){
+  .hsw-lang-btn,.hsw-tab{transition:none}
+}
+
 @media (max-width: 720px){
   .hsw-panel{max-height:none;border-radius:10px}
   .hsw-head{padding-inline:8px}

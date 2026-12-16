@@ -1082,7 +1082,10 @@ const Panel = memo(function Panel({
   telemetry,
   storedSession = '',
   surface = 'cockpit',
-  dir = 'ltr'
+  dir = 'ltr',
+  locale = 'en',
+  onToggleLocale = null,
+  onRefresh = null
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
@@ -1090,6 +1093,8 @@ const Panel = memo(function Panel({
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [pastOpen, setPastOpen] = useState(false)
+  const [announcement, setAnnouncement] = useState('')
+  const [hydratedCount, setHydratedCount] = useState(() => (typeof hydratedTabCount === 'function' ? hydratedTabCount() : 1))
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
   const { mountId } = useContext(PaneContext)
@@ -1128,6 +1133,26 @@ const Panel = memo(function Panel({
     setLastSyncMs(Date.now())
   }, [data, telemetry])
 
+  // Lazy tab hydration ledger: only the active view mounts; first activation is recorded.
+  useEffect(() => {
+    if (typeof markTabHydrated === 'function') markTabHydrated(tab)
+    if (typeof hydratedTabCount === 'function') setHydratedCount(hydratedTabCount())
+  }, [tab, scopeId, viewer])
+
+  const announce = useCallback(
+    (key, ...args) => {
+      let text = ''
+      try {
+        text = typeof t === 'function' ? String(t(key, ...args)) : String(key)
+      } catch {
+        text = String(key)
+      }
+      if (!text) text = String(key)
+      setAnnouncement(prev => (prev === text ? `${text} ` : text))
+    },
+    [t]
+  )
+
   useEffect(() => {
     if (tab !== 'members') onSelectMember(null)
     if (tab !== 'overview') setActiveWorkstreamId(null)
@@ -1135,38 +1160,84 @@ const Panel = memo(function Panel({
 
   useEffect(() => {
     const onGlobalKey = event => {
+      const rootEl = ref.current
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
+      const isSinglePane = _mountedPanes.size <= 1
+      const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
+      const canHandle = isFocusedHere || isSinglePane || isLastActive
       // Wave 28.6B: `?` opens the Recipe Palette (Ctrl+K does the same); never while typing.
       if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
         const target = event.target
         const typing = target && (/INPUT|TEXTAREA|SELECT/.test(target.tagName || '') || target.isContentEditable)
         if (typing) return
-        const rootEl = ref.current
-        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-        const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
-        const isSinglePane = _mountedPanes.size <= 1
-        const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
-        if (!isFocusedHere && !isSinglePane && !isLastActive) return
+        if (!canHandle) return
         event.preventDefault()
         event.stopPropagation()
         setPaletteOpen(true)
         return
       }
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k') {
-        const rootEl = ref.current
-        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-        const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
-        const isSinglePane = _mountedPanes.size <= 1
-        const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
-        if (!isFocusedHere && !isSinglePane && !isLastActive) return
+        if (!canHandle) return
         event.preventDefault()
         event.stopPropagation()
         setPaletteOpen(v => !v)
         return
       }
-      if (event.key === 'Escape' && paletteOpen) {
+      // Wave 28.21B — keyboard a11y: j/k step views, r refresh, a actions, u scope up,
+      // 1-5 jump to the five primary views, Esc closes the topmost layer.
+      const action =
+        typeof resolveCockpitShortcut === 'function' ? resolveCockpitShortcut(event, { disabled: !canHandle }) : null
+      if (!action) return
+      if (action.type === 'escape') {
         event.preventDefault()
         event.stopPropagation()
-        setPaletteOpen(false)
+        if (explorerOpen) setExplorerOpen(false)
+        else if (pastOpen) setPastOpen(false)
+        else if (paletteOpen) setPaletteOpen(false)
+        else if (getMascotInspectorFor(mountId)) closeMascotInspector(mountId)
+        else if (getLightboxFor(mountId)) closeLightbox(mountId)
+        else if (selectedMember) onSelectMember(null)
+        else if (activeWorkstreamId) setActiveWorkstreamId(null)
+        else {
+          setPaletteOpen(false)
+          setExplorerOpen(false)
+          setPastOpen(false)
+          announce('a11y.closed')
+          onClose()
+        }
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      if (action.type === 'tab.step') {
+        const next = cycleCockpitTab(tab, action.delta)
+        onTab(next)
+        announce('a11y.tabOpened', t(`tab.${next}`))
+        return
+      }
+      if (action.type === 'tab.select') {
+        onTab(action.tab)
+        announce('a11y.tabOpened', t(`tab.${action.tab}`))
+        return
+      }
+      if (action.type === 'refresh') {
+        if (typeof onRefresh === 'function') onRefresh()
+        else if (typeof onMutate === 'function') onMutate()
+        announce('a11y.refreshed')
+        return
+      }
+      if (action.type === 'palette') {
+        setPaletteOpen(true)
+        announce('a11y.paletteOpened')
+        return
+      }
+      if (action.type === 'scope.up') {
+        const upper = parentScopeOf(data, scopeId)
+        if (upper && upper !== scopeId) {
+          onSelectScope(upper)
+          announce('a11y.scopeUp', upper === 'all' ? t('scope.all') : upper)
+        }
       }
     }
     if (typeof window !== 'undefined') {
@@ -1174,7 +1245,25 @@ const Panel = memo(function Panel({
       return () => window.removeEventListener('keydown', onGlobalKey)
     }
     return undefined
-  }, [paletteOpen, mountId])
+  }, [
+    paletteOpen,
+    explorerOpen,
+    pastOpen,
+    selectedMember,
+    activeWorkstreamId,
+    tab,
+    scopeId,
+    data,
+    mountId,
+    onTab,
+    onRefresh,
+    onMutate,
+    onSelectScope,
+    onSelectMember,
+    onClose,
+    t,
+    announce
+  ])
 
   useEffect(() => {
     const onKey = event => {
@@ -1418,7 +1507,12 @@ const Panel = memo(function Panel({
     'data-hsw-surface': surface,
     'data-hsw-section': 'cockpit',
     'data-hsw-dir': dir,
+    'data-hsw-locale': locale,
     'data-hsw-interaction-mode': interactionMode,
+    'data-hsw-lazy-budget': String(LAZY_TAB_BOOT_BUDGET_BYTES),
+    'data-hsw-hydrated-tabs': String(hydratedCount),
+    'data-hsw-a11y': 'shortcuts+aria',
+    lang: locale,
     dir,
     onPointerDownCapture: () => {
       _lastActivePaneId = mountId
@@ -1428,6 +1522,19 @@ const Panel = memo(function Panel({
     },
     style: { height: panelHeight },
     children: [
+      jsx(
+        'div',
+        {
+          className: 'hsw-sr',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-atomic': 'true',
+          'aria-label': t('a11y.liveRegion'),
+          'data-hsw-announcer': '1',
+          children: announcement
+        },
+        'announcer'
+      ),
       jsx(
         'div',
         {
@@ -1449,7 +1556,10 @@ const Panel = memo(function Panel({
           onClose,
           onOpenPalette: () => setPaletteOpen(true),
           onExportBundle: handleExportBundle,
-          onOpenPast: () => setPastOpen(true)
+          onOpenPast: () => setPastOpen(true),
+          dir,
+          locale,
+          onToggleLocale
         },
         'head'
       ),
@@ -1459,7 +1569,15 @@ const Panel = memo(function Panel({
         'div',
         {
           className: 'hsw-body',
+          id: `hsw-tabpanel-${tab}`,
+          role: 'tabpanel',
+          'aria-labelledby': `hsw-tab-${tab}`,
+          'aria-label': t('a11y.tabPanel', t(`tab.${tab}`)),
+          tabIndex: 0,
           'data-hsw-tab': tab,
+          'data-hsw-lazy-tab': tab,
+          'data-hsw-lazy-mode': (LAZY_TAB_HYDRATION && LAZY_TAB_HYDRATION[tab]) || 'on-demand',
+          'data-hsw-hydrated': 'true',
           children: jsx(SwarmSection, {
             id: `tab:${tab}`,
             label: t(`tab.${tab}`),
@@ -1561,11 +1679,18 @@ function useRootSwarmNotifications(ctx, data, t) {
 // ── surface ───────────────────────────────────────────────────────────────
 
 function SwarmSurface({ ctx }) {
-  const t = usePluginI18n(ID)
-  // UX-08 — the cockpit container itself carries the direction, so Arabic flips the whole surface
-  // (tabs, drawers, canvases, chips) even when the host shell keeps a LTR document.
-  const dir = useCockpitDir(ctx)
-  const { sessionId, storedSessionId } = useComposerSession()
+  const hostT = usePluginI18n(ID)
+  // UX-08 + 28.21B — the cockpit container carries the direction, so Arabic flips the whole
+  // surface even when the host shell keeps a LTR document. `localeState.toggleLocale` backs the
+  // EN/ع button and persists the choice; the standalone shell can pin a locale via config.
+  const localeState = useCockpitLocale(ctx)
+  const dir = localeState.dir
+  const locale = localeState.locale || 'en'
+  const t = makeCockpitTranslator(hostT, locale, localeState.override)
+  const standaloneCfg = useMemo(() => (typeof readStandaloneConfig === 'function' ? readStandaloneConfig() : {}), [])
+  const composerSession = useComposerSession()
+  const sessionId = composerSession.sessionId || standaloneCfg.sessionId || ''
+  const storedSessionId = composerSession.storedSessionId || standaloneCfg.storedSessionId || ''
   const viewer = sessionId || ''
   const effStoredSession = storedSessionId || ''
   const uiKey = effStoredSession || viewer
@@ -1575,7 +1700,7 @@ function SwarmSurface({ ctx }) {
   const rawTab = uiAt(ui, uiKey, 'tab')
   const tab = TABS.includes(rawTab) ? rawTab : 'overview'
   const rawScopeId = uiKey ? uiAt(ui, uiKey, 'scopeId') : undefined
-  const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : 'all'
+  const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : standaloneCfg.scopeId || 'all'
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
   const scopeKey = `${viewer}|${scopeId || 'all'}`
   const [selectedMember, setSelectedMember] = useState(null)
@@ -1964,6 +2089,14 @@ function SwarmSurface({ ctx }) {
 
   useEffect(() => retainFxLayer(), [])
 
+  // Live settings reload (28.21B): `settings.changed` refetches this surface immediately.
+  useEffect(() => {
+    if (typeof subscribeSwarmSettingsChanged !== 'function') return undefined
+    return subscribeSwarmSettingsChanged(() => {
+      if (typeof refetchRef.current === 'function') refetchRef.current()
+    })
+  }, [])
+
   useRootSwarmNotifications(ctx, data, t)
 
   useEffect(() => {
@@ -2032,7 +2165,9 @@ function SwarmSurface({ ctx }) {
     children: jsxs('div', {
       className: 'hsw-root',
       dir,
+      lang: locale,
       'data-hsw-dir': dir,
+      'data-hsw-locale': locale,
       'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
       'data-mount-id': mountIdRef.current,
       'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
@@ -2070,7 +2205,12 @@ function SwarmSurface({ ctx }) {
                   telemetry: tele,
                   storedSession: effStoredSession,
                   surface,
-                  dir
+                  dir,
+                  locale,
+                  onToggleLocale: localeState.toggleLocale,
+                  onRefresh: () => {
+                    if (typeof refetchRef.current === 'function') refetchRef.current()
+                  }
                 })
               },
               'panel'
