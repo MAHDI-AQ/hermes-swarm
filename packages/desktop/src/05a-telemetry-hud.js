@@ -343,6 +343,18 @@ const MissionPhaseHud = memo(function MissionPhaseHud({ t, data, className = '' 
   const checksPassed = Number(mp && mp.checks_passed) || 0
   const checksFailed = Number(mp && mp.checks_failed) || 0
   const checksTotal = Number(mp && (mp.checks_total ?? (checksPassed + checksFailed))) || 0
+  // Wave 28.19: Radix 3-strata cross-agent prefix cache telemetry (scope telemetry_summary).
+  const teleSummary =
+    overview.telemetry_summary && typeof overview.telemetry_summary === 'object'
+      ? overview.telemetry_summary
+      : {}
+  const radixShare = Number(teleSummary.cross_agent_prefix_share_pct) || 0
+  const prefillSaved = Number(teleSummary.prefill_tokens_saved) || 0
+  const fmtSaved = prefillSaved >= 1000000
+    ? `${(prefillSaved / 1000000).toFixed(2)}M`
+    : prefillSaved >= 1000
+      ? `${(prefillSaved / 1000).toFixed(1)}k`
+      : String(Math.round(prefillSaved))
 
   return jsxs('section', {
     className: cn('hsw-card hsw-mission-hud', isShipped && 'is-shipped', isCancelled && 'is-cancelled', isReopened && 'is-reopened', className),
@@ -388,6 +400,32 @@ const MissionPhaseHud = memo(function MissionPhaseHud({ t, data, className = '' 
             isCancelled ? jsx('span', { className: 'hsw-ws-state is-cancelled', children: t('state.cancelled') }, 'cn') : null,
             velocity > 0 ? jsx('span', { className: 'hsw-mono hsw-mission-stat', title: t('hud.velocityTitle'), children: t('hud.velocity', velocity.toFixed(1)) }, 'vel') : null,
             checksTotal > 0 ? jsx('span', { className: 'hsw-mono hsw-mission-stat', title: t('hud.checksTitle'), children: t('hud.checks', checksPassed, checksTotal) }, 'chk') : null,
+            radixShare > 0
+              ? jsx(
+                  'span',
+                  {
+                    className: 'hsw-mono hsw-mission-stat hsw-radix-share',
+                    'data-metric': 'cross_agent_prefix_share_pct',
+                    'data-radix-share': radixShare.toFixed(1),
+                    title: 'Cross-agent Radix prefix cache share',
+                    children: `Radix ${Math.round(radixShare)}%`
+                  },
+                  'radix'
+                )
+              : null,
+            prefillSaved > 0
+              ? jsx(
+                  'span',
+                  {
+                    className: 'hsw-mono hsw-mission-stat hsw-radix-prefill',
+                    'data-metric': 'prefill_tokens_saved',
+                    'data-prefill-tokens-saved': Math.round(prefillSaved),
+                    title: 'Prefill tokens saved by the shared Radix prefix cache',
+                    children: `${fmtSaved} prefill saved`
+                  },
+                  'prefill'
+                )
+              : null,
             swarmBadges.length > 0 ? jsx(BadgeRow, { badges: swarmBadges, max: 2 }, 'bdg') : null
           ]
         },

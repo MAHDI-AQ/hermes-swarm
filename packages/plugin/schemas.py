@@ -565,3 +565,27 @@ def seat_schemas(seat: str, *, radix_shared_prefix: bool = True) -> tuple[dict, 
     if radix_shared_prefix:
         return PUBLIC_SCHEMAS
     return micro_schemas_for_seat(seat)
+
+
+# ── Wave 28.19 — canonical Radix Stratum-0 tool schema ─────────────────────────
+# Every agent of every seat shares the same canonical schema bytes at the head of its prompt
+# (Stratum 0). ``sort_keys`` + compact separators + the fixed PUBLIC_SCHEMAS order make the
+# rendered JSON byte-for-byte deterministic across seats and processes.
+RADIX_SCHEMA_VERSION = 1
+
+
+def canonical_tool_schemas() -> list[dict]:
+    """Return a deep, key-sorted copy of the nine canonical ``hive_*`` schemas."""
+    return json.loads(json.dumps(list(PUBLIC_SCHEMAS), sort_keys=True, ensure_ascii=False))
+
+
+def canonical_tool_schema_json() -> str:
+    """Byte-identical compact JSON for the canonical Stratum-0 tool schema block."""
+    return json.dumps(list(PUBLIC_SCHEMAS), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def canonical_tool_schema_digest() -> str:
+    """Stable SHA-256 digest of the canonical Stratum-0 tool schema bytes."""
+    import hashlib
+
+    return hashlib.sha256(canonical_tool_schema_json().encode("utf-8")).hexdigest()

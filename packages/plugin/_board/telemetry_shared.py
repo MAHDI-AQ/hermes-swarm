@@ -250,6 +250,82 @@ def _finalize_tele_entry(entry: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+# ── Wave 28.19: Radix cross-agent prefix cache telemetry seam ────────────────
+def _radix_module() -> Any:
+    """Resolve ``_runner.packets.radix`` without failing on partial/bare loads."""
+    pkg = str(__package__ or "").partition(".")[0]
+    candidates = []
+    if pkg:
+        candidates.append(f"{pkg}._runner.packets.radix")
+    candidates.extend(["hermes_swarm._runner.packets.radix", "packages.plugin._runner.packets.radix"])
+    for name in candidates:
+        mod = sys.modules.get(name)
+        if mod is not None and callable(getattr(mod, "scope_prefix_stats", None)):
+            return mod
+    for name in candidates:
+        try:
+            mod = importlib.import_module(name)
+            if callable(getattr(mod, "scope_prefix_stats", None)):
+                return mod
+        except Exception:
+            pass
+    return None
+
+
+def _radix_scope_stats(scope_id: str) -> dict[str, Any]:
+    mod = _radix_module()
+    fn = getattr(mod, "scope_prefix_stats", None) if mod is not None else None
+    if not callable(fn):
+        return {}
+    try:
+        st = fn(str(scope_id or ""))
+        return dict(st) if isinstance(st, dict) else {}
+    except Exception:
+        return {}
+
+
+def _radix_default_stats(scope_ids: Any = None) -> dict[str, Any]:
+    mod = _radix_module()
+    if mod is None:
+        return {}
+    try:
+        ids = [str(s) for s in (scope_ids or []) if str(s or "").strip()]
+        if ids:
+            agents = 0
+            share_weighted = 0.0
+            total_sum = 0
+            saved = 0
+            for sid in ids:
+                st = mod.scope_prefix_stats(sid) or {}
+                n = int(st.get("agents") or 0)
+                if n <= 0:
+                    continue
+                agents += n
+                total_chars = int(st.get("total_chars") or 0)
+                total_sum += total_chars
+                share_weighted += float(st.get("cross_agent_prefix_share_pct") or 0.0) * total_chars
+                saved += int(st.get("prefill_tokens_saved") or 0)
+            if agents > 0 and total_sum > 0:
+                return {
+                    "agents": agents,
+                    "cross_agent_prefix_share_pct": round(share_weighted / total_sum, 1),
+                    "prefill_tokens_saved": int(saved),
+                }
+        latest_fn = getattr(mod, "latest_prefix_stats", None)
+        if callable(latest_fn):
+            st = latest_fn() or {}
+            if isinstance(st, dict) and int(st.get("agents") or 0) > 0:
+                return dict(st)
+        agg_fn = getattr(mod, "aggregate_prefix_stats", None)
+        if callable(agg_fn):
+            st = agg_fn() or {}
+            if isinstance(st, dict):
+                return dict(st)
+    except Exception:
+        pass
+    return {}
+
+
 def _empty_tele_totals() -> dict[str, Any]:
     return {
         "pure": 0,
@@ -265,11 +341,13 @@ def _empty_tele_totals() -> dict[str, Any]:
         "rateLimitErrors": 0,
         "cacheHitRate": 0.0,
         "cache_hit_pct": 0.0,
+        "cross_agent_prefix_share_pct": 0.0,
+        "prefill_tokens_saved": 0,
     }
 
 
 def _add_tele_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
-    for key in ("pure", "cached", "cacheWrite", "out", "reasoning", "proc", "calls", "tool_calls", "rateLimitErrors"):
+    for key in ("pure", "cached", "cacheWrite", "out", "reasoning", "proc", "calls", "tool_calls", "rateLimitErrors", "prefill_tokens_saved"):
         dst[key] = int(dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
     src_cost = src.get("cost")
     if src_cost is None:
@@ -525,6 +603,12 @@ def collect_room_telemetry(
         lsc = live_scopes.get(sid)
         if isinstance(lsc, dict):
             _merge_live_entry_into(by_scope[sid], lsc)
+        _rst = _radix_scope_stats(sid)
+        if _rst and int(_rst.get("agents") or 0) > 0:
+            by_scope[sid]["cross_agent_prefix_share_pct"] = float(
+                _rst.get("cross_agent_prefix_share_pct") or 0.0
+            )
+            by_scope[sid]["prefill_tokens_saved"] = int(_rst.get("prefill_tokens_saved") or 0)
     scope_costs = {sid: round(float(t.get("cost") or 0.0), 4) for sid, t in by_scope.items()}
 
     return {
@@ -574,6 +658,8 @@ def _build_cache_efficiency_summary(
     tip_to_canonical: dict[str, str] | None = None,
     root_swarm_id: str = "",
     session_tele: dict[str, dict[str, Any]] | None = None,
+    *,
+    scope_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Compute aggregate token counts and real ``cache_hit_pct`` from ``state.db`` + live usage."""
     if isinstance(tokens_or_sessions, set):
@@ -592,12 +678,24 @@ def _build_cache_efficiency_summary(
     calls_total = sum(int((v or {}).get("calls") or 0) for v in tele_map.values())
     tool_calls_total = sum(int((v or {}).get("tool_calls") or 0) for v in tele_map.values())
     cost_total = round(sum(float((v or {}).get("cost_usd") or 0.0) for v in tele_map.values()), 4)
+    # Wave 28.19: cross-agent Radix prefix sharing observed from compiled work packets.
+    _radix = _radix_default_stats(scope_ids)
+    cross_agent_prefix_share_pct = round(
+        float(_radix.get("cross_agent_prefix_share_pct") or 0.0), 1
+    )
+    prefill_tokens_saved = int(_radix.get("prefill_tokens_saved") or 0)
+    if prefill_tokens_saved <= 0 and cached_total > 0:
+        # No in-process compile sample: a real host cache read is also prefill saved.
+        prefill_tokens_saved = int(cached_total)
     return {
         "input_tokens": pure_total,
         "cache_read_tokens": cached_total,
         "cache_write_tokens": cwrite_total,
         "output_tokens": output_total,
         "cache_hit_pct": cache_hit_pct,
+        "cross_agent_prefix_share_pct": cross_agent_prefix_share_pct,
+        "prefill_tokens_saved": prefill_tokens_saved,
+        "radix_agents": int(_radix.get("agents") or 0),
         "calls": calls_total,
         "tool_calls": tool_calls_total,
         "cost_usd": cost_total,
