@@ -97,13 +97,15 @@ def v80_env(tmp_path, monkeypatch):
 
 
 def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
-    expected_25 = {
+    expected_31 = {
         "coordinator", "lead", "briefer", "architect", "strategist", "planner", "librarian",
         "researcher", "coder", "designer", "documenter", "secretary", "auditor", "verifier",
         "breaker", "chore", "analyst", "refinery",
         "debugger", "security", "perf", "devops", "editor", "critic", "synthesizer",
+        # Wave 28.16 Steward Guild RSI roles
+        "kaizen", "cartographer", "coach", "calibrator", "alchemist", "warden",
     }
-    assert set(policies.ROLE_PROFILES) == expected_25
+    assert set(policies.ROLE_PROFILES) == expected_31
     assert policies.resolve_role_profile("scribe", strict=True).name == "secretary"
     assert policies.resolve_role_profile("janitor", strict=True).name == "chore"
     assert policies.resolve_role_profile("roadmap", strict=True).name == "planner"

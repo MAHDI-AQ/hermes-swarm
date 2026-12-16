@@ -66,6 +66,19 @@ class RoleProfile:
     max_attempts: int = 2
     ephemeral: bool = False
     blinded_review: bool = False
+    # Wave 28.16 — the six Steward Guild RSI roles run off the critical path under
+    # ``@warden``. ``steward_domain`` names each role's distinct territory.
+    steward: bool = False
+    steward_domain: str = ""
+    off_critical_path: bool = False
+
+    @property
+    def is_steward(self) -> bool:
+        return bool(self.steward)
+
+    @property
+    def family(self) -> str:
+        return "steward" if self.steward else "core"
 
     @property
     def read_only_by_default(self) -> bool:
@@ -575,7 +588,168 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         max_attempts=2,
         ephemeral=False,
     ),
+    # ── Wave 28.16: Steward Guild — 6 specialized RSI roles, off the critical path ──
+    # Every Steward is a stateless, read-mostly, single-shot helper whose only durable
+    # writes go to its own ``.swarm/**`` territory and must pass ``@warden`` + the
+    # 3-run canary ledger before promotion.
+    "kaizen": RoleProfile(
+        name="kaizen",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_scratch_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(".swarm/project.yaml", ".swarm/project.yml"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal"),
+        default_model_tier="fast",
+        default_reasoning_effort="low",
+        max_attempts=1,
+        ephemeral=True,
+        steward=True,
+        steward_domain="swarm",
+        off_critical_path=True,
+    ),
+    "cartographer": RoleProfile(
+        name="cartographer",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_scratch_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(".swarm/wiki/**", ".swarm/brain/domains/**"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal"),
+        default_model_tier="fast",
+        default_reasoning_effort="low",
+        max_attempts=1,
+        ephemeral=True,
+        steward=True,
+        steward_domain="project",
+        off_critical_path=True,
+    ),
+    "coach": RoleProfile(
+        name="coach",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_scratch_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(".swarm/roles/*.memory.md",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal"),
+        default_model_tier="fast",
+        default_reasoning_effort="low",
+        max_attempts=1,
+        ephemeral=True,
+        steward=True,
+        steward_domain="agents",
+        off_critical_path=True,
+    ),
+    "calibrator": RoleProfile(
+        name="calibrator",
+        hermes_role="reviewer",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_scratch_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(".swarm/rubrics/*.md",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal"),
+        default_model_tier="reasoning",
+        default_reasoning_effort="medium",
+        max_attempts=1,
+        ephemeral=True,
+        steward=True,
+        steward_domain="verification",
+        off_critical_path=True,
+    ),
+    "alchemist": RoleProfile(
+        name="alchemist",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_scratch_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(".swarm/staging/**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal"),
+        default_model_tier="fast",
+        default_reasoning_effort="low",
+        max_attempts=1,
+        ephemeral=True,
+        steward=True,
+        steward_domain="workflow",
+        off_critical_path=True,
+    ),
+    "warden": RoleProfile(
+        name="warden",
+        hermes_role="reviewer",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_scratch_write=False,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=True,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal"),
+        default_model_tier="reasoning",
+        default_reasoning_effort="high",
+        max_attempts=1,
+        ephemeral=True,
+        blinded_review=True,
+        steward=True,
+        steward_domain="constitution",
+        off_critical_path=True,
+    ),
 }
+
+
+#: Wave 28.16 — canonical Steward Guild role names (all six share ``steward=True``).
+STEWARD_ROLE_NAMES: tuple[str, ...] = (
+    "kaizen",
+    "cartographer",
+    "coach",
+    "calibrator",
+    "alchemist",
+    "warden",
+)
+STEWARD_ROLES: tuple[str, ...] = STEWARD_ROLE_NAMES
+STEWARD_PROFILES: dict[str, RoleProfile] = {name: ROLE_PROFILES[name] for name in STEWARD_ROLE_NAMES}
+STEWARD_DOMAINS: dict[str, str] = {name: ROLE_PROFILES[name].steward_domain for name in STEWARD_ROLE_NAMES}
+#: ``@warden`` is the constitutional gate over the other five RSI Stewards.
+RSI_PROPOSER_STEWARDS: tuple[str, ...] = ("kaizen", "cartographer", "coach", "calibrator", "alchemist")
+
+
+def is_steward_role(name: str) -> bool:
+    """True when *name* (canonical, alias or ``@``-prefixed) is a Steward Guild role."""
+    try:
+        return bool(resolve_role_profile(name, strict=True).steward)
+    except ValueError:
+        return False
 
 
 CANONICAL_ROLES: tuple[str, ...] = tuple(ROLE_PROFILES.keys())
@@ -584,8 +758,12 @@ COORDINATOR_HELPER_ROLES = frozenset({"lead", "planner", "secretary"})
 
 
 def resolve_role_profile(name: str, *, strict: bool = False) -> RoleProfile:
-    """Resolve a canonical or aliased role name to its RoleProfile."""
-    key = (name or "").strip().lower()
+    """Resolve a canonical or aliased role name to its RoleProfile.
+
+    A leading ``@`` (how the board and plan address roles, e.g. ``@warden``) is
+    accepted for the Steward Guild and every other canonical role alike.
+    """
+    key = (name or "").strip().lower().lstrip("@")
     canonical = _aliases.ROLE_ALIASES.get(key, key)
     if canonical in ROLE_PROFILES:
         return ROLE_PROFILES[canonical]
