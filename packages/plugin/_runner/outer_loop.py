@@ -39,6 +39,369 @@ from .wake_steer import notify_owner_or_wake, wake_teammate
 from .wait_member import wake_member
 
 
+# ── Wave 28.9B: topology selection/planning + CriticalSteps telemetry ────────
+TOPOLOGY_METRIC_KEYS = ("critical_steps", "total_steps", "parallel_speedup_factor")
+
+
+def _topologies_module() -> Any:
+    """Load ``_protocols.topologies`` (Wave 28.9A) in package or bare load mode."""
+    try:
+        from .._protocols import topologies as _topo  # type: ignore[import-not-found]
+        return _topo
+    except Exception:
+        pass
+    try:
+        from _protocols import topologies as _topo  # type: ignore[no-redef]
+        return _topo
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parent.parent / "_protocols" / "topologies.py"
+        spec = importlib.util.spec_from_file_location("_hermes_swarm_topologies_wiring", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _scope_goal_text(scope: dict) -> str:
+    va = _json_loads(scope.get("vision_anchor_json"), {})
+    if isinstance(va, dict):
+        return str(va.get("goal") or "")
+    return str(va or "")
+
+
+def _step_dep_ids(step: dict) -> list[int]:
+    raw = step.get("depends_on")
+    if raw is None:
+        raw = _load_depends_on_expr(step.get("depends_on_json"))
+    return [int(d) for d in _dep_step_ids(raw) if int(d) > 0]
+
+
+def _step_agent_weight(conn: Any, scope_id: str, step: dict) -> float:
+    """Number of agent steps contributed by one DAG node (defaults to 1)."""
+    packet = _json_loads(step.get("work_packet_json"), {})
+    sources: list[Any] = [step, packet if isinstance(packet, dict) else {}]
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in ("step_count", "agent_steps", "steps_count", "turns"):
+            try:
+                val = float(src.get(key) or 0.0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val > 0:
+                return val
+    child_session = str(step.get("child_session") or "").strip()
+    if child_session:
+        try:
+            row = conn.execute(
+                "SELECT turns FROM member_snapshots WHERE scope_id = ? AND child_session = ? LIMIT 1",
+                (scope_id, child_session),
+            ).fetchone()
+            if row is not None:
+                turns = float(row["turns"] if hasattr(row, "keys") else row[0] or 0.0)
+                if turns > 0:
+                    return turns
+        except Exception:
+            pass
+    return 1.0
+
+
+def _dag_shape_signals(steps: list[dict]) -> dict[str, Any]:
+    ids = [int(s.get("step_id") or s.get("id") or 0) for s in steps]
+    ids = [i for i in ids if i > 0]
+    id_set = set(ids)
+    deps: dict[int, list[int]] = {}
+    for s in steps:
+        sid = int(s.get("step_id") or s.get("id") or 0)
+        if sid <= 0:
+            continue
+        deps[sid] = [d for d in _step_dep_ids(s) if d in id_set and d != sid]
+    levels: dict[int, int] = {}
+
+    def _level(sid: int, seen: set[int] | None = None) -> int:
+        if sid in levels:
+            return levels[sid]
+        seen = seen or set()
+        if sid in seen:
+            return 1
+        seen.add(sid)
+        pred_levels = [_level(d, seen) for d in deps.get(sid, []) if d in id_set] or [0]
+        levels[sid] = max(pred_levels) + 1
+        return levels[sid]
+
+    for sid in ids:
+        _level(sid)
+    width_by_level: dict[int, int] = {}
+    for sid, lv in levels.items():
+        width_by_level[lv] = width_by_level.get(lv, 0) + 1
+    parallel_width = max(width_by_level.values()) if width_by_level else 0
+    verification = any(
+        str(s.get("role_profile") or s.get("role") or "").lower() in ("verifier", "critic", "auditor", "judge")
+        or bool(s.get("requires_verdict"))
+        for s in steps
+    )
+    chain = len(ids) > 1 and parallel_width == 1
+    return {
+        "task_count": len(ids),
+        "parallel_width": parallel_width,
+        "verification": bool(verification),
+        "coupling": 1.0 if chain else 0.0,
+    }
+
+
+def select_scope_topology(conn: Any, scope: dict, steps: list[dict] | None = None, *, ctx: Any = None) -> dict[str, Any]:
+    """Select the effective topology for *scope* from loop_spec/config/DAG shape."""
+    topo = _topologies_module()
+    if topo is None:
+        return {"mode": "solo", "topology": "solo", "reason": "topology_module_unavailable", "explicit": False}
+    steps = list(steps or [])
+    lp = _json_loads(scope.get("loop_spec_json"), {})
+    lp = lp if isinstance(lp, dict) else {}
+    requested = ""
+    raw_requested = str(lp.get("topology_requested") or "").strip()
+    if raw_requested and topo.is_topology(raw_requested):
+        requested = raw_requested
+    if not requested:
+        for key in ("topology", "selected_topology", "orchestration_mode", "mode"):
+            raw = str(lp.get(key) or "").strip()
+            if raw and topo.is_topology(raw):
+                requested = raw
+                break
+    if not requested:
+        try:
+            lp_root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
+            if lp_root:
+                from pathlib import Path as _Path
+
+                yaml_path = _Path(lp_root) / ".swarm" / "project.yaml"
+                if yaml_path.is_file():
+                    for line in yaml_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        stripped = line.strip()
+                        if not stripped or stripped.startswith("#"):
+                            continue
+                        for key in ("orchestration_mode:", "topology:"):
+                            if stripped.startswith(key):
+                                val = stripped[len(key):].split("#", 1)[0].strip().strip("\"'")
+                                if topo.is_topology(val):
+                                    requested = val
+                                    break
+                        if requested:
+                            break
+        except Exception:
+            pass
+    if not requested:
+        cfg_topo = str(_read_config_value(ctx, "default_topology", "orchestration_mode", default="auto") or "auto").strip()
+        if topo.is_topology(cfg_topo):
+            requested = cfg_topo
+    explicit = requested if requested and topo.normalize_topology(requested, strict=False) != "auto" else "auto"
+    if requested and topo.normalize_topology(requested, strict=False) == "auto":
+        explicit = "auto"
+    signals = _dag_shape_signals(steps)
+    team_size = 1
+    try:
+        team_size = int(conn.execute("SELECT COUNT(*) FROM roster WHERE scope_id = ?", (scope.get("scope_id") or scope.get("root_swarm_id") or "",)).fetchone()[0] or 1)
+    except Exception:
+        team_size = 1
+    res = topo.select_topology(
+        _scope_goal_text(scope),
+        explicit=explicit or "auto",
+        task_count=int(signals["task_count"]),
+        parallel_width=int(signals["parallel_width"]),
+        coupling=float(signals["coupling"]),
+        verification=bool(signals["verification"]),
+        tiers=int(scope.get("depth") or 0),
+        team_size=max(1, team_size),
+    )
+    out = dict(res) if isinstance(res, dict) else {"mode": "solo", "reason": "selection_failed"}
+    out.setdefault("topology", out.get("mode") or "solo")
+    out["requested"] = requested or "auto"
+    return out
+
+
+def build_scope_topology_plan(conn: Any, scope: dict, steps: list[dict] | None = None, *, ctx: Any = None, mode: str = "") -> dict[str, Any]:
+    """Build the canonical execution plan for the scope's selected topology."""
+    topo = _topologies_module()
+    if topo is None:
+        return {}
+    selected = str(mode or "").strip()
+    if not selected:
+        selected = str(select_scope_topology(conn, scope, steps, ctx=ctx).get("mode") or "solo")
+    selected = topo.coerce_topology(selected, default="solo")
+    try:
+        return dict(topo.build_execution_plan(selected, goal=_scope_goal_text(scope)) or {})
+    except Exception:
+        return {}
+
+
+def scope_critical_telemetry(
+    conn: Any,
+    scope: dict,
+    steps: list[dict] | None = None,
+    *,
+    mode: str = "",
+) -> dict[str, Any]:
+    """Compute ``CriticalSteps`` telemetry over the scope's actual step DAG."""
+    topo = _topologies_module()
+    steps = list(steps or [])
+    nodes: list[dict[str, Any]] = []
+    step_counts: dict[str, float] = {}
+    scope_id = str(scope.get("scope_id") or scope.get("root_swarm_id") or "")
+    for s in steps:
+        sid = int(s.get("step_id") or s.get("id") or 0)
+        if sid <= 0:
+            continue
+        nodes.append(
+            {
+                "id": str(sid),
+                "role": str(s.get("role_profile") or s.get("role") or ""),
+                "depends_on": [str(d) for d in _step_dep_ids(s)],
+            }
+        )
+        step_counts[str(sid)] = _step_agent_weight(conn, scope_id, s)
+    if topo is None:
+        return {
+            "mode": mode or "", "critical_steps": 0.0, "total_steps": 0.0,
+            "parallel_speedup_factor": 0.0, "critical_path": [], "node_steps": {},
+        }
+    tele = dict(topo.compute_critical_telemetry({"nodes": nodes, "mode": mode}, step_counts=step_counts) or {})
+    if mode:
+        tele["mode"] = mode
+    return tele
+
+
+def _write_runtime_kv(conn: Any, scope_id: str, key: str, value: Any) -> None:
+    setter = getattr(_bus, "runtime_kv_set", None)
+    if callable(setter):
+        setter(conn, scope_id, key, value)
+        return
+    val_json = json.dumps(value, ensure_ascii=False)
+    now = time.time()
+    _db_write(
+        conn,
+        lambda: conn.execute(
+            "INSERT INTO runtime_kv(scope_id, key, value_json, updated_ts) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(scope_id, key) DO UPDATE SET value_json=excluded.value_json, updated_ts=excluded.updated_ts",
+            (scope_id, key, val_json, now),
+        ),
+    )
+
+
+def record_topology_telemetry(conn: Any, scope: dict, steps: list[dict] | None = None, *, ctx: Any = None) -> dict[str, Any]:
+    """Persist selected topology, canonical plan, and CriticalSteps metrics for a scope."""
+    if not isinstance(scope, dict) or not scope:
+        return {}
+    scope_id = str(scope.get("scope_id") or scope.get("root_swarm_id") or "").strip()
+    if not scope_id:
+        return {}
+    steps = list(steps or [])
+    selection = select_scope_topology(conn, scope, steps, ctx=ctx)
+    mode = str(selection.get("mode") or selection.get("topology") or "solo")
+    plan = build_scope_topology_plan(conn, scope, steps, ctx=ctx, mode=mode)
+    tele = scope_critical_telemetry(conn, scope, steps, mode=mode)
+    now = time.time()
+    requested = str(selection.get("requested") or mode)
+    state = {
+        "topology": mode,
+        "mode": mode,
+        "topology_mode": mode,
+        "requested": requested,
+        "reason": str(selection.get("reason") or ""),
+        "explicit": bool(selection.get("explicit")),
+        "plan": plan,
+        "critical_steps": float(tele.get("critical_steps") or 0.0),
+        "total_steps": float(tele.get("total_steps") or 0.0),
+        "parallel_speedup_factor": float(tele.get("parallel_speedup_factor") or 0.0),
+        "critical_path": list(tele.get("critical_path") or []),
+        "node_steps": dict(tele.get("node_steps") or {}),
+        "updated_ts": now,
+    }
+    # 1. runtime_kv: dedicated topology keys + merged OBS-09 scope_metrics.
+    current = getattr(_bus, "runtime_kv_get", None)
+    existing = {}
+    if callable(current):
+        try:
+            existing = current(conn, scope_id, "scope_metrics", default={}) or {}
+        except Exception:
+            existing = {}
+    metrics = dict(existing) if isinstance(existing, dict) else {}
+    metrics.update(
+        {
+            "critical_steps": round(state["critical_steps"], 4),
+            "total_steps": round(state["total_steps"], 4),
+            "parallel_speedup_factor": round(state["parallel_speedup_factor"], 4),
+            "topology": mode,
+            "topology_reason": state["reason"],
+            "updated_ts": now,
+        }
+    )
+    with contextlib.suppress(Exception):
+        _write_runtime_kv(conn, scope_id, "scope_metrics", metrics)
+    with contextlib.suppress(Exception):
+        _write_runtime_kv(conn, scope_id, "topology", mode)
+    with contextlib.suppress(Exception):
+        _write_runtime_kv(conn, scope_id, "topology_selection", {k: v for k, v in selection.items() if k != "plan"})
+    with contextlib.suppress(Exception):
+        _write_runtime_kv(conn, scope_id, "topology_plan", plan)
+    with contextlib.suppress(Exception):
+        _write_runtime_kv(conn, scope_id, "critical_telemetry", tele)
+    with contextlib.suppress(Exception):
+        _write_runtime_kv(conn, scope_id, "topology_state", state)
+    # 2. Persist the effective topology on loop_spec so status/why/desktop read it directly.
+    lp = _json_loads(scope.get("loop_spec_json"), {})
+    lp = dict(lp) if isinstance(lp, dict) else {}
+    changed = False
+    for key, val in (
+        ("topology", mode),
+        ("selected_topology", mode),
+        ("topology_reason", state["reason"]),
+        ("topology_requested", requested),
+    ):
+        if val and lp.get(key) != val:
+            lp[key] = val
+            changed = True
+    if changed:
+        lp["topology_updated_ts"] = now
+        with contextlib.suppress(Exception):
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                    (json.dumps(lp, ensure_ascii=False), scope_id),
+                ),
+            )
+    return state
+
+
+def _with_topology_result(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not isinstance(state, dict) or not state:
+        return payload
+    out = dict(payload)
+    out.setdefault("topology", state.get("topology"))
+    out.setdefault("topology_reason", state.get("reason"))
+    out.setdefault("critical_steps", state.get("critical_steps"))
+    out.setdefault("total_steps", state.get("total_steps"))
+    out.setdefault("parallel_speedup_factor", state.get("parallel_speedup_factor"))
+    out.setdefault("critical_path", state.get("critical_path"))
+    out.setdefault("topology_plan", state.get("plan"))
+    out.setdefault("topology_telemetry", {
+        "mode": state.get("topology"),
+        "critical_steps": state.get("critical_steps"),
+        "total_steps": state.get("total_steps"),
+        "parallel_speedup_factor": state.get("parallel_speedup_factor"),
+        "critical_path": state.get("critical_path"),
+        "node_steps": state.get("node_steps"),
+    })
+    return out
+
+
 def _has_verifier_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> bool:
     rows = conn.execute(
         "SELECT step_id, work_packet_json FROM steps WHERE scope_id = ? AND role_profile = 'verifier'",
@@ -958,6 +1321,12 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     if callable(paused_fn) and paused_fn(step):
         return {"ok": True, "action": "noop", "reason": "step_paused", "scope_id": scope_id, "step_id": int(step_id)}
 
+    # Wave 28.9B: keep topology selection, canonical plan and CriticalSteps telemetry current
+    # on every outer-loop transition (fail-safe: telemetry must never break the runner).
+    topo_state: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        topo_state = record_topology_telemetry(conn, scope, _steps_in_scope(conn, scope_id), ctx=ctx)
+
     # 0a. Level-3 closure: answer a Primary-rung question from prior context when the Primary has
     # no active turn; only genuine ambiguity mints a level-4 decision card with a recommended default.
     arb_fn = getattr(_bus, "arbitrate_open_level3_questions", None)
@@ -1673,21 +2042,21 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             ctx=ctx,
             audience="primary" if not scope.get("parent_scope_id") else "coordinator",
         )
-        return {
+        return _with_topology_result({
             "ok": True,
             "action": "scope_digest_ready",
             "scope_id": scope_id,
             "digest": digest,
             **({"campaign": campaign_res} if campaign_res else {}),
             **({"chore": chore_summary} if chore_summary else {}),
-        }
+        }, topo_state)
 
     ready = _bus.step_ready(conn, scope_id) if hasattr(_bus, "step_ready") else []
     signal_board_event()
-    return {
+    return _with_topology_result({
         "ok": True,
         "action": "step_completed",
         "scope_id": scope_id,
         "step_id": int(step_id),
         "ready_step_ids": [int(s["step_id"]) for s in ready if isinstance(s, dict) and "step_id" in s],
-    }
+    }, topo_state)
