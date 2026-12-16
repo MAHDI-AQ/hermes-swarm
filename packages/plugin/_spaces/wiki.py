@@ -44,6 +44,14 @@ except ImportError:  # pragma: no cover - flat fallback
     import cascade as _cascade  # type: ignore
     from _common import read_text_safe  # type: ignore
 
+try:  # Wave 28.14 ASI06 trust triage lives in _bus.memory_artifacts
+    from .._bus import memory_artifacts as _trust
+except Exception:  # pragma: no cover - flat / partial import
+    try:
+        from _bus import memory_artifacts as _trust  # type: ignore
+    except Exception:
+        _trust = None  # type: ignore[assignment]
+
 WIKI_DIRNAME = "wiki"
 WIKI_PAGES: tuple[str, ...] = ("INDEX", "MAP", "LANDMINES", "DECISIONS", "GLOSSARY", "ENTITIES", "LESSONS")
 WIKI_FILES: tuple[str, ...] = tuple(f"{name}.md" for name in WIKI_PAGES)
@@ -56,6 +64,228 @@ FACTS_END = "<!-- facts:end -->"
 _TASTE_SECTION = "## Preferences"
 _IMPORT_SECTION = "## Imported memory"
 _DAY_SECONDS = 86400.0
+
+# ── Wave 28.14 (ASI06): trust-origin stamping & behavioral write guards ───────
+TRUST_ORIGINS: tuple[str, ...] = ("human_direct", "verified_local_tool", "untrusted_external")
+TRUST_HUMAN_DIRECT = "human_direct"
+TRUST_VERIFIED_LOCAL_TOOL = "verified_local_tool"
+TRUST_UNTRUSTED_EXTERNAL = "untrusted_external"
+UNTRUSTED_FACT_START = "<untrusted_external_fact>"
+UNTRUSTED_FACT_END = "</untrusted_external_fact>"
+_TRUST_ALIASES = {
+    "human_direct": TRUST_HUMAN_DIRECT, "human": TRUST_HUMAN_DIRECT, "user": TRUST_HUMAN_DIRECT,
+    "direct": TRUST_HUMAN_DIRECT, "primary": TRUST_HUMAN_DIRECT,
+    "verified_local_tool": TRUST_VERIFIED_LOCAL_TOOL, "verified_local": TRUST_VERIFIED_LOCAL_TOOL,
+    "verified": TRUST_VERIFIED_LOCAL_TOOL, "local_tool": TRUST_VERIFIED_LOCAL_TOOL,
+    "local": TRUST_VERIFIED_LOCAL_TOOL, "tool": TRUST_VERIFIED_LOCAL_TOOL,
+    "untrusted_external": TRUST_UNTRUSTED_EXTERNAL, "untrusted": TRUST_UNTRUSTED_EXTERNAL,
+    "external": TRUST_UNTRUSTED_EXTERNAL, "web": TRUST_UNTRUSTED_EXTERNAL,
+    "pdf": TRUST_UNTRUSTED_EXTERNAL, "mcp": TRUST_UNTRUSTED_EXTERNAL, "scraped": TRUST_UNTRUSTED_EXTERNAL,
+}
+_BEHAVIORAL_FILENAMES = frozenset({"pinned.md", "north_star.md", "taste.md", "triggers.yaml", "triggers.yml", "playbooks.db"})
+_EXTERNAL_SOURCE_BITS = (
+    "web", "http://", "https://", "pdf", "mcp", "scrape", "scraped", "crawl", "browser",
+    "web_extract", "web_search", "external", "upload", "email", "rss", "internet", "remote", "url", "fetch",
+)
+_LOCAL_SOURCE_BITS = ("local", "tool", "file", "repo", "git", "pytest", "test", "shell", "terminal", "workspace", "verified")
+
+
+def _normalize_trust(raw: Any = "", *, default: str = TRUST_HUMAN_DIRECT) -> str:
+    if _trust is not None:
+        try:
+            return str(_trust.normalize_trust_origin(raw, default=default))
+        except Exception:
+            pass
+    if raw is None or not str(raw).strip():
+        return default if default in TRUST_ORIGINS else TRUST_HUMAN_DIRECT
+    text = str(raw).strip().lower().replace(" ", "_").replace("-", "_")
+    return _TRUST_ALIASES.get(text, TRUST_UNTRUSTED_EXTERNAL)
+
+
+def triage_trust_origin(
+    source: Any = "", *, source_type: str = "", tool: str = "", explicit: Any = "", default: str = TRUST_HUMAN_DIRECT
+) -> str:
+    """Classify a source string into an ASI06 trust tier (delegates to the shared triage)."""
+    if _trust is not None:
+        try:
+            return str(_trust.triage_trust_origin(source, source_type=source_type, tool=tool, explicit=explicit, default=default))
+        except Exception:
+            pass
+    if explicit is not None and str(explicit).strip():
+        return _normalize_trust(explicit)
+    blob = " ".join(str(x or "").strip().lower() for x in (source_type, tool, source))
+    if not blob.strip():
+        return _normalize_trust(default)
+    if any(bit in blob for bit in _EXTERNAL_SOURCE_BITS):
+        return TRUST_UNTRUSTED_EXTERNAL
+    if any(bit in blob for bit in _LOCAL_SOURCE_BITS):
+        return TRUST_VERIFIED_LOCAL_TOOL
+    return _normalize_trust(default)
+
+
+def _fence_untrusted(text: Any) -> str:
+    if _trust is not None:
+        try:
+            return str(_trust.fence_untrusted_external(text))
+        except Exception:
+            pass
+    s = str(text if text is not None else "")
+    stripped = s.strip()
+    if stripped.startswith(UNTRUSTED_FACT_START) and stripped.endswith(UNTRUSTED_FACT_END):
+        return stripped
+    safe = s.replace(UNTRUSTED_FACT_START, "&lt;untrusted_external_fact&gt;").replace(
+        UNTRUSTED_FACT_END, "&lt;/untrusted_external_fact&gt;"
+    )
+    return f"{UNTRUSTED_FACT_START}\n{safe}\n{UNTRUSTED_FACT_END}"
+
+
+def _fence_untrusted_inline(text: Any) -> str:
+    s = str(text if text is not None else "").replace("\n", " ").strip()
+    if s.startswith(UNTRUSTED_FACT_START) and s.endswith(UNTRUSTED_FACT_END):
+        return s
+    safe = s.replace(UNTRUSTED_FACT_START, "&lt;untrusted_external_fact&gt;").replace(
+        UNTRUSTED_FACT_END, "&lt;/untrusted_external_fact&gt;"
+    )
+    return f"{UNTRUSTED_FACT_START}{safe}{UNTRUSTED_FACT_END}"
+
+
+def _trust_stamp(trust: str) -> str:
+    return f"<!-- trust_origin: {_normalize_trust(trust)} -->"
+
+
+def _stamp_body(text: str, trust: str, *, sdir_target: Any = "", untrusted_fence: bool = True) -> str:
+    origin = _normalize_trust(trust)
+    body = str(text or "")
+    if origin == TRUST_UNTRUSTED_EXTERNAL and untrusted_fence:
+        body = _fence_untrusted(body)
+    stamp = _trust_stamp(origin)
+    if stamp in body:
+        return body
+    sep = "" if not body or body.endswith("\n") else "\n"
+    return f"{body}{sep}{stamp}\n"
+
+
+def is_behavioral_target(target: Any) -> bool:
+    """True for instruction surfaces where untrusted content requires human diff sign-off."""
+    if _trust is not None:
+        try:
+            return bool(_trust.is_behavioral_instruction_target(target))
+        except Exception:
+            pass
+    raw = str(target or "").strip().replace("\\", "/").lower()
+    if not raw:
+        return False
+    name = raw.rsplit("/", 1)[-1]
+    if name in _BEHAVIORAL_FILENAMES:
+        return True
+    return "/roles/" in f"/{raw}/" and name.endswith(".md")
+
+
+def guard_behavioral_promotion(
+    target: Any,
+    *,
+    trust_origin: Any = "",
+    human_diff_signoff: bool = False,
+    human_approved: bool = False,
+    content: Any = "",
+) -> dict[str, Any]:
+    """ASI06 hard-block helper for ``PINNED.md``/``NORTH_STAR.md``/``taste.md``/roles/triggers."""
+    if _trust is not None:
+        try:
+            return dict(
+                _trust.guard_behavioral_promotion(
+                    target,
+                    trust_origin=trust_origin,
+                    human_diff_signoff=human_diff_signoff,
+                    human_approved=human_approved,
+                    content=content,
+                )
+            )
+        except Exception:
+            pass
+    origin = _normalize_trust(trust_origin)
+    behavioral = is_behavioral_target(target)
+    signoff = bool(human_diff_signoff or human_approved)
+    blocked = bool(behavioral and origin == TRUST_UNTRUSTED_EXTERNAL and not signoff)
+    return {
+        "ok": True,
+        "allowed": not blocked,
+        "blocked": blocked,
+        "behavioral": behavioral,
+        "target": str(target or ""),
+        "trust_origin": origin,
+        "requires_human_diff_signoff": bool(behavioral and origin == TRUST_UNTRUSTED_EXTERNAL),
+        "human_diff_signoff": signoff,
+        "reason": "untrusted_external_hard_blocked_without_human_diff_signoff" if blocked else "allowed",
+        "error": (
+            f"ASI06: untrusted_external content is hard-blocked from {target}; "
+            "explicit human diff sign-off is required"
+            if blocked
+            else ""
+        ),
+    }
+
+
+def write_behavioral_file(
+    path: str | os.PathLike[str],
+    content: Any,
+    *,
+    trust_origin: Any = "",
+    human_diff_signoff: bool = False,
+    human_approved: bool = False,
+) -> dict[str, Any]:
+    """Write a memory/behavioral file with ASI06 stamping and hard-block enforcement.
+
+    Untrusted external writes to ``PINNED.md``, ``NORTH_STAR.md``, ``taste.md``, ``roles/*.md``,
+    ``triggers.yaml`` or active playbook surfaces are refused unless
+    ``human_diff_signoff=True``. Allowed untrusted content is fenced with
+    ``<untrusted_external_fact>`` delimiters and every write carries a trust stamp.
+    """
+    target = Path(path).expanduser()
+    origin = _normalize_trust(trust_origin)
+    body = str(content if content is not None else "")
+    guard = guard_behavioral_promotion(
+        target,
+        trust_origin=origin,
+        human_diff_signoff=human_diff_signoff,
+        human_approved=human_approved,
+        content=body,
+    )
+    if guard.get("blocked"):
+        return {
+            "ok": False,
+            "written": False,
+            "blocked": True,
+            "path": str(target),
+            "trust_origin": origin,
+            "behavioral": bool(guard.get("behavioral")),
+            "requires_human_diff_signoff": True,
+            "reason": guard.get("reason", ""),
+            "error": guard.get("error", "ASI06 hard-block"),
+        }
+    suffix = target.suffix.lower()
+    if suffix in (".md", ".markdown", ".txt", ".yaml", ".yml"):
+        body = _stamp_body(body, origin)
+    elif suffix == ".json":
+        try:
+            doc = json.loads(body) if body.strip() else {}
+            if isinstance(doc, dict):
+                doc.setdefault("trust_origin", origin)
+                body = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+        except (ValueError, TypeError):
+            body = _stamp_body(body, origin)
+    ok = _atomic_write(target, body)
+    if not ok:
+        return {"ok": False, "written": False, "blocked": False, "path": str(target), "trust_origin": origin, "error": "could not write file"}
+    return {
+        "ok": True,
+        "written": True,
+        "blocked": False,
+        "path": str(target),
+        "trust_origin": origin,
+        "behavioral": bool(guard.get("behavioral")),
+        "fenced": bool(origin == TRUST_UNTRUSTED_EXTERNAL),
+    }
 
 _TASTE_TEMPLATE = (
     "# Taste — global user defaults\n\n"
@@ -222,8 +452,14 @@ def write_wiki_page(
     content: Any,
     *,
     append: bool = False,
+    trust_origin: Any = "",
+    source: Any = "",
 ) -> dict[str, Any]:
-    """Write (or append) one of the locked wiki pages; unknown pages are refused."""
+    """Write (or append) one of the locked wiki pages; unknown pages are refused.
+
+    Wave 28.14 (ASI06): every write is stamped with its trust origin, and
+    ``untrusted_external`` content is wrapped in ``<untrusted_external_fact>`` delimiters.
+    """
     name = canonical_page(page)
     if not name:
         return {
@@ -231,8 +467,15 @@ def write_wiki_page(
             "error": f"unknown wiki page {page!r}; locked pages: {', '.join(WIKI_PAGES)}",
             "locked": list(WIKI_PAGES),
         }
+    origin = _normalize_trust(trust_origin) if str(trust_origin or "").strip() else triage_trust_origin(source, default=TRUST_HUMAN_DIRECT)
     path = wiki_dir(swarm_dir) / f"{name}.md"
     body = "" if content is None else str(content)
+    if origin == TRUST_UNTRUSTED_EXTERNAL and body.strip():
+        body = _fence_untrusted(body)
+        if not body.endswith("\n"):
+            body += "\n"
+    if body.strip():
+        body = body + _trust_stamp(origin) + "\n"
     with _lock_for(path):
         if append:
             existing = read_text_safe(path)
@@ -245,8 +488,8 @@ def write_wiki_page(
             text += "\n"
         ok = _atomic_write(path, text)
     if not ok:
-        return {"ok": False, "error": f"could not write wiki page {name}", "page": name, "path": str(path)}
-    return {"ok": True, "page": name, "path": str(path), "chars": len(text)}
+        return {"ok": False, "error": f"could not write wiki page {name}", "page": name, "path": str(path), "trust_origin": origin}
+    return {"ok": True, "page": name, "path": str(path), "chars": len(text), "trust_origin": origin}
 
 
 # ── taste.md ──────────────────────────────────────────────────────────────────
@@ -311,15 +554,43 @@ def add_taste_preference(
     home: str | os.PathLike[str] | None = None,
     slot: str = "",
     now: float | None = None,
+    trust_origin: Any = "",
+    human_diff_signoff: bool = False,
+    human_approved: bool = False,
 ) -> dict[str, Any]:
-    """Append a one-line preference to ``taste.md`` under ``## Preferences`` (deduped)."""
+    """Append a one-line preference to ``taste.md`` under ``## Preferences`` (deduped).
+
+    ``taste.md`` is a behavioral instruction file: ``untrusted_external`` preferences are
+    hard-blocked unless explicit ``human_diff_signoff=True`` is supplied.
+    """
     del now  # timestamping is owned by callers that need it
+    origin = _normalize_trust(trust_origin)
     text = " ".join(str(rule or "").split())
     if not text:
-        return {"ok": False, "error": "empty preference rule", "path": str(taste_path(home))}
+        return {"ok": False, "error": "empty preference rule", "path": str(taste_path(home)), "trust_origin": origin}
+    guard = guard_behavioral_promotion(
+        "taste.md",
+        trust_origin=origin,
+        human_diff_signoff=human_diff_signoff,
+        human_approved=human_approved,
+        content=text,
+    )
+    if guard.get("blocked"):
+        return {
+            "ok": False,
+            "blocked": True,
+            "written": False,
+            "duplicate": False,
+            "error": str(guard.get("error") or "ASI06: untrusted_external is hard-blocked from taste.md"),
+            "path": str(taste_path(home)),
+            "trust_origin": origin,
+            "requires_human_diff_signoff": True,
+            "reason": guard.get("reason", ""),
+        }
     path = ensure_taste(home)
     slot_s = str(slot or "").strip()
-    line = f"- `{slot_s}`: {text}" if slot_s else f"- {text}"
+    display_text = _fence_untrusted_inline(text) if origin == TRUST_UNTRUSTED_EXTERNAL else text
+    line = f"- `{slot_s}`: {display_text}" if slot_s else f"- {display_text}"
     rule_norm = _norm_text(text)
     with _lock_for(path):
         current = read_text_safe(path)
@@ -334,12 +605,15 @@ def add_taste_preference(
                     "duplicate": True,
                     "path": str(path),
                     "line": payload,
+                    "trust_origin": origin,
                 }
-        updated = _section_insert(current, _TASTE_SECTION, [line])
+        stamp = _trust_stamp(origin)
+        additions = [line] if stamp in current else [line, stamp]
+        updated = _section_insert(current, _TASTE_SECTION, additions)
         ok = _atomic_write(path, updated)
     if not ok:
-        return {"ok": False, "error": "could not write taste.md", "path": str(path)}
-    return {"ok": True, "written": True, "duplicate": False, "path": str(path), "line": line}
+        return {"ok": False, "error": "could not write taste.md", "path": str(path), "trust_origin": origin}
+    return {"ok": True, "written": True, "duplicate": False, "path": str(path), "line": line, "trust_origin": origin}
 
 
 # ── DECISIONS.md parsing / contradiction detection ────────────────────────────
@@ -441,6 +715,8 @@ def parse_decisions(existing: Any) -> list[dict[str, Any]]:
             cur["supersedes"] = [x.upper() for x in re.split(r"[,\s]+", val) if x]
         elif key == "rationale":
             cur["rationale"] = val
+        elif key == "trust_origin":
+            cur["trust_origin"] = val.strip().lower()
     return out
 
 
@@ -549,20 +825,27 @@ def detect_contradictions(text: Any, existing: Any) -> list[dict[str, Any]]:
 
 def format_decision(decision: Mapping[str, Any]) -> str:
     """Render one decision as its canonical Markdown block."""
+    origin = _normalize_trust(decision.get("trust_origin"))
+    untrusted = origin == TRUST_UNTRUSTED_EXTERNAL
+    title = _fence_untrusted_inline(decision.get("title", "")) if untrusted else str(decision.get("title", ""))
+    choice = _fence_untrusted_inline(decision.get("choice", "")) if untrusted else str(decision.get("choice", ""))
     lines = [
-        f"## {decision.get('id', 'D-0001')} — {decision.get('title', '')}".rstrip(),
+        f"## {decision.get('id', 'D-0001')} — {title}".rstrip(),
         f"- topic: {decision.get('topic', '')}",
-        f"- choice: {decision.get('choice', '')}",
+        f"- choice: {choice}",
         f"- status: {decision.get('status') or 'accepted'}",
         f"- date: {decision.get('date', '')}",
+        f"- trust_origin: {origin}",
     ]
     supersedes = [str(s).strip() for s in (decision.get("supersedes") or []) if str(s).strip()]
     if supersedes:
         lines.append("- supersedes: " + ", ".join(supersedes))
     rationale = " ".join(str(decision.get("rationale") or "").split())
     if rationale:
+        if untrusted:
+            rationale = _fence_untrusted_inline(rationale)
         lines.append(f"- rationale: {rationale}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + _trust_stamp(origin) + "\n"
 
 
 def _coerce_supersedes(supersedes: Any) -> list[str]:
@@ -591,9 +874,11 @@ def record_decision(
     force: bool = False,
     now: float | None = None,
     author: str = "",
+    trust_origin: Any = "",
 ) -> dict[str, Any]:
     """Append a decision to ``DECISIONS.md`` and alert on contradictions with prior entries."""
     del author  # kept for call-site symmetry; not encoded in the block yet
+    origin = _normalize_trust(trust_origin)
     title_s = " ".join(str(title or "").split())
     if not title_s:
         return {"ok": False, "error": "decision title required"}
@@ -659,6 +944,7 @@ def record_decision(
         "date": _date_str(now),
         "supersedes": supersedes_list,
         "rationale": " ".join(str(rationale or "").split()),
+        "trust_origin": origin,
     }
     block_text = format_decision(decision)
     with _lock_for(path):
@@ -676,6 +962,7 @@ def record_decision(
         "contradictions": alerts,
         "decision": out_decision,
         "path": str(path),
+        "trust_origin": origin,
         "message": alerts[0].get("message", "") if alerts else "",
     }
 
@@ -732,6 +1019,9 @@ def _fact_view(rec: Mapping[str, Any], now: float) -> dict[str, Any]:
     expired = bool(expires_f is not None and expires_f <= now)
     out["expired"] = expired
     out["days_left"] = None if expires_f is None else round((expires_f - now) / _DAY_SECONDS, 2)
+    trust = _normalize_trust(rec.get("trust_origin"))
+    out["trust_origin"] = trust
+    out["untrusted"] = bool(trust == TRUST_UNTRUSTED_EXTERNAL)
     return out
 
 
@@ -742,13 +1032,20 @@ def add_fact(
     ttl_days: float | int | None = None,
     topic: str = "",
     source: str = "",
-    trust_origin: str = "",
+    trust_origin: Any = "",
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Store an ephemeral fact; ``ttl_days > 0`` expires it, ``None``/``0`` is permanent."""
+    """Store an ephemeral fact; ``ttl_days > 0`` expires it, ``None``/``0`` is permanent.
+
+    Wave 28.14 (ASI06): facts carry a normalized ``trust_origin``; untrusted external text
+    is stored fenced in ``<untrusted_external_fact>`` delimiters.
+    """
+    origin = _normalize_trust(trust_origin)
     body = " ".join(str(text or "").split())
     if not body:
-        return {"ok": False, "error": "fact text required"}
+        return {"ok": False, "error": "fact text required", "trust_origin": origin}
+    if origin == TRUST_UNTRUSTED_EXTERNAL:
+        body = _fence_untrusted_inline(body)
     now_f = float(now if now is not None else time.time())
     ttl_val: float | None = None
     if ttl_days is not None and ttl_days != "":
@@ -767,7 +1064,7 @@ def add_fact(
         "text": body,
         "topic": topic_s,
         "source": str(source or "").strip(),
-        "trust_origin": str(trust_origin or "").strip(),
+        "trust_origin": origin,
         "created_at": now_f,
         "ttl_days": ttl_val,
         "expires_at": expires_at,
@@ -786,6 +1083,7 @@ def add_fact(
         "fact": _fact_view(fact, now_f),
         "duplicate": duplicate,
         "path": str(facts_path(swarm_dir)),
+        "trust_origin": origin,
     }
 
 
@@ -1288,15 +1586,30 @@ def import_memory(
     ttl_days: float | int | None = None,
     now: float | None = None,
     max_entries: int = 500,
+    trust_origin: Any = "",
+    source_trust: Any = "",
+    human_diff_signoff: bool = False,
 ) -> dict[str, Any]:
     """``/swarm import-memory <source>`` — route memory lines into wiki pages, taste and facts.
 
     Supports a file, a directory of ``.md``/``.txt`` files, or raw ``text=``. Lines can be
     tagged (``decision:``, ``landmine:``, ``lesson:``, ``glossary:``, ``entity:``, ``taste:``,
     ``fact:``) or grouped under markdown headings. Re-imports are idempotent.
+
+    Wave 28.14 (ASI06): every imported line is stamped with its trust origin. Web/PDF/MCP
+    sources triage to ``untrusted_external``; their content is fenced in
+    ``<untrusted_external_fact>`` delimiters and taste promotion is hard-blocked without
+    explicit ``human_diff_signoff=True``.
     """
     now_f = float(now if now is not None else time.time())
     sdir = resolve_swarm_dir(project_root=project_root, swarm_dir=swarm_dir, home=home)
+    explicit_trust = trust_origin if str(trust_origin or "").strip() else source_trust
+    if str(explicit_trust or "").strip():
+        import_trust = _normalize_trust(explicit_trust)
+    elif text is not None:
+        import_trust = triage_trust_origin(source, default=TRUST_HUMAN_DIRECT)
+    else:
+        import_trust = triage_trust_origin(source, source_type="file", default=TRUST_VERIFIED_LOCAL_TOOL)
     sources: list[tuple[str, str]] = []
     if text is not None:
         sources.append((str(source or "<text>"), str(text)))
@@ -1328,6 +1641,7 @@ def import_memory(
     contradictions: list[dict[str, Any]] = []
     taste_added = 0
     facts_added = 0
+    blocked_entries: list[str] = []
     existing_decision_titles: set[str] = {
         _norm_text(d.get("title")) for d in parse_decisions(wdir / "DECISIONS.md")
     }
@@ -1343,14 +1657,23 @@ def import_memory(
                 continue
             processed += 1
             if route == "TASTE":
-                res = add_taste_preference(entry, home=home)
+                res = add_taste_preference(
+                    entry, home=home, trust_origin=import_trust,
+                    human_diff_signoff=human_diff_signoff,
+                )
                 if res.get("written"):
                     taste_added += 1
+                elif res.get("blocked"):
+                    blocked_entries.append(entry)
+                    skipped.append(entry)
                 else:
                     skipped.append(entry)
                 continue
             if route == "FACTS":
-                res = add_fact(sdir, entry, ttl_days=ttl_days, source=source_name, now=now_f)
+                res = add_fact(
+                    sdir, entry, ttl_days=ttl_days, source=source_name,
+                    trust_origin=import_trust, now=now_f,
+                )
                 if res.get("ok") and not res.get("duplicate"):
                     facts_added += 1
                 else:
@@ -1369,6 +1692,7 @@ def import_memory(
                     choice=dec_in["choice"],
                     rationale=f"Imported from {source_name}",
                     now=now_f,
+                    trust_origin=import_trust,
                 )
                 if res.get("ok") and res.get("recorded"):
                     existing_decision_titles.add(title_norm)
@@ -1397,9 +1721,15 @@ def import_memory(
         if not entries:
             continue
         path = wdir / f"{page_name}.md"
+        if import_trust == TRUST_UNTRUSTED_EXTERNAL:
+            bullets = [f"- {_fence_untrusted_inline(e)}" for e in entries]
+        else:
+            bullets = [f"- {e}" for e in entries]
+        if import_trust != TRUST_HUMAN_DIRECT or _trust_stamp(import_trust) not in read_text_safe(path):
+            bullets.append(_trust_stamp(import_trust))
         with _lock_for(path):
             current = read_text_safe(path)
-            updated = _insert_import_bullets(current, [f"- {e}" for e in entries])
+            updated = _insert_import_bullets(current, bullets)
             _atomic_write(path, updated)
 
     counts["TASTE"] = taste_added
@@ -1416,6 +1746,9 @@ def import_memory(
         "contradictions": contradictions,
         "taste": taste_added,
         "facts": facts_added,
+        "trust_origin": import_trust,
+        "blocked": blocked_entries,
+        "blocked_count": len(blocked_entries),
         "skipped": skipped,
         "skipped_count": len(skipped),
     }

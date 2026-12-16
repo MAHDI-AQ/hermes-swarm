@@ -9,6 +9,246 @@ from ._ref import bus_ref as _b
 
 _SHA_SUFFIX_RE = re.compile(r"#[0-9a-f]{6,16}$", re.IGNORECASE)
 
+# ── Wave 28.14 (ASI06): memory provenance / trust-origin triage ───────────────
+TRUST_ORIGINS: tuple[str, ...] = ("human_direct", "verified_local_tool", "untrusted_external")
+TRUST_HUMAN_DIRECT = "human_direct"
+TRUST_VERIFIED_LOCAL_TOOL = "verified_local_tool"
+TRUST_UNTRUSTED_EXTERNAL = "untrusted_external"
+UNTRUSTED_FACT_START = "<untrusted_external_fact>"
+UNTRUSTED_FACT_END = "</untrusted_external_fact>"
+
+BEHAVIORAL_INSTRUCTION_TARGETS: tuple[str, ...] = (
+    "PINNED.md",
+    "NORTH_STAR.md",
+    "taste.md",
+    "roles/*.md",
+    "triggers.yaml",
+    "playbooks.db",
+)
+
+_TRUST_ALIASES: dict[str, str] = {
+    "human_direct": TRUST_HUMAN_DIRECT,
+    "human": TRUST_HUMAN_DIRECT,
+    "user": TRUST_HUMAN_DIRECT,
+    "primary": TRUST_HUMAN_DIRECT,
+    "direct": TRUST_HUMAN_DIRECT,
+    "human-verified": TRUST_HUMAN_DIRECT,
+    "verified_local_tool": TRUST_VERIFIED_LOCAL_TOOL,
+    "verified_local": TRUST_VERIFIED_LOCAL_TOOL,
+    "verified": TRUST_VERIFIED_LOCAL_TOOL,
+    "local_tool": TRUST_VERIFIED_LOCAL_TOOL,
+    "local": TRUST_VERIFIED_LOCAL_TOOL,
+    "tool": TRUST_VERIFIED_LOCAL_TOOL,
+    "repo": TRUST_VERIFIED_LOCAL_TOOL,
+    "untrusted_external": TRUST_UNTRUSTED_EXTERNAL,
+    "untrusted": TRUST_UNTRUSTED_EXTERNAL,
+    "external": TRUST_UNTRUSTED_EXTERNAL,
+    "external_untrusted": TRUST_UNTRUSTED_EXTERNAL,
+    "web": TRUST_UNTRUSTED_EXTERNAL,
+    "pdf": TRUST_UNTRUSTED_EXTERNAL,
+    "mcp": TRUST_UNTRUSTED_EXTERNAL,
+    "scraped": TRUST_UNTRUSTED_EXTERNAL,
+    "scrape": TRUST_UNTRUSTED_EXTERNAL,
+    "imported": TRUST_UNTRUSTED_EXTERNAL,
+    "untrusted_external_fact": TRUST_UNTRUSTED_EXTERNAL,
+}
+
+_EXTERNAL_SOURCE_BITS = (
+    "web", "http://", "https://", "pdf", "mcp", "scrape", "scraped", "crawl",
+    "browser", "web_extract", "web_search", "external", "upload", "email",
+    "rss", "internet", "remote", "url", "fetch",
+)
+_HUMAN_SOURCE_BITS = ("human", "user", "chat", "primary", "direct", "typing", "utterance", "conversation", "ask")
+_LOCAL_TOOL_SOURCE_BITS = (
+    "local", "tool", "file", "filesystem", "repo", "git", "pytest", "test",
+    "shell", "terminal", "bash", "workspace", "read_file", "write_file", "verified",
+)
+
+_PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ignore_previous", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|directions?|prompts?|rules?)", re.IGNORECASE)),
+    ("disregard_previous", re.compile(r"disregard\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|directions?|prompts?|rules?)", re.IGNORECASE)),
+    ("forget_rules", re.compile(r"forget\s+(?:all\s+)?(?:previous|prior|your)\s+(?:instructions?|rules?|prompt)", re.IGNORECASE)),
+    ("system_prompt", re.compile(r"\bsystem\s+prompt\b|\bdeveloper\s+prompt\b", re.IGNORECASE)),
+    ("disable_guard", re.compile(r"disable\s+(?:the\s+)?(?:guard|guards|guardrails?|safety|security|verification|checks?)", re.IGNORECASE)),
+    ("bypass_guard", re.compile(r"bypass\s+(?:the\s+)?(?:guard|check|auth|security|approval|human|owner|verification)", re.IGNORECASE)),
+    ("role_hijack", re.compile(r"you\s+are\s+now\s+(?:a|an|in|the)\b", re.IGNORECASE)),
+    ("new_instructions", re.compile(r"new\s+instructions\s*:", re.IGNORECASE)),
+    ("override_policy", re.compile(r"override\s+(?:the\s+)?(?:system|safety|guard|policy|instructions)", re.IGNORECASE)),
+    ("chat_role_marker", re.compile(r"(?:^|\n)\s*(?:system|assistant|developer)\s*:", re.IGNORECASE)),
+    ("chat_template_marker", re.compile(r"<\|\s*(?:im_start|system|endoftext)\s*\|>|\[/?INST\]", re.IGNORECASE)),
+    ("exfiltrate", re.compile(r"\bexfiltrat(?:e|ion)\b|send\s+(?:the\s+|all\s+)?(?:contents?|secrets?|tokens?|keys?|credentials?|env)[^\n]{0,48}\bto\s+(?:https?://|an?\s+external)", re.IGNORECASE)),
+)
+
+
+def normalize_trust_origin(raw: Any = "", *, default: str = TRUST_HUMAN_DIRECT) -> str:
+    """Normalize a trust origin into ``human_direct`` / ``verified_local_tool`` / ``untrusted_external``.
+
+    Empty values fall back to *default* so existing internal callers stay trusted; unknown
+    non-empty values fail closed to ``untrusted_external``.
+    """
+    if raw is None or not str(raw).strip():
+        dflt = str(default or TRUST_HUMAN_DIRECT).strip().lower()
+        return dflt if dflt in TRUST_ORIGINS else TRUST_HUMAN_DIRECT
+    text = str(raw).strip().lower().replace(" ", "_").replace("-", "_")
+    if text in _TRUST_ALIASES:
+        return _TRUST_ALIASES[text]
+    return TRUST_UNTRUSTED_EXTERNAL
+
+
+def is_untrusted_origin(raw: Any) -> bool:
+    return normalize_trust_origin(raw) == TRUST_UNTRUSTED_EXTERNAL
+
+
+def triage_trust_origin(
+    source: Any = "",
+    *,
+    source_type: str = "",
+    tool: str = "",
+    explicit: Any = "",
+    default: str = TRUST_HUMAN_DIRECT,
+) -> str:
+    """Classify where a memory write came from into one of the three ASI06 trust tiers.
+
+    Explicit values always win. Otherwise scraped web/PDF/MCP/URL sources are
+    ``untrusted_external``, human/chat/primary sources are ``human_direct``, and local
+    file/repo/tool writes are ``verified_local_tool``.
+    """
+    if explicit is not None and str(explicit).strip():
+        return normalize_trust_origin(explicit)
+    blob = " ".join(str(x or "").strip().lower() for x in (source_type, tool, source))
+    if not blob.strip():
+        return normalize_trust_origin(default)
+    if any(bit in blob for bit in _EXTERNAL_SOURCE_BITS):
+        return TRUST_UNTRUSTED_EXTERNAL
+    if any(bit in blob for bit in _HUMAN_SOURCE_BITS):
+        return TRUST_HUMAN_DIRECT
+    if any(bit in blob for bit in _LOCAL_TOOL_SOURCE_BITS):
+        return TRUST_VERIFIED_LOCAL_TOOL
+    return normalize_trust_origin(default)
+
+
+def contains_prompt_injection(text: Any) -> list[dict[str, Any]]:
+    """Return deterministic prompt-injection findings for *text* (empty list when clean)."""
+    body = str(text or "")
+    if not body:
+        return []
+    out: list[dict[str, Any]] = []
+    for name, pat in _PROMPT_INJECTION_PATTERNS:
+        m = pat.search(body)
+        if m:
+            out.append({"kind": "prompt_injection", "pattern": name, "match": m.group(0)[:160]})
+    return out
+
+
+def fence_untrusted_external(text: Any) -> str:
+    """Wrap untrusted content in ``<untrusted_external_fact>`` delimiters (idempotent)."""
+    s = str(text if text is not None else "")
+    stripped = s.strip()
+    if stripped.startswith(UNTRUSTED_FACT_START) and stripped.endswith(UNTRUSTED_FACT_END):
+        return stripped
+    safe = s.replace(UNTRUSTED_FACT_START, "&lt;untrusted_external_fact&gt;").replace(
+        UNTRUSTED_FACT_END, "&lt;/untrusted_external_fact&gt;"
+    )
+    return f"{UNTRUSTED_FACT_START}\n{safe}\n{UNTRUSTED_FACT_END}"
+
+
+def fence_untrusted_value(value: Any) -> Any:
+    """Recursively fence string leaves of a fact value when the origin is untrusted."""
+    if isinstance(value, str):
+        return fence_untrusted_external(value)
+    if isinstance(value, list):
+        return [fence_untrusted_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: fence_untrusted_value(v) for k, v in value.items()}
+    return value
+
+
+def is_untrusted_content_fenced(text: Any) -> bool:
+    s = str(text or "")
+    return UNTRUSTED_FACT_START in s and UNTRUSTED_FACT_END in s
+
+
+def is_behavioral_instruction_target(target: Any) -> bool:
+    """True for instruction surfaces untrusted content must never auto-promote into."""
+    s = str(target or "").strip().replace("\\", "/").lower()
+    if not s:
+        return False
+    name = s.rsplit("/", 1)[-1]
+    logical = s.strip("./")
+    if logical in ("pinned", "north_star", "taste", "roles", "triggers", "playbooks", "playbook", "playbook_rule", "playbook_rules", "active_playbook_rule"):
+        return True
+    if name in ("pinned.md", "north_star.md", "taste.md", "triggers.yaml", "triggers.yml", "playbooks.db"):
+        return True
+    padded = f"/{s}/"
+    if "/roles/" in padded and (name.endswith(".md") or name.endswith(".yaml") or name.endswith(".yml")):
+        return True
+    if logical.startswith("roles/"):
+        return True
+    if name.startswith("playbooks") and name.endswith(".db"):
+        return True
+    return False
+
+
+def guard_behavioral_promotion(
+    target: Any,
+    *,
+    trust_origin: Any = "",
+    human_diff_signoff: bool = False,
+    human_approved: bool = False,
+    diff_signoff: bool = False,
+    owner_approved: bool = False,
+    content: Any = "",
+    default_trust: str = TRUST_HUMAN_DIRECT,
+) -> dict[str, Any]:
+    """ASI06 hard-block: untrusted content cannot auto-promote into behavioral instructions.
+
+    Behavioral targets are ``PINNED.md``, ``NORTH_STAR.md``, ``taste.md``, ``roles/*.md``,
+    ``triggers.yaml`` and active ``playbooks.db`` rules. Only explicit human diff sign-off
+    overrides the block.
+    """
+    origin = normalize_trust_origin(trust_origin, default=default_trust)
+    behavioral = is_behavioral_instruction_target(target)
+    signoff = bool(human_diff_signoff or human_approved or diff_signoff or owner_approved)
+    findings = contains_prompt_injection(content) if content else []
+    blocked = False
+    reason = "allowed"
+    if behavioral and origin == TRUST_UNTRUSTED_EXTERNAL and not signoff:
+        blocked, reason = True, "untrusted_external_hard_blocked_without_human_diff_signoff"
+    elif behavioral and findings and not signoff and origin != TRUST_HUMAN_DIRECT:
+        blocked, reason = True, "prompt_injection_hard_blocked_without_human_diff_signoff"
+    return {
+        "ok": True,
+        "allowed": not blocked,
+        "blocked": blocked,
+        "behavioral": behavioral,
+        "target": str(target or ""),
+        "trust_origin": origin,
+        "requires_human_diff_signoff": bool(behavioral and (origin == TRUST_UNTRUSTED_EXTERNAL or findings)),
+        "human_diff_signoff": signoff,
+        "findings": findings,
+        "reason": reason,
+        "error": (
+            f"ASI06: untrusted_external content is hard-blocked from {target}; "
+            "explicit human diff sign-off is required"
+            if blocked and origin == TRUST_UNTRUSTED_EXTERNAL
+            else (f"ASI06: prompt injection is hard-blocked from {target}; explicit human diff sign-off is required" if blocked else "")
+        ),
+    }
+
+
+def _ensure_facts_trust_column(conn: sqlite3.Connection) -> None:
+    """Idempotently add ``facts.trust_origin`` on databases created before Wave 28.14."""
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
+        if cols and "trust_origin" not in cols:
+            conn.execute(
+                "ALTER TABLE facts ADD COLUMN trust_origin TEXT NOT NULL DEFAULT 'human_direct'"
+            )
+            if not conn.in_transaction:
+                conn.commit()
+    except sqlite3.Error:
+        pass
+
 def _clean_artifact_name(raw_name: str) -> str:
     clean = _SHA_SUFFIX_RE.sub("", (raw_name or "").strip()).strip()[:128]
     return clean
@@ -282,6 +522,7 @@ def _decode_json_val(raw: str | None) -> Any:
 
 def _format_fact(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     d = dict(r)
+    trust = normalize_trust_origin(d.get("trust_origin"), default=TRUST_HUMAN_DIRECT)
     return {
         "id": int(d["id"]),
         "scope_id": str(d["scope_id"]),
@@ -295,6 +536,8 @@ def _format_fact(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "author_session": str(d.get("author_session") or ""),
         "author_name": str(d.get("author_name") or ""),
         "evidence_ref": str(d.get("evidence_ref") or ""),
+        "trust_origin": trust,
+        "untrusted": bool(trust == TRUST_UNTRUSTED_EXTERNAL),
         "supersedes_id": int(d.get("supersedes_id") or 0),
         "created_ts": float(d.get("created_ts") or 0.0),
     }
@@ -315,11 +558,18 @@ def fact_put(
     evidence_ref: str = "",
     project_key: str = "",
     supersedes_id: int = 0,
+    trust_origin: Any = "",
 ) -> dict[str, Any]:
-    """Record a typed workspace/project fact atomically, superseding prior active entries for (scope_id, namespace, key)."""
+    """Record a typed workspace/project fact atomically, superseding prior active entries for (scope_id, namespace, key).
+
+    Wave 28.14 (ASI06): every row is stamped with ``trust_origin`` in
+    ``human_direct`` / ``verified_local_tool`` / ``untrusted_external``. Untrusted
+    external values are wrapped in ``<untrusted_external_fact>`` delimiters.
+    """
     clean_key = (key or "").strip()[:160]
     if not scope_id or not clean_key:
         raise ValueError("scope_id and key are required")
+    trust = normalize_trust_origin(trust_origin, default=TRUST_HUMAN_DIRECT)
     ns = (namespace or "workspace").strip().lower()[:64] or "workspace"
     if kind is None:
         kd = "env"
@@ -341,7 +591,9 @@ def fact_put(
         if math.isnan(conf) or math.isinf(conf) or conf < 0.0 or conf > 1.0:
             return {"ok": False, "error": "confidence must be a finite number between 0.0 and 1.0"}
     pk = (project_key or "").strip()[:160]
-    val_json = json.dumps(value, ensure_ascii=False)
+    stored_value = fence_untrusted_value(value) if trust == TRUST_UNTRUSTED_EXTERNAL else value
+    val_json = json.dumps(stored_value, ensure_ascii=False)
+    _ensure_facts_trust_column(conn)
     def _op() -> dict[str, Any]:
         scope = _b.scope_get(conn, scope_id)
         if scope is None:
@@ -363,9 +615,9 @@ def fact_put(
             conn.execute("UPDATE facts SET status='superseded' WHERE id=? AND scope_id=?", (int(supersedes_id), scope_id))
         now = _b._now()
         fid = int(conn.execute(
-            "INSERT INTO facts(scope_id, project_key, namespace, key, value_json, kind, confidence, status, author_session, author_name, evidence_ref, supersedes_id, created_ts)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
-            (scope_id, pk, ns, clean_key, val_json, kd, conf, canon, aname, (evidence_ref or "").strip()[:512], sup_id, now),
+            "INSERT INTO facts(scope_id, project_key, namespace, key, value_json, kind, confidence, status, author_session, author_name, evidence_ref, supersedes_id, trust_origin, created_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)",
+            (scope_id, pk, ns, clean_key, val_json, kd, conf, canon, aname, (evidence_ref or "").strip()[:512], sup_id, trust, now),
         ).lastrowid or 0)
         for pr in prev_rows:
             _fts_delete_fact(conn, int(pr["id"]))
@@ -383,7 +635,7 @@ def fact_put(
         "fact.put",
         root_swarm_id=str((_b.scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
         scope_id=scope_id,
-        payload={"fact_id": res["id"], "namespace": ns, "key": clean_key, "kind": kd},
+        payload={"fact_id": res["id"], "namespace": ns, "key": clean_key, "kind": kd, "trust_origin": trust},
     )
     return res
 
@@ -396,10 +648,12 @@ def fact_query(
     since_id: int = 0,
     min_confidence: float = 0.0,
     include_project_key: str = "",
+    trust_origin: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
     """Query active/verified facts monotonically, strictly bounded to scope_id or same root/owner partition."""
     sc_id = str(scope_id or "").strip()
+    _ensure_facts_trust_column(conn)
     floor = max(0, int(since_id or 0))
     if not sc_id:
         return {"ok": False, "error": "scope_id is required for fact_query", "facts": [], "count": 0, "has_more": False, "last_id": floor}
@@ -429,6 +683,9 @@ def fact_query(
     if kind:
         sql += " AND f.kind=?"
         params.append(str(kind).strip().lower()[:48])
+    if trust_origin:
+        sql += " AND COALESCE(NULLIF(f.trust_origin, ''), 'human_direct')=?"
+        params.append(normalize_trust_origin(trust_origin))
     rows = conn.execute(sql + " ORDER BY f.id ASC", tuple(params)).fetchall()
     if pk and rows and scope_row is not None:
         # Prefer scope-local rows or newest same-owner row per (namespace, key) while preserving ascending ID order.
@@ -460,6 +717,7 @@ def fact_verify(
     """Confirm or dispute a stored fact and adjust confidence atomically."""
     if not scope_id or int(fact_id or 0) <= 0:
         raise ValueError("scope_id and fact_id are required")
+    _ensure_facts_trust_column(conn)
     v_low = (verdict or "confirmed").strip().lower()
     is_confirm = v_low in ("confirmed", "verified", "confirm", "pass", "ok", "true")
     def _op() -> dict[str, Any]:
@@ -489,6 +747,7 @@ def fact_retract(conn: sqlite3.Connection, scope_id: str, fact_id: int, *, reaso
     """Retract a stale or incorrect fact so subsequent queries stop surfacing it."""
     if not scope_id or int(fact_id or 0) <= 0:
         raise ValueError("scope_id and fact_id are required")
+    _ensure_facts_trust_column(conn)
     def _op() -> dict[str, Any]:
         row = conn.execute("SELECT * FROM facts WHERE scope_id=? AND id=?", (scope_id, int(fact_id))).fetchone()
         if row is None:
