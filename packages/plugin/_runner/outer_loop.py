@@ -1293,6 +1293,37 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     # 2a-race. Read-only race_group winner cancels sibling racers cleanly
     rg_name = str(step.get("race_group") or packet.get("race_group") or "").strip()
     if rg_name and not eff_step.can_write and status in ("done", "skipped"):
+        # Wave 28.8 Open Bounty Board: first verified proof settles the bounty and publishes
+        # protected step.cancelled / bounty.cancelled events so redundant strategies stop now.
+        if rg_name.startswith("bounty:"):
+            with contextlib.suppress(Exception):
+                try:
+                    from .._protocols import bounty_board as _bounty_mod  # type: ignore[import-not-found]
+                except Exception:
+                    from _protocols import bounty_board as _bounty_mod  # type: ignore[no-redef]
+
+                def _bounty_cancel(_scope_id: str, _child_session: str, _item: dict) -> None:
+                    if ctx is None or not _child_session:
+                        return
+                    wake_member(
+                        ctx,
+                        conn,
+                        scope_id,
+                        _child_session,
+                        "cancel",
+                        message=str((_item or {}).get("reason") or f"Lost bounty {rg_name}"),
+                        by_session=str(step.get("child_session") or ""),
+                    )
+
+                _v_art = _latest_verdict_for(conn, scope_id, int(step_id), attempt)
+                _bounty_mod.bounty_on_step_completed(
+                    conn,
+                    scope_id,
+                    int(step_id),
+                    rg_name,
+                    proof=str((_v_art or {}).get("body") or ""),
+                    canceller=_bounty_cancel,
+                )
         sib_fn = getattr(_bus, "step_siblings_in_race_group", None)
         if callable(sib_fn):
             try:
@@ -1551,6 +1582,60 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 **({"campaign": campaign_res} if campaign_res else {}),
             }
 
+        # Wave 28.8 post-wave @chore pit crew: formatters/autofixers on touched files, debug
+        # print cleanup, and export/i18n parity pre-verify. Recorded as an artifact when it acts.
+        chore_summary: dict | None = None
+        with contextlib.suppress(Exception):
+            chore_mod = None
+            try:
+                from . import chore_crew as chore_mod  # type: ignore[import-not-found]
+            except Exception:
+                try:
+                    from _runner import chore_crew as chore_mod  # type: ignore[no-redef]
+                except Exception:
+                    chore_mod = None
+            if chore_mod is not None:
+                ls_ch = _json_loads(scope.get("loop_spec_json"), {})
+                proj_ch = str(
+                    (ls_ch.get("project_root") if isinstance(ls_ch, dict) else "")
+                    or (ls_ch.get("cwd") if isinstance(ls_ch, dict) else "")
+                    or ""
+                ).strip()
+                if not proj_ch:
+                    for st_ch in steps:
+                        pkt_ch = _json_loads(st_ch.get("work_packet_json"), {})
+                        proj_ch = str(
+                            pkt_ch.get("project_root") or pkt_ch.get("cwd") or pkt_ch.get("workspace_root") or ""
+                        ).strip()
+                        if proj_ch:
+                            break
+                if proj_ch and os.path.isdir(proj_ch):
+                    sweep = chore_mod.run_chore_sweep(proj_ch)
+                    chore_summary = {
+                        "ok": bool(sweep.get("ok")),
+                        "summary": str(sweep.get("summary") or ""),
+                        "ran": [r.get("tool") for r in (sweep.get("ran") or [])],
+                        "debug_prints_removed": int((sweep.get("debug_cleanup") or {}).get("removed_count") or 0),
+                        "parity_ok": bool((sweep.get("parity") or {}).get("ok")),
+                    }
+                    if (
+                        chore_summary["ran"]
+                        or chore_summary["debug_prints_removed"]
+                        or not chore_summary["parity_ok"]
+                    ):
+                        with contextlib.suppress(Exception):
+                            art_ch = getattr(_bus, "artifact_add", None)
+                            if callable(art_ch):
+                                art_ch(
+                                    conn,
+                                    scope_id,
+                                    "swarm-chore",
+                                    f"chore_sweep:{scope_id}",
+                                    "report",
+                                    json.dumps({"summary": chore_summary, "sweep": sweep}, ensure_ascii=False)[:20000],
+                                    meta={"kind": "chore_sweep", **chore_summary},
+                                )
+
         digest = _compile_scope_digest(conn, scope, steps)
         target_scope = scope.get("parent_scope_id") or scope_id
         now_dig = time.time()
@@ -1594,6 +1679,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             "scope_id": scope_id,
             "digest": digest,
             **({"campaign": campaign_res} if campaign_res else {}),
+            **({"chore": chore_summary} if chore_summary else {}),
         }
 
     ready = _bus.step_ready(conn, scope_id) if hasattr(_bus, "step_ready") else []

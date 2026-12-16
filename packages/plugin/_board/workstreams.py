@@ -879,3 +879,121 @@ def _build_workstreams_slice(
         msg["workstream_ids"] = dedup_ws
         msg["workstream_id"] = dedup_ws[0] if dedup_ws else ""
     return workstreams, coord_member, member_by_session
+
+
+# ── Wave 28.8: first-class registered workstreams board slice ───────────────
+
+
+def _registered_workstreams_mod() -> Any:
+    """Resolve the bus workstreams submodule in package, test-kit, or bare load mode."""
+    try:
+        from .._bus import workstreams as mod  # type: ignore[import-not-found]
+
+        return mod
+    except Exception:
+        pass
+    try:
+        from _bus import workstreams as mod  # type: ignore[no-redef]
+
+        return mod
+    except Exception:
+        return None
+
+
+def _build_registered_workstreams_slice(
+    conn: Any,
+    scope_id: str,
+    *,
+    steps: list[dict[str, Any]] | None = None,
+    members: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """First-class workstream containers for the Cockpit (Wave 28.8).
+
+    Reads the additive ``workstreams`` table (when the store has it), refreshes contract gates,
+    and attaches everything the UI needs for a ``[Land Workstream Now]`` one-click partial
+    harvest: owned globs, staging branch, desk dir, ``#ws:<slug>`` channel, contract gate,
+    step progress and a harvest-ready flag.
+    """
+    mod = _registered_workstreams_mod()
+    sid = str(scope_id or "").strip()
+    if mod is None or not sid or conn is None:
+        return []
+    try:
+        recs = mod.workstream_list(conn, sid)
+    except Exception:
+        return []
+    if not recs:
+        return []
+    steps_list = [s for s in (steps or []) if isinstance(s, dict)]
+    members_list = [m for m in (members or []) if isinstance(m, dict)]
+    out: list[dict[str, Any]] = []
+    for rec in recs:
+        slug = str(rec.get("slug") or "")
+        linked: list[int] = []
+        done = active = 0
+        for st in steps_list:
+            if str(st.get("scope_id") or sid) != sid:
+                continue
+            wp = st.get("work_packet") if isinstance(st.get("work_packet"), dict) else None
+            if wp is None:
+                wp_raw = st.get("work_packet_json")
+                if isinstance(wp_raw, str) and wp_raw.strip():
+                    try:
+                        import json as _json
+
+                        wp = _json.loads(wp_raw) if isinstance(_json.loads(wp_raw), dict) else {}
+                    except Exception:
+                        wp = {}
+                elif isinstance(wp_raw, dict):
+                    wp = wp_raw
+                else:
+                    wp = {}
+            if str((wp or {}).get("workstream") or "").strip() != slug and str(st.get("workstream") or "").strip() != slug:
+                continue
+            step_id = int(st.get("step_id") or 0)
+            if step_id:
+                linked.append(step_id)
+            status = str(st.get("status") or "").lower()
+            if status in ("done", "verified", "passed"):
+                done += 1
+            elif status in ("active", "waiting"):
+                active += 1
+        gate = rec.get("contract_gate") or {}
+        state = str(rec.get("state") or "planned")
+        verified = bool(rec.get("verified"))
+        health = rec.get("health") if isinstance(rec.get("health"), dict) else {}
+        harvest_ready = bool(
+            state in ("verified", "landed")
+            or verified
+            or (linked and done >= max(1, len(linked)))
+            or health.get("harvest_ready")
+        )
+        action = {
+            "id": "land_workstream",
+            "label": "Land Workstream Now",
+            "command": f"/swarm land --workstream {slug}",
+            "scope_id": sid,
+            "workstream": slug,
+            "enabled": bool(gate.get("unlocked", True)) and state != "landed",
+            "blocked_reason": "" if gate.get("unlocked", True) else "contract_pending",
+        }
+        out.append(
+            {
+                **rec,
+                "id": rec.get("ws_id") or f"{sid}:{slug}",
+                "ws_id": rec.get("ws_id") or f"{sid}:{slug}",
+                "scope_id": sid,
+                "step_ids": linked,
+                "step_counts": {"total": len(linked), "done": done, "active": active},
+                "contract_gate": gate,
+                "contracts_unlocked": bool(gate.get("unlocked", True)),
+                "contracts_pending": int(gate.get("pending_count") or 0),
+                "verified": verified,
+                "harvest_ready": harvest_ready,
+                "actions": [action],
+                "land_action": action,
+                "lead_label": str((next((m for m in members_list if str(m.get("session") or "") == str(rec.get("lead_session") or "")), {}) or {}).get("name") or rec.get("lead_session") or ""),
+                "health": {**health, "progress": round(done / len(linked), 3) if linked else 0.0},
+            }
+        )
+    return out
