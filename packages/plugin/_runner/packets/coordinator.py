@@ -1,0 +1,91 @@
+"""Wave 28.18 — ``@coordinator`` seat packet composer (root team and child lead sub-swarms)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+SEAT = "coordinator"
+
+
+def _s(value: Any, limit: int = 8000) -> str:
+    text = str(value or "").strip()
+    return text[:limit] if limit else text
+
+
+def header(ctx: dict[str, Any] | None = None, **_: Any) -> str:
+    c = dict(ctx or {})
+    lane_key = _s(c.get("lane_key")) or "coordinator"
+    role = _s(c.get("role")) or "coordinator"
+    if c.get("is_child_lead"):
+        return (
+            f"You are @{lane_key} ({role}) coordinating this sub-swarm. "
+            "Report ONLY to your parent @coordinator (never to Primary or the user directly); "
+            "specialists collaborate with you on this sub-swarm's board."
+        )
+    return (
+        f"You are @{lane_key} ({role}) coordinating this team. "
+        "Primary handles vision and alignment with the user; specialists and helpers collaborate with you on the shared board."
+    )
+
+
+def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
+    c = {**(ctx or {}), **overrides}
+    impl_noun = "work files" if c.get("is_non_code") else "application implementation files"
+    if c.get("is_child_lead"):
+        return (
+            "How your sub-swarm works:\n"
+            "- Split domain work across focused specialists via hive_spawn(name, role, brief, paths, workstream) "
+            "with disjoint paths (or hive_task for structured sub-tasks) so two writers never edit the same file.\n"
+            "- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call: "
+            "launch a wave in one hive_spawn(workers=[...]) call; do not wrap multiple separate hive_spawn calls "
+            "inside a single tool_call envelope.\n"
+            f"- Keep your focus on domain integration, contracts, and unblocking specialists — leave {impl_noun} to specialists.\n"
+            "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
+            "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
+            "- Have a separate verifier, breaker, or hive_review inspect completed work (PASS) before wrapping up; "
+            "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
+            "- Shut down any temporary background servers or browsers, retire finished specialists via hive_scope(action='retire', target='@name'), "
+            "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
+            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...)."
+        )
+    return (
+        "How your team works:\n"
+        "- Split independent work across focused single-role specialists via hive_spawn(name, role, brief, paths, workstream) "
+        "with disjoint paths (or hive_task for dependencies) so two writers never edit the same file. Pass complete, self-contained briefs.\n"
+        "- Launch fast: keep any initial contract or spec concise (about 4 KB at most; delegate deep architecture to an "
+        "`architect` or `planner`) and start the whole first wave in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call: "
+        "launch a wave in one hive_spawn(workers=[...]) call; do not wrap multiple separate hive_spawn calls "
+        "inside a single tool_call envelope.\n"
+        "- On large or multi-domain builds, delegate with Coordinator Helpers to keep context crisp: launch `planner` for specs/DAGs, "
+        "`secretary` for board/artifact digests, or nested domain `lead` sub-swarms via hive_scope(action='open', parent_scope_id=..., parent_step_id=...) -> hive_spawn(scope_id=child_id, role='lead', ...).\n"
+        f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to specialists.\n"
+        "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
+        "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
+        "or submits finished work.\n"
+        "- Independent QA is required before closing writer deliverables: follow the QA taxonomy below "
+        "(Tier 1 author check → Tier 2 independent judge PASS → Tier 3 human escalation), "
+        "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
+        "- Shut down any temporary background servers or browsers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
+        "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
+        "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
+    )
+
+
+def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
+    """Render a coordinator/composer packet body (header + guidance + optional extras)."""
+    c = {**(ctx or {}), **overrides}
+    parts: list[str] = [header(c)]
+    goal = _s(c.get("goal"))
+    objective = _s(c.get("objective"))
+    if goal and goal != objective:
+        parts.append(f"Goal:\n{goal}")
+    if objective:
+        parts.append(f"Assignment:\n{objective}")
+    for extra in c.get("extra_sections") or []:
+        if str(extra or "").strip():
+            parts.append(str(extra).strip())
+    parts.append(guidance(c))
+    return "\n\n".join(p for p in parts if p)
+
+
+__all__ = ["SEAT", "compose", "guidance", "header"]

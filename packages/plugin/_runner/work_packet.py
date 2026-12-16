@@ -31,6 +31,20 @@ from .state import (
     resolve_effective_write_policy,
 )
 
+try:  # Wave 28.18: six dedicated AX v2 seat packet composers + Active Seat Capsule
+    from . import packets as _packets
+except Exception:  # pragma: no cover - fail-safe in bare/partial load modes
+    _packets = None
+
+if _packets is not None:
+    ACTIVE_SEAT_CAPSULE_MAX_TOKENS = _packets.ACTIVE_SEAT_CAPSULE_MAX_TOKENS
+    compile_active_seat_capsule = _packets.compile_active_seat_capsule
+    compile_seat_capsule = _packets.compile_seat_capsule
+    build_active_seat_capsule = _packets.build_active_seat_capsule
+    seat_kind_for = _packets.seat_kind_for
+else:  # pragma: no cover
+    ACTIVE_SEAT_CAPSULE_MAX_TOKENS = 250
+
 
 def _step_fetch(conn: Any, scope_id: str, step_id: int) -> dict | None:
     row = conn.execute(
@@ -1962,12 +1976,19 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             ptr = f"{rd.get('name', 'notes')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
             context_ptrs.append(ptr)
 
-    is_non_code = str(
-        scope.get("domain_profile")
-        or packet.get("domain_profile")
-        or _json_loads(scope.get("loop_spec_json"), {}).get("domain_profile")
-        or ""
-    ).strip().lower() in ("research", "planning", "design", "writing", "ops")
+    _dom_candidates = (
+        scope.get("domain_profile"),
+        packet.get("domain_profile"),
+        (_json_loads(scope.get("loop_spec_json"), {}) or {}).get("domain_profile"),
+        packet.get("domain"),
+    )
+    _dom_profile = ""
+    for _cand in _dom_candidates:
+        _cs = str(_cand or "").strip().lower()
+        if _cs and _cs not in ("auto", "general"):
+            _dom_profile = _cs
+            break
+    is_non_code = _dom_profile in ("research", "planning", "design", "writing", "ops")
     ro_shell_line = (
         "- Read-only assignment: do NOT write or modify files, redirect shell output, or launch background '&' commands.\n"
         if not eff.can_write
@@ -1981,107 +2002,67 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     )
 
     is_child_lead = is_coordinator_role(profile.name) and bool(scope.get("parent_scope_id"))
-    if is_child_lead:
-        header = (
-            f"You are @{lane_key} ({profile.name}) coordinating this sub-swarm. "
-            "Report ONLY to your parent @coordinator (never to Primary or the user directly); "
-            "specialists collaborate with you on this sub-swarm's board."
+    helper_hint = str(packet.get("helper") or packet.get("helper_kind") or "").strip().lower()
+    if packet.get("stateless_helper") and not helper_hint:
+        helper_hint = str(profile.name or "").strip().lower()
+    if _packets is not None:
+        seat = _packets.seat_kind_for(
+            profile.name,
+            lane_key,
+            is_child_lead=is_child_lead,
+            can_judge=bool(profile.can_judge),
+            can_manage=bool(profile.can_manage),
+            is_non_code=is_non_code,
+            helper_kind=helper_hint,
         )
-        impl_noun = "work files" if is_non_code else "application implementation files"
-        guidance = (
-            "How your sub-swarm works:\n"
-            "- Split domain work across focused specialists via hive_spawn(name, role, brief, paths, workstream) "
-            "with disjoint paths (or hive_task for structured sub-tasks) so two writers never edit the same file.\n"
-            "- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call: "
-            "launch a wave in one hive_spawn(workers=[...]) call; do not wrap multiple separate hive_spawn calls "
-            "inside a single tool_call envelope.\n"
-            f"- Keep your focus on domain integration, contracts, and unblocking specialists — leave {impl_noun} to specialists.\n"
-            "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
-            "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
-            "- Have a separate verifier, breaker, or hive_review inspect completed work (PASS) before wrapping up; "
-            "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
-            "- Shut down any temporary background servers or browsers, retire finished specialists via hive_scope(action='retire', target='@name'), "
-            "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
-            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...)."
-        )
-    elif is_coordinator_role(profile.name):
-        header = (
-            f"You are @{lane_key} ({profile.name}) coordinating this team. "
-            "Primary handles vision and alignment with the user; specialists and helpers collaborate with you on the shared board."
-        )
-        impl_noun = "work files" if is_non_code else "application implementation files"
-        guidance = (
-            "How your team works:\n"
-            "- Split independent work across focused single-role specialists via hive_spawn(name, role, brief, paths, workstream) "
-            "with disjoint paths (or hive_task for dependencies) so two writers never edit the same file. Pass complete, self-contained briefs.\n"
-            "- Launch fast: keep any initial contract or spec concise (about 4 KB at most; delegate deep architecture to an "
-            "`architect` or `planner`) and start the whole first wave in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call: "
-            "launch a wave in one hive_spawn(workers=[...]) call; do not wrap multiple separate hive_spawn calls "
-            "inside a single tool_call envelope.\n"
-            "- On large or multi-domain builds, delegate with Coordinator Helpers to keep context crisp: launch `planner` for specs/DAGs, "
-            "`secretary` for board/artifact digests, or nested domain `lead` sub-swarms via hive_scope(action='open', parent_scope_id=..., parent_step_id=...) -> hive_spawn(scope_id=child_id, role='lead', ...).\n"
-            f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to specialists.\n"
-            "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
-            "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
-            "or submits finished work.\n"
-            "- Independent QA is required before closing writer deliverables: follow the QA taxonomy below "
-            "(Tier 1 author check → Tier 2 independent judge PASS → Tier 3 human escalation), "
-            "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
-            "- Shut down any temporary background servers or browsers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
-            "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
-            "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
-        )
-    elif profile.can_judge:
-        target_hint = str(packet.get("verify_of_lane") or packet.get("target") or "").strip().lstrip("@")
-        target_part = f", target='@{target_hint}'" if target_hint else ""
-        header = f"You are @{lane_key} ({profile.name})."
-        blind_note = (
-            "- Blinded review: rely strictly on the specification, deliverables/diff, and live checks (run adversarial edge cases yourself without trusting peer summaries).\n"
-            if is_blinded
-            else "- Inspect the deliverables independently without editing owned work files and run relevant verification checks.\n"
-        )
-        scratch_line = (
-            ro_shell_line
-            if not eff.can_write
-            else f"- Use {scratch_dir} for any temporary scripts or screenshots, "
-        )
-        guidance = (
-            "How to finish:\n"
-            + blind_note
-            + scratch_line
-            + ("submit your findings via " if not eff.can_write else "and submit your findings via ")
-            + f"hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...], attachments=[...]).\n"
-            "- If you hit a blocker or need missing context, ask via hive_post(to='coordinator', decision=True, message=...).\n"
-            "- Ending your turn waits for updates until someone addresses you."
-        )
-    elif profile.name in ("briefer", "researcher", "librarian", "analyst", "synthesizer", "strategist", "planner"):
-        header = f"You are @{lane_key} ({profile.name})."
-        files_part = ", files=[...]" if eff.can_write else ""
-        guidance = (
-            "How to finish:\n"
-            + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else ro_shell_line)
-            + f"- Check hive_memory(action='query') first, record verified facts with hive_memory(action='put', key=..., value=...), and submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
-            + worker_comm_tip
-            + "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
-            "- Ending your turn pauses your session until needed."
-        )
+        # A root "lead" step uses its dedicated lead composer; a child lead keeps the
+        # sub-swarm coordinator guidance verbatim (it is a coordinator of its own scope).
+        if profile.name == "lead" and not is_child_lead:
+            seat = "lead"
+        if is_child_lead:
+            seat = "coordinator"
+    else:
+        seat = "worker"
+
+    has_folder = bool(
+        allowed_paths
+        or review_paths
+        or project_root_pkt
+        or str(packet.get("worktree_path") or "").strip()
+        or str(packet.get("project_root") or "").strip()
+    )
+    jargon_free_scope = bool(is_non_code or not has_folder)
+    seat_ctx: dict[str, Any] = {
+        "seat": seat,
+        "lane_key": lane_key,
+        "role": helper_hint if seat == "helper" and helper_hint else profile.name,
+        "workstream": workstream,
+        "goal": goal,
+        "objective": objective,
+        "constraints": constraints,
+        "acceptance": acceptance,
+        "allowed_paths": allowed_paths,
+        "review_paths": review_paths,
+        "can_write": bool(eff.can_write),
+        "is_non_code": is_non_code,
+        "folderless": not has_folder,
+        "is_child_lead": is_child_lead,
+        "is_blinded": is_blinded,
+        "scratch_dir": scratch_dir,
+        "project_root": project_root_pkt,
+        "acceptance_cmd": acceptance_cmd,
+        "requires_evidence_by_default": bool(getattr(profile, "requires_evidence_by_default", False)),
+        "target_hint": str(packet.get("verify_of_lane") or packet.get("target") or "").strip().lstrip("@"),
+        "helper_label": helper_hint or profile.name,
+        "scope_id": scope_id,
+    }
+    if _packets is not None:
+        _seat_composer = _packets.get_composer(seat)
+        header = str(_seat_composer.header(seat_ctx))
+        guidance = str(_seat_composer.guidance(seat_ctx))
     else:
         header = f"You are @{lane_key} ({profile.name})."
-        ev_part = ", evidence=[...]" if (acceptance_cmd or profile.requires_evidence_by_default) else ""
-        check_step = "run verification checks after your edits, " if (acceptance_cmd or profile.requires_evidence_by_default) else ""
-        temp_noun = "notes or assets" if is_non_code else "logs or test scripts"
-        guidance = (
-            "How to finish:\n"
-            + (
-                f"- Stay inside your owned paths (use {scratch_dir} for any temporary {temp_noun}), "
-                if eff.can_write
-                else ro_shell_line
-            )
-            + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=..., files=[...]{ev_part}).\n"
-            + worker_comm_tip
-            + "- Read shared commands/contracts with hive_memory(action='query'), message teammates with hive_post(to='@name', message=...), or set decision=True if blocked.\n"
-            "- Ending your turn pauses your session until someone addresses you."
-        )
+        guidance = "How to finish:\n- call hive_submit(outcome='done', summary=...)."
 
     lines: list[str] = [header]
     if workstream:
@@ -2220,7 +2201,27 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                 budget_chars=_judge_diff_budget(packet),
             )
             if review_lines:
-                lines.append("\n".join(review_lines))
+                _review_joined = "\n".join(review_lines)
+                lines.append(_review_joined)
+                if "[TEST INTEGRITY WARNING]" in _review_joined:
+                    lines.append(
+                        "Test-Tamper Alert: test changes in this diff can hide regressions — "
+                        "inspect every test edit before submitting PASS."
+                    )
+                else:
+                    lines.append(
+                        "Test-Tamper Alert: test integrity scan ran with no test weakening detected."
+                    )
+        if _packets is not None:
+            rubric_src = packet.get("rubric") or packet.get("rubric_items")
+            with contextlib.suppress(Exception):
+                _jsec = _packets.judge.review_sections(
+                    {"rubric": rubric_src, "is_blinded": is_blinded}
+                )
+                # Only the Rubric block here: the Review brief/diff was rendered above.
+                for _blk in _jsec:
+                    if str(_blk).startswith("Rubric:"):
+                        lines.append(_blk)
     if failure_delta:
         lines.append(f"Prior feedback:\n{retry_brief or failure_delta}")
     if context_ptrs:
@@ -2284,10 +2285,11 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     )
     if tree_entries:
         lines.append("Workspace files:\n" + ", ".join(tree_entries))
-    lines.append(
-        "Tool hygiene: Use patch on existing files unless read in full, "
-        "and stop background processes with process_manage(action='kill')."
-    )
+    if not (seat == "worker" and jargon_free_scope):
+        lines.append(
+            "Tool hygiene: Use patch on existing files unless read in full, "
+            "and stop background processes with process_manage(action='kill')."
+        )
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
@@ -2315,6 +2317,16 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         )
 
     text = "\n\n".join(lines)
+    if _packets is not None and seat == "helper":
+        # Helper seat micro-packet: < 600 tokens, stateless, objective + paths + one-call finish.
+        hctx = dict(seat_ctx)
+        hctx["facts"] = list(fact_lines[:3]) if fact_lines else []
+        return _packets.worker.strip_code_jargon(
+            _packets.get_composer("helper").compose(hctx)
+        ) if is_non_code else _packets.get_composer("helper").compose(hctx)
+    if _packets is not None and seat == "worker" and jargon_free_scope:
+        # Non-code / folderless worker packets never carry git/pytest/worktree jargon.
+        text = _packets.worker.strip_code_jargon(text)
     return text if len(text) <= WORK_PACKET_MAX_CHARS else _clip(text, WORK_PACKET_MAX_CHARS)
 
 
