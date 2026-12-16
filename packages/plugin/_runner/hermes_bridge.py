@@ -31,6 +31,11 @@ from .state import (
 )
 from .stream_callbacks import _attach_child_stream_callbacks, _plugin_pkg_attr, _release_parked_child_ram
 
+try:  # Wave 28.19: Radix 3-strata prefix cache (Stratum 0 + sticky cache-affinity hint)
+    from .packets import radix as _radix
+except Exception:  # pragma: no cover - fail-safe in partial loads
+    _radix = None
+
 
 def _resolve_dynamic_attr(module_path: str, attr: str) -> Any:
     """Resolve an attribute from sys.modules or importlib without caching ImportError."""
@@ -1637,6 +1642,61 @@ def _promote_direct_hive_tools(
     return list(permitted)
 
 
+def _radix_context_prefix(context: Any) -> Any:
+    """Prepend the byte-identical Radix Stratum 0 when the packet does not already carry it."""
+    if context is None or _radix is None:
+        return context
+    try:
+        text = str(context)
+        if not text.strip():
+            return context
+        if _radix.RADIX_STRATUM0_MARKER in text[:600]:
+            return context
+        s0 = _radix.stratum0_block(include_schemas=True)
+        return f"{s0}\n\n{text}" if s0 else context
+    except Exception:
+        return context
+
+
+def _radix_launch_kwargs(
+    *,
+    context: Any,
+    provider: str = "",
+    model: str = "",
+    parent_agent: Any = None,
+    builder_impl: Any = None,
+) -> dict[str, Any]:
+    """Provider-accepted sticky scope cache-affinity kwargs (empty when unsupported)."""
+    if _radix is None:
+        return {}
+    try:
+        aff_key = _radix.extract_cache_affinity(context)
+        if not aff_key:
+            return {}
+        prov = str(provider or getattr(parent_agent, "provider", "") or "").strip()
+        mdl = str(model or getattr(parent_agent, "model", "") or "").strip()
+        hint = _radix.cache_affinity_hint(provider=prov, model=mdl, key=aff_key)
+        if not hint:
+            return {}
+        params: dict[str, Any] = {}
+        if callable(builder_impl):
+            with contextlib.suppress(Exception):
+                params = dict(inspect.signature(builder_impl).parameters)
+        allows_var = any(
+            getattr(p, "kind", None) == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        out: dict[str, Any] = {}
+        field = str(hint.get("field") or "")
+        if field and field in hint and (field in params or allows_var or not callable(builder_impl)):
+            out[field] = hint[field]
+        for key in ("cache_affinity", "prompt_cache_key", "cache_control", "cached_content"):
+            if key in hint and key not in out and (key in params or allows_var):
+                out[key] = hint[key]
+        return out
+    except Exception:
+        return {}
+
+
 def _build_child_kwargs(
     *,
     goal: str,
@@ -1660,6 +1720,9 @@ def _build_child_kwargs(
     iterations = int(max_iterations) if max_iterations else _resolve_child_max_iterations(parent_agent)
     if max_step_turns and int(max_step_turns) > 0:
         iterations = min(iterations, int(max_step_turns))
+    # Wave 28.19: the child context starts with the byte-identical Stratum 0 block (canonical
+    # tool schema + base system); the compiled packet supplies Stratum 1 + Stratum 2 behind it.
+    context = _radix_context_prefix(context)
     kw: dict[str, Any] = {
         "task_index": 0,
         "goal": goal,
@@ -1690,6 +1753,17 @@ def _build_child_kwargs(
     if expect_endpoint is not None:
         kw["expect_endpoint"] = expect_endpoint
     builder_impl = _lazy_hermes_attr("agent.subagents.spawn", "_build_child_agent")
+    # Wave 28.19: sticky scope-level cache-affinity hint, only where the provider accepts one
+    # (and only when the host child builder declares the parameter).
+    _aff_kw = _radix_launch_kwargs(
+        context=context,
+        provider=str(override_provider or ""),
+        model=str(model or ""),
+        parent_agent=parent_agent,
+        builder_impl=builder_impl,
+    )
+    if _aff_kw:
+        kw.update(_aff_kw)
     if callable(builder_impl):
         with contextlib.suppress(Exception):
             params = inspect.signature(builder_impl).parameters

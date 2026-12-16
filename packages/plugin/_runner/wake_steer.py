@@ -135,6 +135,173 @@ from .runtime_kv import note_rate_limit_backoff, note_request_success
 from .spawn import spawn_step
 
 
+# ── Wave 28.19: prefer warm teammates before the provider prefix-cache TTL ────
+#: Provider prompt/prefix cache TTL (seconds). A member seen inside this window is "warm":
+#: waking it reuses the shared Radix prefix KV-cache instead of paying cold prefill.
+RADIX_WARM_CACHE_TTL_S = 300.0
+
+
+def _member_activity_ts(member: Any) -> float:
+    """Latest observable activity timestamp for a roster member (0.0 when unknown)."""
+    if not isinstance(member, dict):
+        return 0.0
+    best = 0.0
+    # ``started_ts`` is creation time, not activity: a dormant member created long ago must go
+    # cold once its last-seen / turn-end / stop stamps age past the cache TTL.
+    for key in ("last_turn_end_ts", "last_seen_ts", "stopped_ts"):
+        with contextlib.suppress(Exception):
+            val = float(member.get(key) or 0.0)
+            if val > best:
+                best = val
+    return best
+
+
+def is_warm_within_cache_ttl(
+    member: Any, *, now: float | None = None, ttl_s: float | None = None
+) -> bool:
+    """True when *member* was active within the provider prefix-cache TTL."""
+    ts = _member_activity_ts(member)
+    if ts <= 0.0:
+        return False
+    ttl = float(RADIX_WARM_CACHE_TTL_S if ttl_s is None else ttl_s)
+    now_ts = float(time.time() if now is None else now)
+    age = now_ts - ts
+    return -5.0 <= age <= max(0.0, ttl)
+
+
+def warm_wake_candidates(
+    conn: Any,
+    scope_id: str,
+    *,
+    required_role: str = "",
+    required_paths: list[str] | None = None,
+    now: float | None = None,
+    ttl_s: float | None = None,
+    include_retired: bool = False,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Rank warm, non-retired teammates of a scope (recency + role/path affinity)."""
+    out: list[dict[str, Any]] = []
+    if conn is None or not str(scope_id or "").strip():
+        return out
+    try:
+        members = list(_bus.roster_list(conn, str(scope_id)) or [])
+    except Exception:
+        return out
+    want_role = str(required_role or "").strip().lower().lstrip("@")
+    want_paths = [str(p or "").strip().replace("\\", "/").lower() for p in (required_paths or []) if str(p or "").strip()]
+    now_ts = float(time.time() if now is None else now)
+    for m in members:
+        if not isinstance(m, dict):
+            continue
+        state = str(m.get("state") or "").strip().lower()
+        if state == "retired" and not include_retired:
+            continue
+        cs = str(m.get("child_session") or "").strip()
+        if not cs or cs.startswith("spawning:"):
+            continue
+        if not is_warm_within_cache_ttl(m, now=now_ts, ttl_s=ttl_s):
+            continue
+        role_name = str(m.get("role_name") or "").strip()
+        role_profile = str(m.get("role_profile") or "").strip()
+        score = 0.0
+        if want_role and want_role in {role_name.lower(), role_profile.lower()}:
+            score += 40.0
+        try:
+            owned = [str(p or "").strip().replace("\\", "/").lower() for p in _json_loads(m.get("allowed_paths_json"), []) or []]
+        except Exception:
+            owned = []
+        overlap = 0
+        for wp in want_paths:
+            if any(wp == op or wp.startswith(op.rstrip("/") + "/") or op.startswith(wp.rstrip("/") + "/") for op in owned if op):
+                overlap += 1
+        score += overlap * 20.0
+        if state in ("waiting", "idle", "sleeping", "dormant"):
+            score += 15.0
+        age = max(0.0, now_ts - _member_activity_ts(m))
+        # More recent activity wins ties (and keeps the warm prefix fresh).
+        score += max(0.0, 10.0 - (age / max(1.0, float(ttl_s or RADIX_WARM_CACHE_TTL_S)) * 10.0))
+        out.append(
+            {
+                "child_session": cs,
+                "tip_session_id": str(m.get("tip_session_id") or ""),
+                "subagent_id": str(m.get("subagent_id") or ""),
+                "role_name": role_name,
+                "role_profile": role_profile,
+                "state": state,
+                "warm": True,
+                "age_s": round(age, 1),
+                "score": round(score, 1),
+                "path_overlap": overlap,
+            }
+        )
+    out.sort(key=lambda x: (x["score"], -float(x["age_s"])), reverse=True)
+    # Attach the full member row for callers that wake immediately.
+    by_cs = {
+        str(m.get("child_session") or ""): m
+        for m in members
+        if isinstance(m, dict)
+    }
+    for item in out:
+        item["member"] = by_cs.get(item["child_session"]) or {}
+    return out[: max(1, int(limit or 8))]
+
+
+def pick_warm_wake_target(
+    conn: Any,
+    scope_id: str,
+    *,
+    target: str = "",
+    required_role: str = "",
+    required_paths: list[str] | None = None,
+    now: float | None = None,
+    ttl_s: float | None = None,
+    include_retired: bool = False,
+) -> dict[str, Any] | None:
+    """Choose a warm teammate (within cache TTL) before any cold wake/respawn.
+
+    Matches an explicit session id/handle or a ``@role`` / role-name reference; returns ``None``
+    when no warm match exists (caller then falls back to its normal cold path).
+    """
+    ref = str(target or "").strip().lower().lstrip("@")
+    role = str(required_role or "").strip()
+    cands = warm_wake_candidates(
+        conn,
+        scope_id,
+        required_role=role,
+        required_paths=required_paths,
+        now=now,
+        ttl_s=ttl_s,
+        include_retired=include_retired,
+        limit=24,
+    )
+    if not cands:
+        return None
+    if ref:
+        for c in cands:
+            ids = {
+                str(c.get("child_session") or "").lower(),
+                str(c.get("tip_session_id") or "").lower(),
+                str(c.get("subagent_id") or "").lower(),
+            }
+            if ref in ids:
+                return c
+        for c in cands:
+            names = {
+                str(c.get("role_name") or "").lower().lstrip("@"),
+                str(c.get("role_profile") or "").lower().lstrip("@"),
+            }
+            if ref in names:
+                return c
+        return None
+    return cands[0]
+
+
+# Aliases used by callers/tests that ask to prefer a warm teammate.
+prefer_warm_teammate = pick_warm_wake_target
+resolve_warm_teammate = pick_warm_wake_target
+
+
 def _norm_wake_dedup(text: str) -> str:
     return " ".join(str(text or "").split()).strip().lower()
 
@@ -530,6 +697,7 @@ def wake_teammate(
     bypass_breaker: bool = False,
     reassign_step: bool = True,
     one_turn: bool = False,
+    prefer_warm: bool = True,
     _cooldown_retry: bool = False,
     _exit_race_retry: bool = False,
 ) -> dict[str, Any]:
@@ -551,6 +719,31 @@ def wake_teammate(
     )
     if member is None and scope_id:
         member = _bus.resolve_member(c, scope_id, target_session)
+    # Wave 28.19: a role/stale handle resolves to a warm teammate inside the prefix-cache TTL
+    # before any cold wake path is attempted.
+    if prefer_warm:
+        with contextlib.suppress(Exception):
+            _exact_ids = {"", str(target_session or "").strip()}
+            if member is not None:
+                _exact_ids |= {
+                    str(member.get("child_session") or "").strip(),
+                    str(member.get("tip_session_id") or "").strip(),
+                    str(member.get("subagent_id") or "").strip(),
+                }
+            _by_role = member is not None and str(target_session or "").strip() in _exact_ids and (
+                str(target_session or "").strip().lower()
+                not in {
+                    str(member.get("child_session") or "").strip().lower(),
+                    str(member.get("tip_session_id") or "").strip().lower(),
+                    str(member.get("subagent_id") or "").strip().lower(),
+                }
+            )
+            if member is None or (_by_role and not is_warm_within_cache_ttl(member)):
+                _warm = pick_warm_wake_target(
+                    c, scope_id or root_id, target=str(target_session or "")
+                )
+                if _warm is not None and isinstance(_warm.get("member"), dict) and _warm["member"]:
+                    member = _warm["member"]
     if member is None:
         return {"ok": False, "woke": False, "error": f"member {target_session!r} not found"}
 
@@ -1452,6 +1645,15 @@ def notify_owner_or_wake(
         if root_id and resolved_target
         else _bus.roster_find_by_session(conn, scope_id, resolved_target)
     )
+    # Wave 28.19: resolve a role/handle to a warm teammate inside the prefix-cache TTL before
+    # falling back to injecting a notice (reuses the cached cross-agent prefix).
+    if member is None and resolved_target and conn is not None:
+        with contextlib.suppress(Exception):
+            _warm = pick_warm_wake_target(
+                conn, scope_id or root_id, target=resolved_target
+            )
+            if _warm is not None and isinstance(_warm.get("member"), dict) and _warm["member"]:
+                member = _warm["member"]
     if member is not None:
         # FRIC-07: batch completion wakes aimed at the same coordinator inside one quiet window.
         # Only unticketed coordination wakes are batched (a ticket is a specific message), only

@@ -36,6 +36,11 @@ try:  # Wave 28.18: six dedicated AX v2 seat packet composers + Active Seat Caps
 except Exception:  # pragma: no cover - fail-safe in bare/partial load modes
     _packets = None
 
+try:  # Wave 28.19: Radix 3-strata cross-agent prefix caching
+    from .packets import radix as _radix
+except Exception:  # pragma: no cover - fail-safe in bare/partial load modes
+    _radix = None
+
 if _packets is not None:
     ACTIVE_SEAT_CAPSULE_MAX_TOKENS = _packets.ACTIVE_SEAT_CAPSULE_MAX_TOKENS
     compile_active_seat_capsule = _packets.compile_active_seat_capsule
@@ -2064,20 +2069,29 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         header = f"You are @{lane_key} ({profile.name})."
         guidance = "How to finish:\n- call hive_submit(outcome='done', summary=...)."
 
+    # Wave 28.19 (Radix 3-strata prefix caching):
+    #   Stratum 0 = canonical tool schema + fixed base system block (byte-identical everywhere)
+    #   Stratum 1 = PINNED/NORTH_STAR + shared scope vision + Shared Turn-0 Workspace Context Pack
+    #   Stratum 2 = this agent's seat header / objective / paths / COMPASS / guidance at the tail.
+    # Only the agent-specific tail may differ between heterogeneous teammates of a scope.
+    shared_vision_parts: list[str] = []
+    if goal:
+        shared_vision_parts.append(f"Goal:\n{goal}")
+    if constraints:
+        shared_vision_parts.append(f"Constraints:\n{constraints}")
+    if acceptance:
+        shared_vision_parts.append(f"Acceptance:\n{acceptance}")
+    shared_vision_text = "\n\n".join(shared_vision_parts)
+
     lines: list[str] = [header]
     if workstream:
         lines.append(f"Workstream: {workstream}")
-    if goal and goal != objective:
-        lines.append(f"Goal:\n{goal}")
     if objective:
         lines.append(f"Assignment:\n{objective}")
-    if constraints:
-        lines.append(f"Constraints:\n{constraints}")
-    if acceptance:
-        lines.append(f"Acceptance:\n{acceptance}")
     # Wave 28.8 (Orchestration 2.0): Shared Turn-0 Workspace Context Pack mounted into Stratum 1
     # before any agent-specific assignment details, byte-identical across teammates for the scope.
     # Blinded judges must never receive the workspace file tree / excerpts.
+    _shared_pack_text = ""
     if not is_blinded:
         with contextlib.suppress(Exception):
             from . import shared_context as _shared_context
@@ -2091,7 +2105,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                 budget_chars=8000,
             )
             if _pack_text:
-                lines.append(_pack_text)
+                _shared_pack_text = str(_pack_text)
     if eff.can_write:
         lines.append(f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}")
     else:
@@ -2290,6 +2304,14 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "Tool hygiene: Use patch on existing files unless read in full, "
             "and stop background processes with process_manage(action='kill')."
         )
+    # Wave 28.19: Stratum 2 agent-specific tail names the COMPASS anchor when a lease exists.
+    _lease_dir_pkt = str(
+        packet.get("brain_lease_dir") or packet.get("lease_dir") or packet.get("SWARM_LEASE_DIR") or ""
+    ).strip()
+    if _lease_dir_pkt:
+        lines.append(f"COMPASS: {_lease_dir_pkt.rstrip('/')}/COMPASS.md · CHECKLIST.json")
+    elif project_root_pkt:
+        lines.append("COMPASS: objective, owned paths and checklist live in $SWARM_LEASE_DIR/COMPASS.md")
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
@@ -2316,7 +2338,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             )
         )
 
-    text = "\n\n".join(lines)
+    agent_text = "\n\n".join(lines)
     if _packets is not None and seat == "helper":
         # Helper seat micro-packet: < 600 tokens, stateless, objective + paths + one-call finish.
         hctx = dict(seat_ctx)
@@ -2326,8 +2348,57 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         ) if is_non_code else _packets.get_composer("helper").compose(hctx)
     if _packets is not None and seat == "worker" and jargon_free_scope:
         # Non-code / folderless worker packets never carry git/pytest/worktree jargon.
-        text = _packets.worker.strip_code_jargon(text)
-    return text if len(text) <= WORK_PACKET_MAX_CHARS else _clip(text, WORK_PACKET_MAX_CHARS)
+        agent_text = _packets.worker.strip_code_jargon(agent_text)
+
+    # ── Wave 28.19: emit Radix 3-strata order (Stratum 0 → Stratum 1 → Stratum 2) ──
+    shared_prefix_chars = 0
+    if _radix is not None:
+        parts: list[str] = []
+        # Stratum 0 is emitted in-packet only for project scopes (a folderless scope keeps its
+        # lean packet budget; the launch bridge still prepends the identical Stratum 0 block).
+        if project_root_pkt:
+            s0 = _radix.stratum0_block(include_schemas=not jargon_free_scope)
+            if s0:
+                parts.append(s0)
+                shared_prefix_chars += len(s0) + 2
+        # Stratum 1: identical pinned/north-star/scope-vision + cached Turn-0 workspace pack.
+        if shared_vision_text or _shared_pack_text or project_root_pkt:
+            s1_text = shared_vision_text
+            if jargon_free_scope and _packets is not None and s1_text:
+                s1_text = _packets.worker.strip_code_jargon(s1_text)
+            s1 = _radix.stratum1_block(
+                project_root=project_root_pkt,
+                scope_vision=s1_text,
+                shared_pack=_shared_pack_text,
+                include_workspace_pack=not is_blinded,
+            )
+            if s1 and jargon_free_scope and _packets is not None:
+                s1 = _packets.worker.strip_code_jargon(s1)
+            if s1:
+                parts.append(s1)
+                shared_prefix_chars += len(s1) + 2
+        # Sticky scope-level cache-affinity marker (identical for every agent of the scope).
+        _aff_key = ""
+        if project_root_pkt:
+            _aff_key = _radix.cache_affinity_key(
+                scope_id, str(scope.get("root_swarm_id") or scope_id)
+            )
+        s2 = _radix.stratum2_block(agent_text, affinity_key=_aff_key)
+        parts.append(s2)
+        text = "\n\n".join(p for p in parts if p)
+    else:  # pragma: no cover - bare load fallback
+        text = agent_text
+    if len(text) > WORK_PACKET_MAX_CHARS:
+        text = _clip(text, WORK_PACKET_MAX_CHARS)
+    if _radix is not None and shared_prefix_chars > 0:
+        with contextlib.suppress(Exception):
+            _radix.record_compiled(
+                scope_id,
+                f"{step_id}:{lane_key}",
+                shared_prefix_chars=min(shared_prefix_chars, len(text)),
+                total_chars=len(text),
+            )
+    return text
 
 
 def _claim_prefix_for(pattern: str) -> str:
