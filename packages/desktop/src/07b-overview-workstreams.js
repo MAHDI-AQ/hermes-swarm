@@ -1675,3 +1675,174 @@ const BlackboardPanel = memo(function BlackboardPanel({
   })
 })
 
+
+// ── Wave 28.8: First-class Workstreams + one-click [Land Workstream Now] partial harvest ──
+
+const wsFirstClassRecords = data => {
+  const d = data || {}
+  const ov = d.overview || {}
+  const top = Array.isArray(d.workstream_records) ? d.workstream_records : []
+  if (top.length) return top
+  return Array.isArray(ov.workstream_records) ? ov.workstream_records : []
+}
+
+const wsFirstClassScope = (data, scopeId) => {
+  const active = (data && data.active_scope) || {}
+  const raw = String(scopeId && scopeId !== 'all' ? scopeId : active.scope_id || '').trim()
+  if (raw && raw !== 'all') return raw
+  const root = (data && (data.root_swarm || data.swarm)) || {}
+  return String(root.id || root.root_swarm_id || '').trim()
+}
+
+const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
+  t,
+  data,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  onMutate = null
+}) {
+  const records = useMemo(() => wsFirstClassRecords(data), [data])
+  const [busySlug, setBusySlug] = useState('')
+  const [note, setNote] = useState('')
+  if (!records.length) return null
+  const fallbackScope = wsFirstClassScope(data, scopeId)
+  const landNow = async rec => {
+    const slug = String((rec && (rec.slug || rec.workstream)) || '').trim()
+    if (!slug || busySlug || !ctx || typeof ctx.rest !== 'function' || !viewer) return
+    setBusySlug(slug)
+    setNote('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: {
+          viewer,
+          scope_id: String((rec && rec.scope_id) || fallbackScope || '').trim(),
+          action: 'land_workstream',
+          workstream: slug
+        }
+      })
+      if (out && out.ok) {
+        setNote(`Landed ${slug}${out.landed_count ? ` · ${out.landed_count} branch(es)` : ''}`)
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setNote(`Land failed for ${slug}: ${(out && out.error) || 'blocked'}`)
+      }
+    } catch (err) {
+      setNote(`Land failed for ${slug}`)
+    } finally {
+      setBusySlug('')
+    }
+  }
+  return jsxs('section', {
+    className: 'hsw-section hsw-ws-firstclass',
+    'data-ws-firstclass': '1',
+    children: [
+      jsx('div', { className: 'hsw-section-label', children: 'Workstreams · Land now' }, 'lbl'),
+      note
+        ? jsx('div', { className: 'hsw-ws-fc-note hsw-dim', role: 'status', children: note }, 'note')
+        : null,
+      jsx(
+        'div',
+        {
+          className: 'hsw-ws-fc-grid',
+          children: records.map(rec => {
+            const slug = String((rec && (rec.slug || rec.workstream)) || '').trim()
+            const gate = (rec && rec.contract_gate) || {}
+            const unlocked = rec && rec.contracts_unlocked !== undefined ? Boolean(rec.contracts_unlocked) : gate.unlocked !== false
+            const pending = Number((rec && rec.contracts_pending) ?? gate.pending_count ?? 0) || 0
+            const approved = Number(gate.approved_count ?? 0) || 0
+            const required = Number(gate.required ?? 0) || 0
+            const globs = Array.isArray(rec && rec.owned_globs) ? rec.owned_globs : []
+            const branch = String((rec && (rec.integrate_branch || rec.staging_branch)) || '')
+            const channel = String((rec && (rec.channel_handle || `#ws:${slug}`)) || `#ws:${slug}`)
+            const state = String((rec && rec.state) || 'planned')
+            const verified = Boolean(rec && rec.verified)
+            const health = (rec && rec.health && typeof rec.health === 'object' && rec.health) || {}
+            const steps = (rec && rec.step_counts) || {}
+            const busy = busySlug === slug
+            const landAction = (rec && rec.land_action) || ((rec && rec.actions) || []).find(a => a && a.id === 'land_workstream') || {}
+            const canLand = Boolean(ctx && typeof ctx.rest === 'function' && viewer && slug)
+            const disabled = !canLand || busy || unlocked === false || state === 'landed' || landAction.enabled === false
+            return jsxs(
+              'div',
+              {
+                className: cn('hsw-card hsw-ws-fc-card', !unlocked && 'is-locked', verified && 'is-verified'),
+                'data-ws-slug': slug,
+                'data-ws-state': state,
+                'data-ws-unlocked': unlocked ? '1' : '0',
+                children: [
+                  jsxs('div', {
+                    className: 'hsw-ws-fc-top',
+                    children: [
+                      jsx('span', { className: 'hsw-ws-fc-title', children: String((rec && rec.title) || slug) }, 'title'),
+                      jsx('span', { className: 'hsw-pill hsw-ws-fc-state', 'data-ws-state-pill': state, children: state }, 'state'),
+                      jsx('span', {
+                        className: cn('hsw-pill hsw-ws-fc-verified', verified ? 'is-ok' : 'is-muted'),
+                        'data-ws-verified': verified ? '1' : '0',
+                        children: verified ? 'Verified' : 'Unverified'
+                      }, 'ver')
+                    ]
+                  }, 'top'),
+                  jsx('div', {
+                    className: 'hsw-ws-fc-meta',
+                    children: [
+                      jsx('span', { className: 'hsw-mono', 'data-ws-channel': channel, children: channel }, 'ch'),
+                      branch ? jsx('span', { className: 'hsw-mono hsw-muted', 'data-ws-branch': branch, children: `staging ${branch}` }, 'br') : null,
+                      jsx('span', { className: 'hsw-muted', children: `${Number(steps.done || 0)}/${Number(steps.total || 0)} steps` }, 'st')
+                    ]
+                  }, 'meta'),
+                  globs.length
+                    ? jsx('div', {
+                        className: 'hsw-ws-fc-globs',
+                        children: jsx('span', { className: 'hsw-muted', children: `owned: ${globs.slice(0, 4).join(', ')}${globs.length > 4 ? '…' : ''}` }, 'g')
+                      }, 'globs')
+                    : null,
+                  jsxs('div', {
+                    className: 'hsw-ws-fc-gate',
+                    'data-ws-contract-gate': unlocked ? 'approved' : 'locked',
+                    children: [
+                      jsx('span', {
+                        className: cn('hsw-pill', unlocked ? 'hsw-pill-ok' : 'hsw-pill-wait'),
+                        children: unlocked
+                          ? `Contracts approved (${approved}/${required || approved})`
+                          : `Contract gate locked (${pending} pending)`
+                      }, 'gate'),
+                      health.progress !== undefined
+                        ? jsx('span', { className: 'hsw-muted', children: `health ${Math.round(Number(health.progress || 0) * 100)}%` }, 'hp')
+                        : null
+                    ]
+                  }, 'gate'),
+                  jsxs('div', {
+                    className: 'hsw-ws-fc-actions',
+                    children: [
+                      jsx('button', {
+                        type: 'button',
+                        className: 'hsw-btn hsw-ws-land-now',
+                        'data-ws-land': '1',
+                        'data-ws-land-slug': slug,
+                        'data-ws-land-command': `/swarm land --workstream ${slug}`,
+                        disabled,
+                        onClick: ev => {
+                          ev.stopPropagation()
+                          landNow(rec)
+                        },
+                        children: busy ? 'Landing…' : 'Land Workstream Now'
+                      }, 'land'),
+                      jsx('span', {
+                        className: 'hsw-muted hsw-mono',
+                        children: landAction.command || `/swarm land --workstream ${slug}`
+                      }, 'cmd')
+                    ]
+                  }, 'actions')
+                ]
+              },
+              `ws-fc-${slug}`
+            )
+          })
+        },
+        'grid'
+      )
+    ]
+  })
+})

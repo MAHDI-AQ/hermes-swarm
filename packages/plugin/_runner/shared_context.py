@@ -1,0 +1,662 @@
+"""Shared Turn-0 Workspace Context Pack (Wave 28.8 Orchestration 2.0).
+
+Pre-computes one deterministic, RAM-cached workspace context pack per scope:
+
+* bounded directory tree (sorted, canonical);
+* symbol / heading map (Python ``def``/``class`` + Markdown headings + JS declarations);
+* target-file excerpts (budgeted per file and in total);
+* detected toolchain manifest (pytest/ruff/eslint/prettier/cargo/go/...);
+* relevant ``.swarm/brain/domains/`` briefs.
+
+The rendered pack carries **zero timestamps, UUIDs or live counters** so it can be mounted into
+Stratum 1 of every spawned teammate byte-identically (shared KV-cache prefix, Wave 28.19) and
+removes redundant Turn-1 ``read_file`` / ``rg`` calls across the pod.
+
+Also provides :class:`ScoutReadCache`, a small per-scope read/search ledger that serves a call
+straight from the pack when the target is already covered, recording the duplicate read/rg calls
+that were avoided.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from typing import Any, Callable, Iterable, Mapping
+
+PACK_HEADING = "Shared Turn-0 Workspace Context Pack (Stratum 1 — identical for every teammate)"
+
+_IGNORED_DIRS = frozenset(
+    {
+        ".git", ".hg", ".svn", "node_modules", "vendor", ".venv", "venv", "env", "__pycache__",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", "target", ".next",
+        ".turbo", "coverage", ".idea", ".vscode", ".tox", "site-packages",
+    }
+)
+_TEXT_EXTS = frozenset(
+    {
+        ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".md", ".mdx", ".rst",
+        ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".txt", ".sql", ".sh", ".go", ".rs",
+        ".css", ".html", ".vue", ".svelte",
+    }
+)
+_SYMBOL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)"), "fn"),
+    (re.compile(r"^\s*class\s+([A-Za-z_]\w*)"), "class"),
+    (re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$]\w*)"), "fn"),
+    (re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$]\w*)\s*=>"), "fn"),
+    (re.compile(r"^\s*(?:export\s+)?class\s+([A-Za-z_$]\w*)"), "class"),
+    (re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)"), "fn"),
+    (re.compile(r"^\s*(?:pub\s+)?(?:fn|struct|enum)\s+([A-Za-z_]\w*)"), "item"),
+    (re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$"), "heading"),
+)
+
+_LOCK = threading.RLock()
+_PACK_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+_PACK_CACHE_MAX = 64
+_STATS: dict[str, dict[str, Any]] = {}
+_SCOUT_CACHES: dict[str, "ScoutReadCache"] = {}
+
+
+def _canon_path(root: str, path: str) -> str:
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    if os.path.isabs(raw):
+        try:
+            rel = os.path.relpath(raw, root).replace("\\", "/")
+            if not rel.startswith(".."):
+                return rel
+        except Exception:
+            return raw
+        return raw
+    return raw.lstrip("./")
+
+
+def _walk_tree(project_root: str, *, max_entries: int = 120, max_depth: int = 4) -> list[str]:
+    root = str(project_root or "").strip()
+    if not root or not os.path.isdir(root):
+        return []
+    out: list[str] = []
+    stack: list[tuple[str, str, int]] = [(root, "", 0)]
+    while stack and len(out) < max_entries:
+        abs_dir, rel_dir, depth = stack.pop()
+        try:
+            entries = sorted(os.scandir(abs_dir), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        dirs: list[tuple[str, str, int]] = []
+        for entry in entries:
+            if len(out) >= max_entries:
+                break
+            name = entry.name
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if name.lower() in _IGNORED_DIRS or name.startswith("."):
+                        continue
+                    if depth < max_depth:
+                        dirs.append((entry.path, rel, depth + 1))
+                    continue
+            except OSError:
+                continue
+            out.append(rel)
+        for d in reversed(dirs):
+            stack.append(d)
+    return sorted(out)
+
+
+def _read_text_bounded(path: str, limit: int = 20000) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit)
+    except Exception:
+        return ""
+
+
+def _symbols_for_text(text: str) -> list[str]:
+    out: list[str] = []
+    for line in text.splitlines():
+        for pat, kind in _SYMBOL_PATTERNS:
+            m = pat.match(line)
+            if not m:
+                continue
+            if kind == "heading":
+                out.append(f"#{m.group(2).strip()}")
+            else:
+                token = f"{kind}:{m.group(1)}"
+                if token not in out:
+                    out.append(token)
+            break
+    return out
+
+
+def _detect_toolchain(project_root: str, tree: list[str]) -> dict[str, Any]:
+    root = str(project_root or "")
+    files = set(tree)
+    toolchains: list[str] = []
+    configs: list[str] = []
+    scripts: dict[str, str] = {}
+    pyproject = ""
+    if os.path.isfile(os.path.join(root, "pyproject.toml")):
+        configs.append("pyproject.toml")
+        pyproject = _read_text_bounded(os.path.join(root, "pyproject.toml"), 12000)
+        if "[tool.pytest" in pyproject or "pytest" in pyproject or "requirements" in files or any(f.endswith(".py") for f in files):
+            toolchains.append("pytest")
+        for key in ("ruff", "mypy", "black", "tox", "hatch", "poetry"):
+            if key in pyproject:
+                toolchains.append(key)
+    if any(f in files for f in ("requirements.txt", "setup.py", "setup.cfg")):
+        configs.append("requirements.txt" if "requirements.txt" in files else "setup.cfg")
+        if "pytest" not in toolchains:
+            toolchains.append("pytest")
+    if "package.json" in files:
+        configs.append("package.json")
+        try:
+            pkg = json.loads(_read_text_bounded(os.path.join(root, "package.json"), 20000) or "{}")
+            if isinstance(pkg, dict):
+                for name in sorted((pkg.get("scripts") or {}).keys()):
+                    scripts[name] = str((pkg.get("scripts") or {}).get(name) or "")[:120]
+                deps = {}
+                deps.update(pkg.get("devDependencies") or {})
+                deps.update(pkg.get("dependencies") or {})
+                joined = " ".join(sorted(deps.keys()))
+                for marker, label in (("prettier", "prettier"), ("eslint", "eslint"), ("typescript", "tsc"), ("vitest", "vitest"), ("jest", "jest")):
+                    if marker in joined and label not in toolchains:
+                        toolchains.append(label)
+        except Exception:
+            pass
+    if any(f in files for f in ("prettier.config.js", ".prettierrc", ".prettierrc.json")) or "prettier" in toolchains:
+        configs.append("prettier")
+        if "prettier" not in toolchains:
+            toolchains.append("prettier")
+    if any(f in files for f in (".eslintrc", ".eslintrc.json", ".eslintrc.js", "eslint.config.js")) or "eslint" in toolchains:
+        configs.append("eslint")
+        if "eslint" not in toolchains:
+            toolchains.append("eslint")
+    if "Cargo.toml" in files:
+        configs.append("Cargo.toml")
+        toolchains.append("cargo")
+    if "go.mod" in files:
+        configs.append("go.mod")
+        toolchains.append("go")
+    if "Makefile" in files:
+        configs.append("Makefile")
+    if ".pre-commit-config.yaml" in files:
+        configs.append(".pre-commit-config.yaml")
+    return {
+        "configs": sorted(set(configs)),
+        "tools": sorted(set(toolchains)),
+        "scripts": {k: scripts[k] for k in sorted(scripts)},
+        "languages": sorted(
+            {
+                {
+                    ".py": "python", ".js": "javascript", ".ts": "typescript", ".mjs": "javascript",
+                    ".go": "go", ".rs": "rust",
+                }
+                .get(os.path.splitext(f)[1].lower(), "")
+                for f in files
+            }
+            - {""}
+        ),
+    }
+
+
+def _brain_domain_briefs(project_root: str, *, max_briefs: int = 6, per_brief_chars: int = 400) -> list[dict[str, str]]:
+    root = str(project_root or "")
+    if not root:
+        return []
+    out: list[dict[str, str]] = []
+    for sub in (os.path.join(root, ".swarm", "brain", "domains"),):
+        if not os.path.isdir(sub):
+            continue
+        try:
+            names = sorted(n for n in os.listdir(sub) if n.lower().endswith((".md", ".mdx", ".txt")))
+        except OSError:
+            continue
+        for name in names[:max_briefs]:
+            text = _read_text_bounded(os.path.join(sub, name), per_brief_chars * 4)
+            out.append({"name": name, "excerpt": text[:per_brief_chars].strip()})
+    return out
+
+
+def _file_signature(project_root: str, target_paths: Iterable[str]) -> tuple[Any, ...]:
+    sig: list[Any] = []
+    root = str(project_root or "")
+    for rel in sorted(set(target_paths)):
+        fp = os.path.join(root, rel)
+        try:
+            st = os.stat(fp)
+            sig.append((rel, int(st.st_size), int(st.st_mtime_ns)))
+        except OSError:
+            sig.append((rel, -1, -1))
+    return tuple(sig)
+
+
+def build_shared_context_pack(
+    scope_id: str,
+    project_root: str,
+    target_paths: Iterable[str] | None = None,
+    *,
+    budget_chars: int = 12000,
+    max_tree_entries: int = 120,
+    max_excerpt_files: int = 8,
+    per_file_chars: int = 900,
+    use_cache: bool = True,
+    brain_dir: str = "",
+    step_paths: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Build (or fetch from RAM cache) the Shared Turn-0 Workspace Context Pack for one scope."""
+    root = str(project_root or "").strip()
+    scope = str(scope_id or "").strip() or "scope"
+    budget = max(600, int(budget_chars or 12000))
+    tree = _walk_tree(root, max_entries=max_tree_entries) if root else []
+    requested = [_canon_path(root, p) for p in (target_paths or []) if str(p or "").strip()]
+    # Expand directory/glob-ish paths from the step packet into concrete files from the tree.
+    expanded: list[str] = []
+    for rel in requested:
+        if rel in tree:
+            expanded.append(rel)
+            continue
+        base = rel.rstrip("/")
+        if base.endswith("/*") or base.endswith("/**"):
+            base = base.split("*", 1)[0].rstrip("/")
+        hits = [f for f in tree if f == base or f.startswith(base + "/")]
+        expanded.extend(hits[:6])
+    if not expanded:
+        # prefer source files over config noise, deterministic order
+        source = [f for f in tree if os.path.splitext(f)[1].lower() in _TEXT_EXTS]
+        expanded = source[: max(3, min(max_excerpt_files, 6))]
+    seen: list[str] = []
+    for rel in sorted(dict.fromkeys(expanded)):
+        if rel and rel not in seen and os.path.isfile(os.path.join(root, rel)):
+            seen.append(rel)
+    target_files = seen[:max_excerpt_files]
+
+    sig = (_file_signature(root, target_files), tuple(tree), budget, tuple(sorted(requested)))
+    key = f"{scope}|{root}|{budget}|{','.join(target_files)}"
+    if use_cache:
+        with _LOCK:
+            cached = _PACK_CACHE.get(key)
+            if cached is not None and cached[0] == sig:
+                return dict(cached[1])
+
+    excerpts: dict[str, str] = {}
+    symbols: dict[str, list[str]] = {}
+    for rel in target_files:
+        text = _read_text_bounded(os.path.join(root, rel), per_file_chars * 4)
+        symbols[rel] = _symbols_for_text(text)
+        excerpts[rel] = text[:per_file_chars]
+    toolchain = _detect_toolchain(root, tree)
+    briefs = _brain_domain_briefs(root, max_briefs=6, per_brief_chars=min(400, max(120, budget // 24)))
+
+    # Deterministic canonical text (no timestamps, UUIDs, counters or absolute roots).
+    lines: list[str] = []
+    lines.append("## Workspace Tree")
+    if tree:
+        lines.extend(f"- {rel}" for rel in tree)
+    else:
+        lines.append("- (no workspace files found)")
+    lines.append("")
+    lines.append("## Symbol & Heading Map")
+    if symbols:
+        for rel in sorted(symbols):
+            toks = symbols[rel]
+            lines.append(f"- {rel}: " + (", ".join(toks[:24]) if toks else "(no top-level symbols)"))
+    else:
+        lines.append("- (no target files mapped)")
+    if toolchain.get("tools") or toolchain.get("configs") or toolchain.get("scripts"):
+        lines.append("")
+        lines.append("## Toolchain Manifest")
+        if toolchain.get("tools"):
+            lines.append("- tools: " + ", ".join(toolchain["tools"]))
+        if toolchain.get("configs"):
+            lines.append("- configs: " + ", ".join(toolchain["configs"]))
+        if toolchain.get("scripts"):
+            lines.append("- scripts: " + ", ".join(f"{k}={v}" for k, v in sorted(toolchain["scripts"].items())[:12]))
+    if briefs:
+        lines.append("")
+        lines.append("## Domain Briefs (.swarm/brain/domains)")
+        for b in briefs:
+            lines.append(f"- {b['name']}: " + " ".join(b["excerpt"].split())[:360])
+    excerpt_offset = len(lines)
+    lines.append("")
+    lines.append("## Target File Excerpts")
+    for rel in sorted(excerpts):
+        lines.append(f"### {rel}")
+        body = excerpts[rel]
+        lines.append(body if body else "(empty)")
+    raw_text = "\n".join(lines).strip()
+    truncated = False
+    if len(raw_text) > budget:
+        truncated = True
+        raw_text = raw_text[: max(0, budget - 40)].rstrip() + "\n…[context pack truncated to budget]"
+    text = raw_text
+
+    # Search index: lowercased tokens from excerpts + symbols -> files, for instant rg answers.
+    search_index: dict[str, list[str]] = {}
+    for rel in sorted(excerpts):
+        blob = (excerpts[rel] + " " + " ".join(symbols.get(rel) or [])).lower()
+        for tok in set(re.findall(r"[a-z_][a-z0-9_]{2,}", blob)):
+            search_index.setdefault(tok, [])
+            if rel not in search_index[tok]:
+                search_index[tok].append(rel)
+    pack: dict[str, Any] = {
+        "ok": True,
+        "availability": True,
+        "scope_id": scope,
+        "project_root": root,
+        "budget_chars": budget,
+        "used_chars": len(text),
+        "truncated": truncated,
+        "tree": tree,
+        "target_files": target_files,
+        "excerpts": excerpts,
+        "symbols": symbols,
+        "toolchain": toolchain,
+        "domain_briefs": briefs,
+        "search_index": {k: sorted(v) for k, v in sorted(search_index.items())},
+        "text": text,
+        "pack_chars": len(text),
+        "deterministic": True,
+        "analysis_ts": 0.0,
+    }
+    if use_cache:
+        with _LOCK:
+            if len(_PACK_CACHE) >= _PACK_CACHE_MAX:
+                _PACK_CACHE.pop(next(iter(_PACK_CACHE)), None)
+            _PACK_CACHE[key] = (sig, dict(pack))
+    return pack
+
+
+#: Stable aliases for callers that ask for the shared Turn-0 context pack.
+build_turn0_context_pack = build_shared_context_pack
+shared_context_pack = build_shared_context_pack
+
+
+def render_shared_context_pack(pack: Mapping[str, Any], *, heading: str = PACK_HEADING) -> str:
+    """Render the canonical prompt block mounted in Stratum 1 for every teammate."""
+    text = str((pack or {}).get("text") or "").strip()
+    if not text:
+        return ""
+    return f"{heading}\n{text}"
+
+
+def packet_section(
+    conn: Any,
+    scope_id: str,
+    project_root: str,
+    target_paths: Iterable[str] | None = None,
+    *,
+    budget_chars: int = 9000,
+    heading: str = PACK_HEADING,
+) -> str:
+    """Cached prompt section for compile_work_packet (never raises into the packet path)."""
+    try:
+        pack = build_shared_context_pack(
+            scope_id,
+            project_root,
+            target_paths,
+            budget_chars=budget_chars,
+        )
+        return render_shared_context_pack(pack, heading=heading)
+    except Exception:
+        return ""
+
+
+def clear_cache(scope_id: str = "") -> None:
+    """Drop RAM-cached packs (all scopes, or one scope prefix)."""
+    with _LOCK:
+        if not scope_id:
+            _PACK_CACHE.clear()
+            return
+        for key in [k for k in _PACK_CACHE if k.startswith(f"{scope_id}|")]:
+            _PACK_CACHE.pop(key, None)
+
+
+def context_pack_for_step(
+    conn: Any,
+    scope_id: str,
+    project_root: str,
+    step: Mapping[str, Any] | None = None,
+    *,
+    budget_chars: int = 9000,
+) -> dict[str, Any]:
+    """Derive target paths from a step/work packet and return its cached pack."""
+    packet: dict[str, Any] = {}
+    if isinstance(step, Mapping):
+        raw = step.get("work_packet_json")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    packet = parsed
+            except Exception:
+                packet = {}
+        elif isinstance(raw, dict):
+            packet = raw
+        packet = {**packet, **{k: v for k, v in step.items() if k in ("allowed_paths", "review_paths", "workstream") and v}}
+    paths: list[str] = []
+    for key in ("target_paths", "allowed_paths", "review_paths", "files"):
+        val = packet.get(key)
+        if isinstance(val, (list, tuple)):
+            paths.extend(str(p) for p in val if str(p or "").strip())
+        elif isinstance(val, str) and val.strip():
+            paths.append(val)
+    return build_shared_context_pack(scope_id, project_root, paths, budget_chars=budget_chars)
+
+
+def scope_target_paths(conn: Any, scope_id: str, *, limit: int = 24) -> list[str]:
+    """Deterministic scope-level union of target paths across all steps (shared prefix identity)."""
+    out: list[str] = []
+    try:
+        rows = conn.execute("SELECT work_packet_json FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
+    except Exception:
+        return out
+    for row in rows:
+        raw = row[0] if not hasattr(row, "keys") else row["work_packet_json"]
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            pkt = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(pkt, dict):
+            continue
+        for key in ("allowed_paths", "review_paths", "target_paths", "files"):
+            val = pkt.get(key)
+            if isinstance(val, (list, tuple)):
+                for item in val:
+                    rel = str(item or "").strip().replace("\\", "/").lstrip("./")
+                    if rel and rel not in out:
+                        out.append(rel)
+    return sorted(out)[:limit]
+
+
+# ── duplicate read / rg dedupe ledger ──────────────────────────────────────
+
+_READ_TOOLS = frozenset({"read_file", "read", "open_file", "view_file", "cat"})
+_SEARCH_TOOLS = frozenset({"rg", "grep", "search_files", "ripgrep", "search"})
+
+
+def _call_target(tool_name: str, args: Mapping[str, Any] | None) -> tuple[str, str]:
+    """Classify a tool call as ``("read", relpath)`` / ``("search", pattern@path)`` or ``("", "")``."""
+    tool = str(tool_name or "").strip().lower()
+    a = dict(args or {})
+    if tool in _READ_TOOLS or tool.endswith("_read_file"):
+        path = str(a.get("path") or a.get("file_path") or a.get("file") or a.get("target") or "").strip().replace("\\", "/")
+        return ("read", path.lstrip("./")) if path else ("", "")
+    if tool in _SEARCH_TOOLS or "search" in tool or "grep" in tool:
+        pat = str(a.get("pattern") or a.get("query") or a.get("text") or "").strip()
+        path = str(a.get("path") or a.get("dir") or a.get("directory") or a.get("glob") or "").strip().replace("\\", "/")
+        if pat:
+            return ("search", f"{pat}@{path.lstrip('./')}")
+    return ("", "")
+
+
+class ScoutReadCache:
+    """Serves read_file/rg calls from the Turn-0 pack and logs avoided duplicate calls."""
+
+    def __init__(self, scope_id: str, pack: Mapping[str, Any] | None = None) -> None:
+        self.scope_id = str(scope_id or "")
+        self.pack = dict(pack or {})
+        self._lock = threading.RLock()
+        self._seen_by_session: dict[tuple[str, str, str], int] = {}
+        self.stats: dict[str, Any] = {
+            "calls_total": 0,
+            "executed": 0,
+            "served_from_pack": 0,
+            "duplicate_calls_avoided": 0,
+            "duplicate_calls_seen": 0,
+            "by_tool": {},
+        }
+
+    def _set_pack(self, pack: Mapping[str, Any]) -> None:
+        with self._lock:
+            self.pack = dict(pack or {})
+
+    def covered(self, tool_name: str, args: Mapping[str, Any] | None) -> bool:
+        """True when the pack already answers this call (no filesystem read/search needed)."""
+        kind, key = _call_target(tool_name, args)
+        if not kind or not key:
+            return False
+        if kind == "read":
+            rel = key
+            # match exact or project-root suffix
+            if rel in (self.pack.get("excerpts") or {}):
+                return True
+            hits = [f for f in (self.pack.get("excerpts") or {}) if f.endswith("/" + rel) or rel.endswith("/" + f)]
+            return bool(hits)
+        # search: covered when every query token is present in the pack search index
+        pat, _, path = key.partition("@")
+        tokens = [t for t in re.findall(r"[a-z_][a-z0-9_]{2,}", pat.lower()) if t]
+        if not tokens:
+            return False
+        idx = self.pack.get("search_index") or {}
+        hits_ok = all(tok in idx for tok in tokens)
+        if not hits_ok:
+            return False
+        if path:
+            base = path.rstrip("/*").rstrip("/")
+            if not any(base in f or f == base for f in (self.pack.get("tree") or [])):
+                return False
+        return True
+
+    def _serve_from_pack(self, tool_name: str, args: Mapping[str, Any] | None) -> str:
+        kind, key = _call_target(tool_name, args)
+        if kind == "read":
+            rel = key
+            ex = self.pack.get("excerpts") or {}
+            if rel in ex:
+                return str(ex[rel])
+            for f in sorted(ex):
+                if f.endswith("/" + rel) or rel.endswith("/" + f):
+                    return str(ex[f])
+            return ""
+        pat, _, _path = key.partition("@")
+        tokens = [t for t in re.findall(r"[a-z_][a-z0-9_]{2,}", pat.lower()) if t]
+        idx = self.pack.get("search_index") or {}
+        files: list[str] = []
+        for tok in tokens:
+            for f in idx.get(tok, []):
+                if f not in files:
+                    files.append(f)
+        return "\n".join(sorted(files))
+
+    def execute(
+        self,
+        session_id: str,
+        tool_name: str,
+        args: Mapping[str, Any] | None,
+        executor: Callable[[], Any],
+    ) -> dict[str, Any]:
+        """Run (or serve) one read/search call; returns ``{source, content, duplicate_avoided}``."""
+        kind, key = _call_target(tool_name, args)
+        if not kind or not key:
+            return {"source": "executed", "content": executor(), "duplicate_avoided": False, "covered": False}
+        norm_key = key.split("@", 1)[0].lower() if kind == "read" else key.lower()
+        is_covered = self.covered(tool_name, args)
+        with self._lock:
+            self.stats["calls_total"] += 1
+            prior = self._seen_by_session.get((self.scope_id, kind, norm_key))
+            duplicate = prior is not None
+            if duplicate:
+                self.stats["duplicate_calls_seen"] += 1
+                if is_covered:
+                    self.stats["duplicate_calls_avoided"] += 1
+            self._seen_by_session[(self.scope_id, kind, norm_key)] = int(time.time())
+        if is_covered:
+            content = self._serve_from_pack(tool_name, args)
+            with self._lock:
+                self.stats["served_from_pack"] += 1
+                bucket = self.stats["by_tool"].setdefault(str(tool_name), {"calls": 0, "pack": 0, "executed": 0})
+                bucket["calls"] += 1
+                bucket["pack"] += 1
+            return {"source": "pack", "content": content, "duplicate_avoided": duplicate, "covered": True, "key": key}
+        result = executor()
+        with self._lock:
+            self.stats["executed"] += 1
+            bucket = self.stats["by_tool"].setdefault(str(tool_name), {"calls": 0, "pack": 0, "executed": 0})
+            bucket["calls"] += 1
+            bucket["executed"] += 1
+        return {"source": "executed", "content": result, "duplicate_avoided": False, "covered": False, "key": key}
+
+    def reduction_pct(self, *, naive_calls: int = 0) -> float:
+        """Percentage of duplicate read/rg calls avoided (or pack-served share when naive unknown)."""
+        with self._lock:
+            total = int(naive_calls or self.stats["calls_total"])
+            if total <= 0:
+                return 0.0
+            avoided = int(self.stats["duplicate_calls_avoided"])
+            served = int(self.stats["served_from_pack"])
+            # Each pack-served call is a disk read/rg that never ran; duplicates are an extra saving.
+            saved = min(total, served)
+            return round(100.0 * saved / total, 2)
+
+
+def scout_cache_for(scope_id: str, pack: Mapping[str, Any] | None = None) -> ScoutReadCache:
+    """Return the per-scope :class:`ScoutReadCache` (refreshing its pack when provided)."""
+    sid = str(scope_id or "")
+    with _LOCK:
+        cache = _SCOUT_CACHES.get(sid)
+        if cache is None:
+            cache = ScoutReadCache(sid, pack)
+            _SCOUT_CACHES[sid] = cache
+        elif pack is not None:
+            cache._set_pack(pack)
+        return cache
+
+
+def reset_scout_cache(scope_id: str = "") -> None:
+    with _LOCK:
+        if not scope_id:
+            _SCOUT_CACHES.clear()
+            return
+        _SCOUT_CACHES.pop(str(scope_id), None)
+
+
+def context_stats(scope_id: str) -> dict[str, Any]:
+    sid = str(scope_id or "")
+    cache = _SCOUT_CACHES.get(sid)
+    if cache is None:
+        return {"calls_total": 0, "executed": 0, "served_from_pack": 0, "duplicate_calls_avoided": 0}
+    with cache._lock:
+        return {**cache.stats, "by_tool": {k: dict(v) for k, v in cache.stats["by_tool"].items()}}
+
+
+__all__ = [
+    "PACK_HEADING",
+    "ScoutReadCache",
+    "build_shared_context_pack",
+    "build_turn0_context_pack",
+    "shared_context_pack",
+    "clear_cache",
+    "context_pack_for_step",
+    "context_stats",
+    "packet_section",
+    "render_shared_context_pack",
+    "reset_scout_cache",
+    "scout_cache_for",
+    "scope_target_paths",
+]

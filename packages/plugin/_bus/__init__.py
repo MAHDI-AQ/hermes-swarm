@@ -23,6 +23,7 @@ from . import (
     verification as _verification_mod,
     campaigns_audit as _campaigns_audit_mod,
     governance as _governance_mod,
+    workstreams as _workstreams_mod,
 )
 
 SUBMODULES: tuple[types.ModuleType, ...] = (
@@ -43,6 +44,7 @@ SUBMODULES: tuple[types.ModuleType, ...] = (
     _verification_mod,
     _campaigns_audit_mod,
     _governance_mod,
+    _workstreams_mod,
 )
 
 LIVE_SCALARS: frozenset[str] = frozenset({

@@ -1,4 +1,4 @@
-"""Swarm bus SQLite schema (v10 + v24 scale tables: 23 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
+"""Swarm bus SQLite schema (v11 + v24 scale tables: 24 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 #: Additive lineage revision. v1 = zero-payload routing; v2 adds ``swarm_catalog`` and
 #: ``workspace_locks`` for cross-session history and the same-repo collision guard (plus the
 #: additive Wave 28.3 ``space_bindings`` table for conversation -> Topic/Named Space bindings).
@@ -249,7 +249,11 @@ V24_TABLES = ("scope_counters", "runtime_kv")
 V9_TABLES = ("member_snapshots",)
 #: Wave 28.7 (Board 2.0) additive table: zero-token reactions on board messages.
 V10_TABLES = ("message_reactions",)
-ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES + V9_TABLES + V10_TABLES
+#: Wave 28.8 (Orchestration 2.0) additive table: first-class workstreams.
+V11_TABLES = ("workstreams",)
+ALL_TABLES = (
+    V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES + V9_TABLES + V10_TABLES + V11_TABLES
+)
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts", "events")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "threads", "notes", "escalations", "slots", "swarms", "members")
 _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -375,6 +379,26 @@ _V10_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(scope_id, message_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_message_reactions_actor ON message_reactions(scope_id, actor_session, ts DESC)",
+)
+#: Wave 28.8 (Orchestration 2.0, schema v11): first-class workstream containers.
+_V11_WORKSTREAM_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS workstreams (
+        ws_id TEXT PRIMARY KEY,
+        scope_id TEXT,
+        slug TEXT,
+        title TEXT,
+        lead_session TEXT,
+        owned_globs_json TEXT,
+        integrate_branch TEXT,
+        contract_ids_json TEXT,
+        state TEXT,
+        verified INTEGER DEFAULT 0,
+        health_json TEXT,
+        created_ts REAL,
+        updated_ts REAL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_workstreams_scope ON workstreams(scope_id, state)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_workstreams_slug ON workstreams(scope_id, slug)",
 )
 
 
@@ -890,6 +914,12 @@ def ensure_v10_board_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread_kind ON messages(scope_id, thread_kind, thread_id)")
 
 
+def ensure_v11_workstreams_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure Wave 28.8 (schema v11) first-class workstreams table and indexes."""
+    for stmt in _V11_WORKSTREAM_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     _apply_additive_columns(conn, _V71_COLUMNS)
@@ -912,6 +942,7 @@ def _ensure_all_v8(conn: sqlite3.Connection) -> None:
     ensure_v8_schema(conn)
     ensure_v24_schema(conn)
     ensure_v9_schema(conn)
+    ensure_v11_workstreams_schema(conn)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> bool:

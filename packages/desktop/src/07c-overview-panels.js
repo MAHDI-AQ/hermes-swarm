@@ -1219,6 +1219,8 @@ const Overview = memo(function Overview({
           )
         : null,
 
+      jsx(FirstClassWorkstreamsPanel, { t, ctx, viewer, scopeId, data, onMutate }, 'ws-firstclass'),
+
       workstreams.length
         ? jsxs(
             'section',
