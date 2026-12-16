@@ -631,6 +631,183 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             rewired_steps=list(res.get("rewired_steps") or []),
         )
 
+    if action == "request_helper":
+        # Wave 28.18 — spawn a stateless helper (toolsmith | briefer | chore) for this scope in one call.
+        raw_helper = _t._text(
+            args.get("helper")
+            if args.get("helper") is not None
+            else (
+                args.get("helper_role")
+                if args.get("helper_role") is not None
+                else args.get("role")
+            ),
+            "helper",
+            limit=32,
+        ).strip().lower()
+        helper_aliases = {
+            "toolsmith": "toolsmith",
+            "tools": "toolsmith",
+            "tool": "toolsmith",
+            "script": "toolsmith",
+            "scripts": "toolsmith",
+            "briefer": "briefer",
+            "brief": "briefer",
+            "research": "briefer",
+            "chore": "chore",
+            "janitor": "chore",
+            "cleanup": "chore",
+            "hygiene": "chore",
+        }
+        helper_kind = helper_aliases.get(raw_helper, "")
+        if not raw_helper:
+            return _t._fail(
+                "helper is required for action='request_helper'",
+                valid_values=["toolsmith", "briefer", "chore"],
+                next="Pass helper='toolsmith'|'briefer'|'chore' with a self-contained brief=...",
+                fix_example='{"action": "request_helper", "helper": "toolsmith", "brief": "write a small parser script"}',
+            )
+        if not helper_kind:
+            return _t._fail(
+                f"helper must be one of: toolsmith, briefer, chore (got {raw_helper!r})",
+                valid_values=["toolsmith", "briefer", "chore"],
+                next="Pass helper='toolsmith'|'briefer'|'chore'.",
+                fix_example='{"action": "request_helper", "helper": "briefer", "brief": "summarize the board state"}',
+            )
+        brief = _t._text(
+            args.get("brief")
+            if args.get("brief") is not None
+            else (
+                args.get("summary")
+                if args.get("summary") is not None
+                else (args.get("objective") if args.get("objective") is not None else args.get("message"))
+            ),
+            "brief",
+            limit=8000,
+        ).strip()
+        if not brief:
+            return _t._fail(
+                "brief is required for action='request_helper'",
+                error_code="missing_param",
+                next=f"Pass brief describing exactly what the {helper_kind} helper should produce.",
+                fix_example='{"action": "request_helper", "helper": "toolsmith", "brief": "write a small parser script"}',
+            )
+        existing_lanes: set[str] = set()
+        try:
+            for row_l in conn.execute(
+                "SELECT COALESCE(lane_key, name, '') AS lane FROM steps WHERE scope_id = ? "
+                "AND status NOT IN ('done', 'skipped', 'cancelled', 'failed')",
+                (scope_id,),
+            ).fetchall():
+                lane_s = str(dict(row_l).get("lane") or "").strip().lower()
+                if lane_s:
+                    existing_lanes.add(lane_s)
+        except Exception:
+            pass
+        lane_base = helper_kind
+        lane_name = lane_base
+        suffix = 2
+        while lane_name.lower() in existing_lanes:
+            lane_name = f"{lane_base}-{suffix}"
+            suffix += 1
+        helper_paths = _t._str_list(args.get("paths")) if args.get("paths") is not None else []
+        helper_packet: dict[str, Any] = {
+            "objective": brief,
+            "lane_key": lane_name,
+            "helper": helper_kind,
+            "stateless_helper": True,
+            "requested_by": canon_caller or session_id or caller_name,
+            "isolation": "shared_claims",
+        }
+        if helper_paths:
+            helper_packet["allowed_paths"] = helper_paths
+        if args.get("read_only") is not None:
+            ro_flag = _t._parse_bool(args.get("read_only"), False)
+            if ro_flag:
+                helper_packet["read_only"] = True
+        step_id_helper = 0
+        try:
+            create_fn = getattr(_t._bus, "step_create", None)
+            if callable(create_fn):
+                step_id_helper = int(
+                    create_fn(
+                        conn,
+                        scope_id,
+                        name=lane_name,
+                        role_profile=helper_kind,
+                        work_packet=helper_packet,
+                        lane_key=lane_name,
+                    )
+                    or 0
+                )
+            else:
+                step_id_helper = int(
+                    _t._driver._create_step(
+                        conn,
+                        scope_id,
+                        name=lane_name,
+                        role_profile=helper_kind,
+                        objective=brief,
+                        allowed_paths=helper_paths,
+                        lane_key=lane_name,
+                        extra_packet={"helper": helper_kind, "stateless_helper": True},
+                    )
+                    or 0
+                )
+        except Exception as exc:
+            return _t._fail(f"failed to create helper task: {exc}", scope_id=scope_id, retryable=True)
+        if step_id_helper <= 0:
+            return _t._fail("failed to create helper task", scope_id=scope_id, retryable=True)
+        spawn_fn = getattr(_t._driver, "spawn_step", None)
+        ctx_req = kwargs.get("ctx") or _t.get_ctx()
+        launched = False
+        spawn_err = ""
+        spawn_status = "planned"
+        child_session = ""
+        if callable(spawn_fn):
+            try:
+                spawn_kwargs: dict[str, Any] = {
+                    "role_profile": helper_kind,
+                    "lane_key": lane_name,
+                    "caller_session": session_id or canon_caller,
+                    "queue_if_unmet": True,
+                }
+                if helper_paths:
+                    spawn_kwargs["allowed_paths"] = helper_paths
+                spawn_res = spawn_fn(ctx_req, conn, scope_id, step_id_helper, **spawn_kwargs)
+            except Exception as exc:
+                spawn_res = {"ok": False, "error": str(exc)}
+            if isinstance(spawn_res, dict):
+                if spawn_res.get("ok"):
+                    launched = bool(spawn_res.get("launched")) or bool(spawn_res.get("queued"))
+                    spawn_status = (
+                        "queued"
+                        if spawn_res.get("queued")
+                        else ("launched" if spawn_res.get("launched") else "planned")
+                    )
+                    child_session = str(spawn_res.get("child_session") or "")
+                else:
+                    spawn_err = str(spawn_res.get("error") or "helper launch failed")
+        _t._driver.signal_board_event()
+        payload: dict[str, Any] = {
+            "scope_id": scope_id,
+            "action": "request_helper",
+            "helper": helper_kind,
+            "step_id": step_id_helper,
+            "name": lane_name,
+            "role": helper_kind,
+            "status": spawn_status,
+            "launched": launched,
+            "brief": brief[:2000],
+            "next": (
+                f"Helper @{lane_name} was requested; continue your own lane and you will be notified when it submits."
+            ),
+        }
+        if child_session:
+            payload["child_session"] = child_session
+        if spawn_err:
+            payload["launch_note"] = spawn_err[:400]
+        return _t._ok(**payload)
+
     if action == "lease":
         op = _t._text(args.get("op"), "op", limit=24).strip().lower()
         paths = _t._str_list(args.get("paths"))
@@ -1271,6 +1448,6 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         return _t._ok(scope_id=scope_id, action="requeue", step_id=target_sid, status="pending", max_attempts=new_max, recovered_orphan=is_step_orphaned)
 
     return _t._fail(
-        "action must be one of: dag, claim, split, plan_steps, lease, checkpoint, adopt_winner, cancel, reparent, "
+        "action must be one of: dag, claim, split, plan_steps, request_helper, lease, checkpoint, adopt_winner, cancel, reparent, "
         "skip, requeue, pause_step, resume_step"
     )
