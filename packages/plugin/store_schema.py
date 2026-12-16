@@ -193,6 +193,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         blind INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1,
         max_rounds INTEGER NOT NULL DEFAULT 2, state TEXT NOT NULL DEFAULT 'open',
         votes_json TEXT NOT NULL DEFAULT '[]', crs_json TEXT NOT NULL DEFAULT '[]',
+        blind_round INTEGER NOT NULL DEFAULT 0, protected_dissent INTEGER NOT NULL DEFAULT 0,
+        commitments_json TEXT NOT NULL DEFAULT '[]', dissents_json TEXT NOT NULL DEFAULT '[]',
         created_ts REAL NOT NULL, updated_ts REAL NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
@@ -309,6 +311,13 @@ _V11_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 _V12_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "messages": (
         ("wake_exempt", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    # Wave 28.10: blind commit-before-read rounds and the Protected Minority Dissent Box.
+    "reviews": (
+        ("blind_round", "INTEGER NOT NULL DEFAULT 0"),
+        ("protected_dissent", "INTEGER NOT NULL DEFAULT 0"),
+        ("commitments_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("dissents_json", "TEXT NOT NULL DEFAULT '[]'"),
     ),
 }
 _V18_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -638,6 +647,8 @@ def ensure_v12_schema(conn: sqlite3.Connection) -> None:
             blind INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1,
             max_rounds INTEGER NOT NULL DEFAULT 2, state TEXT NOT NULL DEFAULT 'open',
             votes_json TEXT NOT NULL DEFAULT '[]', crs_json TEXT NOT NULL DEFAULT '[]',
+            blind_round INTEGER NOT NULL DEFAULT 0, protected_dissent INTEGER NOT NULL DEFAULT 0,
+            commitments_json TEXT NOT NULL DEFAULT '[]', dissents_json TEXT NOT NULL DEFAULT '[]',
             created_ts REAL NOT NULL, updated_ts REAL NOT NULL
         )""",
         "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
