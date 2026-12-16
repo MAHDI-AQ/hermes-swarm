@@ -8,7 +8,7 @@ Owns three additive layers over ``session_lineage.db``:
 """
 from __future__ import annotations
 
-import collections, contextlib, hashlib, json, os, re, sqlite3, threading
+import collections, contextlib, hashlib, json, os, re, sqlite3, tempfile, threading, time
 from pathlib import Path
 from typing import Any
 
@@ -1931,4 +1931,268 @@ def lineage_session_role(
                     pconn.close()
     out["role"] = "worker"
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Wave 28.21A: cross-profile (``hermes -p``) repository mutual exclusion
+# --------------------------------------------------------------------------- #
+# Two Hermes profiles (e.g. ``-p work`` and ``-p bot``) can point at the same git checkout.
+# The per-DB ``workspace_locks`` row only guards one profile's bus, so this layer adds a
+# host-wide advisory lock: a metadata lockfile inside the repo's git common dir
+# (``.git/hermes-swarm.lock``) plus a mirror under
+# ``$TMPDIR/hermes-swarm-locks/<sha256>.lock`` for trees where the git dir is read-only.
+# The root config is read through the published ``load_root_config()`` seam (never a profile's
+# private home), and the holder identity records the active profile + pid.
+
+CROSS_PROFILE_LOCK_NAME = "hermes-swarm.lock"
+CROSS_PROFILE_LOCK_DIRNAME = "hermes-swarm-locks"
+_CROSS_PROFILE_LOCK_STALE_S = 60.0
+_CROSS_PROFILE_RLOCKS_GUARD = threading.Lock()
+_CROSS_PROFILE_RLOCKS: dict[str, threading.RLock] = {}
+_CROSS_PROFILE_DEPTH: dict[str, int] = {}
+
+
+class CrossProfileRepoLockError(TimeoutError):
+    """Raised when another live profile/process already holds the repository lock."""
+
+    def __init__(self, message: str, *, holder: dict[str, Any] | None = None, paths: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.holder = holder or {}
+        self.paths = paths or {}
+
+
+def load_root_config() -> dict[str, Any]:
+    """Root ``config.yaml`` through the host's published ``load_root_config``; ``{}`` when absent."""
+    try:
+        from hermes_cli.config_effective import load_root_config as _load  # type: ignore
+    except Exception:
+        return {}
+    try:
+        data = _load()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cross_profile_name(profile: str = "", root_config: dict[str, Any] | None = None) -> str:
+    raw = str(profile or "").strip()
+    if not raw:
+        cfg = root_config if isinstance(root_config, dict) else {}
+        raw = str(cfg.get("profile") or "").strip()
+    if not raw:
+        raw = str(os.environ.get("HERMES_PROFILE") or "").strip()
+    return raw or "default"
+
+
+def _git_common_dir_for_lock(project_root: str | os.PathLike[str]) -> Path | None:
+    """Locate the git common dir without spawning git; ``None`` when not inside a repo."""
+    start = Path(os.path.realpath(os.path.abspath(str(project_root or "."))))
+    for cand in (start, *start.parents):
+        dot_git = cand / ".git"
+        if dot_git.is_dir():
+            return dot_git
+        if dot_git.is_file():
+            try:
+                first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+            except Exception:
+                return None
+            if not first.lower().startswith("gitdir:"):
+                return None
+            gitdir = Path(first.split(":", 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (cand / gitdir).resolve()
+            commondir_file = gitdir / "commondir"
+            if commondir_file.is_file():
+                try:
+                    rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    common = Path(rel)
+                    if not common.is_absolute():
+                        common = gitdir / common
+                    return common.resolve()
+                except Exception:
+                    return gitdir
+            return gitdir
+    return None
+
+
+def cross_profile_lock_paths(project_root: str | os.PathLike[str]) -> dict[str, Any]:
+    """Lockfile paths for *project_root*: repo ``.git/hermes-swarm.lock`` + temp mirror."""
+    resolved = Path(os.path.realpath(os.path.abspath(str(project_root or "."))))
+    common = _git_common_dir_for_lock(resolved)
+    key_src = str(common or resolved)
+    key = hashlib.sha256(key_src.encode("utf-8", errors="replace")).hexdigest()[:24]
+    tmp_root = (
+        os.environ.get("TMPDIR")
+        or os.environ.get("TEMP")
+        or os.environ.get("TMP")
+        or tempfile.gettempdir()
+        or "/tmp"
+    )
+    return {
+        "key": key,
+        "project_root": resolved,
+        "git_common_dir": common,
+        "git_lock": (common / CROSS_PROFILE_LOCK_NAME) if common is not None else None,
+        "temp_lock": Path(tmp_root) / CROSS_PROFILE_LOCK_DIRNAME / f"{key}.lock",
+    }
+
+
+def _read_lock_meta(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _lock_meta_live(meta: dict[str, Any], *, stale_s: float, now: float | None = None) -> bool:
+    if not meta:
+        return False
+    ts_now = time.time() if now is None else float(now)
+    try:
+        pid = int(meta.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid and _pid_alive(pid):
+        return True
+    try:
+        ts = float(meta.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    return bool(ts and (ts_now - ts) < max(1.0, float(stale_s)) and pid <= 0)
+
+
+def cross_profile_lock_status(project_root: str | os.PathLike[str]) -> dict[str, Any]:
+    """Inspect the repo + temp locks: holder metadata and whether a live holder exists."""
+    paths = cross_profile_lock_paths(project_root)
+    git_meta = _read_lock_meta(paths.get("git_lock"))
+    temp_meta = _read_lock_meta(paths.get("temp_lock"))
+    holder = git_meta or temp_meta
+    live = _lock_meta_live(git_meta or temp_meta, stale_s=_CROSS_PROFILE_LOCK_STALE_S)
+    if not live:
+        alt = temp_meta if holder is git_meta else git_meta
+        if alt and _lock_meta_live(alt, stale_s=_CROSS_PROFILE_LOCK_STALE_S):
+            holder, live = alt, True
+    return {
+        "held": bool(git_meta or temp_meta),
+        "live": bool(live),
+        "holder": holder or None,
+        "paths": paths,
+    }
+
+
+def _try_create_lock(path: Path, meta: dict[str, Any], *, stale_s: float) -> tuple[bool, dict[str, Any]]:
+    """Atomically create *path*; reap dead/stale holders. Returns ``(acquired, holder)``."""
+    payload = json.dumps(meta, ensure_ascii=False, sort_keys=True)
+    for _attempt in range(3):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            return True, meta
+        except FileExistsError:
+            existing = _read_lock_meta(path)
+            if not _lock_meta_live(existing, stale_s=stale_s):
+                with contextlib.suppress(OSError):
+                    os.unlink(str(path))
+                continue
+            return False, existing
+        except OSError:
+            return False, _read_lock_meta(path)
+    return False, _read_lock_meta(path)
+
+
+@contextlib.contextmanager
+def cross_profile_repo_lock(
+    project_root: str | os.PathLike[str],
+    *,
+    profile: str = "",
+    owner: str = "",
+    timeout_s: float = 5.0,
+    stale_s: float = _CROSS_PROFILE_LOCK_STALE_S,
+    root_config: dict[str, Any] | None = None,
+):
+    """Advisory cross-profile repo lock (``.git/hermes-swarm.lock`` + temp mirror).
+
+    Yields a status dict. Raises :class:`CrossProfileRepoLockError` when another live
+    profile/process holds the repo; re-entrant for the same pid + profile within a process.
+    """
+    paths = cross_profile_lock_paths(project_root)
+    cfg = root_config if isinstance(root_config, dict) else load_root_config()
+    prof = _cross_profile_name(profile, cfg)
+    pid = _current_pid()
+    key = f"{paths['key']}|{prof}"
+    with _CROSS_PROFILE_RLOCKS_GUARD:
+        rlock = _CROSS_PROFILE_RLOCKS.get(key)
+        if rlock is None:
+            rlock = threading.RLock()
+            _CROSS_PROFILE_RLOCKS[key] = rlock
+    deadline = time.monotonic() + max(0.05, float(timeout_s or 0.0))
+    if not rlock.acquire(timeout=max(0.05, float(timeout_s or 0.0))):
+        status = cross_profile_lock_status(project_root)
+        raise CrossProfileRepoLockError(
+            f"cross-profile repo lock busy for {paths['project_root']}",
+            holder=status.get("holder") or {},
+            paths=paths,
+        )
+    try:
+        if _CROSS_PROFILE_DEPTH.get(key, 0) > 0:
+            _CROSS_PROFILE_DEPTH[key] += 1
+            try:
+                yield {"acquired": True, "reentrant": True, "profile": prof, "holder": {"pid": pid, "profile": prof}, "paths": paths}
+            finally:
+                _CROSS_PROFILE_DEPTH[key] -= 1
+            return
+        meta = {
+            "pid": pid,
+            "profile": prof,
+            "owner": str(owner or ""),
+            "ts": time.time(),
+            "project_root": str(paths["project_root"]),
+            "config_profile": _cross_profile_name("", cfg),
+        }
+        targets = [p for p in (paths.get("git_lock"), paths.get("temp_lock")) if p is not None]
+        acquired_paths: list[Path] = []
+        holder: dict[str, Any] | None = None
+        _CROSS_PROFILE_DEPTH[key] = 1
+        try:
+            for target in targets:
+                while True:
+                    ok, existing = _try_create_lock(target, meta, stale_s=stale_s)
+                    if ok:
+                        acquired_paths.append(target)
+                        break
+                    holder = existing
+                    if time.monotonic() >= deadline:
+                        same_profile = str(existing.get("profile") or "") == prof
+                        raise CrossProfileRepoLockError(
+                            (
+                                f"repository {paths['project_root']} is locked by profile "
+                                f"{existing.get('profile') or 'unknown'} (pid {existing.get('pid') or '?'})"
+                            ),
+                            holder=existing,
+                            paths={**paths, "same_profile": same_profile},
+                        )
+                    time.sleep(0.05)
+            yield {
+                "acquired": True,
+                "reentrant": False,
+                "profile": prof,
+                "holder": meta,
+                "paths": paths,
+            }
+        finally:
+            for target in reversed(acquired_paths):
+                with contextlib.suppress(OSError):
+                    if _read_lock_meta(target).get("pid") == pid:
+                        os.unlink(str(target))
+            _CROSS_PROFILE_DEPTH.pop(key, None)
+    finally:
+        with contextlib.suppress(Exception):
+            rlock.release()
 
