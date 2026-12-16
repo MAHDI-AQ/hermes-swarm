@@ -1,0 +1,24 @@
+name: fix-ci
+title: Fix CI
+summary: Reproduce a failing CI job locally, fix the smallest cause and prove the pipeline command passes.
+topology: flat
+first_turn: reproduce
+steps:
+  - name: reproduce
+    role: breaker
+    objective: >-
+      Identify the failing CI job and its exact command/version, reproduce the failure locally (or over SSH) and
+      quote the failing output with the first real error line. Goal: {goal}
+  - name: fix
+    role: coder
+    depends_on: [reproduce]
+    objective: >-
+      Fix the smallest root cause of the CI failure without loosening tests or lint gates; keep the diff
+      minimal and explain why CI failed. Goal: {goal}
+  - name: verify-ci
+    role: verifier
+    depends_on: [fix]
+    requires_verdict: true
+    objective: >-
+      Re-run the exact failing CI command end to end, confirm it exits 0, review the diff and submit PASS or FAIL. Goal: {goal}
+    evidence_cmd: ""
