@@ -30,7 +30,7 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up: single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / `workstreams/<ws>/` / `leases/<step>/`, stateless helpers, zero dead lease directories after `scope_close` | done | `3c75d89` (landing) + `7eaad89`, `4c5e4ff` (docs) | [run 49422655154](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49422655154) — 8/8 jobs green (measured `4c5e4ff`) | `python -m pytest packages/plugin/tests -q` -> `1758 passed, 18 skipped, 27 failed, 2 errors in 451.44s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `18 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Five new `_brain/*.py` modules plus two test files; scope open/close, spawn/child_turn/wake_steer lease env, submit fold-up, projection and Desktop Brain row wired; no schema or version change. Legacy failures are host-environment only (ruamel, MSYS `0xC0000022`, temp-dir ACL); zero wave-caused failures after fixing the missing-root guard, sibling-root precedence, and `.swarm` metadata-aware undo assertions. |
 | **28.5** | Long-horizon focus and anti-drift: recency-window goal recitation, shift-handover rituals (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited` on every threshold, zero command-count blocks on productive SSH work | in progress | `c4e0832` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1767 passed, 18 skipped, 27 failed, 1 warning, 2 errors in 477.24s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`); new wave tests -> `9 passed` (Python 3.11.15); `scripts/verify_doc_truth.py` -> `doc truth: OK` | Three new `_brain/*.py` modules plus `test_v28_05_recitation_and_handover.py`; recitation pulses, spill/compaction triggers, shift handovers and deterministic shift-start packet, identical-tuple spin breaker, checklist early-victory gate; no schema or version change. All 27 legacy failures and 2 errors reproduce at `4ff0cb9`; zero wave-caused failures after fixing auto-seed objective matching and skipping the shift-start packet on `/swarm` slash turns. |
 | **28.6** | Dual human interaction modes (`pyramid` default, `room` opt-in), Primary concierge, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice`, `hive_scope(action='capabilities')` | in progress | `f892e7d` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1789 passed, 18 skipped, 28 failed, 1 warning, 2 errors in 490.26s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`; pre-`§2` regeneration — `test_doc_truth_gate_is_true_on_this_tree` passes after the regeneration, leaving the 27 host-baseline failures); new wave tests -> `23 passed`; `node packages/desktop/build.mjs` -> rebuilt v27.0.0; surface/wave4c/browser checks -> `ALL CHECKS PASSED`; `scripts/verify_doc_truth.py` -> `doc truth: OK` | New `_policies/feature_catalog.py` + `test_v28_06a_interaction_modes.py`/`test_v28_06b_help_qol.py`; config parity (`_RUNTIME_CONFIG_DEFAULTS` + `_hooks/config.py`), `hive_scope` schema `capabilities`/`intent`, `busy_policy="dispatch"` registration, pre-LLM directive gating; no version/schema-DDL change. Dashboard room mode lacks `project_root` resolution (residual). |
-| **28.7** | Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`, mid-turn `⚠️ discovery_alert` steer, collapsed side huddles, zero-token reactions, 100% `BoardCard` UI preserved | not started | — | — | — | — |
+| **28.7** | Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`, mid-turn `⚠️ discovery_alert` steer, collapsed side huddles, zero-token reactions, 100% `BoardCard` UI preserved | in progress | `72c2732` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1805 passed, 18 skipped, 28 failed, 1 warning, 2 errors in 548.77s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`; pre-`§2` regeneration — `test_doc_truth_gate_is_true_on_this_tree` passes after the regeneration, leaving the 27 host-baseline failures); new wave tests -> `16 passed`; `node packages/desktop/build.mjs` -> rebuilt v27.0.0; surface/wave4c/browser checks -> `ALL CHECKS PASSED`; `scripts/verify_doc_truth.py` -> `doc truth: OK` | Additive schema v10 (`message_reactions` + Board 2.0 `messages` columns/indexes), mention/cc action-vs-FYI wake, `ping`/`handoff`/`contract`/`discovery_alert` intents, scoped channels and workstream auto-subscriptions, 2-agent huddles with `huddle_max_turns` (default 4, `0` unlimited), reactions + Posted/Delivered/Acted delivery state, reaction-only watermark/slice invalidation, `/swarm wrap` helper + command, Mission Control Board 2.0 UI. `LINEAGE_SCHEMA_VERSION` stays 2; no version bump. |
 | **28.8** | Orchestration 2.0: coupling-aware scaling, first-class workstreams, contracts, Open Bounty racing, shared Turn-0 context pack, `@chore` pit crew, partial harvest | not started | — | — | — | — |
 | **28.9** | The 12 canonical industry orchestration topologies over one graph runtime, `CriticalSteps` and `parallel_speedup_factor` telemetry | not started | — | — | — | — |
 | **28.10** | Dynamic role casting over 5 safe skeletons, universal `.swarm/workflows/*.yaml` runner extending `v27` `TOPO-10`, commit-before-read `blind_round` and protected minority dissent | not started | — | — | — | — |
@@ -426,8 +426,8 @@ One landing commit `3c75d89` on `v28-master`; this documentation commit follows 
 `packages/plugin/tests/test_v28_04_brain_wiring.py` (`9` cases, `557` lines), plus edits to
 `_hooks/lifecycle.py`, `_runner/{spawn,child_turn,wake_steer}.py`, `_tools/submit.py`,
 `_board/projection.py`, `packages/desktop/src/11-panel.js` and the rebuilt
-`packages/desktop/plugin.js`. The version stays `27.0.0`; `SCHEMA_VERSION = 9` and
-`LINEAGE_SCHEMA_VERSION = 2` are untouched, and no tag, Release or catalog entry is cut.
+`packages/desktop/plugin.js`. The version stays `27.0.0`; the schema stayed at v9 and
+`LINEAGE_SCHEMA_VERSION = 2` is untouched (Wave 28.7 later moved `SCHEMA_VERSION` to `10`), and no tag, Release or catalog entry is cut.
 
 - [x] Tier 1 durable project brain — `_brain/layout.py` resolves `<project_or_space>/.swarm/brain/` with
       `NORTH_STAR.md` (single writer: Primary), `ledger.json` (single transactional writer:
@@ -527,8 +527,8 @@ One landing commit `c4e0832` on `v28-master`; this documentation commit follows 
 `packages/plugin/_brain/{recitation,spin_detector,shift_ritual}.py` (`3` modules, `1,798` lines) with
 `packages/plugin/tests/test_v28_05_recitation_and_handover.py` (`9` cases, `588` lines), plus edits to
 `_hooks/{pre_llm,post_tool,pre_tool}.py` and `_tools/submit.py`. The version stays `27.0.0`;
-`SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2` are untouched, and no tag, Release or catalog
-entry is cut.
+the schema stayed at v9 and `LINEAGE_SCHEMA_VERSION = 2` is untouched (Wave 28.7 later moved
+`SCHEMA_VERSION` to `10`), and no tag, Release or catalog entry is cut.
 
 - [x] Manus-style recency-window goal recitation — `_brain/recitation.py` counts tool calls per session
       (deduped by `tool_call_id`, scope-bound so a scope switch resets the window), fires a compact
@@ -685,3 +685,77 @@ in `_tools/scope.py`, the Master Table/QoL command suite in `commands.py`, room 
   must update both sides together rather than sharing generated data.
 - Legacy slash-command help copy (`/swarm-status help`) now renders the Master Table without advertising
   the alias; scripts that scraped the old `/swarm-status` usage line must use `/swarm status`.
+
+### Wave 28.7 — Board 2.0: Inter-Agent `@mention` Bus, Scoped Channels, Side Huddles, Reactions & Live Interrupts
+
+One landing commit `72c2732` on `v28-master`; this documentation commit follows it. New/extended code:
+`packages/plugin/store_schema.py` (additive `SCHEMA_VERSION` `10`, up from v9: `message_reactions` table,
+`messages.thread_kind`/`mentions_json`/`cc_mentions_json`/`read_by_json`/`acted_by_json` columns and
+channel/thread indexes), `packages/plugin/_bus/messaging.py` (mention/cc grammar, board channels,
+side huddles, reactions, delivery state, contract status, wrap synthesis), `packages/plugin/_tools/messaging.py`,
+`packages/plugin/_runner/wake_steer.py`, `packages/plugin/_board/{base_slices,artifacts_board,watermarks}.py`,
+`packages/plugin/_tools/confinement.py`, `packages/plugin/commands.py` (`/swarm wrap [--dry]`), and the
+Mission Control Board 2.0 UI in `packages/desktop/src/08-board.js` (rebuilt `plugin.js`, `29` modules,
+`v27.0.0`). Tests: `test_v28_07a_board_messaging.py` (`12` cases, `526` lines) and
+`test_v28_07b_board_ui.py` (`4` cases, `333` lines). `LINEAGE_SCHEMA_VERSION` stays `2`; the version carriers
+still read `27.0.0` and no tag/Release/catalog entry is cut.
+
+- [x] Schema v10 migration is additive and idempotent: a v9 store upgrades in place to
+      `SCHEMA_VERSION = 10` (`23` tables), existing message rows keep their body with empty JSON defaults,
+      and re-running `ensure_schema`/`ensure_v10_board_schema` leaves rows and version unchanged.
+- [x] Mention grammar resolves explicit `to`/`mentions[]` plus inline `@tokens` (ignoring emails and code
+      spans/fences) and separates **Action mentions** (coalesced wake) from **FYI `cc:` mentions** (inbox-linked,
+      zero wake). `@all`, `@here`, `@judges`, `@pod:<label>`, `@ws:<slug>`, `@role:<skeleton>` and
+      `@human`/authority aliases resolve against the live roster.
+- [x] `discovery_alert` interrupts active sibling turns mid-turn through the wake/steer path with a
+      `⚠️ Hold On!` priority directive; `ping` enforces one addressee and 1-turn semantics without resetting
+      the callee's step; `handoff` carries `files[]` and `artifact_ids[]` as message attachments and preserves
+      the original source path; `contract` approvals are counted from zero-token reactions (sender's own
+      approval never counts) and addressed by per-root `board_seq`.
+- [x] Scoped channels (`#general`, `#announcements`, `#contracts`, `#chore`, `#ws:<slug>`) normalize,
+      auto-subscribe workstream members from allowed paths and channel posters/mentions, support an
+      idempotent explicit `subscribe_channel`, and expose a subscribed-only inbox filter + channel catalog.
+- [x] 2-agent side huddles enforce the two-party cap, default `huddle_max_turns = 4`, preserve `0` as
+      unlimited (never coerced back to 4), and expose turn/remaining/full status to the board payload and UI.
+      Fixed the `post_msg` parameter/function shadowing bug that broke every second huddle message.
+- [x] Zero-token reactions (`ack`, `eyes`, `approved`, `veto`, `hold`) upsert per actor, compute
+      Posted/Delivered/Acted delivery state from reactions, read receipts, acted marks, resolution and steer
+      delivery, and a reaction-only mutation now advances both the room watermark/rev and the board slice rev.
+- [x] `/swarm wrap` backend helper (`swarm_wrap_helper`) and command dispatch synthesize a 30s wrap-up
+      summary and optionally post a pinned `status` card; concise vs technical `scope_log` rendering is
+      covered by tests.
+- [x] `_board/artifacts_board.py::_build_messages_slice` explicitly selects `thread_kind`, `mentions_json`,
+      `cc_mentions_json`, `read_by_json` and `acted_by_json` and hydrates mentions, cc, reactions/counts,
+      delivery state/badges, contract/handoff/huddle metadata for the Board UI without schema DDL duplication.
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_07a_board_messaging.py packages/plugin/tests/test_v28_07b_board_ui.py -q`
+      -> `16 passed`.
+- [x] Desktop rebuilt (`node packages/desktop/build.mjs`, `29` modules, `node --check OK`) and
+      `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`,
+      `node packages/desktop/tests/wave4c.test.mjs` -> `ALL WAVE 4C CHECKS PASSED`,
+      `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED`
+      (zero console/page errors).
+- [x] Full suite, no `--deselect`, no `--basetemp`, Python `3.11.15`: `python -m pytest packages/plugin/tests -q`
+      -> **`28 failed, 1805 passed, 18 skipped, 1 warning, 2 errors in 548.77s`** before the `§2`
+      regeneration; the only wave-caused failure was the stale `§2` inventory gate (passing after
+      regeneration), and the remaining `27 failed` / `2 errors` node IDs are identical to the `ef6d20a`
+      baseline run (host-environment only: MSYS `NtCreateDirectoryObject(...): 0xC0000022`, repo-root
+      temp-dir ACL errors, `ruamel`/import probes and the checkout-path-dependent v14 test). Zero wave-caused
+      failures remain.
+- [x] Schema-table reconciliation is additive: `test_schema_migration_v7.py` expects `23` tables matching
+      `store_schema.ALL_TABLES`, and `test_v25_2_dual_db_lifecycle.py` expects `SCHEMA_VERSION == 10`.
+- [x] Doc truth — regenerated `docs/ARCHITECTURE.md` §2 last with
+      `python scripts/verify_doc_truth.py --write`, and
+      `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
+
+**Residual deferrals (named, not silent).**
+
+- The wave is `in progress`, not `done`: landing commit `72c2732` and this documentation commit have
+  no pushed CI run yet; by the sequential rule, `done` needs a green run measuring that SHA.
+- Board delivery `Delivered` is derived from inbox read receipts/reactions/steer delivery; there is no
+  separate board-view read-receipt write endpoint yet, so a message read only in the dashboard stays at
+  `Posted` until a receipt or reaction lands.
+- Huddle turn counts/caps are hydrated in `_build_messages_slice` from messages + `runtime_kv`; there is no
+  separate huddle-close command, so a huddle remains readable after its cap is reached.
+- `/swarm wrap` posts the pinned wrap-up status card and returns the synthesis; the `.swarm/brain/HANDOVER.md`
+  shift-end file write remains a later handover/pause wave item.

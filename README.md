@@ -32,8 +32,10 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > `Wave 28.4` (3-tier file-backed project/domain brain, single-writer ownership, stateless helpers
 > and lease fold-up GC) landed at `3c75d89`, `Wave 28.5` (long-horizon focus and anti-drift:
 > recency-window goal recitation, shift handovers and zero-progress spin detection) landed at
-> `c4e0832`, and `Wave 28.6` (pyramid/room interaction modes, Primary concierge and `/swarm help` QoL)
-> landed at `f892e7d`; all six are verified locally on `v28-master` and remain
+> `c4e0832`, `Wave 28.6` (pyramid/room interaction modes, Primary concierge and `/swarm help` QoL)
+> landed at `f892e7d`, and `Wave 28.7` (Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`,
+> mid-turn `⚠️ discovery_alert` steering, 2-agent side huddles, scoped channels, reactions and live
+> delivery state) landed at `72c2732`; all seven are verified locally on `v28-master` and remain
 > `in progress` until their own pushed CI runs measure them. No v28 wave cuts a tag, a GitHub Release or a marketplace listing —
 > [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) is the authoritative status.
 >
@@ -243,8 +245,9 @@ pretend otherwise.
   peels to `5aad76d`, and docs-only commits follow it (`ec91377`, `03e994f`, `b1bd28b`, then the docs
   corrections) without moving the tag. GitHub Releases and the marketplace listing are still empty, so a tag is the
   artifact: install with `git checkout v27.0.0` or from a checkout. The tag message's
-  "Additive persistence 9 → 10" line is stale — `SCHEMA_VERSION` stays `9` and no migration was
-  needed; see the erratum in [docs/v27/README.md](docs/v27/README.md).
+  "Additive persistence 9 → 10" line was stale for the tagged v27.0.0 tree: the schema stayed at v9
+  with no v27 migration; Wave 28.7 later bumped the current schema to v10
+  (`SCHEMA_VERSION` = `10`). See the erratum in [docs/v27/README.md](docs/v27/README.md).
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,

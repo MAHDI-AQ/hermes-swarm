@@ -6,7 +6,7 @@
 ## 0. Master Orchestrator Playbook, Subagent Dispatch & Non-Negotiable Engineering Laws
 
 ### 0.1 How the Orchestrator Agent Must Execute This Master Plan
-Execute this specification **strictly sequentially wave-by-wave (`Wave 28.0` → `Wave 28.23`)** on top of the tagged `v27.0.0` (`5aad76d` / post-tag docs head) baseline. **Never** combine multiple waves into one giant unverified commit, and **never** leave a wave’s landing commit without its own pushed green CI run.
+Execute this specification as a **parallel wave-pod programme (Wave 28.0 → Wave 28.23)**: independent waves run concurrently in isolated git worktrees/branches with disjoint file territories, while waves that share a hot file serialize on that file's single owner. **Never** combine multiple waves into one giant unverified commit, and **never** leave a wave’s landing commit without its own pushed green CI run; a wave’s row is `done` only when its own commit and CI evidence exist. Integrate branches in dependency order.
 
 Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-stage loop:
 
@@ -55,7 +55,7 @@ Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-s
    * Never access `ctx._cli_ref` (`None` in gateway, `hermes chat -q`, and kanban workers); always use `ctx.profile_name` and `ctx.dispatch_tool`.
 7. **9 Public `hive_*` Tools & Truthful Additive Storage/API Compatibility:**
    * Keep `PUBLIC_HIVE_TOOL_NAMES` at **exactly 9 tools** (`hive_scope`, `hive_spawn`, `hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`, `hive_submit`), 100% disjoint from `antigravity-hermes-bridge`’s 7 `swarm_*` tools.
-   * **`v27.0.0` baseline is `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2`** (`store_schema.py` was unchanged in v27). Bump to `10` (or `3`) **only** when a `v28` wave adds actual SQLite tables/columns—never claim a schema bump in docs or tag messages unless `store_schema.py` changed. Keep `Board API v3` (`"v": 3`) strictly additive.
+   * **The `v27.0.0` baseline shipped schema v9 and `LINEAGE_SCHEMA_VERSION = 2`** (`store_schema.py` was unchanged in v27); the live tree is now `SCHEMA_VERSION = 10` after Wave 28.7. Bump only when a `v28` wave adds actual SQLite tables/columns—never claim a schema bump in docs or tag messages unless `store_schema.py` changed. Keep `Board API v3` (`"v": 3`) strictly additive.
 8. **Board Visual Identity Preservation:**
    * Keep 100% of the native Hermes Swarm Cockpit `Board` design language (`08-board.js` structured `BoardCard` layout, `--ui-*` host tokens, clean technical/editorial typography). Never reskin the Board into consumer messenger speech bubbles and never use consumer chat-app names anywhere in code, filenames, skills, prompts, or UI strings.
 9. **Zero Write-Only Plumbing (The E2E Law):**
@@ -284,7 +284,7 @@ Inside every wave, operate in **Orchestrator Mode** following this mandatory 5-s
 * **Pod Dispatch:** `@bus_schema_specialist` (`store_schema.py`, `_bus/messaging.py`), `@runner_hooks_specialist` (`_tools/messaging.py`, `_runner/wake_steer.py`), `@surface_ui_specialist` (`_board/base_slices.py`, `08-board.js`, `10a-graph-hive.js`), `@blinded_wave_verifier` (`test_v28_07_board_v2.py`).
 * **Step-by-Step Implementation Blueprint:**
   1. **Schema & Multi-Target `@mention` Grammar (`store_schema.py`, `_bus/messaging.py`):**
-     * Add additive columns on `messages` (`channel`, `thread_kind`, `mentions_json`, `cc_mentions_json`, `read_by_json`, `acted_by_json`) plus table `message_reactions` (bumping `SCHEMA_VERSION` `9 → 10` cleanly once for all `v28` additive DDL!).
+     * Add additive columns on `messages` (`channel`, `thread_kind`, `mentions_json`, `cc_mentions_json`, `read_by_json`, `acted_by_json`) plus table `message_reactions` (bringing `SCHEMA_VERSION` to `10` from v9 cleanly once for all `v28` additive DDL!).
      * Parse explicit `to`/`mentions[]` and inline prose `@tokens` (ignoring emails and code fences), resolving member names, `ROLE_ALIASES`, custom `.swarm/roles/` names, and group handles (`@all`, `@here`, `@judges`, `@pod:<label>`, `@ws:<slug>`, `@role:<skeleton>`, `@human`).
      * Separate **Action Mentions** (coalesced wake/steer) from **FYI Mentions** (`cc: @lead` / `cc=[...]`, inbox-linked with **zero** LLM wake turn).
   2. **Semantic Intents, Scoped Channels, Side Huddles, Reactions & Delivery Badges:**

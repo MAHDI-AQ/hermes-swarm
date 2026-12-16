@@ -2,9 +2,9 @@
 
 A Hermes-native, 100% plugin-only swarm: `@coordinator` orchestrates `hive_*` teammates (`hive_spawn`), the coordination store is SQLite (`bus.py` + `board_state.py`), the gateway API runs via `dashboard/plugin_api.py`, and the desktop cockpit is a Hermes Desktop plugin (`packages/desktop/src/*` -> `build.mjs` -> `plugin.js`). **Never** import, modify, or depend on `antigravity-hermes-bridge` or modify `hermes-agent` core.
 
-## Critical orchestration rule
+## Team-lead orchestration rule
 
-**The parent agent does not do the work; it dispatches it.** The parent must never read or search files, edit files, run terminal commands, or run tests/CI checks itself. Every investigation, implementation, test run, documentation edit, verification, and CI check is dispatched to subagents via `delegate_task`. The parent only dispatches, aggregates, and integrates — minimal `git commit`/`git push` is permitted only after a subagent wave has been verified. Violating this rule is a **hard failure** of the task.
+**The parent is the team lead, not a dispatcher-only router.** It researches, plans, coordinates, reviews, integrates, and may edit small things or run commands/tests directly when that is faster. Parallelize independent work across subagents with disjoint file/worktree territories; never assign the same shared file to two workers at once. Do not delegate everything blindly — delegate large or parallelizable work, do the coordination and small high-leverage work yourself. Every wave still needs its own verified commit and pushed CI evidence before it is called done.
 
 ## Commands
 

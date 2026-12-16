@@ -60,14 +60,15 @@ the release commit of `v25.1-invisible-plumbing`.
   `git rev-parse 'v27.0.0^{commit}'` still answers `5aad76d`. **No GitHub Release and no marketplace listing** — the tag is the artifact.
   Deferrals stay named in the log (the `FRIC-03/04/05/07` friction fixes, the live `MOD-05` classifier
   caller, and the three trees with no CI run at their own SHA). The tag message's
-  "Additive persistence 9 → 10" line is stale — `SCHEMA_VERSION` stays `9`, no migration; see the
+  "Additive persistence 9 → 10" line is stale — the schema stayed at v9 with no v27 migration; Wave 28.7 later bumped the current schema to v10. See the
   erratum in [`docs/v27/README.md`](v27/README.md).
 - **v28 is in progress on `v28-master`, cut from `d1bdff5`** — the post-tag documentation head of
   `v27-engine-perfection` (`v27.0.0` itself is `5aad76d`). The governing plan is
   [`docs/v28/V28-MASTER-PLAN.md`](v28/V28-MASTER-PLAN.md), indexed by [`docs/v28/README.md`](v28/README.md),
   with per-wave evidence in [`docs/v28/IMPLEMENTATION-LOG.md`](v28/IMPLEMENTATION-LOG.md). **No wave has
-  started**: the branch carries documentation only, `packages/plugin/plugin.yaml` still reads `27.0.0`,
-  `SCHEMA_VERSION` is still `9`, and **no `v28.0.0` tag, GitHub Release or marketplace listing exists**.
+  started**: the branch carries documentation and early v28 waves, `packages/plugin/plugin.yaml` still
+  reads `27.0.0`, `SCHEMA_VERSION` is `10` after Wave 28.7 (the v27 schema stayed at v9), and
+  **no `v28.0.0` tag, GitHub Release or marketplace listing exists**.
   The v27 record above is unchanged by this row.
 - Work that would only make sense after v26 (capacity shapes beyond the host profile, distributed
   execution, hosted sync) is **not** on this roadmap and must not be pre-built behind flags.
