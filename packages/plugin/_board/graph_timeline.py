@@ -20,6 +20,136 @@ from .steps_overview import (
     _step_is_frozen,
 )
 
+
+def _topologies_module() -> Any:
+    """Load ``_protocols.topologies`` (Wave 28.9A) in package or flat layout."""
+    try:
+        from .._protocols import topologies as _topo  # type: ignore[import-not-found]
+        return _topo
+    except Exception:
+        pass
+    try:
+        from _protocols import topologies as _topo  # type: ignore[no-redef]
+        return _topo
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parent.parent / "_protocols" / "topologies.py"
+        spec = importlib.util.spec_from_file_location("_hermes_swarm_topologies_board", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _critical_step_weight(step: dict[str, Any]) -> float:
+    """Agent-step weight for one DAG node (explicit field if present, else 1)."""
+    for key in ("step_count", "agent_steps", "steps_count", "turns", "tool_calls"):
+        try:
+            val = float(step.get(key) or 0.0)
+        except (TypeError, ValueError):
+            val = 0.0
+        if val > 0:
+            return val
+    return 1.0
+
+
+def _scope_topology_mode(active_row: dict[str, Any], root_scope: dict[str, Any]) -> str:
+    for row in (active_row, root_scope):
+        lp = _json_load((row or {}).get("loop_spec_json"), {})
+        if isinstance(lp, dict):
+            for key in ("selected_topology", "topology", "orchestration_mode"):
+                val = str(lp.get(key) or "").strip()
+                if val and val != "auto":
+                    return val
+    return "auto"
+
+
+def _critical_steps_telemetry(
+    dag_steps: list[dict[str, Any]],
+    dag_preds: dict[int, list[int]],
+    mode: str,
+) -> dict[str, Any]:
+    """Compute CriticalSteps telemetry (critical_steps/total_steps/parallel_speedup_factor)."""
+    nodes = [
+        {
+            "id": str(int(s["id"])),
+            "role": str(s.get("role_profile") or s.get("role") or ""),
+            "depends_on": [str(p) for p in dag_preds.get(int(s["id"]), [])],
+        }
+        for s in dag_steps
+    ]
+    counts = {str(int(s["id"])): _critical_step_weight(s) for s in dag_steps}
+    topo = _topologies_module()
+    if topo is not None:
+        try:
+            tele = dict(topo.compute_critical_telemetry({"nodes": nodes, "mode": mode}, step_counts=counts) or {})
+            return {
+                "mode": str(tele.get("mode") or mode),
+                "critical_steps": float(tele.get("critical_steps") or 0.0),
+                "total_steps": float(tele.get("total_steps") or 0.0),
+                "parallel_speedup_factor": float(tele.get("parallel_speedup_factor") or 0.0),
+                "critical_path": [str(x) for x in (tele.get("critical_path") or [])],
+                "node_steps": dict(tele.get("node_steps") or {}),
+            }
+        except Exception:
+            pass
+    # Fail-safe fallback: unweighted longest path over the DAG.
+    total = float(sum(counts.values()))
+    order: list[int] = []
+    indeg = {int(s["id"]): len(dag_preds.get(int(s["id"]), [])) for s in dag_steps}
+    succ: dict[int, list[int]] = {int(s["id"]): [] for s in dag_steps}
+    for sid, preds in dag_preds.items():
+        for p in preds:
+            if p in succ:
+                succ[p].append(sid)
+    queue = sorted([sid for sid, d in indeg.items() if d == 0])
+    while queue:
+        cur = queue.pop(0)
+        order.append(cur)
+        for nxt in succ.get(cur, []):
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                queue.append(nxt)
+    dist: dict[int, float] = {}
+    prev: dict[int, int | None] = {}
+    for sid in order or [int(s["id"]) for s in dag_steps]:
+        w = counts.get(str(sid), 1.0)
+        best = 0.0
+        best_p: int | None = None
+        for p in dag_preds.get(sid, []):
+            if dist.get(p, 0.0) > best:
+                best = dist[p]
+                best_p = p
+        dist[sid] = best + w
+        prev[sid] = best_p
+    critical = max(dist.values()) if dist else 0.0
+    path: list[str] = []
+    if dist:
+        cur_node: int | None = max(dist, key=lambda k: (dist[k], -k))
+        seen: set[int] = set()
+        while cur_node is not None and cur_node not in seen:
+            seen.add(cur_node)
+            path.append(str(cur_node))
+            cur_node = prev.get(cur_node)
+        path.reverse()
+    speedup = (total / critical) if critical > 1e-9 else 0.0
+    return {
+        "mode": mode,
+        "critical_steps": round(critical, 4),
+        "total_steps": round(total, 4),
+        "parallel_speedup_factor": round(speedup, 4),
+        "critical_path": path,
+        "node_steps": {k: round(v, 4) for k, v in counts.items()},
+    }
+
+
 def _build_v19_metadata(
     conn: Any,
     *,
@@ -679,6 +809,14 @@ def _build_graph_timeline_slice(
             cur_cp = cp_prev.get(cur_cp)
         critical_path_steps.reverse()
 
+    # Wave 28.9B: CriticalSteps efficiency telemetry over the same step DAG.
+    critical_steps_telemetry = _critical_steps_telemetry(
+        dag_steps, dag_preds, _scope_topology_mode(active_row, root_scope)
+    )
+    critical_steps_val = float(critical_steps_telemetry.get("critical_steps") or 0.0)
+    total_steps_val = float(critical_steps_telemetry.get("total_steps") or 0.0)
+    parallel_speedup_factor = float(critical_steps_telemetry.get("parallel_speedup_factor") or 0.0)
+
     all_tl_ts = [*ev_timestamps, *span_timestamps]
     start_ts = min(all_tl_ts) if all_tl_ts else base_start_ts
     end_ts = max(all_tl_ts) if all_tl_ts else base_end_ts
@@ -718,6 +856,10 @@ def _build_graph_timeline_slice(
         "nodes": graph_nodes,
         "edges": list(edge_agg.values()),
         "dep_edges": dep_edges,
+        "critical_steps": critical_steps_val,
+        "total_steps": total_steps_val,
+        "parallel_speedup_factor": parallel_speedup_factor,
+        "critical_telemetry": critical_steps_telemetry,
         "timeline": {
             "total_posts": len(timeline_events),
             "start_ts": start_ts,
@@ -726,6 +868,10 @@ def _build_graph_timeline_slice(
             "events": timeline_events,
             "lanes": timeline_lanes,
             "critical_path_steps": critical_path_steps,
+            "critical_steps": critical_steps_val,
+            "total_steps": total_steps_val,
+            "parallel_speedup_factor": parallel_speedup_factor,
+            "critical_telemetry": critical_steps_telemetry,
         },
     }
     return {
@@ -733,6 +879,10 @@ def _build_graph_timeline_slice(
         "dep_edges": dep_edges,
         "timeline_lanes": timeline_lanes,
         "critical_path_steps": critical_path_steps,
+        "critical_telemetry": critical_steps_telemetry,
+        "critical_steps": critical_steps_val,
+        "total_steps": total_steps_val,
+        "parallel_speedup_factor": parallel_speedup_factor,
     }
 
 
