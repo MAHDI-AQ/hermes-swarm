@@ -1002,6 +1002,23 @@ telemetry is locally observed); CLI surfaces for prefix telemetry are deferred.
       - `test_v25_policies_facade.py::test_role_profile_objects_round_trip_through_capability_code`
         failed on baseline `5f90586` but passes on the integrated head — not introduced here.
       - The pass delta `2080 -> 2096` is exactly the `16` new wave cases (`9` + `7`).
+- [x] CI run `49930990049` at docs head `5984a48` was red on two legs and exposed two integration
+      defects, both fixed in `7213474`:
+      - macOS (`test_e2e_v7.py::test_wave3_self_explaining_prompts_and_swarm_command`): a folderless
+        scope received an empty scaffold Turn-0 workspace pack in Stratum 1, pushing the coordinator
+        packet over the `1200`-token bound on a longer runner temp path (`4806 // 4`). `7213474`
+        only builds the shared pack when the scope has a `project_root`, so a folderless scope no
+        longer emits a "no workspace files found" pack (`4752 -> 4495` chars locally).
+      - Windows (`test_v28_08_orchestration_v2.py::test_first_class_workstreams_bindings_and_board_slice`):
+        two workstreams created inside one coarse clock tick tied on `created_ts` and fell back to
+        slug order (`['api','ui']` vs `['ui','api']`). `7213474` tie-breaks `workstream_list` by
+        insertion order (`rowid`) so creation order is deterministic on every clock resolution.
+- [x] Full suite at fix head `7213474`, no `--deselect`, no `--basetemp`, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests -q` -> **`2 failed, 2097 passed, 18 skipped, 1 warning
+      in 949.97s`**. The only two failures are the baseline-common order interactions listed above
+      (`test_v25_ops_recovery.py::test_missing_yaml_override_is_typed_not_silent`,
+      `test_v27_wave2c_domain_visual_oracles.py::test_visual_helper_reports_a_missing_asset_as_a_warning_not_a_failure`);
+      the doc-truth gate passes at this head.
 - [x] Desktop: `node packages/desktop/build.mjs` -> `29` modules, `node --check OK`, rebuilt
       `plugin.js` byte-identical to the merged bundle; `node packages/desktop/tests/surface.test.mjs`
       -> `ALL CHECKS PASSED`; `node packages/desktop/tests/wave4c.test.mjs` -> `ALL WAVE 4C CHECKS
