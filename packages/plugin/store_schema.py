@@ -1,4 +1,4 @@
-"""Swarm bus SQLite schema (v9 + v24 scale tables: 22 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
+"""Swarm bus SQLite schema (v10 + v24 scale tables: 23 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 #: Additive lineage revision. v1 = zero-payload routing; v2 adds ``swarm_catalog`` and
 #: ``workspace_locks`` for cross-session history and the same-repo collision guard (plus the
 #: additive Wave 28.3 ``space_bindings`` table for conversation -> Topic/Named Space bindings).
@@ -247,7 +247,9 @@ V19_TABLES = ("merge_queue", "pending_external_actions", "audit_chain")
 V8_TABLES = ("claim_history", "worktrees")
 V24_TABLES = ("scope_counters", "runtime_kv")
 V9_TABLES = ("member_snapshots",)
-ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES + V9_TABLES
+#: Wave 28.7 (Board 2.0) additive table: zero-token reactions on board messages.
+V10_TABLES = ("message_reactions",)
+ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES + V9_TABLES + V10_TABLES
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts", "events")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "threads", "notes", "escalations", "slots", "swarms", "members")
 _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -347,6 +349,33 @@ _V9_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("close_capsule_json", "TEXT NOT NULL DEFAULT '{}'"),
     ),
 }
+#: Wave 28.7 (Board 2.0) additive messaging columns. ``channel`` already exists on the
+#: base messages table; it is listed here as well so pre-channel databases upgrade in
+#: the same idempotent pass.
+_V10_MESSAGE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "messages": (
+        ("channel", "TEXT NOT NULL DEFAULT 'main'"),
+        ("thread_kind", "TEXT NOT NULL DEFAULT ''"),
+        ("mentions_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("cc_mentions_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("read_by_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("acted_by_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ),
+}
+_V10_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS message_reactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        reaction TEXT NOT NULL DEFAULT '',
+        actor_session TEXT NOT NULL DEFAULT '',
+        actor_name TEXT NOT NULL DEFAULT '',
+        ts REAL NOT NULL,
+        UNIQUE (scope_id, message_id, actor_session)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(scope_id, message_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_message_reactions_actor ON message_reactions(scope_id, actor_session, ts DESC)",
+)
 
 
 def _strip_claim_trailing_wildcards(raw: str) -> str:
@@ -852,12 +881,22 @@ def ensure_v9_schema(conn: sqlite3.Connection) -> None:
     _apply_additive_columns(conn, _V9_COLUMNS)
 
 
+def ensure_v10_board_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure Wave 28.7 (schema v10) Board 2.0 messaging columns and reactions table."""
+    for stmt in _V10_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+    _apply_additive_columns(conn, _V10_MESSAGE_COLUMNS)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(scope_id, channel, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread_kind ON messages(scope_id, thread_kind, thread_id)")
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     _apply_additive_columns(conn, _V71_COLUMNS)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_roster_tip ON roster(tip_session_id)")
     ensure_v10_columns(conn)
     _backfill_board_seq(conn)
+    ensure_v10_board_schema(conn)
 
 
 _ensure_v7_columns = ensure_v7_columns

@@ -593,6 +593,7 @@ def _ingest_attachments(
                     if part_owner and _t._BUS_CAPS.has(store_file_fn, "owner_session"):
                         sf_kw["owner_session"] = part_owner
                     desc = dict(store_file_fn(cand, root_id, **sf_kw))
+                    desc["source_path"] = str(cand)
                 else:
                     desc = {
                         "kind": inferred_kind,

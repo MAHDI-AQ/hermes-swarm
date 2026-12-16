@@ -215,7 +215,10 @@ def _should_coalesce_recent_wake(
 
 
 _WAKE_INBOX_CAP = 20
-_DIRECTIVE_KINDS = frozenset({"steer", "need_decision", "contract", "verdict"})
+_DIRECTIVE_KINDS = frozenset({
+    "steer", "need_decision", "contract", "verdict",
+    "ping", "handoff", "discovery_alert", "proposal", "blocker",
+})
 # A *directly addressed* message from the human/owner speaks with authority even when it is
 # posted as plain `info`; a coordinator's ordinary progress note stays chatter (its steers
 # and decisions already classify by kind above). Keeping this set owner-only is what stops
@@ -440,7 +443,12 @@ def _format_wake_message(msg: Any, *, directive: bool = False) -> str:
     att_suffix = (" " + " ".join(att_notes)) if att_notes else ""
     if directive:
         kind = str(msg.get("kind") or "steer").strip().lower() or "steer"
-        return f"[{kind}] @{sender}: {snippet}{att_suffix}"
+        line = f"[{kind}] @{sender}: {snippet}{att_suffix}"
+        if kind == "discovery_alert":
+            return "⚠️ Hold On! " + line
+        if kind == "ping":
+            return line + " (1-turn answer; no step reset)"
+        return line
     return f"@{sender}: {snippet}{att_suffix}"
 
 
@@ -521,6 +529,7 @@ def wake_teammate(
     allow_stand_in: bool = True,
     bypass_breaker: bool = False,
     reassign_step: bool = True,
+    one_turn: bool = False,
     _cooldown_retry: bool = False,
     _exit_race_retry: bool = False,
 ) -> dict[str, Any]:
@@ -581,9 +590,20 @@ def wake_teammate(
 
     sub_id_ref = str(member.get("subagent_id") or "")
     _bind_wake_brain_env(c, m_scope_id, canon_sid, member, step_id=int(step_id or 0), ctx=ctx)
+    ticket_kind = ""
+    if int(ticket or 0) > 0:
+        with contextlib.suppress(Exception):
+            tk_row = c.execute("SELECT kind FROM messages WHERE id=?", (int(ticket),)).fetchone()
+            if tk_row is not None:
+                ticket_kind = str(tk_row["kind"] or "").strip().lower()
+    is_one_turn = bool(one_turn or ticket_kind == "ping")
+    never_coalesce = bool(is_one_turn or ticket_kind == "discovery_alert")
+    if is_one_turn:
+        # A ping is a 1-turn micro-question: never reset or reassign the callee's step.
+        reassign_step = False
     runner_exiting = _is_runner_exiting(m_scope_id, canon_sid)
     is_live, _live_ag = (False, None) if runner_exiting else _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
-    if not _cooldown_retry and _should_coalesce_recent_wake(
+    if not never_coalesce and not _cooldown_retry and _should_coalesce_recent_wake(
         c,
         m_scope_id,
         canon_sid,
@@ -735,6 +755,7 @@ def wake_teammate(
             "ok": True,
             "woke": False,
             "steered": steered,
+            **({"one_turn": True} if is_one_turn else {}),
             "queued": (not steered) and (queued_stashed or durable_pending or retry_scheduled),
             "queued_stashed": queued_stashed,
             "queued_durable": durable_pending,
@@ -1045,6 +1066,8 @@ def wake_teammate(
                 lines.append(compile_work_packet(c, m_scope_id, st_obj))
     if claim_notes:
         lines.append("Paths currently held by other teammates: " + "; ".join(claim_notes))
+    if is_one_turn:
+        lines.append("Ping (1-turn micro-question): answer in one turn, then resume your current step; do not reset it.")
     if wakeup_text:
         lines.append(wakeup_text)
     if unread:
@@ -1113,6 +1136,7 @@ def wake_teammate(
                 "scope_id": m_scope_id,
                 "child_session": canon_sid,
                 "wake_count": int(claimed.get("wake_count") or 1),
+                **( {"one_turn": True} if is_one_turn else {}),
                 **dispatch,
             }
         # The runtime refused the dispatch (no executor / shutting down). Persist the wake so
@@ -1179,6 +1203,7 @@ def wake_teammate(
         "scope_id": m_scope_id,
         "child_session": canon_sid,
         "wake_count": int(claimed.get("wake_count") or 1),
+        **({"one_turn": True} if is_one_turn else {}),
     }
 
 
@@ -1256,7 +1281,7 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
     return results
 
 
-def _note_owner_notice(dedup_key: tuple[str, int] | None, res: Any) -> None:
+def _note_owner_notice(dedup_key: tuple[Any, ...] | None, res: Any) -> None:
     """Burn a wake ticket only when the wake actually went somewhere.
 
     ``notify_owner_or_wake`` used to reserve ``(root, ticket)`` *before* it tried to
@@ -1345,6 +1370,7 @@ def notify_owner_or_wake(
     by_session: str = "",
     allow_closed: bool = False,
     bypass_dedup: bool = False,
+    one_turn: bool = False,
 ) -> dict[str, Any]:
     """Wake target across the root_swarm_id tree (never silently dropping child-coord inject_message)."""
     scope = (_bus.scope_get(conn, scope_id) or {}) if scope_id else {}
@@ -1361,11 +1387,16 @@ def notify_owner_or_wake(
         signal_board_event()
         return {"ok": True, "woke": False, "audience": "human"}
 
+    resolved_target = str(target_session or "").strip()
+    if resolved_target.lstrip("@").lower() in ("owner", "primary"):
+        resolved_target = str((root_scope or {}).get("owner_session") or "")
+
     ticket_int = int(ticket or 0)
     bseq = int(board_seq or 0) or (_board_seq_for(conn, ticket_int) if ticket_int > 0 else 0)
-    dedup_key: tuple[str, int] | None = None
+    dedup_key: tuple[str, int, str] | None = None
     if ticket_int > 0 and not bypass_dedup:
-        dedup_key = (root_id or scope_id, ticket_int)
+        # One ticket may legitimately notify several action-mention targets; dedupe is per target.
+        dedup_key = (root_id or scope_id, ticket_int, resolved_target)
         now_ts = time.monotonic()
         with _OWNER_NOTICE_LOCK:
             if len(_RECENT_OWNER_NOTICES) > 512:
@@ -1377,10 +1408,6 @@ def notify_owner_or_wake(
                 return {"ok": True, "woke": False, "deduped": True, "ticket": ticket_int, "board_seq": bseq}
             # The ticket is reserved only once a wake really went out (see _note_owner_notice):
             # a ticket that neither woke, steered nor queued must stay retryable.
-
-    resolved_target = str(target_session or "").strip()
-    if resolved_target.lstrip("@").lower() in ("owner", "primary"):
-        resolved_target = str((root_scope or {}).get("owner_session") or "")
 
     # Unified coordinator/owner wake coalescing across hive_submit + subagent_stop
     if not bypass_dedup and resolved_target and by_session and ticket_int <= 0 and conn is not None:
@@ -1466,6 +1493,7 @@ def notify_owner_or_wake(
             step_id=int(step_id or 0),
             bypass_breaker=True,
             reassign_step=False,
+            one_turn=bool(one_turn),
         )
         _note_owner_notice(dedup_key, res)
         return res

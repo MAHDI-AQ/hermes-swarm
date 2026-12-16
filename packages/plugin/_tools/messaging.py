@@ -526,7 +526,9 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             return tctx.error
         args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
         try:
-            channel = _t._text(args.get("channel"), "channel").strip() or "main"
+            channel_req = _t._text(args.get("channel"), "channel").strip() or "main"
+            subscribed_only = channel_req.lower() in ("subscribed", "subs", "subscriptions")
+            channel = "*" if subscribed_only else channel_req
             thread_id = _t._text(args.get("thread_id"), "thread_id", limit=128).strip()
             pinned_only = bool(_t._parse_bool(args.get("pinned_only"), False))
             limit = _t._int(args.get("limit"), 40, low=1, high=200)
@@ -581,6 +583,14 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             )
             if isinstance(res, dict):
                 msgs = res.get("messages")
+                if subscribed_only and isinstance(msgs, list):
+                    subs_fn = getattr(_t._bus, "channel_subscriptions", None)
+                    subs = subs_fn(conn, scope_id, session_id or "owner") if callable(subs_fn) else ["*"]
+                    if subs != ["*"]:
+                        msgs = [
+                            m for m in msgs
+                            if isinstance(m, dict) and str(m.get("channel") or "main") in subs
+                        ]
                 truncated_by_budget = bool(res.get("has_more"))
                 blinded, maker_ids, maker_label = _blinded_judge_maker_sessions(
                     conn, scope_id, session_id or "owner"
@@ -872,12 +882,20 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             max_body = int(getattr(_t._bus, "MAX_BODY", 64000) or 64000)
             msg_cap = 262144 if supports_spill else max_body
             body = _t._text(raw_body, "message", limit=msg_cap).strip()
-            if not body:
+            if not body and not (str(args.get("reaction") or "").strip() and (args.get("react_to") or args.get("reaction_to") or args.get("message_id"))):
                 return _t._fail("message is required", next="Pass message text to post on the board.")
             resolves_ref = _t._int(args.get("resolves"), 0, low=0)
             is_decision = (bool(_t._parse_bool(args.get("decision"), False)) or explicit_to.lower() == "human") and not bool(resolves_ref)
             grant_paths = _t._str_list(args.get("grant_paths"))
             thread_id = _t._text(args.get("thread_id"), "thread_id", limit=128).strip()
+            thread_kind_arg = _t._text(args.get("thread_kind"), "thread_kind", limit=32).strip().lower()
+            huddle_max_arg: int | None = None
+            raw_huddle_max = args.get("huddle_max_turns")
+            if raw_huddle_max is not None and str(raw_huddle_max).strip() != "":
+                try:
+                    huddle_max_arg = max(0, int(raw_huddle_max))
+                except Exception:
+                    return _t._fail("huddle_max_turns must be a non-negative integer (0 = unlimited)")
             reply_to = _t._int(args.get("reply_to"), 0, low=0)
             urgency = _t._text(args.get("urgency"), "urgency", limit=32).strip().lower() or "normal"
             if urgency not in ("low", "normal", "high", "urgent", "blocking"):
@@ -900,6 +918,18 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 )
 
             canon_sender = _t._canonical_session(conn, scope_id, session_id)
+            # Board 2.0 zero-token reactions: react_to=<msg id|board_seq> reaction=<ack|eyes|approved|veto|hold>.
+            reaction_val = _t._text(args.get("reaction"), "reaction", limit=32).strip().lower()
+            react_to_ref = _t._int(args.get("react_to") or args.get("reaction_to") or args.get("message_id"), 0, low=0)
+            if reaction_val and react_to_ref > 0:
+                react_fn = getattr(_t._bus, "react_to_message", None)
+                if callable(react_fn):
+                    try:
+                        rres = react_fn(conn, scope_id, react_to_ref, reaction_val, canon_sender or session_id or "owner")
+                    except ValueError as exc:
+                        return _t._fail(str(exc))
+                    _t._driver.signal_board_event()
+                    return json.dumps({"ok": True, "scope_id": scope_id, **(rres if isinstance(rres, dict) else {})})
             caller_step = _t._active_step_for_session(conn, scope_id, session_id)
             caller_step_id = int((caller_step or {}).get("step_id") or 0)
             caller_attempt = max(1, int((caller_step or {}).get("attempt") or 1))
@@ -927,12 +957,44 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 )
 
             raw_kind = _t._text(args.get("kind"), "kind").strip().lower()
+            known_kinds = set(getattr(_t._bus, "ALL_MESSAGE_KINDS", ()) or ())
+            if not known_kinds:
+                known_kinds = {"info", "need_decision", "verdict", "steer", "ping", "handoff",
+                               "contract", "discovery_alert", "proposal", "blocker", "status"}
             if not raw_kind:
                 kind = "steer" if grant_paths else "info"
-            elif raw_kind in ("info", "need_decision", "verdict", "steer"):
+            elif raw_kind in known_kinds:
                 kind = raw_kind
             else:
                 kind = "info"
+            # Board 2.0 handoff carries files[] and artifact_ids[] as message attachments.
+            if kind == "handoff":
+                ho_extra: list[Any] = [fp for fp in _t._str_list(args.get("files")) if fp]
+                raw_aids = args.get("artifact_ids")
+                if isinstance(raw_aids, (list, tuple)):
+                    for aid_item in raw_aids:
+                        try:
+                            ai = int(aid_item)
+                        except Exception:
+                            continue
+                        if ai > 0:
+                            ho_extra.append(ai)
+                elif raw_aids not in (None, ""):
+                    try:
+                        ai = int(raw_aids)
+                        if ai > 0:
+                            ho_extra.append(ai)
+                    except Exception:
+                        pass
+                if ho_extra:
+                    try:
+                        stored_atts = list(stored_atts) + _t._ingest_attachments(
+                            conn, scope, scope_id, ho_extra,
+                            producer_session=canon_sender or session_id or "owner",
+                            step_id=caller_step_id, attempt=caller_attempt, ctx=ctx,
+                        )
+                    except ValueError as exc:
+                        return _t._fail(str(exc))
             channel = _t._text(args.get("channel"), "channel").strip().lower() or "main"
             sender_name = _t._caller_name(conn, scope_id, session_id)
             names = _t._authority_names(
@@ -949,6 +1011,44 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             targets: list[str | None] = []
             pre_aud = ""
             authority_aliases = getattr(_t._bus, "AUTHORITY_ALIASES", frozenset())
+            # ── Board 2.0 mention grammar: Action mentions wake, cc mentions are FYI (zero wake) ──
+            resolver_ok = False
+            action_sessions: list[str] = []
+            cc_sessions: list[str] = []
+            res_broadcast = False
+            res_human = False
+            res_channel = ""
+            mention_resolver = getattr(_t._bus, "resolve_message_mentions", None)
+            if callable(mention_resolver):
+                try:
+                    mres = mention_resolver(
+                        conn, scope_id, body, sender_session=canon_sender or session_id,
+                        explicit_to="", mentions=args.get("mentions"), cc=args.get("cc"), names=names,
+                    )
+                    if isinstance(mres, dict):
+                        resolver_ok = True
+                        action_sessions = [str(s) for s in (mres.get("action_sessions") or [])
+                                           if s and str(s) not in self_sids]
+                        cc_sessions = [str(s) for s in (mres.get("cc_sessions") or [])
+                                       if s and str(s) not in self_sids]
+                        res_broadcast = bool(mres.get("broadcast"))
+                        res_human = bool(mres.get("human"))
+                        res_channel = str(mres.get("channel") or "")
+                except Exception as exc:
+                    _t.logger.debug("resolve_message_mentions failed (%s): %s", scope_id, exc)
+            if res_channel and channel in ("main", ""):
+                channel = res_channel
+            norm_chan = getattr(_t._bus, "normalise_board_channel", None)
+            if callable(norm_chan):
+                with contextlib.suppress(Exception):
+                    channel = norm_chan(channel)
+            body_check = body
+            if resolver_ok:
+                cc_extract = getattr(_t._bus, "extract_cc_tokens", None)
+                if callable(cc_extract):
+                    with contextlib.suppress(Exception):
+                        _, body_check = cc_extract(body)
+
             if explicit_to:
                 explicit_clean = explicit_to.lstrip("@").strip()
                 low = explicit_clean.lower()
@@ -1023,6 +1123,31 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     delivery_scope = p_sc
                     cross_scope_parent = True
                     targets = [p_target]
+                elif resolver_ok:
+                    if res_broadcast:
+                        targets = [None]
+                    elif action_sessions:
+                        targets = list(action_sessions)
+                    elif res_human:
+                        auth = _t._authority_clamp(conn, scope_id, canon_sender or session_id, "human")
+                        targets = [str(auth.get("session") or "").strip() or None]
+                        if kind == "need_decision" and int(auth.get("level") or 0) > 0:
+                            pre_aud = str(auth.get("audience") or "")
+                    else:
+                        retired_tok = _retired_mention_match(conn, scope_id, body_check)
+                        if retired_tok:
+                            hint = _retired_addressee_hint(conn, scope_id, retired_tok)
+                            return _t._fail(
+                                f"addressee @{retired_tok} is retired in scope {scope_id!r}. {hint}".strip()
+                            )
+                        unknown_tok = _leading_unknown_mention(body_check, names)
+                        if unknown_tok and unknown_tok.lower() not in authority_aliases:
+                            live_refs = ", ".join(f"@{k}" for k in sorted(names)) or "(none)"
+                            return _t._fail(
+                                f"unknown addressee @{unknown_tok!r} in scope {scope_id!r}. "
+                                f"Live addressees: {live_refs} (or @all)."
+                            )
+                        targets = [None]
                 else:
                     mentioned_sessions, is_broadcast, mention_ch = _t._parse_mentions_compat(conn, scope_id, body, names)
                     if mention_ch and channel == "main":
@@ -1032,11 +1157,12 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     elif mentioned_sessions:
                         filtered_mentions: list[str | None] = [s for s in mentioned_sessions if s not in self_sids]
                         targets = filtered_mentions if filtered_mentions else [None]
+                        action_sessions = [str(s) for s in filtered_mentions if s]
                     else:
                         # Authority aliases first: @owner/@primary/@human clamp one rung up
                         # (lead/coordinator, else the root Primary in a leaderless scope)
                         # instead of reading as unknown.
-                        auth_tok = _AUTHORITY_MENTION_RE.search(body or "")
+                        auth_tok = _AUTHORITY_MENTION_RE.search(body_check or "")
                         auth = (
                             _t._authority_clamp(conn, scope_id, canon_sender or session_id, auth_tok.group(1))
                             if auth_tok else None
@@ -1046,14 +1172,14 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                             if kind == "need_decision":
                                 pre_aud = str(auth.get("audience") or "")
                         else:
-                            retired_tok = _retired_mention_match(conn, scope_id, body)
+                            retired_tok = _retired_mention_match(conn, scope_id, body_check)
                             if retired_tok:
                                 hint = _retired_addressee_hint(conn, scope_id, retired_tok)
                                 return _t._fail(
                                     f"addressee @{retired_tok} is retired in scope {scope_id!r}. {hint}".strip()
                                 )
-                            unknown_tok = _leading_unknown_mention(body, names)
-                            if unknown_tok:
+                            unknown_tok = _leading_unknown_mention(body_check, names)
+                            if unknown_tok and unknown_tok.lower() not in authority_aliases:
                                 live_refs = ", ".join(f"@{k}" for k in sorted(names)) or "(none)"
                                 return _t._fail(
                                     f"unknown addressee @{unknown_tok!r} in scope {scope_id!r}. "
@@ -1081,8 +1207,41 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                         if kind == "need_decision" and int(clamped.get("level") or 0) > 0:
                             target_auds[idx] = str(clamped.get("audience") or "")
 
+            # Board 2.0 discovery_alert: a broken shared premise interrupts live siblings mid-turn.
+            if (kind == "discovery_alert" and not explicit_to and not action_sessions
+                    and not res_broadcast and not cross_scope_parent):
+                siblings: list[str] = []
+                try:
+                    sib_rows = conn.execute(
+                        "SELECT child_session FROM roster WHERE scope_id=? AND state!='retired' "
+                        "ORDER BY started_ts ASC",
+                        (scope_id,),
+                    ).fetchall()
+                except Exception:
+                    sib_rows = []
+                sub_fn = getattr(_t._bus, "is_subscribed_to_channel", None)
+                for srow in sib_rows:
+                    sid_sib = str(srow["child_session"] or "")
+                    if not sid_sib or sid_sib in self_sids or sid_sib in siblings:
+                        continue
+                    if callable(sub_fn):
+                        try:
+                            if not sub_fn(conn, scope_id, sid_sib, channel):
+                                continue
+                        except Exception:
+                            pass
+                    siblings.append(sid_sib)
+                if siblings:
+                    targets = [str(s) if s else None for s in siblings]
+                    action_sessions = [str(s) for s in siblings]
+                    target_auds = ["" for _ in targets]
+                else:
+                    targets = [None]
+
             if kind == "steer" and (len(targets) != 1 or targets[0] is None):
                 return _t._fail("steering/grant_paths requires a single addressee (pass 'to' or @name)")
+            if kind == "ping" and (len(targets) != 1 or targets[0] is None):
+                return _t._fail("ping requires a single addressee (pass 'to' or @name)")
 
             is_authority_sender = bool(
                 canon_sender
@@ -1143,31 +1302,48 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 post_extra["urgency"] = urgency
             if pin and "pin" in post_params:
                 post_extra["pin"] = True
+            if thread_kind_arg and "thread_kind" in post_params:
+                post_extra["thread_kind"] = thread_kind_arg
+            if huddle_max_arg is not None and "huddle_max_turns" in post_params:
+                post_extra["huddle_max_turns"] = huddle_max_arg
+            if "mentions" in post_params:
+                post_extra["mentions"] = [s for s in action_sessions if s and s not in self_sids]
+            if "cc" in post_params:
+                post_extra["cc"] = [s for s in cc_sessions if s and s not in self_sids and s not in action_sessions]
 
-            msg_refs: list[tuple[int, int]] = []
-            for idx, target in enumerate(targets):
-                call_kw: dict[str, Any] = dict(post_extra)
-                if target_auds[idx] and "audience" in post_params:
-                    call_kw["audience"] = target_auds[idx]
-                msg_refs.append(
-                    _t._driver._unpack_msg_ref(
-                        _t._bus.post_msg(
-                            conn,
-                            delivery_scope_id,
-                            sender_session=canon_sender or sender_name,
-                            sender_name=sender_name,
-                            kind=kind,
-                            body=post_body,
-                            to_session=target,
-                            channel=channel,
-                            **call_kw,
-                        )
-                    )
+            # One Board 2.0 message carries all action mentions + cc (coalesced wake, single card).
+            primary_target = targets[0] if targets else None
+            primary_aud = next((a for a in target_auds if a), "")
+            call_kw: dict[str, Any] = dict(post_extra)
+            if primary_aud and "audience" in post_params:
+                call_kw["audience"] = primary_aud
+            mid, bseq = _t._driver._unpack_msg_ref(
+                _t._bus.post_msg(
+                    conn,
+                    delivery_scope_id,
+                    sender_session=canon_sender or sender_name,
+                    sender_name=sender_name,
+                    kind=kind,
+                    body=post_body,
+                    to_session=primary_target,
+                    channel=channel,
+                    **call_kw,
                 )
-            msg_ids = [m for m, _ in msg_refs]
-            board_seqs = [b for _, b in msg_refs]
+            )
+            msg_ids = [mid]
+            board_seqs = [bseq]
             if stored_atts and msg_ids:
                 _t._record_attachments_message_link(conn, stored_atts, msg_ids[0])
+            posted_row = None
+            try:
+                posted_row = conn.execute(
+                    "SELECT thread_id, thread_kind FROM messages WHERE scope_id=? AND id=?",
+                    (delivery_scope_id, mid),
+                ).fetchone()
+            except Exception:
+                posted_row = None
+            eff_thread_id = str(posted_row["thread_id"] or "") if posted_row else thread_id
+            eff_thread_kind = str(posted_row["thread_kind"] or "") if posted_row else thread_kind_arg
 
             att_wake_suffix = ""
             if stored_atts:
@@ -1182,8 +1358,25 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             session_labels = _t._driver._scope_session_labels(conn, delivery_scope_id, delivery_scope)
             supports_bypass = _t._BUS_CAPS.has(_t._driver.notify_owner_or_wake, "bypass_breaker")
             sender_origin = f"@{sender_name} (child {scope_id})" if cross_scope_parent else f"@{sender_name}"
-            # Concrete non-None addressees wake automatically; @all (None) and self never wake
-            for target_sess, (mid, bseq) in zip(targets, msg_refs):
+
+            def _wake_text(seq_no: int) -> str:
+                if kind == "discovery_alert":
+                    prefix = f"⚠️ Hold On! [discovery_alert] from {sender_origin} (#{seq_no}): "
+                elif kind == "ping":
+                    prefix = f"⚡ Ping (answer in 1 turn; do not reset your step) from {sender_origin} (#{seq_no}): "
+                elif kind == "handoff":
+                    prefix = f"[handoff] from {sender_origin} (#{seq_no}): "
+                elif kind == "contract":
+                    prefix = f"[contract] from {sender_origin} (#{seq_no}): "
+                else:
+                    prefix = f"From {sender_origin} (#{seq_no}): "
+                text = f"{prefix}{post_body}{att_wake_suffix}"
+                if kind == "contract":
+                    text += "\nReview and approve or veto this contract with a reaction (approved/veto)."
+                return text
+
+            # Concrete non-None addressees wake automatically; @all (None), cc and self never wake
+            for target_sess in targets:
                 if not target_sess or target_sess in self_sids:
                     continue
                 if not cross_scope_parent:
@@ -1214,12 +1407,14 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 wake_kw: dict[str, Any] = {}
                 if auto_reopened and target_sess == reopened_coord_sess and supports_bypass:
                     wake_kw["bypass_breaker"] = True
+                if kind == "ping" and _t._BUS_CAPS.has(_t._driver.notify_owner_or_wake, "one_turn"):
+                    wake_kw["one_turn"] = True
                 wres = _t._driver.notify_owner_or_wake(
                     conn,
                     root_id,
                     delivery_scope_id,
                     target_sess,
-                    f"From {sender_origin} (#{bseq}): {post_body}{att_wake_suffix}",
+                    _wake_text(bseq),
                     ctx=ctx,
                     ticket=mid,
                     board_seq=bseq,
@@ -1233,17 +1428,16 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     if handle not in woke_names:
                         woke_names.append(handle)
             if auto_reopened and reopened_coord_sess and reopened_coord_sess not in woke_sessions and reopened_coord_sess not in self_sids:
-                mid0, bseq0 = msg_refs[0]
                 wake_kw2: dict[str, Any] = {"bypass_breaker": True} if supports_bypass else {}
                 wres2 = _t._driver.notify_owner_or_wake(
                     conn,
                     root_id,
                     delivery_scope_id,
                     reopened_coord_sess,
-                    f"From {sender_origin} (#{bseq0}): {post_body}{att_wake_suffix}",
+                    _wake_text(bseq),
                     ctx=ctx,
-                    ticket=mid0,
-                    board_seq=bseq0,
+                    ticket=mid,
+                    board_seq=bseq,
                     by_session=canon_sender or sender_name,
                     **wake_kw2,
                 )
@@ -1252,22 +1446,87 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     handle2 = f"@{lbl2}" if lbl2 else "@coordinator"
                     if handle2 not in woke_names:
                         woke_names.append(handle2)
+            delivery_state = ""
+            delivery_badge = ""
+            delivery_fn = getattr(_t._bus, "message_delivery_state", None)
+            if callable(delivery_fn):
+                with contextlib.suppress(Exception):
+                    dstate = delivery_fn(conn, delivery_scope_id, mid) or {}
+                    delivery_state = str(dstate.get("state") or "")
+                    delivery_badge = str(dstate.get("badge") or "")
+            extras: dict[str, Any] = {}
+            if eff_thread_id:
+                extras["thread_id"] = eff_thread_id
+            if eff_thread_kind:
+                extras["thread_kind"] = eff_thread_kind
+            if eff_thread_kind == "huddle" and eff_thread_id:
+                hstat_fn = getattr(_t._bus, "huddle_status", None)
+                if callable(hstat_fn):
+                    with contextlib.suppress(Exception):
+                        extras["huddle"] = hstat_fn(conn, delivery_scope_id, eff_thread_id)
+            if delivery_state:
+                extras["delivery_state"] = delivery_state
+                extras["delivery_badge"] = delivery_badge or delivery_state.capitalize()
+            if kind == "contract":
+                cstat_fn = getattr(_t._bus, "contract_status", None)
+                if callable(cstat_fn):
+                    req_n = _t._int(args.get("required_approvals"), 1, low=1)
+                    with contextlib.suppress(Exception):
+                        extras["contract"] = cstat_fn(conn, delivery_scope_id, mid, required=req_n)
+            mentions_out = list(dict.fromkeys([
+                *[str(t) for t in targets if t and t not in self_sids],
+                *[s for s in action_sessions if s and s not in self_sids],
+            ]))
+            cc_out = [s for s in cc_sessions if s and s not in self_sids and s not in mentions_out]
             _t._driver.signal_board_event()
             return _t._ok(
                 scope_id=delivery_scope_id,
-                **({"from_scope_id": scope_id, "target_scope_id": delivery_scope_id} if cross_scope_parent else {}),
+                **( {"from_scope_id": scope_id, "target_scope_id": delivery_scope_id} if cross_scope_parent else {}),
                 message_id=msg_ids[0],
                 board_seq=board_seqs[0],
                 channel=channel,
+                kind=kind,
+                mentions=mentions_out,
+                cc=cc_out,
                 woke=woke_names,
-                **({"reopened": True} if auto_reopened else {}),
-                **({"granted_paths": granted_paths} if granted_paths else {}),
-                **({"attachments": stored_atts} if stored_atts else {}),
-                **({"thread_id": thread_id} if thread_id else {}),
-                **({"reply_to": reply_to} if reply_to else {}),
+                **( {"reopened": True} if auto_reopened else {}),
+                **( {"granted_paths": granted_paths} if granted_paths else {}),
+                **( {"attachments": stored_atts} if stored_atts else {}),
+                **( {"reply_to": reply_to} if reply_to else {}),
+                **extras,
             )
         except ValueError as exc:
             return _t._fail(str(exc))
         except Exception as exc:
             _t.logger.warning("hive_post failed: %s", exc)
             return _t._fail(f"internal error: {exc}")
+
+
+def swarm_wrap_helper(
+    conn: Any,
+    scope_id: str,
+    *,
+    session_id: str = "",
+    post_summary: bool = True,
+    limit: int = 6,
+) -> str:
+    """``/swarm wrap`` backend helper: synthesize (and optionally pin) the 30s wrap-up summary.
+
+    Returns JSON; the command/pre-LLM layer can inject ``summary`` and the board keeps the
+    pinned ``status`` card. Fails closed without raising into the agent loop.
+    """
+    try:
+        fn = getattr(_t._bus, "post_wrap_summary" if post_summary else "wrap_synthesis", None)
+        if not callable(fn):
+            return _t._fail("wrap synthesis unavailable")
+        if post_summary:
+            res = fn(conn, scope_id, session_id, pin=True)
+        else:
+            res = fn(conn, scope_id, limit=limit)
+        return json.dumps(res) if isinstance(res, dict) else str(res)
+    except Exception as exc:
+        _t.logger.warning("swarm_wrap_helper failed: %s", exc)
+        return _t._fail(f"internal error: {exc}")
+
+
+wrap_scope_summary = swarm_wrap_helper

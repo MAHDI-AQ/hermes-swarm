@@ -498,15 +498,103 @@ def _build_messages_slice(
     thread_col = "thread_id" if "thread_id" in msg_cols else "'' AS thread_id"
     urg_col = "urgency" if "urgency" in msg_cols else "'normal' AS urgency"
     pin_col = "pinned" if "pinned" in msg_cols else "0 AS pinned"
+    thread_kind_col = "thread_kind" if "thread_kind" in msg_cols else "'' AS thread_kind"
+    mentions_col = "mentions_json" if "mentions_json" in msg_cols else "'[]' AS mentions_json"
+    cc_col = "cc_mentions_json" if "cc_mentions_json" in msg_cols else "'[]' AS cc_mentions_json"
+    read_by_col = "read_by_json" if "read_by_json" in msg_cols else "'{}' AS read_by_json"
+    acted_by_col = "acted_by_json" if "acted_by_json" in msg_cols else "'{}' AS acted_by_json"
     msg_select_cols = (
         f"id, scope_id, sender_session, sender_name, kind, body, to_session, channel, "
         f"verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts, "
-        f"{aud_col}, {res_ts_col}, {res_by_col}, {att_col}, {reply_col}, {thread_col}, {urg_col}, {pin_col}"
+        f"{aud_col}, {res_ts_col}, {res_by_col}, {att_col}, {reply_col}, {thread_col}, {urg_col}, {pin_col}, "
+        f"{thread_kind_col}, {mentions_col}, {cc_col}, {read_by_col}, {acted_by_col}"
     )
+    try:
+        has_reactions_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reactions' LIMIT 1"
+        ).fetchone() is not None
+    except Exception:
+        has_reactions_tbl = False
+    _REACTION_KINDS = ("ack", "eyes", "approved", "veto", "hold")
+    _REACTION_ACTED = frozenset({"approved", "veto", "hold"})
+    _DELIVERY_BADGES = {"posted": "Posted", "delivered": "Delivered", "acted": "Acted"}
+
+    def _reactions_for_rows(rows_desc: list[Any]) -> dict[int, list[dict[str, Any]]]:
+        out: dict[int, list[dict[str, Any]]] = {}
+        if not has_reactions_tbl:
+            return out
+        ids = sorted({int(r["id"]) for r in rows_desc if r["id"]})
+        for start in range(0, len(ids), 200):
+            chunk = ids[start : start + 200]
+            marks = ",".join("?" * len(chunk))
+            try:
+                rr_rows = conn.execute(
+                    f"SELECT message_id, reaction, actor_session, actor_name, ts FROM message_reactions "
+                    f"WHERE message_id IN ({marks}) ORDER BY id ASC",
+                    chunk,
+                ).fetchall()
+            except Exception:
+                rr_rows = []
+            for rr in rr_rows:
+                out.setdefault(int(rr["message_id"]), []).append(
+                    {
+                        "message_id": int(rr["message_id"]),
+                        "reaction": str(rr["reaction"] or ""),
+                        "actor_session": str(rr["actor_session"] or ""),
+                        "actor_name": str(rr["actor_name"] or ""),
+                        "ts": rr["ts"],
+                    }
+                )
+        return out
+
+    def _huddles_for_rows(rows_desc: list[Any]) -> dict[tuple[str, str], dict[str, Any]]:
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        keys_by_scope: dict[str, set[str]] = {}
+        for rr in rows_desc:
+            if str(rr["thread_kind"] or "").strip().lower() != "huddle":
+                continue
+            tid = str(rr["thread_id"] or "").strip()
+            if tid:
+                keys_by_scope.setdefault(str(rr["scope_id"]), set()).add(tid)
+        for sid, tid_set in keys_by_scope.items():
+            tid_list = sorted(tid_set)
+            marks = ",".join("?" * len(tid_list))
+            try:
+                cnt_rows = conn.execute(
+                    f"SELECT thread_id, COUNT(*) AS n FROM messages WHERE scope_id=? AND thread_id IN ({marks}) GROUP BY thread_id",
+                    (sid, *tid_list),
+                ).fetchall()
+            except Exception:
+                cnt_rows = []
+            for cr in cnt_rows:
+                tid = str(cr["thread_id"] or "")
+                turns = int(cr["n"] or 0)
+                cap = 4
+                try:
+                    kv_row = conn.execute(
+                        "SELECT value_json FROM runtime_kv WHERE scope_id=? AND key=?",
+                        (sid, f"huddle:{tid}"),
+                    ).fetchone()
+                    if kv_row is not None:
+                        kv_data = _json_load(kv_row["value_json"], {})
+                        if isinstance(kv_data, dict) and "max_turns" in kv_data:
+                            cap = max(0, int(kv_data.get("max_turns") or 0))
+                except Exception:
+                    pass
+                out[(sid, tid)] = {
+                    "turns": turns,
+                    "max_turns": cap,
+                    "remaining": (None if cap <= 0 else max(0, cap - turns)),
+                    "unlimited": cap <= 0,
+                    "full": bool(cap > 0 and turns >= cap),
+                }
+        return out
 
     def _hydrate_msg_rows(rows_desc: list[Any]) -> tuple[list[dict[str, Any]], int]:
         out_msgs: list[dict[str, Any]] = []
         max_bseq = 0
+        reactions_by_mid = _reactions_for_rows(rows_desc)
+        huddles_by_key = _huddles_for_rows(rows_desc)
         for mr in reversed(rows_desc):
             md = dict(mr)
             raw_mid = int(md["id"])
@@ -552,6 +640,38 @@ def _build_messages_slice(
                         _append_or_merge_att(desc)
             for adesc in artifacts_by_message_id.get(raw_mid, ()):
                 _append_or_merge_att(dict(adesc))
+            b_mentions = _json_load(md.get("mentions_json"), [])
+            b_cc = _json_load(md.get("cc_mentions_json"), [])
+            b_read_by = _json_load(md.get("read_by_json"), {})
+            b_acted_by = _json_load(md.get("acted_by_json"), {})
+            if not isinstance(b_mentions, list):
+                b_mentions = []
+            if not isinstance(b_cc, list):
+                b_cc = []
+            if not isinstance(b_read_by, dict):
+                b_read_by = {}
+            if not isinstance(b_acted_by, dict):
+                b_acted_by = {}
+            b_reactions = reactions_by_mid.get(raw_mid, [])
+            b_rcounts = {k: 0 for k in _REACTION_KINDS}
+            for rr in b_reactions:
+                rk = str(rr.get("reaction") or "").lower()
+                if rk in b_rcounts:
+                    b_rcounts[rk] += 1
+            _reacted_kinds = {str(rr.get("reaction") or "").lower() for rr in b_reactions}
+            if b_acted_by or md.get("resolved_ts") or (_reacted_kinds & _REACTION_ACTED):
+                b_delivery = "acted"
+            elif b_read_by or md.get("steer_delivered_ts") or b_reactions:
+                b_delivery = "delivered"
+            else:
+                b_delivery = "posted"
+            b_thread_kind = str(md.get("thread_kind") or "")
+            b_thread_id = str(md.get("thread_id") or "")
+            b_huddle = (
+                huddles_by_key.get((m_scope_id, b_thread_id))
+                if b_thread_kind.strip().lower() == "huddle" and b_thread_id
+                else None
+            )
             out_msgs.append(
                 {
                     "seq": bseq,
@@ -581,7 +701,20 @@ def _build_messages_slice(
                     "resolved_by": str(md.get("resolved_by") or ""),
                     "attachments": msg_atts,
                     "reply_to": int(md.get("reply_to") or 0),
-                    "thread_id": str(md.get("thread_id") or ""),
+                    "thread_id": b_thread_id,
+                    "thread_kind": b_thread_kind,
+                    "huddle": b_huddle,
+                    "huddle_status": b_huddle,
+                    "huddle_max_turns": int(b_huddle["max_turns"]) if b_huddle else 0,
+                    "mentions": b_mentions,
+                    "cc_mentions": b_cc,
+                    "read_by": b_read_by,
+                    "acted_by": b_acted_by,
+                    "reactions": b_reactions,
+                    "reaction_counts": b_rcounts,
+                    "delivery_state": b_delivery,
+                    "delivery_badge": _DELIVERY_BADGES.get(b_delivery, "Posted"),
+                    "delivery": {"state": b_delivery, "badge": _DELIVERY_BADGES.get(b_delivery, "Posted")},
                     "urgency": str(md.get("urgency") or "normal").strip().lower() or "normal",
                     "pinned": bool(md.get("pinned")),
                 }
