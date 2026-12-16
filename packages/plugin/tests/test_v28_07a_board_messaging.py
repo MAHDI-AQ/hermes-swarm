@@ -148,7 +148,7 @@ def test_v10_migration_from_v9_is_additive_and_idempotent(tmp_path, monkeypatch)
         assert "message_reactions" in tables
         assert set(store_schema.V10_TABLES) <= tables
         assert set(store_schema.V10_TABLES) <= set(store_schema.ALL_TABLES)
-        assert len(store_schema.ALL_TABLES) == 24
+        assert len(store_schema.ALL_TABLES) == 25
         cols = {str(r[1]) for r in upgraded.execute("PRAGMA table_info(messages)").fetchall()}
         assert {"channel", "thread_kind", "mentions_json", "cc_mentions_json", "read_by_json", "acted_by_json"} <= cols
         row = upgraded.execute("SELECT body, mentions_json, cc_mentions_json, read_by_json, acted_by_json FROM messages WHERE scope_id='sw_v9_up'").fetchone()

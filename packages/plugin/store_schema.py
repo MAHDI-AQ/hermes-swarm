@@ -1,4 +1,4 @@
-"""Swarm bus SQLite schema (v11 + v24 scale tables: 24 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
+"""Swarm bus SQLite schema (v12 + v24 scale tables: 25 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 #: Additive lineage revision. v1 = zero-payload routing; v2 adds ``swarm_catalog`` and
 #: ``workspace_locks`` for cross-session history and the same-repo collision guard (plus the
 #: additive Wave 28.3 ``space_bindings`` table for conversation -> Topic/Named Space bindings).
@@ -253,8 +253,21 @@ V9_TABLES = ("member_snapshots",)
 V10_TABLES = ("message_reactions",)
 #: Wave 28.8 (Orchestration 2.0) additive table: first-class workstreams.
 V11_TABLES = ("workstreams",)
+#: Wave 28.16 (Steward Guild RSI) additive table: 3-run canary probation ledger.
+V12_RSI_TABLES = ("rsi_mutations",)
+#: Alias kept for callers that name the table group after the Steward Guild.
+STEWARD_RSI_TABLES = V12_RSI_TABLES
 ALL_TABLES = (
-    V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES + V9_TABLES + V10_TABLES + V11_TABLES
+    V7_TABLES
+    + V12_TABLES
+    + V18_TABLES
+    + V19_TABLES
+    + V8_TABLES
+    + V24_TABLES
+    + V9_TABLES
+    + V10_TABLES
+    + V11_TABLES
+    + V12_RSI_TABLES
 )
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts", "events")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "threads", "notes", "escalations", "slots", "swarms", "members")
@@ -408,6 +421,43 @@ _V11_WORKSTREAM_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_workstreams_scope ON workstreams(scope_id, state)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_workstreams_slug ON workstreams(scope_id, slug)",
+)
+#: Wave 28.16 (Steward Guild RSI, schema v12): canary probation ledger for every
+#: ``@warden``-approved Steward mutation. ``before_snapshot`` holds the exact pre-edit
+#: text (``before_existed=0`` when the target did not exist) so a regression can be
+#: rolled back atomically to the byte. ``status`` is one of ``proposed``, ``canary``,
+#: ``promoted``, ``auto_reverted``, ``rejected`` or ``reverted``.
+_V12_RSI_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS rsi_mutations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_id TEXT NOT NULL DEFAULT '',
+        root_swarm_id TEXT NOT NULL DEFAULT '',
+        project_root TEXT NOT NULL DEFAULT '',
+        steward TEXT NOT NULL DEFAULT '',
+        target_path TEXT NOT NULL DEFAULT '',
+        proposal_json TEXT NOT NULL DEFAULT '{}',
+        before_snapshot TEXT NOT NULL DEFAULT '',
+        after_snapshot TEXT NOT NULL DEFAULT '',
+        before_existed INTEGER NOT NULL DEFAULT 0,
+        before_sha256 TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'proposed',
+        rsi_mode TEXT NOT NULL DEFAULT 'canary_auto',
+        baseline_metrics_json TEXT NOT NULL DEFAULT '{}',
+        observed_metrics_json TEXT NOT NULL DEFAULT '{}',
+        required_runs INTEGER NOT NULL DEFAULT 3,
+        matching_runs INTEGER NOT NULL DEFAULT 0,
+        undo_count INTEGER NOT NULL DEFAULT 0,
+        regression_count INTEGER NOT NULL DEFAULT 0,
+        signature_hash TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_ts REAL NOT NULL,
+        updated_ts REAL NOT NULL,
+        decided_ts REAL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_rsi_mutations_scope ON rsi_mutations(scope_id, status, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_rsi_mutations_steward ON rsi_mutations(steward, status, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_rsi_mutations_signature ON rsi_mutations(signature_hash, status)",
 )
 
 
@@ -931,6 +981,12 @@ def ensure_v11_workstreams_schema(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+def ensure_v12_rsi_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure Wave 28.16 (schema v12) ``rsi_mutations`` canary ledger table."""
+    for stmt in _V12_RSI_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     _apply_additive_columns(conn, _V71_COLUMNS)
@@ -954,6 +1010,7 @@ def _ensure_all_v8(conn: sqlite3.Connection) -> None:
     ensure_v24_schema(conn)
     ensure_v9_schema(conn)
     ensure_v11_workstreams_schema(conn)
+    ensure_v12_rsi_schema(conn)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> bool:
