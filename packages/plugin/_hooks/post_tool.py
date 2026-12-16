@@ -424,6 +424,22 @@ def _on_transform_terminal_output(
                         rec_mod.note_spill(task_s)
     except Exception as exc:
         logger.debug("spill recitation mark skipped: %s", exc)
+    # Wave 28.18B log distillation: spill > log_spill_threshold_chars (default 12000, 0=off)
+    # to $SWARM_LEASE_DIR/raw_logs/cmd_<seq>.log and return the ~3 KB failure digest.
+    mw_mod = _middleware_module()
+    if mw_mod is not None:
+        try:
+            digest = mw_mod.transform_terminal_output(
+                command=command,
+                output=output,
+                returncode=returncode,
+                task_id=task_id,
+                tool_call_id=tool_call_id,
+            )
+            if isinstance(digest, str) and digest.strip():
+                return digest
+        except Exception as exc:
+            logger.debug("terminal output spill skipped: %s", exc)
     return None
 
 
@@ -557,6 +573,13 @@ def _brain_focus_module(name: str) -> Any:
     """Lazy, fail-safe loader for the Wave 28.5 ``_brain`` focus engines."""
     with contextlib.suppress(Exception):
         return _import_plugin_module(__package__, f"_brain.{name}")
+    return None
+
+
+def _middleware_module() -> Any:
+    """Lazy, fail-safe loader for the Wave 28.18B ``_hooks.middleware`` surface."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, "_hooks.middleware")
     return None
 
 
@@ -741,6 +764,10 @@ def _on_post_tool_call(
 ) -> None:
     try:
         tcid = str(tool_call_id or "").strip()
+        mw_mod = _middleware_module()
+        if mw_mod is not None:
+            with contextlib.suppress(Exception):
+                mw_mod.audit_host_trace(session_id, tool_name, kwargs.get("middleware_trace"))
         if tool_name == "tool_call":
             raw_entries = _iter_wrapped_tool_calls(tool_name, args)
             if len(raw_entries) == 1 and raw_entries[0][0] == "tool_call":
