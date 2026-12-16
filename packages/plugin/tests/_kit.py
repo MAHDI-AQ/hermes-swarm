@@ -125,7 +125,11 @@ def load(name: str):
     # ``__init__`` never ran; a top-level module's ``from ._bus import ...`` needs
     # the real package, so drop those placeholders before importing one.
     if "." not in name:
-        for sub in ("_bus", "_hooks", "_board", "_tools", "_policies", "_hub", "_watchdog"):
+        for sub in (
+            "_bus", "_hooks", "_board", "_tools", "_policies", "_hub", "_watchdog",
+            "_runner", "_brain", "_devops", "_guard", "_host", "_hygiene", "_oracles",
+            "_protocols", "_se", "_spaces", "_stewards",
+        ):
             placeholder = sys.modules.get(f"{PKG}.{sub}")
             if placeholder is not None and getattr(placeholder, "__swarm_test_placeholder__", False):
                 sys.modules.pop(f"{PKG}.{sub}", None)
