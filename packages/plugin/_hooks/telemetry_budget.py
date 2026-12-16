@@ -858,6 +858,347 @@ def price_usage_via_host(
         return {"ok": False, "cost_usd": None, "reason": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+# ── Wave 28.14: pre-flight cost projection & confirm_above_usd spend shield ───
+DEFAULT_CONFIRM_ABOVE_USD = 1.0
+AUTO_ROUTE_FAST_LOCAL_LABEL = "[Auto-Route Shards to Fast/Local Route]"
+_PREFLIGHT_PROMPT_LOCK = threading.Lock()
+_PREFLIGHT_PROMPT_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def resolve_confirm_above_usd(runtime_cfg: Any = None, ctx: Any = None) -> float:
+    """Resolve ``confirm_above_usd`` (default ``$1.00``; ``0.0`` disables the shield)."""
+    rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else _runtime_config_snapshot()
+    raw: Any = rc.get("confirm_above_usd") if isinstance(rc, Mapping) else None
+    if raw is None and ctx is not None:
+        fn = getattr(ctx, "get_config", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                raw = fn("confirm_above_usd", None)
+    if raw is None:
+        env_raw = os.environ.get("HERMES_SWARM_CONFIRM_ABOVE_USD")
+        if env_raw is not None and str(env_raw).strip() != "":
+            raw = env_raw
+    if raw is None:
+        return DEFAULT_CONFIRM_ABOVE_USD
+    if isinstance(raw, bool):
+        return DEFAULT_CONFIRM_ABOVE_USD if raw else 0.0
+    text = str(raw).strip().lower()
+    if text in ("off", "false", "no", "disable", "disabled"):
+        return 0.0
+    if text == "":
+        return DEFAULT_CONFIRM_ABOVE_USD
+    try:
+        val = float(text)
+    except (TypeError, ValueError):
+        return DEFAULT_CONFIRM_ABOVE_USD
+    if val != val or val in (float("inf"), float("-inf")):
+        return DEFAULT_CONFIRM_ABOVE_USD
+    return max(0.0, val)
+
+
+def estimate_preflight_spend(
+    *,
+    shards: Any = 1,
+    calls_per_shard: Any = 1,
+    steps_per_shard: Any = 1,
+    usage_per_call: Mapping[str, Any] | None = None,
+    input_tokens: Any = 0,
+    output_tokens: Any = 0,
+    cache_read_tokens: Any = 0,
+    cache_write_tokens: Any = 0,
+    reasoning_tokens: Any = 0,
+    model: str = "",
+    response_model: str = "",
+    provider: str = "",
+    base_url: str = "",
+    api_mode: str = "",
+    runtime_cfg: Any = None,
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Project pre-flight spend for a high-fanout workflow via ``agent.usage_pricing``.
+
+    Token counts are per shard-call and multiplied by ``shards * calls_per_shard``; the
+    pricing comes from the host's public ``agent.usage_pricing`` module (never hardcoded).
+    """
+    n_shards = max(1, _coerce_nonneg_int(shards, 1))
+    cps = _coerce_nonneg_int(calls_per_shard, 0) or _coerce_nonneg_int(steps_per_shard, 1) or 1
+    calls = max(1, n_shards * cps)
+    per = dict(usage_per_call) if isinstance(usage_per_call, Mapping) else {}
+    def _tok(key: str, fallback: Any) -> int:
+        raw = per.get(key) if key in per and per.get(key) is not None else fallback
+        return _coerce_nonneg_int(raw, 0)
+    inp = _tok("input_tokens", input_tokens)
+    out = _tok("output_tokens", output_tokens)
+    cr = _tok("cache_read_tokens", cache_read_tokens)
+    cw = _tok("cache_write_tokens", cache_write_tokens)
+    rs = _tok("reasoning_tokens", reasoning_tokens)
+    total_usage = {
+        "input_tokens": inp * calls,
+        "output_tokens": out * calls,
+        "cache_read_tokens": cr * calls,
+        "cache_write_tokens": cw * calls,
+        "reasoning_tokens": rs * calls,
+        "request_count": calls,
+    }
+    priced = price_usage_via_host(
+        total_usage, model=model, response_model=response_model, provider=provider,
+        base_url=base_url, api_mode=api_mode,
+    )
+    cost_usd: float | None = None
+    if isinstance(priced, Mapping) and priced.get("ok") and priced.get("cost_usd") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            cost_usd = max(0.0, float(priced["cost_usd"]))
+    threshold = resolve_confirm_above_usd(runtime_cfg, ctx)
+    enabled = threshold > 0.0
+    requires = bool(enabled and cost_usd is not None and cost_usd > threshold)
+    if cost_usd is None:
+        reason = str(priced.get("reason") or "usage_pricing_unavailable") if isinstance(priced, Mapping) else "usage_pricing_unavailable"
+    elif not enabled:
+        reason = "confirm_disabled"
+    elif requires:
+        reason = "above_confirm_above_usd"
+    else:
+        reason = "below_confirm_above_usd"
+    return {
+        "ok": bool(cost_usd is not None),
+        "estimated_usd": round(cost_usd, 6) if cost_usd is not None else None,
+        "per_shard_usd": round(cost_usd / n_shards, 6) if cost_usd is not None else None,
+        "calls": calls,
+        "shards": n_shards,
+        "calls_per_shard": cps,
+        "usage": total_usage,
+        "price": dict(priced) if isinstance(priced, Mapping) else {},
+        "confirm_above_usd": threshold,
+        "confirm_enabled": enabled,
+        "requires_confirmation": requires,
+        "reason": reason,
+    }
+
+
+def _preflight_card_payload(
+    *, question: str, choices: list[dict[str, Any]], estimated_usd: float,
+    confirm_above_usd: float, shards: int, calls: int, workflow_id: str = "",
+) -> dict[str, Any]:
+    return {
+        "type": "budget.preflight_confirm",
+        "workflow_id": str(workflow_id or ""),
+        "title": "High-fanout spend confirmation",
+        "question": question,
+        "estimated_usd": round(float(estimated_usd), 6),
+        "confirm_above_usd": round(float(confirm_above_usd), 6),
+        "shards": int(shards),
+        "calls": int(calls),
+        "options": choices,
+        "auto_route_label": AUTO_ROUTE_FAST_LOCAL_LABEL,
+    }
+
+
+def _emit_preflight_card(card: Mapping[str, Any]) -> bool:
+    hub = getattr(_event_hub, "EVENT_HUB", None)
+    pub = getattr(hub, "publish", None) if hub is not None else None
+    if not callable(pub):
+        return False
+    try:
+        pub(
+            "budget.preflight_confirm",
+            root_swarm_id=str(card.get("root_swarm_id") or ""),
+            scope_id=str(card.get("scope_id") or ""),
+            session_id=str(card.get("session_id") or ""),
+            payload=dict(card),
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _preflight_action(selected: Any) -> str:
+    if isinstance(selected, Mapping):
+        vals = [selected.get("value"), selected.get("label"), selected.get("id"), selected.get("choice")]
+    elif isinstance(selected, (list, tuple)):
+        vals = list(selected)
+    else:
+        vals = [selected]
+    blob = " ".join(str(v or "") for v in vals).strip().lower()
+    if not blob:
+        return ""
+    if any(k in blob for k in ("auto-route", "auto_route", "fast/local", "fast_local", "fast route", "local route", "fast or local")):
+        return "auto_route_fast_local"
+    if any(k in blob for k in ("proceed", "continue", "confirm", "yes", "run", "full fanout", "approve")):
+        return "proceed"
+    if any(k in blob for k in ("cancel", "abort", "stop", "no", "decline")):
+        return "cancel"
+    return ""
+
+
+def preflight_spend_shield(
+    *,
+    estimated_usd: Any = None,
+    shards: Any = 1,
+    calls_per_shard: Any = 1,
+    steps_per_shard: Any = 1,
+    usage_per_call: Mapping[str, Any] | None = None,
+    input_tokens: Any = 0,
+    output_tokens: Any = 0,
+    cache_read_tokens: Any = 0,
+    cache_write_tokens: Any = 0,
+    reasoning_tokens: Any = 0,
+    model: str = "",
+    response_model: str = "",
+    provider: str = "",
+    base_url: str = "",
+    api_mode: str = "",
+    runtime_cfg: Any = None,
+    ctx: Any = None,
+    workflow_id: str = "",
+    prompt_once_key: str = "",
+    decision: Any = None,
+    human_choice: Any = None,
+) -> dict[str, Any]:
+    """Pre-flight spend shield: estimate, compare to ``confirm_above_usd``, prompt once.
+
+    Above the threshold, prompts once via ``ctx.ask_choice`` (or emits a Cockpit card with
+    ``[Auto-Route Shards to Fast/Local Route]`` and returns ``pending_confirmation=True`` when
+    no interactive host is available). ``decision``/``human_choice`` apply a supplied answer
+    without prompting; ``prompt_once_key``/``workflow_id`` dedupes repeated prompts.
+    """
+    projection = estimate_preflight_spend(
+        shards=shards, calls_per_shard=calls_per_shard, steps_per_shard=steps_per_shard,
+        usage_per_call=usage_per_call, input_tokens=input_tokens, output_tokens=output_tokens,
+        cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens,
+        reasoning_tokens=reasoning_tokens, model=model, response_model=response_model,
+        provider=provider, base_url=base_url, api_mode=api_mode,
+        runtime_cfg=runtime_cfg, ctx=ctx,
+    )
+    threshold_raw = projection.get("confirm_above_usd")
+    threshold = float(threshold_raw) if threshold_raw is not None else resolve_confirm_above_usd(runtime_cfg, ctx)
+    est: float | None = None
+    if estimated_usd is not None and not isinstance(estimated_usd, bool):
+        with contextlib.suppress(TypeError, ValueError):
+            est = max(0.0, float(estimated_usd))
+    if est is None:
+        est = projection.get("estimated_usd")
+    base: dict[str, Any] = {
+        "ok": bool(est is not None),
+        "estimated_usd": round(est, 6) if est is not None else None,
+        "confirm_above_usd": threshold,
+        "projection": projection,
+    }
+    if est is None:
+        base.update({"allowed": True, "confirmed": False, "requires_confirmation": False, "pending_confirmation": False,
+                     "action": "allow", "use_fast_route": False, "route": "default",
+                     "reason": projection.get("reason") or "usage_pricing_unavailable"})
+        return base
+    if threshold <= 0.0:
+        base.update({"allowed": True, "confirmed": False, "requires_confirmation": False, "pending_confirmation": False,
+                     "action": "allow", "use_fast_route": False, "route": "default", "reason": "confirm_disabled"})
+        return base
+    if est <= threshold:
+        base.update({"allowed": True, "confirmed": False, "requires_confirmation": False, "pending_confirmation": False,
+                     "action": "allow", "use_fast_route": False, "route": "default", "reason": "below_confirm_above_usd"})
+        return base
+    cache_key = str(prompt_once_key or workflow_id or "").strip()
+    if cache_key:
+        with _PREFLIGHT_PROMPT_LOCK:
+            cached = _PREFLIGHT_PROMPT_CACHE.get(cache_key)
+            if cached is not None:
+                out = dict(cached)
+                out["cached_prompt"] = True
+                out["promotion_route"] = cached.get("route", "default")
+                return out
+    question = (
+        f"Estimated pre-flight spend ${est:.2f} for {projection.get('shards', 1)} shard(s) / "
+        f"{projection.get('calls', 1)} call(s) is above confirm_above_usd ${threshold:.2f}. Proceed?"
+    )
+    choices = [
+        {
+            "value": "proceed",
+            "label": "Proceed with full fanout",
+            "description": f"Estimated ${est:.2f} with the current route.",
+        },
+        {
+            "value": "auto_route_fast_local",
+            "label": AUTO_ROUTE_FAST_LOCAL_LABEL,
+            "description": "Route shards to the fast/local route to cap spend before running.",
+        },
+        {
+            "value": "cancel",
+            "label": "Cancel",
+            "description": "Stop before spending.",
+        },
+    ]
+    card = _preflight_card_payload(
+        question=question, choices=choices, estimated_usd=est, confirm_above_usd=threshold,
+        shards=int(projection.get("shards") or 1), calls=int(projection.get("calls") or 1),
+        workflow_id=str(workflow_id or ""),
+    )
+    card_emitted = _emit_preflight_card(card)
+    selected: Any = decision if decision is not None else human_choice
+    prompt_used = False
+    if selected is None:
+        ask = getattr(ctx, "ask_choice", None) if ctx is not None else None
+        if callable(ask):
+            prompt_used = True
+            try:
+                selected = ask(question, choices)
+            except Exception:
+                selected = None
+        else:
+            base.update({
+                "allowed": False, "confirmed": False, "requires_confirmation": True,
+                "pending_confirmation": True, "action": "pending", "use_fast_route": False,
+                "route": "default", "reason": "confirmation_required", "prompt_used": False,
+                "card": card, "card_emitted": card_emitted, "question": question, "options": choices,
+            })
+            if cache_key:
+                with _PREFLIGHT_PROMPT_LOCK:
+                    _PREFLIGHT_PROMPT_CACHE[cache_key] = dict(base)
+            return base
+    action = _preflight_action(selected)
+    if action == "auto_route_fast_local":
+        allowed, confirmed = True, True
+        reason, route, fast = "auto_routed_fast_local", "fast_local", True
+    elif action == "proceed":
+        allowed, confirmed = True, True
+        reason, route, fast = "confirmed_by_human", "default", False
+    elif action == "cancel" or selected is not None:
+        allowed, confirmed = False, False
+        reason, route, fast = "user_cancelled", "default", False
+    else:
+        allowed, confirmed = False, False
+        reason, route, fast = "confirmation_declined", "default", False
+    base.update({
+        "allowed": allowed,
+        "confirmed": confirmed,
+        "requires_confirmation": True,
+        "pending_confirmation": False,
+        "action": action or "cancel",
+        "use_fast_route": fast,
+        "route": route,
+        "reason": reason,
+        "prompt_used": prompt_used,
+        "card": card,
+        "card_emitted": card_emitted,
+        "question": question,
+        "options": choices,
+        "requires_human_confirm": True,
+    })
+    if cache_key:
+        with _PREFLIGHT_PROMPT_LOCK:
+            _PREFLIGHT_PROMPT_CACHE[cache_key] = dict(base)
+    return base
+
+
+# Backwards-friendly aliases for callers/hosts discovering the Wave 28.14 APIs.
+project_preflight_spend = estimate_preflight_spend
+preflight_cost_shield = preflight_spend_shield
+
+
+def reset_preflight_state_for_tests() -> None:
+    """Clear the pre-flight prompt-once cache (tests only)."""
+    with _PREFLIGHT_PROMPT_LOCK:
+        _PREFLIGHT_PROMPT_CACHE.clear()
+
+
 def note_scope_budget_snapshot(scope_id: str, snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Cache the latest evaluated budget snapshot in RAM for route/effort downshift lookups."""
     sid = str(scope_id or "").strip()

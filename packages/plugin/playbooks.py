@@ -61,6 +61,24 @@ def default_playbooks_db_path() -> Path:
     return base / "plugin-data" / "swarm-bus" / "playbooks.db"
 
 
+_TRUST_ORIGINS = ("human_direct", "verified_local_tool", "untrusted_external")
+_TRUST_ALIASES = {
+    "human_direct": "human_direct", "human": "human_direct", "user": "human_direct", "direct": "human_direct",
+    "verified_local_tool": "verified_local_tool", "verified_local": "verified_local_tool", "verified": "verified_local_tool",
+    "local_tool": "verified_local_tool", "local": "verified_local_tool", "tool": "verified_local_tool",
+    "untrusted_external": "untrusted_external", "untrusted": "untrusted_external", "external": "untrusted_external",
+    "web": "untrusted_external", "pdf": "untrusted_external", "mcp": "untrusted_external", "scraped": "untrusted_external",
+}
+
+
+def normalize_rule_trust_origin(raw: Any = "", *, default: str = "verified_local_tool") -> str:
+    """Normalize a playbook rule's ASI06 trust tier (unknown values fail closed)."""
+    if raw is None or not str(raw).strip():
+        return default if default in _TRUST_ORIGINS else "verified_local_tool"
+    key = str(raw).strip().lower().replace(" ", "_").replace("-", "_")
+    return _TRUST_ALIASES.get(key, "untrusted_external")
+
+
 def ensure_playbooks_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         """CREATE TABLE IF NOT EXISTS playbook_rules (
@@ -74,11 +92,22 @@ def ensure_playbooks_schema(conn: sqlite3.Connection) -> None:
             success_runs INTEGER NOT NULL DEFAULT 0,
             uses INTEGER NOT NULL DEFAULT 0,
             regressions INTEGER NOT NULL DEFAULT 0,
+            trust_origin TEXT NOT NULL DEFAULT 'verified_local_tool',
+            human_diff_signoff INTEGER NOT NULL DEFAULT 0,
             created_ts REAL NOT NULL,
             updated_ts REAL NOT NULL
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pb_status_domain ON playbook_rules(status, domain)")
+    # Additive migration for pre-28.14 playbooks.db files.
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(playbook_rules)").fetchall()}
+        if cols and "trust_origin" not in cols:
+            conn.execute("ALTER TABLE playbook_rules ADD COLUMN trust_origin TEXT NOT NULL DEFAULT 'verified_local_tool'")
+        if cols and "human_diff_signoff" not in cols:
+            conn.execute("ALTER TABLE playbook_rules ADD COLUMN human_diff_signoff INTEGER NOT NULL DEFAULT 0")
+    except sqlite3.Error:
+        pass
 
 
 def _connect_pb(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
@@ -128,6 +157,8 @@ def _format_rule(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     except Exception:
         tags = []
     d["stack_tags"] = [str(t).strip().lower() for t in tags if str(t or "").strip()]
+    d["trust_origin"] = normalize_rule_trust_origin(d.get("trust_origin"))
+    d["human_diff_signoff"] = bool(int(d.get("human_diff_signoff") or 0))
     changed_g, unwrapped_g = _unwrap_legacy_tuple_guidance(str(d.get("guidance") or ""))
     if changed_g:
         d["guidance"] = unwrapped_g
@@ -142,8 +173,10 @@ def record_candidate_rule(
     *,
     stack_tags: list[str] | tuple[str, ...] | None = None,
     confidence: float = 0.5,
+    trust_origin: Any = "",
 ) -> dict[str, Any]:
     """Sanitize and record a quarantined candidate reflexion rule in playbooks.db."""
+    origin = normalize_rule_trust_origin(trust_origin)
     ok_g, clean_g = sanitize_playbook_guidance(guidance)
     if not ok_g:
         return {"ok": False, "reason": clean_g}
@@ -163,9 +196,12 @@ def record_candidate_rule(
         ).fetchone()
         if existing is not None:
             new_sr = int(existing["success_runs"] or 0) + 1
+            # Never let an untrusted duplicate silently upgrade a trusted rule's provenance.
+            existing_origin = str(existing["trust_origin"] or "") if "trust_origin" in existing.keys() else ""
+            merged_origin = origin if existing_origin == "" else existing_origin
             conn.execute(
-                "UPDATE playbook_rules SET success_runs=?, confidence=?, updated_ts=? WHERE rule_id=?",
-                (new_sr, max(float(existing["confidence"] or 0.5), conf), now, int(existing["rule_id"])),
+                "UPDATE playbook_rules SET success_runs=?, confidence=?, trust_origin=?, updated_ts=? WHERE rule_id=?",
+                (new_sr, max(float(existing["confidence"] or 0.5), conf), merged_origin, now, int(existing["rule_id"])),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM playbook_rules WHERE rule_id=?", (int(existing["rule_id"]),)).fetchone()
@@ -175,9 +211,9 @@ def record_candidate_rule(
             out["deduplicated"] = True
             return out
         rid = int(conn.execute(
-            "INSERT INTO playbook_rules(domain, stack_tags_json, trigger_pattern, guidance, status, confidence, success_runs, uses, regressions, created_ts, updated_ts)"
-            " VALUES(?, ?, ?, ?, 'quarantined', ?, 1, 0, 0, ?, ?)",
-            (dom, json.dumps(tags, ensure_ascii=False), clean_t, clean_g, conf, now, now),
+            "INSERT INTO playbook_rules(domain, stack_tags_json, trigger_pattern, guidance, status, confidence, success_runs, uses, regressions, trust_origin, human_diff_signoff, created_ts, updated_ts)"
+            " VALUES(?, ?, ?, ?, 'quarantined', ?, 1, 0, 0, ?, 0, ?, ?)",
+            (dom, json.dumps(tags, ensure_ascii=False), clean_t, clean_g, conf, origin, now, now),
         ).lastrowid or 0)
         conn.commit()
         row = conn.execute("SELECT * FROM playbook_rules WHERE rule_id=?", (rid,)).fetchone()
@@ -195,17 +231,29 @@ def promote_eligible_rules(
     *,
     rule_id: int | None = None,
     approve: bool = False,
+    human_diff_signoff: bool = False,
 ) -> int:
-    """Promote quarantined rules to active when success_runs >= 2 or approve=True."""
+    """Promote quarantined rules to active when success_runs >= 2 or approve=True.
+
+    ASI06 hard-block: ``untrusted_external`` rules stay quarantined even on ``approve=True``
+    until explicit ``human_diff_signoff=True`` is recorded.
+    """
     now = time.time()
     conn = _connect_pb(db_path)
     try:
+        trust_cond = "" if human_diff_signoff else " AND COALESCE(trust_origin, 'verified_local_tool') != 'untrusted_external'"
         if rule_id is not None:
-            cond = "rule_id=? AND status='quarantined'" + ("" if approve else " AND success_runs>=2")
-            cur = conn.execute(f"UPDATE playbook_rules SET status='active', updated_ts=? WHERE {cond}", (now, int(rule_id)))
+            cond = "rule_id=? AND status='quarantined'" + ("" if (approve or human_diff_signoff) else " AND success_runs>=2") + trust_cond
+            cur = conn.execute(
+                f"UPDATE playbook_rules SET status='active', human_diff_signoff=CASE WHEN ? THEN 1 ELSE human_diff_signoff END, updated_ts=? WHERE {cond}",
+                (1 if human_diff_signoff else 0, now, int(rule_id)),
+            )
         else:
-            cond = "status='quarantined'" + ("" if approve else " AND success_runs>=2")
-            cur = conn.execute(f"UPDATE playbook_rules SET status='active', updated_ts=? WHERE {cond}", (now,))
+            cond = "status='quarantined'" + ("" if (approve or human_diff_signoff) else " AND success_runs>=2") + trust_cond
+            cur = conn.execute(
+                f"UPDATE playbook_rules SET status='active', human_diff_signoff=CASE WHEN ? THEN 1 ELSE human_diff_signoff END, updated_ts=? WHERE {cond}",
+                (1 if human_diff_signoff else 0, now),
+            )
         conn.commit()
         return int(cur.rowcount or 0)
     finally:
@@ -241,6 +289,13 @@ def select_active_rules(
             rows = conn.execute(
                 "SELECT * FROM playbook_rules WHERE status='active' ORDER BY confidence DESC, success_runs DESC, rule_id DESC LIMIT 40"
             ).fetchall()
+        rows = [
+            r for r in rows
+            if not (
+                normalize_rule_trust_origin(r["trust_origin"]) == "untrusted_external"
+                and not int(r["human_diff_signoff"] or 0)
+            )
+        ]
         healed = False
         now = time.time()
         for r in rows:
