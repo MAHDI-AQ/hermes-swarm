@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import inspect
 import json
@@ -11,6 +12,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from . import attachments as _attachments
@@ -239,14 +241,24 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             "steer_pod",
             "resume_scope",
             "undo_scope",
+            "undo_external",
             "export_capsule",
             "land_workstream",
+            "request_changes",
+            "inline_comment",
+            "inline_comments",
+            "inline_edit",
+            "outbox_list",
+            "outbox_batch_approve",
+            "outbox_batch_reject",
+            "outbox_stage",
         ):
             return _auth._error_payload(
                 "invalid_request",
                 "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog,"
-                " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, undo_scope, export_capsule,"
-                " land_workstream",
+                " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, undo_scope, undo_external,"
+                " export_capsule, land_workstream, request_changes, inline_edit, outbox_list,"
+                " outbox_batch_approve, outbox_batch_reject, outbox_stage",
                 response=response,
             )
 
@@ -284,6 +296,65 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             if isinstance(res, dict):
                 return {**res, "swarm": root_id, "room": root_id, "scope_id": target_scope, "workstream": slug, "viewer": eff_viewer}
             return {"ok": False, "error": "workstream_land returned no result"}
+
+        # Wave 28.20 — inline diff review comments + Visual Outbox actions (owner-authenticated above).
+        if action in ("request_changes", "inline_comment", "inline_comments"):
+            res = _handle_request_changes(conn, bus_mod, root_id, target_scope, say_actor, eff_viewer, payload)
+            if not res.get("ok"):
+                return _auth._error_payload(
+                    str(res.get("error_code") or "invalid_request"),
+                    str(res.get("error") or "inline comments failed"),
+                    response=response,
+                )
+            _auth._signal_board_event()
+            _auth._audit(
+                {
+                    "action": "request_changes",
+                    "room": root_id,
+                    "scope_id": target_scope,
+                    "comments": int(res.get("comments") or 0),
+                    "msg_id": res.get("msg_id"),
+                    "viewer": eff_viewer,
+                }
+            )
+            return {**res, "swarm": root_id, "room": root_id, "scope_id": target_scope, "viewer": eff_viewer}
+
+        if action in ("outbox_list", "outbox_batch_approve", "outbox_batch_reject", "outbox_stage"):
+            project_root = str(payload.get("project_root") or "").strip() or _room_project_root(conn, target_scope or root_id)
+            if action == "outbox_list":
+                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
+            elif action == "outbox_batch_approve":
+                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
+            elif action == "outbox_batch_reject":
+                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
+            else:
+                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
+            if not res.get("ok"):
+                return _auth._error_payload(
+                    str(res.get("error_code") or "invalid_request"),
+                    str(res.get("error") or f"{action} failed"),
+                    response=response,
+                )
+            _auth._signal_board_event()
+            _auth._audit({"action": action, "room": root_id, "scope_id": target_scope, "viewer": eff_viewer})
+            return {**res, "swarm": root_id, "room": root_id, "scope_id": target_scope, "viewer": eff_viewer, "project_root": project_root}
+
+        if action == "inline_edit":
+            res = _handle_inline_edit_payload(conn, bus_mod, root_id, target_scope, say_actor, eff_viewer, payload, response)
+            if not (isinstance(res, dict) and res.get("ok")):
+                return res if isinstance(res, dict) else _auth._error_payload("internal", "inline edit failed", response=response)
+            _auth._signal_board_event()
+            _auth._audit(
+                {
+                    "action": "inline_edit",
+                    "room": root_id,
+                    "scope_id": res.get("scope_id") or target_scope,
+                    "path": res.get("path") or "",
+                    "artifact_id": res.get("artifact_id") or 0,
+                    "viewer": eff_viewer,
+                }
+            )
+            return {**res, "swarm": root_id, "room": root_id, "viewer": eff_viewer}
 
         # Wave 28.6B: a Room-composer message carries ``direct: true``. Pyramid (the default) keeps
         # the human with Primary; direct room chat only opens when interaction_mode is ``room``.
@@ -358,7 +429,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             return {"ok": True, "action": "steer_pod", "scope_id": target_scope, "pod_label": pod_label, "msg_id": msg_id}
 
         mod = _tools_scope_lifecycle()
-        if action in ("resume_scope", "undo_scope", "export_capsule"):
+        if action in ("resume_scope", "undo_scope", "undo_external", "export_capsule"):
             if mod is None:
                 return _auth._error_payload(
                     "unavailable",
@@ -370,7 +441,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                     res = mod.resume_paused_scope(
                         conn, target_scope, actor_session=say_actor, reason=body or "resumed from cockpit"
                     )
-                elif action == "undo_scope":
+                elif action in ("undo_scope", "undo_external"):
                     raw_keep = payload.get("keep") if payload.get("keep") is not None else payload.get("keep_paths")
                     keep = (
                         [p.strip() for p in str(raw_keep).replace(",", " ").split() if p.strip()]
@@ -384,6 +455,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                         keep_paths=keep,
                         force=bool(payload.get("force")),
                         dry_run=bool(payload.get("dry_run")),
+                        external=bool(payload.get("external")) or action == "undo_external",
                     )
                 else:
                     res = mod.export_capsule(
@@ -1406,3 +1478,679 @@ async def swarms_pin(request: Request, response: Response = None) -> dict[str, A
         "role": str(gate.get("role") or "unknown"),
         "swarm": updated,
     }
+
+
+# ── Wave 28.20: interactive diff review, inline quick-edits & Outbox actions ──
+
+
+def _room_project_root(conn: Any, scope_id: str) -> str:
+    """Best-effort project root for a room/scope (loop_spec, root scope or work packets)."""
+    candidates = [str(scope_id or "").strip()]
+    with contextlib.suppress(Exception):
+        row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id=?", (candidates[0],)).fetchone()
+        if row is not None and str(row[0] or "").strip() and str(row[0]) not in candidates:
+            candidates.append(str(row[0]))
+    for sid in candidates:
+        if not sid:
+            continue
+        with contextlib.suppress(Exception):
+            row = conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()
+            if row is not None:
+                spec = _auth._parse_json_field(row[0] if not isinstance(row, dict) else row.get("loop_spec_json"), {})
+                if isinstance(spec, dict):
+                    for key in ("project_root", "cwd", "root", "project_dir", "workspace"):
+                        val = str(spec.get(key) or "").strip()
+                        if val:
+                            return val
+        with contextlib.suppress(Exception):
+            for r in conn.execute(
+                "SELECT work_packet_json FROM steps WHERE scope_id=? ORDER BY step_id ASC LIMIT 8", (sid,)
+            ).fetchall():
+                pkt = _auth._parse_json_field(r[0], {})
+                if isinstance(pkt, dict):
+                    for key in ("project_root", "cwd", "workspace"):
+                        val = str(pkt.get(key) or "").strip()
+                        if val:
+                            return val
+    return ""
+
+
+def _normalize_review_comment(raw: Any, idx: int = 0) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    path = str(raw.get("path") or raw.get("file") or raw.get("name") or "").strip()
+    body = str(raw.get("body") or raw.get("text") or raw.get("comment") or raw.get("message") or "").strip()
+    if not body:
+        return None
+    try:
+        line = max(0, int(raw.get("line") or raw.get("line_number") or raw.get("start_line") or 0))
+    except (TypeError, ValueError):
+        line = 0
+    sev = str(raw.get("severity") or raw.get("level") or "nit").strip().lower()
+    if sev in ("critical", "error", "blocking", "blocker"):
+        sev = "blocker"
+    elif sev not in ("blocker", "nit"):
+        sev = "nit"
+    side = str(raw.get("side") or raw.get("anchor_side") or "new").strip().lower()
+    if side not in ("new", "old", "both", "context"):
+        side = "new"
+    return {
+        "id": str(raw.get("id") or f"c{idx + 1}"),
+        "path": path,
+        "line": line,
+        "side": side,
+        "severity": sev,
+        "body": body[:4000],
+    }
+
+
+def _find_coder_session(conn: Any, root_id: str) -> tuple[str, str]:
+    """Return ``(coder_session, scope_id)`` for the live @coder member of a room."""
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT r.child_session, r.scope_id, r.role_name, r.role_profile FROM roster r"
+            " JOIN scopes s ON r.scope_id=s.scope_id"
+            " WHERE s.root_swarm_id=? AND COALESCE(r.state, 'active')!='retired'"
+            " AND (lower(COALESCE(r.role_profile, '')) IN ('coder','builder','implementer','dev')"
+            "      OR lower(COALESCE(r.role_name, '')) LIKE '%coder%')"
+            " ORDER BY r.started_ts DESC LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if row is not None:
+            return str(row[0] or ""), str(row[1] or root_id)
+    return "", root_id
+
+
+def _handle_request_changes(
+    conn: Any,
+    bus_mod: Any,
+    root_id: str,
+    target_scope: str,
+    actor: str,
+    viewer: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Line-anchored review comments routed back to ``@coder`` as ``[Request Changes (N comments)]``."""
+    raw_comments = payload.get("comments")
+    if raw_comments is None:
+        raw_comments = payload.get("annotations")
+    if raw_comments is None:
+        raw_comments = payload.get("line_comments")
+    if isinstance(raw_comments, dict):
+        raw_comments = [raw_comments]
+    if raw_comments is None and (payload.get("body") or payload.get("text")) and (
+        payload.get("line") is not None or payload.get("path") or payload.get("file")
+    ):
+        raw_comments = [dict(payload)]
+    if not isinstance(raw_comments, (list, tuple)):
+        raw_comments = []
+    comments: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_comments):
+        c = _normalize_review_comment(raw, idx)
+        if c is not None:
+            comments.append(c)
+    if not comments:
+        return {
+            "ok": False,
+            "error": "comments[] with path/line/body are required for request_changes",
+            "error_code": "invalid_request",
+        }
+    retry_key = str(payload.get("request_id") or payload.get("retry_key") or payload.get("idempotency_key") or "").strip()
+    kv_key = f"inline_comments:{retry_key}" if retry_key else ""
+    if kv_key and bus_mod is not None:
+        get_fn = getattr(bus_mod, "runtime_kv_get", None)
+        if callable(get_fn):
+            with contextlib.suppress(Exception):
+                prev = get_fn(conn, root_id, kv_key)
+                if isinstance(prev, dict):
+                    return {**prev, "replayed": True}
+    artifact_id = int(payload.get("artifact_id") or payload.get("id") or 0)
+    art_scope = ""
+    art_name = ""
+    if artifact_id:
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT a.id, a.scope_id, a.name FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+                " WHERE a.id=? AND s.root_swarm_id=?",
+                (artifact_id, root_id),
+            ).fetchone()
+            if row is not None:
+                art_scope, art_name = str(row[1] or ""), str(row[2] or "")
+    if not art_scope:
+        first_path = next((c["path"] for c in comments if c["path"]), "")
+        if first_path:
+            with contextlib.suppress(Exception):
+                base = Path(first_path).name
+                row = conn.execute(
+                    "SELECT a.id, a.scope_id, a.name FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+                    " WHERE s.root_swarm_id=? AND (a.name=? OR a.name=? OR a.name LIKE ?)"
+                    " ORDER BY a.id DESC LIMIT 1",
+                    (root_id, first_path, base, f"%{base}"),
+                ).fetchone()
+                if row is not None:
+                    artifact_id, art_scope, art_name = int(row[0]), str(row[1] or ""), str(row[2] or "")
+    annotations: list[dict[str, Any]] = []
+    ann_fn = getattr(bus_mod, "artifact_annotate", None) if bus_mod is not None else None
+    if artifact_id and art_scope and callable(ann_fn):
+        for c in comments:
+            with contextlib.suppress(Exception):
+                res = ann_fn(
+                    conn,
+                    art_scope,
+                    int(artifact_id),
+                    body=c["body"],
+                    severity=c["severity"],
+                    anchor={"path": c["path"], "line": c["line"], "side": c["side"], "file": c["path"]},
+                    author_session=actor,
+                    author_name="root-owner",
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    annotations.append({"id": res.get("id"), "line": c["line"], "path": c["path"]})
+    label = f"[Request Changes ({len(comments)} comments)]"
+    lines = [label]
+    for c in comments:
+        loc = f"{c['path'] or art_name or 'file'}:{c['line']}" if c["line"] else (c["path"] or art_name or "file")
+        lines.append(f"- {loc} ({c['side']}, {c['severity']}): {c['body']}")
+    text = "\n".join(lines)[:16000]
+    to_ref = str(payload.get("to") or payload.get("coder_session") or payload.get("target") or "").strip()
+    coder_session, coder_scope = ("", target_scope or root_id)
+    if not to_ref:
+        coder_session, coder_scope = _find_coder_session(conn, root_id)
+        to_ref = coder_session or "coder"
+    else:
+        coder_scope = target_scope or root_id
+    post_scope = target_scope or root_id
+    msg_id: Any = 0
+    post_fn = getattr(bus_mod, "post_msg", None) if bus_mod is not None else None
+    if callable(post_fn):
+        try:
+            msg_ref = post_fn(
+                conn,
+                post_scope,
+                actor,
+                "primary",
+                "steer",
+                text,
+                to_session=coder_session or to_ref,
+                wake_target=True,
+            )
+            msg_id = msg_ref.get("id") if isinstance(msg_ref, dict) else msg_ref
+        except Exception:
+            with contextlib.suppress(Exception):
+                msg_id = post_fn(conn, post_scope, actor, "primary", "steer", text, to_session="")
+    result = {
+        "ok": True,
+        "action": "request_changes",
+        "label": label,
+        "comments": len(comments),
+        "comment_items": comments,
+        "to": to_ref,
+        "to_session": coder_session,
+        "msg_id": msg_id,
+        "body": text,
+        "artifact_id": artifact_id,
+        "annotations": annotations,
+        "annotation_count": len(annotations),
+        "scope_id": post_scope,
+    }
+    if kv_key and bus_mod is not None:
+        set_fn = getattr(bus_mod, "runtime_kv_set", None)
+        if callable(set_fn):
+            with contextlib.suppress(Exception):
+                set_fn(conn, root_id, kv_key, result)
+    return result
+
+
+def _apply_inline_edits(text: str, edits: list[Mapping[str, Any]]) -> tuple[str, list[dict[str, Any]], dict[str, Any] | None]:
+    cur = str(text or "")
+    applied: list[dict[str, Any]] = []
+    for idx, raw in enumerate(edits):
+        e = raw if isinstance(raw, Mapping) else {}
+        old_present = any(k in e for k in ("old_text", "find", "old"))
+        old_text = e.get("old_text") if "old_text" in e else e.get("find") if "find" in e else e.get("old")
+        new_present = any(k in e for k in ("new_text", "replace", "new", "text"))
+        new_text = e.get("new_text") if "new_text" in e else e.get("replace") if "replace" in e else e.get("new") if "new" in e else e.get("text")
+        try:
+            line_no = int(e.get("line") or e.get("line_number") or e.get("start_line") or 0)
+        except (TypeError, ValueError):
+            line_no = 0
+        if not old_present and not new_present and line_no <= 0:
+            continue
+        new_val = "" if new_text is None else str(new_text)
+        if old_present and old_text is not None and str(old_text) != "":
+            needle = str(old_text)
+            pos = cur.find(needle)
+            if pos < 0:
+                return cur, applied, {
+                    "error_code": "edit_conflict",
+                    "error": f"edit #{idx + 1}: old_text was not found before landing",
+                    "line": line_no,
+                    "path": str(e.get("path") or ""),
+                }
+            if line_no > 0:
+                actual_line = cur.count("\n", 0, pos) + 1
+                if actual_line != line_no:
+                    return cur, applied, {
+                        "error_code": "edit_conflict",
+                        "error": f"edit #{idx + 1}: old_text is at line {actual_line}, not line {line_no}",
+                        "line": line_no,
+                    }
+            replace_all = bool(e.get("replace_all"))
+            cur = cur.replace(needle, new_val) if replace_all else cur.replace(needle, new_val, 1)
+            applied.append({"mode": "replace_text", "line": line_no, "index": idx})
+            continue
+        if line_no > 0:
+            lines = cur.splitlines(keepends=True)
+            if line_no > len(lines):
+                return cur, applied, {
+                    "error_code": "edit_conflict",
+                    "error": f"edit #{idx + 1}: line {line_no} is past end of file ({len(lines)} lines)",
+                    "line": line_no,
+                }
+            old_line = lines[line_no - 1]
+            eol = "\r\n" if old_line.endswith("\r\n") else ("\n" if old_line.endswith("\n") else "")
+            lines[line_no - 1] = new_val + eol
+            cur = "".join(lines)
+            applied.append({"mode": "replace_line", "line": line_no, "index": idx})
+            continue
+        if new_present and e.get("append"):
+            cur = cur + new_val
+            applied.append({"mode": "append", "index": idx})
+            continue
+        return cur, applied, {
+            "error_code": "invalid_request",
+            "error": f"edit #{idx + 1}: provide old_text or a 1-based line",
+        }
+    return cur, applied, None
+
+
+def _resolve_edit_target(
+    conn: Any,
+    bus_mod: Any,
+    root_id: str,
+    artifact_id: int,
+    path: str,
+) -> tuple[dict[str, Any] | None, str]:
+    art: dict[str, Any] | None = None
+    if artifact_id > 0:
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT a.* FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+                " WHERE a.id=? AND s.root_swarm_id=? LIMIT 1",
+                (artifact_id, root_id),
+            ).fetchone()
+            if row is not None:
+                art = dict(row)
+    if art is not None:
+        # Follow inline-edit versions forward so a retry/conflict checks the landed content.
+        with contextlib.suppress(Exception):
+            latest = conn.execute(
+                "SELECT a.* FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+                " WHERE s.root_swarm_id=? AND a.scope_id=? AND a.name=? AND a.step_id=? AND a.attempt=?"
+                " ORDER BY COALESCE(a.version, 1) DESC, a.id DESC LIMIT 1",
+                (root_id, str(art.get("scope_id") or ""), str(art.get("name") or ""), int(art.get("step_id") or 0), int(art.get("attempt") or 1)),
+            ).fetchone()
+            if latest is not None and int(latest["id"]) >= int(art.get("id") or 0):
+                art = dict(latest)
+    if art is None and path:
+        with contextlib.suppress(Exception):
+            base = Path(path).name
+            row = conn.execute(
+                "SELECT a.* FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
+                " WHERE s.root_swarm_id=? AND (a.name=? OR a.name=? OR a.name LIKE ?)"
+                " ORDER BY COALESCE(a.version, 1) DESC, a.id DESC LIMIT 1",
+                (root_id, path, base, f"%{base}"),
+            ).fetchone()
+            if row is not None:
+                art = dict(row)
+    return art, (str(art.get("scope_id") or "") if art else "")
+
+
+def _handle_inline_edit_payload(
+    conn: Any,
+    bus_mod: Any,
+    root_id: str,
+    target_scope: str,
+    actor: str,
+    viewer: str,
+    payload: Mapping[str, Any],
+    response: Any = None,
+) -> dict[str, Any]:
+    """Apply a root-owner inline quick-edit to an artifact and/or its project file before landing."""
+    raw_art_id = payload.get("artifact_id") if payload.get("artifact_id") is not None else payload.get("id")
+    try:
+        artifact_id = max(0, int(raw_art_id or 0))
+    except (TypeError, ValueError):
+        artifact_id = 0
+    path = str(payload.get("path") or payload.get("file") or payload.get("name") or "").strip()
+    if not artifact_id and not path:
+        return _auth._error_payload("invalid_request", "artifact_id or path is required", response=response)
+    art, art_scope = _resolve_edit_target(conn, bus_mod, root_id, artifact_id, path)
+    if art is not None and not artifact_id:
+        artifact_id = int(art.get("id") or 0)
+    scope_for_root = str(payload.get("scope_id") or art_scope or target_scope or root_id)
+    project_root = str(payload.get("project_root") or "").strip() or _room_project_root(conn, art_scope or scope_for_root or root_id)
+    if not path and art is not None:
+        path = str(art.get("name") or "").strip()
+    disk_target: Path | None = None
+    root_path: Path | None = None
+    if project_root and path:
+        try:
+            root_path = Path(project_root).expanduser().resolve()
+            cand = (root_path / path).resolve() if not Path(path).is_absolute() else Path(path).resolve()
+            if root_path == cand or root_path in cand.parents:
+                disk_target = cand
+        except Exception:
+            disk_target = None
+    old_content = ""
+    source = ""
+    if art is not None and str(art.get("body") or "").strip():
+        old_content = str(art.get("body") or "")
+        source = "artifact"
+    if not old_content and disk_target is not None and disk_target.is_file():
+        try:
+            old_content = disk_target.read_text(encoding="utf-8", errors="replace")
+            source = source or "file"
+        except Exception:
+            old_content = ""
+    if art is None and not old_content and not (disk_target is not None and (disk_target.is_file() or bool(payload.get("create")))):
+        return _auth._error_payload(
+            "not_found",
+            f"no artifact or editable file found for {path or artifact_id!r} in this room",
+            response=response,
+        )
+    edits_raw = payload.get("edits")
+    if edits_raw is None and isinstance(payload.get("edit"), Mapping):
+        edits_raw = [dict(payload["edit"])]
+    if edits_raw is None and any(k in payload for k in ("old_text", "new_text", "line", "start_line", "find", "replace")):
+        edits_raw = [dict(payload)]
+    if isinstance(edits_raw, Mapping):
+        edits_raw = [dict(edits_raw)]
+    if isinstance(payload.get("content"), str):
+        new_content = str(payload["content"])
+        applied: list[dict[str, Any]] = [{"mode": "replace_content"}]
+        err: dict[str, Any] | None = None
+    else:
+        edits_list = [dict(e) for e in (edits_raw or []) if isinstance(e, Mapping)]
+        if payload.get("path") or payload.get("file"):
+            for e in edits_list:
+                if not e.get("path"):
+                    e["path"] = path
+        new_content, applied, err = _apply_inline_edits(old_content, edits_list)
+    if err is not None:
+        status = 409 if err.get("error_code") == "edit_conflict" else None
+        return _auth._error_payload(
+            str(err.get("error_code") or "edit_conflict"),
+            str(err.get("error") or "inline edit failed"),
+            response=response,
+            status=status,
+            path=path,
+            line=err.get("line", 0),
+        )
+    if not applied:
+        return _auth._error_payload(
+            "invalid_request",
+            "no edits provided: pass old_text/new_text, a line replacement, or content",
+            response=response,
+        )
+    new_sha = hashlib.sha256(new_content.encode("utf-8", errors="replace")).hexdigest()
+    new_bytes = len(new_content.encode("utf-8", errors="replace"))
+    file_written = False
+    if disk_target is not None:
+        if not disk_target.is_file() and not (payload.get("create") or payload.get("allow_create")):
+            return _auth._error_payload("not_found", f"file {path!r} does not exist", response=response)
+        if not disk_target.parent.exists():
+            if payload.get("create") or payload.get("allow_create"):
+                disk_target.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                return _auth._error_payload("not_found", f"parent folder for {path!r} does not exist", response=response)
+        try:
+            tmp = disk_target.with_suffix(disk_target.suffix + ".hsw-inline.tmp")
+            tmp.write_text(new_content, encoding="utf-8")
+            tmp.replace(disk_target)
+            file_written = True
+        except Exception as exc:
+            return _auth._error_payload("internal", f"inline edit write failed: {_auth._redact_error_text(exc)}", response=response)
+    new_art_id = 0
+    art_updated = False
+    add_fn = getattr(bus_mod, "artifact_add", None) if bus_mod is not None else None
+    if callable(add_fn) and art is not None:
+        meta_old = _auth._parse_json_field(art.get("meta_json"), {})
+        if not isinstance(meta_old, dict):
+            meta_old = {}
+        meta = {
+            **meta_old,
+            "inline_edit": True,
+            "inline_edited_from": int(art.get("id") or 0),
+            "inline_edited_by": str(viewer or actor),
+            "inline_edit_path": path,
+            "inline_edit_edits": applied,
+        }
+        try:
+            added = add_fn(
+                conn,
+                str(art.get("scope_id") or scope_for_root),
+                str(actor or "primary"),
+                str(art.get("name") or path or "inline-edit.diff"),
+                type_value=str(art.get("type") or "file"),
+                body=new_content,
+                meta=meta,
+                step_id=int(art.get("step_id") or 0),
+                attempt=max(1, int(art.get("attempt") or 1)),
+                mime_type=str(art.get("mime_type") or ""),
+                byte_size=new_bytes,
+                sha256=new_sha,
+            )
+            if isinstance(added, dict):
+                new_art_id = int(added.get("id") or 0)
+                art_updated = True
+        except Exception:
+            art_updated = False
+    elif callable(add_fn) and path and new_content:
+        with contextlib.suppress(Exception):
+            added = add_fn(
+                conn,
+                scope_for_root,
+                str(actor or "primary"),
+                path,
+                type_value="file",
+                body=new_content,
+                meta={"inline_edit": True, "inline_edit_path": path, "inline_edit_edits": applied, "inline_edited_by": str(viewer or actor)},
+                byte_size=new_bytes,
+                sha256=new_sha,
+            )
+            if isinstance(added, dict):
+                new_art_id = int(added.get("id") or 0)
+                art_updated = True
+    if not file_written and not art_updated:
+        return _auth._error_payload("unavailable", "inline edit could not be persisted", response=response)
+    return {
+        "ok": True,
+        "action": "artifact_inline_edit",
+        "artifact_id": new_art_id or artifact_id,
+        "previous_artifact_id": int(art.get("id") or 0) if art is not None else 0,
+        "path": path,
+        "line": int(applied[-1].get("line") or 0) if applied else 0,
+        "applied": len(applied),
+        "applied_edits": applied,
+        "landed": bool(file_written or art_updated),
+        "file_written": bool(file_written),
+        "artifact_updated": bool(art_updated),
+        "bytes": new_bytes,
+        "sha256": new_sha,
+        "scope_id": art_scope or scope_for_root,
+    }
+
+
+def _handle_outbox_action(
+    conn: Any,
+    bus_mod: Any,
+    root_id: str,
+    target_scope: str,
+    actor: str,
+    action: str,
+    payload: Mapping[str, Any],
+    project_root: str,
+) -> dict[str, Any]:
+    if action == "outbox_list":
+        fn = getattr(bus_mod, "outbox_cards", None) or getattr(bus_mod, "outbox_list", None)
+        if not callable(fn):
+            return {"ok": False, "error": "outbox is unavailable in this bus module", "error_code": "unavailable"}
+        cards = fn(conn, target_scope or root_id, project_root=project_root, include_resolved=bool(payload.get("include_resolved")))
+        return {"ok": True, "action": action, "cards": cards, "count": len(cards), "outbox_dir": ".swarm/outbox/"}
+    if action == "outbox_batch_approve":
+        fn = getattr(bus_mod, "outbox_batch_approve", None)
+        if not callable(fn):
+            return {"ok": False, "error": "outbox approval is unavailable in this bus module", "error_code": "unavailable"}
+        raw_ids = payload.get("card_ids")
+        if raw_ids is None:
+            raw_ids = payload.get("ids")
+        if raw_ids is None:
+            raw_ids = payload.get("cards")
+        if raw_ids is None and payload.get("all"):
+            raw_ids = ["all"]
+        overrides = payload.get("overrides")
+        if overrides is None:
+            overrides = payload.get("edits")
+        if overrides is None and isinstance(payload.get("cards"), dict):
+            overrides = payload["cards"]
+        execute = payload.get("execute")
+        if execute is None:
+            execute = payload.get("approve_and_execute", True)
+        reason = str(payload.get("reason") or payload.get("body") or "Approved & executed from Visual Outbox")
+        res = fn(
+            conn,
+            target_scope or root_id,
+            raw_ids,
+            project_root=project_root,
+            actor_session=actor,
+            reason=reason,
+            execute=bool(execute),
+            overrides=overrides,
+        )
+        return {**(res if isinstance(res, dict) else {"ok": False, "error": "outbox approval failed"}), "action": action}
+    if action == "outbox_batch_reject":
+        fn = getattr(bus_mod, "outbox_batch_reject", None)
+        if not callable(fn):
+            return {"ok": False, "error": "outbox rejection is unavailable in this bus module", "error_code": "unavailable"}
+        raw_ids = payload.get("card_ids")
+        if raw_ids is None:
+            raw_ids = payload.get("ids")
+        if raw_ids is None and payload.get("all"):
+            raw_ids = ["all"]
+        res = fn(
+            conn,
+            target_scope or root_id,
+            raw_ids,
+            project_root=project_root,
+            actor_session=actor,
+            reason=str(payload.get("reason") or payload.get("body") or "Rejected from Visual Outbox"),
+        )
+        return {**(res if isinstance(res, dict) else {"ok": False, "error": "outbox rejection failed"}), "action": action}
+    if action == "outbox_stage":
+        fn = getattr(bus_mod, "outbox_stage", None)
+        if not callable(fn):
+            return {"ok": False, "error": "outbox staging is unavailable in this bus module", "error_code": "unavailable"}
+        args = payload.get("args")
+        if args is None:
+            args = payload.get("mutation") or {}
+        res = fn(
+            conn,
+            target_scope or root_id,
+            project_root=project_root,
+            kind=str(payload.get("kind") or "api"),
+            tool_name=str(payload.get("tool_name") or payload.get("tool") or ""),
+            args=args,
+            command=str(payload.get("command") or ""),
+            plan_diff=str(payload.get("plan_diff") or payload.get("diff") or ""),
+            reason=str(payload.get("reason") or payload.get("body") or ""),
+            actor_session=actor,
+            title=str(payload.get("title") or ""),
+            compensation=payload.get("compensation") if isinstance(payload.get("compensation"), dict) else None,
+        )
+        return {**(res if isinstance(res, dict) else {"ok": False, "error": "outbox staging failed"}), "action": action}
+    return {"ok": False, "error": f"unknown outbox action {action}", "error_code": "invalid_request"}
+
+
+async def artifact_inline_edit(request: Request, response: Response = None) -> dict[str, Any]:
+    """``POST /artifact/inline-edit`` — root-owner-authenticated Direct Inline Quick-Edit before landing."""
+    board = _auth._board_state()
+    body_in = await _auth._read_json_body(request)
+    viewer = str(body_in.get("viewer") or "").strip()
+    stored_session = str(body_in.get("stored_session") or "").strip()
+    swarm_ref = str(body_in.get("swarm") or body_in.get("swarm_id") or body_in.get("root_swarm_id") or "").strip()
+    eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    if not _auth._rate_ok_request(
+        request,
+        eff_viewer,
+        limit=_auth.MUTATION_PER_MINUTE,
+        bucket="mutation",
+        peer_limit=_auth.MUTATION_PEER_PER_MINUTE,
+    ):
+        return _auth._error_payload("rate_limited", "rate limit exceeded; slow down", response=response)
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=swarm_ref)
+    if bus_path is None or not bus_path.exists():
+        return _auth._error_payload("no_room", "no_room", response=response)
+    try:
+        bus_mod = _auth._bus_module()
+    except Exception as exc:
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response)
+    try:
+        conn = _auth._open_bus_rw_path(bus_path)
+    except sqlite3.Error as exc:
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response)
+    try:
+        root_id = board.resolve_room(conn, swarm_ref, eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response, board=board)
+        _, _, root_owner_aliases = _auth._effective_root_owner(conn, board, root_id)
+        if not _auth._viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
+            return _auth._refused_payload(
+                "forbidden",
+                "only the root room's primary owner_session may inline-edit artifacts",
+                response=response,
+                board=board,
+            )
+        actor = next((a for a in aliases if a in root_owner_aliases), eff_viewer)
+        req_scope = str(body_in.get("scope_id") or "").strip()
+        target_scope = str(root_id)
+        if req_scope and req_scope.lower() != "all":
+            sc_row = conn.execute(
+                "SELECT scope_id FROM scopes WHERE scope_id=? AND root_swarm_id=?",
+                (req_scope, root_id),
+            ).fetchone()
+            if sc_row is None:
+                return _auth._error_payload(
+                    "scope_not_found",
+                    f"scope {req_scope!r} does not belong to this swarm",
+                    response=response,
+                )
+            target_scope = str(sc_row[0])
+        res = _handle_inline_edit_payload(
+            conn, bus_mod, str(root_id), target_scope, str(actor), eff_viewer, dict(body_in), response
+        )
+        if not (isinstance(res, dict) and res.get("ok")):
+            return res if isinstance(res, dict) else _auth._error_payload("internal", "inline edit failed", response=response)
+        _auth._signal_board_event()
+        _auth._audit(
+            {
+                "action": "artifact_inline_edit",
+                "room": root_id,
+                "scope_id": res.get("scope_id") or target_scope,
+                "path": res.get("path") or "",
+                "artifact_id": res.get("artifact_id") or 0,
+                "applied": res.get("applied") or 0,
+                "viewer": eff_viewer,
+            }
+        )
+        return {**res, "swarm": root_id, "room": root_id, "viewer": eff_viewer}
+    except Exception as exc:
+        return _auth._error_payload(
+            "internal", f"inline edit failed: {_auth._redact_error_text(exc)}", response=response
+        )
+    finally:
+        _auth._close_quietly(conn)

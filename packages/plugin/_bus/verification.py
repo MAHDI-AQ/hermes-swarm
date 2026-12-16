@@ -1918,3 +1918,550 @@ def scope_qa_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendant
             )
     out["ok"] = not out["blocking_steps"]
     return out
+
+
+# ---------------------------------------------------------------------------
+# Wave 28.20 — Anti-Gold-Plating Gate & 🔴/🟡/🟢 Attention-Zone Receipts
+# ---------------------------------------------------------------------------
+import fnmatch as _fnmatch
+
+_RED_TEXT_RE = re.compile(
+    r"(\[estimate\s*/\s*assumption\]|\bestimate\b|\bassumption\b|\bauth(?:entication|orization)?\b|"
+    r"\blogin\b|\bpassword\b|\bsecret\b|\btoken\b|\bbilling\b|\bpayment\b|\binvoice\b|\bmoney\b|"
+    r"\bprice\b|\btax\b|\bledger\b|\bfinanc\w*\b|\blegal\b|\bclause\b|\bcontract\b|\bterms\b|"
+    r"\bliability\b|\bindemnity\b|\bdelet(?:e|ed|ion)\b|\bdestroy\b|\bdrop\b)",
+    re.IGNORECASE,
+)
+_RED_PATH_RE = re.compile(
+    r"(auth|login|password|secret|token|credential|billing|payment|invoice|money|price|tax|ledger|"
+    r"finance|legal|contract|clause|terms|license|migration|migrations|delete|drop|destroy)",
+    re.IGNORECASE,
+)
+_DOCS_PATH_RE = re.compile(r"(\.(?:md|mdx|rst|txt|adoc)$|(?:^|/)(?:docs?|prose|chapters?)/)", re.IGNORECASE)
+_GREEN_STATUS = frozenset({"pass", "passed", "ok", "verified", "done", "approved", "green", "success", "succeeded", "exit=0"})
+_RED_STATUS = frozenset({"fail", "failed", "error", "rejected", "blocked", "changes_requested", "critical", "red", "denied", "exit!=0"})
+_YELLOW_STATUS = frozenset({"pending", "open", "needs_review", "in_progress", "running", "review", "warn", "warning", "yellow"})
+
+_DEFAULT_MOMENTUM_CHIPS = (
+    {"id": "approve_all", "label": "Approve & land", "action": "approve_all", "tone": "primary"},
+    {"id": "review_red", "label": "Review Red Zone", "action": "focus_red", "tone": "danger"},
+    {"id": "request_changes", "label": "Request changes", "action": "request_changes", "tone": "neutral"},
+    {"id": "undo", "label": "Undo", "action": "undo", "tone": "neutral"},
+)
+
+
+def _vp_norm_path(raw: Any) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/") if s.startswith("/") and not re.match(r"^[A-Za-z]:/", s) else s
+
+
+def _vp_path_matches(path: str, pattern: str) -> bool:
+    p = _vp_norm_path(path)
+    pat = _vp_norm_path(pattern).rstrip("/")
+    if not p or not pat:
+        return False
+    if p == pat or p.startswith(pat + "/"):
+        return True
+    if _fnmatch.fnmatchcase(p, pat) or _fnmatch.fnmatchcase(p.lower(), pat.lower()):
+        return True
+    if pat.endswith("/**") and p.startswith(pat[:-3] + "/"):
+        return True
+    return False
+
+
+def _vp_tree_scope_ids(conn: sqlite3.Connection, scope_id: str) -> list[str]:
+    if not scope_id:
+        return []
+    ids: list[str] = []
+    try:
+        for sc in _collect_verification_tree_scopes(conn, scope_id):
+            sid = str(sc.get("scope_id") or "").strip()
+            if sid and sid not in ids:
+                ids.append(sid)
+    except Exception:
+        ids = [str(scope_id)]
+    if scope_id not in ids:
+        ids.insert(0, str(scope_id))
+    return ids
+
+
+def scope_requested_paths(conn: sqlite3.Connection, scope_id: str) -> list[str]:
+    """Every path/glob the scope tree actually asked for (claims, work packets, loop spec)."""
+    ids = _vp_tree_scope_ids(conn, scope_id)
+    if not ids:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: Any) -> None:
+        if isinstance(raw, dict):
+            raw = raw.get("path") or raw.get("file") or raw.get("glob") or ""
+        if not isinstance(raw, str):
+            return
+        val = raw.strip()
+        if not val or len(val) > 400:
+            return
+        key = val.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(val)
+
+    ph = ",".join("?" * len(ids))
+    for key in ("allowed_paths", "paths", "scope_paths", "write_paths", "target_files", "files"):
+        with contextlib.suppress(Exception):
+            for r in conn.execute(
+                f"SELECT loop_spec_json FROM scopes WHERE scope_id IN ({ph})", tuple(ids)
+            ).fetchall():
+                spec = _b._parse_meta(r[0] if not isinstance(r, dict) else r.get("loop_spec_json"))
+                if isinstance(spec, dict) and isinstance(spec.get(key), (list, tuple)):
+                    for item in spec.get(key) or []:
+                        add(item)
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            f"SELECT work_packet_json FROM steps WHERE scope_id IN ({ph})", tuple(ids)
+        ).fetchall():
+            pkt = _b._parse_meta(r[0])
+            if not isinstance(pkt, dict):
+                continue
+            for key in ("allowed_paths", "paths", "scope_paths", "write_paths", "target_files", "files"):
+                val = pkt.get(key)
+                if isinstance(val, (list, tuple, set)):
+                    for item in val:
+                        add(item)
+            lease = pkt.get("lease") if isinstance(pkt.get("lease"), dict) else None
+            if lease and isinstance(lease.get("allowed_paths"), (list, tuple)):
+                for item in lease.get("allowed_paths") or []:
+                    add(item)
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            f"SELECT item FROM claims WHERE scope_id IN ({ph})", tuple(ids)
+        ).fetchall():
+            add(r[0])
+    return out
+
+
+def _vp_changed_entries(changed_files: Any, conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if changed_files is None:
+        ids = _vp_tree_scope_ids(conn, scope_id)
+        if ids:
+            ph = ",".join("?" * len(ids))
+            with contextlib.suppress(Exception):
+                for r in conn.execute(
+                    f"SELECT name, type, body, meta_json FROM artifacts WHERE scope_id IN ({ph})"
+                    " AND type IN ('delta','diff','file') ORDER BY id DESC LIMIT 120",
+                    tuple(ids),
+                ).fetchall():
+                    meta = _b._parse_meta(r["meta_json"] if not isinstance(r, dict) else r.get("meta_json"))
+                    entries = None
+                    if isinstance(meta, dict):
+                        for key in ("files", "changed_files", "paths"):
+                            if isinstance(meta.get(key), (list, tuple)):
+                                entries = meta.get(key)
+                                break
+                    target = entries if entries is not None else [r["name"] if not isinstance(r, dict) else r.get("name")]
+                    for item in target or []:
+                        path = item.get("path") if isinstance(item, dict) else item
+                        if not isinstance(path, str) or not path.strip():
+                            continue
+                        # Artifact names are slugs; accept both paths and relative names.
+                        rows.append(
+                            {
+                                "path": _vp_norm_path(path),
+                                "added": int(item.get("added") or item.get("additions") or 0) if isinstance(item, dict) else 0,
+                                "deleted": int(item.get("deleted") or item.get("deletions") or 0) if isinstance(item, dict) else 0,
+                            }
+                        )
+        return rows
+    if isinstance(changed_files, dict):
+        changed_files = changed_files.get("files") or changed_files.get("changed_files") or []
+    for item in changed_files or []:
+        if isinstance(item, str):
+            p = _vp_norm_path(item)
+            if p:
+                rows.append({"path": p, "added": 0, "deleted": 0})
+            continue
+        if not isinstance(item, dict):
+            continue
+        p = _vp_norm_path(item.get("path") or item.get("file") or item.get("name") or item.get("filename"))
+        if not p:
+            continue
+        rows.append(
+            {
+                "path": p,
+                "added": int(item.get("added") or item.get("additions") or item.get("lines_added") or 0),
+                "deleted": int(item.get("deleted") or item.get("deletions") or item.get("lines_deleted") or 0),
+            }
+        )
+    return rows
+
+
+def anti_gold_plating_gate(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    changed_files: Any = None,
+    requested_paths: list[str] | None = None,
+    project_root: str = "",
+    prose_line_budget: int = 200,
+) -> dict[str, Any]:
+    """Flag unrequested out-of-scope files and prose bloat into ``parked_followups[]``.
+
+    The gate never blocks delivery; it parks out-of-scope work as follow-up items so the
+    human's review receipt stays inside the 60-second budget and the requested change lands clean.
+    """
+    explicit = requested_paths is not None
+    allowed = [_vp_norm_path(p) for p in (requested_paths if explicit else scope_requested_paths(conn, scope_id)) if str(p or "").strip()]
+    entries = _vp_changed_entries(changed_files, conn, scope_id)
+    budget = max(1, int(prose_line_budget or 200))
+    in_scope: list[dict[str, Any]] = []
+    out_of_scope: list[str] = []
+    parked: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for entry in entries:
+        path = entry["path"]
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        matches_allowed = (not allowed) or any(_vp_path_matches(path, pat) for pat in allowed)
+        # A prose file is allowed only when requested/claimed by its exact path; a broad glob
+        # (docs/**) still triggers the prose-bloat budget because it does not ask for a treatise.
+        explicitly_requested = any(_vp_norm_path(pat).rstrip("/") == path for pat in allowed)
+        reason = ""
+        kind = ""
+        if allowed and not matches_allowed:
+            reason = "changed outside the requested/claimed scope"
+            kind = "out_of_scope_file"
+            out_of_scope.append(path)
+        elif (
+            _DOCS_PATH_RE.search(path)
+            and int(entry.get("added") or 0) > budget
+            and not explicitly_requested
+        ):
+            reason = f"prose bloat: +{int(entry.get('added') or 0)} lines exceeds the {budget}-line review budget"
+            kind = "prose_bloat"
+        if not reason:
+            in_scope.append({**entry, "in_scope": True})
+            continue
+        parked.append(
+            {
+                "kind": kind,
+                "path": path,
+                "title": f"Parked follow-up: {path}",
+                "reason": reason,
+                "detail": reason,
+                "added": int(entry.get("added") or 0),
+                "deleted": int(entry.get("deleted") or 0),
+                "scope_id": str(scope_id or ""),
+                "parked": True,
+                "zone": "red",
+                "suggested_action": "split_into_followup",
+            }
+        )
+    return {
+        "ok": True,
+        "scope_id": str(scope_id or ""),
+        "project_root": str(project_root or ""),
+        "allowed_paths": sorted(set(allowed)),
+        "requested_paths_known": bool(allowed),
+        "changed_count": len(seen_paths),
+        "in_scope_files": [e["path"] for e in in_scope],
+        "out_of_scope_files": sorted(set(out_of_scope)),
+        "parked_followups": parked,
+        "parked_count": len(parked),
+        "within_scope": not parked,
+        "gate": "anti_gold_plating",
+        "prose_line_budget": budget,
+    }
+
+
+def check_gold_plating(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Alias for :func:`anti_gold_plating_gate` (planner/dispatcher spelling)."""
+    return anti_gold_plating_gate(*args, **kwargs)
+
+
+def gold_plating_gate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Alias for :func:`anti_gold_plating_gate`."""
+    return anti_gold_plating_gate(*args, **kwargs)
+
+
+def _az_item_text(item: dict[str, Any]) -> str:
+    bits = []
+    for key in ("title", "detail", "body", "summary", "why", "path", "name", "message", "reason", "text", "label"):
+        val = item.get(key)
+        if val is not None and str(val).strip():
+            bits.append(str(val))
+    return " ".join(bits)[:4000]
+
+
+def _az_zone_for(item: dict[str, Any]) -> str:
+    explicit = str(item.get("zone") or item.get("severity_zone") or "").strip().lower()
+    if explicit in ("red", "yellow", "green"):
+        return explicit
+    if explicit in ("red_zone", "🔴"):
+        return "red"
+    if explicit in ("yellow_zone", "🟡"):
+        return "yellow"
+    if explicit in ("green_zone", "🟢"):
+        return "green"
+    kind = str(item.get("kind") or item.get("type") or "").strip().lower()
+    status = str(item.get("status") or item.get("state") or item.get("verdict") or "").strip().lower()
+    text = _az_item_text(item)
+    path = str(item.get("path") or item.get("file") or item.get("name") or "")
+    for marker in ("[estimate / assumption]", "[estimate/assumption]", "[estimate", "[assumption"):
+        if marker in text.lower():
+            return "red"
+    if kind in ("parked_followup", "out_of_scope_file", "prose_bloat", "deletion", "deleted_file", "auth", "security", "money", "math", "legal", "risk", "blocker", "failed_check"):
+        return "red"
+    if status in _RED_STATUS:
+        return "red"
+    if int(item.get("deleted") or item.get("deletions") or 0) > 0:
+        return "red"
+    if path and _RED_PATH_RE.search(path):
+        return "red"
+    if _RED_TEXT_RE.search(text):
+        return "red"
+    if item.get("verified") is True or item.get("boilerplate") is True:
+        return "green"
+    if status in _GREEN_STATUS:
+        return "green"
+    if kind in ("check", "evidence", "verdict", "test", "verified_boilerplate") and status not in _RED_STATUS:
+        # A passing check/verdict/evidence is verified boilerplate; anything else needs a why tour.
+        if status in _GREEN_STATUS or item.get("passed") is True or item.get("ok") is True:
+            return "green"
+    if kind == "parked_followup" or item.get("parked") is True:
+        return "red"
+    if status in _YELLOW_STATUS:
+        return "yellow"
+    if kind in ("file", "change", "diff", "step", "report", "deliverable", "decision", "note", "check", "verdict", "evidence"):
+        return "yellow"
+    return "yellow"
+
+
+def _az_normalize_item(raw: Any, idx: int, zone: str) -> dict[str, Any]:
+    item = dict(raw) if isinstance(raw, dict) else {"title": str(raw or ""), "detail": str(raw or "")}
+    title = str(item.get("title") or item.get("label") or item.get("name") or item.get("path") or item.get("file") or item.get("kind") or f"Item {idx}").strip() or f"Item {idx}"
+    detail = str(item.get("detail") or item.get("body") or item.get("summary") or item.get("message") or item.get("reason") or "").strip()
+    why = str(item.get("why") or "").strip()
+    if not why:
+        if zone == "red":
+            why = detail or "Needs your eyes first: high-risk or assumption-bearing change."
+        elif zone == "yellow":
+            why = detail or f"Why: {title} — verified context before landing."
+        else:
+            why = "Verified boilerplate — safe to collapse."
+    emoji = {"red": "🔴", "yellow": "🟡", "green": "🟢"}[zone]
+    out = {
+        **item,
+        "id": str(item.get("id") or f"{zone}-{idx + 1}"),
+        "zone": zone,
+        "emoji": emoji,
+        "zone_label": {"red": "🔴 Red Zone", "yellow": "🟡 Yellow Zone", "green": "🟢 Green Zone"}[zone],
+        "kind": str(item.get("kind") or item.get("type") or "item"),
+        "title": title,
+        "detail": detail,
+        "why": why,
+        "verified": bool(item.get("verified") is True or zone == "green"),
+        "collapsed": zone == "green",
+    }
+    if not out.get("path"):
+        p = item.get("file") or item.get("name")
+        if isinstance(p, str) and ("/" in p or "." in p) and len(p) < 300:
+            out["path"] = p
+    return out
+
+
+def _az_items_from_receipt(receipt: Any) -> list[dict[str, Any]]:
+    if isinstance(receipt, (list, tuple)):
+        return [dict(x) if isinstance(x, dict) else {"title": str(x)} for x in receipt]
+    if not isinstance(receipt, dict):
+        return []
+    items: list[dict[str, Any]] = []
+    if isinstance(receipt.get("items"), (list, tuple)):
+        items.extend(dict(x) if isinstance(x, dict) else {"title": str(x)} for x in receipt["items"])
+    if isinstance(receipt.get("decisions"), (list, tuple)):
+        items.extend(dict(x) if isinstance(x, dict) else {"title": str(x)} for x in receipt["decisions"])
+    if isinstance(receipt.get("changes"), (list, tuple)):
+        items.extend(dict(x) if isinstance(x, dict) else {"title": str(x)} for x in receipt["changes"])
+    pf = receipt.get("parked_followups") if isinstance(receipt.get("parked_followups"), (list, tuple)) else []
+    for p in pf:
+        d = dict(p) if isinstance(p, dict) else {"path": str(p), "title": f"Parked follow-up: {p}"}
+        d.setdefault("kind", "parked_followup")
+        d.setdefault("zone", "red")
+        d.setdefault("parked", True)
+        d.setdefault("title", f"Parked follow-up: {d.get('path') or 'unrequested change'}")
+        d.setdefault("detail", str(d.get("reason") or d.get("detail") or "Flagged by the anti-gold-plating gate"))
+        items.append(d)
+    git = receipt.get("git") if isinstance(receipt.get("git"), dict) else {}
+    files = receipt.get("files") if isinstance(receipt.get("files"), (list, tuple)) else git.get("files") or []
+    for f in files or []:
+        if isinstance(f, dict):
+            path = str(f.get("path") or f.get("file") or "")
+            added = int(f.get("added") or f.get("additions") or 0)
+            deleted = int(f.get("deleted") or f.get("deletions") or 0)
+            if not path:
+                continue
+            kind = "deletion" if deleted > 0 else ("auth" if _RED_PATH_RE.search(path) else "file")
+            items.append(
+                {
+                    "kind": kind,
+                    "path": path,
+                    "title": path,
+                    "detail": f"+{added}/-{deleted} lines",
+                    "added": added,
+                    "deleted": deleted,
+                }
+            )
+        elif isinstance(f, str):
+            items.append({"kind": "file", "path": f, "title": f})
+    for key in ("steps", "checks", "verdicts", "deliverables", "reviews"):
+        rows = receipt.get(key)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for r in rows:
+            if isinstance(r, dict):
+                d = dict(r)
+                d.setdefault("kind", key[:-1] if key.endswith("s") else key)
+                # Normalize common status/state/verdict fields for zoning.
+                st = d.get("status") or d.get("state") or d.get("verdict") or d.get("decision") or ""
+                if st and not d.get("status"):
+                    d["status"] = st
+                if key == "checks" and d.get("ok") is True and not d.get("status"):
+                    d["status"] = "passed"
+                if key == "checks" and d.get("ok") is False and not d.get("status"):
+                    d["status"] = "failed"
+                title = str(d.get("name") or d.get("title") or d.get("check") or d.get("command") or f"{key[:-1]}")
+                d.setdefault("title", title)
+                d.setdefault("detail", str(d.get("reason") or d.get("summary") or d.get("command") or ""))
+                items.append(d)
+            elif isinstance(r, str):
+                items.append({"kind": key[:-1], "title": r, "detail": r})
+    # Free-text summary/goal estimate markers become explicit red items so they are never buried.
+    for key in ("summary", "goal", "note", "notes"):
+        blob = receipt.get(key)
+        if isinstance(blob, str) and blob.strip() and _RED_TEXT_RE.search(blob):
+            low = blob.lower()
+            if "[estimate" in low or "[assumption" in low or "estimate" in low or "assumption" in low:
+                items.append(
+                    {
+                        "kind": "assumption",
+                        "title": "Estimate / Assumption flagged in receipt",
+                        "detail": blob[:400],
+                        "zone": "red",
+                    }
+                )
+    return items
+
+
+def attention_zone_receipt(
+    receipt: Any = None,
+    *,
+    scope_id: str = "",
+    verified: bool = False,
+    parked_followups: list[dict[str, Any]] | None = None,
+    extra_items: list[Any] | None = None,
+    momentum_chips: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Group review items into 🔴 Red (first), 🟡 Yellow (*why* tour) and 🟢 Green (collapsed).
+
+    Red Zone always renders first: auth, money/math, deletions, legal clauses and any
+    ``[Estimate / Assumption]`` marker. Yellow carries a 1-sentence *Why* tour per decision.
+    Green holds verified boilerplate and is auto-collapsed. ``momentum_chips`` give 1-tap next
+    actions so the reviewer never has to compose a prompt.
+    """
+    src = receipt
+    passed_pf = parked_followups
+    if isinstance(receipt, dict) and parked_followups is None:
+        pf = receipt.get("parked_followups")
+        if isinstance(pf, (list, tuple)):
+            parked_followups = [dict(p) if isinstance(p, dict) else {"path": str(p)} for p in pf]
+    if passed_pf:
+        if isinstance(src, dict):
+            existing = list(src.get("parked_followups") or [])
+            existing_keys = {str((p.get("path") if isinstance(p, dict) else p) or "") for p in existing}
+            extra = [
+                p for p in passed_pf
+                if str((p.get("path") if isinstance(p, dict) else p) or "") not in existing_keys
+            ]
+            if extra:
+                src = {**src, "parked_followups": [*existing, *extra]}
+        else:
+            src = list(src) if isinstance(src, (list, tuple)) else []
+            src.extend(
+                {
+                    "kind": "parked_followup",
+                    "path": p.get("path") if isinstance(p, dict) else str(p),
+                    "title": (p.get("title") if isinstance(p, dict) else f"Parked follow-up: {p}"),
+                    "detail": (p.get("reason") if isinstance(p, dict) else ""),
+                    "zone": "red",
+                    "parked": True,
+                }
+                for p in passed_pf
+            )
+    items = _az_items_from_receipt(src)
+    for x in extra_items or []:
+        items.append(dict(x) if isinstance(x, dict) else {"title": str(x)})
+    bucket: dict[str, list[dict[str, Any]]] = {"red": [], "yellow": [], "green": []}
+    seen_ids: set[str] = set()
+    for idx, raw in enumerate(items):
+        zone = _az_zone_for(raw)
+        if verified and zone == "yellow" and not _RED_TEXT_RE.search(_az_item_text(raw)):
+            kind = str(raw.get("kind") or "").lower()
+            if kind in ("check", "evidence", "verdict", "test", "file", "deliverable"):
+                zone = "green"
+        norm = _az_normalize_item(raw, idx, zone)
+        base_id = norm["id"]
+        j = 2
+        while norm["id"] in seen_ids:
+            norm["id"] = f"{base_id}-{j}"
+            j += 1
+        seen_ids.add(norm["id"])
+        bucket[zone].append(norm)
+    labels = {
+        "red": {"id": "red", "emoji": "🔴", "label": "🔴 Red Zone", "title": "Red Zone", "collapsed": False, "first": True},
+        "yellow": {"id": "yellow", "emoji": "🟡", "label": "🟡 Yellow Zone", "title": "Yellow Zone", "collapsed": False, "first": False},
+        "green": {"id": "green", "emoji": "🟢", "label": "🟢 Green Zone", "title": "Green Zone", "collapsed": True, "first": False},
+    }
+    zones = {
+        z: {**labels[z], "items": bucket[z], "count": len(bucket[z])}
+        for z in ("red", "yellow", "green")
+    }
+    chips = [dict(c) for c in (momentum_chips or [])]
+    if not chips:
+        chips = [dict(c) for c in _DEFAULT_MOMENTUM_CHIPS]
+        if parked_followups or any(it.get("kind") == "parked_followup" for it in bucket["red"]):
+            chips.insert(2, {"id": "park_followups", "label": "Park follow-ups", "action": "park_followups", "tone": "primary"})
+    return {
+        "ok": True,
+        "scope_id": str(scope_id or ""),
+        "verified": bool(verified),
+        "order": ["red", "yellow", "green"],
+        "show_first": "red",
+        "red": bucket["red"],
+        "yellow": bucket["yellow"],
+        "green": bucket["green"],
+        "zones": zones,
+        "counts": {"red": len(bucket["red"]), "yellow": len(bucket["yellow"]), "green": len(bucket["green"]), "total": sum(len(v) for v in bucket.values())},
+        "parked_followups": list(parked_followups or []),
+        "momentum_chips": chips,
+        "has_red": bool(bucket["red"]),
+    }
+
+
+def build_attention_zone_receipt(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    project_root: str = "",
+    receipt: Any = None,
+    changed_files: Any = None,
+    verified: bool = False,
+) -> dict[str, Any]:
+    """Run the anti-gold-plating gate and return the grouped Attention-Zone receipt."""
+    gate = anti_gold_plating_gate(conn, scope_id, changed_files=changed_files, project_root=project_root)
+    base = receipt if receipt is not None else {"parked_followups": gate.get("parked_followups") or []}
+    out = attention_zone_receipt(base, scope_id=scope_id, verified=verified, parked_followups=gate.get("parked_followups") or None)
+    out["gold_plating"] = gate
+    return out

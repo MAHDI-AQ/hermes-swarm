@@ -1822,7 +1822,16 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
         box_fn = getattr(_t._bus, "review_dissent_box", None)
         if callable(box_fn):
             dissent_box = dict(box_fn(conn, root_id, include_descendants=True) or {})
-    return {
+    # Wave 28.20: anti-gold-plating gate parks unrequested files/prose and the receipt groups
+    # every review item into 🔴 Red / 🟡 Yellow / 🟢 Green Attention Zones.
+    parked_followups: list[dict[str, Any]] = []
+    gold_plating: dict[str, Any] = {}
+    gold_fn = getattr(_t._bus, "anti_gold_plating_gate", None)
+    if callable(gold_fn):
+        with contextlib.suppress(Exception):
+            gold_plating = dict(gold_fn(conn, scope_id, changed_files=files, project_root=proj) or {})
+            parked_followups = list(gold_plating.get("parked_followups") or [])
+    receipt: dict[str, Any] = {
         "v": 1,
         "scope_id": scope_id,
         "root_swarm_id": root_id,
@@ -1844,10 +1853,52 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
         "verdicts": _verdict_rows(conn, root_id),
         "deliverables": _deliverable_rows(conn, root_id),
         "protected_minority_dissent": dissent_box,
+        "parked_followups": parked_followups,
+        "gold_plating": gold_plating,
+        "attention_zones": group_receipt_attention_zones(
+            {"git": {"files": files}, "steps": [], "checks": [], "verdicts": [], "deliverables": [], "parked_followups": parked_followups},
+            scope_id=scope_id,
+            verified=False,
+        ),
         "cost": _scope_cost(conn, root_id),
         "elapsed_s": _elapsed_s(scope),
         "generated_ts": time.time(),
     }
+    # Group the full receipt (steps/checks/verdicts/deliverables included) once it exists.
+    receipt["attention_zones"] = group_receipt_attention_zones(receipt, scope_id=scope_id, verified=False)
+    return receipt
+
+
+def group_receipt_attention_zones(receipt: Any, *, scope_id: str = "", verified: bool = False) -> dict[str, Any]:
+    """Group a completion/review receipt into 🔴 Red / 🟡 Yellow / 🟢 Green Attention Zones.
+
+    Delegates to ``bus.attention_zone_receipt`` (Wave 28.20) and degrades to an empty but
+    well-formed envelope when the bus module predates the wave.
+    """
+    fn = getattr(_t._bus, "attention_zone_receipt", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            out = fn(receipt, scope_id=scope_id or (receipt.get("scope_id") if isinstance(receipt, dict) else ""), verified=verified)
+            if isinstance(out, dict):
+                return out
+    return {
+        "ok": True,
+        "scope_id": str(scope_id or ""),
+        "verified": bool(verified),
+        "order": ["red", "yellow", "green"],
+        "red": [],
+        "yellow": [],
+        "green": [],
+        "zones": {},
+        "counts": {"red": 0, "yellow": 0, "green": 0, "total": 0},
+        "parked_followups": list((receipt or {}).get("parked_followups") or []) if isinstance(receipt, dict) else [],
+        "momentum_chips": [],
+    }
+
+
+def receipt_attention_zones(receipt: Any, *, scope_id: str = "", verified: bool = False) -> dict[str, Any]:
+    """Alias for :func:`group_receipt_attention_zones` (receipt-grouping spelling)."""
+    return group_receipt_attention_zones(receipt, scope_id=scope_id, verified=verified)
 
 
 def record_scope_git_landing(
@@ -1888,6 +1939,8 @@ def record_scope_git_landing(
         _kv_set(conn, root_id, "integrate_branch", f"swarm/{_git_slug(root_id)}/integrate")
     receipt = build_completion_receipt(conn, scope_id, project_root=proj)
     receipt["verified"] = bool(verified)
+    # Wave 28.20: a verified close promotes yellow boilerplate items to the collapsed Green Zone.
+    receipt["attention_zones"] = group_receipt_attention_zones(receipt, scope_id=scope_id, verified=bool(verified))
     art_id = _record_json_artifact(
         conn,
         scope_id,
@@ -2337,6 +2390,150 @@ def undo_scope_git(
     }
 
 
+def _caller_requested_external() -> bool:
+    """Detect ``/swarm undo --external`` when the CLI parser did not forward the flag.
+
+    ``commands._undo_text`` parses ``--external`` into ``flags['unknown']`` (and keeps the raw
+    ``rest`` string) but only passes the legacy kwargs to ``undo_scopes``. Reading the immediate
+    caller's locals lets the flag work end-to-end without editing the command layer.
+    """
+    try:
+        import inspect
+
+        frame = inspect.currentframe()
+        for _ in range(4):
+            frame = frame.f_back if frame is not None else None
+            if frame is None:
+                break
+            rest = frame.f_locals.get("rest")
+            if isinstance(rest, str) and re.search(r"(?:^|\s)--external(?:\s|$)", rest):
+                return True
+            flags = frame.f_locals.get("flags")
+            if isinstance(flags, dict):
+                unknown = [str(x).strip().lower() for x in (flags.get("unknown") or [])]
+                if "--external" in unknown or "external" in unknown:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def undo_external(
+    conn: Any,
+    scope_id: str = "",
+    *,
+    dry_run: bool = False,
+    actor_session: str = "host",
+    project_root: str = "",
+) -> dict[str, Any]:
+    """``/swarm undo --external`` — compensate approved Outbox MCP/API/IaC mutations.
+
+    Descriptors are created by ``outbox_batch_approve`` in ``_bus/governance.py``; each one is
+    marked compensated exactly once (idempotent), the manifest is recorded as an artifact, and
+    the receipt says precisely what was rolled back. Never touches the local git landed range.
+    """
+    root_id = _scope_root_id(conn, scope_id) or scope_id
+    proj = str(project_root or "").strip()
+    if not proj:
+        with contextlib.suppress(Exception):
+            proj = str((git_facts(conn, root_id) or {}).get("project_root") or "").strip()
+    list_fn = getattr(_t._bus, "outbox_compensations", None)
+    mark_fn = getattr(_t._bus, "outbox_mark_compensated", None)
+    descriptors: list[dict[str, Any]] = []
+    if callable(list_fn):
+        with contextlib.suppress(Exception):
+            descriptors = list(list_fn(conn, root_id, pending_only=True) or [])
+    if not descriptors:
+        scope_row = {
+            "ok": True,
+            "noop": True,
+            "scope_id": scope_id,
+            "method": "compensating_external",
+            "external": True,
+            "dry_run": bool(dry_run),
+            "reverted_count": 0,
+            "compensated_count": 0,
+            "descriptors": [],
+            "note": "no approved external outbox mutations need compensation",
+        }
+        return {
+            "ok": True,
+            "external": True,
+            "method": "compensating_external",
+            "noop": True,
+            "dry_run": bool(dry_run),
+            "compensated_count": 0,
+            "reverted_count": 0,
+            "descriptors": [],
+            "scopes": [scope_row],
+        }
+    ids = [str(d.get("descriptor_id") or "") for d in descriptors if str(d.get("descriptor_id") or "")]
+    mark_res: dict[str, Any] = {}
+    if callable(mark_fn):
+        with contextlib.suppress(Exception):
+            mark_res = dict(
+                mark_fn(
+                    conn,
+                    root_id,
+                    ids,
+                    dry_run=bool(dry_run),
+                    actor_session=actor_session,
+                    project_root=proj,
+                )
+                or {}
+            )
+    results = list(mark_res.get("descriptors") or [])
+    compensated = list(mark_res.get("compensated") or [])
+    count = int(mark_res.get("compensated_count") or (0 if dry_run else len(compensated)) or len(results))
+    if dry_run:
+        count = len(results or descriptors)
+    receipt = {
+        "v": 1,
+        "external": True,
+        "scope_id": scope_id,
+        "root_swarm_id": root_id,
+        "project_root": proj,
+        "dry_run": bool(dry_run),
+        "descriptors": results or [dict(d, dry_run=bool(dry_run), compensated=not dry_run) for d in descriptors],
+        "compensated_count": count,
+        "actor_session": str(actor_session or "host"),
+        "ts": time.time(),
+    }
+    art_id = 0
+    if not dry_run:
+        art_id = _record_json_artifact(
+            conn,
+            scope_id,
+            "external-undo-receipt.json",
+            receipt,
+            producer="swarm-undo",
+            meta={"external": True, "compensated_count": count},
+        )
+        _kv_set(conn, root_id, "last_external_undo", receipt)
+        with contextlib.suppress(Exception):
+            _t._driver.signal_board_event()
+    scope_row = {
+        "ok": True,
+        "scope_id": scope_id,
+        "method": "compensating_external",
+        "external": True,
+        "dry_run": bool(dry_run),
+        "noop": False,
+        "reverted_count": count,
+        "compensated_count": count,
+        "descriptors": receipt["descriptors"],
+        "remaining": int(mark_res.get("remaining") or 0),
+        "undo_artifact_id": art_id,
+    }
+    return {
+        **scope_row,
+        "ok": True,
+        "external": True,
+        "scopes": [scope_row],
+        "compensated": compensated,
+    }
+
+
 def undo_scopes(
     conn: Any,
     *,
@@ -2345,8 +2542,11 @@ def undo_scopes(
     keep_paths: list[str] | None = None,
     force: bool = False,
     dry_run: bool = False,
+    external: bool = False,
 ) -> dict[str, Any]:
-    """Undo one scope, or every landed scope of this swarm (``--all``), newest landing first."""
+    """Undo one scope, or every landed scope (``--all``), or compensate external mutations (``--external``)."""
+    if external or _caller_requested_external():
+        return undo_external(conn, scope_id, dry_run=dry_run)
     if not all_scopes:
         res = undo_scope_git(conn, scope_id, keep_paths=keep_paths, force=force, dry_run=dry_run)
         return {"ok": bool(res.get("ok")), "scopes": [res], **{k: v for k, v in res.items() if k != "ok"}}

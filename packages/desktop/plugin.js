@@ -5,6 +5,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 let _lastActivePaneId
 let _mountSeq
 let fxLayerEl
+let OutboxTray
 
 // ── module 00-notify.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_01 = (() => {
@@ -5457,17 +5458,220 @@ function buildSplitDiffRows(lines) {
   return rows
 }
 
-const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
+const InlineDiffBlock = memo(function InlineDiffBlock({
+  text,
+  t,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  artifactId = 0,
+  path = '',
+  onMutate = null
+}) {
   const [viewMode, setViewMode] = useState('unified')
   const [expandAllHunks, setExpandAllHunks] = useState(false)
+  const [selected, setSelected] = useState(null)
+  const [draft, setDraft] = useState('')
+  const [comments, setComments] = useState([])
+  const [editing, setEditing] = useState(null)
+  const [editDraft, setEditDraft] = useState('')
+  const [busy, setBusy] = useState('')
+  const [note, setNote] = useState('')
+  const [failedSubmit, setFailedSubmit] = useState(false)
   const lines = useMemo(() => String(text || '').replace(/\r\n/g, '\n').split('\n'), [text])
   const splitRows = useMemo(() => (viewMode === 'split' ? buildSplitDiffRows(lines) : []), [lines, viewMode])
   const hunkWindow = useMemo(() => windowDiffHunks(text), [text])
   const previewLines = hunkWindow.windowed && !expandAllHunks ? windowedDiffLines(hunkWindow) : lines
   const lblUnified = typeof t === 'function' ? t('v20.diffUnified') : 'Unified'
   const lblSplit = typeof t === 'function' ? t('v20.diffSplit') : 'Split'
+  const lblProse = 'Prose'
+  const lblRaw = 'Raw diff'
+  const canPost = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
+
+  const lineMeta = useMemo(() => {
+    let oldNo = 0
+    let newNo = 0
+    return previewLines.map((ln, idx) => {
+      const hunk = String(ln).match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/)
+      if (hunk) {
+        oldNo = Math.max(0, parseInt(hunk[1], 10) - 1)
+        newNo = Math.max(0, parseInt(hunk[2], 10) - 1)
+        return { ln, idx, oldLine: 0, newLine: 0, line: 0, side: 'meta', kind: diffLineKind(ln) }
+      }
+      const kind = diffLineKind(ln)
+      if (kind === 'is-meta' || kind === 'is-hunk') {
+        return { ln, idx, oldLine: 0, newLine: 0, line: 0, side: 'meta', kind }
+      }
+      let oldLine = 0
+      let newLine = 0
+      let side = 'new'
+      if (kind === 'is-del') {
+        oldNo += 1
+        oldLine = oldNo
+        side = 'old'
+      } else if (kind === 'is-add') {
+        newNo += 1
+        newLine = newNo
+      } else {
+        oldNo += 1
+        newNo += 1
+        oldLine = oldNo
+        newLine = newNo
+      }
+      return { ln, idx, oldLine, newLine, line: newLine || oldLine, side, kind }
+    })
+  }, [previewLines])
+
+  const proseNewText = useMemo(
+    () =>
+      lines
+        .filter(ln => !/^(diff |index |\+\+\+|---|@@)/.test(ln))
+        .map(ln => (ln.startsWith('+') || ln.startsWith('-') || ln.startsWith(' ') ? ln.slice(1) : ln))
+        .join('\n'),
+    [lines]
+  )
+  const proseRemoved = useMemo(
+    () => lines.filter(ln => ln.startsWith('-') && !ln.startsWith('---')).map(ln => ln.slice(1)),
+    [lines]
+  )
+
+  const selectLine = meta => {
+    if (!meta || meta.side === 'meta' || !(meta.line > 0)) return
+    setSelected(meta)
+    setEditing(null)
+  }
+
+  const addComment = () => {
+    if (!selected || !draft.trim()) return
+    const body = draft.trim()
+    setComments(prev => [
+      ...prev,
+      {
+        id: `c${prev.length + 1}`,
+        path: path || '',
+        line: Number(selected.line || 0),
+        side: selected.side || 'new',
+        severity: 'nit',
+        body
+      }
+    ])
+    setDraft('')
+    setFailedSubmit(false)
+  }
+
+  const submitChanges = async () => {
+    if (!canPost || !comments.length || busy) return
+    setBusy('comments')
+    setNote('')
+    try {
+      const requestId = `rev-${artifactId || path || 'diff'}-${comments.length}-${comments
+        .map(c => `${c.line}:${c.body}`)
+        .join('|')
+        .slice(0, 120)}`
+      const payload = withStoredSessionBody(viewer, {
+        viewer,
+        scope_id: scopeId || '',
+        action: 'request_changes',
+        artifact_id: artifactId || 0,
+        path: path || '',
+        request_id: requestId,
+        comments: comments.map(c => ({
+          path: c.path || path || '',
+          line: c.line,
+          side: c.side,
+          severity: c.severity,
+          body: c.body
+        }))
+      })
+      const out = await ctx.rest('/say', { method: 'POST', body: payload })
+      if (out && out.ok) {
+        const label = out.label || `[Request Changes (${comments.length} comments)]`
+        setComments([])
+        setDraft('')
+        setSelected(null)
+        setFailedSubmit(false)
+        setNote(label)
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setFailedSubmit(true)
+        setNote((out && out.error) || `${labelFor(comments.length)} failed — retry`)
+      }
+    } catch {
+      setFailedSubmit(true)
+      setNote(`${labelFor(comments.length)} failed — retry`)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const labelFor = n => `[Request Changes (${n} comments)]`
+
+  const startQuickEdit = meta => {
+    if (!meta || meta.side === 'old' || meta.side === 'meta' || !(meta.newLine > 0)) return
+    setEditing(meta)
+    setSelected(meta)
+    setEditDraft(String(meta.ln || '').replace(/^[+\- ]/, ''))
+  }
+
+  const applyQuickEdit = async () => {
+    if (!canPost || !editing || busy) return
+    const lineNo = Number(editing.newLine || editing.line || 0)
+    if (!lineNo) return
+    setBusy('edit')
+    setNote('')
+    try {
+      const body = withStoredSessionBody(viewer, {
+        viewer,
+        scope_id: scopeId || '',
+        artifact_id: artifactId || 0,
+        path: path || '',
+        line: lineNo,
+        new_text: editDraft
+      })
+      let out = null
+      try {
+        out = await ctx.rest('/artifact/inline-edit', { method: 'POST', body })
+      } catch {
+        out = null
+      }
+      if (!out || (out.ok === false && (out.error_code === 'not_found' || out.http_status === 404))) {
+        out = await ctx.rest('/say', {
+          method: 'POST',
+          body: { ...body, action: 'inline_edit' }
+        })
+      }
+      if (out && out.ok) {
+        setNote('Quick edit landed')
+        setEditing(null)
+        setEditDraft('')
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setNote((out && out.error) || 'Quick edit failed')
+      }
+    } catch {
+      setNote('Quick edit failed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const modeBtn = (mode, key, label) =>
+    jsx(
+      'button',
+      {
+        type: 'button',
+        className: cn('hsw-diff-mode-btn', viewMode === mode && 'is-on'),
+        'aria-pressed': viewMode === mode,
+        'data-hsw-diff-mode': mode,
+        onClick: () => setViewMode(mode),
+        children: label
+      },
+      key
+    )
+
   return jsxs('div', {
     className: 'hsw-diff-wrap',
+    'data-hsw-diff-prose-toggle': '1',
     children: [
       jsxs(
         'div',
@@ -5476,69 +5680,99 @@ const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
           role: 'group',
           'aria-label': 'Diff view mode',
           children: [
-            jsx(
-              'button',
-              {
-                type: 'button',
-                className: cn('hsw-diff-mode-btn', viewMode === 'unified' && 'is-on'),
-                'aria-pressed': viewMode === 'unified',
-                onClick: () => setViewMode('unified'),
-                children: lblUnified
-              },
-              'u'
-            ),
-            jsx(
-              'button',
-              {
-                type: 'button',
-                className: cn('hsw-diff-mode-btn', viewMode === 'split' && 'is-on'),
-                'aria-pressed': viewMode === 'split',
-                onClick: () => setViewMode('split'),
-                children: lblSplit
-              },
-              's'
-            )
+            modeBtn('unified', 'u', lblUnified),
+            modeBtn('split', 's', lblSplit),
+            modeBtn('prose', 'p', viewMode === 'prose' ? lblRaw : lblProse)
           ]
         },
         'bar'
       ),
-      viewMode === 'split'
-        ? jsx(
+      viewMode === 'prose'
+        ? jsxs(
             'div',
             {
-              className: 'hsw-diff-split',
-              children: splitRows.map((row, idx) =>
-                row.kind === 'meta'
-                  ? jsx('div', { className: cn('hsw-diff-line hsw-diff-split-meta', row.cls), children: row.left || ' ' }, `sr-${idx}`)
-                  : jsxs(
+              className: 'hsw-prose-diff',
+              'data-hsw-prose-diff': '1',
+              children: [
+                jsx('div', { className: 'hsw-prose-diff-new', children: jsx(MdText, { text: proseNewText }) }, 'new'),
+                proseRemoved.length
+                  ? jsxs(
                       'div',
                       {
-                        className: 'hsw-diff-split-row',
+                        className: 'hsw-prose-diff-old',
+                        'data-hsw-prose-removed': String(proseRemoved.length),
                         children: [
-                          jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.leftCls), children: row.left || ' ' }, 'l'),
-                          jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.rightCls), children: row.right || ' ' }, 'r')
+                          jsx('div', { className: 'hsw-prose-diff-old-h', children: 'Removed prose' }, 'hd'),
+                          jsx(
+                            'ul',
+                            {
+                              className: 'hsw-prose-diff-old-list',
+                              children: proseRemoved.map((ln, idx) => jsx('li', { children: ln || ' ' }, `pr-${idx}`))
+                            },
+                            'list'
+                          )
                         ]
                       },
-                      `sr-${idx}`
+                      'old'
                     )
-              )
+                  : null
+              ]
             },
-            'split'
+            'prose'
           )
-        : jsx(
-            'pre',
-            {
-              className: 'hsw-diff-block',
-              'data-hsw-diff-windowed': hunkWindow.windowed && !expandAllHunks ? '1' : undefined,
-              children: jsx('code', {
-                className: 'hsw-diff-code',
-                children: previewLines.map((ln, idx) =>
-                  jsx('span', { className: cn('hsw-diff-line', diffLineKind(ln)), children: ln || ' ' }, `dl-${idx}`)
+        : viewMode === 'split'
+          ? jsx(
+              'div',
+              {
+                className: 'hsw-diff-split',
+                children: splitRows.map((row, idx) =>
+                  row.kind === 'meta'
+                    ? jsx('div', { className: cn('hsw-diff-line hsw-diff-split-meta', row.cls), children: row.left || ' ' }, `sr-${idx}`)
+                    : jsxs(
+                        'div',
+                        {
+                          className: 'hsw-diff-split-row',
+                          children: [
+                            jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.leftCls), children: row.left || ' ' }, 'l'),
+                            jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.rightCls), children: row.right || ' ' }, 'r')
+                          ]
+                        },
+                        `sr-${idx}`
+                      )
                 )
-              })
-            },
-            'uni'
-          ),
+              },
+              'split'
+            )
+          : jsx(
+              'pre',
+              {
+                className: 'hsw-diff-block',
+                'data-hsw-diff-windowed': hunkWindow.windowed && !expandAllHunks ? '1' : undefined,
+                children: jsx('code', {
+                  className: 'hsw-diff-code',
+                  children: lineMeta.map(meta =>
+                    jsx(
+                      'span',
+                      {
+                        className: cn(
+                          'hsw-diff-line',
+                          meta.kind,
+                          meta.side !== 'meta' && meta.line > 0 && 'hsw-diff-line-selectable',
+                          selected && selected.idx === meta.idx && 'is-selected'
+                        ),
+                        'data-line': meta.line || undefined,
+                        'data-side': meta.side,
+                        title: meta.line > 0 ? `Line ${meta.line} — click to comment or quick-edit` : undefined,
+                        onClick: () => selectLine(meta),
+                        children: meta.ln || ' '
+                      },
+                      `dl-${meta.idx}`
+                    )
+                  )
+                })
+              },
+              'uni'
+            ),
       hunkWindow.windowed
         ? jsxs(
             'div',
@@ -5575,7 +5809,167 @@ const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
             },
             'more'
           )
-        : null
+        : null,
+      selected && selected.line > 0
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diff-review',
+              'data-hsw-diff-review': '1',
+              children: [
+                jsxs('div', {
+                  className: 'hsw-diff-review-head',
+                  children: [
+                    jsx('span', { className: 'hsw-mono', children: `${path || 'diff'}:${selected.line}` }, 'loc'),
+                    jsx('span', { className: 'hsw-dim', children: selected.side === 'old' ? ' (removed line)' : '' }, 'sd'),
+                    jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                    selected.side !== 'old'
+                      ? jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'hsw-link',
+                            'data-hsw-quick-edit-open': '1',
+                            onClick: () => startQuickEdit(selected),
+                            children: 'Quick edit'
+                          },
+                          'qe'
+                        )
+                      : null
+                  ]
+                }, 'hd'),
+                editing
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-diff-quick-edit',
+                        'data-hsw-quick-edit': '1',
+                        children: [
+                          jsx('textarea', {
+                            className: 'hsw-diff-comment-input',
+                            value: editDraft,
+                            rows: 2,
+                            'aria-label': 'Quick edit line',
+                            onChange: e => setEditDraft(e.target.value)
+                          }, 'inp'),
+                          jsxs('div', {
+                            className: 'hsw-diff-review-actions',
+                            children: [
+                              jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link',
+                                  disabled: Boolean(busy) || !canPost,
+                                  'data-hsw-quick-edit-apply': '1',
+                                  onClick: applyQuickEdit,
+                                  children: busy === 'edit' ? 'Saving…' : 'Apply quick edit'
+                                },
+                                'apply'
+                              ),
+                              jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link',
+                                  onClick: () => setEditing(null),
+                                  children: 'Cancel'
+                                },
+                                'cancel'
+                              )
+                            ]
+                          }, 'act')
+                        ]
+                      },
+                      'edit'
+                    )
+                  : jsxs(
+                      'div',
+                      {
+                        className: 'hsw-diff-comment-box',
+                        'data-hsw-comment-box': '1',
+                        children: [
+                          jsx('textarea', {
+                            className: 'hsw-diff-comment-input',
+                            value: draft,
+                            rows: 2,
+                            placeholder: 'Line-anchored review comment for @coder…',
+                            'aria-label': 'Review comment',
+                            'data-hsw-comment-input': '1',
+                            onChange: e => setDraft(e.target.value)
+                          }, 'inp'),
+                          jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-link',
+                              disabled: !draft.trim(),
+                              'data-hsw-comment-add': '1',
+                              onClick: addComment,
+                              children: 'Add comment'
+                            },
+                            'add'
+                          )
+                        ]
+                      },
+                      'comment'
+                    )
+              ]
+            },
+            `rv-${selected.idx}`
+          )
+        : null,
+      comments.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diff-comments',
+              'data-hsw-diff-comments': String(comments.length),
+              children: [
+                jsx('ul', {
+                  className: 'hsw-diff-comment-list',
+                  children: comments.map(c =>
+                    jsx(
+                      'li',
+                      {
+                        children: `${c.path || path || 'file'}:${c.line} (${c.side}) ${c.body}`
+                      },
+                      c.id
+                    )
+                  )
+                }, 'list'),
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-esc-btn is-approve',
+                    disabled: Boolean(busy) || !canPost,
+                    'data-hsw-request-changes': String(comments.length),
+                    onClick: submitChanges,
+                    children: busy === 'comments' ? 'Sending…' : labelFor(comments.length)
+                  },
+                  'submit'
+                )
+              ]
+            },
+            'comments'
+          )
+        : null,
+      failedSubmit && comments.length
+        ? jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-link',
+              'data-hsw-request-changes-retry': '1',
+              disabled: Boolean(busy) || !canPost,
+              onClick: submitChanges,
+              children: 'Retry Request Changes'
+            },
+            'retry'
+          )
+        : null,
+      note ? jsx('div', { className: 'hsw-dim hsw-mono hsw-diff-note', 'data-hsw-diff-note': note, children: note }, 'note') : null
     ]
   })
 })
@@ -5981,7 +6375,19 @@ const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, viewer = '',
           ? jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.unavailable') }, 'err')
           : bodyText
             ? isDiff
-              ? jsx(InlineDiffBlock, { text: bodyText }, 'diff')
+              ? jsx(
+                  InlineDiffBlock,
+                  {
+                    text: bodyText,
+                    t,
+                    ctx,
+                    viewer: viewer || resolveFallbackViewer(viewer),
+                    scopeId: (att && att.scope_id) || scopeId || '',
+                    artifactId: (att && (att.artifact_id || att.id)) || 0,
+                    path: (att && (att.path || att.name)) || ''
+                  },
+                  'diff'
+                )
               : jsx('pre', { className: cn('hsw-attach-pre', isNote && 'is-note'), children: bodyText }, 'pre')
             : jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.emptyPreview') }, 'emp')
     ]
@@ -6255,7 +6661,19 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
                   : jsx('img', { className: 'hsw-lightbox-img', src: content.blobUrl, alt: name }, 'img')
                 : content.text
                   ? isDiffAttachment(att, content.text)
-                    ? jsx(InlineDiffBlock, { text: content.text, t }, 'diff')
+                    ? jsx(
+                        InlineDiffBlock,
+                        {
+                          text: content.text,
+                          t,
+                          ctx,
+                          viewer: itemViewer,
+                          scopeId,
+                          artifactId: (att && (att.artifact_id || att.id)) || 0,
+                          path: (att && (att.path || att.name)) || ''
+                        },
+                        'diff'
+                      )
                     : jsx('pre', { className: 'hsw-attach-pre', children: content.text }, 'pre')
                   : jsx('div', { className: 'hsw-dim', children: t('attachments.unavailable') }, 'err')
           },
@@ -14245,6 +14663,259 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
   })
 })
 
+
+// ── Wave 28.20: 🔴/🟡/🟢 Attention-Zone Receipt & compensating external undo ────────────────
+
+const revAttentionSource = data => {
+  if (!data || typeof data !== 'object') return null
+  const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const receipt = data.review_receipt || data.completion_receipt || data.receipt || active.review_receipt || active.completion_receipt || {}
+  const zones =
+    data.attention_zones ||
+    receipt.attention_zones ||
+    active.attention_zones ||
+    (receipt.zones && typeof receipt.zones === 'object' ? receipt : null)
+  if (zones && (zones.red || zones.yellow || zones.green || zones.zones)) {
+    const parked =
+      (Array.isArray(zones.parked_followups) && zones.parked_followups) ||
+      (Array.isArray(receipt.parked_followups) && receipt.parked_followups) ||
+      (Array.isArray(data.parked_followups) && data.parked_followups) ||
+      []
+    return { zones, parked }
+  }
+  const parked =
+    (Array.isArray(data.parked_followups) && data.parked_followups) ||
+    (Array.isArray(receipt.parked_followups) && receipt.parked_followups) ||
+    []
+  if (parked.length) {
+    return {
+      zones: {
+        red: parked.map((p, i) => ({
+          id: `parked-${i}`,
+          kind: 'parked_followup',
+          title: (p && (p.title || p.path)) || `Parked follow-up ${i + 1}`,
+          detail: (p && (p.reason || p.detail)) || 'Flagged by the anti-gold-plating gate',
+          zone: 'red',
+          emoji: '🔴'
+        })),
+        yellow: [],
+        green: [],
+        counts: { red: parked.length, yellow: 0, green: 0, total: parked.length },
+        parked_followups: parked,
+        momentum_chips: []
+      },
+      parked
+    }
+  }
+  return null
+}
+
+const revZoneList = (zones, key) => {
+  const node = zones && zones.zones && zones.zones[key]
+  if (node && Array.isArray(node.items)) return node.items
+  const direct = zones && zones[key]
+  return Array.isArray(direct) ? direct : []
+}
+
+const revZoneCount = (zones, key) => {
+  const list = revZoneList(zones, key)
+  const node = zones && zones.zones && zones.zones[key]
+  if (!list.length && node && Number(node.count)) return Number(node.count)
+  return list.length
+}
+
+const revParkedFollowups = (zones, parked) => {
+  const list = Array.isArray(parked) ? parked : []
+  if (list.length) return list
+  if (zones && Array.isArray(zones.parked_followups)) return zones.parked_followups
+  return revZoneList(zones, 'red').filter(it => it && (it.kind === 'parked_followup' || it.parked === true))
+}
+
+const revMomentumChips = zones => {
+  const chips = zones && Array.isArray(zones.momentum_chips) ? zones.momentum_chips : []
+  if (chips.length) return chips
+  return [
+    { id: 'approve_all', label: 'Approve & land', action: 'approve_all', tone: 'primary' },
+    { id: 'request_changes', label: 'Request changes', action: 'request_changes', tone: 'neutral' }
+  ]
+}
+
+const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
+  t,
+  ctx,
+  viewer = '',
+  scopeId = '',
+  data,
+  onMutate = null,
+  onMomentum = null
+}) {
+  const src = revAttentionSource(data)
+  if (!src) return null
+  const { zones, parked } = src
+  const parkedList = revParkedFollowups(zones, parked)
+  const chips = revMomentumChips(zones)
+  const canPost = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
+  const sendChip = async chip => {
+    if (typeof onMomentum === 'function') {
+      try {
+        onMomentum(chip)
+      } catch {
+        /* optional */
+      }
+    }
+    if (!canPost || !chip) return
+    if (chip.action === 'request_changes' || chip.action === 'focus_red' || chip.action === 'approve_all' || chip.action === 'undo') return
+    try {
+      await revPost(ctx, viewer, revScopeId(data, scopeId), { action: chip.action || 'say', body: chip.label || '' })
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      /* chip actions degrade silently */
+    }
+  }
+  const zoneBlock = (key, emoji, label, node, collapsed) => {
+    const items = revZoneList(zones, key)
+    const count = Math.max(items.length, revZoneCount(zones, key))
+    if (!count && !items.length) return null
+    const summary = `${emoji} ${label}`
+    const row = jsxs(
+      'div',
+      {
+        className: `hsw-attn-zone is-${key}`,
+        'data-attention-zone': key,
+        'data-attention-count': String(count),
+        children: [
+          jsx('div', { className: 'hsw-attn-zone-head', children: summary }, 'hd'),
+          items.length
+            ? jsx(
+                'ul',
+                {
+                  className: 'hsw-attn-zone-list',
+                  children: items.map((it, idx) =>
+                    jsx(
+                      'li',
+                      {
+                        className: 'hsw-attn-item',
+                        'data-attn-kind': String((it && it.kind) || 'item'),
+                        children: jsxs('span', {
+                          children: [
+                            jsx('strong', { children: String((it && (it.title || it.path)) || `Item ${idx + 1}`) }, 't'),
+                            key === 'yellow' && it && it.why
+                              ? jsx('span', { className: 'hsw-dim', children: ` — ${String(it.why)}` }, 'w')
+                              : it && it.detail
+                                ? jsx('span', { className: 'hsw-dim', children: ` — ${String(it.detail)}` }, 'd')
+                                : null
+                          ]
+                        })
+                      },
+                      String((it && it.id) || `${key}-${idx}`)
+                    )
+                  )
+                },
+                'list'
+              )
+            : null
+        ]
+      },
+      key
+    )
+    if (!collapsed) return row
+    return jsxs('details', { className: 'hsw-attn-zone-details', 'data-attention-zone-details': key, children: [jsx('summary', { children: summary }, 'sum'), row] }, key)
+  }
+  return jsxs('section', {
+    className: 'hsw-attn-zones',
+    'data-attention-zones': '1',
+    'data-attention-show-first': String((zones && zones.show_first) || 'red'),
+    'aria-label': 'Attention Zone receipt',
+    children: [
+      jsx('div', { className: 'hsw-attn-title', children: 'Attention Zones' }, 'title'),
+      zoneBlock('red', '🔴', 'Red Zone', zones, false),
+      zoneBlock('yellow', '🟡', 'Yellow Zone', zones, false),
+      zoneBlock('green', '🟢', 'Green Zone', zones, true),
+      parkedList.length
+        ? jsxs('div', {
+            className: 'hsw-attn-parked',
+            'data-parked-followups': String(parkedList.length),
+            children: [
+              jsx('strong', { children: `Parked follow-ups (${parkedList.length})` }, 'h'),
+              jsx('ul', {
+                className: 'hsw-attn-parked-list',
+                children: parkedList.map((p, idx) =>
+                  jsx('li', { children: `${(p && (p.path || p.title)) || p} — ${(p && (p.reason || p.detail)) || 'out of scope'}` }, `pf-${idx}`)
+                )
+              }, 'list')
+            ]
+          }, 'parked')
+        : null,
+      jsx('div', {
+        className: 'hsw-attn-chips',
+        'data-momentum-chips': String(chips.length),
+        children: chips.map(chip =>
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-pill hsw-attn-chip',
+              'data-hsw-momentum-chip': String(chip.action || chip.id || 'chip'),
+              onClick: () => sendChip(chip),
+              children: String(chip.label || chip.action || 'Next')
+            },
+            String(chip.id || chip.action || chip.label)
+          )
+        )
+      }, 'chips')
+    ]
+  })
+})
+
+const UndoExternalButton = memo(function UndoExternalButton({ t, ctx, viewer, scopeId = '', data, onMutate = null }) {
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
+  const target = revScopeId(data, scopeId)
+  const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
+  if (!canAct) return null
+  const undoExternal = async () => {
+    if (busy) return
+    setBusy(true)
+    setNote('')
+    try {
+      const out = await revPost(ctx, viewer, target, { action: 'undo_scope', external: true })
+      const scopes = Array.isArray(out && out.scopes) ? out.scopes : []
+      const first = scopes[0] || out || {}
+      const count = Number(first.compensated_count ?? out?.compensated_count ?? first.reverted_count ?? 0)
+      if (out && out.ok) {
+        setNote(count > 0 ? `Compensated ${count} external mutation(s)` : 'No external mutations to compensate')
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setNote((out && out.error) || 'External undo failed')
+      }
+    } catch {
+      setNote('External undo failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return jsxs('span', {
+    className: 'hsw-rev-action',
+    'data-rev-action': 'undo-external',
+    children: [
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-head-btn hsw-head-tool-btn',
+          disabled: busy,
+          title: '/swarm undo --external',
+          'data-hsw-undo-external': '1',
+          onClick: undoExternal,
+          children: busy ? 'Compensating…' : 'Undo external'
+        },
+        'btn'
+      ),
+      note ? jsx('span', { className: 'hsw-dim hsw-mono hsw-rev-note', 'data-rev-note': note, children: note }, 'note') : null
+    ]
+  })
+})
+
 const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, scopeId = '', data, onMutate = null }) {
   const target = revScopeId(data, scopeId)
   if (!target) return null
@@ -14253,7 +14924,9 @@ const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, sc
     'data-rev-strip': '1',
     children: [
       jsx(ProofCapsuleButton, { t, ctx, viewer, scopeId: target, data }, 'capsule'),
-      jsx(UndoMergeButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo')
+      jsx(UndoMergeButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo'),
+      jsx(UndoExternalButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo-external'),
+      jsx(AttentionZoneReceipt, { t, ctx, viewer, scopeId: target, data, onMutate }, 'attention-zones')
     ]
   })
 })
@@ -24209,6 +24882,7 @@ const Panel = memo(function Panel({
         },
         'body'
       ),
+      jsx(OutboxTray, { t, ctx, viewer, scopeId, data, onMutate }, 'outbox-tray'),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
       jsx(
         SwarmSection,
@@ -28590,6 +29264,393 @@ const __HSW_DEFAULT_EXPORT__ = {
 return { __HSW_DEFAULT_EXPORT__ }
 })()
 const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_29
+
+// ── module 18-outbox.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_30 = (() => {
+// ── Wave 28.20: Visual Outbox Staging Tray (`.swarm/outbox/`) ───────────────────────────────
+//
+// Batch external MCP/API mutations and IaC `apply` plans as editable dry-run cards. Every card
+// can be edited before landing, approved in one `[Approve & Execute All]` batch, and rolled back
+// with `/swarm undo --external` compensating descriptors. Degrades to nothing when the room has
+// no staged cards; a failed action keeps the user's edits and selection for an instant retry.
+
+const OUTBOX_KIND_LABEL = {
+  iac: 'IaC plan',
+  mcp: 'MCP mutation',
+  api: 'API mutation',
+  external: 'External mutation'
+}
+
+const outboxCardsFromData = data => {
+  if (!data || typeof data !== 'object') return []
+  const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const raw =
+    data.outbox_cards ||
+    data.outbox ||
+    active.outbox_cards ||
+    active.outbox ||
+    (data.overview && (data.overview.outbox_cards || data.overview.outbox)) ||
+    []
+  if (Array.isArray(raw)) return raw.filter(Boolean)
+  if (raw && typeof raw === 'object' && Array.isArray(raw.cards)) return raw.cards.filter(Boolean)
+  return []
+}
+
+const outboxCardKey = card => String((card && (card.card_id || card.cardId || card.id || card.approval_id)) || '')
+
+const outboxIsPending = card => String((card && card.status) || 'pending').toLowerCase() === 'pending'
+
+const outboxCardKind = card => {
+  const kind = String((card && (card.kind || card.type)) || 'external').toLowerCase()
+  if (kind.includes('iac') || kind.includes('terraform')) return 'iac'
+  if (kind.includes('mcp')) return 'mcp'
+  if (kind.includes('api') || kind.includes('http')) return 'api'
+  return kind || 'external'
+}
+
+OutboxTray = memo(function OutboxTray({
+  t,
+  ctx,
+  viewer = '',
+  scopeId = '',
+  data,
+  onMutate = null
+}) {
+  const initial = outboxCardsFromData(data)
+  const [cards, setCards] = useState(initial)
+  const [selected, setSelected] = useState(() => initial.filter(outboxIsPending).map(outboxCardKey))
+  const [edits, setEdits] = useState({})
+  const [openDiff, setOpenDiff] = useState({})
+  const [busy, setBusy] = useState('')
+  const [note, setNote] = useState('')
+  const [loaded, setLoaded] = useState(false)
+  const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
+  const targetScope = String(scopeId && scopeId !== 'all' ? scopeId : (data && data.active_scope && data.active_scope.scope_id) || '')
+
+  const applyLoaded = list => {
+    const clean = Array.isArray(list) ? list.filter(Boolean) : []
+    setCards(clean)
+    setSelected(clean.filter(outboxIsPending).map(outboxCardKey))
+    setEdits({})
+  }
+
+  const loadCards = async () => {
+    if (!canAct) return
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope || '',
+          action: 'outbox_list'
+        })
+      })
+      if (out && out.ok) {
+        applyLoaded(out.cards || [])
+        setLoaded(true)
+        if (out.error) setNote(String(out.error))
+      } else {
+        setLoaded(true)
+        setNote((out && out.error) || 'Outbox unavailable')
+      }
+    } catch {
+      setLoaded(true)
+      setNote('Outbox unavailable')
+    }
+  }
+
+  useEffect(() => {
+    if (!canAct) return
+    loadCards()
+  }, [viewer, targetScope, canAct])
+
+  useEffect(() => {
+    const incoming = outboxCardsFromData(data)
+    if (incoming.length) {
+      setCards(incoming)
+      setSelected(prev => {
+        const pending = incoming.filter(outboxIsPending).map(outboxCardKey)
+        const keep = prev.filter(k => pending.includes(k))
+        return keep.length ? keep : pending
+      })
+    }
+  }, [data])
+
+  if (!cards.length) return null
+
+  const pendingKeys = cards.filter(outboxIsPending).map(outboxCardKey)
+  const selectedSet = new Set(selected)
+  const toggleCard = key =>
+    setSelected(prev => (prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]))
+  const toggleAll = () => setSelected(selected.length >= pendingKeys.length ? [] : [...pendingKeys])
+
+  const editField = (key, field, value) =>
+    setEdits(prev => ({ ...prev, [key]: { ...(prev[key] || {}), [field]: value } }))
+
+  const currentCommand = card => {
+    const key = outboxCardKey(card)
+    const ed = edits[key] || {}
+    return ed.command !== undefined ? ed.command : String(card.command || '')
+  }
+
+  const overridesPayload = () => {
+    const out = {}
+    for (const key of Object.keys(edits)) {
+      const ed = edits[key] || {}
+      if (ed.command !== undefined || ed.args !== undefined) {
+        const card = cards.find(c => outboxCardKey(c) === key)
+        out[key] = {
+          ...(ed.command !== undefined ? { command: ed.command } : {}),
+          ...(ed.args !== undefined ? { args: ed.args } : {}),
+          ...(card ? { tool_name: card.tool_name || '' } : {})
+        }
+      }
+    }
+    return out
+  }
+
+  const approveAll = async () => {
+    if (!canAct || busy || !selected.length) return
+    setBusy('approve')
+    setNote('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope || '',
+          action: 'outbox_batch_approve',
+          card_ids: selected,
+          overrides: overridesPayload(),
+          execute: true,
+          approve_and_execute: true,
+          reason: 'Approved & executed from Visual Outbox tray'
+        })
+      })
+      if (out && out.ok) {
+        const count = Number(out.count || (out.approved && out.approved.length) || selected.length)
+        const compCount = Number((out.compensation_descriptors && out.compensation_descriptors.length) || 0)
+        setNote(`Approved & executed ${count} card(s) · ${compCount} compensation descriptor(s)`)
+        setEdits({})
+        if (typeof onMutate === 'function') onMutate()
+        await loadCards()
+      } else {
+        setNote((out && out.error) || 'Batch approval failed — selection kept for retry')
+      }
+    } catch {
+      setNote('Batch approval failed — selection kept for retry')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const rejectSelected = async () => {
+    if (!canAct || busy || !selected.length) return
+    setBusy('reject')
+    setNote('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope || '',
+          action: 'outbox_batch_reject',
+          card_ids: selected,
+          reason: 'Rejected from Visual Outbox tray'
+        })
+      })
+      if (out && out.ok) {
+        setNote(`Rejected ${Number(out.count || selected.length)} card(s)`)
+        if (typeof onMutate === 'function') onMutate()
+        await loadCards()
+      } else {
+        setNote((out && out.error) || 'Reject failed')
+      }
+    } catch {
+      setNote('Reject failed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const undoExternal = async () => {
+    if (!canAct || busy) return
+    setBusy('undo')
+    setNote('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope || '',
+          action: 'undo_scope',
+          external: true
+        })
+      })
+      const scopes = Array.isArray(out && out.scopes) ? out.scopes : []
+      const first = scopes[0] || out || {}
+      const count = Number(first.compensated_count ?? (out && out.compensated_count) ?? first.reverted_count ?? 0)
+      if (out && out.ok) {
+        setNote(count > 0 ? `Compensated ${count} external mutation(s)` : 'No external mutations to compensate')
+        if (typeof onMutate === 'function') onMutate()
+        await loadCards()
+      } else {
+        setNote((out && out.error) || 'External undo failed')
+      }
+    } catch {
+      setNote('External undo failed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return jsxs('section', {
+    className: 'hsw-outbox',
+    'data-hsw-outbox': '1',
+    'aria-label': 'Visual Outbox staging tray',
+    children: [
+      jsxs('div', {
+        className: 'hsw-outbox-head',
+        children: [
+          jsx('strong', { children: 'Visual Outbox' }, 'title'),
+          jsx('span', { className: 'hsw-pill hsw-pill-wait', 'data-outbox-count': String(pendingKeys.length), children: `${pendingKeys.length} pending` }, 'cnt'),
+          jsx('span', { className: 'hsw-dim hsw-mono', children: '.swarm/outbox/' }, 'dir'),
+          jsx('span', { className: 'hsw-spacer' }, 'sp'),
+          pendingKeys.length
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-link',
+                  'data-outbox-select-all': '1',
+                  onClick: toggleAll,
+                  children: selected.length >= pendingKeys.length ? 'Clear selection' : 'Select all'
+                },
+                'all'
+              )
+            : null
+        ]
+      }, 'head'),
+      jsx('div', {
+        className: 'hsw-outbox-cards',
+        children: cards.map(card => {
+          const key = outboxCardKey(card)
+          const kind = outboxCardKind(card)
+          const pending = outboxIsPending(card)
+          const isChecked = selectedSet.has(key)
+          const comp = card.compensation && typeof card.compensation === 'object' ? card.compensation : null
+          const diffOpen = Boolean(openDiff[key])
+          return jsxs('article', {
+            className: cn('hsw-outbox-card', `is-${kind}`, !pending && 'is-resolved'),
+            'data-outbox-card': key,
+            'data-outbox-kind': kind,
+            'data-outbox-status': String(card.status || 'pending'),
+            children: [
+              jsxs('div', {
+                className: 'hsw-outbox-card-head',
+                children: [
+                  jsx('input', {
+                    type: 'checkbox',
+                    checked: isChecked,
+                    disabled: !pending,
+                    'aria-label': `Select ${card.title || key}`,
+                    'data-outbox-select': key,
+                    onChange: () => toggleCard(key)
+                  }, 'chk'),
+                  jsx('span', { className: 'hsw-pill', children: OUTBOX_KIND_LABEL[kind] || kind }, 'kind'),
+                  jsx('strong', { className: 'hsw-outbox-title hsw-ellipsis', children: String(card.title || card.command || key) }, 'ttl'),
+                  jsx('span', { className: 'hsw-dim hsw-mono', children: String(card.status || 'pending') }, 'st')
+                ]
+              }, 'hd'),
+              pending
+                ? jsx('input', {
+                    type: 'text',
+                    className: 'hsw-outbox-edit hsw-mono',
+                    value: currentCommand(card),
+                    'aria-label': `Editable dry-run command for ${card.title || key}`,
+                    'data-outbox-command-input': key,
+                    onChange: e => editField(key, 'command', e.target.value)
+                  }, 'cmd')
+                : jsx('div', { className: 'hsw-outbox-cmd hsw-mono', children: String(card.command || '') }, 'cmd'),
+              card.plan_diff
+                ? jsxs('div', {
+                    className: 'hsw-outbox-diff',
+                    children: [
+                      jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-link',
+                          'data-outbox-diff-toggle': key,
+                          onClick: () => setOpenDiff(prev => ({ ...prev, [key]: !prev[key] })),
+                          children: diffOpen ? 'Hide plan diff' : 'Show plan diff'
+                        },
+                        'tog'
+                      ),
+                      diffOpen ? jsx(InlineDiffBlock, { text: String(card.plan_diff), t }, 'diff') : null
+                    ]
+                  }, 'diff')
+                : null,
+              comp
+                ? jsx('div', {
+                    className: 'hsw-outbox-comp hsw-dim hsw-mono',
+                    'data-outbox-compensation': key,
+                    children: `Undo: ${String(comp.action || 'rollback')} · ${String(comp.target || comp.command || comp.tool || '')}`
+                  }, 'comp')
+                : null,
+              card.reason ? jsx('div', { className: 'hsw-dim hsw-outbox-reason', children: String(card.reason) }, 'why') : null
+            ]
+          }, key)
+        })
+      }, 'cards'),
+      jsxs('div', {
+        className: 'hsw-outbox-actions',
+        children: [
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-esc-btn is-approve',
+              disabled: Boolean(busy) || !canAct || !selected.length,
+              'data-outbox-action': 'approve-execute-all',
+              onClick: approveAll,
+              children: busy === 'approve' ? 'Approving…' : `Approve & Execute All${selected.length ? ` (${selected.length})` : ''}`
+            },
+            'approve'
+          ),
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-esc-btn is-cancel',
+              disabled: Boolean(busy) || !canAct || !selected.length,
+              'data-outbox-action': 'reject-selected',
+              onClick: rejectSelected,
+              children: busy === 'reject' ? 'Rejecting…' : 'Reject selected'
+            },
+            'reject'
+          ),
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-head-btn hsw-head-tool-btn',
+              disabled: Boolean(busy) || !canAct,
+              title: '/swarm undo --external',
+              'data-outbox-action': 'undo-external',
+              onClick: undoExternal,
+              children: busy === 'undo' ? 'Compensating…' : 'Undo external (/swarm undo --external)'
+            },
+            'undo'
+          )
+        ]
+      }, 'actions'),
+      note ? jsx('div', { className: 'hsw-dim hsw-mono hsw-outbox-note', 'data-outbox-note': note, role: 'status', children: note }, 'note') : null
+    ]
+  })
+})
+return {  }
+})()
 
 // ── exports ──────────────────────────────────────────────────────────────
 export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage }
