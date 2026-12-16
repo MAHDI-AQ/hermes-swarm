@@ -1,0 +1,30 @@
+name: sre-incident
+title: SRE incident response
+summary: Triage a live incident, apply a safe mitigation, verify recovery and write the follow-up actions.
+topology: flat
+first_turn: triage
+steps:
+  - name: triage
+    role: devops
+    objective: >-
+      Triage the incident: state impact, timeline, affected services and the read-only diagnostics you ran
+      (`kubectl get/describe/logs`, `terraform plan`, dashboards). Do not run destructive commands. Goal: {goal}
+  - name: mitigate
+    role: devops
+    depends_on: [triage]
+    objective: >-
+      Propose and apply the safest reversible mitigation; any apply/delete/rollout/destroy action must be staged
+      to the Visual Outbox with its plan diff for human approval instead of executed directly. Goal: {goal}
+  - name: verify-recovery
+    role: verifier
+    depends_on: [mitigate]
+    requires_verdict: true
+    objective: >-
+      Verify the service recovered with the incident's health checks and metrics, confirm no secondary
+      regressions and submit PASS or FAIL. Goal: {goal}
+  - name: postmortem
+    role: documenter
+    depends_on: [verify-recovery]
+    objective: >-
+      Write a blameless post-incident summary: root cause, timeline, what mitigated it and concrete follow-up
+      tasks with owners. Goal: {goal}

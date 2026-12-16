@@ -1,0 +1,31 @@
+name: perf-bench
+title: Performance benchmark
+summary: Measure a baseline, optimize against a numeric target and verify the benchmark result with evidence.
+topology: flat
+first_turn: baseline
+steps:
+  - name: baseline
+    role: perf
+    objective: >-
+      Record a repeatable baseline benchmark for the target workload (command, environment, warmup, runs,
+      median/p95 and units) before changing code. Goal: {goal}
+  - name: optimize
+    role: coder
+    depends_on: [baseline]
+    objective: >-
+      Implement the smallest performance change that moves the benchmark toward the target without breaking
+      existing tests; keep the diff focused on the hot path. Goal: {goal}
+  - name: measure
+    role: perf
+    depends_on: [optimize]
+    objective: >-
+      Re-run the same benchmark command in the same environment, compare against the baseline and report the
+      numeric delta and whether the target was met. Goal: {goal}
+    evidence_cmd: ""
+  - name: verify
+    role: verifier
+    depends_on: [measure]
+    requires_verdict: true
+    objective: >-
+      Independently run the benchmark and the test suite, sanity-check the numbers against the baseline and
+      submit PASS or FAIL. Goal: {goal}
