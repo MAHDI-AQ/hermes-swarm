@@ -293,7 +293,7 @@ _SWARM_LAUNCH_PLANNED = (
 )
 
 
-def _fused_launch(ctx: Any, goal: str, session: str, *, run_mode: str = "") -> dict[str, Any]:
+def _fused_launch(ctx: Any, goal: str, session: str, *, run_mode: str = "", topology: str = "") -> dict[str, Any]:
     """One-call launch: ``hive_scope(action='launch', goal=..., auto_team=True)`` (fail-safe)."""
     dispatch_tool = getattr(ctx, "dispatch_tool", None)
     if not callable(dispatch_tool):
@@ -301,6 +301,9 @@ def _fused_launch(ctx: Any, goal: str, session: str, *, run_mode: str = "") -> d
     args: dict[str, Any] = {"action": "launch", "goal": goal, "auto_team": True}
     if run_mode in ("room", "pyramid"):
         args["interaction_mode"] = run_mode
+    if topology:
+        args["topology"] = topology
+        args["orchestration_mode"] = topology
     try:
         out = dispatch_tool(
             "hive_scope",
@@ -353,7 +356,7 @@ def _launch_progress_lines(
     return "\n".join(lines)
 
 
-def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "", run_mode: str = "") -> str:
+def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "", run_mode: str = "", topology: str = "") -> str:
     route_key = (inject_key or "").strip() or _rs._session_env_key()
     if not route_key:
         return (
@@ -381,7 +384,7 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
 
     # v26.0 Wave 3.1: one fused call opens the scope, runs the preflight, sizes the team,
     # plans the initial DAG and dispatches turn 1. The injected turn then only steers.
-    fused = _fused_launch(ctx, goal, session, run_mode=run_mode) if goal else {}
+    fused = _fused_launch(ctx, goal, session, run_mode=run_mode, topology=topology) if goal else {}
     if fused:
         profile = fused.get("profile") or {}
         team = fused.get("team") or {}
@@ -411,6 +414,22 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
                     f"  ✓ Mode — interaction {run_mode} (this run)\n  ✓ Plan —",
                     1,
                 )
+            if topology:
+                head = head.replace(
+                    "  ✓ Plan —",
+                    f"  ✓ Topology — {topology} (this run)\n  ✓ Plan —",
+                    1,
+                )
+                if "  ✓ Topology —" not in head:
+                    head = head.replace(
+                        "\n  Next:",
+                        f"\n  ✓ Topology — {topology} (this run)\n  Next:",
+                        1,
+                    )
+                try:
+                    _persist_scope_topology(session, str(fused.get("scope_id") or ""), topology)
+                except Exception:
+                    pass
         else:
             reason = str(dispatch.get("blocked_by") or dispatch.get("reason") or "host refused")
             content = _SWARM_LAUNCH_PLANNED.format(reason=reason, **bits)
@@ -419,6 +438,12 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
                 f"{len(team.get('lanes') or [])} lane(s) planned; first turn needs one more call "
                 f"({reason}).\n  /swarm status shows the board."
             )
+            if topology:
+                head += f"\n  Topology — {topology} (this run)"
+                try:
+                    _persist_scope_topology(session, str(fused.get("scope_id") or ""), topology)
+                except Exception:
+                    pass
         try:
             if _deliver(content):
                 return head
@@ -1407,6 +1432,9 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     profile = _active_profile(data)
     if profile:
         lines.append(_profile_line(profile))
+    topo_line = _topology_line(data)
+    if topo_line:
+        lines.append(topo_line)
     health_line = _watchdog_health_line()
     if health_line:
         lines.append(health_line)
@@ -1424,6 +1452,10 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
 def _render_detail(data: dict[str, Any]) -> str:
     """The board view behind ``/swarm status --verbose``."""
     lines: list[str] = []
+
+    topo_line = _topology_line(data)
+    if topo_line:
+        lines.append(topo_line)
 
     steps = data.get("steps") or []
     if steps:
@@ -1540,6 +1572,16 @@ def _status_text(
             if isinstance(campaign, Mapping) and campaign and not isinstance(payload.get("campaign"), Mapping):
                 payload["campaign"] = dict(campaign)
             payload["awaiting"] = awaiting
+    topo_info = _topology_info(payload, session=session, ref=str(payload.get("scope_id") or ref or ""))
+    if topo_info:
+        for key in ("mode", "reason", "critical_steps", "total_steps", "parallel_speedup_factor"):
+            if topo_info.get(key) is not None:
+                if key == "mode":
+                    payload.setdefault("topology", topo_info["mode"])
+                elif key == "reason":
+                    payload.setdefault("topology_reason", topo_info["reason"])
+                else:
+                    payload.setdefault(key, topo_info[key])
     if not verbose:
         return _render_digest(payload, show_ref=show_ref)
     detail = _render_detail(payload)
@@ -3278,6 +3320,250 @@ def _strip_interaction_flags(raw: str) -> tuple[str, str]:
     return mode, " ".join(words).strip()
 
 
+def _topologies_module() -> Any:
+    """Load ``_protocols.topologies`` (Wave 28.9A) in package or flat load mode."""
+    try:
+        if __package__:
+            return importlib.import_module(f"{__package__}._protocols.topologies")
+        return importlib.import_module("_protocols.topologies")
+    except Exception:
+        pass
+    try:
+        root = str(Path(__file__).resolve().parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module("_protocols.topologies")
+    except Exception:
+        return None
+
+
+def _strip_topology_flags(raw: str) -> tuple[str, str]:
+    """Strip ``--mode <mode>`` / ``--topology <mode>`` (also ``=`` form) from arguments."""
+    mode = ""
+    words = (raw or "").split()
+    rest: list[str] = []
+    idx = 0
+    while idx < len(words):
+        word = words[idx]
+        low = word.lower()
+        if low in ("--mode", "--topology", "--orchestration-mode"):
+            if idx + 1 < len(words) and not words[idx + 1].startswith("-"):
+                mode = words[idx + 1].strip()
+                idx += 2
+                continue
+            if idx + 1 < len(words):
+                mode = words[idx + 1].strip()
+            idx += 2
+            continue
+        if low.startswith(("--mode=", "--topology=", "--orchestration-mode=")):
+            mode = word.split("=", 1)[1].strip()
+            idx += 1
+            continue
+        rest.append(word)
+        idx += 1
+    return mode, " ".join(rest).strip()
+
+
+def _normalize_topology_arg(raw: str) -> tuple[str, str]:
+    """Return ``(canonical_mode, error_text)`` for a user-supplied ``--mode`` argument."""
+    token = str(raw or "").strip()
+    if not token:
+        return "", ""
+    topo = _topologies_module()
+    if topo is None:
+        return "", "hermes-swarm: topology engine is unavailable on this host."
+    try:
+        mode = topo.normalize_topology(token)
+        return mode, ""
+    except Exception:
+        modes = ", ".join(getattr(topo, "TOPOLOGY_IDS", ()) or ())
+        return "", (
+            f"hermes-swarm: unknown topology '{_rs._flat(token, 40)}'.\n"
+            f"  choose one of: {modes or 'solo, sequential, parallel, router, hierarchical, generator_critic, iterative_refinement, handoff, group_chat, magentic, blackboard, hitl'}\n"
+            "  example: /swarm --mode parallel <goal>"
+        )
+
+
+def _topology_info(data: Mapping[str, Any] | None = None, *, session: str = "", ref: str = "") -> dict[str, Any]:
+    """Collect topology mode + CriticalSteps metrics from payload and/or the live scope row."""
+    out: dict[str, Any] = {}
+    if isinstance(data, Mapping):
+        for src in (
+            data,
+            data.get("scope_metrics") if isinstance(data.get("scope_metrics"), Mapping) else None,
+            (data.get("overview") or {}).get("scope_metrics") if isinstance(data.get("overview"), Mapping) and isinstance((data.get("overview") or {}).get("scope_metrics"), Mapping) else None,
+            data.get("graph", {}).get("timeline") if isinstance(data.get("graph"), Mapping) and isinstance(data.get("graph", {}).get("timeline"), Mapping) else None,
+        ):
+            if not isinstance(src, Mapping):
+                continue
+            for key in ("topology", "topology_mode", "mode"):
+                raw = src.get(key)
+                if isinstance(raw, Mapping):
+                    raw = raw.get("mode") or raw.get("topology")
+                if isinstance(raw, str) and raw.strip() and raw.strip() != "auto":
+                    out.setdefault("mode", raw.strip())
+            for src_key, dst_key in (
+                ("topology_reason", "reason"),
+                ("reason", "reason"),
+                ("critical_steps", "critical_steps"),
+                ("total_steps", "total_steps"),
+                ("parallel_speedup_factor", "parallel_speedup_factor"),
+            ):
+                val = src.get(src_key)
+                if val is not None and dst_key not in out:
+                    out[dst_key] = val
+        active = data.get("active_scope") if isinstance(data.get("active_scope"), Mapping) else None
+        if active is not None:
+            lp = active.get("loop_spec") if isinstance(active.get("loop_spec"), Mapping) else None
+            if lp:
+                lp_mode = str(lp.get("selected_topology") or lp.get("topology") or lp.get("orchestration_mode") or "").strip()
+                if lp_mode and lp_mode != "auto" and "mode" not in out:
+                    out["mode"] = lp_mode
+    if (not out.get("mode") or out.get("critical_steps") is None) and (session or ref):
+        db_info = _topology_info_from_scope(session, ref or str((data or {}).get("scope_id") or ""))
+        for key, val in db_info.items():
+            if val is not None and (key not in out or out.get(key) in (None, "")):
+                out[key] = val
+    return out
+
+
+def _topology_info_from_scope(session: str, scope_ref: str = "") -> dict[str, Any]:
+    if not session and not scope_ref:
+        return {}
+    conn = None
+    must_close = False
+    try:
+        conn, must_close, scope_id, _err = _reversibility_conn(session, scope_ref)
+    except Exception:
+        return {}
+    if conn is None:
+        return {}
+    try:
+        bus_mod = _rs._bus_mod()
+        scope = dict(bus_mod.scope_get(conn, scope_id) or {}) if bus_mod is not None else {}
+        def _lp_parse(raw: Any) -> dict[str, Any]:
+            if isinstance(raw, Mapping):
+                return dict(raw)
+            try:
+                parsed = json.loads(str(raw or "{}"))
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        lp = _lp_parse(scope.get("loop_spec_json"))
+        metrics: dict[str, Any] = {}
+        selection: dict[str, Any] = {}
+        telemetry: dict[str, Any] = {}
+        kv_get = getattr(bus_mod, "runtime_kv_get", None) if bus_mod is not None else None
+        if callable(kv_get):
+            for key, var in (("scope_metrics", "metrics"), ("topology_selection", "selection"), ("critical_telemetry", "telemetry")):
+                try:
+                    val = kv_get(conn, scope_id, key, default={}) or {}
+                except Exception:
+                    val = {}
+                if isinstance(val, dict):
+                    if var == "metrics":
+                        metrics = val
+                    elif var == "selection":
+                        selection = val
+                    else:
+                        telemetry = val
+        info: dict[str, Any] = {}
+        mode = str(
+            lp.get("selected_topology") or lp.get("topology") or selection.get("mode")
+            or metrics.get("topology") or lp.get("orchestration_mode") or ""
+        ).strip()
+        if mode and mode != "auto":
+            info["mode"] = mode
+        reason = str(lp.get("topology_reason") or selection.get("reason") or metrics.get("topology_reason") or "").strip()
+        if reason:
+            info["reason"] = reason
+        source = telemetry or metrics
+        for key in ("critical_steps", "total_steps", "parallel_speedup_factor"):
+            if source.get(key) is not None:
+                info[key] = source.get(key)
+            elif metrics.get(key) is not None:
+                info[key] = metrics.get(key)
+        return info
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                _rs._close_conn(conn, force_close=must_close)
+            except Exception:
+                pass
+
+
+def _topology_metric_text(val: Any) -> str:
+    try:
+        num_v = float(val)
+    except (TypeError, ValueError):
+        return str(val or "0")
+    if abs(num_v - round(num_v)) < 1e-9:
+        return str(int(round(num_v)))
+    return f"{num_v:.2f}".rstrip("0").rstrip(".")
+
+
+def _topology_line(data: Mapping[str, Any] | None = None, *, info: Mapping[str, Any] | None = None) -> str:
+    topo = dict(info) if isinstance(info, Mapping) else _topology_info(data)
+    mode = str(topo.get("mode") or "").strip()
+    reason = str(topo.get("reason") or "").strip()
+    has_metrics = any(topo.get(k) is not None for k in ("critical_steps", "total_steps", "parallel_speedup_factor"))
+    if not mode and not has_metrics:
+        return ""
+    label = mode or "auto"
+    if reason:
+        label += f" ({reason})"
+    bits = [label]
+    if topo.get("critical_steps") is not None:
+        bits.append(f"critical_steps {_topology_metric_text(topo.get('critical_steps'))}")
+    if topo.get("total_steps") is not None:
+        bits.append(f"total_steps {_topology_metric_text(topo.get('total_steps'))}")
+    if topo.get("parallel_speedup_factor") is not None:
+        bits.append(f"parallel_speedup_factor {_topology_metric_text(topo.get('parallel_speedup_factor'))}×")
+    return "Topology   " + " · ".join(bits)
+
+
+def _persist_scope_topology(session: str, scope_id: str, mode: str) -> bool:
+    """Persist an explicit ``/swarm --mode <mode>`` selection on the scope loop_spec."""
+    if not mode:
+        return False
+    conn = None
+    must_close = False
+    try:
+        conn, must_close, sid, _err = _reversibility_conn(session, scope_id)
+        if conn is None:
+            return False
+        bus_mod = _rs._bus_mod()
+        scope = dict(bus_mod.scope_get(conn, sid) or {}) if bus_mod is not None else {}
+        raw_lp = scope.get("loop_spec_json")
+        try:
+            lp = json.loads(str(raw_lp or "{}")) if not isinstance(raw_lp, Mapping) else dict(raw_lp)
+        except Exception:
+            lp = {}
+        if not isinstance(lp, dict):
+            lp = {}
+        lp["topology"] = mode
+        lp["selected_topology"] = mode
+        lp["topology_requested"] = mode
+        lp["topology_reason"] = "explicit"
+        lp["topology_updated_ts"] = time.time()
+        conn.execute(
+            "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+            (json.dumps(lp, ensure_ascii=False), sid),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                _rs._close_conn(conn, force_close=must_close)
+            except Exception:
+                pass
+
+
 _RUN_INTERACTION_OVERRIDE: dict[str, str] = {}
 
 
@@ -3697,6 +3983,12 @@ def _why_text(ctx: Any, session: str, ref: str = "") -> str:
         goal = _scope_goal(scope)
         interaction = _session_interaction_mode(ctx, session)
         orch = str(cfg.get("orchestration_mode") or "auto").strip() or "auto"
+        topo_info = _topology_info(scope, session=session, ref=scope_id)
+        ortho_mode = str(topo_info.get("mode") or "").strip()
+        if ortho_mode:
+            orch = ortho_mode
+        elif orch not in ("", "auto") and _topologies_module() is not None and getattr(_topologies_module(), "is_topology", lambda _x: False)(orch):
+            ortho_mode = orch
         posture = str(cfg.get("verification_posture") or "standard").strip() or "standard"
         mode_note = (
             "direct room chat on" if interaction == "room" else "you talk to Primary; the team runs underneath"
@@ -3707,6 +3999,22 @@ def _why_text(ctx: Any, session: str, ref: str = "") -> str:
             f"  mode        {orch} · interaction {interaction} ({mode_note})",
             f"  rubric      {posture} — {_rubric_line(posture)}",
         ]
+        topo_reason = str(topo_info.get("reason") or "").strip()
+        if ortho_mode or topo_reason:
+            lines.append(
+                "  topology    "
+                + (ortho_mode or "auto")
+                + (f" — {topo_reason}" if topo_reason else "")
+            )
+        if any(topo_info.get(k) is not None for k in ("critical_steps", "total_steps", "parallel_speedup_factor")):
+            lines.append(
+                "  efficiency  "
+                + " · ".join(
+                    f"{k} {_topology_metric_text(topo_info.get(k))}"
+                    for k in ("critical_steps", "total_steps", "parallel_speedup_factor")
+                    if topo_info.get(k) is not None
+                )
+            )
         cast: list[str] = []
         bus_mod = _rs._bus_mod()
         roster_fn = getattr(bus_mod, "roster_list", None) if bus_mod is not None else None
@@ -3899,7 +4207,7 @@ def _make_swarm_launch_handler(ctx: Any):
     """`/swarm <goal|status|pause|resume|stop|help>` — one verb per intention."""
     _ensure_v28_services(ctx)
 
-    def _dispatch(session: str, session_key: str, raw: str, *, run_mode: str = "") -> str:
+    def _dispatch(session: str, session_key: str, raw: str, *, run_mode: str = "", topology: str = "") -> str:
         low = raw.lower()
         if not raw or low in {"help", "?"}:
             return _help_text("") if low in {"help", "?"} else _swarm_usage()
@@ -3944,25 +4252,41 @@ def _make_swarm_launch_handler(ctx: Any):
                 _rs._role_hint_put(session, _rs._SWARM_ARMED_HINT)
         if run_mode in ("room", "pyramid") and session:
             _RUN_INTERACTION_OVERRIDE[session] = run_mode
-        return _launch_swarm(ctx, raw, inject_key=session_key or session, owner_id=session, run_mode=run_mode)
+        return _launch_swarm(ctx, raw, inject_key=session_key or session, owner_id=session, run_mode=run_mode, topology=topology)
 
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
         raw = (raw_args or "").strip()
         session = (session_id or "").strip() or _rs._session_env_session()
         run_mode, raw = _strip_interaction_flags(raw)
-        if not raw and run_mode:
+        raw_topology, raw = _strip_topology_flags(raw)
+        topology = ""
+        if raw_topology:
+            topology, topo_err = _normalize_topology_arg(raw_topology)
+            if topo_err:
+                return topo_err
+        if not raw and (run_mode or topology):
+            bits = []
+            if run_mode:
+                bits.append(f"interaction mode {run_mode}")
+            if topology:
+                bits.append(f"orchestration topology {topology}")
+            flag = ""
+            if run_mode:
+                flag += "--room " if run_mode == "room" else "--pyramid "
+            if topology:
+                flag += f"--mode {topology} "
             return (
-                f"hermes-swarm: interaction mode {run_mode} for the next /swarm run.\n"
-                "  add a goal: /swarm " + ("--room" if run_mode == "room" else "--pyramid") + " <goal>"
+                f"hermes-swarm: {' · '.join(bits)} for the next /swarm run.\n"
+                f"  add a goal: /swarm {flag}<goal>"
             )
         repair = _repair_command_head(raw)
         if repair is not None:
             fixed, orig_head, fixed_head = repair
             return (
                 f"hermes-swarm: auto-corrected `{orig_head}` to `{fixed_head}`\n"
-                + _dispatch(session, session_key, fixed, run_mode=run_mode)
+                + _dispatch(session, session_key, fixed, run_mode=run_mode, topology=topology)
             )
-        return _dispatch(session, session_key, raw, run_mode=run_mode)
+        return _dispatch(session, session_key, raw, run_mode=run_mode, topology=topology)
 
     handler.busy_policy = QOL_BUSY_POLICY  # type: ignore[attr-defined]
     return handler
