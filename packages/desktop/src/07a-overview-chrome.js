@@ -1,3 +1,94 @@
+// ── Wave 28.9B: CriticalSteps speedup telemetry badge ──────────────────────
+
+function topologyTelemetry(data) {
+  const graph = (data && data.graph) || {}
+  const tl = (graph && graph.timeline) || {}
+  const overview = (data && data.overview) || {}
+  const metrics = (data && data.scope_metrics) || overview.scope_metrics || {}
+  const ct = graph.critical_telemetry || tl.critical_telemetry || {}
+  const scope = (data && data.active_scope) || {}
+  const loop = (scope && scope.loop_spec) || {}
+  const rawMode =
+    loop.selected_topology ||
+    loop.topology ||
+    loop.orchestration_mode ||
+    graph.topology ||
+    tl.mode ||
+    ct.mode ||
+    metrics.topology ||
+    (data && data.topology) ||
+    ''
+  const mode = modeText(rawMode)
+  const numPick = (...vals) => {
+    for (const v of vals) {
+      if (v === undefined || v === null || v === '') continue
+      const n = Number(v)
+      if (Number.isFinite(n)) return n
+    }
+    return null
+  }
+  const criticalSteps = numPick(
+    tl.critical_steps,
+    ct.critical_steps,
+    graph.critical_steps,
+    metrics.critical_steps,
+    data && data.critical_steps
+  )
+  const totalSteps = numPick(
+    tl.total_steps,
+    ct.total_steps,
+    graph.total_steps,
+    metrics.total_steps,
+    data && data.total_steps
+  )
+  const speedup = numPick(
+    tl.parallel_speedup_factor,
+    ct.parallel_speedup_factor,
+    graph.parallel_speedup_factor,
+    metrics.parallel_speedup_factor,
+    data && data.parallel_speedup_factor
+  )
+  const visible = Boolean(mode) || criticalSteps !== null || totalSteps !== null || speedup !== null
+  return { mode, criticalSteps, totalSteps, speedup, visible }
+}
+
+function modeText(raw) {
+  const s = String(raw || '').trim()
+  if (!s || s.toLowerCase() === 'auto') return ''
+  return s
+}
+
+function fmtTeleMetric(v) {
+  if (v === null || v === undefined) return ''
+  const n = Number(v)
+  if (!Number.isFinite(n)) return String(v)
+  return Math.abs(n - Math.round(n)) < 1e-9 ? String(Math.round(n)) : String(Math.round(n * 100) / 100)
+}
+
+function TopologyTelemetryBadge({ data }) {
+  const tele = topologyTelemetry(data)
+  if (!tele.visible) return null
+  const bits = []
+  if (tele.mode) bits.push(`Topology ${tele.mode}`)
+  if (tele.criticalSteps !== null || tele.totalSteps !== null) {
+    const crit = tele.criticalSteps !== null ? fmtTeleMetric(tele.criticalSteps) : '?'
+    const total = tele.totalSteps !== null ? fmtTeleMetric(tele.totalSteps) : '?'
+    bits.push(`critical ${crit} / total ${total} steps`)
+  }
+  if (tele.speedup !== null) bits.push(`${fmtTeleMetric(tele.speedup)}× speedup`)
+  const title = bits.join(' · ')
+  return jsx('span', {
+    className: 'hsw-topology-telemetry',
+    'data-hsw-topology': tele.mode || 'auto',
+    'data-critical-steps': tele.criticalSteps !== null ? String(tele.criticalSteps) : '',
+    'data-total-steps': tele.totalSteps !== null ? String(tele.totalSteps) : '',
+    'data-parallel-speedup-factor': tele.speedup !== null ? String(tele.speedup) : '',
+    title: `CriticalSteps speedup telemetry · ${title}`,
+    'aria-label': `CriticalSteps speedup telemetry: ${title}`,
+    children: title
+  }, 'topology-telemetry')
+}
+
 // ── the band (collapsed composer strip) ────────────────────────────────────
 
 //: Panel densities a seat profile can ask for (``profile.ui.surface``, plan 3.1).
@@ -573,6 +664,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
             activeScope.scope_id && activeScope.scope_id !== 'all' && activeScope.label
               ? jsx('span', { className: 'hsw-head-scope', children: activeScope.label }, 'scope')
               : null,
+            jsx(TopologyTelemetryBadge, { data }, 'topology'),
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
             jsx(CapacityProfileBadge, { t, capacity }, 'cap'),
             jsxs(
