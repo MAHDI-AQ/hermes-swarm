@@ -67,7 +67,7 @@ the release commit of `v25.1-invisible-plumbing`.
   [`docs/v28/V28-MASTER-PLAN.md`](v28/V28-MASTER-PLAN.md), indexed by [`docs/v28/README.md`](v28/README.md),
   with per-wave evidence in [`docs/v28/IMPLEMENTATION-LOG.md`](v28/IMPLEMENTATION-LOG.md). **No wave has
   started**: the branch carries documentation and early v28 waves, `packages/plugin/plugin.yaml` still
-  reads `27.0.0`, `SCHEMA_VERSION` is `11` after Wave 28.8 (v10 in Wave 28.7; the v27 schema stayed at v9), and
+  reads `27.0.0`, `SCHEMA_VERSION` is `12` after Waves 28.10/28.16 (v11 in Wave 28.8, v10 in Wave 28.7; the v27 schema stayed at v9), and
   **no `v28.0.0` tag, GitHub Release or marketplace listing exists**.
   The v27 record above is unchanged by this row.
 - Work that would only make sense after v26 (capacity shapes beyond the host profile, distributed

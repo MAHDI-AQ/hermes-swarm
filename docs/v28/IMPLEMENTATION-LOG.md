@@ -32,16 +32,16 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.6** | Dual human interaction modes (`pyramid` default, `room` opt-in), Primary concierge, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice`, `hive_scope(action='capabilities')` | in progress | `f892e7d` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1789 passed, 18 skipped, 28 failed, 1 warning, 2 errors in 490.26s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`; pre-`§2` regeneration — `test_doc_truth_gate_is_true_on_this_tree` passes after the regeneration, leaving the 27 host-baseline failures); new wave tests -> `23 passed`; `node packages/desktop/build.mjs` -> rebuilt v27.0.0; surface/wave4c/browser checks -> `ALL CHECKS PASSED`; `scripts/verify_doc_truth.py` -> `doc truth: OK` | New `_policies/feature_catalog.py` + `test_v28_06a_interaction_modes.py`/`test_v28_06b_help_qol.py`; config parity (`_RUNTIME_CONFIG_DEFAULTS` + `_hooks/config.py`), `hive_scope` schema `capabilities`/`intent`, `busy_policy="dispatch"` registration, pre-LLM directive gating; no version/schema-DDL change. Dashboard room mode lacks `project_root` resolution (residual). |
 | **28.7** | Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`, mid-turn `⚠️ discovery_alert` steer, collapsed side huddles, zero-token reactions, 100% `BoardCard` UI preserved | in progress | `72c2732` (landing; this documentation commit follows it) | local only (the run that measures this SHA is not pushed yet) | `python -m pytest packages/plugin/tests -q` -> `1805 passed, 18 skipped, 28 failed, 1 warning, 2 errors in 548.77s` (Windows, Python 3.11.15, no `--deselect`, no `--basetemp`; pre-`§2` regeneration — `test_doc_truth_gate_is_true_on_this_tree` passes after the regeneration, leaving the 27 host-baseline failures); new wave tests -> `16 passed`; `node packages/desktop/build.mjs` -> rebuilt v27.0.0; surface/wave4c/browser checks -> `ALL CHECKS PASSED`; `scripts/verify_doc_truth.py` -> `doc truth: OK` | Additive schema v10 (`message_reactions` + Board 2.0 `messages` columns/indexes), mention/cc action-vs-FYI wake, `ping`/`handoff`/`contract`/`discovery_alert` intents, scoped channels and workstream auto-subscriptions, 2-agent huddles with `huddle_max_turns` (default 4, `0` unlimited), reactions + Posted/Delivered/Acted delivery state, reaction-only watermark/slice invalidation, `/swarm wrap` helper + command, Mission Control Board 2.0 UI. `LINEAGE_SCHEMA_VERSION` stays 2; no version bump. |
 | **28.8** | Orchestration 2.0: coupling-aware scaling, first-class workstreams, contracts, Open Bounty racing, shared Turn-0 context pack, `@chore` pit crew, partial harvest | in progress | `c8314b3` (merge of pod `95069cb`; helper fixes `5f48c12`, `afa1c30`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_08_orchestration_v2.py -q` -> `14 passed` (Python 3.11.15); desktop `build.mjs` -> 29 modules, `node --check OK`; `surface.test.mjs` / `wave4c.test.mjs` / `browser_verify.mjs` -> all passed | Additive schema v11 `workstreams` (24 tables in `ALL_TABLES`); `_bus/workstreams.py`, `_bus/profiles.py`, `_protocols/bounty_board.py`, `_runner/shared_context.py`, `_runner/chore_crew.py`, `_board/workstreams.py`; wired into `commands.py` (`/swarm land --workstream`, `/swarm chore`), `outer_loop.py` (bounty completion + post-wave chore sweep), `work_packet.py` (shared context pack), board projection/watermarks, `routes_write.py`, and the desktop Overview workstreams panel. Deferred: contract/bounty command surfaces beyond the harness and live-lab evidence. |
-| **28.9** | The 12 canonical industry orchestration topologies over one graph runtime, `CriticalSteps` and `parallel_speedup_factor` telemetry | not started | — | — | — | — |
-| **28.10** | Dynamic role casting over 5 safe skeletons, universal `.swarm/workflows/*.yaml` runner extending `v27` `TOPO-10`, commit-before-read `blind_round` and protected minority dissent | not started | — | — | — | — |
+| **28.9** | The 12 canonical industry orchestration topologies over one graph runtime, `CriticalSteps` and `parallel_speedup_factor` telemetry | in progress | `482bd08` (merge of pod `287cc6a`, 28.9A) + `0dd0fb6` (merge of pod `a3ec9de`, 28.9B) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_09a_topologies.py packages/plugin/tests/test_v28_09b_topologies_wiring.py -q` -> `112 passed` (Python 3.11.15) | `_protocols/topologies.py` (12 canonical topologies + `CriticalSteps`/`parallel_speedup_factor`) and `_protocols/magentic_ledger.py`; wired into `_runner/outer_loop.py` topology selection/telemetry, `_board/graph_timeline.py`, `/swarm --mode` in `commands.py`, and desktop Overview chrome (`07a-overview-chrome.js`). Deferred: live-lab real-model proof across all 12 topologies. |
+| **28.10** | Dynamic role casting over 5 safe skeletons, universal `.swarm/workflows/*.yaml` runner extending `v27` `TOPO-10`, commit-before-read `blind_round` and protected minority dissent | in progress | `7cf4a5a` (merge of pod `45445e1`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_10a_casting_workflows.py -q` -> `11 passed` (Python 3.11.15) | Additive `reviews` columns (`blind_round`, `protected_dissent`, `commitments_json`, `dissents_json`) carried into final schema v12; `_protocols/casting.py` (5 immutable skeletons), `workflow_engine.py`, `dissent_guard.py`; extended `_bus/reviews.py`, `_bus/steps_dag.py`, `_tools/scope_lifecycle.py`. Deferred: runner/CLI/desktop surfaces for `.swarm/workflows/*.yaml`, casting personas and blind-round dissent receipts (`workflow_engine`/`dissent_guard` are exported cores today). |
 | **28.11** | Universal 4-posture verification, co-evolving rubrics, `anti_slop` + `/swarm learn-voice`, `forensics`, `prose_math`, pure-stdlib `.xlsx`/`.docx`/`.pptx` file auditor | in progress | `5930574` (merge of pod `94a4d04`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_11a_verification_docs.py -q` -> `28 passed` (Python 3.11.15) | `_oracles/postures.py`, `rubric_gen.py`, `anti_slop.py`, `forensics.py`, `prose_math.py`, `doc_file_auditor.py`, `_spaces/voice_distiller.py`; the six oracles are registered through `_oracles/builtins.py`. Deferred: `/swarm learn-voice` CLI and the command/tool/UI surfaces for postures, rubrics and forensics cards. |
 | **28.12** | Software engineering core, Direct-SSH remote devbox mode (`(ssh_host, remote_relpath)` claims, `ControlMaster` opts, remote `evidence_cmd`), and CI/DevOps enforcers (Red-first TDD, IaC-to-Outbox, port-leased Compose teardown) | in progress | `9a1e204` (merge of pod `6e8f030`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_12a_se_ssh_devops.py -q` -> `10 passed` (Python 3.11.15) | New `_devops/` (`ssh_devbox.py`, `iac_guard.py`, `container_lease.py`) and `_se/` (`symbol_graph.py`, `tdd_gate.py`, `pr_autopilot.py`) cores plus seven `skills/swarm/workflows/*.yaml` recipes. Deferred: command/tool/hook wiring for the SSH devbox loop, TDD/PR autopilot gates and the Docker/IaC lease surfaces. |
 | **28.13** | Compiled `.swarm/wiki/` institutional memory, `taste.md`, metacognitive self-healing (contradiction alerts, extract cache, mid-flight recruitment, orthogonal pivot, silent apprentice) | in progress | `4b7999e` (merge of pod `3ae5b03`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_13a_wiki_selfhealing.py -q` -> `15 passed` (Python 3.11.15) | `_spaces/wiki.py` (locked seven-page `.swarm/wiki/`, `taste.md`) and `_spaces/apprentice.py` (contradiction alerts, extract cache, recruitment, orthogonal pivot, silent apprentice), exported from `_spaces/__init__.py`. Deferred: wiring into `_runner/outer_loop.py`, `_bus/autonomic.py`, commands and desktop surfaces. |
-| **28.14** | Memory security: `ASI06` origin trust tiers blocking untrusted-external data from durable memory, `.swarmpack` / `.swarm/tools/*` quarantine (`ASI04`), pre-flight cost shield | not started | — | — | — | — |
+| **28.14** | Memory security: `ASI06` origin trust tiers blocking untrusted-external data from durable memory, `.swarmpack` / `.swarm/tools/*` quarantine (`ASI04`), pre-flight cost shield | in progress | `dc4e8bf` (merge of pod `33e8130`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_14a_asi06_security.py -q` -> `8 passed` (Python 3.11.15) | `_bus/memory_artifacts.py` trust tiers/fencing, `_spaces/wiki.py` behavioral-write guards, `_spaces/packs.py` scanner/quarantine/approval, `playbooks.py` untrusted-rule quarantine, `_hooks/telemetry_budget.py` pre-flight cost projection + confirm prompt. Deferred: `preflight_spend_shield` launch-hook wiring and `/swarm` pack-approval/trust surfaces. |
 | **28.15** | Anti-entropy and anti-literalism: typo canonicalizer, utterance-horizon guard, keyed-slot compaction, close-time repo litter janitor, reversible `/swarm hygiene` doctor | in progress | `03643a4` (merge of pod `8ffe85b`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_15a_hygiene_core.py -q` -> `11 passed` (Python 3.11.15) | New `_hygiene/` package (`canonicalizer.py`, `horizon_filter.py`, `budget_compactor.py`, `repo_janitor.py`, `health_doctor.py`, `ref_fsck.py`) exported from `_hygiene/__init__.py`. Deferred: `/swarm hygiene` command, close-time janitor hook and live memory-guard wiring. |
-| **28.16** | "The Steward Guild": 6 specialized `@warden`-governed RSI roles off the critical path, `<= 3%` budget, 3-run canary auto-revert | not started | — | — | — | — |
+| **28.16** | "The Steward Guild": 6 specialized `@warden`-governed RSI roles off the critical path, `<= 3%` budget, 3-run canary auto-revert | in progress | `b067490` (merge of pod `332a5e0`; schema v12) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_16a_steward_guild_rsi.py -q` -> `14 passed` (Python 3.11.15) | Schema v12 (`11 -> 12`): `rsi_mutations` canary ledger (`25` tables in `ALL_TABLES`); six steward profiles in `_policies/profiles.py` and `_stewards/*` (`warden`, `canary_ledger`, `fault_locator`, `dispatcher`, six stewards), `<= 3%` budget share and 3-run canary auto-revert. Deferred: scope-close/plugin-hook registration for `dispatcher` and CLI/desktop surfaces for steward proposals. |
 | **28.17** | `SkillsBench` skill engineering: `L3` executable standard, surgical top-2 routing, `/swarm crystallize`, paired ablation evaluator `/swarm eval` | in progress | `9061b65` (merge of pod `1852d24`; YAML-order fix `5f48c12`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_17a_skillsbench_eval.py -q` -> `15 passed, 1 failed` (Python 3.11.15; the lone failure is the host-only MSYS `NtCreateDirectoryObject` `evidence_cmd` shell probe) | `_spaces/crystallizer.py` (`L3` linter/export), `_spaces/skill_router.py` (top-N routing, used by `paired_eval`), `_oracles/paired_eval.py` (paired skill/mode ablation receipts + promotion gate). Deferred: `/swarm crystallize` and `/swarm eval` commands, tool/hook wiring and skill UI. |
-| **28.18** | Agent experience `AX v2`: 6 seat packet composers, compaction-proof active seat capsule, 1-turn compound `hive_submit`, tools `v2`, `ctx.register_skill` skills `v2`, middleware/hooks `v2`, log distillation | not started | — | — | — | — |
+| **28.18** | Agent experience `AX v2`: 6 seat packet composers, compaction-proof active seat capsule, 1-turn compound `hive_submit`, tools `v2`, `ctx.register_skill` skills `v2`, middleware/hooks `v2`, log distillation | in progress | `84cc8a7` (merge of pod `0765d14`, 28.18A only) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py -q` -> `9 passed` (Python 3.11.15) | 28.18A only: six seat packet composers + Active Seat Capsule (`_runner/packets/*`, `work_packet.py`), compound 1-turn `hive_submit`, `hive_task(action='request_helper')`, Loose-In v2 coercion and `fix_example` JSON errors, seat micro-schemas keeping exactly 9 tools. Deferred: 28.18B (post-compaction capsule hook/middleware), skills v2, log distillation and CLI/desktop surfaces; Wave 28.19 remains not started. |
 | **28.19** | DeepSeek / `RadixAttention` cross-agent 3-strata prefix-tree KV-cache optimization, `cross_agent_prefix_share_pct` and `prefill_tokens_saved` telemetry | not started | — | — | — | — |
 | **28.20** | Zero-fatigue review UX: anti-gold-plating gate, 🔴/🟡/🟢 attention-zone receipt, interactive diff workbench, visual outbox staging tray, `/swarm undo --external` | not started | — | — | — | — |
 | **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | not started | — | — | — | — |
@@ -778,8 +778,9 @@ stays `2`). New modules: `_bus/workstreams.py`, `_bus/profiles.py`, `_protocols/
 - [x] Desktop checks at integration head: `node packages/desktop/tests/surface.test.mjs` ->
       `ALL CHECKS PASSED`; `wave4c.test.mjs` -> `ALL WAVE 4C CHECKS PASSED`; `browser_verify.mjs` ->
       `ALL BROWSER VERIFICATION CHECKS PASSED`.
-- [x] Schema reconciliation: `test_schema_migration_v7.py` expects `24` tables; housekeeping migrations
-      updated for `SCHEMA_VERSION == 11`.
+- [x] Schema reconciliation: `test_schema_migration_v7.py` expected `24` tables at Wave 28.8; housekeeping
+      migrations were updated for the schema version then in force (v11), later raised to `SCHEMA_VERSION == 12`
+      with `25` tables by Waves 28.10/28.16.
 - [x] Integration fix `afa1c30`: the shared Turn-0 workspace context pack is skipped when
       `is_blinded=True`, so blinded breaker/judge packets no longer leak the workspace file tree or
       excerpts (caught by CI at `9b3aa80` in `test_v16_board_state_caps_work_packet_and_skill_lockstep`).
@@ -857,6 +858,81 @@ cleanly). New `_hygiene/` package: `_common.py`, `canonicalizer.py`, `horizon_fi
 **Deferred segments (named, not silent).** `/swarm hygiene` command registration, the close-time repo-litter
 hook and live memory-guard integration are deferred; the package is exported but not yet bound to surfaces.
 
+### Wave 28.9 — 12 canonical orchestration topologies and `CriticalSteps` telemetry
+
+Integrated as merges `482bd08` (28.9A pod `287cc6a`) and `0dd0fb6` (28.9B pod `a3ec9de`); no schema
+change. 28.9A adds `_protocols/topologies.py` (the 12 topologies over one node/edge/stage plan model plus
+`critical_steps`, `total_steps` and `parallel_speedup_factor`) and `_protocols/magentic_ledger.py` (dual-ledger
+manager). 28.9B wires selection/telemetry into `_runner/outer_loop.py`, `_board/graph_timeline.py`,
+`/swarm --mode` in `commands.py`, and the desktop Overview chrome (`07a-overview-chrome.js`, bundle rebuilt).
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_09a_topologies.py packages/plugin/tests/test_v28_09b_topologies_wiring.py -q` -> `112 passed`.
+- [x] Desktop bundle rebuilt with `node packages/desktop/build.mjs`; `surface.test.mjs` / `wave4c.test.mjs` /
+      `browser_verify.mjs` -> all checks passed.
+
+**Deferred segments (named, not silent).** Real-model live-lab proof across all 12 topologies is deferred;
+the plan, telemetry, command flag, board timeline and Overview badge are unit-verified today.
+
+### Wave 28.10 — dynamic role casting, workflow engine and blind-round dissent core
+
+Integrated as merge `7cf4a5a` of pod `45445e1`. Adds `_protocols/casting.py` (five immutable capability
+skeletons with domain personas confined to them), `_protocols/workflow_engine.py` (over the v27 `TOPO-10`
+normalizer for `.swarm/workflows/*.yaml`), and `_protocols/dissent_guard.py`; extends `_bus/reviews.py`
+(commit-before-read blind rounds, protected minority dissent box, anti-fold flip gate) and `_bus/steps_dag.py`.
+Additive `reviews` columns (`blind_round`, `protected_dissent`, `commitments_json`, `dissents_json`) land in
+`store_schema.py` and remain in the final schema v12.
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_10a_casting_workflows.py -q` -> `11 passed`.
+
+**Deferred segments (named, not silent).** Runner/command/desktop surfaces for workflow YAML execution,
+casting personas and blind-round dissent receipts are deferred; `workflow_engine`/`dissent_guard` are
+exported cores today.
+
+### Wave 28.14 — `ASI06` trust tiers, swarmpack quarantine and pre-flight cost shield
+
+Integrated as merge `dc4e8bf` of pod `33e8130`. `_bus/memory_artifacts.py` adds trust tiers/fencing for
+facts, `_spaces/wiki.py` adds behavioral-write guards, `_spaces/packs.py` adds pack scanning/quarantine
+and owner approval, `playbooks.py` quarantines untrusted rules until human sign-off, and
+`_hooks/telemetry_budget.py` adds the pre-flight cost projection + `confirm_above_usd` prompt. No
+`SCHEMA_VERSION` bump in this pod (`facts` trust / playbook columns are local additive migrations).
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_14a_asi06_security.py -q` -> `8 passed`.
+
+**Deferred segments (named, not silent).** `preflight_spend_shield` launch-hook wiring and `/swarm`
+pack-approval/trust command surfaces are deferred.
+
+### Wave 28.16 — Steward Guild RSI core and schema v12
+
+Integrated as merge `b067490` of pod `332a5e0`. Final schema is `SCHEMA_VERSION = 12` (`LINEAGE_SCHEMA_VERSION = 2`):
+the v11→v12 migration adds the `rsi_mutations` canary ledger (`25` tables in `ALL_TABLES`) and preserves the
+Wave 28.10 `reviews` columns; schema/migration tests were reconciled to `12` / `25`. Adds six steward
+profiles in `_policies/profiles.py` and the `_stewards/` package (`warden`, `canary_ledger`, `fault_locator`,
+`dispatcher`, `kaizen`, `cartographer`, `coach`, `calibrator`, `alchemist`), with the `<= 3%` budget share and
+3-run canary auto-revert.
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_16a_steward_guild_rsi.py -q` -> `14 passed`.
+
+**Deferred segments (named, not silent).** Scope-close/plugin-hook registration for `dispatcher` and
+CLI/desktop surfaces for steward proposals are deferred; the guild core is unit-verified.
+
+### Wave 28.18 — AX v2 core (28.18A only)
+
+Integrated as merge `84cc8a7` of pod `0765d14` (28.18A). Adds `_runner/packets/*` (six seat packet composers
+and the compaction-proof Active Seat Capsule), wires them into `_runner/work_packet.py`, adds compound
+1-turn `hive_submit` (artifacts/facts/checklist/handoff), `hive_task(action='request_helper')`, Loose-In v2
+coercion with `fix_example` JSON errors, and seat micro-schemas while preserving exactly 9 tools.
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py -q` -> `9 passed`.
+
+**Deferred segments (named, not silent).** 28.18B (post-compaction Active Seat Capsule hook/middleware),
+`ctx.register_skill` skills v2, middleware/hooks v2 and log distillation are not in this pod, along with
+CLI/desktop surfaces; Wave 28.19 remains `not started`.
+
 ### Integration verification (waves 28.8 → 28.11 → 28.12 → 28.17 → 28.13 → 28.15)
 
 - [x] All six pod branches fetched and merged in the required order onto `v28-master` from `4675e58`; no
@@ -887,3 +963,39 @@ hook and live memory-guard integration are deferred; the package is exported but
 **Integration residuals (named, not silent).** Each wave row remains `in progress` until the pushed CI run
 measuring this integration head is green; pod surface segments listed above are deliberately deferred, not
 silently missing.
+
+### Integration verification (waves 28.9a → 28.9b → 28.10 → 28.14 → 28.18 → 28.16)
+
+- [x] All six pod branches merged in the required order onto `v28-master` from `a2e9542` with `--no-ff`
+      merge commits: `482bd08` (28.9a), `0dd0fb6` (28.9b), `7cf4a5a` (28.10), `dc4e8bf` (28.14),
+      `84cc8a7` (28.18), `b067490` (28.16). No merge conflicts; the 28.10 `reviews` columns and the
+      28.16 `rsi_mutations` table merge cleanly under final `SCHEMA_VERSION = 12` (`25` tables,
+      `LINEAGE_SCHEMA_VERSION = 2`).
+- [x] Integration fix `16b1e49`: 28.9b's `load("_runner.outer_loop")` leaves a placeholder
+      `pkg._runner` in `sys.modules`, which made 28.18a's `loop_driver` import fail on
+      `from ._runner import EXPORTS` when the new-wave files ran together. `_kit.load` now drops
+      placeholder subpackages for every plugin subpackage before importing a real package.
+- [x] Combined new-wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_09a_topologies.py packages/plugin/tests/test_v28_09b_topologies_wiring.py packages/plugin/tests/test_v28_10a_casting_workflows.py packages/plugin/tests/test_v28_14a_asi06_security.py packages/plugin/tests/test_v28_18a_ax_tools_v2.py packages/plugin/tests/test_v28_16a_steward_guild_rsi.py -q`
+      -> `154 passed`.
+- [x] Full suite at code head `16b1e49`, no `--deselect`, no `--basetemp`, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests -q` -> **`3 failed, 2080 passed, 18 skipped, 1 warning in 1185.08s`**.
+      Two of the three failures
+      `test_v25_ops_recovery.py::test_missing_yaml_override_is_typed_not_silent` and
+      `test_v27_wave2c_domain_visual_oracles.py::test_visual_helper_reports_a_missing_asset_as_a_warning_not_a_failure`
+      are pre-existing full-suite order interactions in files untouched by this wave train and reproduce
+      on baseline `a2e9542` in the same order (baseline full suite: `3 failed, 1926 passed, 18 skipped in
+      963.40s`, the two above plus `test_v25_policies_facade.py::test_role_profile_objects_round_trip_through_capability_code`,
+      which 28.16's test reconciliation fixes); the third failure here is
+      `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` on the stale `§2`
+      inventory, which passes after the `verify_doc_truth.py --write` regeneration below.
+- [x] Desktop: `node packages/desktop/build.mjs` -> `29` modules, `node --check OK`; `surface.test.mjs` ->
+      `ALL CHECKS PASSED`; `wave4c.test.mjs` -> `ALL WAVE 4C CHECKS PASSED`; `browser_verify.mjs` ->
+      `ALL BROWSER VERIFICATION CHECKS PASSED`.
+- [x] Doc truth: `docs/ARCHITECTURE.md` §2 regenerated last with `python scripts/verify_doc_truth.py --write`;
+      `scripts/verify_doc_truth.py` -> `doc truth: OK`, and the focused
+      `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
+
+**Integration residuals (named, not silent).** 28.18B, Wave 28.19 and the pod CLI/desktop surface
+segments named above remain deferred; each new wave row stays `in progress` until the pushed CI run
+measuring the final docs head is green.
