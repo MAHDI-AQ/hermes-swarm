@@ -8,9 +8,10 @@
 > ecosystem bridges, landing `9951340`), `Wave 28.3` (`.swarm/` project architecture, 3-layer
 > cascade and Topic Spaces, landing `794c6cd`), `Wave 28.4` (3-tier file-backed cognitive brain
 > and lease fold-up, landing `3c75d89`), `Wave 28.5` (long-horizon focus and anti-drift engine,
-> landing `c4e0832`) and `Wave 28.6` (pyramid/room interaction modes, Primary concierge and `/swarm help`
-> QoL, landing `f892e7d`) are `in progress` in this tree — locally verified, awaiting
-> their own pushed CI runs; `Waves 28.7`–`28.23` are `not started`. The version carriers still read `27.0.0`, and
+> landing `c4e0832`), `Wave 28.6` (pyramid/room interaction modes, Primary concierge and `/swarm help`
+> QoL, landing `f892e7d`) and `Wave 28.7` (Board 2.0 inter-agent `@mention` bus, scoped channels, side
+> huddles, reactions and live interrupts, landing `72c2732`) are `in progress` in this tree — locally verified, awaiting
+> their own pushed CI runs; `Waves 28.8`–`28.23` are `not started`. The version carriers still read `27.0.0`, and
 > there is **no `v28.0.0` tag, no GitHub Release and no marketplace listing**. Results live only in
 > [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there with its commit, its
 > CI run and its command output, it did not happen.
@@ -50,7 +51,7 @@ are restated, with more detail, in [§0.2 of the plan](V28-MASTER-PLAN.md#02-ten
 |---|---|---|
 | **Exactly nine public tools** | `PUBLIC_HIVE_TOOL_NAMES` stays `hive_scope`, `hive_spawn`, `hive_post`, `hive_inbox`, `hive_memory`, `hive_artifact`, `hive_task`, `hive_review`, `hive_submit`, disjoint from the bridge's 7 `swarm_*` tools. New capability is an `action` enum value, a gateway route under `/api/plugins/hermes-swarm/`, or a `/swarm <subcommand>` — never a tenth tool. | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` |
 | **100% plugin-only** | Zero edits to `hermes-agent` core, zero import of or coupling to `antigravity-hermes-bridge`, zero runtime monkeypatching of `AIAgent`, core modules, `sys.modules` or `subprocess.Popen.__init__`. Host capability is feature-detected with a stock-host fallback. | `git ls-files` (no core/bridge files); import and patch scan under `packages/` |
-| **Additive persistence** | At the v28 cut `SCHEMA_VERSION` is `9` and `LINEAGE_SCHEMA_VERSION` is `2`; the board API is `"v": 3` and only gains keys. A wave bumps to `10` (or `3`) **only** when it actually changes `store_schema.py`, and the log names that wave — never a schema claim in docs or a tag message without the DDL change. | `python -c "import store_schema as s; print(s.SCHEMA_VERSION, s.LINEAGE_SCHEMA_VERSION)"`; `git diff --stat` on `store_schema.py` |
+| **Additive persistence** | At the v28 cut the schema was v9; `Wave 28.7` (Board 2.0) adds the v10 `message_reactions` table and additive message columns, so the current `SCHEMA_VERSION` is `10` while `LINEAGE_SCHEMA_VERSION` stays `2`; the board API is `"v": 3` and only gains keys. A wave bumps the schema version **only** when it actually changes `store_schema.py`, and the log names that wave — never a schema claim in docs or a tag message without the DDL change. | `python -c "import store_schema as s; print(s.SCHEMA_VERSION, s.LINEAGE_SCHEMA_VERSION)"`; `git diff --stat` on `store_schema.py` |
 | **`0 = unlimited`** | Every numeric ceiling and soft target passes through `path_utils.clamp_nonneg_int(..., allow_zero_unlimited=True)` / `clamp_nonneg_float(...)`, so `0` disables it completely — no division by zero, no error, no false block. | The universal `0 = unlimited` check in `SwarmBench v28` (scenario 45) |
 | **No line-count quotas** | The v24 `<=1,100` L ceiling stays retracted: no module cap, no LOC-reduction target, no wave planned around "delete N lines", and no chopping of cohesive modules into shims. New modules exist only for the cohesive subsystems this plan names. | Review rule; `docs/ROADMAP.md` standing constraints |
 | **Single-user sovereign power tool** | No multiplayer co-editing CRDTs, guest tunnels, wallets, whiteboards, BI engines or chat-app reskins. The native Mission Control `Board` design language (`08-board.js`, `--ui-*` host tokens) is preserved in full, and no consumer-chat product name appears in code, filenames, skills, prompts or UI strings. | Desktop SSR + headless-Chromium checks; board UI tests |
@@ -61,8 +62,8 @@ are restated, with more detail, in [§0.2 of the plan](V28-MASTER-PLAN.md#02-ten
 
 ## Wave sequence
 
-Statuses are the honest value for this tree: `28.0` is measured by its own CI run; `28.1`, `28.2`, `28.3`
-and `28.4` are locally verified `in progress` landings; every later wave is `not started`. The theme is a pointer; the binding scope,
+Statuses are the honest value for this tree: `28.0` is measured by its own CI run; `28.1` through `28.7`
+are locally verified `in progress` landings; every later wave is `not started`. The theme is a pointer; the binding scope,
 exit gate and pod dispatch for each wave are in
 [the plan](V28-MASTER-PLAN.md#0-master-orchestrator-playbook-subagent-dispatch--non-negotiable-engineering-laws).
 
@@ -75,7 +76,7 @@ exit gate and pod dispatch for each wave are in
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up | `in progress` — landing `3c75d89`, local verification only |
 | **28.5** | Long-horizon focus and anti-drift engine | `in progress` — landing `c4e0832`, local verification only |
 | **28.6** | `pyramid` default vs. `room` opt-in, Primary concierge | `in progress` — landing `f892e7d`, local verification only |
-| **28.7** | Board 2.0: `@mentions`, scoped channels, huddles, interrupts | not started |
+| **28.7** | Board 2.0: `@mentions`, scoped channels, huddles, interrupts | `in progress` — landing `72c2732`, local verification only |
 | **28.8** | Orchestration 2.0: coupling-aware scaling, workstreams, bounties | not started |
 | **28.9** | The 12 canonical orchestration topologies, `critical_steps` telemetry | not started |
 | **28.10** | Dynamic role casting, universal workflow runner, dissent protection | not started |
@@ -93,9 +94,9 @@ exit gate and pod dispatch for each wave are in
 | **28.22** | Marketplace validation and catalog admission gate | not started |
 | **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `v28.0.0` release | not started |
 
-Recorded: `Wave 28.0`–`Wave 28.6` are logged in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code,
-config, schema or version has moved off `27.0.0` and no wave has a pushed green CI run for its 28.1/28.2/28.3/28.4/28.5/28.6
-landing yet.
+Recorded: `Wave 28.0`–`Wave 28.7` are logged in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code,
+config or version has moved off `27.0.0` (schema moved to v10 in Wave 28.7) and no wave has a pushed green CI run
+for its 28.1/28.2/28.3/28.4/28.5/28.6/28.7 landing yet.
 
 ## Read order
 

@@ -3,7 +3,7 @@
 > **Current tree:** `27.0.0` — **tagged** as the annotated `v27.0.0` (tag object `08c9372`, peeling to
 > commit `5aad76d`; the docs-only head is later). The public surface is unchanged
 > from v26: `9` `hive_*` tools, `20` host hooks, `6` commands, `2` skills, `Board API "v": 3`,
-> `SCHEMA_VERSION = 9` and `LINEAGE_SCHEMA_VERSION = 2`. The v27 waves changed behaviour *inside*
+> `SCHEMA_VERSION = 10` (Wave 28.7 Board 2.0 bumped it from 9) and `LINEAGE_SCHEMA_VERSION = 2`. The v27 waves changed behaviour *inside*
 > those boundaries — no tenth tool, no hook removal, no schema migration, no new module boundary — and
 > the desktop bundle now builds from `29` modules (`packages/desktop/src/*` → `plugin.js`).
 >
@@ -37,32 +37,32 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `f892e7d`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `72c2732`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
 
 | Area | Files | LOC |
 |---|---:|---:|
-| `packages/plugin/*.py` (top level) | 19 | 8,231 |
-| `_bus/` | 24 | 25,048 |
-| `_board/` | 14 | 11,594 |
+| `packages/plugin/*.py` (top level) | 19 | 8,301 |
+| `_bus/` | 24 | 26,125 |
+| `_board/` | 14 | 11,849 |
 | `_guard/` | 9 | 6,836 |
 | `_hooks/` | 17 | 17,846 |
 | `_host/` | 5 | 4,189 |
 | `_hub/` | 5 | 3,017 |
 | `_oracles/` | 6 | 3,134 |
 | `_policies/` | 7 | 3,782 |
-| `_runner/` | 18 | 22,240 |
-| `_tools/` | 13 | 17,588 |
+| `_runner/` | 18 | 22,268 |
+| `_tools/` | 13 | 17,848 |
 | `_watchdog/` | 7 | 4,358 |
 | `dashboard/` | 7 | 6,742 |
 | `scripts/` | 8 | 5,027 |
-| `packages/desktop/src/` | 29 | 27,270 |
-| `packages/plugin/tests/` | 162 | 76,641 |
-| **runtime Python (no tests)** | **165** | **141,892** |
+| `packages/desktop/src/` | 29 | 28,149 |
+| `packages/plugin/tests/` | 164 | 77,500 |
+| **runtime Python (no tests)** | **165** | **143,582** |
 
-`store_schema.py`: `SCHEMA_VERSION = 9`, `LINEAGE_SCHEMA_VERSION = 2`, `22` tables in `ALL_TABLES` (measured by import, not transcribed).
+`store_schema.py`: `SCHEMA_VERSION = 10`, `LINEAGE_SCHEMA_VERSION = 2`, `23` tables in `ALL_TABLES` (measured by import, not transcribed).
 <!-- END GENERATED INVENTORY -->
 
 ### 2.2 Current inventory at `cf2d47e` (the v25 record, superseded by §2.1)
@@ -210,7 +210,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
    - On a host whose `register_tool` has no `defer` parameter, the plugin registers normally, records that fact (`_hooks._set_host_tool_defer_support`, `_hooks/pre_llm.py:862-865`), and adds a `<=400`-char prompt section telling Primary to reach `hive_*` in one hop instead of calling `tool_search` first (`__init__.py:217-219`; section at `_hooks/pre_llm.py:945`, hint text at `:855-880`). The schemas are Loose-In either way.
    - `tools.py` implements Loose-In / Strict-Out execution: argument unwrapping/aliasing, partitioned DB routing, `B5` attachment/path confinement, and non-raising JSON envelopes (`_ok` / `_fail` with scrubbed paths and typed `error_code`s).
 4. **Storage, Bus, DAG, Claims & Playbooks (`store_schema.py`, `bus.py`, `playbooks.py`, `legacy_v6_migrate.py`):**
-   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 9`, `22` base tables + `facts_fts` FTS5 virtual table, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
+   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 10`, `23` tables in `ALL_TABLES` plus the `facts_fts` FTS5 virtual table when present, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
    - `session_lineage.db` (`3` tables) routes `session_id`, compacted `tip_session_id`, and `scope_id` to owner-partitioned DBs via `?mode=ro` cold lookups.
    - `claims` + `claim_history` normalize paths across OSes (`claim_normalize_path`, 2D glob overlap DP) and carve subtrees atomically on `claim_transfer`. `audit_chain` links every audited decision via SHA-256 hashes and flags denial spikes (`>=5` in `60s`). `playbooks.db` isolates opt-in Reflexion rules (`<=3` rules / `120` tokens, skipped for blinded judges).
 5. **Execution Runner, Worktrees, Watchdog, `DomainPack`s & `EventHub` (`loop_driver.py`, `watchdog.py`, `domain_packs.py`, `event_hub.py`):**

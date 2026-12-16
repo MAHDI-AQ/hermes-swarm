@@ -655,7 +655,7 @@ follow it: both bundled `skills/*/SKILL.md` frontmatters, `packages/desktop/.her
 manifest fallbacks (`_policies/config.py::MANIFEST_VERSION_FALLBACK`, `_bus/pool.py` ×2, `_hooks/state.py` ×2,
 `_board/room_auth.py`), and the regenerated `plugin.js` (`PLUGIN_VERSION_FALLBACK`). Nothing else about the runtime
 moved: `__init__.py` and `bus.py` read the manifest version through the one parser, so they carry no literal.
-`SCHEMA_VERSION` stays `9`, `LINEAGE_SCHEMA_VERSION` stays `2`, Board API stays `"v": 3`, and the public surface is
+the schema was `9` at the v27 tag, `LINEAGE_SCHEMA_VERSION` stays `2`, Board API stays `"v": 3`, and the public surface is
 unchanged at 9 tools / 18 hooks / 6 commands / 2 skills.
 
 **CI gate parity (`.github/workflows/ci.yml`).**
