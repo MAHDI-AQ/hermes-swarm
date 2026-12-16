@@ -57,6 +57,15 @@ provides_hooks:
   - on_session_finalize
   - pre_approval_request
   - post_approval_response
+  - gateway_platform_event
+  - kanban_task_claimed
+  - kanban_task_completed
+  - kanban_task_blocked
+  - on_kanban_worker_spawned
+  - on_kanban_worker_exited
+  - on_kanban_worker_stale_claim
+  - on_kanban_task_updated
+  - on_kanban_dispatch_tick
 provides_commands:
   - swarm
   - swarm-status
@@ -67,6 +76,13 @@ provides_commands:
 provides_skills:
   - swarm
   - swarm-cooperation
+provides_locales:
+  - id: en
+    endonym: English
+    rtl: false
+  - id: ar
+    endonym: العربية
+    rtl: true
 requires_env: []
 tags: [orchestration, multi-agent, swarm, verification, workflows]
 config_schema:
@@ -246,3 +262,14 @@ config_schema:
     label: "Record-Write Globs"
     description: "Comma-separated project-relative globs that every writable lane may always write, using .swarm/** by default or custom patterns."
     default: ""
+  sandbox_backend:
+    type: string
+    label: "Sandbox Burst Backend"
+    description: "Which backend isolated burst sandboxes use. auto picks the first available in local > docker > ssh > modal > daytona > vercel order; an explicit unavailable backend fails loudly."
+    choices: [auto, local, docker, ssh, modal, daytona, vercel]
+    default: auto
+  cross_profile_repo_lock:
+    type: boolean
+    label: "Cross-Profile Repo Lock"
+    description: "Coordinate repository mutations across Hermes profiles (hermes -p) with .git/hermes-swarm.lock plus a $TMPDIR/hermes-swarm-locks mirror."
+    default: true

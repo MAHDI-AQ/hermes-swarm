@@ -49,6 +49,7 @@ _routes_read = importlib.import_module(f"{_SIBLING_PKG}.routes_read")
 _ws_transport = importlib.import_module(f"{_SIBLING_PKG}.ws_transport")
 _sse_shim = importlib.import_module(f"{_SIBLING_PKG}.sse_shim")
 _routes_write = importlib.import_module(f"{_SIBLING_PKG}.routes_write")
+_standalone_ui = importlib.import_module(f"{_SIBLING_PKG}.standalone_ui")
 
 _SUBMODULES: tuple[types.ModuleType, ...] = (
     _auth,
@@ -57,6 +58,7 @@ _SUBMODULES: tuple[types.ModuleType, ...] = (
     _ws_transport,
     _sse_shim,
     _routes_write,
+    _standalone_ui,
 )
 
 _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
@@ -105,6 +107,11 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
         "_write_say", "say", "campaign_control", "approvals_resolve", "fork_endpoint",
         "swarms_pin",
     ),
+    _standalone_ui: (
+        "UI_PATH", "PLUGIN_JS_PATH", "RPC_PROTOCOL", "SUPPORTED_LOCALES", "RTL_LOCALES",
+        "INITIAL_BOOT_BUDGET_BYTES", "normalize_locale", "locale_direction", "locale_metadata",
+        "render_ui_shell", "ui",
+    ),
 }
 
 for _src_mod, _names in _EXPORTS.items():
@@ -139,6 +146,8 @@ router.api_route("/swarms", methods=_READ_METHODS)(_routes_read.swarms)
 router.api_route("/swarms/detail", methods=_READ_METHODS)(_routes_read.swarms_detail)
 # Pin/unpin is catalog metadata only: owner-scoped, audited, never touches an archived board.
 router.post("/swarms/pin")(_routes_write.swarms_pin)
+# Wave 28.21A: standalone browser/IDE cockpit shell (authenticated, serves plugin.js mount).
+router.get("/ui")(_standalone_ui.ui)
 
 # --- unmatched-route envelope -------------------------------------------------------------
 # FastAPI/Starlette answer a wrong method with 405 {"detail": "Method Not Allowed"} and an

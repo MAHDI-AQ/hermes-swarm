@@ -11,7 +11,9 @@ Delegates dynamically via ``_RuntimeFacade`` (PEP 562 ``__getattr__`` + monkeypa
 from __future__ import annotations
 
 import atexit
+import importlib
 import inspect
+import json
 import os
 import re
 import sys
@@ -114,6 +116,234 @@ def _register_tool_request_middleware(ctx: Any) -> dict[str, Any]:
             out["reason"] = "register_middleware accepts no tool_request signature"
     except Exception as exc:
         out["reason"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _import_host_submodule(name: str) -> Any:
+    """Import ``_host/<name>`` in package, test-kit, or flat plugin-dir mode."""
+    if __package__:
+        return importlib.import_module(f"._host.{name}", __package__)
+    return importlib.import_module(f"_host.{name}")
+
+
+#: CLI subcommands exposed as ``hermes swarm <cmd>`` (mirrors the cockpit verbs).
+NATIVE_CLI_COMMANDS: tuple[str, ...] = ("status", "eval", "history", "hygiene", "packs", "evolution", "open-ui")
+
+_NATIVE_SURFACES: dict[str, Any] = {}
+_NATIVE_CTX: Any = None
+
+
+def _rpc_state(params: Any = None, *, session_id: str = "", **_: Any) -> dict[str, Any]:
+    """``plugin.hermes-swarm.state`` JSON-RPC: service descriptor + open-swarm count."""
+    out: dict[str, Any] = {
+        "ok": True,
+        "service": "hermes-swarm",
+        "rpc_protocol": "plugin-rpc-v1",
+        "api_version": 3,
+        "session_present": bool(str(session_id or "").strip()),
+        "open_swarms": 0,
+    }
+    try:
+        active = getattr(_bus, "lineage_active_roots", None)
+        if callable(active):
+            roots = active(state="open")
+            out["open_swarms"] = len(roots) if isinstance(roots, list) else int(roots or 0)
+    except Exception:
+        pass
+    return out
+
+
+def _rpc_surfaces(params: Any = None, *, session_id: str = "", **_: Any) -> dict[str, Any]:
+    """``plugin.hermes-swarm.surfaces`` JSON-RPC: registered native surface capability list."""
+    surfaces = ["ui", "state", "events", "ws", "rpc", "cli", "messaging_cards", "kanban_sync", "blueprints"]
+    locales: list[str] = []
+    backends: list[str] = []
+    hooks: list[str] = []
+    try:
+        mc = _import_host_submodule("messaging_cards")
+        surfaces = sorted(set(surfaces) | {"platforms:" + p for p in mc.PLATFORMS})
+    except Exception:
+        pass
+    try:
+        sb = _import_host_submodule("sandbox_burst")
+        backends = list(sb.SANDBOX_BACKENDS)
+    except Exception:
+        pass
+    try:
+        ks = _import_host_submodule("kanban_sync")
+        hooks = list(ks.KANBAN_HOOKS)
+    except Exception:
+        pass
+    try:
+        root = Path(__file__).resolve().parent / "locales"
+        locales = sorted(p.stem for p in root.glob("*.yaml")) if root.is_dir() else []
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "surfaces": surfaces,
+        "locales": locales,
+        "sandbox_backends": backends,
+        "kanban_hooks": hooks,
+    }
+
+
+def _rpc_sandbox(params: Any = None, *, session_id: str = "", **_: Any) -> dict[str, Any]:
+    """``plugin.hermes-swarm.sandbox`` JSON-RPC: resolve a sandbox burst backend."""
+    try:
+        sb = _import_host_submodule("sandbox_burst")
+    except Exception as exc:
+        return {"ok": False, "error": f"sandbox module unavailable: {exc}"}
+    data = params if isinstance(params, Mapping) else {}
+    return sb.burst_plan(
+        data.get("backend") or data.get("requested") or "auto",
+        count=data.get("count") or 1,
+        config=data.get("config") if isinstance(data.get("config"), Mapping) else None,
+    )
+
+
+def _cli_setup(parser: Any) -> None:
+    """Populate ``hermes swarm`` subcommands: status|eval|history|hygiene|packs|evolution|open-ui."""
+    import argparse
+
+    try:
+        sub = parser.add_subparsers(dest="swarm_command")
+    except Exception:
+        return
+    for name in NATIVE_CLI_COMMANDS:
+        try:
+            sp = sub.add_parser(name, help=f"hermes swarm {name}")
+        except Exception:
+            continue
+        sp.add_argument("rest", nargs=argparse.REMAINDER, help="optional arguments")
+
+
+def _cli_main(args: Any) -> int:
+    """``hermes swarm <cmd>`` handler: dispatch to the same handler as ``/swarm <cmd>``."""
+    cmd = str(getattr(args, "swarm_command", "") or getattr(args, "cmd", "") or "").strip().lower()
+    rest = getattr(args, "rest", None) or []
+    extra = " ".join(str(x) for x in rest if str(x).strip()).strip()
+    if cmd == "open-ui":
+        print("/api/plugins/hermes-swarm/ui")
+        return 0
+    if not cmd:
+        print("usage: hermes swarm <" + "|".join(NATIVE_CLI_COMMANDS) + ">")
+        return 2
+    text = f"{cmd} {extra}".strip()
+    try:
+        handler = _commands._make_swarm_handler(_NATIVE_CTX)
+        out = handler(text)
+        if out:
+            print(out)
+        return 0
+    except Exception as exc:
+        print(f"hermes-swarm: {type(exc).__name__}: {exc}")
+        return 1
+
+
+_AUTOMATION_BLUEPRINTS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "watchtower",
+        "title": "Swarm Watchtower",
+        "description": "A scheduled watch over one project: scan the swarm board, anomalies, and blocked steps, and report only what changed.",
+        "category": "monitor",
+        "schedule_template": "{minute} {hour} * * {dow}",
+        "prompt_template": (
+            "Run a Hermes Swarm watchtower sweep for this project: list active swarms, "
+            "unresolved escalations, stalled steps, and failing verifications, compare with "
+            "the previous sweep, and report only new or changed items. Read-only: no mutations."
+        ),
+        "slots": [
+            {"name": "time", "type": "time", "label": "Sweep time", "default": "09:00"},
+            {"name": "recurrence", "type": "weekdays", "label": "Which days?", "default": "everyday"},
+        ],
+        "skills": ["hermes-swarm:swarm"],
+        "tags": ["swarm", "watchtower", "monitor"],
+    },
+    {
+        "key": "standup",
+        "title": "Swarm Standup",
+        "description": "A weekday standup summary of active workstreams, blockers, and the next steps the swarm needs from you.",
+        "category": "daily",
+        "schedule_template": "{minute} {hour} * * 1-5",
+        "prompt_template": (
+            "Give the swarm standup: for each active workstream report what moved, what is "
+            "blocked, and the 1-3 decisions waiting on the human. Keep it short and concrete."
+        ),
+        "slots": [
+            {"name": "time", "type": "time", "label": "Standup time", "default": "09:00"},
+        ],
+        "skills": ["hermes-swarm:swarm"],
+        "tags": ["swarm", "standup", "daily"],
+    },
+)
+
+
+def _register_native_surfaces(ctx: Any) -> dict[str, Any]:
+    """Register Wave 28.21A native surfaces: RPC, CLI, Slack/platform, Kanban hooks, blueprints."""
+    global _NATIVE_CTX
+    _NATIVE_CTX = ctx
+    out: dict[str, Any] = {
+        "rpc": [],
+        "cli": "",
+        "messaging": None,
+        "kanban": None,
+        "automation": [],
+        "errors": {},
+    }
+    reg_rpc = getattr(ctx, "register_rpc", None)
+    if callable(reg_rpc):
+        for name, handler in (
+            ("state", _rpc_state),
+            ("surfaces", _rpc_surfaces),
+            ("sandbox", _rpc_sandbox),
+        ):
+            try:
+                reg_rpc(name, handler)
+                out["rpc"].append(name)
+            except Exception as exc:
+                out["errors"][f"rpc:{name}"] = f"{type(exc).__name__}: {exc}"
+    else:
+        out["errors"]["rpc"] = "host has no register_rpc"
+
+    reg_cli = getattr(ctx, "register_cli_command", None)
+    if callable(reg_cli):
+        try:
+            try:
+                reg_cli("swarm", "Manage Hermes Swarm from the CLI", _cli_setup, _cli_main)
+            except TypeError:
+                reg_cli(
+                    "swarm",
+                    help="Manage Hermes Swarm from the CLI",
+                    setup_fn=_cli_setup,
+                    handler_fn=_cli_main,
+                )
+            out["cli"] = "swarm"
+        except Exception as exc:
+            out["errors"]["cli"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        mc = _import_host_submodule("messaging_cards")
+        out["messaging"] = mc.register_messaging_surfaces(ctx)
+    except Exception as exc:
+        out["errors"]["messaging"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        ks = _import_host_submodule("kanban_sync")
+        out["kanban"] = ks.register_kanban_hooks(ctx)
+    except Exception as exc:
+        out["errors"]["kanban"] = f"{type(exc).__name__}: {exc}"
+
+    reg_bp = getattr(ctx, "register_automation_blueprint", None)
+    if callable(reg_bp):
+        for spec in _AUTOMATION_BLUEPRINTS:
+            try:
+                reg_bp(**spec)
+                out["automation"].append(spec["key"])
+            except Exception as exc:
+                out["errors"][f"blueprint:{spec['key']}"] = f"{type(exc).__name__}: {exc}"
+    else:
+        out["errors"]["blueprints"] = "host has no register_automation_blueprint"
     return out
 
 
@@ -331,6 +561,17 @@ def register(ctx: Any) -> None:
             _rs.logger.debug("hermes-swarm tool_request middleware not registered: %s", mw_reg.get("reason"))
     except Exception as exc:
         _rs.logger.debug("hermes-swarm tool_request middleware registration skipped: %s", exc)
+
+    # Wave 28.21A: native surfaces — RPC, `hermes swarm` CLI, Slack/platform messaging
+    # cards, 8-hook Kanban sync, and Watchtower/Standup automation blueprints. Every
+    # registration degrades cleanly on an older host (never raises, never aborts load).
+    try:
+        _NATIVE_SURFACES.clear()
+        _NATIVE_SURFACES.update(_register_native_surfaces(ctx))
+        if _NATIVE_SURFACES.get("errors"):
+            _rs.logger.debug("hermes-swarm native surface registration notes: %s", _NATIVE_SURFACES.get("errors"))
+    except Exception as exc:
+        _rs.logger.debug("hermes-swarm native surface registration skipped: %s", exc)
 
     toolset_schemas_map = getattr(_schemas, "TOOLSET_SCHEMAS", None)
     if isinstance(toolset_schemas_map, Mapping) and toolset_schemas_map:

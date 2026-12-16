@@ -67,6 +67,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -1603,6 +1604,72 @@ def _verify_target_tree(target_dst: Path, target_src: Path, label: str, issues: 
     return verified_count
 
 
+def _flatten_locale(node: Any, prefix: str = "", out: dict[str, Any] | None = None) -> dict[str, Any]:
+    flat: dict[str, Any] = {} if out is None else out
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            _flatten_locale(value, f"{prefix}.{key}" if prefix else str(key), flat)
+    else:
+        flat[prefix] = node
+    return flat
+
+
+def _verify_locale_packs(plugin_dst: Path, manifest: dict[str, Any], issues: list[str]) -> int:
+    """Parity check for ``provides_locales``: every declared id ships a text-only YAML
+    catalog under ``locales/`` and every catalog carries the same key set as ``en``."""
+    raw = (manifest or {}).get("provides_locales")
+    if not raw:
+        return 0
+    entries = raw if isinstance(raw, list) else [raw]
+    locales_dir = plugin_dst / "locales"
+    verified = 0
+    catalogs: dict[str, set[str]] = {}
+    for item in entries:
+        if isinstance(item, Mapping):
+            lid = str(item.get("id") or "").strip().lower()
+            rtl_declared = item.get("rtl")
+        else:
+            lid = str(item or "").strip().lower()
+            rtl_declared = None
+        if not lid:
+            continue
+        path = locales_dir / f"{lid}.yaml"
+        if not path.is_file():
+            issues.append(f"locale parity: provides_locales declares {lid!r} but {path} is missing")
+            continue
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:  # noqa: BLE001
+            issues.append(f"locale parity: {path.name} failed to parse ({exc})")
+            continue
+        if doc is None:
+            doc = {}
+        if not isinstance(doc, dict):
+            issues.append(f"locale parity: {path.name} must be a mapping, got {type(doc).__name__}")
+            continue
+        flat = _flatten_locale(doc)
+        bad = sorted(k for k, v in flat.items() if not isinstance(v, str))
+        if bad:
+            issues.append(f"locale parity: {path.name} has non-text value(s): {', '.join(bad[:5])}")
+            continue
+        if lid == "ar" and rtl_declared is not True:
+            issues.append("locale parity: ar must declare rtl: true in plugin.yaml provides_locales")
+            continue
+        catalogs[lid] = set(flat)
+        verified += 1
+    if "en" in catalogs:
+        for lid, keys in catalogs.items():
+            if lid == "en":
+                continue
+            missing = sorted(catalogs["en"] - keys)
+            extra = sorted(keys - catalogs["en"])
+            if missing:
+                issues.append(f"locale parity: {lid}.yaml missing keys present in en.yaml: {', '.join(missing[:5])}")
+            if extra:
+                issues.append(f"locale parity: {lid}.yaml has keys not in en.yaml: {', '.join(extra[:5])}")
+    return verified
+
+
 def verify_install(home: Path) -> int:
     plugin_dst = home / "plugins" / ID
     desktop_dst = home / "desktop-plugins" / ID
@@ -1635,6 +1702,7 @@ def verify_install(home: Path) -> int:
         plugin_dst / "__init__.py",
         plugin_dst / "board_state.py",
         plugin_dst / "dashboard" / "plugin_api.py",
+        plugin_dst / "dashboard" / "standalone_ui.py",
         desktop_dst / "plugin.js",
         desktop_dst / ".hermes-package.json",
     ):
@@ -1658,6 +1726,7 @@ def verify_install(home: Path) -> int:
     if (plugin_dst / "plugin.yaml").is_file():
         pdata = yaml.safe_load((plugin_dst / "plugin.yaml").read_text(encoding="utf-8")) or {}
         py_yaml_ver = str(pdata.get("version") or "").strip()
+        total_verified += _verify_locale_packs(plugin_dst, pdata, issues)
     pkg_ver = ""
     if (desktop_dst / ".hermes-package.json").is_file():
         try:

@@ -291,7 +291,7 @@ def _assert_full_registration(host: _Host) -> None:
     # `on_session_finalize`) that must drop a session's conversation-room bindings. The count is
     # the same set `plugin.yaml` declares in `provides_hooks`; `hermes plugins doctor` compares the
     # two, so a new hook fails here until the manifest is updated with it.
-    assert len(host.hooks) == 20, host.hooks
+    assert len(host.hooks) == 29, host.hooks
     assert set(host.commands) == {
         "swarm",
         "swarm-status",
