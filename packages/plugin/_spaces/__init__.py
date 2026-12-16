@@ -7,4 +7,4 @@ package/flat import safe via :mod:`._common`.
 
 from __future__ import annotations
 
-__all__ = ["cascade", "packs", "resolver", "watcher"]
+__all__ = ["apprentice", "cascade", "packs", "resolver", "watcher", "wiki"]
