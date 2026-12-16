@@ -2092,7 +2092,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     # before any agent-specific assignment details, byte-identical across teammates for the scope.
     # Blinded judges must never receive the workspace file tree / excerpts.
     _shared_pack_text = ""
-    if not is_blinded:
+    if not is_blinded and project_root_pkt:
         with contextlib.suppress(Exception):
             from . import shared_context as _shared_context
 

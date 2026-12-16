@@ -493,19 +493,19 @@ def workstream_get(conn: Any, scope_id: str, ref: Any, *, refresh: bool = True) 
 
 
 def workstream_list(conn: Any, scope_id: str, *, state: str = "", refresh: bool = True) -> list[dict[str, Any]]:
-    """All registered workstreams for a scope, deterministic order (created_ts, slug)."""
+    """All registered workstreams for a scope, deterministic order (created_ts, insertion order)."""
     if not str(scope_id or "").strip():
         return []
     _ensure_table(conn)
     try:
         if state:
             rows = conn.execute(
-                "SELECT * FROM workstreams WHERE scope_id=? AND state=? ORDER BY created_ts ASC, slug ASC",
+                "SELECT * FROM workstreams WHERE scope_id=? AND state=? ORDER BY created_ts ASC, rowid ASC",
                 (scope_id, str(state)),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM workstreams WHERE scope_id=? ORDER BY created_ts ASC, slug ASC",
+                "SELECT * FROM workstreams WHERE scope_id=? ORDER BY created_ts ASC, rowid ASC",
                 (scope_id,),
             ).fetchall()
     except Exception:
