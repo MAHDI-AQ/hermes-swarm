@@ -1,0 +1,28 @@
+name: db-migration
+title: Database migration
+summary: Plan a reversible migration, apply it to a disposable database, verify rollback and audit the change.
+topology: flat
+first_turn: plan
+steps:
+  - name: plan
+    role: architect
+    objective: >-
+      Design the reversible database migration: schema change, data backfill, lock/rollback strategy and the
+      local verification commands; do not alter any shared or production database. Goal: {goal}
+  - name: write-migration
+    role: coder
+    depends_on: [plan]
+    objective: >-
+      Write the forward migration, its rollback and a migration test against a disposable local database. Goal: {goal}
+  - name: verify-reversible
+    role: devops
+    depends_on: [write-migration]
+    objective: >-
+      Apply the migration to a throwaway database, run the app/test suite, roll it back and re-apply; any
+      destructive production command must be staged to the Outbox for human approval rather than executed. Goal: {goal}
+  - name: audit
+    role: auditor
+    depends_on: [verify-reversible]
+    requires_verdict: true
+    objective: >-
+      Review the migration SQL, rollback path and test evidence for data-loss risk and submit PASS or FAIL. Goal: {goal}
