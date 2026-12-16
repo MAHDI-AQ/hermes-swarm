@@ -95,6 +95,13 @@ def _brain_focus_module(name: str) -> Any:
     return None
 
 
+def _middleware_module() -> Any:
+    """Lazy, fail-safe loader for the Wave 28.18B ``_hooks.middleware`` surface."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, "_hooks.middleware")
+    return None
+
+
 def register_tool_metadata(names_meta: Mapping[str, Any] | None) -> None:
     """Register per-tool metadata (e.g. MCP ``readOnlyHint``) for the unknown-tool gate."""
     if not isinstance(names_meta, Mapping):
@@ -3352,6 +3359,19 @@ def _on_pre_tool_call(
 
         coords = _rs._resolve_swarm_coords(session_id) if session_id else None
         is_swarm = coords is not None
+        mw_mod = _middleware_module()
+        if mw_mod is not None:
+            with contextlib.suppress(Exception):
+                mw_mod.audit_host_trace(session_id, tool_name, _.get("middleware_trace"))
+            if is_swarm:
+                # Wave 28.18B fallback: when tool_request middleware did not already neutralize
+                # a mutating IaC terminal call, stage it to the Outbox and return a non-error
+                # confirmation instead of executing the external mutation.
+                conf_msg = ""
+                with contextlib.suppress(Exception):
+                    conf_msg, _entries = mw_mod.maybe_stage_terminal_calls(session_id, wrapped_calls)
+                if conf_msg:
+                    return _block_pre_tool_call(session_id, coords, eff_tool, conf_msg)
         if is_swarm or _rs._is_opted_in_ram(session_id):
             _rs._record_session_key_binding(session_id)
             if is_swarm and session_id:

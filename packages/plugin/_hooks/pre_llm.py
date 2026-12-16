@@ -1152,6 +1152,16 @@ def _on_post_compaction(
                 if not _rs._is_explicit_swarm_scope(conn, scope):
                     continue
                 parts: list[str] = [f"swarm ({scope.get('state', 'open')})"]
+                # Wave 28.18B: restore the <= 250-token Active Seat Capsule after compaction so
+                # the compacted seat still knows its lease, COMPASS.md and exact objective.
+                with contextlib.suppress(Exception):
+                    _pkts_mod = _import_plugin_module(__package__, "_runner.packets")
+                    if _pkts_mod is not None:
+                        _capsule = str(
+                            _pkts_mod.compile_active_seat_capsule(conn, scope_id, sid) or ""
+                        ).strip()
+                        if _capsule:
+                            parts.append("ACTIVE SEAT CAPSULE: " + _capsule)
                 anchor_raw = scope.get("vision_anchor_json") or "{}"
                 try:
                     anchor = json.loads(anchor_raw) if isinstance(anchor_raw, str) else (anchor_raw or {})

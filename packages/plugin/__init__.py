@@ -30,6 +30,7 @@ if __package__:
     from . import schemas as _schemas
     from . import tools as _tools
     from ._hooks import facade as _facade
+    from ._hooks import middleware as _middleware
 else:
     _dir_s = str(Path(__file__).resolve().parent)
     if _dir_s not in sys.path:
@@ -44,6 +45,7 @@ else:
     import schemas as _schemas  # type: ignore[no-redef]
     import tools as _tools  # type: ignore[no-redef]
     from _hooks import facade as _facade  # type: ignore[no-redef]
+    from _hooks import middleware as _middleware  # type: ignore[no-redef]
 
 _rs = _runtime_state
 
@@ -81,6 +83,35 @@ def _register_lane_session_env(ctx: Any) -> dict[str, Any]:
         kwargs = _supported_kwargs(reg, {"names": list(names), "resolver": resolver})
         reg(**kwargs)
         out["registered"] = True
+    except Exception as exc:
+        out["reason"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _register_tool_request_middleware(ctx: Any) -> dict[str, Any]:
+    """Register the Wave 28.18B ``tool_request`` middleware (pre-guardrail rewrites)."""
+    out: dict[str, Any] = {"registered": False, "reason": ""}
+    reg = getattr(ctx, "register_middleware", None)
+    if not callable(reg):
+        out["reason"] = "host has no register_middleware"
+        return out
+    callback = _middleware._on_tool_request
+    try:
+        reg("tool_request", callback)
+        out["registered"] = True
+        return out
+    except TypeError:
+        pass
+    except Exception as exc:
+        out["reason"] = f"{type(exc).__name__}: {exc}"
+        return out
+    try:
+        kwargs = _supported_kwargs(reg, {"kind": "tool_request", "callback": callback, "fn": callback})
+        if kwargs:
+            reg(**kwargs)
+            out["registered"] = True
+        else:
+            out["reason"] = "register_middleware accepts no tool_request signature"
     except Exception as exc:
         out["reason"] = f"{type(exc).__name__}: {exc}"
     return out
@@ -292,6 +323,15 @@ def register(ctx: Any) -> None:
         atexit.register(_rs._shutdown_runtime)
         rt.atexit_registered = True
 
+    # Wave 28.18B: tool_request middleware — pre-guardrail path virtualization + role-as-tool
+    # repair + outbox staging, with every rewrite audited in middleware_trace.
+    try:
+        mw_reg = _register_tool_request_middleware(ctx)
+        if not mw_reg.get("registered"):
+            _rs.logger.debug("hermes-swarm tool_request middleware not registered: %s", mw_reg.get("reason"))
+    except Exception as exc:
+        _rs.logger.debug("hermes-swarm tool_request middleware registration skipped: %s", exc)
+
     toolset_schemas_map = getattr(_schemas, "TOOLSET_SCHEMAS", None)
     if isinstance(toolset_schemas_map, Mapping) and toolset_schemas_map:
         toolset_groups = tuple(
@@ -409,13 +449,23 @@ def register(ctx: Any) -> None:
         ("description" in reg_skill_params and "frontmatter" in reg_skill_params)
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in reg_skill_params.values())
     )
+    # Read-only namespaced skills: the host qualifies a bare plugin skill name as
+    # ``<plugin_name>:<name>`` (hermes-swarm:swarm / hermes-swarm:swarm-cooperation) and serves
+    # the SKILL.md from this read-only plugin path; nothing is copied into $HERMES_HOME/skills.
+    # The 10 reference cards live beside the skill and load on demand via skill_view(file_path=...).
     for skill_name in ("swarm", "swarm-cooperation"):
         skill_path = skills_dir / skill_name / "SKILL.md"
-        if supports_skill_meta:
-            s_desc, s_fm = _parse_skill_frontmatter(skill_path)
-            ctx.register_skill(skill_name, skill_path, description=s_desc, frontmatter=s_fm or None)
-        else:
-            ctx.register_skill(skill_name, skill_path)
+        if not skill_path.is_file():
+            _rs.logger.warning("hermes-swarm bundled skill %s missing at %s", skill_name, skill_path)
+            continue
+        try:
+            if supports_skill_meta:
+                s_desc, s_fm = _parse_skill_frontmatter(skill_path)
+                ctx.register_skill(skill_name, skill_path, description=s_desc, frontmatter=s_fm or None)
+            else:
+                ctx.register_skill(skill_name, skill_path)
+        except Exception as exc:
+            _rs.logger.warning("hermes-swarm skill %s registration skipped: %s", skill_name, exc)
 
 
 _ROOT_SUBMODULES = (_runtime_state, _intent_guard, _hooks, _commands)
