@@ -1816,6 +1816,12 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
     base, landed = facts["base_sha"], facts["landed_sha"]
     proj = facts["project_root"]
     files = _diff_numstat(proj, base, landed) if (base and landed) else []
+    # Wave 28.10: the Protected Minority Dissent Box survives on every final receipt.
+    dissent_box: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        box_fn = getattr(_t._bus, "review_dissent_box", None)
+        if callable(box_fn):
+            dissent_box = dict(box_fn(conn, root_id, include_descendants=True) or {})
     return {
         "v": 1,
         "scope_id": scope_id,
@@ -1837,6 +1843,7 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
         "checks": _verification_rows(conn, root_id),
         "verdicts": _verdict_rows(conn, root_id),
         "deliverables": _deliverable_rows(conn, root_id),
+        "protected_minority_dissent": dissent_box,
         "cost": _scope_cost(conn, root_id),
         "elapsed_s": _elapsed_s(scope),
         "generated_ts": time.time(),
