@@ -276,6 +276,56 @@ async function saveSwarmSettingsValues(values) {
   return requestSwarmPluginSettings({ action: 'settings', key: ID, values })
 }
 
+// ── live settings reload (28.21B) ─────────────────────────────────────────
+// `ctx.onEvent('plugin.hermes-swarm.settings.changed', ...)` (registered in 14-index) fans out to
+// the Settings page and any live surface through this registry, so edits saved by one tab/CLI/
+// gateway process appear everywhere without reloading Hermes.
+const swarmSettingsChangedListeners = new Set()
+let swarmSettingsRevision = 0
+
+export function currentSwarmSettingsRevision() {
+  return swarmSettingsRevision
+}
+
+export function subscribeSwarmSettingsChanged(fn) {
+  if (typeof fn !== 'function') return () => {}
+  swarmSettingsChangedListeners.add(fn)
+  return () => swarmSettingsChangedListeners.delete(fn)
+}
+
+export function applySwarmSettingsChanged(payload) {
+  swarmSettingsRevision += 1
+  const detail = payload && typeof payload === 'object' ? payload : {}
+  const values =
+    detail.values && typeof detail.values === 'object'
+      ? detail.values
+      : detail.settings && typeof detail.settings === 'object'
+        ? detail.settings
+        : detail.changed && typeof detail.changed === 'object'
+          ? detail.changed
+          : {}
+  const motion = String(values.mascot_motion || values.ui_motion || values.motion || '').toLowerCase()
+  if (typeof setFxMode === 'function') {
+    if (motion === 'off' || motion === 'minimal' || motion === 'lite') setFxMode('lite')
+    else if (motion === 'smooth' || motion === 'full' || motion === 'on') setFxMode('full')
+  }
+  for (const fn of swarmSettingsChangedListeners) {
+    try {
+      fn(detail, swarmSettingsRevision)
+    } catch {
+      /* isolate listeners */
+    }
+  }
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('hermes-swarm:settings-changed', { detail: { ...detail, revision: swarmSettingsRevision } }))
+    }
+  } catch {
+    /* CustomEvent is absent in SSR/test stubs */
+  }
+  return swarmSettingsRevision
+}
+
 /** One control per schema type. Never a native <select> (the bundle gate forbids it). */
 function SwarmSettingControl({ t, field, raw, onChange, idPrefix }) {
   const id = `${idPrefix}-${field.key}`
@@ -391,6 +441,7 @@ export function SwarmSettingsPage({ ctx }) {
   const [draft, setDraft] = useState({})
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [status, setStatus] = useState({ kind: 'idle', text: '' })
+  const [reloadTick, setReloadTick] = useState(0)
   const [delegation, setDelegation] = useState(() => ({ ...SWARM_DELEGATION_VIEW_EMPTY(), loaded: false }))
 
   const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
@@ -407,6 +458,29 @@ export function SwarmSettingsPage({ ctx }) {
       live = false
     }
   }, [ctx])
+
+  useEffect(() => {
+    return subscribeSwarmSettingsChanged(detail => {
+      const values =
+        detail && detail.values && typeof detail.values === 'object'
+          ? detail.values
+          : detail && detail.settings && typeof detail.settings === 'object'
+            ? detail.settings
+            : detail && detail.changed && typeof detail.changed === 'object'
+              ? detail.changed
+              : {}
+      if (Object.keys(values).length) {
+        setFields(prev => prev.map(field => (values[field.key] !== undefined ? { ...field, value: values[field.key] } : field)))
+        setDraft(prev => {
+          const next = { ...prev }
+          for (const key of Object.keys(values)) delete next[key]
+          return next
+        })
+      }
+      setStatus({ kind: 'saved', text: t('settings.reloaded') })
+      setReloadTick(v => v + 1)
+    })
+  }, [t])
 
   useEffect(() => {
     let live = true
@@ -442,7 +516,7 @@ export function SwarmSettingsPage({ ctx }) {
       live = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx])
+  }, [ctx, reloadTick])
 
   const draftFor = field => (draft[field.key] !== undefined ? draft[field.key] : swarmSettingDraftValue(field))
   const dirtyKeys = allFields.filter(field => draft[field.key] !== undefined && draft[field.key] !== swarmSettingDraftValue(field)).map(f => f.key)

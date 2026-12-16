@@ -524,7 +524,7 @@ function VersionBanner({ t, data }) {
 }
 
 // ── panel chrome & scope selector ──────────────────────────────────────────
-const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null }) {
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null }) {
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
@@ -651,6 +651,22 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                   'export'
                 )
               : null,
+            onToggleLocale
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-head-btn hsw-lang-btn',
+                    onClick: onToggleLocale,
+                    title: t('a11y.localeSwitch'),
+                    'aria-label': t('a11y.localeSwitch'),
+                    'aria-pressed': dir === 'rtl',
+                    'data-hsw-locale-toggle': locale || 'en',
+                    children: dir === 'rtl' ? 'EN' : 'ع'
+                  },
+                  'lang'
+                )
+              : null,
             jsx(
               'button',
               {
@@ -687,8 +703,27 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
         {
           className: 'hsw-tabs',
           role: 'tablist',
+          'aria-orientation': 'horizontal',
           'aria-label': t('panel.tabs'),
-          children: TABS.map(name => {
+          onKeyDown: event => {
+            const currentRtl =
+              dir === 'rtl' ||
+              Boolean(event && event.currentTarget && typeof event.currentTarget.closest === 'function' && (event.currentTarget.closest('[dir]') || {}).getAttribute && (event.currentTarget.closest('[dir]') || {}).getAttribute('dir') === 'rtl')
+            const next = typeof resolveTablistNavigation === 'function' ? resolveTablistNavigation(event, tab, currentRtl) : null
+            if (!next) return
+            event.preventDefault()
+            event.stopPropagation()
+            onTab(next)
+            try {
+              setTimeout(() => {
+                const node = typeof document !== 'undefined' ? document.getElementById(`hsw-tab-${next}`) : null
+                if (node && typeof node.focus === 'function') node.focus()
+              }, 0)
+            } catch {
+              /* focus move is best-effort */
+            }
+          },
+          children: TABS.map((name, idx) => {
             const cnt = tabCount(name)
             const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
             const dpVocab = (data && data.domain_pack && data.domain_pack.ui_vocabulary && typeof data.domain_pack.ui_vocabulary === 'object') ? data.domain_pack.ui_vocabulary : null
@@ -697,8 +732,13 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               'button',
               {
                 type: 'button',
+                id: `hsw-tab-${name}`,
                 role: 'tab',
                 'aria-selected': tab === name,
+                'aria-controls': `hsw-tabpanel-${name}`,
+                'aria-keyshortcuts': idx < 5 ? String(idx + 1) : undefined,
+                tabIndex: tab === name ? 0 : -1,
+                'data-hsw-tab-index': idx + 1,
                 className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
                 onClick: () => onTab(name),
                 children: [

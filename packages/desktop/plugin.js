@@ -1,5 +1,5 @@
 import * as SdkNs from '@hermes/plugin-sdk'
-import { Component, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, createContext, createElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 let _lastActivePaneId
@@ -237,7 +237,7 @@ const { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, o
 
 // ── module 00-rtl.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_02 = (() => {
-// ── locale direction (UX-08) ──────────────────────────────────────────────
+// ── locale direction (UX-08) + EN/AR RTL UI state (28.21B) ────────────────
 
 /**
  * Right-to-left locales this cockpit lays out for. Arabic is the shipping target; the rest of the
@@ -279,27 +279,106 @@ function readCockpitLocale(ctx, appLocale) {
   return ''
 }
 
+/** Standalone `GET /ui` config locale/dir, when the shell injected one. */
+function readStandaloneLocale() {
+  try {
+    if (typeof readStandaloneConfig === 'function') {
+      const cfg = readStandaloneConfig()
+      return { locale: String(cfg.locale || ''), dir: String(cfg.dir || '') }
+    }
+  } catch {
+    /* standalone config is optional */
+  }
+  return { locale: '', dir: '' }
+}
+
 /**
- * Reactive text direction for the cockpit container. Re-reads on `ctx.i18n.onLocaleChange` (the
- * documented plugin seam) and when the app locale context changes, so switching to Arabic flips the
- * whole surface without a reload.
+ * Reactive locale/direction for the cockpit container. Re-reads on `ctx.i18n.onLocaleChange` (the
+ * documented plugin seam), when the app locale context changes, and when the user toggles
+ * EN/ع (the persisted override store) or the standalone shell supplies a locale.
  */
-function useCockpitDir(ctx) {
+function useCockpitLocale(ctx) {
   const appI18n = useAppI18nHook ? useAppI18nHook() : null
   const appLocale = appI18n && appI18n.locale ? String(appI18n.locale) : ''
-  const [locale, setLocale] = useState(() => readCockpitLocale(ctx, appLocale))
+  const override = typeof useLocaleOverride === 'function' ? useLocaleOverride() : ''
+  const [tick, setTick] = useState(0)
   useEffect(() => {
-    setLocale(readCockpitLocale(ctx, appLocale))
     const door = ctx && ctx.i18n ? ctx.i18n : null
     if (!door || typeof door.onLocaleChange !== 'function') return undefined
-    const off = door.onLocaleChange(() => setLocale(readCockpitLocale(ctx, appLocale)))
+    const off = door.onLocaleChange(() => setTick(v => v + 1))
     return typeof off === 'function' ? off : undefined
-  }, [ctx, appLocale])
-  return resolveTextDir(locale)
+  }, [ctx])
+  const standalone = readStandaloneLocale()
+  const effectiveOverride = override || standalone.locale || ''
+  const locale = effectiveOverride || readCockpitLocale(ctx, appLocale)
+  const dir = standalone.dir && !override ? resolveTextDir(standalone.dir) : resolveTextDir(locale)
+  useEffect(() => {
+    if (!override || typeof document === 'undefined' || !document.documentElement) return
+    const el = document.documentElement
+    try {
+      el.setAttribute('lang', override)
+      el.setAttribute('dir', resolveTextDir(override))
+    } catch {
+      /* ignore read-only document stubs */
+    }
+  }, [override])
+  const toggleLocale = useCallback(() => {
+    const next = isRtlLocale(locale) ? 'en' : 'ar'
+    if (typeof setLocaleOverride === 'function') setLocaleOverride(next)
+    const door = ctx && ctx.i18n ? ctx.i18n : null
+    if (door && typeof door.setLocale === 'function') {
+      try {
+        door.setLocale(next, resolveTextDir(next))
+      } catch {
+        /* host locale setter is optional */
+      }
+    }
+    setTick(v => v + 1)
+  }, [ctx, locale])
+  return { dir, locale, override: Boolean(effectiveOverride), rtl: dir === 'rtl', tick, toggleLocale }
 }
-return { isRtlLocale, resolveTextDir, useCockpitDir }
+
+/** Reactive text direction for the cockpit container. */
+function useCockpitDir(ctx) {
+  return useCockpitLocale(ctx).dir
+}
+
+/**
+ * Translator that keeps the host's copy first, falls back to the plugin's own EN/AR bundles
+ * (standalone shells may expose a key-only `usePluginI18n`), and switches bundles immediately
+ * when the explicit EN/ع override is active.
+ */
+function makeCockpitTranslator(hostT, locale, override) {
+  const base = typeof hostT === 'function' ? hostT : key => key
+  return (key, ...args) => {
+    if (override) {
+      try {
+        const own = typeof lookupSwarmCopy === 'function' ? lookupSwarmCopy(locale, key, ...args) : undefined
+        if (own !== undefined) return own
+      } catch {
+        /* fall through to host */
+      }
+    }
+    let out
+    try {
+      out = base(key, ...args)
+    } catch {
+      out = key
+    }
+    if (typeof out === 'string' && out && out !== key) return out
+    if (typeof out === 'number' || typeof out === 'boolean') return String(out)
+    try {
+      const own = typeof lookupSwarmCopy === 'function' ? lookupSwarmCopy(locale, key, ...args) : undefined
+      if (own !== undefined) return own
+    } catch {
+      /* keep the key */
+    }
+    return typeof out === 'string' ? out : String(key)
+  }
+}
+return { isRtlLocale, resolveTextDir, useCockpitLocale, makeCockpitTranslator }
 })()
-const { isRtlLocale, resolveTextDir, useCockpitDir } = __HSW_MODULE_02
+const { isRtlLocale, resolveTextDir, useCockpitLocale, makeCockpitTranslator } = __HSW_MODULE_02
 
 // ── module 01-state.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_03 = (() => {
@@ -601,6 +680,34 @@ const setFxMode = next => {
   }
 }
 const useFxMode = () => useSyncExternalStore($fxMode.subscribe, $fxMode.get, () => 'full')
+// Wave 28.21B — EN/AR locale override. The host locale remains the default; an explicit choice
+// (the cockpit's EN/ع toggle or the standalone `GET /ui` shell) persists locally and flips the
+// whole surface between English/LTR and Arabic/RTL without a reload.
+const LOCALE_OVERRIDE_KEY = 'hsw:localeOverride'
+const readStoredLocaleOverride = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return ''
+    const raw = String(window.localStorage.getItem(LOCALE_OVERRIDE_KEY) || '').trim()
+    return raw === 'ar' || raw === 'en' ? raw : ''
+  } catch {
+    return ''
+  }
+}
+const $localeOverride = createMiniStore(readStoredLocaleOverride())
+const setLocaleOverride = next => {
+  const raw = String(next || '').trim().toLowerCase()
+  const value = raw === 'ar' || raw === 'en' ? raw : ''
+  $localeOverride.set(value)
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (value) window.localStorage.setItem(LOCALE_OVERRIDE_KEY, value)
+      else window.localStorage.removeItem(LOCALE_OVERRIDE_KEY)
+    }
+  } catch {
+    /* ignore storage sandbox */
+  }
+}
+const useLocaleOverride = () => useSyncExternalStore($localeOverride.subscribe, $localeOverride.get, () => '')
 const startedAtByKey = new Map()
 const txCacheByKey = new Map()
 const laneSyncListeners = new Map()
@@ -1811,9 +1918,9 @@ const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().sco
 const setPastSwarm = (key, swarmId) =>
   patchUi(key, { pastSwarm: { ...($ui.get().pastSwarm || {}), [key]: String(swarmId || '') } })
 
-return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_WINDOW, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
+return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_WINDOW, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, useLocaleOverride, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
 })()
-const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_WINDOW, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
+const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_WINDOW, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, useLocaleOverride, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
 
 // ── module 02-formatters.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_04 = (() => {
@@ -9248,7 +9355,7 @@ function VersionBanner({ t, data }) {
 }
 
 // ── panel chrome & scope selector ──────────────────────────────────────────
-const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null }) {
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null }) {
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
@@ -9375,6 +9482,22 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                   'export'
                 )
               : null,
+            onToggleLocale
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-head-btn hsw-lang-btn',
+                    onClick: onToggleLocale,
+                    title: t('a11y.localeSwitch'),
+                    'aria-label': t('a11y.localeSwitch'),
+                    'aria-pressed': dir === 'rtl',
+                    'data-hsw-locale-toggle': locale || 'en',
+                    children: dir === 'rtl' ? 'EN' : 'ع'
+                  },
+                  'lang'
+                )
+              : null,
             jsx(
               'button',
               {
@@ -9411,8 +9534,27 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
         {
           className: 'hsw-tabs',
           role: 'tablist',
+          'aria-orientation': 'horizontal',
           'aria-label': t('panel.tabs'),
-          children: TABS.map(name => {
+          onKeyDown: event => {
+            const currentRtl =
+              dir === 'rtl' ||
+              Boolean(event && event.currentTarget && typeof event.currentTarget.closest === 'function' && (event.currentTarget.closest('[dir]') || {}).getAttribute && (event.currentTarget.closest('[dir]') || {}).getAttribute('dir') === 'rtl')
+            const next = typeof resolveTablistNavigation === 'function' ? resolveTablistNavigation(event, tab, currentRtl) : null
+            if (!next) return
+            event.preventDefault()
+            event.stopPropagation()
+            onTab(next)
+            try {
+              setTimeout(() => {
+                const node = typeof document !== 'undefined' ? document.getElementById(`hsw-tab-${next}`) : null
+                if (node && typeof node.focus === 'function') node.focus()
+              }, 0)
+            } catch {
+              /* focus move is best-effort */
+            }
+          },
+          children: TABS.map((name, idx) => {
             const cnt = tabCount(name)
             const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
             const dpVocab = (data && data.domain_pack && data.domain_pack.ui_vocabulary && typeof data.domain_pack.ui_vocabulary === 'object') ? data.domain_pack.ui_vocabulary : null
@@ -9421,8 +9563,13 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               'button',
               {
                 type: 'button',
+                id: `hsw-tab-${name}`,
                 role: 'tab',
                 'aria-selected': tab === name,
+                'aria-controls': `hsw-tabpanel-${name}`,
+                'aria-keyshortcuts': idx < 5 ? String(idx + 1) : undefined,
+                tabIndex: tab === name ? 0 : -1,
+                'data-hsw-tab-index': idx + 1,
                 className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
                 onClick: () => onTab(name),
                 children: [
@@ -22643,8 +22790,159 @@ return { GraphTab }
 })()
 const { GraphTab } = __HSW_MODULE_23
 
-// ── module 11-panel.js ──────────────────────────────────────────────────────
+// ── module 10z-keyboard.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_24 = (() => {
+// ── keyboard a11y, shortcuts & lazy tab hydration (28.21B) ────────────────
+//
+// Two contracts live here so the panel, the standalone shell and the verifier can share one set
+// of rules:
+//   1. Cockpit shortcuts `j / k / r / a / u / 1-5 / Esc` never fire while typing in an input,
+//      never steal modified chords (Ctrl/Meta/Alt) and are pure functions of the key event.
+//   2. Tabs hydrate lazily: only the active view mounts, first activation is recorded in the
+//      hydration ledger, and the initial standalone boot budget stays below 400 KB compressed.
+
+const COCKPIT_SHORTCUT_KEYS = ['j', 'k', 'r', 'a', 'u', '1', '2', '3', '4', '5', 'Escape']
+
+const TAB_NUMBER_KEYS = Object.freeze({
+  1: 'overview',
+  2: 'board',
+  3: 'members',
+  4: 'files',
+  5: 'graph'
+})
+
+const LAZY_TAB_BOOT_BUDGET_BYTES = 400 * 1024
+const LAZY_TAB_KEYS = ['overview', 'board', 'members', 'files', 'graph', 'past']
+const LAZY_TAB_HYDRATION = Object.freeze({
+  overview: 'eager',
+  board: 'on-demand',
+  members: 'on-demand',
+  files: 'on-demand',
+  graph: 'on-demand',
+  past: 'on-demand'
+})
+
+const hydratedTabs = new Set(['overview'])
+const hydrationListeners = new Set()
+
+function isEditableTarget(target) {
+  if (!target || typeof target !== 'object') return false
+  const tag = String(target.tagName || '').toUpperCase()
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (target.isContentEditable) return true
+  if (typeof target.getAttribute === 'function') {
+    const role = String(target.getAttribute('role') || '').toLowerCase()
+    if (role === 'textbox' || role === 'combobox') return true
+  }
+  return false
+}
+
+/**
+ * Pure cockpit shortcut resolver. Returns `{ type, ... }` or `null`.
+ * `j`/`k` step views, `r` refreshes, `a` opens the actions palette, `u` moves the scope up,
+ * `1-5` jump to the five primary tabs, `Esc` closes the topmost layer.
+ */
+function resolveCockpitShortcut(event, options = {}) {
+  if (!event || event.defaultPrevented) return null
+  if (options.disabled) return null
+  if (event.ctrlKey || event.metaKey || event.altKey) return null
+  if (isEditableTarget(event.target)) return null
+  const key = String(event.key || '')
+  if (key === 'Escape') return { key, type: 'escape' }
+  const lower = key.toLowerCase()
+  if (lower === 'j') return { delta: 1, key, type: 'tab.step' }
+  if (lower === 'k') return { delta: -1, key, type: 'tab.step' }
+  if (lower === 'r') return { key, type: 'refresh' }
+  if (lower === 'a') return { key, type: 'palette' }
+  if (lower === 'u') return { key, type: 'scope.up' }
+  if (/^[1-5]$/.test(key)) return { key, tab: TAB_NUMBER_KEYS[key], type: 'tab.select' }
+  return null
+}
+
+/** Move through the tab order, wrapping at both ends. Unknown tabs clamp to overview. */
+function cycleCockpitTab(current, delta) {
+  const keys = LAZY_TAB_KEYS
+  const found = keys.indexOf(String(current || ''))
+  const base = found < 0 ? 0 : found
+  const step = Number(delta) >= 0 ? 1 : -1
+  return keys[(((base + step) % keys.length) + keys.length) % keys.length]
+}
+
+/** Arrow/Home/End navigation inside the roving-tabindex tablist (RTL-aware). */
+function resolveTablistNavigation(event, currentTab, rtl = false) {
+  if (!event) return null
+  const key = String(event.key || '')
+  if (key !== 'ArrowRight' && key !== 'ArrowLeft' && key !== 'Home' && key !== 'End') return null
+  const idx = Math.max(0, LAZY_TAB_KEYS.indexOf(String(currentTab || 'overview')))
+  const forward = rtl ? -1 : 1
+  if (key === 'Home') return LAZY_TAB_KEYS[0]
+  if (key === 'End') return LAZY_TAB_KEYS[LAZY_TAB_KEYS.length - 1]
+  if (key === 'ArrowRight') return cycleCockpitTab(currentTab, forward)
+  return cycleCockpitTab(currentTab, -forward)
+}
+
+/** Nearest parent scope in `scopes_tree`, else `'all'` (root). */
+function parentScopeOf(data, scopeId) {
+  const current = String(scopeId || '').trim()
+  if (!current || current === 'all') return ''
+  const tree = data && Array.isArray(data.scopes_tree) ? data.scopes_tree : []
+  const idx = tree.findIndex(entry => entry && String(entry.scope_id || '') === current)
+  if (idx >= 0) {
+    const depth = Number(tree[idx].depth) || 0
+    if (depth <= 0) return 'all'
+    for (let i = idx - 1; i >= 0; i--) {
+      const candidate = tree[i]
+      if (candidate && (Number(candidate.depth) || 0) < depth) return String(candidate.scope_id || 'all')
+    }
+  }
+  const active = data && data.active_scope ? String(data.active_scope.scope_id || '') : ''
+  if (active && active !== current && active !== 'all') return active
+  return 'all'
+}
+
+function markTabHydrated(tab) {
+  const key = String(tab || '')
+  if (!LAZY_TAB_KEYS.includes(key) || hydratedTabs.has(key)) return false
+  hydratedTabs.add(key)
+  for (const fn of hydrationListeners) {
+    try {
+      fn(hydratedTabs.size)
+    } catch {
+      /* isolate listeners */
+    }
+  }
+  return true
+}
+
+function isTabHydrated(tab) {
+  return hydratedTabs.has(String(tab || ''))
+}
+
+function hydratedTabCount() {
+  return hydratedTabs.size
+}
+
+function hydratedTabKeys() {
+  return [...hydratedTabs]
+}
+
+function subscribeTabHydration(fn) {
+  if (typeof fn !== 'function') return () => {}
+  hydrationListeners.add(fn)
+  return () => hydrationListeners.delete(fn)
+}
+
+function resetTabHydration() {
+  hydratedTabs.clear()
+  hydratedTabs.add('overview')
+  hydrationListeners.clear()
+}
+return { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration }
+})()
+const { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration } = __HSW_MODULE_24
+
+// ── module 11-panel.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_25 = (() => {
 // ── files cockpit & command palette ──────────────────────────────────────
 
 // OBS-06: not every artifact is text. A binary payload has no readable diff, and a rename has two
@@ -23729,7 +24027,10 @@ const Panel = memo(function Panel({
   telemetry,
   storedSession = '',
   surface = 'cockpit',
-  dir = 'ltr'
+  dir = 'ltr',
+  locale = 'en',
+  onToggleLocale = null,
+  onRefresh = null
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
@@ -23737,6 +24038,8 @@ const Panel = memo(function Panel({
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [pastOpen, setPastOpen] = useState(false)
+  const [announcement, setAnnouncement] = useState('')
+  const [hydratedCount, setHydratedCount] = useState(() => (typeof hydratedTabCount === 'function' ? hydratedTabCount() : 1))
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
   const { mountId } = useContext(PaneContext)
@@ -23775,6 +24078,26 @@ const Panel = memo(function Panel({
     setLastSyncMs(Date.now())
   }, [data, telemetry])
 
+  // Lazy tab hydration ledger: only the active view mounts; first activation is recorded.
+  useEffect(() => {
+    if (typeof markTabHydrated === 'function') markTabHydrated(tab)
+    if (typeof hydratedTabCount === 'function') setHydratedCount(hydratedTabCount())
+  }, [tab, scopeId, viewer])
+
+  const announce = useCallback(
+    (key, ...args) => {
+      let text = ''
+      try {
+        text = typeof t === 'function' ? String(t(key, ...args)) : String(key)
+      } catch {
+        text = String(key)
+      }
+      if (!text) text = String(key)
+      setAnnouncement(prev => (prev === text ? `${text} ` : text))
+    },
+    [t]
+  )
+
   useEffect(() => {
     if (tab !== 'members') onSelectMember(null)
     if (tab !== 'overview') setActiveWorkstreamId(null)
@@ -23782,38 +24105,84 @@ const Panel = memo(function Panel({
 
   useEffect(() => {
     const onGlobalKey = event => {
+      const rootEl = ref.current
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
+      const isSinglePane = _mountedPanes.size <= 1
+      const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
+      const canHandle = isFocusedHere || isSinglePane || isLastActive
       // Wave 28.6B: `?` opens the Recipe Palette (Ctrl+K does the same); never while typing.
       if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
         const target = event.target
         const typing = target && (/INPUT|TEXTAREA|SELECT/.test(target.tagName || '') || target.isContentEditable)
         if (typing) return
-        const rootEl = ref.current
-        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-        const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
-        const isSinglePane = _mountedPanes.size <= 1
-        const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
-        if (!isFocusedHere && !isSinglePane && !isLastActive) return
+        if (!canHandle) return
         event.preventDefault()
         event.stopPropagation()
         setPaletteOpen(true)
         return
       }
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k') {
-        const rootEl = ref.current
-        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-        const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
-        const isSinglePane = _mountedPanes.size <= 1
-        const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
-        if (!isFocusedHere && !isSinglePane && !isLastActive) return
+        if (!canHandle) return
         event.preventDefault()
         event.stopPropagation()
         setPaletteOpen(v => !v)
         return
       }
-      if (event.key === 'Escape' && paletteOpen) {
+      // Wave 28.21B — keyboard a11y: j/k step views, r refresh, a actions, u scope up,
+      // 1-5 jump to the five primary views, Esc closes the topmost layer.
+      const action =
+        typeof resolveCockpitShortcut === 'function' ? resolveCockpitShortcut(event, { disabled: !canHandle }) : null
+      if (!action) return
+      if (action.type === 'escape') {
         event.preventDefault()
         event.stopPropagation()
-        setPaletteOpen(false)
+        if (explorerOpen) setExplorerOpen(false)
+        else if (pastOpen) setPastOpen(false)
+        else if (paletteOpen) setPaletteOpen(false)
+        else if (getMascotInspectorFor(mountId)) closeMascotInspector(mountId)
+        else if (getLightboxFor(mountId)) closeLightbox(mountId)
+        else if (selectedMember) onSelectMember(null)
+        else if (activeWorkstreamId) setActiveWorkstreamId(null)
+        else {
+          setPaletteOpen(false)
+          setExplorerOpen(false)
+          setPastOpen(false)
+          announce('a11y.closed')
+          onClose()
+        }
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      if (action.type === 'tab.step') {
+        const next = cycleCockpitTab(tab, action.delta)
+        onTab(next)
+        announce('a11y.tabOpened', t(`tab.${next}`))
+        return
+      }
+      if (action.type === 'tab.select') {
+        onTab(action.tab)
+        announce('a11y.tabOpened', t(`tab.${action.tab}`))
+        return
+      }
+      if (action.type === 'refresh') {
+        if (typeof onRefresh === 'function') onRefresh()
+        else if (typeof onMutate === 'function') onMutate()
+        announce('a11y.refreshed')
+        return
+      }
+      if (action.type === 'palette') {
+        setPaletteOpen(true)
+        announce('a11y.paletteOpened')
+        return
+      }
+      if (action.type === 'scope.up') {
+        const upper = parentScopeOf(data, scopeId)
+        if (upper && upper !== scopeId) {
+          onSelectScope(upper)
+          announce('a11y.scopeUp', upper === 'all' ? t('scope.all') : upper)
+        }
       }
     }
     if (typeof window !== 'undefined') {
@@ -23821,7 +24190,25 @@ const Panel = memo(function Panel({
       return () => window.removeEventListener('keydown', onGlobalKey)
     }
     return undefined
-  }, [paletteOpen, mountId])
+  }, [
+    paletteOpen,
+    explorerOpen,
+    pastOpen,
+    selectedMember,
+    activeWorkstreamId,
+    tab,
+    scopeId,
+    data,
+    mountId,
+    onTab,
+    onRefresh,
+    onMutate,
+    onSelectScope,
+    onSelectMember,
+    onClose,
+    t,
+    announce
+  ])
 
   useEffect(() => {
     const onKey = event => {
@@ -24065,7 +24452,12 @@ const Panel = memo(function Panel({
     'data-hsw-surface': surface,
     'data-hsw-section': 'cockpit',
     'data-hsw-dir': dir,
+    'data-hsw-locale': locale,
     'data-hsw-interaction-mode': interactionMode,
+    'data-hsw-lazy-budget': String(LAZY_TAB_BOOT_BUDGET_BYTES),
+    'data-hsw-hydrated-tabs': String(hydratedCount),
+    'data-hsw-a11y': 'shortcuts+aria',
+    lang: locale,
     dir,
     onPointerDownCapture: () => {
       _lastActivePaneId = mountId
@@ -24075,6 +24467,19 @@ const Panel = memo(function Panel({
     },
     style: { height: panelHeight },
     children: [
+      jsx(
+        'div',
+        {
+          className: 'hsw-sr',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-atomic': 'true',
+          'aria-label': t('a11y.liveRegion'),
+          'data-hsw-announcer': '1',
+          children: announcement
+        },
+        'announcer'
+      ),
       jsx(
         'div',
         {
@@ -24096,7 +24501,10 @@ const Panel = memo(function Panel({
           onClose,
           onOpenPalette: () => setPaletteOpen(true),
           onExportBundle: handleExportBundle,
-          onOpenPast: () => setPastOpen(true)
+          onOpenPast: () => setPastOpen(true),
+          dir,
+          locale,
+          onToggleLocale
         },
         'head'
       ),
@@ -24106,7 +24514,15 @@ const Panel = memo(function Panel({
         'div',
         {
           className: 'hsw-body',
+          id: `hsw-tabpanel-${tab}`,
+          role: 'tabpanel',
+          'aria-labelledby': `hsw-tab-${tab}`,
+          'aria-label': t('a11y.tabPanel', t(`tab.${tab}`)),
+          tabIndex: 0,
           'data-hsw-tab': tab,
+          'data-hsw-lazy-tab': tab,
+          'data-hsw-lazy-mode': (LAZY_TAB_HYDRATION && LAZY_TAB_HYDRATION[tab]) || 'on-demand',
+          'data-hsw-hydrated': 'true',
           children: jsx(SwarmSection, {
             id: `tab:${tab}`,
             label: t(`tab.${tab}`),
@@ -24208,11 +24624,18 @@ function useRootSwarmNotifications(ctx, data, t) {
 // ── surface ───────────────────────────────────────────────────────────────
 
 function SwarmSurface({ ctx }) {
-  const t = usePluginI18n(ID)
-  // UX-08 — the cockpit container itself carries the direction, so Arabic flips the whole surface
-  // (tabs, drawers, canvases, chips) even when the host shell keeps a LTR document.
-  const dir = useCockpitDir(ctx)
-  const { sessionId, storedSessionId } = useComposerSession()
+  const hostT = usePluginI18n(ID)
+  // UX-08 + 28.21B — the cockpit container carries the direction, so Arabic flips the whole
+  // surface even when the host shell keeps a LTR document. `localeState.toggleLocale` backs the
+  // EN/ع button and persists the choice; the standalone shell can pin a locale via config.
+  const localeState = useCockpitLocale(ctx)
+  const dir = localeState.dir
+  const locale = localeState.locale || 'en'
+  const t = makeCockpitTranslator(hostT, locale, localeState.override)
+  const standaloneCfg = useMemo(() => (typeof readStandaloneConfig === 'function' ? readStandaloneConfig() : {}), [])
+  const composerSession = useComposerSession()
+  const sessionId = composerSession.sessionId || standaloneCfg.sessionId || ''
+  const storedSessionId = composerSession.storedSessionId || standaloneCfg.storedSessionId || ''
   const viewer = sessionId || ''
   const effStoredSession = storedSessionId || ''
   const uiKey = effStoredSession || viewer
@@ -24222,7 +24645,7 @@ function SwarmSurface({ ctx }) {
   const rawTab = uiAt(ui, uiKey, 'tab')
   const tab = TABS.includes(rawTab) ? rawTab : 'overview'
   const rawScopeId = uiKey ? uiAt(ui, uiKey, 'scopeId') : undefined
-  const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : 'all'
+  const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : standaloneCfg.scopeId || 'all'
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
   const scopeKey = `${viewer}|${scopeId || 'all'}`
   const [selectedMember, setSelectedMember] = useState(null)
@@ -24611,6 +25034,14 @@ function SwarmSurface({ ctx }) {
 
   useEffect(() => retainFxLayer(), [])
 
+  // Live settings reload (28.21B): `settings.changed` refetches this surface immediately.
+  useEffect(() => {
+    if (typeof subscribeSwarmSettingsChanged !== 'function') return undefined
+    return subscribeSwarmSettingsChanged(() => {
+      if (typeof refetchRef.current === 'function') refetchRef.current()
+    })
+  }, [])
+
   useRootSwarmNotifications(ctx, data, t)
 
   useEffect(() => {
@@ -24679,7 +25110,9 @@ function SwarmSurface({ ctx }) {
     children: jsxs('div', {
       className: 'hsw-root',
       dir,
+      lang: locale,
       'data-hsw-dir': dir,
+      'data-hsw-locale': locale,
       'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
       'data-mount-id': mountIdRef.current,
       'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
@@ -24717,7 +25150,12 @@ function SwarmSurface({ ctx }) {
                   telemetry: tele,
                   storedSession: effStoredSession,
                   surface,
-                  dir
+                  dir,
+                  locale,
+                  onToggleLocale: localeState.toggleLocale,
+                  onRefresh: () => {
+                    if (typeof refetchRef.current === 'function') refetchRef.current()
+                  }
                 })
               },
               'panel'
@@ -24834,10 +25272,10 @@ function SwarmActionButton({ ctx }) {
 
 return { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton }
 })()
-const { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton } = __HSW_MODULE_24
+const { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton } = __HSW_MODULE_25
 
 // ── module 11b-resilience.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_25 = (() => {
+const __HSW_MODULE_26 = (() => {
 // ── React error boundaries (OBS-10) ───────────────────────────────────────
 //
 // A malformed gateway payload (a member that is a string, a `null` workstream, a diff that is
@@ -24942,10 +25380,10 @@ function SwarmSection({ id, label, t, resetKey, onReload, onError, children }) {
 }
 return { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection }
 })()
-const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_25
+const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_26
 
 // ── module 12-styles.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_26 = (() => {
+const __HSW_MODULE_27 = (() => {
 // ── styles (pure dark-mode surfaces; zero --ui-bg-input / native <select>) ──
 
 const CSS = `
@@ -26240,6 +26678,17 @@ const CSS = `
 [dir="rtl"] .hsw-mono{letter-spacing:0}
 
 /* ── OBS-03 responsive breakpoints: half-screen IDE splits and the mobile remote view ── */
+/* ── Wave 28.21B: keyboard/ARIA + EN/AR locale chrome ── */
+.hsw-lang-btn{min-width:26px;text-transform:none;letter-spacing:0;font-size:.64rem}
+.hsw-lang-btn[aria-pressed="true"]{color:var(--ui-text-primary);border-color:var(--ui-accent)}
+.hsw-lang-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-body:focus-visible{outline:2px solid var(--ui-accent);outline-offset:-2px;border-radius:4px}
+.hsw-standalone-shell{min-height:100vh;background:var(--ui-bg-base,var(--ui-bg-chrome))}
+.hsw-standalone-shell .hsw-root{max-width:1200px;margin:0 auto}
+@media (prefers-reduced-motion: reduce){
+  .hsw-lang-btn,.hsw-tab{transition:none}
+}
+
 @media (max-width: 720px){
   .hsw-panel{max-height:none;border-radius:10px}
   .hsw-head{padding-inline:8px}
@@ -26285,10 +26734,10 @@ function ensureStyle(onDispose) {
 
 return { ensureStyle }
 })()
-const { ensureStyle } = __HSW_MODULE_26
+const { ensureStyle } = __HSW_MODULE_27
 
 // ── module 13-i18n.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_27 = (() => {
+const __HSW_MODULE_28 = (() => {
 // ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
@@ -26740,6 +27189,7 @@ const EN = {
     save: 'Save',
     saving: 'Saving…',
     saved: 'Saved — new swarms pick this up immediately.',
+    reloaded: 'Settings reloaded live from the gateway.',
     saveFailed: err => `Save failed: ${err}`,
     reset: 'Reset'
   },
@@ -26912,6 +27362,34 @@ const EN = {
       phone: 'Checking phone',
       music: 'Lo-fi music'
     }
+  },
+  a11y: {
+    label: 'Cockpit accessibility',
+    shortcuts: 'Keyboard shortcuts',
+    shortcutsHint: 'j / k next or previous view · 1-5 open Overview, Board, Members, Files, Graph · r refresh · a actions · u scope up · Esc close',
+    tabNext: 'Next view',
+    tabPrev: 'Previous view',
+    tabOpened: name => `View ${name}`,
+    refreshed: 'State refreshed',
+    paletteOpened: 'Actions palette opened',
+    scopeUp: scope => `Scope ${scope || 'all'}`,
+    closed: 'Swarm panel closed',
+    localeSwitch: 'Switch language (English / Arabic)',
+    tabPanel: name => `${name} view`,
+    liveRegion: 'Swarm status announcements'
+  },
+  lazy: {
+    label: 'Lazy tab hydration',
+    skeleton: 'Loading view…',
+    hydrated: n => `${n} views hydrated`
+  },
+  standalone: {
+    label: 'Standalone swarm cockpit',
+    title: 'Hermes Swarm',
+    mounted: 'Cockpit mounted',
+    mounting: 'Mounting cockpit…',
+    mountFailed: 'The standalone cockpit could not mount',
+    retry: 'Retry'
   }
 }
 
@@ -27363,6 +27841,7 @@ const AR = {
     save: 'حفظ',
     saving: 'جارٍ الحفظ…',
     saved: 'تم الحفظ — الأسراب الجديدة ستستخدمه فوراً.',
+    reloaded: 'أُعيد تحميل الإعدادات مباشرةً من البوابة.',
     saveFailed: err => `فشل الحفظ: ${err}`,
     reset: 'إعادة ضبط'
   },
@@ -27535,15 +28014,57 @@ const AR = {
       phone: 'يتفقد الهاتف',
       music: 'موسيقى هادئة'
     }
+  },
+  a11y: {
+    label: 'إمكانية الوصول إلى غرفة العمليات',
+    shortcuts: 'اختصارات لوحة المفاتيح',
+    shortcutsHint: 'j / k العرض التالي أو السابق · 1-5 افتح نظرة عامة، اللوحة، الأعضاء، الملفات، الرسم · r تحديث · a الأوامر · u نطاق أعلى · Esc إغلاق',
+    tabNext: 'العرض التالي',
+    tabPrev: 'العرض السابق',
+    tabOpened: name => `العرض ${name}`,
+    refreshed: 'تم تحديث الحالة',
+    paletteOpened: 'فُتحت لوحة الأوامر',
+    scopeUp: scope => `النطاق ${scope || 'الكل'}`,
+    closed: 'أُغلقت لوحة السرب',
+    localeSwitch: 'تبديل اللغة (الإنجليزية / العربية)',
+    tabPanel: name => `عرض ${name}`,
+    liveRegion: 'إعلانات حالة السرب'
+  },
+  lazy: {
+    label: 'تحميل التبويبات الكسول',
+    skeleton: 'جارٍ تحميل العرض…',
+    hydrated: n => `تم تحميل ${n} عروض`
+  },
+  standalone: {
+    label: 'غرفة عمليات السرب المستقلة',
+    title: 'سرب هيرميس',
+    mounted: 'تم تركيب غرفة العمليات',
+    mounting: 'جارٍ تركيب غرفة العمليات…',
+    mountFailed: 'تعذّر تركيب غرفة العمليات المستقلة',
+    retry: 'إعادة المحاولة'
   }
 }
 
-return { EN, AR }
+
+// ── bundle lookup for standalone / locale-override translation (28.21B) ──
+const SWARM_BUNDLES = { ar: AR, en: EN }
+
+function lookupSwarmCopy(locale, key, ...args) {
+  const raw = String(locale || "en").trim().toLowerCase()
+  const table = SWARM_BUNDLES[raw.split(/[-_]/)[0]] || EN
+  const value = String(key || "")
+    .split(".")
+    .reduce((cur, part) => (cur && typeof cur === "object" ? cur[part] : undefined), table)
+  if (typeof value === "function") return String(value(...args))
+  if (typeof value === "string") return value
+  return undefined
+}
+return { EN, AR, lookupSwarmCopy }
 })()
-const { EN, AR } = __HSW_MODULE_27
+const { EN, AR, lookupSwarmCopy } = __HSW_MODULE_28
 
 // ── module 13b-settings.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_28 = (() => {
+const __HSW_MODULE_29 = (() => {
 // ── Settings ▸ Plugins page (UX-10) ───────────────────────────────────────
 
 /**
@@ -27822,6 +28343,56 @@ async function saveSwarmSettingsValues(values) {
   return requestSwarmPluginSettings({ action: 'settings', key: ID, values })
 }
 
+// ── live settings reload (28.21B) ─────────────────────────────────────────
+// `ctx.onEvent('plugin.hermes-swarm.settings.changed', ...)` (registered in 14-index) fans out to
+// the Settings page and any live surface through this registry, so edits saved by one tab/CLI/
+// gateway process appear everywhere without reloading Hermes.
+const swarmSettingsChangedListeners = new Set()
+let swarmSettingsRevision = 0
+
+function currentSwarmSettingsRevision() {
+  return swarmSettingsRevision
+}
+
+function subscribeSwarmSettingsChanged(fn) {
+  if (typeof fn !== 'function') return () => {}
+  swarmSettingsChangedListeners.add(fn)
+  return () => swarmSettingsChangedListeners.delete(fn)
+}
+
+function applySwarmSettingsChanged(payload) {
+  swarmSettingsRevision += 1
+  const detail = payload && typeof payload === 'object' ? payload : {}
+  const values =
+    detail.values && typeof detail.values === 'object'
+      ? detail.values
+      : detail.settings && typeof detail.settings === 'object'
+        ? detail.settings
+        : detail.changed && typeof detail.changed === 'object'
+          ? detail.changed
+          : {}
+  const motion = String(values.mascot_motion || values.ui_motion || values.motion || '').toLowerCase()
+  if (typeof setFxMode === 'function') {
+    if (motion === 'off' || motion === 'minimal' || motion === 'lite') setFxMode('lite')
+    else if (motion === 'smooth' || motion === 'full' || motion === 'on') setFxMode('full')
+  }
+  for (const fn of swarmSettingsChangedListeners) {
+    try {
+      fn(detail, swarmSettingsRevision)
+    } catch {
+      /* isolate listeners */
+    }
+  }
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('hermes-swarm:settings-changed', { detail: { ...detail, revision: swarmSettingsRevision } }))
+    }
+  } catch {
+    /* CustomEvent is absent in SSR/test stubs */
+  }
+  return swarmSettingsRevision
+}
+
 /** One control per schema type. Never a native <select> (the bundle gate forbids it). */
 function SwarmSettingControl({ t, field, raw, onChange, idPrefix }) {
   const id = `${idPrefix}-${field.key}`
@@ -27937,6 +28508,7 @@ function SwarmSettingsPage({ ctx }) {
   const [draft, setDraft] = useState({})
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [status, setStatus] = useState({ kind: 'idle', text: '' })
+  const [reloadTick, setReloadTick] = useState(0)
   const [delegation, setDelegation] = useState(() => ({ ...SWARM_DELEGATION_VIEW_EMPTY(), loaded: false }))
 
   const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
@@ -27953,6 +28525,29 @@ function SwarmSettingsPage({ ctx }) {
       live = false
     }
   }, [ctx])
+
+  useEffect(() => {
+    return subscribeSwarmSettingsChanged(detail => {
+      const values =
+        detail && detail.values && typeof detail.values === 'object'
+          ? detail.values
+          : detail && detail.settings && typeof detail.settings === 'object'
+            ? detail.settings
+            : detail && detail.changed && typeof detail.changed === 'object'
+              ? detail.changed
+              : {}
+      if (Object.keys(values).length) {
+        setFields(prev => prev.map(field => (values[field.key] !== undefined ? { ...field, value: values[field.key] } : field)))
+        setDraft(prev => {
+          const next = { ...prev }
+          for (const key of Object.keys(values)) delete next[key]
+          return next
+        })
+      }
+      setStatus({ kind: 'saved', text: t('settings.reloaded') })
+      setReloadTick(v => v + 1)
+    })
+  }, [t])
 
   useEffect(() => {
     let live = true
@@ -27988,7 +28583,7 @@ function SwarmSettingsPage({ ctx }) {
       live = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx])
+  }, [ctx, reloadTick])
 
   const draftFor = field => (draft[field.key] !== undefined ? draft[field.key] : swarmSettingDraftValue(field))
   const dirtyKeys = allFields.filter(field => draft[field.key] !== undefined && draft[field.key] !== swarmSettingDraftValue(field)).map(f => f.key)
@@ -28305,26 +28900,530 @@ function SwarmSettingsPage({ ctx }) {
     ]
   })
 }
-return { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage }
+return { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 })()
-const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage } = __HSW_MODULE_28
+const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_29
+
+// ── module 13c-standalone.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_30 = (() => {
+// ── standalone GET /ui shell mount compatibility (28.21B) ──────────────────
+//
+// The gateway's authenticated `GET /api/plugins/hermes-swarm/ui` shell serves an HTML page that
+// imports this bundle. Desktop already calls `plugin.register(ctx)` and lets the host render the
+// `composer.top` surface; the standalone shell has no host, so this module supplies:
+//   * `readStandaloneConfig()` — config from `window.__HERMES_SWARM_STANDALONE__` and/or the mount
+//     element's `data-*` attributes;
+//   * `createStandaloneContext()` — a ctx-compatible REST/WS/i18n/storage/event bridge;
+//   * `executeStandaloneMount()` — registers the plugin, captures `composer.top`, and renders it
+//     with a supplied (or global) ReactDOM `createRoot`;
+//   * automatic boot when the shell sets the global config or renders `#hermes-swarm-standalone`.
+
+const STANDALONE_MOUNT_ID = 'hermes-swarm-standalone'
+const STANDALONE_GLOBAL = '__HERMES_SWARM_STANDALONE__'
+const STANDALONE_CONFIG_ALIASES = ['__HSW_STANDALONE_CONFIG__', '__HSW_UI_CONFIG__']
+const STANDALONE_API_BASE = '/api/plugins/hermes-swarm'
+const STANDALONE_MOUNT_BUDGET_BYTES = 400 * 1024
+
+function standaloneRoot() {
+  return typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : {}
+}
+
+function queryParam(doc, name) {
+  try {
+    if (doc && doc.defaultView && doc.defaultView.location && typeof URLSearchParams === 'function') {
+      return String(new URLSearchParams(doc.defaultView.location.search || '').get(name) || '')
+    }
+  } catch {
+    /* ignore malformed locations */
+  }
+  return ''
+}
+
+/**
+ * Merge shell-injected config (globals win) with mount-element dataset and URL fallbacks.
+ * Never touches DOM APIs beyond reads, so it is safe in SSR/tests.
+ */
+function readStandaloneConfig(docArg = null) {
+  const doc = docArg || (typeof document !== 'undefined' ? document : null)
+  const root = standaloneRoot()
+  const cfg = {}
+  const globals = [STANDALONE_GLOBAL, ...STANDALONE_CONFIG_ALIASES]
+  for (const name of globals) {
+    const raw = root && root[name]
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) Object.assign(cfg, raw)
+    else if (typeof raw === 'string' && raw) cfg.viewer = raw
+  }
+  let el = null
+  if (doc && typeof doc.querySelector === 'function') {
+    try {
+      el = doc.getElementById(STANDALONE_MOUNT_ID) || doc.querySelector('[data-hsw-standalone]') || doc.querySelector('#hermes-swarm-ui')
+    } catch {
+      el = null
+    }
+  }
+  if (el && typeof el.getAttribute === 'function') {
+    const attr = (datasetKey, attrName) => {
+      const ds = el.dataset && el.dataset[datasetKey] !== undefined ? el.dataset[datasetKey] : el.getAttribute(attrName)
+      return ds === undefined || ds === null ? '' : String(ds)
+    }
+    const pick = (key, dsKey, attrName) => {
+      if (cfg[key] !== undefined && cfg[key] !== null && String(cfg[key]).trim() !== '') return
+      const val = attr(dsKey, attrName)
+      if (val) cfg[key] = val
+    }
+    pick('viewer', 'viewer', 'data-viewer')
+    pick('sessionId', 'session', 'data-session')
+    pick('storedSessionId', 'storedSession', 'data-stored-session')
+    pick('scopeId', 'scope', 'data-scope')
+    pick('locale', 'locale', 'data-locale')
+    pick('dir', 'dir', 'data-dir')
+    pick('apiBase', 'apiBase', 'data-api-base')
+    pick('title', 'title', 'data-title')
+    if (!cfg.mounted && el.getAttribute('data-hsw-mounted') === '1') cfg.mounted = true
+    if (!cfg.standalone) cfg.standalone = true
+  }
+  const viewer = String(cfg.viewer || cfg.sessionId || queryParam(doc, 'viewer') || queryParam(doc, 'session') || '').trim()
+  const sessionId = String(cfg.sessionId || viewer || '').trim()
+  const storedSessionId = String(cfg.storedSessionId || cfg.stored_session || queryParam(doc, 'stored_session') || '').trim()
+  const scopeId = String(cfg.scopeId || cfg.scope_id || queryParam(doc, 'scope_id') || 'all').trim() || 'all'
+  const locale = String(cfg.locale || cfg.lang || queryParam(doc, 'locale') || '').trim()
+  const dir = String(cfg.dir || '').trim().toLowerCase()
+  return {
+    apiBase: String(cfg.apiBase || cfg.api_base || STANDALONE_API_BASE).replace(/\/+$/, ''),
+    dir: dir === 'rtl' || dir === 'ltr' ? dir : '',
+    locale,
+    mounted: Boolean(cfg.mounted),
+    scopeId,
+    sessionId,
+    storedSessionId,
+    title: String(cfg.title || 'Hermes Swarm'),
+    viewer
+  }
+}
+
+function standaloneStorage() {
+  const memory = new Map()
+  return {
+    get(key, fallback) {
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          const raw = window.localStorage.getItem(`hermes-swarm.${key}`)
+          return raw === null || raw === undefined ? fallback : JSON.parse(raw)
+        }
+      } catch {
+        /* fall through to memory */
+      }
+      return memory.has(key) ? memory.get(key) : fallback
+    },
+    set(key, value) {
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.setItem(`hermes-swarm.${key}`, JSON.stringify(value))
+          return
+        }
+      } catch {
+        /* fall through to memory */
+      }
+      memory.set(key, value)
+    },
+    remove(key) {
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) window.localStorage.removeItem(`hermes-swarm.${key}`)
+      } catch {
+        /* ignore */
+      }
+      memory.delete(key)
+    }
+  }
+}
+
+function absoluteize(apiBase, path, protocol) {
+  const base = String(apiBase || STANDALONE_API_BASE).replace(/\/+$/, '')
+  const suffix = String(path || '').startsWith('/') ? String(path) : `/${path || ''}`
+  if (/^https?:\/\//i.test(base) || /^wss?:\/\//i.test(base)) {
+    const swapped = protocol === 'ws' ? base.replace(/^http/i, 'ws') : base
+    return `${swapped}${suffix}`
+  }
+  if (typeof window !== 'undefined' && window.location && window.location.origin && protocol) {
+    const origin = String(window.location.origin).replace(/^http/i, protocol === 'ws' ? 'ws' : 'http')
+    return `${origin}${base}${suffix}`
+  }
+  return `${base}${suffix}`
+}
+
+/**
+ * ctx-compatible bridge for the standalone shell. `ctx.rest`/`ctx.socket` speak the same gateway
+ * routes the Desktop host proxies, `ctx.i18n` carries EN/AR bundles and locale events, and
+ * `ctx.onEvent` receives server-pushed plugin events (including `settings.changed`).
+ */
+function createStandaloneContext(options = {}) {
+  const cfg = { ...readStandaloneConfig(options.document || null), ...(options.config || {}) }
+  const fetchImpl = options.fetch || (typeof fetch === 'function' ? fetch.bind(standaloneRoot()) : null)
+  const storage = options.storage || standaloneStorage()
+  const bundles = {}
+  const localeListeners = new Set()
+  const eventHandlers = new Set()
+  const disposers = []
+  const registrations = []
+  let locale = cfg.locale || 'en'
+  const readLocale = () => locale
+  const applyDocumentLocale = (next, dir) => {
+    try {
+      if (typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.setAttribute('lang', next)
+        document.documentElement.setAttribute('dir', dir || (/^ar\b/i.test(next) ? 'rtl' : 'ltr'))
+      }
+    } catch {
+      /* ignore read-only documents */
+    }
+  }
+  const translate = (key, ...args) => {
+    const table = bundles[locale] || bundles.en || null
+    if (table) {
+      const value = String(key || '')
+        .split('.')
+        .reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), table)
+      if (typeof value === 'function') return String(value(...args))
+      if (typeof value === 'string') return value
+    }
+    try {
+      const own = typeof lookupSwarmCopy === 'function' ? lookupSwarmCopy(locale, key, ...args) : undefined
+      if (own !== undefined) return own
+    } catch {
+      /* ignore */
+    }
+    return String(key)
+  }
+  const i18n = {
+    get locale() {
+      return readLocale()
+    },
+    getLocale() {
+      return readLocale()
+    },
+    register(bundle) {
+      if (bundle && typeof bundle === 'object') Object.assign(bundles, bundle)
+    },
+    t: translate,
+    onLocaleChange(fn) {
+      if (typeof fn !== 'function') return () => {}
+      localeListeners.add(fn)
+      return () => localeListeners.delete(fn)
+    },
+    setLocale(next, dir) {
+      const val = String(next || '').trim()
+      if (!val) return
+      locale = val
+      applyDocumentLocale(val, dir)
+      for (const fn of localeListeners) {
+        try {
+          fn(val)
+        } catch {
+          /* isolate listeners */
+        }
+      }
+    }
+  }
+  applyDocumentLocale(locale, cfg.dir)
+  const ctx = {
+    apiBase: cfg.apiBase,
+    config: cfg,
+    i18n,
+    standalone: true,
+    storage,
+    rest: async (path, init) => {
+      if (!fetchImpl) return { ok: false, error: 'standalone_fetch_unavailable' }
+      const url = /^https?:\/\//i.test(String(path)) ? String(path) : absoluteize(cfg.apiBase, path)
+      const res = await fetchImpl(url, { credentials: 'same-origin', headers: { accept: 'application/json' }, ...(init || {}) })
+      if (!res || !res.ok) {
+        const err = new Error(`standalone rest ${res ? res.status : 'error'}`)
+        err.status = res ? res.status : 0
+        throw err
+      }
+      const ct = res.headers && typeof res.headers.get === 'function' ? String(res.headers.get('content-type') || '') : ''
+      if (ct.includes('application/json')) return await res.json()
+      return await res.json()
+    },
+    socket: (path, onMessage) => {
+      const WS = options.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null)
+      if (!WS) return () => {}
+      let socket = null
+      try {
+        socket = new WS(absoluteize(cfg.apiBase, path, 'ws'))
+      } catch {
+        return () => {}
+      }
+      if (typeof onMessage === 'function') {
+        socket.onmessage = ev => {
+          try {
+            const data = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data
+            onMessage(data)
+          } catch {
+            /* ignore malformed frames */
+          }
+        }
+      }
+      return () => {
+        try {
+          socket.close()
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+    onDispose(fn) {
+      if (typeof fn === 'function') disposers.push(fn)
+      return () => {
+        const idx = disposers.indexOf(fn)
+        if (idx >= 0) disposers.splice(idx, 1)
+      }
+    },
+    onEvent(pattern, handler) {
+      if (typeof handler !== 'function') return () => {}
+      const entry = { handler, pattern: String(pattern || '*') }
+      eventHandlers.add(entry)
+      return () => eventHandlers.delete(entry)
+    },
+    emit(type, payload) {
+      const ev = { payload, type: String(type || '') }
+      for (const entry of eventHandlers) {
+        const pat = entry.pattern
+        let match = pat === '*' || pat === ev.type
+        if (!match && pat.endsWith('*')) match = ev.type.startsWith(pat.slice(0, -1))
+        if (!match) continue
+        try {
+          entry.handler(ev)
+        } catch {
+          /* isolate listeners */
+        }
+      }
+    },
+    register(contribution) {
+      if (contribution && typeof contribution === 'object') registrations.push(contribution)
+      return () => {
+        const idx = registrations.indexOf(contribution)
+        if (idx >= 0) registrations.splice(idx, 1)
+      }
+    },
+    registerMany(list) {
+      const offs = (Array.isArray(list) ? list : []).map(c => ctx.register(c))
+      return () => offs.forEach(off => off())
+    },
+    dispose() {
+      while (disposers.length) {
+        const fn = disposers.pop()
+        try {
+          fn()
+        } catch {
+          /* isolate disposers */
+        }
+      }
+      eventHandlers.clear()
+      localeListeners.clear()
+    }
+  }
+  return ctx
+}
+
+function resolveCreateRoot(options = {}) {
+  if (typeof options.createRoot === 'function') return options.createRoot
+  const root = standaloneRoot()
+  for (const candidate of [root.__HERMES_SWARM_CREATE_ROOT__, root.__HSW_CREATE_ROOT__]) {
+    if (typeof candidate === 'function') return candidate
+  }
+  for (const namespace of [root.__HERMES_SWARM_REACT_DOM__, root.ReactDOM]) {
+    if (namespace && typeof namespace.createRoot === 'function') return namespace.createRoot.bind(namespace)
+  }
+  return null
+}
+
+function resolveMountTarget(target, doc) {
+  if (target && typeof target === 'object') return target
+  const documentObj = doc || (typeof document !== 'undefined' ? document : null)
+  if (!documentObj || typeof documentObj.querySelector !== 'function') return null
+  if (typeof target === 'string' && target) {
+    try {
+      return documentObj.querySelector(target)
+    } catch {
+      return null
+    }
+  }
+  return documentObj.getElementById(STANDALONE_MOUNT_ID) || documentObj.querySelector('[data-hsw-standalone]') || documentObj.querySelector('#hermes-swarm-ui')
+}
+
+/**
+ * Mount the plugin into a standalone shell element. Returns a handle
+ * `{ ctx, root, config, element, render, unmount }`.
+ */
+function executeStandaloneMount(plugin, target, options = {}) {
+  const doc = options.document || (typeof document !== 'undefined' ? document : null)
+  const element = resolveMountTarget(target, doc)
+  if (!element) {
+    const err = new Error('standalone_mount_target_not_found')
+    err.code = 'standalone_mount_target_not_found'
+    throw err
+  }
+  const cfg = { ...readStandaloneConfig(doc), ...(options.config || {}) }
+  const ctx = options.ctx || createStandaloneContext({ ...options, config: cfg, document: doc })
+  const captured = []
+  const baseRegister = typeof ctx.register === 'function' ? ctx.register.bind(ctx) : null
+  const captureCtx = Object.create(ctx)
+  captureCtx.register = contribution => {
+    captured.push(contribution)
+    return baseRegister ? baseRegister(contribution) : () => {}
+  }
+  const pluginObj = plugin || options.plugin
+  if (!pluginObj || typeof pluginObj.register !== 'function') {
+    const err = new Error('standalone_plugin_register_missing')
+    err.code = 'standalone_plugin_register_missing'
+    throw err
+  }
+  pluginObj.register(captureCtx)
+  const createRoot = resolveCreateRoot(options)
+  if (!createRoot) {
+    const err = new Error('standalone_react_dom_unavailable')
+    err.code = 'standalone_react_dom_unavailable'
+    throw err
+  }
+  const surface = captured.find(c => c && c.area === 'composer.top' && typeof c.render === 'function')
+  if (!surface) {
+    const err = new Error('standalone_surface_missing')
+    err.code = 'standalone_surface_missing'
+    throw err
+  }
+  const buildTree = () => {
+    const node = surface.render()
+    const provider = SdkNs && SdkNs.QueryClientProvider
+    const client = SdkNs && SdkNs.queryClient
+    if (typeof provider === 'function' && client) return createElement(provider, { client }, node)
+    return node
+  }
+  const root = createRoot(element)
+  root.render(buildTree())
+  try {
+    element.setAttribute('data-hsw-mounted', '1')
+    if (cfg.locale) element.setAttribute('lang', cfg.locale)
+    if (cfg.dir) element.setAttribute('dir', cfg.dir)
+  } catch {
+    /* ignore */
+  }
+  const handle = {
+    config: cfg,
+    ctx,
+    element,
+    render: () => root.render(buildTree()),
+    root,
+    unmount: () => {
+      try {
+        root.unmount()
+      } catch {
+        /* ignore */
+      }
+      try {
+        element.removeAttribute('data-hsw-mounted')
+      } catch {
+        /* ignore */
+      }
+      if (typeof ctx.dispose === 'function') ctx.dispose()
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.__HSW_STANDALONE_MOUNTED__ = {
+        config: cfg,
+        elementId: element.id || '',
+        mounted: true,
+        version: typeof PLUGIN_VERSION_FALLBACK === 'string' ? PLUGIN_VERSION_FALLBACK : ''
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return handle
+}
+
+/** True when the page looks like the standalone `GET /ui` shell. */
+function hasStandaloneBootSignal(docArg = null) {
+  const doc = docArg || (typeof document !== 'undefined' ? document : null)
+  const root = standaloneRoot()
+  for (const name of [STANDALONE_GLOBAL, ...STANDALONE_CONFIG_ALIASES]) {
+    if (root && root[name]) return true
+  }
+  if (doc && typeof doc.querySelector === 'function') {
+    try {
+      if (doc.getElementById(STANDALONE_MOUNT_ID) || doc.querySelector('[data-hsw-standalone]')) return true
+    } catch {
+      /* ignore */
+    }
+  }
+  return false
+}
+
+/**
+ * Auto-mount when the shell injected config or rendered the mount element. If the shell's ReactDOM
+ * bundle loads later, the shell can call `window.__HSW_STANDALONE_MOUNT__(target, options)`.
+ */
+function scheduleStandaloneMount(plugin) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null
+  if (!hasStandaloneBootSignal(document)) return null
+  const run = () => {
+    try {
+      const cfg = readStandaloneConfig(document)
+      const target = resolveMountTarget('', document)
+      if (!target || cfg.mounted || target.getAttribute('data-hsw-mounted') === '1') return null
+      if (cfg.title && document.title !== cfg.title) document.title = cfg.title
+      return executeStandaloneMount(plugin, target, { config: cfg, document })
+    } catch (err) {
+      try {
+        window.__HSW_STANDALONE_ERROR__ = String((err && (err.code || err.message)) || err)
+      } catch {
+        /* ignore */
+      }
+      return null
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', run, { once: true })
+    return null
+  }
+  return Promise.resolve().then(run)
+}
+return { STANDALONE_MOUNT_ID, STANDALONE_GLOBAL, STANDALONE_CONFIG_ALIASES, STANDALONE_API_BASE, STANDALONE_MOUNT_BUDGET_BYTES, readStandaloneConfig, createStandaloneContext, executeStandaloneMount, hasStandaloneBootSignal, scheduleStandaloneMount }
+})()
+const { STANDALONE_MOUNT_ID, STANDALONE_GLOBAL, STANDALONE_CONFIG_ALIASES, STANDALONE_API_BASE, STANDALONE_MOUNT_BUDGET_BYTES, readStandaloneConfig, createStandaloneContext, executeStandaloneMount, hasStandaloneBootSignal, scheduleStandaloneMount } = __HSW_MODULE_30
 
 // ── module 14-index.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_29 = (() => {
+const __HSW_MODULE_31 = (() => {
 // ── registration ──────────────────────────────────────────────────────────
 
-const __HSW_DEFAULT_EXPORT__ = {
+const HermesSwarmPlugin = {
   id: ID,
   name: 'Hermes Swarm',
   description:
     'In-session swarm cockpit above this session’s composer: Overview, Board, Members, and interactive Graph.',
   defaultEnabled: true,
+  standalone: {
+    budgetBytes: STANDALONE_MOUNT_BUDGET_BYTES,
+    createContext: createStandaloneContext,
+    mount: (target, options = {}) => executeStandaloneMount(HermesSwarmPlugin, target, options),
+    readConfig: readStandaloneConfig
+  },
 
   register(ctx) {
     ensureStyle(fn => ctx.onDispose(fn))
     ctx.onDispose(disposeFxLayer)
     ctx.onDispose(disposeAvatarFx)
     ctx.i18n.register({ en: EN, ar: AR })
+    if (ctx && ctx.standalone) {
+      const cfg = readStandaloneConfig()
+      if (cfg.locale || cfg.dir) {
+        try {
+          if (ctx.i18n && typeof ctx.i18n.setLocale === 'function') ctx.i18n.setLocale(cfg.locale || 'en', cfg.dir)
+        } catch {
+          /* standalone locale setter is best-effort */
+        }
+      }
+    }
 
     // UX-07 — notifications are observed at the plugin root, not inside a mounted surface: the
     // observer is keyed on (root_swarm_id, transition, seq) and survives collapse, remount and a
@@ -28395,6 +29494,17 @@ const __HSW_DEFAULT_EXPORT__ = {
         }
       })
       if (typeof stopEvents === 'function') ctx.onDispose(stopEvents)
+
+      // Wave 28.21B — live settings reload: `plugin.hermes-swarm.settings.changed` fans out to the
+      // Settings page and mounted surfaces (refetch + motion pref) without reloading Hermes.
+      const settingsEvent = 'plugin.hermes-swarm.settings.changed'
+      const stopSettings = ctx.onEvent('plugin.hermes-swarm.settings.changed', ev => {
+        const type = String((ev && ev.type) || '')
+        if (type && type !== settingsEvent) return
+        const payload = ev && ev.payload && typeof ev.payload === 'object' ? ev.payload : ev || {}
+        applySwarmSettingsChanged(payload)
+      })
+      if (typeof stopSettings === 'function') ctx.onDispose(stopSettings)
     }
 
     const toggleFocused = () => {
@@ -28495,10 +29605,37 @@ const __HSW_DEFAULT_EXPORT__ = {
     ctx.onDispose(() => dispose())
   }
 }
-return { __HSW_DEFAULT_EXPORT__ }
+
+const __HSW_DEFAULT_EXPORT__ = HermesSwarmPlugin
+
+/** Standalone `GET /ui` shell entry point (see 13c-standalone.js). */
+function mountStandalone(target, options = {}) {
+  return executeStandaloneMount(HermesSwarmPlugin, target, options)
+}
+
+function standaloneAutoMount() {
+  return scheduleStandaloneMount(HermesSwarmPlugin)
+}
+
+if (typeof window !== 'undefined') {
+  try {
+    window.HermesSwarmStandalone = {
+      budgetBytes: STANDALONE_MOUNT_BUDGET_BYTES,
+      createContext: createStandaloneContext,
+      mount: mountStandalone,
+      plugin: HermesSwarmPlugin,
+      readConfig: readStandaloneConfig
+    }
+    window.__HSW_STANDALONE_MOUNT__ = mountStandalone
+  } catch {
+    /* ignore frozen globals */
+  }
+  scheduleStandaloneMount(HermesSwarmPlugin)
+}
+return { mountStandalone, standaloneAutoMount, __HSW_DEFAULT_EXPORT__ }
 })()
-const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_29
+const { mountStandalone, standaloneAutoMount, __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_31
 
 // ── exports ──────────────────────────────────────────────────────────────
-export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SwarmSettingsPage }
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage, STANDALONE_MOUNT_ID, STANDALONE_GLOBAL, STANDALONE_CONFIG_ALIASES, STANDALONE_API_BASE, STANDALONE_MOUNT_BUDGET_BYTES, readStandaloneConfig, createStandaloneContext, executeStandaloneMount, hasStandaloneBootSignal, scheduleStandaloneMount, mountStandalone, standaloneAutoMount }
 export default __HSW_DEFAULT_EXPORT__
