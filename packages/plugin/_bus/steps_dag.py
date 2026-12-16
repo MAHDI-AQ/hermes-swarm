@@ -672,11 +672,524 @@ def evaluate_step_edges(
 # 'launch', workflow=<name>)`` plans it in one call, and a repository can override or extend the
 # built-ins by dropping ``.swarm/workflows/<name>.yaml`` next to the code.
 #
-# Template keys (all optional except ``steps``):
-#   name · title · summary · topology · first_turn · steps[]
+# Template keys (all optional except ``steps`` unless a primitive below generates them):
+#   name · title · summary · topology · first_turn · topology_mode · steps[]
+#   blind_round · cast[] · map_shards · race_group · fork_universes · breakpoints ·
+#   verification_posture
 #   step keys: name · role · objective (``{goal}`` is substituted) · depends_on (names of
 #              earlier steps) or depends_on_indices (0-based) · paths · kind · race_group ·
-#              requires_verdict · evidence_cmd
+#              requires_verdict · evidence_cmd · persona · skeleton · blind_round ·
+#              breakpoint · verification_posture · fork_universe · fork_group
+#
+# Wave 28.10 extends the v27 loader in place (never a second loader): a workflow YAML may
+# compose any of the 12 canonical v28 topologies and the reusable primitives ``map_shards``,
+# ``race_group``, ``blind_round``, ``fork_universes``, ``breakpoints`` and
+# ``verification_posture``. Primitives expand into ordinary steps at normalize time, so
+# ``plan_steps``/``workflow_subtasks`` stay one DAG compiler.
+
+#: The 12 canonical v28 orchestration topologies a workflow may compose.
+WORKFLOW_TOPOLOGIES: tuple[str, ...] = (
+    "solo",
+    "sequential",
+    "parallel",
+    "router",
+    "hierarchical",
+    "generator_critic",
+    "iterative_refinement",
+    "handoff",
+    "group_chat",
+    "magentic",
+    "blackboard",
+    "hitl",
+)
+
+#: Legacy v27/v28.9 topology spellings kept valid so existing templates keep their shape.
+WORKFLOW_LEGACY_TOPOLOGIES: tuple[str, ...] = ("flat", "fan_in", "race")
+
+#: Alias spellings normalised to a canonical v28 topology.
+WORKFLOW_TOPOLOGY_ALIASES: dict[str, str] = {
+    "fanout_gather": "parallel",
+    "dispatcher": "router",
+    "pyramid": "hierarchical",
+    "maker_critic": "generator_critic",
+    "generator-critic": "generator_critic",
+    "refinement": "iterative_refinement",
+    "iterative-refinement": "iterative_refinement",
+    "baton": "handoff",
+    "baton_pass": "handoff",
+    "chat": "group_chat",
+    "group-chat": "group_chat",
+    "magentic_dual_ledger": "magentic",
+    "human_in_the_loop": "hitl",
+    "human-in-the-loop": "hitl",
+}
+
+#: Accepted verification postures; a workflow may leave the posture unset.
+WORKFLOW_VERIFICATION_POSTURES: tuple[str, ...] = (
+    "flow_off",
+    "fact_source_check",
+    "dynamic_rubric",
+    "executable_oracle",
+)
+
+#: The 5 immutable security skeletons a cast persona binds to (casting.py is authoritative).
+WORKFLOW_CAST_SKELETONS: tuple[str, ...] = (
+    "orchestrator",
+    "readonly_researcher",
+    "scoped_creator",
+    "blinded_judge",
+    "synthesizer",
+)
+
+#: Actions a human breakpoint port can request.
+WORKFLOW_BREAKPOINT_ACTIONS: tuple[str, ...] = ("approve", "pause", "steer")
+
+
+def _wf_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "y"):
+        return True
+    if text in ("0", "false", "no", "off", "n", ""):
+        return False
+    return default
+
+
+def _wf_slug(value: Any, fallback: str = "item") -> str:
+    clean = re.sub(r"[^a-z0-9._-]+", "-", str(value or "").strip().lower()).strip("-._")
+    return (clean or fallback)[:64]
+
+
+def _normalize_topology(raw: Any) -> str | None:
+    """Return the canonical/legacy topology for *raw* or ``None`` when it is unknown."""
+    text = str(raw or "").strip().lower().replace(" ", "_")
+    if not text:
+        return "sequential"
+    text = WORKFLOW_TOPOLOGY_ALIASES.get(text, text)
+    if text in WORKFLOW_TOPOLOGIES or text in WORKFLOW_LEGACY_TOPOLOGIES:
+        return text
+    return None
+
+
+def _normalize_verification_posture(raw: Any) -> dict[str, Any] | None:
+    """Normalize ``verification_posture`` (string or mapping); ``None`` for an invalid value."""
+    if isinstance(raw, str):
+        spec: dict[str, Any] = {"posture": raw}
+    elif isinstance(raw, dict):
+        spec = dict(raw)
+    else:
+        return None
+    posture = str(spec.get("posture") or spec.get("name") or spec.get("mode") or "").strip().lower()
+    if posture in ("none", "off", "disabled"):
+        posture = "flow_off"
+    if posture not in WORKFLOW_VERIFICATION_POSTURES:
+        return None
+    out: dict[str, Any] = {"posture": posture}
+    if spec.get("max_polish_rounds") is not None:
+        try:
+            out["max_polish_rounds"] = max(0, int(spec.get("max_polish_rounds")))
+        except (TypeError, ValueError):
+            return None
+    for key in ("rubric", "rubrics"):
+        raw_rubric = spec.get(key)
+        if isinstance(raw_rubric, (list, tuple)):
+            clean = [str(item).strip() for item in raw_rubric if str(item or "").strip()]
+            if clean:
+                out["rubric"] = clean
+        elif isinstance(raw_rubric, str) and raw_rubric.strip():
+            out["rubric"] = [raw_rubric.strip()]
+    raw_falsifiers = spec.get("falsifiers")
+    if isinstance(raw_falsifiers, (list, tuple)):
+        clean_f = [str(item).strip() for item in raw_falsifiers if str(item or "").strip()]
+        if clean_f:
+            out["falsifiers"] = clean_f
+    if spec.get("source"):
+        out["source"] = str(spec.get("source")).strip()[:200]
+    return out
+
+
+def _wf_step_from_spec(spec: Any, defaults: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Build one raw workflow step mapping from a string/mapping candidate spec."""
+    base = dict(defaults or {})
+    if isinstance(spec, str):
+        text = spec.strip()
+        if not text:
+            return None
+        row = dict(base)
+        row.setdefault("objective", text)
+        if not row.get("name"):
+            row["name"] = _wf_slug(text, "step")
+        return row
+    if not isinstance(spec, dict):
+        return None
+    row = dict(base)
+    row.update(spec)
+    return row
+
+
+def _wf_objective(raw: Any, default: str, tokens: dict[str, Any] | None = None) -> str:
+    text = str(raw or "").strip() or default
+    for key, value in (tokens or {}).items():
+        text = text.replace("{" + key + "}", str(value))
+    return text[:4000]
+
+
+def _wf_unique_name(candidate: str, taken: set[str]) -> str:
+    base = _wf_slug(candidate, "step")
+    name = base
+    n = 2
+    while name.lower() in taken:
+        name = f"{base}-{n}"
+        n += 1
+    taken.add(name.lower())
+    return name
+
+
+def _expand_map_shards(spec: Any, workflow_name: str) -> dict[str, Any] | None:
+    """Expand ``map_shards`` into shard steps (+ optional gather step)."""
+    if spec is None or spec is False:
+        return {"steps": [], "meta": {}}
+    meta_src = spec if isinstance(spec, dict) else {}
+    explicit_specs: list[Any] = []
+    count = 0
+    names: list[str] = []
+    if isinstance(spec, bool):
+        return None
+    if isinstance(spec, int):
+        count = spec
+    elif isinstance(spec, (list, tuple)):
+        explicit_specs = list(spec)
+        count = len(explicit_specs)
+    elif isinstance(spec, dict):
+        raw_names = meta_src.get("names")
+        if isinstance(raw_names, (list, tuple)):
+            names = [str(n).strip() for n in raw_names if str(n or "").strip()]
+        try:
+            raw_count = meta_src.get("count") or meta_src.get("shards") or len(names) or 0
+            if isinstance(raw_count, (list, tuple, dict)) or raw_count is None:
+                count = len(names)
+            else:
+                count = int(raw_count)
+        except (TypeError, ValueError):
+            return None
+        if explicit_specs:
+            count = len(explicit_specs)
+    else:
+        return None
+    if count <= 0 or count > 128:
+        return None
+    default_role = str(meta_src.get("role") or "researcher").strip().lower() or "researcher"
+    default_objective = str(meta_src.get("objective") or "Map shard {shard}/{count}: {goal}")
+    default_paths = meta_src.get("paths")
+    default_deps = meta_src.get("depends_on")
+    default_blind = meta_src.get("blind_round")
+    default_race = meta_src.get("race_group")
+    if names and len(names) != count:
+        count = len(names)
+    if not names and not explicit_specs:
+        names = [f"shard-{i}" for i in range(1, count + 1)]
+    steps: list[dict[str, Any]] = []
+    shard_names: list[str] = []
+    for i in range(1, count + 1):
+        spec_item = explicit_specs[i - 1] if explicit_specs else (names[i - 1] if names else f"shard-{i}")
+        defaults = {
+            "role": default_role,
+            "objective": _wf_objective(default_objective, default_objective, {"shard": i, "index": i, "count": count}),
+        }
+        if default_paths is not None:
+            defaults["paths"] = default_paths
+        if default_deps is not None:
+            defaults["depends_on"] = default_deps
+        if default_blind is not None:
+            defaults["blind_round"] = default_blind
+        if default_race:
+            defaults["race_group"] = default_race
+        row = _wf_step_from_spec(spec_item, defaults)
+        if row is None:
+            return None
+        row["name"] = str(row.get("name") or (names[i - 1] if names else f"shard-{i}"))
+        row["objective"] = _wf_objective(row.get("objective"), default_objective, {"shard": i, "index": i, "count": count})
+        if "role" not in row or not str(row.get("role") or "").strip():
+            row["role"] = default_role
+        steps.append(row)
+        shard_names.append(str(row["name"]))
+    taken = {n.lower() for n in shard_names}
+    gather_name = ""
+    gather_raw = meta_src.get("gather") or meta_src.get("reduce") if isinstance(meta_src, dict) else None
+    if gather_raw:
+        if isinstance(gather_raw, bool):
+            gather_raw = {}
+        if isinstance(gather_raw, str):
+            gather_raw = {"objective": gather_raw}
+        if not isinstance(gather_raw, dict):
+            return None
+        gather_name = _wf_unique_name(str(gather_raw.get("name") or "reduce"), taken)
+        gather_row: dict[str, Any] = {
+            "name": gather_name,
+            "role": str(gather_raw.get("role") or "synthesizer").strip().lower() or "synthesizer",
+            "objective": _wf_objective(
+                gather_raw.get("objective"),
+                "Synthesize all {count} shards into one coherent result: {goal}",
+                {"count": count},
+            ),
+            "depends_on": list(shard_names),
+        }
+        if gather_raw.get("paths") is not None:
+            gather_row["paths"] = gather_raw.get("paths")
+        if gather_raw.get("requires_verdict"):
+            gather_row["requires_verdict"] = True
+        if gather_raw.get("blind_round") is not None:
+            gather_row["blind_round"] = gather_raw.get("blind_round")
+        if gather_raw.get("persona"):
+            gather_row["persona"] = gather_raw.get("persona")
+        if gather_raw.get("skeleton"):
+            gather_row["skeleton"] = gather_raw.get("skeleton")
+        steps.append(gather_row)
+    return {
+        "steps": steps,
+        "meta": {
+            "count": count,
+            "names": shard_names,
+            "role": default_role,
+            "gather": gather_name,
+        },
+    }
+
+
+def _expand_race_group(spec: Any, workflow_name: str) -> dict[str, Any] | None:
+    """Expand a top-level ``race_group`` primitive into candidate steps (+ optional judge)."""
+    if spec is None or spec is False:
+        return {"steps": [], "meta": None}
+    if not isinstance(spec, dict):
+        if isinstance(spec, (list, tuple)):
+            spec = {"candidates": list(spec)}
+        else:
+            return None
+    group = str(spec.get("name") or spec.get("group") or f"{workflow_name}:race").strip()[:128]
+    if not group:
+        group = f"{workflow_name}:race"
+    raw_candidates = spec.get("candidates")
+    if raw_candidates is None:
+        raw_candidates = spec.get("steps")
+    if isinstance(raw_candidates, bool):
+        return None
+    if isinstance(raw_candidates, int):
+        count = int(raw_candidates)
+        raw_candidates = None
+    elif isinstance(raw_candidates, (list, tuple)) and raw_candidates:
+        count = len(raw_candidates)
+    else:
+        raw_candidates = None
+        try:
+            raw_count = spec.get("count") or 0
+            count = int(raw_count) if not isinstance(raw_count, (list, tuple, dict)) else 0
+        except (TypeError, ValueError):
+            return None
+    if count <= 0 or count > 64:
+        return None
+    default_role = str(spec.get("role") or "coder").strip().lower() or "coder"
+    default_objective = str(spec.get("objective") or "Independent candidate {candidate}/{count}; do not read the other candidates: {goal}")
+    candidates: list[dict[str, Any]] = []
+    taken: set[str] = set()
+    cand_names: list[str] = []
+    for i in range(1, count + 1):
+        raw_item = raw_candidates[i - 1] if raw_candidates else f"candidate-{i}"
+        defaults = {
+            "role": default_role,
+            "objective": _wf_objective(default_objective, default_objective, {"candidate": i, "index": i, "count": count}),
+            "race_group": group,
+        }
+        row = _wf_step_from_spec(raw_item, defaults)
+        if row is None:
+            return None
+        row["race_group"] = group
+        row["name"] = _wf_unique_name(str(row.get("name") or f"candidate-{i}"), taken)
+        row["objective"] = _wf_objective(row.get("objective"), default_objective, {"candidate": i, "index": i, "count": count})
+        if not str(row.get("role") or "").strip():
+            row["role"] = default_role
+        candidates.append(row)
+        cand_names.append(str(row["name"]))
+    judge_name = ""
+    judge_raw = spec.get("judge")
+    if judge_raw:
+        if isinstance(judge_raw, bool):
+            judge_raw = {}
+        if isinstance(judge_raw, str):
+            judge_raw = {"objective": judge_raw}
+        if not isinstance(judge_raw, dict):
+            return None
+        judge_name = _wf_unique_name(str(judge_raw.get("name") or "judge"), taken)
+        judge_row: dict[str, Any] = {
+            "name": judge_name,
+            "role": str(judge_raw.get("role") or "critic").strip().lower() or "critic",
+            "objective": _wf_objective(
+                judge_raw.get("objective"),
+                "Compare the candidates anonymously by evidence and pick exactly one winner: {goal}",
+                {},
+            ),
+            "depends_on": list(cand_names),
+            "requires_verdict": True if judge_raw.get("requires_verdict") is None else bool(judge_raw.get("requires_verdict")),
+        }
+        if judge_raw.get("paths") is not None:
+            judge_row["paths"] = judge_raw.get("paths")
+        if judge_raw.get("persona"):
+            judge_row["persona"] = judge_raw.get("persona")
+        if judge_raw.get("skeleton"):
+            judge_row["skeleton"] = judge_raw.get("skeleton")
+        candidates.append(judge_row)
+    return {
+        "steps": candidates,
+        "meta": {"name": group, "candidates": cand_names, "judge": judge_name},
+    }
+
+
+def _expand_fork_universes(spec: Any, workflow_name: str) -> dict[str, Any] | None:
+    """Expand ``fork_universes`` (multiverse matrix) into independent universe steps + compare."""
+    if spec is None or spec is False:
+        return {"steps": [], "meta": {}}
+    if isinstance(spec, bool):
+        return None
+    meta_src = spec if isinstance(spec, dict) else {}
+    group = str(meta_src.get("group") or meta_src.get("name") or f"{workflow_name}:universes").strip()[:128]
+    raw_universes = spec.get("universes") if isinstance(spec, dict) else spec
+    if raw_universes is None and isinstance(spec, dict):
+        raw_universes = spec.get("count") or spec.get("matrix")
+    if isinstance(raw_universes, bool):
+        return None
+    if isinstance(raw_universes, int):
+        raw_universes = [f"universe-{i}" for i in range(1, int(raw_universes) + 1)]
+    if isinstance(raw_universes, str):
+        raw_universes = [raw_universes]
+    if not isinstance(raw_universes, (list, tuple)) or not raw_universes or len(raw_universes) > 64:
+        return None
+    steps: list[dict[str, Any]] = []
+    taken: set[str] = set()
+    universe_meta: list[dict[str, Any]] = []
+    universe_names: list[str] = []
+    for i, item in enumerate(raw_universes, 1):
+        if isinstance(item, str):
+            item = {"name": _wf_slug(item, f"universe-{i}"), "hypothesis": item.strip()}
+        if not isinstance(item, dict):
+            return None
+        hypothesis = str(item.get("hypothesis") or item.get("assumption") or item.get("premise") or item.get("name") or f"universe-{i}").strip()
+        name = _wf_unique_name(str(item.get("name") or f"universe-{i}"), taken)
+        role = str(item.get("role") or "researcher").strip().lower() or "researcher"
+        objective = _wf_objective(
+            item.get("objective"),
+            "Fork universe {universe}: assume '{hypothesis}' and gather concrete evidence for and against it: {goal}",
+            {"universe": name, "hypothesis": hypothesis, "index": i},
+        )
+        row: dict[str, Any] = {
+            "name": name,
+            "role": role,
+            "objective": objective,
+            "fork_universe": name,
+            "fork_group": group,
+        }
+        if item.get("paths") is not None:
+            row["paths"] = item.get("paths")
+        if item.get("persona"):
+            row["persona"] = item.get("persona")
+        if item.get("skeleton"):
+            row["skeleton"] = item.get("skeleton")
+        if item.get("blind_round") is not None:
+            row["blind_round"] = item.get("blind_round")
+        if item.get("depends_on") is not None:
+            row["depends_on"] = item.get("depends_on")
+        steps.append(row)
+        universe_names.append(name)
+        universe_meta.append({"name": name, "hypothesis": hypothesis, "role": role, "step": name})
+    compare_name = ""
+    compare_raw = meta_src.get("compare") if isinstance(meta_src, dict) else None
+    if compare_raw:
+        if isinstance(compare_raw, bool):
+            compare_raw = {}
+        if isinstance(compare_raw, str):
+            compare_raw = {"objective": compare_raw}
+        if not isinstance(compare_raw, dict):
+            return None
+        compare_name = _wf_unique_name(str(compare_raw.get("name") or "compare-universes"), taken)
+        compare_row: dict[str, Any] = {
+            "name": compare_name,
+            "role": str(compare_raw.get("role") or "synthesizer").strip().lower() or "synthesizer",
+            "objective": _wf_objective(
+                compare_raw.get("objective"),
+                "Compare the forked universes, keep the strongest evidence-backed path and name the discarded ones: {goal}",
+                {},
+            ),
+            "depends_on": list(universe_names),
+        }
+        if compare_raw.get("requires_verdict"):
+            compare_row["requires_verdict"] = True
+        if compare_raw.get("paths") is not None:
+            compare_row["paths"] = compare_raw.get("paths")
+        if compare_raw.get("persona"):
+            compare_row["persona"] = compare_raw.get("persona")
+        if compare_raw.get("skeleton"):
+            compare_row["skeleton"] = compare_raw.get("skeleton")
+        steps.append(compare_row)
+    return {
+        "steps": steps,
+        "meta": {
+            "group": group,
+            "universes": universe_meta,
+            "compare": compare_name,
+        },
+    }
+
+
+def _normalize_breakpoints(raw: Any, step_names: set[str]) -> list[dict[str, Any]] | None:
+    """Validate top-level/step-level breakpoints against the planned step names."""
+    if raw is None or raw is False:
+        return []
+    if isinstance(raw, (str, dict)):
+        entries: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        entries = list(raw)
+    else:
+        return None
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(entries, 1):
+        if isinstance(entry, str):
+            entry = {"after": entry}
+        if not isinstance(entry, dict):
+            return None
+        if "after" not in entry and any(k in entry for k in ("step", "at", "after_step", "next")):
+            entry = {**entry, "after": entry.get("after") or entry.get("step") or entry.get("at") or entry.get("after_step") or entry.get("next")}
+        action = str(entry.get("action") or entry.get("kind") or "approve").strip().lower()
+        if action not in WORKFLOW_BREAKPOINT_ACTIONS:
+            return None
+        after_raw = entry.get("after")
+        if isinstance(after_raw, (list, tuple)):
+            after_names = [str(n).strip() for n in after_raw if str(n or "").strip()]
+        else:
+            after_names = [str(after_raw or "").strip()] if str(after_raw or "").strip() else []
+        if not after_names:
+            return None
+        for after in after_names:
+            if after.lower() not in step_names:
+                return None
+            bp_id = str(entry.get("id") or f"bp-{after}-{idx}").strip()[:128]
+            while bp_id in seen_ids:
+                bp_id = f"{bp_id}-{idx}"
+            seen_ids.add(bp_id)
+            row: dict[str, Any] = {
+                "id": bp_id,
+                "after": after,
+                "action": action,
+                "prompt": str(entry.get("prompt") or entry.get("message") or entry.get("reason") or "").strip()[:500],
+            }
+            if entry.get("condition") is not None:
+                row["condition"] = str(entry.get("condition")).strip()[:500]
+            out.append(row)
+    return out
+
 
 _WORKFLOW_BUILTINS: dict[str, dict[str, Any]] = {
     "tdd": {
@@ -901,20 +1414,78 @@ def _read_workflow_file(path: str) -> Any:
 def _normalize_workflow(raw: Any, *, name: str = "", source: str = "builtin") -> dict[str, Any] | None:
     """Validate a workflow definition and compile ``depends_on`` names into earlier indices.
 
-    Returns ``None`` for anything unusable (missing/empty ``steps``, a dependency on a later or
-    unknown step, a non-mapping step row): a launch must refuse an ambiguous shape instead of
-    planning a DAG that can never become ready.
+    Returns ``None`` for anything unusable (missing/empty steps, a dependency on a later or
+    unknown step, a non-mapping step row, an unknown topology/posture/skeleton, an invalid
+    breakpoint): a launch must refuse an ambiguous shape instead of planning a DAG that can
+    never become ready. Wave 28.10 extends this same normalizer with the reusable workflow
+    primitives (``map_shards``, ``race_group``, ``blind_round``, ``fork_universes``,
+    ``breakpoints``, ``verification_posture``) so there is still exactly one loader.
     """
     if not isinstance(raw, dict):
         return None
-    steps_raw = raw.get("steps")
-    if not isinstance(steps_raw, list) or not steps_raw:
+    explicit_steps_raw = raw.get("steps")
+    if explicit_steps_raw is None:
+        explicit_steps_raw = []
+    if not isinstance(explicit_steps_raw, list):
         return None
     resolved_name = str(raw.get("name") or name or "").strip().lower()
     if not resolved_name:
         return None
+    topology = _normalize_topology(raw.get("topology"))
+    if topology is None:
+        return None
+    map_exp = _expand_map_shards(raw.get("map_shards"), resolved_name)
+    if map_exp is None:
+        return None
+    race_exp = _expand_race_group(raw.get("race_group"), resolved_name)
+    if race_exp is None:
+        return None
+    fork_exp = _expand_fork_universes(raw.get("fork_universes"), resolved_name)
+    if fork_exp is None:
+        return None
+    steps_raw: list[Any] = [*map_exp["steps"], *race_exp["steps"], *fork_exp["steps"], *explicit_steps_raw]
+    if not steps_raw:
+        return None
+    posture_raw = raw.get("verification_posture")
+    posture: dict[str, Any] | None = None
+    if posture_raw is not None and posture_raw is not False:
+        posture = _normalize_verification_posture(posture_raw)
+        if posture is None:
+            return None
+    blind_round_default = _wf_bool(raw.get("blind_round"))
+    cast_specs: list[dict[str, Any]] = []
+    raw_cast = raw.get("cast")
+    if raw_cast is not None:
+        if isinstance(raw_cast, (str, dict)):
+            raw_cast = [raw_cast]
+        if not isinstance(raw_cast, (list, tuple)):
+            return None
+        for entry in raw_cast:
+            if isinstance(entry, str):
+                entry = {"name": entry}
+            if not isinstance(entry, dict):
+                return None
+            p_name = str(entry.get("name") or entry.get("persona") or "").strip().lstrip("@")[:64]
+            if not p_name:
+                return None
+            p_skeleton = str(entry.get("skeleton") or "").strip().lower()
+            if p_skeleton and p_skeleton not in WORKFLOW_CAST_SKELETONS:
+                return None
+            cast_row: dict[str, Any] = {"name": p_name, "skeleton": p_skeleton}
+            for key in ("display_name", "domain", "tagline"):
+                if entry.get(key):
+                    cast_row[key] = str(entry.get(key)).strip()[:200]
+            mascot = entry.get("mascot") if entry.get("mascot") is not None else entry.get("badge")
+            if isinstance(mascot, dict):
+                m_row = {k: str(v).strip()[:64] for k, v in mascot.items() if k in ("emoji", "label", "color", "badge") and str(v or "").strip()}
+                if m_row:
+                    cast_row["mascot"] = m_row
+            elif mascot:
+                cast_row["mascot"] = {"label": str(mascot).strip()[:64]}
+            cast_specs.append(cast_row)
     steps: list[dict[str, Any]] = []
     by_name: dict[str, int] = {}
+    step_breakpoints: list[dict[str, Any]] = []
     for idx, item in enumerate(steps_raw):
         if isinstance(item, str):
             item = {"name": item}
@@ -968,17 +1539,77 @@ def _normalize_workflow(raw: Any, *, name: str = "", source: str = "builtin") ->
             clean_paths = [str(p).strip() for p in paths_list if str(p or "").strip()]
             if clean_paths:
                 row["paths"] = clean_paths
+        persona = str(item.get("persona") or item.get("cast") or "").strip().lstrip("@")
+        if persona:
+            row["persona"] = persona[:64]
+        skeleton = str(item.get("skeleton") or "").strip().lower()
+        if skeleton:
+            if skeleton not in WORKFLOW_CAST_SKELETONS:
+                return None
+            row["skeleton"] = skeleton
+        if "blind_round" in item and item.get("blind_round") is not None:
+            row["blind_round"] = _wf_bool(item.get("blind_round"))
+        if item.get("fork_universe"):
+            row["fork_universe"] = str(item.get("fork_universe")).strip()[:128]
+        if item.get("fork_group"):
+            row["fork_group"] = str(item.get("fork_group")).strip()[:128]
+        step_posture_raw = item.get("verification_posture")
+        if step_posture_raw is not None and step_posture_raw is not False:
+            step_posture = _normalize_verification_posture(step_posture_raw)
+            if step_posture is None:
+                return None
+            row["verification_posture"] = step_posture
+        if item.get("breakpoint"):
+            bp_item = item.get("breakpoint")
+            if bp_item is True:
+                step_breakpoints.append({"after": sname})
+            elif isinstance(bp_item, dict):
+                step_breakpoints.append({"after": sname, **bp_item})
+            else:
+                return None
         by_name[sname.lower()] = idx
         steps.append(row)
+    raw_bps = raw.get("breakpoints")
+    if isinstance(raw_bps, dict) and "after" not in raw_bps and not any(
+        k in raw_bps for k in ("step", "at", "after_step", "next", "action", "kind")
+    ):
+        mapped_bps: list[Any] = []
+        for step_key, bp_val in raw_bps.items():
+            if bp_val is True:
+                mapped_bps.append({"after": step_key})
+            elif isinstance(bp_val, dict):
+                mapped_bps.append({"after": step_key, **bp_val})
+            elif isinstance(bp_val, str):
+                mapped_bps.append({"after": step_key, "action": bp_val})
+            else:
+                return None
+        raw_bps = mapped_bps
+    bps = _normalize_breakpoints(raw_bps, set(by_name))
+    if bps is None:
+        return None
+    step_bps = _normalize_breakpoints(step_breakpoints, set(by_name))
+    if step_bps is None:
+        return None
+    for bp in step_bps:
+        if not any(b["after"].lower() == bp["after"].lower() and b["action"] == bp["action"] for b in bps):
+            if not any(b["id"] == bp["id"] for b in bps):
+                bps.append(bp)
     first = next((s for s in steps if not s.get("depends_on_indices")), steps[0])
     return {
         "name": resolved_name,
         "title": str(raw.get("title") or resolved_name).strip()[:200],
         "summary": str(raw.get("summary") or "").strip()[:600],
-        "topology": str(raw.get("topology") or "flat").strip()[:40],
+        "topology": topology,
         "first_turn": str(raw.get("first_turn") or first["name"]).strip()[:128],
         "steps": steps,
         "source": source,
+        "blind_round": blind_round_default,
+        "map_shards": map_exp["meta"],
+        "race_groups": [race_exp["meta"]] if race_exp["meta"] else [],
+        "fork_universes": fork_exp["meta"],
+        "breakpoints": bps,
+        "verification_posture": posture,
+        "cast": cast_specs,
     }
 
 
@@ -1019,14 +1650,15 @@ def load_workflow(name: str, *, project_root: str = "", bus_root: str = "") -> d
     key = str(name or "").strip().lower()
     if not key:
         return None
-    safe = "".join(ch for ch in key if ch.isalnum() or ch in "-_.") or ""
+    safe = "".join(ch for ch in key if ch.isalnum() or ch in "-_.")
     if safe and safe == key:
         for _, path in _user_workflow_files(_workflow_dirs(project_root, bus_root)):
             if os.path.splitext(os.path.basename(path))[0].strip().lower() == key:
                 raw = _read_workflow_file(path)
                 tpl = _normalize_workflow(raw, name=key, source=path.replace("\\", "/"))
-                if tpl is not None:
-                    return tpl
+                # A repository file of the same name *owns* the workflow: an invalid override
+                # is refused (None) rather than silently falling back to the built-in.
+                return tpl
     return workflow_template(key)
 
 
@@ -1043,6 +1675,10 @@ def workflow_catalog(*, project_root: str = "", bus_root: str = "") -> list[dict
                 "topology": tpl["topology"],
                 "steps": [s["name"] for s in tpl["steps"]],
                 "source": "builtin",
+                "blind_round": bool(tpl.get("blind_round")),
+                "breakpoints": len(tpl.get("breakpoints") or []),
+                "fork_universes": len((tpl.get("fork_universes") or {}).get("universes") or []),
+                "verification_posture": str((tpl.get("verification_posture") or {}).get("posture") or ""),
             }
     for stem, path in _user_workflow_files(_workflow_dirs(project_root, bus_root)):
         tpl = _normalize_workflow(_read_workflow_file(path), name=stem, source=path.replace("\\", "/"))
@@ -1055,6 +1691,10 @@ def workflow_catalog(*, project_root: str = "", bus_root: str = "") -> list[dict
             "topology": tpl["topology"],
             "steps": [s["name"] for s in tpl["steps"]],
             "source": tpl["source"],
+            "blind_round": bool(tpl.get("blind_round")),
+            "breakpoints": len(tpl.get("breakpoints") or []),
+            "fork_universes": len((tpl.get("fork_universes") or {}).get("universes") or []),
+            "verification_posture": str((tpl.get("verification_posture") or {}).get("posture") or ""),
         }
     return [out[k] for k in sorted(out)]
 
@@ -1079,6 +1719,12 @@ def workflow_subtasks(
         return []
     clean_goal = str(goal or "").strip()
     clean_paths = [str(p).strip() for p in (paths or []) if str(p or "").strip()]
+    template_posture = template.get("verification_posture")
+    template_blind = bool(template.get("blind_round"))
+    breakpoints_by_step: dict[str, list[dict[str, Any]]] = {}
+    for bp in template.get("breakpoints") or []:
+        if isinstance(bp, dict) and bp.get("after"):
+            breakpoints_by_step.setdefault(str(bp["after"]).lower(), []).append(dict(bp))
     out: list[dict[str, Any]] = []
     for step in template.get("steps") or []:
         if not isinstance(step, dict):
@@ -1108,6 +1754,34 @@ def workflow_subtasks(
             lane_paths = list(clean_paths)
         if lane_paths:
             sub["allowed_paths"] = lane_paths
+        # Wave 28.10 primitives carried onto the planned lane so the runner/board can act on them.
+        pkt_meta: dict[str, Any] = {}
+        eff_blind = bool(step.get("blind_round", template_blind))
+        if eff_blind:
+            sub["blind_round"] = True
+            pkt_meta["blind_round"] = True
+        if step.get("persona"):
+            sub["persona"] = step["persona"]
+            pkt_meta["persona"] = step["persona"]
+        if step.get("skeleton"):
+            sub["skeleton"] = step["skeleton"]
+            pkt_meta["skeleton"] = step["skeleton"]
+        if step.get("fork_universe"):
+            sub["fork_universe"] = step["fork_universe"]
+            pkt_meta["fork_universe"] = step["fork_universe"]
+        if step.get("fork_group"):
+            sub["fork_group"] = step["fork_group"]
+            pkt_meta["fork_group"] = step["fork_group"]
+        eff_posture = step.get("verification_posture") or template_posture
+        if isinstance(eff_posture, dict) and eff_posture.get("posture"):
+            sub["verification_posture"] = dict(eff_posture)
+            pkt_meta["verification_posture"] = dict(eff_posture)
+        step_bps = breakpoints_by_step.get(str(step["name"]).lower()) or []
+        if step_bps:
+            sub["breakpoints_after"] = [dict(b) for b in step_bps]
+            pkt_meta["breakpoints_after"] = [dict(b) for b in step_bps]
+        if pkt_meta:
+            sub["work_packet"] = pkt_meta
         out.append(sub)
     return out
 
