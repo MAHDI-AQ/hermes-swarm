@@ -140,12 +140,12 @@ def test_schema_v11_workstreams_additive_idempotent(tmp_path, monkeypatch):
 
     upgraded = bus.connect(db)
     try:
-        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION == 11
+        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == store_schema.SCHEMA_VERSION == 12
         tables = {str(r[0]) for r in upgraded.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "workstreams" in tables
         assert set(store_schema.V11_TABLES) <= tables
         assert set(store_schema.V11_TABLES) <= set(store_schema.ALL_TABLES)
-        assert len(store_schema.ALL_TABLES) == 24
+        assert len(store_schema.ALL_TABLES) == 25
         cols = {str(r[1]) for r in upgraded.execute("PRAGMA table_info(workstreams)").fetchall()}
         assert {
             "ws_id", "scope_id", "slug", "title", "lead_session", "owned_globs_json", "integrate_branch",
@@ -153,7 +153,7 @@ def test_schema_v11_workstreams_additive_idempotent(tmp_path, monkeypatch):
         } <= cols
         assert upgraded.execute("SELECT body FROM messages WHERE scope_id='sw_ws_up'").fetchone()[0] == "pre-v11 row"
         store_schema.ensure_schema(upgraded)
-        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == 11
+        assert int(upgraded.execute("PRAGMA user_version").fetchone()[0]) == 12
         assert upgraded.execute("SELECT COUNT(*) FROM workstreams").fetchone()[0] == 0
         assert upgraded.execute("PRAGMA quick_check").fetchone()[0] == "ok"
     finally:
