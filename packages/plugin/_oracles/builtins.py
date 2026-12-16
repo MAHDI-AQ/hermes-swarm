@@ -55,10 +55,18 @@ KIND_BY_EXT: dict[str, str] = {
     ".md": "markdown",
     ".mdx": "markdown",
     ".txt": "text",
+    ".xlsx": "xlsx",
+    ".xlsm": "xlsx",
+    ".docx": "docx",
+    ".pptx": "pptx",
+    ".csv": "csv",
 }
 
 #: Deterministic ordering of the kinds in a plan/label.
-KIND_ORDER: tuple[str, ...] = ("html", "svg", "python", "javascript", "json", "yaml", "toml", "markdown", "text")
+KIND_ORDER: tuple[str, ...] = (
+    "html", "svg", "python", "javascript", "json", "yaml", "toml", "markdown", "text",
+    "xlsx", "docx", "pptx", "csv",
+)
 
 _VOID_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -135,12 +143,19 @@ def build_plan(
     domain_pack: str = "",
     pack_checks: Iterable[Any] = (),
     visual: dict[str, Any] | None = None,
+    posture: str = "",
+    task: str = "",
+    spans: Iterable[Any] = (),
+    doc_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Group existing files by oracle kind. Returns ``oracle_type='none'`` when nothing applies.
 
     ``domain_pack``/``pack_checks``/``visual`` are carried through for callers that
     already know the step's DomainPack (the submit path resolves it from the scope's
     ``oracle_manifest_json`` inside :func:`run_plan`, which is the authoritative read).
+
+    ``posture``/``task``/``spans``/``doc_spec`` extend the plan for the Wave 28.11
+    adaptive verification postures and executable document auditor.
     """
     base = _norm_root(root)
     grouped: dict[str, list[dict[str, str]]] = {}
@@ -164,6 +179,17 @@ def build_plan(
             continue
         grouped.setdefault(kind, []).append({"path": str(abs_p), "rel": rel})
     kinds = [k for k in KIND_ORDER if grouped.get(k)]
+    rels = [f["rel"] for k in kinds for f in grouped[k]]
+    posture_info = _plan_posture(task, rels, override=posture, project_root=str(base))
+    extras = {
+        "posture": posture_info.get("id", ""),
+        "posture_source": posture_info.get("source", ""),
+        "posture_requested": str(posture or ""),
+        "posture_plan": posture_info,
+        "task": str(task or ""),
+        "spans": list(spans or ()),
+        "doc_spec": dict(doc_spec) if isinstance(doc_spec, dict) else {},
+    }
     if not kinds:
         return {
             "oracle_type": "none",
@@ -178,6 +204,7 @@ def build_plan(
             "domain_pack": str(domain_pack or "").strip(),
             "pack_checks": [dict(c) if isinstance(c, dict) else {"id": str(c)} for c in (pack_checks or ())],
             "visual": dict(visual) if isinstance(visual, dict) else {},
+            **extras,
         }
     return {
         "oracle_type": "builtin",
@@ -192,6 +219,7 @@ def build_plan(
         "domain_pack": str(domain_pack or "").strip(),
         "pack_checks": [dict(c) if isinstance(c, dict) else {"id": str(c)} for c in (pack_checks or ())],
         "visual": dict(visual) if isinstance(visual, dict) else {},
+        **extras,
     }
 
 
@@ -1204,6 +1232,75 @@ def _visual_module() -> Any:
     return _sibling_module("visual", "swarm_oracles_visual")
 
 
+def _postures_module() -> Any:
+    return _sibling_module("postures", "swarm_oracles_postures")
+
+
+def _rubric_gen_module() -> Any:
+    return _sibling_module("rubric_gen", "swarm_oracles_rubric_gen")
+
+
+def _anti_slop_module() -> Any:
+    return _sibling_module("anti_slop", "swarm_oracles_anti_slop")
+
+
+def _forensics_module() -> Any:
+    return _sibling_module("forensics", "swarm_oracles_forensics")
+
+
+def _prose_math_module() -> Any:
+    return _sibling_module("prose_math", "swarm_oracles_prose_math")
+
+
+def _doc_auditor_module() -> Any:
+    return _sibling_module("doc_file_auditor", "swarm_oracles_doc_file_auditor")
+
+
+def _manifest_value(manifest: Any, keys: Iterable[str], default: Any = None) -> Any:
+    for holder in _manifest_holders(manifest):
+        for key in keys:
+            if holder.get(key) is not None:
+                return holder[key]
+    return default
+
+
+def _plan_posture(
+    task: Any = "",
+    files: Iterable[Any] = (),
+    *,
+    override: Any = "",
+    manifest: Any = None,
+    project_root: Any = "",
+    max_polish_rounds: Any = None,
+) -> dict[str, Any]:
+    """Resolve the Wave 28.11 posture, degrading to a minimal descriptor when absent."""
+    mod = _postures_module()
+    if mod is not None and callable(getattr(mod, "select_posture", None)):
+        try:
+            return mod.select_posture(
+                task, files, override=override, manifest=manifest,
+                project_root=project_root, max_polish_rounds=max_polish_rounds,
+            )
+        except Exception:
+            pass
+    requested = str(override or "").strip().lower()
+    canonical = requested if requested in ("flow_off", "fact_source_check", "dynamic_rubric", "executable_oracle") else "dynamic_rubric"
+    return {
+        "id": canonical,
+        "requested": str(override or canonical),
+        "source": "override" if override else "fallback",
+        "canonical": True,
+        "label": canonical.replace("_", " ").title(),
+        "summary": "",
+        "requires_oracle": canonical == "executable_oracle",
+        "requires_sources": canonical == "fact_source_check",
+        "uses_rubric": canonical != "flow_off",
+        "skips_verification": canonical == "flow_off",
+        "max_polish_rounds": 2,
+        "unlimited_polish": False,
+    }
+
+
 def visual_qa_gate(manifest: Any = None, override: Any = None) -> bool:
     """Resolve ``require_visual_qa``: explicit override → scope manifest → live config."""
     if override is not None:
@@ -1337,6 +1434,10 @@ def run_plan(
     domain_pack: str = "",
     require_visual_qa: Any = None,
     visual_options: dict[str, Any] | None = None,
+    posture: str = "",
+    task: str = "",
+    spans: Iterable[Any] = (),
+    doc_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a plan built by :func:`build_plan`; returns checks + a pass/fail verdict.
 
@@ -1346,7 +1447,11 @@ def run_plan(
       format/resolution, markdown table & numeric consistency, required contract
       sections) resolved from the scope manifest's ``domain_pack`` (PROJ-06);
     * the visual QA pass for a web/HTML step when ``require_visual_qa`` is on
-      (VER-10 / VER-05), with a graceful skip when the host has no browser.
+      (VER-10 / VER-05), with a graceful skip when the host has no browser;
+    * the Wave 28.11 adaptive posture (``flow_off`` skips everything, rubric
+      postures attach a Turn-0 rubric, ``fact_source_check`` runs forensics);
+    * the pure-stdlib document auditor for ``.xlsx``/``.docx``/``.pptx``/``.csv``
+      plus prose arithmetic checks for markdown/text deliverables.
     """
     started = time.monotonic()
     deadline = started + max(5.0, float(timeout_s or 120.0))
@@ -1369,11 +1474,67 @@ def run_plan(
     checks: list[dict[str, Any]] = []
     degraded = False
 
-    def _add(kind: str, rel: str, name: str, ok: bool, detail: str) -> None:
-        checks.append({"kind": kind, "file": rel, "check": name, "ok": bool(ok), "detail": str(detail or "")})
-
     raw_paths = plan.get("paths")
     file_paths: dict[str, Any] = raw_paths if isinstance(raw_paths, dict) else {}
+    task_text = str(task or plan.get("task") or "").strip()
+    files_for_posture: list[str] = []
+    for kind_key, group in (plan.get("files") or {}).items() if isinstance(plan.get("files"), dict) else ():
+        files_for_posture.extend(str(p) for p in (group or ()))
+    if not files_for_posture:
+        files_for_posture = [str(p) for group in file_paths.values() for p in (group or ())]
+
+    override = str(posture or plan.get("posture_requested") or "").strip()
+    if not override and plan.get("posture_source") is None and isinstance(plan.get("posture"), str):
+        override = str(plan.get("posture") or "").strip()
+    posture_info = _plan_posture(
+        task_text, files_for_posture, override=override, manifest=manifest, project_root=str(base),
+    )
+    if posture_info.get("skips_verification"):
+        return {
+            "ok": True,
+            "skipped": True,
+            "verification_skipped": True,
+            "oracle_type": "builtin",
+            "kinds": list(plan.get("kinds") or []),
+            "label": str(plan.get("label") or ""),
+            "checks": [],
+            "failures": [],
+            "failed_checks": [],
+            "degraded": False,
+            "files_checked": sum(len(v) for v in file_paths.values()),
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
+            "stderr_tail": "",
+            "domain_pack": str(domain_pack or plan.get("domain_pack") or ""),
+            "pack_checks": [],
+            "visual": {},
+            "posture": posture_info,
+            "rubric": None,
+            "doc_audits": {},
+            "forensics": [],
+        }
+
+    plan_doc_spec = plan.get("doc_spec") if isinstance(plan.get("doc_spec"), dict) else {}
+    if doc_spec is None:
+        doc_spec = plan_doc_spec or _manifest_value(manifest, ("doc_spec", "document_spec"), {})
+    spec_doc: dict[str, Any] = dict(doc_spec) if isinstance(doc_spec, dict) else {}
+    raw_spec_files = spec_doc.pop("files", None)
+    span_list = [s for s in (spans or ()) if s is not None]
+    if not span_list:
+        plan_spans = plan.get("spans")
+        span_list = list(plan_spans) if isinstance(plan_spans, (list, tuple)) and plan_spans else []
+    if not span_list:
+        manifest_spans = _manifest_value(manifest, ("tool_spans", "spans"), ())
+        span_list = list(manifest_spans) if isinstance(manifest_spans, (list, tuple)) else []
+    anti_slop_enforced = bool(
+        plan.get("anti_slop")
+        or _manifest_value(manifest, ("anti_slop", "enforce_anti_slop"), False)
+        or (posture_info.get("id") == "dynamic_rubric" and posture_info.get("source") != "auto")
+    )
+    doc_audits: dict[str, Any] = {}
+    doc_texts: list[dict[str, str]] = []
+
+    def _add(kind: str, rel: str, name: str, ok: bool, detail: str) -> None:
+        checks.append({"kind": kind, "file": rel, "check": name, "ok": bool(ok), "detail": str(detail or "")})
     for kind in plan.get("kinds") or []:
         for abs_p in file_paths.get(kind) or []:
             if time.monotonic() > deadline:
@@ -1409,6 +1570,33 @@ def run_plan(
             elif kind in ("markdown", "text"):
                 for name, ok, detail in _check_doc(abs_p, kind, required, base):
                     _add(kind, rel, name, ok, detail)
+                doc_text = _decode_utf8(_read_bytes(abs_p))[0]
+                if doc_text.strip():
+                    doc_texts.append({"rel": rel, "kind": kind, "text": doc_text})
+                    pm_mod = _prose_math_module()
+                    if pm_mod is not None and callable(getattr(pm_mod, "check_prose", None)):
+                        try:
+                            pm_res = pm_mod.check_prose(doc_text)
+                            _add(kind, rel, "prose_math", bool(pm_res.get("ok")), str(pm_res.get("summary") or ""))
+                        except Exception as exc:
+                            degraded = True
+                            _add(kind, rel, "prose_math", True, f"prose math check unavailable: {exc}"[:300])
+                    if anti_slop_enforced:
+                        as_mod = _anti_slop_module()
+                        if as_mod is not None and callable(getattr(as_mod, "scan", None)):
+                            try:
+                                as_res = as_mod.scan(doc_text, project_root=str(base))
+                                findings = as_res.get("findings") or []
+                                detail = (
+                                    "anti-slop: " + "; ".join(
+                                        f"{f.get('rule')}:{f.get('match')!r}" for f in findings[:4]
+                                    )
+                                    if findings else "zero generic filler matches"
+                                )
+                                _add(kind, rel, "anti_slop", bool(as_res.get("ok")), detail)
+                            except Exception as exc:
+                                degraded = True
+                                _add(kind, rel, "anti_slop", True, f"anti-slop unavailable: {exc}"[:300])
             elif kind == "html":
                 for name, ok, detail in _check_html(
                     abs_p, node=node_bin, browser=browser_bin, timeout_s=min(30.0, remaining),
@@ -1418,9 +1606,75 @@ def run_plan(
             elif kind == "svg":
                 ok, detail = _check_svg(abs_p)
                 _add(kind, rel, "svg_parse", ok, detail)
+            elif kind in ("xlsx", "docx", "pptx", "csv"):
+                auditor = _doc_auditor_module()
+                if auditor is None or not callable(getattr(auditor, "audit_file", None)):
+                    degraded = True
+                    _add(kind, rel, "doc_auditor", True, "doc_file_auditor unavailable")
+                else:
+                    file_spec = dict(spec_doc)
+                    if isinstance(raw_spec_files, dict) and isinstance(raw_spec_files.get(rel), dict):
+                        file_spec = {**file_spec, **raw_spec_files[rel]}
+                    audit = auditor.audit_file(abs_p, kind=kind, spec=file_spec, root=str(base))
+                    for entry in audit.get("checks") or []:
+                        _add(kind, rel, str(entry.get("check") or "doc_audit"), bool(entry.get("ok")), str(entry.get("detail") or ""))
+                    doc_audits[rel] = {
+                        "ok": bool(audit.get("ok")),
+                        "kind": kind,
+                        "meta": audit.get("meta") or {},
+                        "failures": list(audit.get("failures") or []),
+                    }
             else:
                 degraded = True
                 _add(kind, rel, "unsupported", True, f"no built-in oracle for kind {kind!r}")
+
+    # --- Wave 28.11: fabrication forensics + co-evolving rubric ----------------
+    forensics_meta: list[dict[str, Any]] = []
+    if posture_info.get("id") == "fact_source_check" and doc_texts:
+        fm = _forensics_module()
+        if fm is not None and callable(getattr(fm, "verify_claims", None)):
+            if not span_list:
+                for doc in doc_texts:
+                    _add(doc["kind"], doc["rel"], "forensics", True, "no tool spans provided; claim verification skipped")
+            else:
+                for doc in doc_texts:
+                    try:
+                        fres = fm.verify_claims(doc["text"], span_list)
+                        summary = fm.badge_summary(fres) if callable(getattr(fm, "badge_summary", None)) else (
+                            f"{fres.get('checked', 0)} claims, {fres.get('unsupported', 0)} unsupported"
+                        )
+                        _add(doc["kind"], doc["rel"], "forensics", bool(fres.get("ok")), summary)
+                        forensics_meta.append({
+                            "file": doc["rel"],
+                            "ok": bool(fres.get("ok")),
+                            "checked": int(fres.get("checked") or 0),
+                            "unsupported": int(fres.get("unsupported") or 0),
+                            "cards": list(fres.get("cards") or [])[:40],
+                        })
+                    except Exception as exc:
+                        degraded = True
+                        _add(doc["kind"], doc["rel"], "forensics", True, f"forensics unavailable: {exc}"[:300])
+
+    rubric_doc: dict[str, Any] | None = None
+    if posture_info.get("uses_rubric"):
+        rg = _rubric_gen_module()
+        if rg is not None and callable(getattr(rg, "generate_rubric", None)):
+            try:
+                deliverable = ", ".join(doc["rel"] for doc in doc_texts[:4]) or ", ".join(files_for_posture[:4])
+                rubric_doc = rg.generate_rubric(
+                    task_text,
+                    posture_info.get("id") or "dynamic_rubric",
+                    deliverable=deliverable,
+                    max_polish_rounds=posture_info.get("max_polish_rounds"),
+                )
+                criteria = rubric_doc.get("criteria") if isinstance(rubric_doc, dict) else []
+                _add(
+                    "rubric", "", "rubric_criteria", bool(rubric_doc and rubric_doc.get("ok") and len(criteria or []) == 4),
+                    f"{len(criteria or [])} falsifier-backed criteria at Turn 0",
+                )
+            except Exception as exc:
+                degraded = True
+                _add("rubric", "", "rubric_criteria", True, f"rubric generation unavailable: {exc}"[:300])
 
     # --- DomainPack knowledge oracles (PROJ-06) --------------------------------
     plan_doc = dict(plan) if isinstance(plan, dict) else {}
@@ -1465,6 +1719,10 @@ def run_plan(
         "domain_pack": pack_id,
         "pack_checks": [str(s.get("id") or "") for s in pack_specs],
         "visual": visual.get("meta") or {},
+        "posture": posture_info,
+        "rubric": rubric_doc,
+        "doc_audits": doc_audits,
+        "forensics": forensics_meta,
     }
 
 
