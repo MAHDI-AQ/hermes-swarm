@@ -5,6 +5,10 @@
     python scripts/install.py --dry-run  # show the plan, touch nothing
     python scripts/install.py --verify   # verify SHA-256 parity, manifests, config, versions, namespaces, imports
     python scripts/install.py --uninstall
+    python scripts/install.py --lifecycle [--hermes-home DIR] [--require-hermes-cli]
+        # clean-profile lifecycle parity with ``hermes plugins``: cold install -> --verify ->
+        # enable -> config -> idle-tasks -> update (re-install) -> remove, asserting that
+        # plugin_data_dir("hermes-swarm") survives the removal intact.
 
 Exit codes:
     0 — success
@@ -1876,6 +1880,7 @@ def _run(args: argparse.Namespace, home: Path) -> int:
             else:
                 print(f"files: {d} not present")
         patch_config(home, enable=False, dry=args.dry_run)
+        print("db: plugin-data is never touched")
         if locked_uninstall:
             print(
                 "\nERROR: uninstall incomplete (exit 3) — locked file(s) could not be removed:",
@@ -1973,6 +1978,136 @@ def _run(args: argparse.Namespace, home: Path) -> int:
     return EXIT_OK
 
 
+def _hermes_cli_prefix() -> list[str] | None:
+    """The host CLI command prefix for lifecycle steps, or ``None`` when absent.
+
+    ``HERMES_SWARM_HERMES_CLI`` overrides discovery (a path to an executable, or a ``.py`` file
+    run with this interpreter — used by the hermetic lifecycle test). Otherwise ``hermes`` on
+    PATH, which is what a real profile has.
+    """
+    override = str(os.environ.get("HERMES_SWARM_HERMES_CLI") or "").strip()
+    if override:
+        path = Path(override)
+        return [sys.executable, str(path)] if path.suffix.lower() == ".py" else [str(path)]
+    found = shutil.which("hermes")
+    return [found] if found else None
+
+
+def _lifecycle_step(cmd: list[str], home: Path, dry: bool, label: str) -> int:
+    print(f"lifecycle: {label}")
+    print(f"  $ {' '.join(str(part) for part in cmd)}")
+    if dry:
+        return EXIT_OK
+    env = dict(os.environ)
+    env["HERMES_HOME"] = str(home)
+    env["PYTHONUTF8"] = "1"
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    for line in (proc.stdout or "").splitlines():
+        print(f"  {line}")
+    if proc.returncode != EXIT_OK:
+        for line in (proc.stderr or "").splitlines():
+            print(f"  {line}", file=sys.stderr)
+        print(f"lifecycle: FAILED at {label} (exit {proc.returncode})", file=sys.stderr)
+    return proc.returncode
+
+
+def run_lifecycle(home: Path, *, require_cli: bool = False, dry: bool = False) -> int:
+    """Clean-profile lifecycle parity with the host plugin manager.
+
+    cold install -> ``--verify`` -> ``hermes plugins enable`` -> ``hermes plugins config`` ->
+    ``hermes plugins idle-tasks`` -> update (re-install in place) -> ``hermes plugins remove``
+    -> ``--uninstall`` for any remaining desktop/skill halves, asserting that
+    ``plugin_data_dir("hermes-swarm")`` (``<home>/plugin-data/hermes-swarm``) survives intact.
+    Refuses a non-clean profile (one that already has ``plugins/hermes-swarm``).
+    """
+    plugin_dst = home / "plugins" / ID
+    desktop_dst = home / "desktop-plugins" / ID
+    if not dry and plugin_dst.exists():
+        print(
+            f"lifecycle: FAILED — {plugin_dst} already exists; --lifecycle needs a clean profile "
+            "(a fresh --hermes-home with no installed hermes-swarm).",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
+    install_cmd = [sys.executable, str(Path(__file__).resolve()), "--hermes-home", str(home)]
+    rc = _lifecycle_step(install_cmd, home, dry, "cold install")
+    if rc != EXIT_OK:
+        return rc
+    rc = _lifecycle_step([*install_cmd, "--verify"], home, dry, "verify after cold install")
+    if rc != EXIT_OK:
+        return rc
+
+    data_dir = home / "plugin-data" / ID
+    canary = data_dir / "lifecycle-canary.txt"
+    token = f"hermes-swarm-lifecycle:{os.getpid()}:{datetime.now(timezone.utc).isoformat()}"
+    if not dry:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        canary.write_text(token, encoding="utf-8")
+
+    cli = _hermes_cli_prefix()
+    if cli is None:
+        if require_cli:
+            print(
+                "lifecycle: FAILED — --require-hermes-cli was set but no `hermes` CLI is on PATH.",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        print("lifecycle: hermes CLI not found — host steps (enable/config/idle-tasks/remove) skipped")
+    else:
+        for label, extra in (
+            ("enable", ["plugins", "enable", ID, "--no-allow-tool-override"]),
+            ("config", ["plugins", "config", ID]),
+            ("idle-tasks", ["plugins", "idle-tasks", ID]),
+        ):
+            rc = _lifecycle_step([*cli, *extra], home, dry, f"hermes {label}")
+            if rc != EXIT_OK:
+                return rc
+
+    # update: in-place re-install of this checkout (the host CLI's `plugins update` only applies
+    # to git/catalog provenance, which a local checkout install does not have).
+    rc = _lifecycle_step(install_cmd, home, dry, "update (re-install this checkout)")
+    if rc != EXIT_OK:
+        return rc
+    rc = _lifecycle_step([*install_cmd, "--verify"], home, dry, "verify after update")
+    if rc != EXIT_OK:
+        return rc
+
+    if cli is not None:
+        rc = _lifecycle_step([*cli, "plugins", "remove", ID], home, dry, "hermes plugins remove")
+        if rc != EXIT_OK:
+            return rc
+        if not dry and plugin_dst.exists():
+            print(f"lifecycle: FAILED — `hermes plugins remove` left {plugin_dst} in place", file=sys.stderr)
+            return EXIT_ERROR
+    # Remove any remaining halves (desktop-plugins, bundled skills) and disable config through the
+    # repo uninstaller; plugin-data must still survive.
+    rc = _lifecycle_step([*install_cmd, "--uninstall"], home, dry, "uninstall remaining halves")
+    if rc != EXIT_OK:
+        return rc
+
+    if not dry:
+        leftovers = [p for p in (plugin_dst, desktop_dst) if p.exists()]
+        if leftovers:
+            print(
+                f"lifecycle: FAILED — post-remove leftovers: {', '.join(str(p) for p in leftovers)}",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        if not canary.is_file() or canary.read_text(encoding="utf-8") != token:
+            print(
+                'lifecycle: FAILED — plugin_data_dir("hermes-swarm") did not survive removal '
+                f"({canary} missing or changed)",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+    print(
+        "lifecycle: OK — cold install, verify, enable, config, idle-tasks, update, remove; "
+        f"plugin-data preserved at {data_dir}"
+    )
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     global yaml
     # Fail with the typed envelope before argparse, before any filesystem touch and
@@ -1998,10 +2133,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify installed SHA-256 parity, manifests, config enablement, versions, namespaces, and imports",
     )
     ap.add_argument("--hermes-home", default="", help="Override target $HERMES_HOME directory")
+    ap.add_argument(
+        "--lifecycle",
+        action="store_true",
+        help=(
+            "Run the clean-profile lifecycle (cold install -> verify -> enable -> config -> idle-tasks "
+            "-> update -> remove) and assert plugin-data survives removal"
+        ),
+    )
+    ap.add_argument(
+        "--require-hermes-cli",
+        action="store_true",
+        help="With --lifecycle: fail when the host `hermes` CLI is not available for the host steps",
+    )
     args = ap.parse_args(argv)
 
     home = hermes_home(args.hermes_home)
     try:
+        if args.lifecycle:
+            return run_lifecycle(home, require_cli=args.require_hermes_cli, dry=args.dry_run)
         return _run(args, home)
     except InstallFailure as exc:
         return _report_failure(exc)
