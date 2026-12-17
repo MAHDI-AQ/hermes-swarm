@@ -10,9 +10,9 @@ The plugin is **100% plugin-only**: it does not edit or require changes to `herm
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
 > **Status:** `0.28.0` — the v28 release lockstep is **prepared on branch `wave/release-0.28.0`**
-> (cut from `v28-master` at `ee0167b`). **No `v0.28.0` tag, GitHub Release or marketplace listing
-> exists yet**: tagging, catalog admission and the twelve-item release sign-off belong to the
-> integrator. The version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled skills,
+> (cut from `v28-master` at `ee0167b`). **No `v0.28.0` tag or GitHub Release exists yet and the
+> marketplace listing is not published**: tagging, catalog admission and the twelve-item release
+> sign-off belong to the integrator. The version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled skills,
 > the desktop package manifest, the rebuilt `plugin.js` (32 modules) and every Python
 > manifest-version fallback. All waves `28.0`–`28.23` are landed on `v28-master` and SwarmBench v28
 > is `46/46` PASS with 0 production gaps. The real-model WSL live lab is **pending**: the recorded
