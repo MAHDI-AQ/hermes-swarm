@@ -1,16 +1,22 @@
 # v28 — master plan
 
-> **Status: release `0.28.0` — tagged `v0.28.0` at the release commit on `v28-master`.**
+> **Status: release `0.28.0` — tagged `v0.28.0` at release commit R1 `405e468` on `v28-master`;
+> GitHub Release `v0.28.0` published non-draft.**
 > `v28-master` was cut from `d1bdff5`, the post-tag documentation head of `v27-engine-perfection`
 > (the `v27.0.0` tag itself is `5aad76d`), and the release integrates the live-lab PASS report and
-> the `0.28.0` version lockstep. All waves `28.0`–`28.23` are landed on `v28-master`: `28.0`
-> (`d46ab78`, CI run `49234907483`), `28.4` (CI run `49422655154`), `28.18`/`28.19` (CI run
-> `49936261340` at `2b830a2`) and `28.20`/`28.21` (CI run `49960243374` at `76d9230`) are `done`;
-> the remaining waves were locally verified in progress until the release commit's pushed green CI
-> run measured them. `SwarmBench v28` is **`46/46` PASS, 0 production gaps**
-> (`docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json`). The real-model WSL live lab is
-> **PASS**: `docs/v28/live-lab-report.md` records the persistent-gateway run with the owner session
-> attached (scope closed `verified=true`, deliverable hash-matched). Results live only in
+> the `0.28.0` version lockstep. All waves `28.0`–`28.23` are landed on `v28-master` and every wave
+> row below is `done` as landed capability: `28.0` (`d46ab78`, own CI run `49234907483`), `28.4`
+> (own CI run `49422655154`), `28.18`/`28.19` (own CI run `49936261340` at `2b830a2`) and
+> `28.20`/`28.21` (own CI run `49960243374` at `76d9230`) have their own pushed green runs; the
+> remaining waves were verified locally and are measured transitively by the pushed 8/8-green
+> release CI run `50055656162` at R1 (`405e468`) — no wave row claims an own-SHA run it does not
+> have. `SwarmBench v28` at the tag is **`46/46` PASS, 0 production gaps** (tagged receipt
+> `docs/v28/receipts/swarmbench-v0.28.0-405e468.json`; the pre-tag receipt
+> `swarmbench-v28.23b-46-3a7876f.json` is retained as integration-tree evidence). The real-model WSL
+> live lab is **PASS** on `ee0167b` (one of four planned labs): `docs/v28/live-lab-report.md` records
+> the persistent-gateway run with the owner session attached (scope closed `verified=true`,
+> deliverable hash-matched); the tagged R1 adds the explicit-only opt-in arming fix (`c4acfe0`) and
+> narrow-header CSS (`91fb7f3`) after that PASS. Results live only in
 > [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there with its commit,
 > its CI run and its command output, it did not happen.
 
@@ -60,44 +66,51 @@ are restated, with more detail, in [§0.2 of the plan](V28-MASTER-PLAN.md#02-ten
 
 ## Wave sequence
 
-Statuses are the honest value for this tree: `28.0` is measured by its own CI run; `28.1` through `28.7`
-are locally verified `in progress` landings; every later wave is `not started`. The theme is a pointer; the binding scope,
-exit gate and pod dispatch for each wave are in
+Statuses are the honest value for this tree: all twenty-four waves `28.0`–`28.23` are `done` as
+landed capability. Four wave groups have their own pushed green CI run (`28.0`, `28.4`,
+`28.18`/`28.19`, `28.20`/`28.21`); the remaining waves were locally verified and are measured
+transitively by the release CI run `50055656162` at R1 (`405e468`), not by a run at each landing SHAs.
+Deferred segments are named in the rows and in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md). The
+theme is a pointer; the binding scope, exit gate and pod dispatch for each wave are in
 [the plan](V28-MASTER-PLAN.md#0-master-orchestrator-playbook-subagent-dispatch--non-negotiable-engineering-laws).
 
 | Wave | Theme | Status |
 |---|---|---|
 | **28.0** | `v27.0.0` residual closure, Python 3.14 / harness cleanup, CI truth gates | `done` — landing `d46ab78`, CI run `49234907483`, 8/8 green |
-| **28.1** | Official Hermes Plugin SDK and marketplace foundation | `in progress` — landing `ba49c35`, locally verified, awaiting its own pushed CI run |
-| **28.2** | Lean companion ecosystem bridges (quota, delegation, `ctx.llm`, ACP) | `in progress` — landing `9951340`, locally verified |
-| **28.3** | `.swarm/` project architecture, 3-layer config cascade, Topic Spaces | `in progress` — landing `794c6cd`, locally verified |
+| **28.1** | Official Hermes Plugin SDK and marketplace foundation | `done` — landing `ba49c35`, locally verified, measured transitively at R1 CI run `50055656162` (no own pushed run) |
+| **28.2** | Lean companion ecosystem bridges (quota, delegation, `ctx.llm`, ACP) | `done` — landing `9951340`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.3** | `.swarm/` project architecture, 3-layer config cascade, Topic Spaces | `done` — landing `794c6cd`, locally verified, measured transitively at R1 CI run `50055656162` |
 | **28.4** | 3-tier file-backed cognitive brain and lease fold-up | `done` — landing `3c75d89`, CI run `49422655154`, 8/8 green |
-| **28.5** | Long-horizon focus and anti-drift engine | `in progress` — landing `c4e0832`, locally verified |
-| **28.6** | `pyramid` default vs. `room` opt-in, Primary concierge | `in progress` — landing `f892e7d`, locally verified |
-| **28.7** | Board 2.0: `@mentions`, scoped channels, huddles, interrupts | `in progress` — landing `72c2732`, schema v10, locally verified |
-| **28.8** | Orchestration 2.0: coupling-aware scaling, workstreams, bounties | `in progress` — merge `c8314b3` of `95069cb`, schema v11, locally verified |
-| **28.9** | The 12 canonical orchestration topologies, `critical_steps` telemetry | `in progress` — merges `482bd08` (28.9A) and `0dd0fb6` (28.9B), locally verified |
-| **28.10** | Dynamic role casting, universal workflow runner, dissent protection | `in progress` — merge `7cf4a5a` of `45445e1`, schema v12 columns, locally verified |
-| **28.11** | 4-posture verification, anti-slop, document craft | `in progress` — merge `5930574` of `94a4d04`, locally verified |
-| **28.12** | Software engineering, Direct-SSH devbox, CI/DevOps enforcers | `in progress` — merge `9a1e204` of `6e8f030`, locally verified |
-| **28.13** | Compiled `.swarm/wiki/`, `taste.md`, metacognitive self-healing | `in progress` — merge `4b7999e` of `3ae5b03`, locally verified |
-| **28.14** | Memory security (`ASI06`), `.swarmpack` quarantine, cost shield | `in progress` — merge `dc4e8bf` of `33e8130`, locally verified |
-| **28.15** | Anti-entropy, anti-literalism, `/swarm hygiene` | `in progress` — merge `03643a4` of `8ffe85b`, locally verified |
-| **28.16** | The Steward Guild: 6 `@warden`-governed RSI roles | `in progress` — merge `b067490` of `332a5e0`, schema v12, locally verified |
-| **28.17** | `SkillsBench` `L3` skills and the `/swarm eval` ablation evaluator | `in progress` — merge `9061b65` of `1852d24`, locally verified |
+| **28.5** | Long-horizon focus and anti-drift engine | `done` — landing `c4e0832`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.6** | `pyramid` default vs. `room` opt-in, Primary concierge | `done` — landing `f892e7d`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.7** | Board 2.0: `@mentions`, scoped channels, huddles, interrupts | `done` — landing `72c2732`, schema v10, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.8** | Orchestration 2.0: coupling-aware scaling, workstreams, bounties | `done` — merge `c8314b3` of `95069cb`, schema v11, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.9** | The 12 canonical orchestration topologies, `critical_steps` telemetry | `done` — merges `482bd08` (28.9A) and `0dd0fb6` (28.9B), locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.10** | Dynamic role casting, universal workflow runner, dissent protection | `done` — merge `7cf4a5a` of `45445e1`, schema v12 columns, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.11** | 4-posture verification, anti-slop, document craft | `done` — merge `5930574` of `94a4d04`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.12** | Software engineering, Direct-SSH devbox, CI/DevOps enforcers | `done` — merge `9a1e204` of `6e8f030`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.13** | Compiled `.swarm/wiki/`, `taste.md`, metacognitive self-healing | `done` — merge `4b7999e` of `3ae5b03`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.14** | Memory security (`ASI06`), `.swarmpack` quarantine, cost shield | `done` — merge `dc4e8bf` of `33e8130`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.15** | Anti-entropy, anti-literalism, `/swarm hygiene` | `done` — merge `03643a4` of `8ffe85b`, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.16** | The Steward Guild: 6 `@warden`-governed RSI roles | `done` — merge `b067490` of `332a5e0`, schema v12, locally verified, measured transitively at R1 CI run `50055656162` |
+| **28.17** | `SkillsBench` `L3` skills and the `/swarm eval` ablation evaluator | `done` — merge `9061b65` of `1852d24`, locally verified, measured transitively at R1 CI run `50055656162` |
 | **28.18** | `AX v2`, tools `v2`, skills `v2`, middleware and hooks `v2` | `done` — merges `84cc8a7` (28.18A) + `80fa5c3` (28.18B), CI run `49936261340` at `2b830a2`, 8/8 green |
 | **28.19** | Radix cross-agent 3-strata prefix KV-cache optimization | `done` — merge `4f0f76a` of `60b4134`, CI run `49936261340` at `2b830a2`, 8/8 green |
 | **28.20** | Zero-fatigue review UX, diff workbench, visual outbox | `done` — merge `61b1ff2` of `11bd802`, CI run `49960243374` at `76d9230`, 8/8 green |
 | **28.21** | Native single-user surfaces: `GET /ui`, gateway, Kanban, RTL | `done` — merges `3edaffc` (28.21A) + `3b2a185` (28.21B), CI run `49960243374` at `76d9230`, 8/8 green |
-| **28.22** | Marketplace validation and catalog admission gate | `in progress` — merge `94e9755` of `be8394e`, locally verified |
-| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `0.28.0` release | `done` — 28.23A packs `056573b`, 28.23B SwarmBench 46 `3a7876f` + `52fc09e`, live-fix1/2 `3c918e7`/`57eceb6`; **`46/46` PASS**, live-lab **PASS** (`docs/v28/live-lab-report.md`), release `0.28.0` tagged `v0.28.0` and GitHub Release published |
+| **28.22** | Marketplace validation and catalog admission gate | `done` — merge `94e9755` of `be8394e`, locally verified, measured transitively at R1 CI run `50055656162`; marketplace checklist 34/36, catalog admission still open |
+| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `0.28.0` release | `done` — 28.23A packs `056573b`, 28.23B SwarmBench 46 `3a7876f` + `52fc09e`, live-fix1/2 `3c918e7`/`57eceb6`, measured transitively at R1 CI run `50055656162` (`405e468`); **`46/46` PASS**, live-lab **PASS** on `ee0167b` (`docs/v28/live-lab-report.md`; one of four planned labs), release `0.28.0` tagged `v0.28.0` and GitHub Release published; post-PASS R1 adds explicit-only opt-in `c4acfe0` and narrow-header CSS `91fb7f3`; catalog admission remains open |
 
 Recorded: all waves `28.0`–`28.23` are logged in
 [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md). The version carriers read `0.28.0` (schema moved
 to v10 in Wave 28.7, v11 in Wave 28.8 and v12 in Waves 28.10/28.16; `LINEAGE_SCHEMA_VERSION` stays
-2). Wave rows marked `in progress` have local verification evidence only and await their own pushed
-green CI run; the real-model WSL live lab is PASS and the annotated tag `v0.28.0` plus GitHub
-Release `v0.28.0` mark the release commit.
+2). Every wave row is `done` as landed capability, with its CI shape stated explicitly: an own
+pushed green run where one exists (`49234907483`, `49422655154`, `49936261340`, `49960243374`) or
+measured transitively at R1 run `50055656162` (`405e468`). The real-model WSL live lab is PASS on
+`ee0167b` (one of four planned labs); the annotated tag `v0.28.0` plus GitHub Release `v0.28.0`
+mark release commit R1 `405e468`. The plan's twelve-item sign-off checklist remains unticked: four
+planned live labs became one, the marketplace checklist is 34/36 with no catalog PR, and per-wave
+own-SHA CI was not met for every wave.
 
 ## Read order
 

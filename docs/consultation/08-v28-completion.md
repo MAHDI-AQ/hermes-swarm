@@ -1044,3 +1044,26 @@ live labs (multi-lane software, document craft, pyramid/cockpit steering, Skills
 deferred runner/desktop hooks (SSH devbox, TDD/PR gates, cost-shield launch hook, steward dispatcher,
 standalone inline-edit route, prefix telemetry CLI), marketplace rows 30/33 and the catalog PR, the
 Radix live-provider measurement, and the host gateway activity-lease seam when the host exposes one.
+
+---
+
+## 13. Addendum — corrections applied
+
+A docs-only follow-up commit on `v28-master` after `0ed123f` corrected the stale status prose this
+review identified; no version, tag, runtime code, or test changed, and no extra live lab was run.
+
+| Finding | Correction |
+|---|---|
+| D1 | `CHANGELOG.md` `[0.28.0]` now records the tag (`v0.28.0` → R1 `405e468`), the published GitHub Release, CI run `50055656162` (8/8), the tagged SwarmBench receipt, the explicit-only opt-in fix (`c4acfe0`) and narrow-header CSS (`91fb7f3`) in R1, and names only catalog admission and the unticked sign-off checklist as open. |
+| D2 | `docs/v28/README.md` preamble and wave-table rows now mark every wave `done` with its CI shape stated: own pushed run where one exists, otherwise measured transitively at R1 run `50055656162`; no row says `in progress` or `not started`. |
+| D3 | `docs/v28/IMPLEMENTATION-LOG.md` wave rows are `done` with the same CI-shape distinction and deferrals preserved; the *Release integration — 0.28.0* section now records CI `50055656162` and the R2 tagged receipt/catalog pin, and the "release row at the end" sentence is gone. |
+| D4 | `docs/v28/plugin-catalog-entry.yaml` header comments now describe the real R1 SHA `405e468…` and state that no catalog PR is open; the placeholder language is removed. |
+| D5 | `docs/v28/live-lab-report.md`, `docs/SUPPORT-MATRIX.md` and `CHANGELOG.md` now state that the PASS is on `ee0167b` and that R1 adds `c4acfe0` (explicit-only opt-in) and `91fb7f3` (narrow-header CSS) after the PASS; no claim that the release changes only version strings remains. |
+| D6 | The plan's twelve sign-off boxes were left `[ ]`: four live labs became one, marketplace is 34/36 with no catalog PR, and per-wave own-SHA CI is not met. The plan file is not checked or waived here. |
+| D7 | `docs/SUPPORT-MATRIX.md` cites CI run `50055656162` at R1 and the v0.28.0 suite counts (`2256` collected; 2223/33 Ubuntu ×3, 2224/32 macOS, 2231/25 Windows), SSR `138`, browser `135`. |
+| D8 | The `CHANGELOG.md` wave 28.23 bullet now names the live-lab PASS and the R1 opt-in fix. |
+| D9 | No receipt content was changed; the `AppData` disclosure stands as written in §6.5. |
+
+Verification after the corrections: `python scripts/verify_doc_truth.py` → `doc truth: OK`, and the
+CI docs-consistency relative-link/count checks pass on the modified docs. The changes are docs-only:
+no runtime code, version carrier, tag, or test was modified.

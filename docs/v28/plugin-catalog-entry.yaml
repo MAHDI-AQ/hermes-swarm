@@ -1,22 +1,15 @@
-# Draft Hermes Plugin Catalog entry for hermes-swarm (Wave 28.22 / 0.28.0 release lockstep).
+# Draft Hermes Plugin Catalog entry for hermes-swarm (Wave 28.22 / 0.28.0 release).
 #
 # Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
 # This file is a DRAFT kept in this repository so the packaging stays reviewable before
-# submission. The 0.28.0 release lockstep pins `version` in lockstep with
-# packages/plugin/plugin.yaml (it MUST match the manifest at the pinned commit).
-#
-# ┌────────────────────────────────────────────────────────────────────────────────────────────┐
-# │ RELEASE-SHA PLACEHOLDER — integrator action required before catalog submission.            │
-# │ `sha` below is an all-zero 40-hex placeholder, NOT a real commit. Replace it with the      │
-# │ 40-hex commit SHA of the v0.28.0 release commit (the commit that carries the final         │
-# │ version lockstep/tag target) and re-run the marketplace gates. Do not admit this entry    │
-# │ with the placeholder in place.                                                             │
-# └────────────────────────────────────────────────────────────────────────────────────────────┘
+# submission. No catalog PR has been opened yet. `version` is in lockstep with
+# packages/plugin/plugin.yaml at the pinned commit, and `sha` below is the real 40-hex
+# v0.28.0 release commit R1 SHA (the annotated tag v0.28.0 peels to this commit).
+# Re-run the marketplace gates if the pin is ever changed.
 name: hermes-swarm
 title: Hermes Swarm
 repo: https://github.com/MAHDI-AQ/hermes-swarm
-# 40-char commit SHA pin slot. RELEASE-SHA-PLACEHOLDER: replace the zero SHA below with the
-# v0.28.0 release commit SHA before submission; do not invent or leave a zero SHA in a catalog PR.
+# 40-char commit SHA pin: real v0.28.0 release commit R1 SHA on origin (not a placeholder).
 sha: "405e468cd3509f5258143f0c9029425f37a91de8"  # v0.28.0 release commit R1
 subdir: packages/plugin
 maintainer: MAHDI-AQ

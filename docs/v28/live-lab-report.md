@@ -1,12 +1,19 @@
 # Live lab report — 20261217T101227Z
 
-- **Status: PASS** — live-lab release gate satisfied for `0.28.0`
+- **Status: PASS on the `ee0167b` tree** — this run satisfies the real-model live-lab gate for the
+  `0.28.0` release line; it is the only one of the four planned live labs that ran. The tagged
+  release commit R1 (`405e468`) is five commits later and includes runtime/desktop changes this run
+  did not exercise (explicit-only opt-in arming `c4acfe0`, narrow-header CSS `91fb7f3`).
 - Date (UTC): 2026-12-17T10:12:27Z → 2026-12-17T10:45:03Z
 - Distro / OS: `hermes-lab`, WSL2 (Ubuntu 24.04.5 LTS, kernel `6.18.33.2-microsoft-standard-WSL2`)
-- Repo commit: `ee0167b` on `v28-master` (lab run tree; merged into the `0.28.0` release commit with
-  no runtime-code change beyond the version-string lockstep; report branch `wave/28.23-live-lab2`)
-- Plugin version: `27.0.0` at the lab run (manifest/verify output at `ee0167b`; the `0.28.0` release
-  lockstep changes only version strings) — installed from repo via `scripts/install.py`
+- Repo commit: `ee0167b` on `v28-master` (lab run tree; report branch `wave/28.23-live-lab2`).
+  Tagged release commit R1 is `405e468`; the delta `ee0167b..R1` contains the version-string
+  lockstep plus the opt-in arming change and narrow-header CSS, so the PASS tree is not
+  behaviour-identical to the tagged tree. SwarmBench row 16 re-measures the explicit-only policy at
+  the tag (`40/40` checks, zero gaps), but no real-model run covers the R1 delta.
+- Plugin version: `27.0.0` at the lab run (`ee0167b`; manifest/verify output below) — the `0.28.0`
+  lockstep commit changes only version strings, while R1 as a whole also changes runtime/desktop
+  behaviour as noted above; installed from repo via `scripts/install.py`
 - Hermes CLI: `Hermes Agent v1.0.1 (2026.9.24) · stable · local 1432f26bd6df`
 - Model route: host-configured route (current lab route: DeepSeek 4.1 Flash); no credentials,
   provider/model IDs, or capability values recorded here
@@ -191,8 +198,11 @@ copied into the repository.
 
 ## Release-gate decision
 
-- Real-model live lab for `v28.0.0`: **PASS** (on `ee0167b`, using the documented persistent-gateway
-  + attached-client harness)
+- Real-model live lab for `v28.0.0`: **PASS** on `ee0167b` (using the documented persistent-gateway
+  + attached-client harness). This is one of four planned live labs; the tagged commit R1
+  (`405e468`) adds the explicit-only opt-in (`c4acfe0`) and narrow-header CSS (`91fb7f3`) after the
+  PASS run, covered deterministically by SwarmBench row 16 and release CI run `50055656162`, not by
+  a real-model run.
 - Gate rationale: the same mini web game `/swarm` task completed end to end on a real model route:
   scope opened, seat bound to scope with zero `no_scope` errors, builder step transitioned
   `pending→done`, verifier returned an independent `PASS` verdict, coordinator was resumed after seat
