@@ -402,9 +402,12 @@ def _on_subagent_start(
 
         if existing_member is None and step:
             pending_child = str(step.get("child_session") or "").strip()
-            if pending_child.startswith("pending-"):
+            if pending_child.startswith(("pending-", "spawning:")):
                 try:
-                    ph_row = conn.execute("SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND child_session=? LIMIT 1", (scope_id, pending_child)).fetchone()
+                    ph_row = conn.execute(
+                        "SELECT * FROM roster WHERE scope_id=? AND state!='retired' AND child_session=? LIMIT 1",
+                        (scope_id, pending_child),
+                    ).fetchone()
                     if ph_row is not None:
                         existing_member = dict(ph_row)
                 except Exception:
@@ -440,6 +443,33 @@ def _on_subagent_start(
 
         is_resume_wake = bool(existing_member and str(existing_member.get("state") or "") not in ("spawning", "retired"))
         canon_sid = str(existing_member["child_session"]) if is_resume_wake else child_sid
+        # Seat binding hardening: the step may still carry a spawn placeholder (or be pending)
+        # even though the live child session has started. Bind the live session id and activate
+        # the lane here so progress/submit calls are never stuck behind a stale placeholder.
+        if step is not None:
+            try:
+                step_row_now = dict(step)
+                step_st_now = str(step_row_now.get("status") or "").strip().lower()
+                step_cs_now = str(step_row_now.get("child_session") or "").strip()
+                bind_sid = canon_sid if is_resume_wake else child_sid
+                if step_st_now == "pending" or not step_cs_now or step_cs_now.startswith(("spawning:", "pending-")):
+                    _rs._run_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET child_session=?, subagent_id=COALESCE(NULLIF(?, ''), subagent_id), "
+                            "status=CASE WHEN status='pending' THEN 'active' ELSE status END, "
+                            "started_ts=COALESCE(started_ts, ?) WHERE scope_id=? AND step_id=?",
+                            (bind_sid, sub_id_str, time.time(), scope_id, int(step_row_now["step_id"])),
+                        ),
+                    )
+                    refreshed = conn.execute(
+                        "SELECT * FROM steps WHERE scope_id=? AND step_id=?",
+                        (scope_id, int(step_row_now["step_id"])),
+                    ).fetchone()
+                    if refreshed is not None:
+                        step = dict(refreshed)
+            except Exception:
+                pass
         _rs._tip_alias_set(child_sid, canon_sid)
         _rs._turn_mut_clear(canon_sid, child_sid)
         _rs._nudged_turn_clear(canon_sid, child_sid)
@@ -522,9 +552,22 @@ def _on_subagent_start(
                 except Exception:
                     pass
         else:
-            ph_sid = str(existing_member["child_session"]) if (existing_member and str(existing_member.get("state") or "") == "spawning") else ""
+            ph_raw = str(existing_member["child_session"]) if existing_member else ""
+            ph_sid = ph_raw if (ph_raw and (str((existing_member or {}).get("state") or "") == "spawning" or ph_raw.startswith(("spawning:", "pending-")))) else ""
+            bind_fn = getattr(bus_m, "roster_bind_session", None)
             promote_fn = getattr(bus_m, "roster_promote_spawn", None)
-            if ph_sid and callable(promote_fn):
+            if (ph_sid or (existing_member and str(existing_member.get("child_session") or "") == child_sid)) and callable(bind_fn):
+                bind_fn(
+                    conn, scope_id, child_sid,
+                    placeholder_session=ph_sid,
+                    subagent_id=sub_id_str or str((step or {}).get("subagent_id") or "") or str((existing_member or {}).get("subagent_id") or ""),
+                    goal=goal, context=_rs._coerce_text(kwargs.get("context"), 2000),
+                    toolsets=kwargs.get("toolsets"), model=str(kwargs.get("model") or ""),
+                    provider=str(kwargs.get("provider") or ""), endpoint=str(kwargs.get("endpoint") or ""),
+                    root_parent_session_id=parent_sid, allowed_paths=allowed_paths or None,
+                    role_name=role_name, role_profile=role_profile,
+                )
+            elif ph_sid and callable(promote_fn):
                 promote_fn(
                     conn, scope_id, ph_sid, child_sid,
                     subagent_id=sub_id_str or str((step or {}).get("subagent_id") or ""),
@@ -556,6 +599,24 @@ def _on_subagent_start(
                         if opt_k in sig_params:
                             upsert_kw[opt_k] = opt_v
                     roster_fn(conn, scope_id, child_sid, **upsert_kw)
+
+        # Propagate the seat -> scope/session binding into the in-RAM maps used by tool
+        # handlers and wake routing. A live session id that differs from the canonical
+        # roster row is aliased, and any cached negative non-swarm entry is cleared.
+        bind_ram = getattr(_rs, "_bind_session_to_scope", None)
+        if callable(bind_ram):
+            try:
+                bind_ram(
+                    child_sid,
+                    root_swarm_id,
+                    scope_id,
+                    canonical=(canon_sid if canon_sid != child_sid else ""),
+                    role_profile=role_profile,
+                )
+                if canon_sid != child_sid:
+                    bind_ram(canon_sid, root_swarm_id, scope_id, role_profile=role_profile)
+            except Exception:
+                pass
 
         if allowed_paths and not _policies.is_coordinator_role(role_profile):
             conflicts = _claim_concrete_allowed_paths(conn, scope_id, canon_sid, allowed_paths, role_profile=role_profile)
@@ -860,6 +921,40 @@ def _on_subagent_stop(
             depart_fn = getattr(bus_m, "roster_depart", None)
             if callable(depart_fn):
                 depart_fn(conn, scope_id, canon_sid, status=status, summary=summary)
+
+        # Coordinator resumption: when a spawned seat finishes (cleanly or not), make sure the
+        # coordinator/owner gets a turn instead of the swarm being abandoned because the
+        # coordinator's own turn already ended while the seat was still running. Runs before
+        # on_step_completed may retry/rotate the lane and change roster state.
+        seat_row_now = _rs._roster_row(conn, scope_id, canon_sid) or row
+        seat_state_now = str((seat_row_now or {}).get("state") or "")
+        if (
+            scope_open
+            and not cancel_kind
+            and not is_ephemeral
+            and not is_retired
+            and seat_row_now
+            and seat_state_now != "retired"
+            and not is_coord_or_lead_hint
+            and canon_sid != str((scope or {}).get("owner_session") or "")
+        ):
+            resume_fn = getattr(ld, "resume_coordinator_after_seat", None) if ld is not None else None
+            if callable(resume_fn):
+                try:
+                    resume_fn(
+                        conn,
+                        root_swarm_id,
+                        scope_id,
+                        seat_session=canon_sid,
+                        seat_name=str((seat_row_now or {}).get("role_name") or ""),
+                        step_id=int(step["step_id"]) if step is not None else 0,
+                        status=status,
+                        summary=summary,
+                        reason="seat_stop",
+                        ctx=_rs.get_plugin_ctx(),
+                    )
+                except Exception as exc:
+                    logger.debug("coordinator resume after seat stop skipped: %s", exc)
 
         if not cancel_kind and scope_open and step is not None and not (is_coord_or_lead_hint and clean_depart and step_st == "active"):
             on_done = getattr(ld, "on_step_completed", None) if ld is not None else None

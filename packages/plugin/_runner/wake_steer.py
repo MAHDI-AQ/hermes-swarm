@@ -1548,6 +1548,140 @@ def _queue_pending_wake_durably(
     return True
 
 
+_SEAT_RESUME_LOCK = threading.Lock()
+_RECENT_SEAT_RESUMES: dict[tuple[Any, ...], float] = {}
+SEAT_RESUME_COALESCE_S = 3.0
+
+
+def resume_coordinator_after_seat(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    *,
+    seat_session: str = "",
+    seat_name: str = "",
+    step_id: int = 0,
+    status: str = "",
+    summary: str = "",
+    reason: str = "seat_progress",
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Wake/resume the scope's coordinator (or owner) after a spawned seat finishes or progresses.
+
+    A coordinator's turn may end while a seat is still running (oneshot/parked). When that seat
+    later reports progress or stops, nothing else in the runner owns the next coordination turn:
+    this helper targets the live coordinator member first, then the scope owner, and falls back
+    to a direct host injection when no persistent runner is available. Idempotent per
+    (scope, seat, step, status/summary) inside a short coalesce window so the stop hook and the
+    runner turn-boundary fallback do not double-wake.
+    """
+    sc = str(scope_id or "").strip()
+    if conn is None or not sc:
+        return {"ok": False, "woke": False, "error": "scope_id required"}
+    scope = _bus.scope_get(conn, sc) or {}
+    root_id = str(root_swarm_id or scope.get("root_swarm_id") or sc).strip()
+    root_scope = _bus.scope_get(conn, root_id) if root_id and root_id != sc else scope
+    if (
+        str(scope.get("state") or "") != "open"
+        or scope.get("closed_ts")
+        or (root_scope and (root_scope.get("state") == "closed" or root_scope.get("closed_ts")))
+    ):
+        return {"ok": False, "woke": False, "skipped": "scope_closed", "scope_id": sc}
+    seat_sid = str(seat_session or "").strip()
+    seat_lbl = str(seat_name or "").strip()
+    status_txt = str(status or "").strip() or ("finished" if reason == "seat_stop" else "update")
+    summary_txt = _clip(str(summary or "").strip(), 500)
+    sig = (sc, seat_sid, int(step_id or 0), status_txt, summary_txt[:160], reason)
+    now_m = time.monotonic()
+    with _SEAT_RESUME_LOCK:
+        stale = [k for k, ts in _RECENT_SEAT_RESUMES.items() if now_m - ts > SEAT_RESUME_COALESCE_S * 4]
+        for k_old in stale:
+            _RECENT_SEAT_RESUMES.pop(k_old, None)
+        prev = _RECENT_SEAT_RESUMES.get(sig)
+        if prev is not None and (now_m - prev) < SEAT_RESUME_COALESCE_S:
+            return {"ok": True, "woke": False, "coalesced": True, "reason": "coalesced_seat_resume", "scope_id": sc}
+        _RECENT_SEAT_RESUMES[sig] = now_m
+
+    coord = None
+    try:
+        coord = conn.execute(
+            "SELECT * FROM roster WHERE scope_id=? AND lower(COALESCE(role_profile,'')) IN ('coordinator','lead') "
+            "AND state!='retired' AND child_session!=? "
+            "ORDER BY (state IN ('waiting','idle','sleeping','error','dormant','active')) DESC, started_ts DESC LIMIT 1",
+            (sc, seat_sid),
+        ).fetchone()
+        coord = dict(coord) if coord is not None else None
+    except Exception:
+        coord = None
+    coord_cs = str((coord or {}).get("child_session") or "").strip()
+    if coord_cs.startswith(("spawning:", "pending-")):
+        coord_cs = ""
+    if not seat_lbl:
+        try:
+            srow = conn.execute(
+                "SELECT role_name FROM roster WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?)) LIMIT 1",
+                (sc, seat_sid, seat_sid),
+            ).fetchone()
+            seat_lbl = str(srow["role_name"] or "") if srow is not None else ""
+        except Exception:
+            seat_lbl = ""
+    seat_lbl = seat_lbl or (seat_sid[-8:] if seat_sid else "seat")
+    lead_lbl = str((coord or {}).get("role_name") or "coordinator")
+    owner_sid = str(scope.get("owner_session") or (root_scope or {}).get("owner_session") or "").strip()
+    body_core = (
+        f"Teammate @{seat_lbl} {'finished' if reason == 'seat_stop' else 'made progress'} ({status_txt})"
+        + (f" on step #{int(step_id)}" if int(step_id or 0) > 0 else "")
+        + (f": {summary_txt}" if summary_txt else ".")
+        + " Review the result, verify or dispatch the next step, and keep the swarm moving "
+        "(or submit/close if the work is complete)."
+    )
+
+    if coord_cs and coord_cs != seat_sid:
+        msg = f"@{lead_lbl} {body_core}"
+        res = wake_teammate(
+            root_id,
+            str((coord or {}).get("scope_id") or sc),
+            coord_cs,
+            msg,
+            ctx=ctx,
+            conn=conn,
+            by_session=seat_sid,
+            reason=reason,
+            step_id=0,
+            bypass_breaker=True,
+            reassign_step=False,
+        )
+        if isinstance(res, dict) and res.get("mode") == "cas_only" and ctx is not None and hasattr(ctx, "inject_message"):
+            notice = f"[System note: swarm scope={sc} kind=coordinator_resume]\n{msg}"
+            try:
+                injected = ctx.inject_message(notice, session_key=coord_cs)
+                if injected is None or bool(injected):
+                    res.update({"woke": True, "mode": "inject_message_fallback", "target": coord_cs})
+            except Exception:
+                pass
+        signal_board_event()
+        return {**res, "coordinator": True, "target": coord_cs, "seat": seat_sid, "scope_id": sc}
+
+    if owner_sid and owner_sid != seat_sid:
+        is_root = not scope.get("parent_scope_id")
+        label = "primary" if is_root else "coordinator"
+        msg = f"@{label} {body_core}"
+        res = notify_owner_or_wake(
+            conn,
+            root_id,
+            sc,
+            owner_sid,
+            msg,
+            ctx=ctx,
+            audience=("primary" if is_root else "coordinator"),
+            step_id=int(step_id or 0),
+            by_session=seat_sid,
+        )
+        return {**res, "coordinator": True, "target": owner_sid, "seat": seat_sid, "scope_id": sc}
+
+    return {"ok": True, "woke": False, "skipped": "no_target", "scope_id": sc}
+
+
 def notify_owner_or_wake(
     conn: Any,
     root_swarm_id: str,

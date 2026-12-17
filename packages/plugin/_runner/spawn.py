@@ -70,7 +70,7 @@ from .work_packet import (
 from .worktrees_git import _remove_single_worktree, provision_worker_worktree, worktree_base_sha
 from .worktrees_handback import bind_judge_workspace
 from .cancel_steer import _ensure_watchdog_started
-from .child_turn import _lane_conversation_id, _submit_persistent_child_turn
+from .child_turn import _lane_conversation_id, _submit_persistent_child_turn, bind_seat_child_session
 from . import proc_tree as _proc_tree
 
 
@@ -691,6 +691,75 @@ def wait_for_prewarm(scope_id: str, timeout: float = 30.0) -> bool:
         return True
     thread.join(timeout=max(0.01, float(timeout)))
     return not thread.is_alive()
+
+
+def _stored_child_session_for_subagent(subagent_id: str, hints: tuple[str, ...] | list[str] = ()) -> str:
+    """Best-effort lookup of the host's real child session id for a launched subagent."""
+    sub_id = str(subagent_id or "").strip()
+    if not sub_id:
+        return ""
+    try:
+        from agent.subagents.sessions import stored_child_session
+        from persistence_assembly import open_persistence, profile_scope
+
+        clean_hints = [str(h) for h in (hints or ()) if str(h or "").strip()]
+        store = open_persistence(profile_scope())
+        try:
+            resolved = stored_child_session(store, sub_id, clean_hints)
+            return str(resolved or "").strip()
+        finally:
+            close_fn = getattr(store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    except Exception:
+        return ""
+
+
+def _bind_launched_child(
+    conn: Any,
+    *,
+    scope_id: str,
+    root_swarm_id: str,
+    placeholder_session: str,
+    child_session_id: str,
+    subagent_id: str,
+    role_profile: str,
+    parent_session: str = "",
+) -> str:
+    """Bind a just-launched seat's real child session id to the placeholder roster row."""
+    sid = str(child_session_id or "").strip()
+    if not sid and subagent_id:
+        sid = _stored_child_session_for_subagent(
+            subagent_id, (parent_session, root_swarm_id, placeholder_session)
+        )
+    if not sid or not placeholder_session:
+        return sid
+    try:
+        bind_seat_child_session(
+            conn,
+            scope_id,
+            placeholder_session,
+            sid,
+            root_swarm_id=root_swarm_id,
+            role_profile=role_profile,
+            subagent_id=subagent_id,
+        )
+        if conn is not None:
+            try:
+                conn.execute(
+                    "UPDATE steps SET child_session=? WHERE scope_id=? AND child_session=?",
+                    (sid, scope_id, placeholder_session),
+                )
+                conn.commit()
+            except Exception:
+                pass
+        return sid
+    except Exception as exc:
+        logger.debug("launched child session bind skipped (%s / %s): %s", scope_id, placeholder_session, exc)
+        return ""
 
 
 def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: Any) -> dict:
@@ -1683,6 +1752,18 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         allowed_paths=allowed_paths,
                     )
                     promoted_child_sid = child_sid
+                    try:
+                        bind_seat_child_session(
+                            conn,
+                            scope_id,
+                            child_sid,
+                            child_sid,
+                            root_swarm_id=root_swarm_id,
+                            role_profile=profile.name,
+                            subagent_id=subagent_id,
+                        )
+                    except Exception as exc:
+                        logger.debug("persistent seat RAM bind skipped (%s / %s): %s", scope_id, child_sid, exc)
                     if lane_key or work_packet:
                         try:
                             _db_write(
@@ -1818,9 +1899,20 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
             handle_dict = handle.to_dict() if hasattr(handle, "to_dict") else dict(handle)
             subagent_id = str(handle_dict.get("subagent_id") or "")
+            launched_sid = _bind_launched_child(
+                conn,
+                scope_id=scope_id,
+                root_swarm_id=root_swarm_id,
+                placeholder_session=placeholder_session,
+                child_session_id=str(handle_dict.get("session_id") or handle_dict.get("child_session_id") or ""),
+                subagent_id=subagent_id,
+                role_profile=profile.name,
+                parent_session=str(getattr(live_parent, "session_id", "") or caller_session or ""),
+            )
+            effective_cs = launched_sid or placeholder_session
             if child_env:
                 with contextlib.suppress(Exception):
-                    session_candidate = str(handle_dict.get("session_id") or handle_dict.get("child_session_id") or placeholder_session or "")
+                    session_candidate = str(launched_sid or handle_dict.get("session_id") or handle_dict.get("child_session_id") or placeholder_session or "")
                     if session_candidate:
                         _proc_tree.register_lane_env(scope_id, session_candidate, env=dict(child_env))
             if placeholder_session and subagent_id:
@@ -1829,25 +1921,38 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         conn,
                         lambda: conn.execute(
                             "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
-                            "WHERE scope_id = ? AND child_session = ?",
-                            (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                            "WHERE scope_id = ? AND child_session IN (?, ?)",
+                            (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session, effective_cs),
                         ),
                     )
-            _db_write(
-                conn,
-                lambda: conn.execute(
-                    "UPDATE steps SET subagent_id = ?, lane_key = ?, "
-                    "child_session = COALESCE(NULLIF(child_session, ''), ?) "
-                    "WHERE scope_id = ? AND step_id = ?",
-                    (subagent_id, lane_key, placeholder_session or "", scope_id, int(step_id)),
-                ),
-            )
+            if launched_sid:
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET subagent_id = ?, lane_key = ?, "
+                        "status = CASE WHEN status = 'pending' THEN 'active' ELSE status END, "
+                        "started_ts = COALESCE(started_ts, ?), "
+                        "child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                        "WHERE scope_id = ? AND step_id = ?",
+                        (subagent_id, lane_key, time.time(), effective_cs or "", scope_id, int(step_id)),
+                    ),
+                )
+            else:
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET subagent_id = ?, lane_key = ?, "
+                        "child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                        "WHERE scope_id = ? AND step_id = ?",
+                        (subagent_id, lane_key, effective_cs or "", scope_id, int(step_id)),
+                    ),
+                )
             _update_step_packet(conn, scope_id, step_id, {"_handle": handle_dict, "lane_key": lane_key})
             _publish_lifecycle_event(
                 "lifecycle.spawn",
                 root_swarm_id,
                 scope_id,
-                placeholder_session or subagent_id,
+                effective_cs or subagent_id,
                 {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
             )
             signal_board_event()
@@ -1857,7 +1962,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "mode": "subagent_lifecycle",
                 "scope_id": scope_id,
                 "step_id": step_id,
-                "child_session": placeholder_session or None,
+                "child_session": effective_cs or None,
                 "subagent_id": subagent_id,
                 "role_profile": profile.name,
                 "lane_key": lane_key,
@@ -1886,36 +1991,62 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 launch_errors.append(f"delegate_task: {parsed.get('error') or 'failed'}")
             else:
                 subagent_id = str(parsed.get("subagent_id") or "")
+                raw_child_sid = str(parsed.get("child_session_id") or parsed.get("session_id") or "")
                 if not subagent_id and isinstance(parsed.get("tasks"), list) and parsed["tasks"]:
                     subagent_id = str(parsed["tasks"][0].get("subagent_id") or "")
-                if child_env and placeholder_session:
+                    raw_child_sid = raw_child_sid or str(parsed["tasks"][0].get("session_id") or parsed["tasks"][0].get("child_session_id") or "")
+                launched_sid = _bind_launched_child(
+                    conn,
+                    scope_id=scope_id,
+                    root_swarm_id=root_swarm_id,
+                    placeholder_session=placeholder_session,
+                    child_session_id=raw_child_sid,
+                    subagent_id=subagent_id,
+                    role_profile=profile.name,
+                    parent_session=str(getattr(live_parent, "session_id", "") or caller_session or ""),
+                )
+                effective_cs = launched_sid or placeholder_session
+                if child_env and effective_cs:
                     with contextlib.suppress(Exception):
-                        _proc_tree.register_lane_env(scope_id, placeholder_session, env=dict(child_env))
+                        _proc_tree.register_lane_env(scope_id, effective_cs, env=dict(child_env))
                 if placeholder_session and subagent_id:
                     with contextlib.suppress(Exception):
                         _db_write(
                             conn,
                             lambda: conn.execute(
                                 "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
-                                "WHERE scope_id = ? AND child_session = ?",
-                                (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                                "WHERE scope_id = ? AND child_session IN (?, ?)",
+                                (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session, effective_cs),
                             ),
                         )
-                if subagent_id or placeholder_session:
-                    _db_write(
-                        conn,
-                        lambda: conn.execute(
-                            "UPDATE steps SET subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
-                            "lane_key = ?, child_session = COALESCE(NULLIF(child_session, ''), ?) "
-                            "WHERE scope_id = ? AND step_id = ?",
-                            (subagent_id, lane_key, placeholder_session or "", scope_id, int(step_id)),
-                        ),
-                    )
+                if subagent_id or effective_cs:
+                    if launched_sid:
+                        _db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE steps SET subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
+                                "lane_key = ?, status = CASE WHEN status = 'pending' THEN 'active' ELSE status END, "
+                                "started_ts = COALESCE(started_ts, ?), "
+                                "child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                                "WHERE scope_id = ? AND step_id = ?",
+                                (subagent_id, lane_key, time.time(), effective_cs or "", scope_id, int(step_id)),
+                            ),
+                        )
+                    else:
+                        _db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE steps SET subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
+                                "lane_key = ?, child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                                "WHERE scope_id = ? AND step_id = ?",
+                                (subagent_id, lane_key, effective_cs or "", scope_id, int(step_id)),
+                            ),
+                        )
                 _publish_lifecycle_event(
                     "lifecycle.spawn",
                     root_swarm_id,
                     scope_id,
-                    placeholder_session or subagent_id,
+                    effective_cs or subagent_id,
                     {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
                 )
                 signal_board_event()
@@ -1925,7 +2056,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     "mode": "delegate_task",
                     "scope_id": scope_id,
                     "step_id": step_id,
-                    "child_session": placeholder_session or None,
+                    "child_session": effective_cs or None,
                     "subagent_id": subagent_id or None,
                     "role_profile": profile.name,
                     "lane_key": lane_key,
