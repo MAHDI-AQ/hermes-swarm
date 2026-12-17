@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -94,6 +97,12 @@ def _split_verb(raw: str) -> tuple[str, bool]:
 #: :func:`_split_verb`, and only when the argument shape names a target — a goal that
 #: merely starts with the word ("/swarm fork the API into two services") stays a goal.
 _UX_VERBS = ("reply", "approve", "reject", "fork", "retire", "nudge", "pin", "pod")
+
+#: Deferred Wave 28 surface verbs (see `_surface_dispatch`). Kept above the repair vocab.
+_SURFACE_VERBS = (
+    "save-workflow", "learn-voice", "split", "watch-pr", "onboard",
+    "import-memory", "hygiene", "evolution", "eval", "crystallize",
+)
 
 _POD_ACTIONS = frozenset({"pause", "resume", "hold", "unhold", "steer", "list"})
 
@@ -1983,6 +1992,7 @@ def _split_rev_args(rest: str) -> tuple[list[str], dict[str, Any]]:
     positional: list[str] = []
     flags: dict[str, Any] = {
         "keep": [], "all": False, "force": False, "json": False, "dry_run": False, "workstream": "",
+        "external": False,
     }
     words = (rest or "").split()
     idx = 0
@@ -1997,6 +2007,8 @@ def _split_rev_args(rest: str) -> tuple[list[str], dict[str, Any]]:
             flags["json"] = True
         elif low in ("--dry-run", "--dry"):
             flags["dry_run"] = True
+        elif low == "--external":
+            flags["external"] = True
         elif low in ("--workstream", "-w"):
             idx += 1
             if idx < len(words):
@@ -2020,30 +2032,83 @@ def _split_rev_args(rest: str) -> tuple[list[str], dict[str, Any]]:
     return positional, flags
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True when *fn* declares *name* (or accepts ``**kwargs``); never raises."""
+    try:
+        params = inspect.signature(fn).parameters
+    except Exception:
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _undo_text(ctx: Any, session: str, rest: str) -> str:
-    """`/swarm undo [--all] [--keep <paths>] [--force] [--dry-run]`."""
+    """`/swarm undo [--all] [--keep <paths>] [--force] [--dry-run] [--external]`."""
     mod = _scope_lifecycle_mod()
-    if mod is None or not hasattr(mod, "undo_scopes"):
+    if mod is None or not (hasattr(mod, "undo_scopes") or hasattr(mod, "undo_scope_git")):
         return "hermes-swarm: undo is unavailable in this build (scope_lifecycle not loaded)."
     positional, flags = _split_rev_args(rest)
     scope_ref = positional[0] if positional else ""
     conn, must_close, scope_id, err = _reversibility_conn(session, scope_ref)
     if conn is None:
         return f"hermes-swarm: cannot undo — {err}."
+    external = bool(flags.get("external"))
+    undo_kwargs: dict[str, Any] = {
+        "keep_paths": list(flags.get("keep") or []),
+        "force": bool(flags.get("force")),
+        "dry_run": bool(flags.get("dry_run")),
+    }
     try:
-        res = mod.undo_scopes(
-            conn,
-            scope_id=scope_id,
-            all_scopes=bool(flags.get("all")),
-            keep_paths=list(flags.get("keep") or []),
-            force=bool(flags.get("force")),
-            dry_run=bool(flags.get("dry_run")),
-        )
+        undo_fn = getattr(mod, "undo_scopes", None)
+        git_fn = getattr(mod, "undo_scope_git", None)
+        if external:
+            # Prefer the explicit 28.20 external contract; fall back to a backend whose
+            # undo_scopes inspects the caller frame (`rest`/`flags` stay in locals here).
+            if callable(undo_fn) and _accepts_kwarg(undo_fn, "external"):
+                res = undo_fn(
+                    conn,
+                    scope_id=scope_id,
+                    all_scopes=bool(flags.get("all")),
+                    external=True,
+                    **undo_kwargs,
+                )
+            elif callable(getattr(mod, "undo_external", None)):
+                res = mod.undo_external(conn, scope_id, dry_run=bool(flags.get("dry_run")))
+            elif callable(git_fn) and _accepts_kwarg(git_fn, "external"):
+                res = git_fn(conn, scope_id, external=True, **undo_kwargs)
+            elif callable(undo_fn) and callable(getattr(mod, "_caller_requested_external", None)):
+                res = undo_fn(
+                    conn,
+                    scope_id=scope_id,
+                    all_scopes=bool(flags.get("all")),
+                    **undo_kwargs,
+                )
+            else:
+                return (
+                    "hermes-swarm: external undo is unavailable in this build "
+                    "(no external compensation API loaded)."
+                )
+        elif callable(undo_fn):
+            res = undo_fn(
+                conn,
+                scope_id=scope_id,
+                all_scopes=bool(flags.get("all")),
+                **undo_kwargs,
+            )
+        elif callable(git_fn):
+            res = git_fn(conn, scope_id, **undo_kwargs)
+        else:
+            return "hermes-swarm: undo is unavailable in this build (scope_lifecycle not loaded)."
     except Exception as exc:
         return f"hermes-swarm: undo failed ({exc})."
     finally:
         _rs._close_conn(conn, force_close=must_close)
+    if not isinstance(res, Mapping):
+        return "hermes-swarm: undo failed (unexpected response)."
     rows = [r for r in (res.get("scopes") or []) if isinstance(r, Mapping)]
+    if not rows and (res.get("scope_id") or res.get("external")):
+        rows = [res]
     if not res.get("ok") and not rows:
         return f"hermes-swarm: could not undo ({res.get('error') or 'unknown error'})."
     lines = [f"Undo · {scope_id}"]
@@ -2059,10 +2124,15 @@ def _undo_text(ctx: Any, session: str, rest: str) -> str:
             lines.append(f"  · {_rs._short_id(sid) or sid}: nothing to revert ({row.get('note') or 'no-op'})")
             continue
         bits = [f"method {row.get('method')}"]
+        if row.get("external") or res.get("external"):
+            bits.append("external compensating undo")
         if row.get("dry_run"):
             bits.append("dry run — nothing changed")
         else:
-            bits.append(f"{int(row.get('reverted_count') or 0)} path(s) reverted")
+            if row.get("compensated_count") is not None:
+                bits.append(f"{int(row.get('compensated_count') or 0)} external mutation(s) compensated")
+            else:
+                bits.append(f"{int(row.get('reverted_count') or 0)} path(s) reverted")
         if row.get("kept_paths"):
             bits.append(f"kept {len(row.get('kept_paths') or [])}")
         lines.append(f"  ✓ {_rs._short_id(sid) or sid}: " + " · ".join(bits))
@@ -2962,6 +3032,9 @@ HELP_INTENTS: tuple[dict[str, Any], ...] = (
             ("/swarm status", "where things stand and what needs you (--verbose = full board)"),
             ("/swarm harvest", "land verified lanes now"),
             ("/swarm undo", "revert only this swarm's landed commits"),
+            ("/swarm split <goal>", "partition coupled files into workstreams (bullet lines supported)"),
+            ("/swarm watch-pr <num>", "PR autopilot: checks, conflicts, review comments (no unapproved merge)"),
+            ("/swarm save-workflow <name>", "export the current run to .swarm/workflows/<name>.yaml"),
         ),
         "recipes": (
             ("Add a feature with tests", "/swarm add a settings page with tests"),
@@ -2978,6 +3051,7 @@ HELP_INTENTS: tuple[dict[str, Any], ...] = (
             ("/swarm stop", "end the swarm here and show what changed"),
             ("/swarm retire <@lane> [reason]", "retire a lane that is stuck or finished"),
             ("/swarm nudge <@lane> [message]", "nudge a lane back to its task"),
+            ("/swarm hygiene", "A-F hygiene grade; --fix backs up timestamped then fixes reversibly"),
         ),
         "recipes": (
             ("Fix a red pipeline", "/swarm fix the failing CI job and verify with pytest"),
@@ -3018,6 +3092,9 @@ HELP_INTENTS: tuple[dict[str, Any], ...] = (
         "commands": (
             ("/swarm why", "explain why the swarm chose this mode, cast and next step"),
             ("/swarm suggest", "five commands tailored to this chat and folder"),
+            ("/swarm learn-voice <paths>", "distill writing samples into .swarm/rubrics/voice.md"),
+            ("/swarm crystallize <name>", "export an agentskills.io-ready L3 skill directory"),
+            ("/swarm eval --compare-skill <skill> --evidence-cmd <cmd>", "paired A/B ablation receipt"),
             ("/swarm help <topic>", "focused help: launch · steering · room · spaces · init · suggest · dry-run · why"),
         ),
         "recipes": (
@@ -3033,6 +3110,9 @@ HELP_INTENTS: tuple[dict[str, Any], ...] = (
             ("/swarm space list / save <name> / attach <name> / detach", "Topic Spaces, named spaces and chat binding"),
             ("/swarm pack export / import <file.swarm.yaml>", "portable project blueprint"),
             ("/swarm say @<agent or all> <msg>", "Room mode only: speak directly to a specialist or the whole room"),
+            ("/swarm onboard", "compiled wiki catch-up brief for this project"),
+            ("/swarm import-memory <source>", "route memory lines into wiki pages, taste and facts"),
+            ("/swarm evolution", "steward RSI canary ledger (--promote/--revert <id>)"),
             ("/swarm help", "this command and capability Master Table"),
         ),
         "recipes": (
@@ -3136,10 +3216,11 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
         "summary": "Reversibility controls for what a swarm landed.",
         "lines": (
             "`/swarm undo` reverts only this swarm's landed commits (`--keep` keeps paths, `--all` widens).",
+            "`/swarm undo --external` compensates approved external Outbox mutations when available.",
             "`/swarm harvest` lands verified lanes now; `--workstream <slug>` lands one workstream.",
             "`/swarm export` writes a proof capsule; `/swarm import <file>` rebuilds a swarm from a snapshot.",
         ),
-        "examples": ("/swarm undo", "/swarm export proof.swarm.yaml"),
+        "examples": ("/swarm undo", "/swarm undo --external --dry-run"),
     },
     "harvest": {
         "title": "Harvesting verified lanes",
@@ -3208,11 +3289,32 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
         ),
         "examples": ("Ctrl+K", "?"),
     },
+    "workflows": {
+        "title": "Workflows, splits and PRs",
+        "summary": "Save runs as editable YAML, split coupled files and watch a pull request.",
+        "lines": (
+            "`/swarm save-workflow <name>` exports the current run to `.swarm/workflows/<name>.yaml`.",
+            "`/swarm split <goal|bullet lines>` partitions coupled files (`--paths a,b`, `--max N`).",
+            "`/swarm watch-pr <num>` plans fixes for checks, conflicts and review comments; no unapproved merge.",
+        ),
+        "examples": ("/swarm save-workflow tdd-flow", "/swarm split - add api tests; - fix parser"),
+    },
+    "hygiene": {
+        "title": "Hygiene, memory and eval",
+        "summary": "Doctor, wiki catch-up, memory import, voice, RSI ledger, crystallize and paired eval.",
+        "lines": (
+            "`/swarm hygiene [--fix]` grades A-F and makes a reversible timestamped backup before fixing.",
+            "`/swarm onboard` prints the compiled wiki brief; `/swarm import-memory <source>` routes memory lines.",
+            "`/swarm learn-voice <paths>` distills `.swarm/rubrics/voice.md`; `/swarm evolution` shows the canary ledger.",
+            "`/swarm crystallize <name>` exports an L3 skill; `/swarm eval --compare-skill <skill> --evidence-cmd <cmd>` runs a paired ablation.",
+        ),
+        "examples": ("/swarm hygiene", "/swarm onboard", "/swarm eval --compare-modes solo,parallel --evidence-cmd pytest -q"),
+    },
 }
 
 _HELP_TOPIC_ORDER = (
     "launch", "status", "steering", "room", "suggest", "dry-run", "why", "init", "spaces",
-    "undo", "harvest", "history", "fork", "pause", "pod", "pack", "cockpit",
+    "undo", "harvest", "history", "fork", "pause", "pod", "pack", "cockpit", "workflows", "hygiene",
 )
 
 
@@ -3256,16 +3358,30 @@ def _closest_word(word: str, vocab: tuple[str, ...] | list[str]) -> str:
 
 _QOL_HEADS = ("help", "suggest", "dry-run", "dryrun", "why", "say")
 _REPAIR_VOCAB: tuple[str, ...] = tuple(
-    dict.fromkeys((*_CANONICAL_VERBS, *_UX_VERBS, "suggest", "dry-run", "why", "say", "init", "space", "pack", "land", "chore"))
+    dict.fromkeys(
+        (
+            *_CANONICAL_VERBS, *_UX_VERBS, "suggest", "dry-run", "why", "say", "init", "space",
+            "pack", "land", "chore", *_SURFACE_VERBS,
+        )
+    )
 )
 _KNOWN_HEADS: frozenset[str] = frozenset(
-    {*_VERB_ALIASES.keys(), *_UX_VERBS, *_QOL_HEADS, "init", "space", "pack", "routes", "delegation", "land", "chore"}
+    {
+        *_VERB_ALIASES.keys(), *_UX_VERBS, *_QOL_HEADS, "init", "space", "pack", "routes",
+        "delegation", "land", "chore", *_SURFACE_VERBS,
+    }
 )
 _REPAIR_FOLLOWERS: frozenset[str] = frozenset(
     {
         "--verbose", "-v", "--all", "--inspect", "--keep", "--link", "--room", "--pyramid",
         "--non-interactive", "--yes", "-y", "list", "ls", "save", "attach", "detach", "export",
-        "import", "pause", "resume", "steer", "hold", "unhold",
+        "import", "pause", "resume", "steer", "hold", "unhold", "--fix", "--apply", "--json",
+        "--external", "--trust", "--ttl-days", "--from", "--out", "--dry-run", "--force",
+        "--force-promote", "--evidence-cmd", "--compare-skill", "--compare-modes", "--runs",
+        "--paths", "--max", "--target-size", "--promote", "--revert", "--repo", "--approved",
+        "--auto-merge", "--merge-method", "--body-file", "--description", "--example",
+        "--anti-pattern", "--steps", "--baseline-mode", "--receipts-dir", "--skill-path",
+        "--base-sha", "--model", "--limit", "--status", "--steward", "--max-chars",
     }
 )
 #: Everyday goal verbs that must never be "repaired" into a command verb.
@@ -4123,6 +4239,986 @@ def _wrap_text(ctx: Any, session: str, rest: str = "") -> str:
         _rs._close_conn(conn, force_close=must_close)
 
 
+# ── Wave 28 surface wiring: deferred CLI verbs (28.10–28.17, 28.20) ──────────
+
+_SURFACE_BARE_VERBS = frozenset({"onboard", "hygiene", "evolution"})
+
+
+def _pkg_submodule(pkg: str, name: str) -> Any:
+    """Import ``_pkg.<name>`` in package or flat/bare mode; ``None`` on failure."""
+    root_pkg = (__package__ or "").strip()
+    if root_pkg:
+        try:
+            return importlib.import_module(f"{root_pkg}.{pkg}.{name}")
+        except Exception:
+            pass
+    try:
+        root = str(Path(__file__).resolve().parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module(f"{pkg}.{name}")
+    except Exception:
+        return None
+
+
+def _surface_tokens(text: str) -> list[str]:
+    """Quote-aware whitespace tokenizer for CLI flags (keeps quoted paths/descriptions whole)."""
+    out: list[str] = []
+    for match in re.finditer(r'"[^"]*"|\'[^\']*\'|\S+', text or ""):
+        raw = match.group(0)
+        if len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
+            raw = raw[1:-1]
+        out.append(raw)
+    return out
+
+
+def _surface_args(
+    text: str, *, value_flags: tuple[str, ...] = (), bool_flags: tuple[str, ...] = ()
+) -> tuple[list[str], dict[str, Any]]:
+    """``(positional_tokens, flags)`` for simple ``--flag value`` / ``--flag`` CLI args."""
+    values = {f.lower() for f in value_flags}
+    bools = {f.lower() for f in bool_flags}
+    tokens = _surface_tokens(text)
+    positional: list[str] = []
+    flags: dict[str, Any] = {}
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        low = token.lower()
+        key = low.lstrip("-").replace("-", "_")
+        if low in bools:
+            flags[key] = True
+        elif low in values:
+            if idx + 1 < len(tokens):
+                flags[key] = tokens[idx + 1]
+                idx += 1
+            else:
+                flags[key] = ""
+        elif low.startswith("--") and "=" in low:
+            head, val = token.split("=", 1)
+            head_low = head.lower()
+            if head_low in bools or head_low in values:
+                flags[head_low.lstrip("-").replace("-", "_")] = (
+                    val if head_low in values else val.strip().lower() not in ("0", "false", "no", "off")
+                )
+            else:
+                positional.append(token)
+        else:
+            positional.append(token)
+        idx += 1
+    return positional, flags
+
+
+def _surface_int(value: Any, default: int, *, low: int = 0, high: int = 10_000) -> int:
+    try:
+        num = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, num))
+
+
+def _surface_path(cwd: Path, raw: Any) -> Path:
+    path = Path(str(raw or "").strip()).expanduser()
+    if not path.is_absolute():
+        path = cwd / path
+    return path
+
+
+def _workflow_dep_names(raw_dep: Any, id_to_name: Mapping[int, str], earlier: set[str]) -> list[str]:
+    """Map recorded step dependency ids (list/dict predicates) to earlier workflow step names."""
+    if isinstance(raw_dep, str):
+        try:
+            raw_dep = json.loads(raw_dep)
+        except Exception:
+            return []
+    out: list[str] = []
+    if isinstance(raw_dep, (list, tuple, set)):
+        for item in raw_dep:
+            if isinstance(item, (list, tuple, set, dict)):
+                for name in _workflow_dep_names(item, id_to_name, earlier):
+                    if name not in out:
+                        out.append(name)
+                continue
+            try:
+                name = id_to_name.get(int(item), "")
+            except (TypeError, ValueError):
+                name = ""
+            if name and name in earlier and name not in out:
+                out.append(name)
+        return out
+    if isinstance(raw_dep, Mapping):
+        for key in ("all", "any", "on_fail"):
+            if key in raw_dep:
+                for name in _workflow_dep_names(raw_dep.get(key), id_to_name, earlier):
+                    if name not in out:
+                        out.append(name)
+        quorum = raw_dep.get("quorum")
+        if isinstance(quorum, Mapping) and "of" in quorum:
+            for name in _workflow_dep_names(quorum.get("of"), id_to_name, earlier):
+                if name not in out:
+                    out.append(name)
+    return out
+
+
+def _save_workflow_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm save-workflow <name> [--force]` — export the current ad-hoc run to YAML."""
+    positional, flags = _surface_args(rest, bool_flags=("--force",))
+    name = str(positional[0] if positional else "").strip()
+    if not name:
+        return "Usage: /swarm save-workflow <name> [--force]"
+    slug = name.lower().strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", slug):
+        return (
+            "hermes-swarm: workflow name must be lowercase letters, digits, - or _ "
+            "(max 48 chars)."
+        )
+    wf = _pkg_submodule("_protocols", "workflow_engine")
+    if wf is None or not callable(getattr(wf, "compose_workflow", None)):
+        return "hermes-swarm: workflow engine is unavailable in this build."
+    cwd = _command_cwd(ctx)
+    project_root = str(cwd)
+    if not session:
+        return "hermes-swarm: save-workflow needs a chat session to find the run to export."
+    conn, must_close, scope_id, err = _reversibility_conn(session, "")
+    if conn is None:
+        return f"hermes-swarm: cannot save workflow — {err}."
+    try:
+        bus_m = _rs._bus_mod()
+        if bus_m is None:
+            return "hermes-swarm: swarm bus is unavailable in this build."
+        scope = dict(bus_m.scope_get(conn, scope_id) or {})
+        steps = list(bus_m.step_list(conn, scope_id) or [])
+    except Exception as exc:
+        return f"hermes-swarm: could not read the run ({_rs._flat(str(exc), 120)})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+    if not steps:
+        return "hermes-swarm: this run has no recorded steps to export yet."
+    id_to_name: dict[int, str] = {}
+    used: set[str] = set()
+    raw_steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps, start=1):
+        row = dict(step or {})
+        try:
+            step_id = int(row.get("step_id") or row.get("id") or idx)
+        except (TypeError, ValueError):
+            step_id = idx
+        base_name = str(row.get("name") or row.get("lane_key") or f"step-{idx}").strip() or f"step-{idx}"
+        step_name = base_name[:128]
+        suffix = 2
+        while step_name in used:
+            step_name = f"{base_name[:120]}-{suffix}"
+            suffix += 1
+        used.add(step_name)
+        id_to_name[step_id] = step_name
+        wp_raw = row.get("work_packet_json")
+        wp: dict[str, Any] = {}
+        if isinstance(wp_raw, Mapping):
+            wp = dict(wp_raw)
+        elif isinstance(wp_raw, str) and wp_raw.strip():
+            try:
+                parsed = json.loads(wp_raw)
+                wp = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                wp = {}
+        objective = str(
+            wp.get("objective") or wp.get("brief") or wp.get("goal") or row.get("objective") or ""
+        ).strip()
+        entry: dict[str, Any] = {
+            "name": step_name,
+            "role": str(row.get("role_profile") or row.get("role") or "coder").strip() or "coder",
+        }
+        if objective:
+            entry["objective"] = objective[:4000]
+        deps = _workflow_dep_names(row.get("depends_on_json"), id_to_name, used - {step_name})
+        if deps:
+            entry["depends_on"] = deps
+        if row.get("evidence_cmd"):
+            entry["evidence_cmd"] = str(row.get("evidence_cmd")).strip()[:2000]
+        if row.get("requires_verdict"):
+            entry["requires_verdict"] = True
+        if row.get("race_group"):
+            entry["race_group"] = str(row.get("race_group")).strip()[:128]
+        paths = wp.get("allowed_paths") if wp.get("allowed_paths") is not None else wp.get("paths")
+        if isinstance(paths, str):
+            paths = [paths]
+        if isinstance(paths, (list, tuple)):
+            clean_paths = [str(p).strip() for p in paths if str(p or "").strip()]
+            if clean_paths:
+                entry["paths"] = clean_paths
+        raw_steps.append(entry)
+    loop_spec: dict[str, Any] = {}
+    raw_lp = scope.get("loop_spec_json")
+    if isinstance(raw_lp, str) and raw_lp.strip():
+        try:
+            parsed_lp = json.loads(raw_lp)
+            loop_spec = parsed_lp if isinstance(parsed_lp, dict) else {}
+        except Exception:
+            loop_spec = {}
+    topo_raw = str(loop_spec.get("topology") or loop_spec.get("selected_topology") or "").strip()
+    topology = "sequential"
+    if topo_raw:
+        normalize_topo = getattr(wf, "normalize_topology", None)
+        candidate = normalize_topo(topo_raw) if callable(normalize_topo) else topo_raw
+        if candidate:
+            topology = str(candidate)
+    goal_text = str(scope.get("vision_anchor") or scope.get("goal") or scope_id).strip()
+    doc: dict[str, Any] = {
+        "name": slug,
+        "title": goal_text[:200] or slug,
+        "summary": f"Exported from ad-hoc swarm run {scope_id}",
+        "topology": topology,
+        "steps": raw_steps,
+    }
+    try:
+        validated = wf.compose_workflow(doc, name=slug, project_root=project_root)
+    except Exception as exc:
+        return f"hermes-swarm: could not compose workflow ({_rs._flat(str(exc), 120)})."
+    if not isinstance(validated, dict):
+        return "hermes-swarm: this run could not be normalized into a valid workflow."
+    dest = cwd / ".swarm" / "workflows" / f"{slug}.yaml"
+    if dest.exists() and not flags.get("force"):
+        return (
+            f"hermes-swarm: workflow {slug!r} already exists at .swarm/workflows/{slug}.yaml "
+            "(pass --force to overwrite)."
+        )
+    common = _pkg_submodule("_spaces", "_common")
+    dump = getattr(common, "yaml_dump_text", None) if common is not None else None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        text = dump(doc) if callable(dump) else json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+        dest.write_text(text, encoding="utf-8")
+    except Exception as exc:
+        return f"hermes-swarm: could not write workflow ({_rs._flat(str(exc), 120)})."
+    check = wf.load_workflow_result(slug, project_root=project_root)
+    if not isinstance(check, dict) or not check.get("ok"):
+        return "hermes-swarm: workflow was written but failed to reload; check .swarm/workflows."
+    return (
+        f"Saved workflow · {slug}\n"
+        f"  path      .swarm/workflows/{slug}.yaml\n"
+        f"  topology  {check.get('topology') or topology}\n"
+        f"  steps     {len(check.get('steps') or raw_steps)}\n"
+        f"  next      select it via hive_scope workflow='{slug}' (hot-loaded from .swarm/workflows/)"
+    )
+
+
+def _learn_voice_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm learn-voice <paths...>` — distill writing samples into `.swarm/rubrics/voice.md`."""
+    positional, _flags = _surface_args(rest)
+    paths: list[str] = []
+    for token in positional:
+        for piece in re.split(r"[,\s]+", token):
+            piece = piece.strip().strip("'\"")
+            if piece:
+                paths.append(piece)
+    if not paths:
+        return "Usage: /swarm learn-voice <sample-path> [more paths...]"
+    mod = _pkg_submodule("_spaces", "voice_distiller")
+    fn = getattr(mod, "learn_voice", None) if mod is not None else None
+    if not callable(fn):
+        return "hermes-swarm: voice distiller is unavailable in this build."
+    cwd = _command_cwd(ctx)
+    resolved: list[str] = []
+    for raw in paths:
+        candidate = _surface_path(cwd, raw)
+        resolved.append(str(candidate) if candidate.exists() else raw)
+    try:
+        res = fn(resolved, project_root=str(cwd))
+    except Exception as exc:
+        return f"hermes-swarm: learn-voice failed ({_rs._flat(str(exc), 120)})."
+    if not isinstance(res, Mapping) or not res.get("ok"):
+        err = res.get("error") if isinstance(res, Mapping) else "unknown error"
+        return f"hermes-swarm: could not learn voice — {_rs._flat(str(err), 160)}."
+    lines = [
+        f"Voice rubric learned · {res.get('rel') or res.get('path') or '.swarm/rubrics/voice.md'}",
+        f"  samples   {int(res.get('sample_count') or 0)} · words {int(res.get('total_words') or 0)}",
+    ]
+    tone = [str(t) for t in (res.get("tone") or []) if str(t).strip()]
+    if tone:
+        lines.append("  tone      " + ", ".join(tone[:5]))
+    rules = res.get("rules") or []
+    if rules:
+        lines.append(f"  rules     {len(rules)} distilled")
+    file_errors = res.get("file_errors") or []
+    if file_errors:
+        first = file_errors[0] if isinstance(file_errors[0], Mapping) else {}
+        lines.append(
+            f"  skipped   {len(file_errors)} file(s), first: {first.get('path') or '?'} ({first.get('error') or 'error'})"
+        )
+    return "\n".join(lines)
+
+
+def _split_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm split <goal|bullet lines>` — partition coupled files into workstreams."""
+    raw_source = (rest or "").strip()
+    raw_lines = [ln.strip() for ln in raw_source.splitlines() if ln.strip()]
+    if len(raw_lines) == 1 and ";" in raw_lines[0]:
+        raw_lines = [ln.strip() for ln in raw_lines[0].split(";") if ln.strip()]
+    if not raw_lines:
+        return (
+            "Usage: /swarm split <goal|bullet lines> [--paths a,b] [--max N] "
+            "[--target-size N] [--json]"
+        )
+    bullets: list[str] = []
+    paths: list[str] = []
+    max_ws: int | None = None
+    target_size: int | None = None
+    as_json = False
+    for line in raw_lines:
+        tokens = _surface_tokens(line)
+        parts: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            low = token.lower()
+            key = low.lstrip("-").replace("-", "_")
+            if low in ("--json",):
+                as_json = True
+            elif low in ("--max", "--max-workstreams", "--target-size", "--paths") and idx + 1 < len(tokens):
+                val = tokens[idx + 1]
+                idx += 1
+                if key in ("max", "max_workstreams"):
+                    max_ws = _surface_int(val, 0, low=1, high=64) or None
+                elif key == "target_size":
+                    target_size = _surface_int(val, 0, low=1, high=500) or None
+                else:
+                    paths.extend(p.strip() for p in re.split(r"[,\s]+", val) if p.strip())
+            elif low.startswith("--") and "=" in token:
+                head, val = token.split("=", 1)
+                head_low = head.lower()
+                if head_low == "--paths":
+                    paths.extend(p.strip() for p in re.split(r"[,\s]+", val) if p.strip())
+                elif head_low in ("--max", "--max-workstreams"):
+                    max_ws = _surface_int(val, 0, low=1, high=64) or None
+                elif head_low == "--target-size":
+                    target_size = _surface_int(val, 0, low=1, high=500) or None
+                else:
+                    parts.append(token)
+            elif token.lower() in ("-", "*", "•") or re.fullmatch(r"\d+[.)]", token):
+                pass
+            else:
+                parts.append(token)
+            idx += 1
+        bullet = " ".join(parts).strip()
+        if bullet:
+            bullets.append(bullet)
+    if not bullets:
+        return "Usage: /swarm split <goal|bullet lines> [--paths a,b] [--max N]"
+    sym = _pkg_submodule("_se", "symbol_graph")
+    partition = getattr(sym, "partition_workstreams", None) if sym is not None else None
+    if not callable(partition):
+        return "hermes-swarm: symbol partitioner is unavailable in this build."
+    cwd = _command_cwd(ctx)
+    if max_ws is None and len(bullets) > 1:
+        max_ws = len(bullets)
+    started = time.monotonic()
+    try:
+        res = partition(
+            str(cwd),
+            paths=paths or None,
+            max_workstreams=max_ws,
+            target_size=target_size,
+        )
+    except Exception as exc:
+        return f"hermes-swarm: split failed ({_rs._flat(str(exc), 120)})."
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if not isinstance(res, Mapping):
+        return "hermes-swarm: split failed (unexpected response)."
+    ws_rows = [w for w in (res.get("workstreams") or []) if isinstance(w, Mapping)]
+    if as_json:
+        return json.dumps(
+            {"ok": True, "bullets": bullets, "workstreams": ws_rows, "count": len(ws_rows), "elapsed_ms": elapsed_ms},
+            ensure_ascii=False,
+        )
+    lines = [
+        f"Workstream split · {len(ws_rows)} workstream(s) · {len(res.get('files') or [])} file(s) · {elapsed_ms}ms"
+    ]
+    for idx, bullet in enumerate(bullets):
+        lines.append(f"  {idx + 1}. {_rs._flat(bullet, 110)}")
+        if idx < len(ws_rows):
+            ws = ws_rows[idx]
+            files = [str(f) for f in (ws.get("files") or [])]
+            shown = ", ".join(files[:5]) + (f" (+{len(files) - 5} more)" if len(files) > 5 else "")
+            lines.append(f"     {ws.get('id') or ws.get('name') or f'ws-{idx + 1}'}: {shown or 'no files'}")
+        else:
+            lines.append("     no workstream cluster matched this bullet")
+    for extra in ws_rows[len(bullets):]:
+        files = [str(f) for f in (extra.get("files") or [])]
+        shown = ", ".join(files[:5]) + (f" (+{len(files) - 5} more)" if len(files) > 5 else "")
+        lines.append(f"  + {extra.get('id') or extra.get('name')}: {len(files)} file(s) · {shown}")
+    lines.append("  next      launch each bullet with `/swarm <bullet>` or narrow with --paths")
+    return "\n".join(lines)
+
+
+def _pr_github_api_call(method: str, path: str) -> Any:
+    """Minimal ``gh api`` transport for the PR autopilot fetcher (never used without gh)."""
+    proc = subprocess.run(
+        ["gh", "api", str(path), "--method", str(method or "GET")],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip()[:200] or f"gh exited {proc.returncode}")
+    out = proc.stdout.strip()
+    return json.loads(out) if out else {}
+
+
+def _watch_pr_fetcher() -> Any:
+    """Build the GitHub fetcher for `/swarm watch-pr` (``None`` when ``gh`` is absent)."""
+    if shutil.which("gh") is None:
+        return None
+    ap = _pkg_submodule("_se", "pr_autopilot")
+    client_cls = getattr(ap, "GitHubWatchClient", None) if ap is not None else None
+    if not callable(client_cls):
+        return None
+    return client_cls(_pr_github_api_call)
+
+
+def _git_origin_slug(cwd: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    url = proc.stdout.strip()
+    match = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?$", url)
+    if not match:
+        return ""
+    return f"{match.group(1)}/{match.group(2)}"
+
+
+def _watch_pr_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm watch-pr <pr_ref> [--repo owner/repo] [--approved] [--auto-merge]`."""
+    positional, flags = _surface_args(
+        rest,
+        value_flags=("--repo", "--merge-method"),
+        bool_flags=("--json", "--auto-merge", "--approved"),
+    )
+    pr_ref = str(positional[0] if positional else "").strip()
+    if not pr_ref:
+        return (
+            "Usage: /swarm watch-pr <pr_num|#num|owner/repo#num|url> "
+            "[--repo owner/repo] [--approved] [--auto-merge] [--merge-method squash]"
+        )
+    ap = _pkg_submodule("_se", "pr_autopilot")
+    if ap is None or not callable(getattr(ap, "watch_pr", None)):
+        return "hermes-swarm: PR autopilot is unavailable in this build."
+    parsed = ap.parse_pr_ref(pr_ref)
+    if not parsed:
+        return f"hermes-swarm: invalid PR reference {_rs._flat(pr_ref, 60)!r}."
+    cwd = _command_cwd(ctx)
+    repo_slug = str(flags.get("repo") or "").strip()
+    if not repo_slug and not (parsed.get("owner") and parsed.get("repo")):
+        repo_slug = _git_origin_slug(cwd)
+    fetcher = _watch_pr_fetcher()
+    if fetcher is None:
+        return (
+            "hermes-swarm: /swarm watch-pr needs the GitHub CLI (`gh`) on PATH "
+            "(or an injected fetcher in tests)."
+        )
+    try:
+        res = ap.watch_pr(
+            fetcher,
+            pr_ref,
+            repo=repo_slug,
+            auto_merge=bool(flags.get("auto_merge")),
+            approved=bool(flags.get("approved")),
+            merge_method=str(flags.get("merge_method") or "squash"),
+        )
+    except Exception as exc:
+        return f"hermes-swarm: watch-pr failed ({_rs._flat(str(exc), 120)})."
+    if not isinstance(res, Mapping) or not res.get("ok"):
+        err = res.get("error") if isinstance(res, Mapping) else "unknown error"
+        return f"hermes-swarm: watch-pr failed — {_rs._flat(str(err), 160)}."
+    if flags.get("json"):
+        return json.dumps(res, ensure_ascii=False)
+    report = str(res.get("report") or "").strip()
+    if report:
+        return report
+    pr = res.get("pr") if isinstance(res.get("pr"), Mapping) else {}
+    actions = res.get("actions") or []
+    lines = [f"PR #{pr.get('number')}: {pr.get('url') or ''}".strip()]
+    for action in actions[:8]:
+        if isinstance(action, Mapping):
+            lines.append(f"  - {action.get('kind')}: {action.get('title') or action.get('objective') or ''}")
+    if not actions:
+        lines.append("  no actions needed")
+    return "\n".join(lines)
+
+
+def _onboard_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm onboard [--max-chars N] [--json]` — compiled wiki catch-up brief."""
+    _pos, flags = _surface_args(rest, value_flags=("--max-chars",), bool_flags=("--json",))
+    wiki = _pkg_submodule("_spaces", "wiki")
+    fn = getattr(wiki, "build_onboard_brief", None) if wiki is not None else None
+    if not callable(fn):
+        return "hermes-swarm: wiki onboard brief is unavailable in this build."
+    cwd = _command_cwd(ctx)
+    max_chars = _surface_int(flags.get("max_chars"), 6000, low=200, high=20000)
+    try:
+        res = fn(project_root=str(cwd), max_chars=max_chars)
+    except Exception as exc:
+        return f"hermes-swarm: onboard brief failed ({_rs._flat(str(exc), 120)})."
+    if not isinstance(res, Mapping) or not res.get("ok"):
+        err = res.get("error") if isinstance(res, Mapping) else "unknown error"
+        return f"hermes-swarm: onboard brief failed — {_rs._flat(str(err), 160)}."
+    if flags.get("json"):
+        return json.dumps(res, ensure_ascii=False)
+    brief = str(res.get("brief") or "").rstrip()
+    return brief or "hermes-swarm: onboard brief is empty (run /swarm init first)."
+
+
+def _import_memory_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm import-memory <source> [--trust tier] [--ttl-days N] [--signoff]`."""
+    positional, flags = _surface_args(
+        rest,
+        value_flags=("--trust", "--ttl-days"),
+        bool_flags=("--json", "--signoff", "--human-diff-signoff"),
+    )
+    source = " ".join(positional).strip().strip("'\"")
+    if not source:
+        return "Usage: /swarm import-memory <file|dir|source> [--trust tier] [--ttl-days N]"
+    wiki = _pkg_submodule("_spaces", "wiki")
+    fn = getattr(wiki, "import_memory", None) if wiki is not None else None
+    if not callable(fn):
+        return "hermes-swarm: wiki memory import is unavailable in this build."
+    cwd = _command_cwd(ctx)
+    ttl_raw = flags.get("ttl_days")
+    ttl_days: float | None = None
+    if ttl_raw not in (None, ""):
+        try:
+            ttl_days = float(str(ttl_raw))
+        except (TypeError, ValueError):
+            ttl_days = None
+    candidate = _surface_path(cwd, source)
+    source_arg: Any = str(candidate) if candidate.exists() else source
+    try:
+        res = fn(
+            source_arg,
+            project_root=str(cwd),
+            ttl_days=ttl_days,
+            trust_origin=str(flags.get("trust") or ""),
+            human_diff_signoff=bool(flags.get("signoff") or flags.get("human_diff_signoff")),
+        )
+    except Exception as exc:
+        return f"hermes-swarm: import-memory failed ({_rs._flat(str(exc), 120)})."
+    if not isinstance(res, Mapping) or not res.get("ok"):
+        err = res.get("error") if isinstance(res, Mapping) else "unknown error"
+        return f"hermes-swarm: import-memory failed — {_rs._flat(str(err), 160)}."
+    if flags.get("json"):
+        return json.dumps(res, ensure_ascii=False)
+    imported = int(res.get("imported") or 0)
+    lines = [
+        f"Imported memory · {_rs._flat(str(res.get('source') or source), 80)} · {imported} line(s)"
+        + (f" · trust {res.get('trust_origin')}" if res.get("trust_origin") else "")
+    ]
+    counts = res.get("counts") if isinstance(res.get("counts"), Mapping) else {}
+    if counts:
+        lines.append("  routes    " + " · ".join(f"{k}={v}" for k, v in counts.items()))
+    blocked = res.get("blocked") or []
+    if blocked:
+        lines.append(f"  blocked   {len(blocked)} line(s) quarantined by trust policy")
+    contradictions = res.get("contradictions") or []
+    if contradictions:
+        first = contradictions[0] if isinstance(contradictions[0], Mapping) else {}
+        title = first.get("title") or first.get("new") or first.get("existing") or ""
+        lines.append(
+            f"  alert     {len(contradictions)} contradiction(s)"
+            + (f" · {_rs._flat(str(title), 80)}" if title else "")
+        )
+    skipped = res.get("skipped_count")
+    if skipped is not None:
+        lines.append(f"  skipped   {int(skipped)} already-present line(s)")
+    if not imported:
+        lines.append("  nothing new (idempotent re-import)")
+    return "\n".join(lines)
+
+
+def _hygiene_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm hygiene [--fix|--apply] [--json]` — hygiene doctor with reversible backup."""
+    _pos, flags = _surface_args(rest, value_flags=("--scope-id",), bool_flags=("--fix", "--apply", "--json"))
+    doctor = _pkg_submodule("_hygiene", "health_doctor")
+    run_fn = getattr(doctor, "run_hygiene", None) if doctor is not None else None
+    if not callable(run_fn):
+        return "hermes-swarm: hygiene doctor is unavailable in this build."
+    apply = bool(flags.get("fix") or flags.get("apply"))
+    cwd = _command_cwd(ctx)
+    try:
+        report = run_fn(
+            str(cwd),
+            apply=apply,
+            scope_id=str(flags.get("scope_id") or "hygiene"),
+        )
+    except Exception as exc:
+        return f"hermes-swarm: hygiene failed ({_rs._flat(str(exc), 120)})."
+    if not isinstance(report, Mapping):
+        return "hermes-swarm: hygiene failed (unexpected response)."
+    if flags.get("json"):
+        return json.dumps(report, ensure_ascii=False, default=str)
+    fmt = getattr(doctor, "format_report", None)
+    lines = [fmt(report) if callable(fmt) else f"Hygiene: {report.get('grade')} ({report.get('score')})"]
+    findings = [f for f in (report.get("findings") or []) if isinstance(f, Mapping)]
+    for finding in findings[:6]:
+        detail = finding.get("message") or finding.get("detail") or finding.get("target") or ""
+        lines.append(
+            f"  - {finding.get('code') or 'finding'} · {_rs._flat(str(finding.get('path') or ''), 70)}"
+            + (f": {_rs._flat(str(detail), 80)}" if detail else "")
+        )
+    if len(findings) > 6:
+        lines.append(f"  … {len(findings) - 6} more finding(s)")
+    if apply:
+        fixes = [f for f in (report.get("fixes") or []) if isinstance(f, Mapping)]
+        if fixes:
+            lines.append(f"  fixes     {len(fixes)} applied")
+    elif findings:
+        lines.append("  next      /swarm hygiene --fix (backs up timestamped, then fixes reversibly)")
+    return "\n".join(lines)
+
+
+def _evolution_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm evolution [--promote ID|--revert ID] [--list]` — RSI canary ledger surface."""
+    _pos, flags = _surface_args(
+        rest,
+        value_flags=("--promote", "--revert", "--limit", "--status", "--steward"),
+        bool_flags=("--json",),
+    )
+    warden = _pkg_submodule("_stewards", "warden")
+    ledger = _pkg_submodule("_stewards", "canary_ledger")
+    if ledger is None or not callable(getattr(ledger, "list_mutations", None)):
+        return "hermes-swarm: steward canary ledger is unavailable in this build."
+    try:
+        mode = str(warden.resolve_rsi_mode(None)) if warden is not None else "unknown"
+        share = float(warden.resolve_rsi_max_budget_share(None)) if warden is not None else 0.0
+    except Exception:
+        mode, share = "unknown", 0.0
+    conn: Any = None
+    must_close = False
+    if session:
+        try:
+            conn, must_close = _rs._open_unpooled(session)
+        except Exception:
+            conn, must_close = None, False
+    try:
+        action_res: Mapping[str, Any] | None = None
+        for key, fn_name in (("promote", "promote"), ("revert", "auto_revert")):
+            raw_id = flags.get(key)
+            if raw_id in (None, ""):
+                continue
+            try:
+                mutation_id = int(str(raw_id).strip().lstrip("#"))
+            except (TypeError, ValueError):
+                return f"hermes-swarm: invalid mutation id {raw_id!r}."
+            fn = getattr(ledger, fn_name, None)
+            if not callable(fn):
+                return f"hermes-swarm: ledger {fn_name} is unavailable in this build."
+            if key == "promote":
+                action_res = fn(conn, mutation_id, reason="cli_promote")
+            else:
+                action_res = fn(conn, mutation_id, reason="cli_revert")
+            if not isinstance(action_res, Mapping) or not action_res.get("ok"):
+                err = action_res.get("error") if isinstance(action_res, Mapping) else "failed"
+                return f"hermes-swarm: could not {key} mutation #{mutation_id} — {err}."
+            if flags.get("json"):
+                return json.dumps(action_res, ensure_ascii=False, default=str)
+            changed = bool(action_res.get("changed"))
+            status = str(action_res.get("status") or ("promoted" if key == "promote" else "auto_reverted"))
+            return (
+                f"Evolution · mutation #{mutation_id} {status}"
+                + ("" if changed else " (already decided; nothing changed)")
+            )
+        limit = _surface_int(flags.get("limit"), 20, low=1, high=100)
+        mutations = ledger.list_mutations(
+            conn,
+            status=flags.get("status") or None,
+            steward=flags.get("steward") or None,
+            limit=limit,
+        )
+        rows = [m for m in (mutations or []) if isinstance(m, Mapping)]
+        if flags.get("json"):
+            return json.dumps(
+                {"ok": True, "mode": mode, "budget_share": share, "mutations": rows},
+                ensure_ascii=False,
+                default=str,
+            )
+        counts: dict[str, int] = {}
+        for row in rows:
+            status = str(row.get("status") or "unknown")
+            counts[status] = counts.get(status, 0) + 1
+        share_pct = f"{share * 100:.1f}%".rstrip("0").rstrip(".")
+        lines = [
+            f"Evolution · RSI mode {mode} · budget share {share_pct}",
+            f"  mutations {len(rows)}"
+            + (" (" + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) + ")" if counts else ""),
+        ]
+        for row in rows[:8]:
+            lines.append(
+                f"  #{row.get('id')} {row.get('status')} @{str(row.get('steward') or '?').lstrip('@')}"
+                f" -> {_rs._flat(str(row.get('target_path') or ''), 70)}"
+                + (f" ({_rs._flat(str(row.get('reason') or ''), 50)})" if row.get("reason") else "")
+            )
+        if len(rows) > 8:
+            lines.append(f"  … {len(rows) - 8} more mutation(s)")
+        if not rows:
+            lines.append("  no steward mutations recorded yet; promote with /swarm evolution --promote <id>")
+        return "\n".join(lines)
+    except Exception as exc:
+        return f"hermes-swarm: evolution failed ({_rs._flat(str(exc), 120)})."
+    finally:
+        if conn is not None and must_close:
+            try:
+                _rs._close_conn(conn, force_close=True)
+            except Exception:
+                pass
+
+
+def _crystallize_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm crystallize <name> [--from dir] [--out dir] [--dry-run]` — L3 skill export."""
+    tokens = _surface_tokens(rest)
+    value_flags = {
+        "--out": "out", "--from": "from", "--body-file": "body_file",
+        "--description": "description", "--example": "example",
+        "--example-lang": "example_lang", "--input-shape": "input_shape",
+        "--output-shape": "output_shape", "--anti-pattern": "anti_pattern",
+        "--steps": "steps",
+    }
+    bool_flags = {"--force-promote": "force_promote", "--dry-run": "dry_run", "--json": "json"}
+    flags: dict[str, Any] = {}
+    anti: list[str] = []
+    steps: list[str] = []
+    positional: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        low = token.lower()
+        if low in bool_flags:
+            flags[bool_flags[low]] = True
+        elif low in value_flags and idx + 1 < len(tokens):
+            val = tokens[idx + 1]
+            idx += 1
+            key = value_flags[low]
+            if key == "anti_pattern":
+                if val.strip():
+                    anti.append(val.strip())
+            elif key == "steps":
+                steps.extend(s.strip() for s in re.split(r";|\|", val) if s.strip())
+            else:
+                flags[key] = val
+        elif low.startswith("--") and "=" in token:
+            head, val = token.split("=", 1)
+            head_low = head.lower()
+            if head_low in bool_flags:
+                flags[bool_flags[head_low]] = val.strip().lower() not in ("0", "false", "no", "off")
+            elif head_low in value_flags:
+                key = value_flags[head_low]
+                if key == "anti_pattern":
+                    if val.strip():
+                        anti.append(val.strip())
+                elif key == "steps":
+                    steps.extend(s.strip() for s in re.split(r";|\|", val) if s.strip())
+                else:
+                    flags[key] = val
+            else:
+                positional.append(token)
+        else:
+            positional.append(token)
+        idx += 1
+    mod = _pkg_submodule("_spaces", "crystallizer")
+    if mod is None or not callable(getattr(mod, "crystallize", None)):
+        return "hermes-swarm: skill crystallizer is unavailable in this build."
+    cwd = _command_cwd(ctx)
+    out_root = _surface_path(cwd, flags.get("out") or ".swarm/skills")
+    from_dir = flags.get("from")
+    name = " ".join(positional).strip() or (Path(str(from_dir)).name if from_dir else "")
+    if not name and not from_dir:
+        return (
+            "Usage: /swarm crystallize <name> [--from skill-dir] [--out dir] [--dry-run] "
+            "[--description ... --example ... --anti-pattern ...]"
+        )
+    dry_run = bool(flags.get("dry_run"))
+    force_promote = bool(flags.get("force_promote"))
+    try:
+        if from_dir:
+            src = _surface_path(cwd, from_dir)
+            res = mod.export_skill_dir(
+                src, str(out_root), force_promote=force_promote, dry_run=dry_run
+            )
+        else:
+            body = ""
+            body_file = flags.get("body_file")
+            if body_file:
+                path = _surface_path(cwd, body_file)
+                if not path.is_file():
+                    return f"hermes-swarm: body file not found: {body_file}"
+                body = path.read_text(encoding="utf-8")
+            res = mod.crystallize(
+                name,
+                description=str(flags.get("description") or ""),
+                out_root=str(out_root),
+                body=body,
+                example=str(flags.get("example") or ""),
+                example_lang=str(flags.get("example_lang") or "bash"),
+                input_shape=str(flags.get("input_shape") or ""),
+                output_shape=str(flags.get("output_shape") or ""),
+                anti_patterns=anti,
+                steps=steps,
+                force_promote=force_promote,
+                dry_run=dry_run,
+            )
+    except Exception as exc:
+        return f"hermes-swarm: crystallize failed ({_rs._flat(str(exc), 120)})."
+    if not isinstance(res, Mapping):
+        return "hermes-swarm: crystallize failed (unexpected response)."
+    if flags.get("json"):
+        return json.dumps(res, ensure_ascii=False, default=str)
+    if not res.get("ok"):
+        err = str(res.get("error") or "crystallize failed")
+        lint = res.get("lint") if isinstance(res.get("lint"), Mapping) else {}
+        codes = list(lint.get("error_codes") or [])
+        extra = f" · {', '.join(str(c) for c in codes[:5])}" if codes else ""
+        return f"hermes-swarm: could not crystallize — {_rs._flat(err, 160)}{extra}."
+    files = [str(f) for f in (res.get("files") or [])]
+    if res.get("dry_run"):
+        return (
+            f"Crystallize dry-run · {res.get('name')} · L3 lint ok · "
+            f"would_promote={bool(res.get('would_promote'))} · nothing written"
+        )
+    lines = [
+        f"Crystallized skill · {res.get('name')}",
+        f"  path      {res.get('path') or out_root}",
+        f"  files     {len(files)}" + (f" · {', '.join(files[:6])}" if files else ""),
+        f"  status    {'promoted' if res.get('promoted') else 'review candidate (needs paired evidence or --force-promote)'}",
+    ]
+    return "\n".join(lines)
+
+
+def _eval_runner() -> Any:
+    """Optional injected runner for `/swarm eval` (test seam; default uses evidence_cmd)."""
+    return None
+
+
+def _eval_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm eval --compare-skill <skill> | --compare-modes m1,m2 --evidence-cmd <cmd>`."""
+    _pos, flags = _surface_args(
+        rest,
+        value_flags=(
+            "--compare-skill", "--compare-modes", "--evidence-cmd", "--runs", "--cwd",
+            "--skill-path", "--base-sha", "--model", "--baseline-mode", "--receipts-dir", "--limit",
+        ),
+        bool_flags=("--list", "--json"),
+    )
+    mod = _pkg_submodule("_oracles", "paired_eval")
+    if mod is None or not callable(getattr(mod, "compare_skill", None)):
+        return "hermes-swarm: paired eval is unavailable in this build."
+    cwd = _command_cwd(ctx)
+    receipts_dir = _surface_path(cwd, flags.get("receipts_dir") or ".swarm/eval-receipts")
+    if flags.get("list"):
+        limit = _surface_int(flags.get("limit"), 10, low=1, high=100)
+        receipts = mod.list_receipts(str(receipts_dir), limit=limit)
+        if flags.get("json"):
+            return json.dumps({"ok": True, "receipts": receipts}, ensure_ascii=False, default=str)
+        if not receipts:
+            return f"Eval receipts · none in {receipts_dir}"
+        fmt = getattr(mod, "format_receipt", None)
+        chunks = [
+            fmt(r) if callable(fmt) else json.dumps(r, ensure_ascii=False, default=str)
+            for r in receipts
+        ]
+        return f"Eval receipts · {len(receipts)} in {receipts_dir}\n" + "\n\n".join(chunks)
+    skill = str(flags.get("compare_skill") or "").strip()
+    modes_raw = str(flags.get("compare_modes") or "").strip()
+    if not skill and not modes_raw:
+        return (
+            "Usage: /swarm eval --compare-skill <skill> --evidence-cmd <cmd> [--runs N]\n"
+            "       /swarm eval --compare-modes solo,parallel [--baseline-mode solo] --evidence-cmd <cmd>\n"
+            "       /swarm eval --list"
+        )
+    runner = _eval_runner()
+    evidence_cmd = str(flags.get("evidence_cmd") or "").strip()
+    if not callable(runner) and not evidence_cmd:
+        return "hermes-swarm: /swarm eval needs `--evidence-cmd <cmd>` (deterministic paired command)."
+    eval_cwd = _surface_path(cwd, flags.get("cwd") or ".") if flags.get("cwd") else cwd
+    common: dict[str, Any] = {
+        "evidence_cmd": evidence_cmd,
+        "cwd": str(eval_cwd),
+        "runs": _surface_int(flags.get("runs"), 1, low=1, high=20),
+        "runner": runner,
+        "base_sha": str(flags.get("base_sha") or ""),
+        "model": str(flags.get("model") or ""),
+        "receipts_dir": str(receipts_dir),
+    }
+    try:
+        if skill:
+            res = mod.compare_skill(
+                skill,
+                skill_path=str(flags.get("skill_path") or ""),
+                **common,
+            )
+        else:
+            modes = [m.strip() for m in modes_raw.split(",") if m.strip()]
+            res = mod.compare_modes(
+                modes,
+                baseline_mode=str(flags.get("baseline_mode") or ""),
+                **common,
+            )
+    except Exception as exc:
+        return f"hermes-swarm: eval failed ({_rs._flat(str(exc), 120)})."
+    if not isinstance(res, Mapping) or not res.get("ok"):
+        err = res.get("error") if isinstance(res, Mapping) else "unknown error"
+        return f"hermes-swarm: eval failed — {_rs._flat(str(err), 160)}."
+    if flags.get("json"):
+        return json.dumps(res, ensure_ascii=False, default=str)
+    fmt = getattr(mod, "format_receipt", None)
+    text = fmt(res) if callable(fmt) else json.dumps(res, ensure_ascii=False, default=str)
+    receipt_path = str(res.get("receipt_path") or "").strip()
+    if receipt_path:
+        text += f"\n  saved {receipt_path}"
+    return text
+
+
+_SURFACE_RENDERERS: dict[str, Any] = {
+    "save-workflow": _save_workflow_text,
+    "learn-voice": _learn_voice_text,
+    "split": _split_text,
+    "watch-pr": _watch_pr_text,
+    "onboard": _onboard_text,
+    "import-memory": _import_memory_text,
+    "hygiene": _hygiene_text,
+    "evolution": _evolution_text,
+    "eval": _eval_text,
+    "crystallize": _crystallize_text,
+}
+
+
+def _surface_dispatch(ctx: Any, session: str, raw: str) -> str | None:
+    """Dispatch deferred surface verbs (28.10–28.17, 28.20); ``None`` when *raw* is a goal."""
+    words = (raw or "").split()
+    if not words:
+        return None
+    head = words[0].lower().replace("_", "-")
+    if head not in _SURFACE_VERBS:
+        return None
+    rest = (raw or "").strip()[len(words[0]):].strip()
+    if head in _SURFACE_BARE_VERBS and rest and not rest.startswith("-"):
+        return None
+    render = _SURFACE_RENDERERS.get(head)
+    if not callable(render):
+        return None
+    try:
+        return render(ctx, session, rest)
+    except Exception as exc:  # noqa: BLE001 - a command must never crash a chat
+        _rs.logger.warning("hermes-swarm /swarm %s failed: %s", head, exc)
+        return f"hermes-swarm: /swarm {head} could not run ({_rs._flat(str(exc), 120)})."
+
+
 def _qol_dispatch(ctx: Any, session: str, raw: str) -> str | None:
     """Dispatch the Wave 28.6B/28.7 QoL verbs; ``None`` when *raw* is not one of them."""
     words = (raw or "").split()
@@ -4147,7 +5243,7 @@ def _qol_dispatch(ctx: Any, session: str, raw: str) -> str | None:
         if target.lower() in ("all", "here") or target.startswith("@"):
             return _say_text(ctx, session, target, " ".join(words[2:]).strip())
         return None
-    return None
+    return _surface_dispatch(ctx, session, raw)
 
 
 def _make_swarm_handler(ctx: Any, *, legacy: bool = True):
