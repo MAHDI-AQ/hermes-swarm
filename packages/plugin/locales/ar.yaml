@@ -1,0 +1,33 @@
+# hermes-swarm Arabic (ar) UI catalog — RTL: true (declared in plugin.yaml provides_locales).
+# rtl: true
+# Text-only leaves (Hermes locale pack contract).
+swarm:
+  cockpit:
+    title: "واجهة سرب هيرميس"
+    subtitle: "بيئة سطح مكتب الوكلاء"
+    skip_to_cockpit: "تخطَّ إلى لوحة القيادة"
+    loading: "جارٍ تحميل حالة السرب…"
+    offline: "البوابة غير متاحة"
+  nav:
+    board: "اللوحة"
+    members: "الأعضاء"
+    review: "المراجعة"
+    outbox: "صادرات الانتظار"
+    settings: "الإعدادات"
+  actions:
+    approve: "موافقة"
+    option: "اختر خياراً"
+    undo: "تراجع"
+    pause: "إيقاف مؤقت"
+    resume: "استئناف"
+    stop: "إيقاف"
+    refresh: "تحديث"
+  attention:
+    red: "بحاجة إلى قرارك"
+    yellow: "راجع السبب"
+    green: "قالب مُتحقَّق منه"
+  messages:
+    escalation_waiting: "بانتظار قرارك"
+    approved: "تمت الموافقة"
+    undone: "تم التراجع"
+    card_updated: "تم تحديث بطاقة التقدم"

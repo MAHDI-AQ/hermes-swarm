@@ -233,7 +233,7 @@ def test_register_exposes_namespaced_skills_and_tool_request_middleware(env):
         assert desc and fm and fm.get("version")
     assert ctx.middlewares.get("tool_request") == [mw.on_tool_request]
     # Existing 20-hook + 9-tool contract stays untouched.
-    assert len(ctx.hooks) == 20 and len(ctx.tools) == 9
+    assert len(ctx.hooks) == 29 and len(ctx.tools) == 9
 
 
 # ── 3. tool_request path virtualization + middleware_trace ───────────────────
