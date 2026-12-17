@@ -17,7 +17,7 @@ title: Hermes Swarm
 repo: https://github.com/MAHDI-AQ/hermes-swarm
 # 40-char commit SHA pin slot. RELEASE-SHA-PLACEHOLDER: replace the zero SHA below with the
 # v0.28.0 release commit SHA before submission; do not invent or leave a zero SHA in a catalog PR.
-sha: "0000000000000000000000000000000000000000"  # RELEASE-SHA-PLACEHOLDER (integrator)
+sha: "405e468cd3509f5258143f0c9029425f37a91de8"  # v0.28.0 release commit R1
 subdir: packages/plugin
 maintainer: MAHDI-AQ
 tier: community

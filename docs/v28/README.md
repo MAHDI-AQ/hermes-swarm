@@ -1,19 +1,18 @@
 # v28 — master plan
 
-> **Status: release lockstep prepared — `0.28.0`, branch `wave/release-0.28.0`, not yet tagged.**
-> The branch is cut from `v28-master` at `ee0167b` (which was cut from `d1bdff5`, the post-tag
-> documentation head of `v27-engine-perfection`; the `v27.0.0` tag itself is `5aad76d`). **No
-> `v0.28.0` tag, GitHub Release or marketplace listing exists**; the tag, catalog admission and the
-> twelve-item sign-off belong to the integrator. All waves `28.0`–`28.23` are landed on
-> `v28-master`: `28.0` (`d46ab78`, CI run `49234907483`), `28.4` (CI run `49422655154`),
-> `28.18`/`28.19` (CI run `49936261340` at `2b830a2`) and `28.20`/`28.21` (CI run `49960243374` at
-> `76d9230`) are `done`; the remaining waves are locally verified `in progress` awaiting their own
-> pushed CI runs. `SwarmBench v28` is **`46/46` PASS, 0 production gaps**
+> **Status: release `0.28.0` — tagged `v0.28.0` at the release commit on `v28-master`.**
+> `v28-master` was cut from `d1bdff5`, the post-tag documentation head of `v27-engine-perfection`
+> (the `v27.0.0` tag itself is `5aad76d`), and the release integrates the live-lab PASS report and
+> the `0.28.0` version lockstep. All waves `28.0`–`28.23` are landed on `v28-master`: `28.0`
+> (`d46ab78`, CI run `49234907483`), `28.4` (CI run `49422655154`), `28.18`/`28.19` (CI run
+> `49936261340` at `2b830a2`) and `28.20`/`28.21` (CI run `49960243374` at `76d9230`) are `done`;
+> the remaining waves were locally verified in progress until the release commit's pushed green CI
+> run measured them. `SwarmBench v28` is **`46/46` PASS, 0 production gaps**
 > (`docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json`). The real-model WSL live lab is
-> **pending**: `docs/v28/live-lab-report.md` records the FAIL run, live-fix1/live-fix2 (`3c918e7`,
-> `57eceb6`) address the reported defects, and a fresh `hermes-lab` rerun is still an open release
-> gate. Results live only in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not
-> recorded there with its commit, its CI run and its command output, it did not happen.
+> **PASS**: `docs/v28/live-lab-report.md` records the persistent-gateway run with the owner session
+> attached (scope closed `verified=true`, deliverable hash-matched). Results live only in
+> [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — if a wave is not recorded there with its commit,
+> its CI run and its command output, it did not happen.
 
 **Source plan:** [`V28-MASTER-PLAN.md`](V28-MASTER-PLAN.md) — the complete, unified `v28.0` master
 engineering and orchestrator execution plan (`Wave 28.0` through `Wave 28.23`), reconciled against the
@@ -91,14 +90,14 @@ exit gate and pod dispatch for each wave are in
 | **28.20** | Zero-fatigue review UX, diff workbench, visual outbox | `done` — merge `61b1ff2` of `11bd802`, CI run `49960243374` at `76d9230`, 8/8 green |
 | **28.21** | Native single-user surfaces: `GET /ui`, gateway, Kanban, RTL | `done` — merges `3edaffc` (28.21A) + `3b2a185` (28.21B), CI run `49960243374` at `76d9230`, 8/8 green |
 | **28.22** | Marketplace validation and catalog admission gate | `in progress` — merge `94e9755` of `be8394e`, locally verified |
-| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `0.28.0` release | `in progress` — 28.23A packs `056573b`, 28.23B SwarmBench 46 `3a7876f` + `52fc09e`, live-fix1/2 `3c918e7`/`57eceb6`; **`46/46` PASS**, release lockstep prepared on `wave/release-0.28.0` (version `0.28.0`), live-lab rerun and tag/catalog admission pending |
+| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `0.28.0` release | `done` — 28.23A packs `056573b`, 28.23B SwarmBench 46 `3a7876f` + `52fc09e`, live-fix1/2 `3c918e7`/`57eceb6`; **`46/46` PASS**, live-lab **PASS** (`docs/v28/live-lab-report.md`), release `0.28.0` tagged `v0.28.0` and GitHub Release published |
 
 Recorded: all waves `28.0`–`28.23` are logged in
-[`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md). The version carriers read `0.28.0` on
-`wave/release-0.28.0` (schema moved to v10 in Wave 28.7, v11 in Wave 28.8 and v12 in
-Waves 28.10/28.16; `LINEAGE_SCHEMA_VERSION` stays 2). Wave rows marked `in progress` have local
-verification evidence only and await their own pushed green CI run; the real-model WSL live-lab
-rerun is still pending and no `v0.28.0` tag, GitHub Release or marketplace listing exists.
+[`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md). The version carriers read `0.28.0` (schema moved
+to v10 in Wave 28.7, v11 in Wave 28.8 and v12 in Waves 28.10/28.16; `LINEAGE_SCHEMA_VERSION` stays
+2). Wave rows marked `in progress` have local verification evidence only and await their own pushed
+green CI run; the real-model WSL live lab is PASS and the annotated tag `v0.28.0` plus GitHub
+Release `v0.28.0` mark the release commit.
 
 ## Read order
 

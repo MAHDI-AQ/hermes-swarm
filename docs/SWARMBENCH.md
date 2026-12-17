@@ -7,11 +7,11 @@ targets"). Rows 1–10 are the v26 Wave 4 table; rows 11–15 are the v27 Wave 5
 are the v28 expansion (`SwarmBench v28`, `MAX_SCENARIO = 46`). Their receipts are archived in
 `docs/v27/receipts/` and `docs/v28/receipts/` so the proof outlives CI artifacts.
 
-**Release status (`0.28.0` release candidate on `v28-master` / `wave/release-0.28.0`):** all 46 rows
-are green — **`46/46` PASS, `production_gaps_open: 0`** — with the receipt
+**Release status (`0.28.0` tagged `v0.28.0` on `v28-master`):** all 46 rows are green — **`46/46`
+PASS, `production_gaps_open: 0`** — with the pre-tag receipt
 `docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json` (a pre-tag label receipt, so `tag_commit` is
-empty and `git_describe` names the measured tree). No `v0.28.0` tag exists yet. The last tagged
-release is `v27.0.0` at `5aad76d`: `15/15` PASS, receipt
+empty and `git_describe` names the measured tree), followed by the post-tag `v0.28.0` receipt
+committed at R2. The previous tagged release is `v27.0.0` at `5aad76d`: `15/15` PASS, receipt
 `docs/v27/receipts/swarmbench-v27.0.0-5aad76d.json`, written at tag time with `tag_commit: 5aad76d…`
 and `git_describe: v27.0.0`. The earlier pre-tag receipt
 `docs/v27/receipts/swarmbench-v27.0.0-wave5-07026e2.json` names the tag *line* `v27.0.0-wave5`, not a

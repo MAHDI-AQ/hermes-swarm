@@ -9,16 +9,17 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
-> **Status:** `0.28.0` — the v28 release lockstep is **prepared on branch `wave/release-0.28.0`**
-> (cut from `v28-master` at `ee0167b`). **No `v0.28.0` tag or GitHub Release exists yet and the
-> marketplace listing is not published**: tagging, catalog admission and the twelve-item release
-> sign-off belong to the integrator. The version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled skills,
-> the desktop package manifest, the rebuilt `plugin.js` (32 modules) and every Python
-> manifest-version fallback. All waves `28.0`–`28.23` are landed on `v28-master` and SwarmBench v28
-> is `46/46` PASS with 0 production gaps. The real-model WSL live lab is **pending**: the recorded
-> report is a FAIL, and the live-fix1/live-fix2 changes still need a fresh lab run before release;
-> see [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) for the authoritative status.
-> The latest released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
+> **Status:** `0.28.0` — the v28 release is integrated on `v28-master`; the annotated tag `v0.28.0`
+> names release commit R1 `405e468`, the GitHub Release `v0.28.0` is published (non-draft) and the
+> marketplace listing is not published. The version is in lockstep across `plugin.yaml`,
+> `pyproject.toml`, both bundled skills, the desktop package manifest, the rebuilt `plugin.js`
+> (32 modules) and every Python manifest-version fallback. All waves `28.0`–`28.23` are landed on
+> `v28-master`, SwarmBench v28 is `46/46` PASS with 0 production gaps, and the real-model WSL live
+> lab is **PASS** (`docs/v28/live-lab-report.md`: persistent-gateway run with the owner session
+> attached; scope closed `verified=true`). R1 also carries the explicit-only opt-in fix (`c4acfe0`:
+> arm only on explicit `/swarm` or the exact skill marker) and passed CI run `50055656162` 8/8.
+> See [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) for the authoritative status.
+> The previous released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
 > before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
 > `d13d2d5`** on `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02,
 > macOS TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
@@ -26,11 +27,10 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 >
 > **v28 waves 28.0–28.23 are landed on `v28-master`.** `Wave 28.0` (`v27.0.0` residual closure) is
 > `done` with CI run `49234907483`; `Waves 28.4`, `28.18`, `28.19`, `28.20` and `28.21` are `done`
-> with pushed green CI runs (`49422655154`, `49936261340`, `49960243374`); the remaining waves are
-> locally verified `in progress` in the implementation log until their own pushed CI runs measure
-> them. `Wave 28.23B` ships the 46-row SwarmBench (`46/46` PASS) and live-fix1/live-fix2
-> (`3c918e7`, `57eceb6`) address the reported live-lab defects, but the WSL live-lab rerun is still
-> pending. No v28 tag, GitHub Release or marketplace listing has been cut.
+> with pushed green CI runs (`49422655154`, `49936261340`, `49960243374`); the remaining waves were
+> locally verified in progress until the release commit's pushed green CI run measured them.
+> `Wave 28.23B` ships the 46-row SwarmBench (`46/46` PASS) and live-fix1/live-fix2 (`3c918e7`,
+> `57eceb6`) fixed the reported live-lab defects; the rerun is recorded PASS in the live-lab report.
 >
 > **How v27 got here.** Five waves, all recorded in
 > [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) — that file is the authoritative
@@ -110,7 +110,7 @@ installed. Run them from the repository root.
 ```bash
 git clone https://github.com/MAHDI-AQ/hermes-swarm.git
 cd hermes-swarm
-git checkout v0.27.1            # latest released tag; v28 is not released yet
+git checkout v0.28.0            # latest released tag (v28); v0.27.1 is the previous release
 ```
 
 **Windows (PowerShell or cmd):**
@@ -234,17 +234,17 @@ pretend otherwise.
 
 ## Known limitations
 
-- **`0.28.0` is a release candidate, not a tagged release.** The version lockstep is prepared on
-  branch `wave/release-0.28.0`; there is **no `v0.28.0` tag, no GitHub Release and no marketplace
-  listing** yet. `docs/v28/plugin-catalog-entry.yaml` carries a clearly marked release-SHA
-  placeholder that the integrator must replace before submission. SwarmBench v28 is `46/46` PASS,
-  but the real-model WSL live lab is **pending**: `docs/v28/live-lab-report.md` still records the
-  FAIL run and live-fix1/live-fix2 have not been re-measured by a fresh lab run, so the live-lab
-  gate remains open. The latest released tag is `v0.27.1` (and `v0.27.0` before it); install from a
-  released tag or a checkout. The v27 tag message's "Additive persistence 9 → 10" line was stale for
-  the tagged v27.0.0 tree: the schema stayed at v9 with no v27 migration; Wave 28.7 later bumped the
-  current schema to v10, Wave 28.8 to v11, and Waves 28.10/28.16 to v12 (`SCHEMA_VERSION` = `12`).
-  See the erratum in [docs/v27/README.md](docs/v27/README.md).
+- **`0.28.0` is the current tagged release.** The annotated tag `v0.28.0` names the release commit
+  on `v28-master` and the GitHub Release `v0.28.0` is published; the marketplace catalog submission
+  is not yet made (`docs/v28/plugin-catalog-entry.yaml` carries the release-commit SHA and its
+  Rule 13 disclosure for submission). SwarmBench v28 is `46/46` PASS and the real-model WSL live
+  lab is **PASS**: `docs/v28/live-lab-report.md` records the persistent-gateway + attached-client
+  run (scope closed `verified=true`, deliverable hash-matched). The previous released tag is
+  `v0.27.1` (and `v0.27.0` before it); install from a released tag or a checkout. The v27 tag
+  message's "Additive persistence 9 → 10" line was stale for the tagged v27.0.0 tree: the schema
+  stayed at v9 with no v27 migration; Wave 28.7 later bumped the current schema to v10, Wave 28.8 to
+  v11, and Waves 28.10/28.16 to v12 (`SCHEMA_VERSION` = `12`). See the erratum in
+  [docs/v27/README.md](docs/v27/README.md).
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
@@ -277,10 +277,11 @@ pretend otherwise.
   seats, claims, escalation, verification, close, and capacity queueing without model calls. The
   isolated WSL2 lab additionally ran one model-backed `/swarm` software scenario (a self-contained
   Snake game, QA 18/19); see [docs/v25/live-lab-report.md](docs/v25/live-lab-report.md). For v28,
-  `docs/v28/live-lab-report.md` records a **FAIL** real-model run (seat-to-scope binding, pending
-  steps, coordinator exit, gateway idle exit); live-fix1/live-fix2 address those defects and the
-  fresh WSL live-lab rerun is still pending, so the v28 live-lab release gate is open. Knowledge
-  tasks, crash/restart, 50-member scale and 24→25 upgrade remain unexecuted.
+  `docs/v28/live-lab-report.md` records a **PASS** real-model run on the `ee0167b` tree: the
+  persistent-gateway + attached-client harness completed the mini web game `/swarm` task (seat bound
+  to scope with zero `no_scope` errors, builder and verifier steps done, verifier independent `PASS`,
+  coordinator resumed after seat progress, scope closed `verified=true`, deliverable hash-matched).
+  Knowledge tasks, crash/restart, 50-member scale and 24→25 upgrade remain unexecuted.
 - **Desktop cockpit mounting is unverified in this tree.** The SSR contract, headless Chromium
   browser verification, and capacity/profile checks pass; a real Hermes Desktop mount was not
   exercised during the documentation pass.
