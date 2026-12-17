@@ -1,4 +1,4 @@
-// ── locale direction (UX-08) ──────────────────────────────────────────────
+// ── locale direction (UX-08) + EN/AR RTL UI state (28.21B) ────────────────
 
 /**
  * Right-to-left locales this cockpit lays out for. Arabic is the shipping target; the rest of the
@@ -40,21 +40,100 @@ function readCockpitLocale(ctx, appLocale) {
   return ''
 }
 
+/** Standalone `GET /ui` config locale/dir, when the shell injected one. */
+function readStandaloneLocale() {
+  try {
+    if (typeof readStandaloneConfig === 'function') {
+      const cfg = readStandaloneConfig()
+      return { locale: String(cfg.locale || ''), dir: String(cfg.dir || '') }
+    }
+  } catch {
+    /* standalone config is optional */
+  }
+  return { locale: '', dir: '' }
+}
+
 /**
- * Reactive text direction for the cockpit container. Re-reads on `ctx.i18n.onLocaleChange` (the
- * documented plugin seam) and when the app locale context changes, so switching to Arabic flips the
- * whole surface without a reload.
+ * Reactive locale/direction for the cockpit container. Re-reads on `ctx.i18n.onLocaleChange` (the
+ * documented plugin seam), when the app locale context changes, and when the user toggles
+ * EN/ع (the persisted override store) or the standalone shell supplies a locale.
  */
-function useCockpitDir(ctx) {
+function useCockpitLocale(ctx) {
   const appI18n = useAppI18nHook ? useAppI18nHook() : null
   const appLocale = appI18n && appI18n.locale ? String(appI18n.locale) : ''
-  const [locale, setLocale] = useState(() => readCockpitLocale(ctx, appLocale))
+  const override = typeof useLocaleOverride === 'function' ? useLocaleOverride() : ''
+  const [tick, setTick] = useState(0)
   useEffect(() => {
-    setLocale(readCockpitLocale(ctx, appLocale))
     const door = ctx && ctx.i18n ? ctx.i18n : null
     if (!door || typeof door.onLocaleChange !== 'function') return undefined
-    const off = door.onLocaleChange(() => setLocale(readCockpitLocale(ctx, appLocale)))
+    const off = door.onLocaleChange(() => setTick(v => v + 1))
     return typeof off === 'function' ? off : undefined
-  }, [ctx, appLocale])
-  return resolveTextDir(locale)
+  }, [ctx])
+  const standalone = readStandaloneLocale()
+  const effectiveOverride = override || standalone.locale || ''
+  const locale = effectiveOverride || readCockpitLocale(ctx, appLocale)
+  const dir = standalone.dir && !override ? resolveTextDir(standalone.dir) : resolveTextDir(locale)
+  useEffect(() => {
+    if (!override || typeof document === 'undefined' || !document.documentElement) return
+    const el = document.documentElement
+    try {
+      el.setAttribute('lang', override)
+      el.setAttribute('dir', resolveTextDir(override))
+    } catch {
+      /* ignore read-only document stubs */
+    }
+  }, [override])
+  const toggleLocale = useCallback(() => {
+    const next = isRtlLocale(locale) ? 'en' : 'ar'
+    if (typeof setLocaleOverride === 'function') setLocaleOverride(next)
+    const door = ctx && ctx.i18n ? ctx.i18n : null
+    if (door && typeof door.setLocale === 'function') {
+      try {
+        door.setLocale(next, resolveTextDir(next))
+      } catch {
+        /* host locale setter is optional */
+      }
+    }
+    setTick(v => v + 1)
+  }, [ctx, locale])
+  return { dir, locale, override: Boolean(effectiveOverride), rtl: dir === 'rtl', tick, toggleLocale }
+}
+
+/** Reactive text direction for the cockpit container. */
+function useCockpitDir(ctx) {
+  return useCockpitLocale(ctx).dir
+}
+
+/**
+ * Translator that keeps the host's copy first, falls back to the plugin's own EN/AR bundles
+ * (standalone shells may expose a key-only `usePluginI18n`), and switches bundles immediately
+ * when the explicit EN/ع override is active.
+ */
+function makeCockpitTranslator(hostT, locale, override) {
+  const base = typeof hostT === 'function' ? hostT : key => key
+  return (key, ...args) => {
+    if (override) {
+      try {
+        const own = typeof lookupSwarmCopy === 'function' ? lookupSwarmCopy(locale, key, ...args) : undefined
+        if (own !== undefined) return own
+      } catch {
+        /* fall through to host */
+      }
+    }
+    let out
+    try {
+      out = base(key, ...args)
+    } catch {
+      out = key
+    }
+    if (typeof out === 'string' && out && out !== key) return out
+    if (typeof out === 'number' || typeof out === 'boolean') return String(out)
+    try {
+      const own = typeof lookupSwarmCopy === 'function' ? lookupSwarmCopy(locale, key, ...args) : undefined
+      if (own !== undefined) return own
+    } catch {
+      /* keep the key */
+    }
+    return typeof out === 'string' ? out : String(key)
+  }
 }

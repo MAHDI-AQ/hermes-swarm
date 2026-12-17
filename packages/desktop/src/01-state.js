@@ -8,7 +8,7 @@
  */
 
 import * as SdkNs from '@hermes/plugin-sdk'
-import { Component, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, createContext, createElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -299,6 +299,34 @@ const setFxMode = next => {
   }
 }
 const useFxMode = () => useSyncExternalStore($fxMode.subscribe, $fxMode.get, () => 'full')
+// Wave 28.21B — EN/AR locale override. The host locale remains the default; an explicit choice
+// (the cockpit's EN/ع toggle or the standalone `GET /ui` shell) persists locally and flips the
+// whole surface between English/LTR and Arabic/RTL without a reload.
+const LOCALE_OVERRIDE_KEY = 'hsw:localeOverride'
+const readStoredLocaleOverride = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return ''
+    const raw = String(window.localStorage.getItem(LOCALE_OVERRIDE_KEY) || '').trim()
+    return raw === 'ar' || raw === 'en' ? raw : ''
+  } catch {
+    return ''
+  }
+}
+const $localeOverride = createMiniStore(readStoredLocaleOverride())
+const setLocaleOverride = next => {
+  const raw = String(next || '').trim().toLowerCase()
+  const value = raw === 'ar' || raw === 'en' ? raw : ''
+  $localeOverride.set(value)
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (value) window.localStorage.setItem(LOCALE_OVERRIDE_KEY, value)
+      else window.localStorage.removeItem(LOCALE_OVERRIDE_KEY)
+    }
+  } catch {
+    /* ignore storage sandbox */
+  }
+}
+const useLocaleOverride = () => useSyncExternalStore($localeOverride.subscribe, $localeOverride.get, () => '')
 const startedAtByKey = new Map()
 const txCacheByKey = new Map()
 const laneSyncListeners = new Map()

@@ -449,6 +449,7 @@ const EN = {
     save: 'Save',
     saving: 'Saving…',
     saved: 'Saved — new swarms pick this up immediately.',
+    reloaded: 'Settings reloaded live from the gateway.',
     saveFailed: err => `Save failed: ${err}`,
     reset: 'Reset'
   },
@@ -621,6 +622,34 @@ const EN = {
       phone: 'Checking phone',
       music: 'Lo-fi music'
     }
+  },
+  a11y: {
+    label: 'Cockpit accessibility',
+    shortcuts: 'Keyboard shortcuts',
+    shortcutsHint: 'j / k next or previous view · 1-5 open Overview, Board, Members, Files, Graph · r refresh · a actions · u scope up · Esc close',
+    tabNext: 'Next view',
+    tabPrev: 'Previous view',
+    tabOpened: name => `View ${name}`,
+    refreshed: 'State refreshed',
+    paletteOpened: 'Actions palette opened',
+    scopeUp: scope => `Scope ${scope || 'all'}`,
+    closed: 'Swarm panel closed',
+    localeSwitch: 'Switch language (English / Arabic)',
+    tabPanel: name => `${name} view`,
+    liveRegion: 'Swarm status announcements'
+  },
+  lazy: {
+    label: 'Lazy tab hydration',
+    skeleton: 'Loading view…',
+    hydrated: n => `${n} views hydrated`
+  },
+  standalone: {
+    label: 'Standalone swarm cockpit',
+    title: 'Hermes Swarm',
+    mounted: 'Cockpit mounted',
+    mounting: 'Mounting cockpit…',
+    mountFailed: 'The standalone cockpit could not mount',
+    retry: 'Retry'
   }
 }
 
@@ -1072,6 +1101,7 @@ const AR = {
     save: 'حفظ',
     saving: 'جارٍ الحفظ…',
     saved: 'تم الحفظ — الأسراب الجديدة ستستخدمه فوراً.',
+    reloaded: 'أُعيد تحميل الإعدادات مباشرةً من البوابة.',
     saveFailed: err => `فشل الحفظ: ${err}`,
     reset: 'إعادة ضبط'
   },
@@ -1244,6 +1274,48 @@ const AR = {
       phone: 'يتفقد الهاتف',
       music: 'موسيقى هادئة'
     }
+  },
+  a11y: {
+    label: 'إمكانية الوصول إلى غرفة العمليات',
+    shortcuts: 'اختصارات لوحة المفاتيح',
+    shortcutsHint: 'j / k العرض التالي أو السابق · 1-5 افتح نظرة عامة، اللوحة، الأعضاء، الملفات، الرسم · r تحديث · a الأوامر · u نطاق أعلى · Esc إغلاق',
+    tabNext: 'العرض التالي',
+    tabPrev: 'العرض السابق',
+    tabOpened: name => `العرض ${name}`,
+    refreshed: 'تم تحديث الحالة',
+    paletteOpened: 'فُتحت لوحة الأوامر',
+    scopeUp: scope => `النطاق ${scope || 'الكل'}`,
+    closed: 'أُغلقت لوحة السرب',
+    localeSwitch: 'تبديل اللغة (الإنجليزية / العربية)',
+    tabPanel: name => `عرض ${name}`,
+    liveRegion: 'إعلانات حالة السرب'
+  },
+  lazy: {
+    label: 'تحميل التبويبات الكسول',
+    skeleton: 'جارٍ تحميل العرض…',
+    hydrated: n => `تم تحميل ${n} عروض`
+  },
+  standalone: {
+    label: 'غرفة عمليات السرب المستقلة',
+    title: 'سرب هيرميس',
+    mounted: 'تم تركيب غرفة العمليات',
+    mounting: 'جارٍ تركيب غرفة العمليات…',
+    mountFailed: 'تعذّر تركيب غرفة العمليات المستقلة',
+    retry: 'إعادة المحاولة'
   }
 }
 
+
+// ── bundle lookup for standalone / locale-override translation (28.21B) ──
+const SWARM_BUNDLES = { ar: AR, en: EN }
+
+export function lookupSwarmCopy(locale, key, ...args) {
+  const raw = String(locale || "en").trim().toLowerCase()
+  const table = SWARM_BUNDLES[raw.split(/[-_]/)[0]] || EN
+  const value = String(key || "")
+    .split(".")
+    .reduce((cur, part) => (cur && typeof cur === "object" ? cur[part] : undefined), table)
+  if (typeof value === "function") return String(value(...args))
+  if (typeof value === "string") return value
+  return undefined
+}
