@@ -123,6 +123,7 @@ def test_config_choices_and_defaults_parity():
         "tier3_overnight_policy",
         "activation_mode",
         "claims_enforce",
+        "sandbox_backend",
         "profile",
         "interaction_mode",
         "proactive_suggestions",

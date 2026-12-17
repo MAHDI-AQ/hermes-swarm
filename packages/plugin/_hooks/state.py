@@ -182,6 +182,8 @@ _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "enable_flamegraph_spans": bool(_POLICY_DEFAULTS.get("enable_flamegraph_spans", True)),
     "dynamic_topology_morph": bool(_POLICY_DEFAULTS.get("dynamic_topology_morph", True)),
     "record_globs": str(_POLICY_DEFAULTS.get("record_globs", "")),
+    "sandbox_backend": str(_POLICY_DEFAULTS.get("sandbox_backend", "auto")),
+    "cross_profile_repo_lock": bool(_POLICY_DEFAULTS.get("cross_profile_repo_lock", True)),
 }
 _DEFAULT_ACTIVATION_MODE: str = str(_POLICY_DEFAULTS.get("activation_mode", "dynamic") or "dynamic").strip().lower()
 _SHARED_RUNTIME_MOD_KEY = "_hermes_swarm_shared_runtime_v24"
