@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-30",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 30 holds: Direct-SSH devbox claims lock, ControlMaster opts inject, remote evidence works without local git",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"s\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"nested=ssh://devbox.example.com/src/nested/b.py\", \"name\": \"remote_claim_keys_canonical\", \"ok\": true}, {\"detail\": \"traversal and option-injection refused\", \"name\": \"remote_claim_inputs_validated\", \"ok\": true}, {\"detail\": \"{\\n  \\\"expires_in\\\": 120,\\n  \\\"holder\\\": \\\"holder-a\\\",\\n  \\\"item\\\": \\\"ssh:\\\\\\\\devbox.example.com\\\\\\\\src\\\\\\\\a.py\\\",\\n  \\\"key\\\": \\\"ssh://devbox.e\", \"name\": \"remote_claim_acquired\", \"ok\": true}, {\"detail\": \"{\\n  \\\"expires_in\\\": 120,\\n  \\\"holder\\\": \\\"holder-gpu\\\",\\n  \\\"item\\\": \\\"ssh:\\\\\\\\gpu-box.example.com\\\\\\\\src\\\\\\\\a.py\\\",\\n  \\\"key\\\": \\\"ssh://gpu-b\", \"name\": \"remote_claim_host_scoped\", \"ok\": true}, {\"detail\": \"{\\n  \\\"conflict_item\\\": \\\"ssh:\\\\\\\\devbox.example.com\\\\\\\\src\\\\\\\\a.py\\\",\\n  \\\"error\\\": \\\"remote path 'src/a.py' on devbox.example.com is \", \"name\": \"remote_claim_conflict_locked\", \"ok\": true}, {\"detail\": \"{\\n  \\\"expires_in\\\": 120,\\n  \\\"holder\\\": \\\"holder-b\\\",\\n  \\\"item\\\": \\\"ssh:\\\\\\\\devbox.example.com\\\\\\\\src\\\\\\\\b.py\\\",\\n  \\\"key\\\": \\\"ssh://devbox.e\", \"name\": \"remote_claim_other_path_free\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"expires_in\\\": 119,\\n    \\\"holder\\\": \\\"holder-a\\\",\\n    \\\"holder_label\\\": \\\"\\\",\\n    \\\"holder_session\\\": \\\"holder-a\\\",\\n    \\\"it\", \"name\": \"remote_conflict_query_lists_holder\", \"ok\": true}, {\"detail\": \"{\\n  \\\"expires_in\\\": 120,\\n  \\\"holder\\\": \\\"holder-b\\\",\\n  \\\"item\\\": \\\"ssh:\\\\\\\\devbox.example.com\\\\\\\\src\\\\\\\\a.py\\\",\\n  \\\"key\\\": \\\"ssh://devbox.e\", \"name\": \"remote_claim_release_reacquire\", \"ok\": true}, {\"detail\": \"-o ControlMaster=auto -o ControlPath=~/.ssh/hermes-swarm-%C -o ControlPersist=10m\", \"name\": \"controlmaster_opts\", \"ok\": true}, {\"detail\": \"{\\n  \\\"SWARM_REMOTE_SSH_HOST\\\": \\\"devbox.example.com\\\",\\n  \\\"SWARM_REMOTE_SSH_WORKDIR\\\": \\\"/opt/app\\\",\\n  \\\"SWARM_SSH_OPTS\\\": \\\"-o Con\", \"name\": \"remote_session_env_names_ssh_opts\", \"ok\": true}, {\"detail\": \"{\\n  \\\"names\\\": [\\n    \\\"SWARM_SSH_OPTS\\\"\\n  ],\\n  \\\"reason\\\": \\\"\\\",\\n  \\\"registered\\\": true\\n}\", \"name\": \"ssh_opts_registered_in_session_env\", \"ok\": true}, {\"detail\": \"ssh $SWARM_SSH_OPTS devbox.example.com 'cd /opt/app && pytest -q'\", \"name\": \"ssh_command_uses_swarm_ssh_opts\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-30\\\\remote-only-project\", \"name\": \"remote_project_has_no_git\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checksums\\\": {\\n    \\\"checksums\\\": {\\n      \\\"src/a.py\\\": \\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"name\": \"remote_evidence_packet_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"captured_ts\\\": 1797489274.3957694,\\n  \\\"cmd\\\": \\\"pytest -q\\\",\\n  \\\"duration_timeout_s\\\": 300,\\n  \\\"evidence\\\": true,\\n  \\\"evidenc\", \"name\": \"remote_evidence_cmd_passed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checksums\\\": {\\n    \\\"src/a.py\\\": \\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\",\\n    \\\"src/b.py\\\": \\\"\", \"name\": \"remote_diff_and_checksums_captured\", \"ok\": true}, {\"detail\": \"[\\n  \\\"ssh $SWARM_SSH_OPTS devbox.example.com 'cd /srv/app && pytest -q'\\\",\\n  \\\"ssh $SWARM_SSH_OPTS devbox.example.com 'cd /\", \"name\": \"every_remote_call_used_ssh_opts\", \"ok\": true}, {\"detail\": \"{\\n  \\\"captured_ts\\\": 1797489274.3957694,\\n  \\\"cmd\\\": \\\"pytest -q FAIL_EVIDENCE\\\",\\n  \\\"duration_timeout_s\\\": 300,\\n  \\\"evidence\\\": tr\", \"name\": \"remote_evidence_failure_is_honest\", \"ok\": true}, {\"detail\": \"{\\n  \\\"benchmark_cmd\\\": \\\"python bench.py BENCHMARK_LATENCY\\\",\\n  \\\"cmd\\\": \\\"python bench.py BENCHMARK_LATENCY\\\",\\n  \\\"direction\\\": \\\"\", \"name\": \"remote_benchmark_math\", \"ok\": true}, {\"detail\": \"{\\n  \\\"benchmark_cmd\\\": \\\"python bench.py BENCHMARK_LATENCY\\\",\\n  \\\"cmd\\\": \\\"python bench.py BENCHMARK_LATENCY\\\",\\n  \\\"direction\\\": \\\"\", \"name\": \"remote_benchmark_target_pass\", \"ok\": true}, {\"detail\": \"no .git in remote-only project\", \"name\": \"remote_capture_created_no_local_git\", \"ok\": true}, {\"detail\": \"{\\n  \\\"configured\\\": true,\\n  \\\"control_persist\\\": \\\"15m\\\",\\n  \\\"host\\\": \\\"deploy@devbox.example.com\\\",\\n  \\\"identity_file\\\": \\\"\\\",\\n  \\\"por\", \"name\": \"remote_ssh_config_from_project_yaml\", \"ok\": true}, {\"detail\": \"{\\n  \\\"configured\\\": true,\\n  \\\"control_persist\\\": \\\"10m\\\",\\n  \\\"host\\\": \\\"ops@cluster-host\\\",\\n  \\\"identity_file\\\": \\\"\\\",\\n  \\\"port\\\": null,\", \"name\": \"remote_ssh_config_from_ops_log\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elap\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-30\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.625, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.12 (ssh_host, remote_relpath) claim lock, SWARM_SSH_OPTS ControlMaster, remote evidence/benchmark\", \"production_gaps\": [], \"scenario\": 30, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-30-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Direct-SSH devbox claims lock, ControlMaster opts inject, remote evidence works without local git\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_30"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 30,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.625,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.12 (ssh_host, remote_relpath) claim lock, SWARM_SSH_OPTS ControlMaster, remote evidence/benchmark",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 27,
+      "checks_passed": 27
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

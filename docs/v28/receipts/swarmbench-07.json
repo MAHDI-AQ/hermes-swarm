@@ -1,0 +1,80 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-07",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 07 holds: Provider outage parks the lane for zero burned attempts and resumes after sleep",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"fault\\\": \\\"429\\\",\\n  \\\"retry_after\\\": \\\"7\\\",\\n  \\\"status\\\": 429\\n}\", \"name\": \"rate_limit_surfaced\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"RemoteDisconnected: Remote end closed connection without response\\\",\\n  \\\"fault\\\": \\\"refused\\\",\\n  \\\"status\\\": 0\\n}\", \"name\": \"connection_refused_surfaced\", \"ok\": true}, {\"detail\": \"calls=2\", \"name\": \"two_faults_served\", \"ok\": true}, {\"detail\": \"True\", \"name\": \"lane_parked\", \"ok\": true}, {\"detail\": \"{\\n  \\\"asked_by\\\": \\\"coder-1@sw-bench-cenario-07-0\\\",\\n  \\\"kind\\\": \\\"provider_outage\\\",\\n  \\\"lanes\\\": [\\n    \\\"coder-1@sw-bench-cenario-07-0\\\"\\n  ],\\n  \\\"reason\\\": \\\"mock provider quota exceeded\\\",\\n  \\\"resume\\\": \\\"swarm_resume\\\",\\n  \\\"status\\\": 429,\\n  \\\"ts\\\": 1797489076.8577516\\n}\", \"name\": \"pause_recorded\", \"ok\": true}, {\"detail\": \"waiting\", \"name\": \"lane_waiting_not_failed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"muted\\\": true,\\n  \\\"provider_pause\\\": {\\n    \\\"asked_by\\\": \\\"coder-1@sw-bench-cenario-07-0\\\",\\n    \\\"kind\\\": \\\"provider_outage\\\",\\n    \\\"lanes\\\": [\\n      \\\"coder-1@sw-bench-cenario-07-0\\\"\\n    ],\\n    \\\"reason\\\": \\\"mock provider quota exceeded\\\",\\n    \\\"resume\\\": \\\"swarm_resume\\\",\\n    \\\"status\\\": 429,\\n    \\\"ts\\\": 1797474676.857\", \"name\": \"pause_survives_sleep\", \"ok\": true}, {\"detail\": \"model calls=2 while parked\", \"name\": \"zero_burned_attempts\", \"ok\": true}, {\"detail\": \"1->1\", \"name\": \"attempt_untouched_by_pause\", \"ok\": true}, {\"detail\": \"waiting\", \"name\": \"lane_not_killed_by_sleep\", \"ok\": true}, {\"detail\": \"{\\n  \\\"kind\\\": \\\"provider_outage\\\",\\n  \\\"ok\\\": true,\\n  \\\"resumed\\\": true,\\n  \\\"woken\\\": [\\n    \\\"coder-1@sw-bench-cenario-07-0\\\"\\n  ]\\n}\", \"name\": \"resume_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"kind\\\": \\\"provider_outage\\\",\\n  \\\"ok\\\": true,\\n  \\\"resumed\\\": true,\\n  \\\"woken\\\": [\\n    \\\"coder-1@sw-bench-cenario-07-0\\\"\\n  ]\\n}\", \"name\": \"resume_changed_state\", \"ok\": true}, {\"detail\": \"no pause record remains\", \"name\": \"pause_cleared\", \"ok\": true}, {\"detail\": \"{\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"no provider pause\\\",\\n  \\\"resumed\\\": false\\n}\", \"name\": \"resume_idempotent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"arguments\\\": {\\n    \\\"content\\\": \\\"export const value = 7;\\\\n\\\",\\n    \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-07\\\\\\\\repo\\\\\\\\app.js\\\"\\n  },\\n  \\\"content\\\": \\\"\\\",\\n  \\\"finish_reason\\\": \\\"tool_calls\\\",\\n  \\\"saw_done\\\": true,\\n  \\\"status\\\": 200,\\n  \\\"tool\\\": \\\"write_file\\\",\\n  \\\"tool_call_id\\\"\", \"name\": \"provider_answers_after_resume\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 24,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-07\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\swarm-bus\\\\\\\\wt\\\\\\\\ddaf40476b24\\\\\\\\app.js\\\"\\n}\", \"name\": \"lane_completes_after_resume\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 31.0,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 3,\\n  \\\"lease_fold\\\": {\\n    \\\"attempt\\\": 1,\\n    \\\"carried_dead_ends\\\": [],\\n    \\\"dead_ends\\\": [],\\n    \\\"deleted\\\": true,\\n    \\\"deleted_lease_dir\\\": true,\\n    \\\"evidence_lines\\\": [],\\n    \\\"evidence_path\\\": \\\"C:\\\\\\\\Us\", \"name\": \"submit_after_resume\", \"ok\": true}, {\"detail\": \"CHANGES.md updated\", \"name\": \"second_lane_submit\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-07-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"no escape latch from the outage\", \"name\": \"zero_false_stall_kills\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 6, \"cold_start_s\": 0.453, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"pause\": {\"kind\": \"provider_outage\", \"lanes\": [\"coder-1@sw-bench-cenario-07-0\"], \"resume\": \"swarm_resume\", \"status\": 429}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [\"human_interrupts\"], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"human-interrupt metric is exempt on this row: an outage alert is not a false positive\"], \"plan_row\": \"Provider outage and laptop sleep (429 + refused, 4 h tick jump, clean /swarm resume)\", \"production_gaps\": [], \"scenario\": 7, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-07-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Provider outage parks the lane for zero burned attempts and resumes after sleep\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_07"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 7,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 6,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.453,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [
+        "human_interrupts"
+      ],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "pause": {
+          "kind": "provider_outage",
+          "status": 429,
+          "lanes": [
+            "coder-1@sw-bench-cenario-07-0"
+          ],
+          "resume": "swarm_resume"
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Provider outage and laptop sleep (429 + refused, 4 h tick jump, clean /swarm resume)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 21,
+      "checks_passed": 21
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

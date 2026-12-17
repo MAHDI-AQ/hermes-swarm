@@ -47,7 +47,8 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | done | `3edaffc` (merge of pod `7494e95`, 28.21A) + `3b2a185` (merge of pod `341b22d`, 28.21B; integration `e6ae282`, `fe58088`) | [run 49960243374](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49960243374) at `76d9230`, 8/8 jobs success (the run measuring the 28.20/28.21 integration docs head) | `python -m pytest packages/plugin/tests/test_v28_21a_native_surfaces.py tests/test_v28_21b_ui.py -q` -> `15 passed, 1 skipped` (Python 3.11.15; skip: hermes-agent cron blueprint catalog not importable locally); desktop bundle build + surface/wave4c/browser checks -> `ALL CHECKS PASSED` | 28.21A: authenticated `GET /ui` shell (`dashboard/standalone_ui.py`), scoped messaging cards, 8-hook Kanban sync, sandbox burst backends, cross-profile repo lock, RPC/CLI wiring (`__init__.py`), `en`/`ar` RTL locale packs and installer parity. 28.21B: standalone `/ui` mount, lazy tabs, keyboard a11y, live settings reload and EN/AR RTL UI in `packages/desktop/src/*`. Integration fix `fe58088` adds the `sandbox_backend`/`cross_profile_repo_lock` config defaults/choices and feature-catalog entries. Known note: locale packs parse with 24 matching keys per locale, but a host-side locale key warning remains to reconcile; CLI surface wiring landed in the surface-wiring merge `a473add` (see *Surface wiring*). |
 | **Surface** | Surface wiring: deferred CLI verbs (`/swarm split`, `watch-pr`, `save-workflow`, `hygiene`, `learn-voice`, `crystallize`, `eval`, `onboard`, `import-memory`, `evolution`, `/swarm undo --external`) and `hive_review(action='commit')` + Round-2 flip justification | done | `a473add` (merge of `c3a292b`, wave/surface-wiring) + `c46adba` (schema `commit` enum) | this docs head (pushed with this commit; docs-head CI run measures `a473add` + `c46adba` as ancestors) | `python -m pytest packages/plugin/tests/test_v28_surface_wiring.py -q` -> `9 passed`; focused wave + schema tests -> `89 passed, 1 skipped` (Python `3.11.15`); `surface.test.mjs` / `wave4c.test.mjs` / `browser_verify.mjs` -> all passed | Merged `wave/surface-wiring` (`c3a292b`) with `--no-ff`, zero conflicts; branch preserved, `master` and tags untouched. `hive_review` schema enum now advertises `commit` and the cold-chat diet action contract stays in lockstep. |
 | **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | in progress | `94e9755` (merge of pod `be8394e`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_22_marketplace_compliance.py -q` -> `12 passed, 1 skipped` (Python 3.11.15; skip: no `hermes` CLI on the test PATH — the live doctor/validate gates run blocking in CI `host-doctor`) | Manifest declares `provides_middleware: [tool_request]`; catalog admission draft `docs/v28/plugin-catalog-entry.yaml`; blocking `doctor --ci` / `validate --install-deps` and 3-OS clean-profile lifecycle in `.github/workflows/ci.yml`; `scripts/install.py --lifecycle`; `docs/MARKETPLACE-CHECKLIST.md` 36 rows (`34 PASS`, `2 UNVERIFIED`: rows 30 and 33). |
-| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | in progress | `056573b` (merge of pod `243306c`, 28.23A packs only) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_23a_packs_gallery.py -q` -> `8 passed` (Python 3.11.15) | 28.23A ships the 12 editable gallery packs under `packages/plugin/packs/` plus `packs/README.md` and the gallery tests. Remaining, not done: 28.23B `SwarmBench v28` 46 scenarios, multi-domain live lab, release version bump/catalog admission; the plan's 12-item sign-off checklist stays open. |
+| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | in progress | `056573b` (merge of pod `243306c`, 28.23A packs only) + `3a7876f` (28.23B registry/MAX_SCENARIO/receipt integration; scenario merges `73922fb`, `07d4e32`, `5b39343`, `58bae04`) | local only (final integration docs head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_23a_packs_gallery.py -q` -> `8 passed` (Python 3.11.15); see **28.23B** row for the 46-row SwarmBench and live-lab evidence | 28.23A ships the 12 editable gallery packs under `packages/plugin/packs/` plus `packs/README.md` and the gallery tests. 28.23B ships SwarmBench rows 16–46 registered for the full 46-row suite (`docs/v28/receipts/`, 46/46 PASS) and the real-model WSL live-lab report (`docs/v28/live-lab-report.md`, **FAIL**). **Not done:** the live-lab FAIL gate blocks `release/0.28.0`; version bump/catalog admission and the plan's 12-item sign-off checklist remain open. |
+| **28.23B** | `SwarmBench v28` 46-scenario registry (`s16`–`s46`), `MAX_SCENARIO = 46`, v28 receipt archive, real-model WSL live lab (FAIL gate) | in progress | `3a7876f` (integration commit on `v28-master`; bench-pod merges `73922fb`, `07d4e32`, `5b39343`, `58bae04`) | pushed final docs head (CI run pending; local verification only) | `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v28/receipts --tag v28.23b-46` -> **46/46 PASS, 0 production gaps** (`swarmbench-v28.23b-46-3a7876f.json`); `python -m pytest packages/plugin/tests/test_v28_23b_rows_16_25.py packages/plugin/tests/test_v28_23b_rows_26_36.py packages/plugin/tests/test_v28_23b_rows_37_46.py -q` -> `37 passed` (Python 3.11.15) | All 46 rows registered in `scenarios/__init__.py`; `MAX_SCENARIO = 46`; receipt/redaction/plan-row/wave tests updated for 46 rows. Integration fixes (test harness only): row 15 ignores host `tools.*` desktop tool modules loaded by the Hermes registry; row 32 fixture id `task-1` -> `job-1` to avoid the `sk-` provider-literal false positive. **Live lab:** `docs/v28/live-lab-report.md` is **FAIL** — seat-to-scope binding (`no_scope`), steps stuck `pending`, coordinator ended while seat ran, auto-started gateway exited mid-run. Those production defects are separate pods and were not fixed here. **Release `0.28.0` is NOT done** (no version bump/tag/catalog admission); `release/0.28.0` remains open. |
 
 ## How a row is filled
 
@@ -1056,6 +1057,44 @@ contract in lockstep. No DDL: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2
 - [x] Schema/doc truth: no DDL (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables);
       `docs/ARCHITECTURE.md` §2 regenerated last with `python scripts/verify_doc_truth.py --write`;
       `scripts/verify_doc_truth.py` -> `doc truth: OK`.
+
+### Integration verification (wave 28.23B SwarmBench 46 + live lab FAIL)
+
+- [x] Merged in order onto `v28-master` from `4f90dda` with `--no-ff` merge commits:
+      `73922fb` (wave/28.23b-1, pod `683b9d4`), `07d4e32` (wave/28.23b-2, pod `ac18ce5`),
+      `5b39343` (wave/28.23b-3, pod `aa5d020`) and `58bae04` (wave/28.23-live-lab, pod `90ef2a6`).
+      Zero textual conflicts; branches preserved; `master` and tags untouched.
+- [x] Integration commit `3a7876f`: registered all `s16`–`s46` scenarios in
+      `packages/plugin/tests/swarmbench/scenarios/__init__.py` (46 entries, numbers 1–46), bumped
+      `record.MAX_SCENARIO = 46`, updated plan-row/wave-5/receipt tests for the 46-row suite and
+      added `docs/v28/receipts/` (receipt + 46 sidecars). Test-harness-only fixes: row 15 ignores
+      host `tools.*` desktop tool modules loaded by the Hermes registry; row 32 fixture id
+      `task-1` -> `job-1` to avoid the `sk-` provider-literal false positive.
+- [x] Targeted tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_23b_rows_16_25.py packages/plugin/tests/test_v28_23b_rows_26_36.py packages/plugin/tests/test_v28_23b_rows_37_46.py -q`
+      -> `37 passed`; `python -m pytest packages/plugin/tests/swarmbench/test_receipt_redaction.py packages/plugin/tests/swarmbench/test_swarmbench.py -q -k "receipt or archived or partial"`
+      -> `23 passed, 1 skipped` (legacy v27 receipt tests plus the new v28 receipt).
+- [x] Full 46-row SwarmBench at code head `3a7876f`:
+      `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v28/receipts --tag v28.23b-46`
+      -> **46/46 PASS, 0 failed, 0 production gaps**, receipt
+      `docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json` (`tag_commit` empty: `v28.23b-46` is
+      a label, not a git tag; `git_describe = v0.26.0-109-g3a7876f`).
+- [x] Real-model WSL live lab: `docs/v28/live-lab-report.md` records **FAIL** for the
+      `v28.0.0`/`0.28.0` release gate — install/verify/doctor/route smoke passed, but the live
+      swarm never completed (seat-to-scope binding `no_scope`, steps stuck `pending`, coordinator
+      stopped while its seat ran, auto-started gateway exited mid-run). Those production defects
+      are separate pods and are deliberately not fixed here.
+- [x] Schema/doc truth: no DDL (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables);
+      `docs/ARCHITECTURE.md` §2 regenerated last with `python scripts/verify_doc_truth.py --write`;
+      `scripts/verify_doc_truth.py` -> `doc truth: OK`.
+- [ ] **Release `0.28.0` NOT done:** version carriers remain at `27.0.0` (no bump/tag/catalog
+      admission), wave row 28.23B stays `in progress`, and the live-lab FAIL gate blocks
+      `release/0.28.0`.
+
+**Integration residuals (named, not silent).** Wave rows 28.23 and 28.23B stay `in progress` until
+the pushed CI run measuring this integration docs head is green; the real-model live lab is a FAIL
+gate whose production defects (scope binding, coordinator resumption, gateway idle-exit) belong to
+separate pods; `release/0.28.0` is not done.
 
 ### Integration verification (waves 28.22 → 28.23A)
 

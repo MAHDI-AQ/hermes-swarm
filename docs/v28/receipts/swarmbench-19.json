@@ -1,0 +1,88 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-19",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 19 holds: advanced-delegation routes and profile routes are reused read-only, micro-calls ride ctx.llm, and the ACP seat stays clamped to the lane worktree",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"\", \"name\": \"plugin_registration_installs_route_bridge\", \"ok\": true}, {\"detail\": \"\", \"name\": \"snapshot_lists_fast_deep_local_routes\", \"ok\": true}, {\"detail\": \"\", \"name\": \"snapshot_lists_profile_routes\", \"ok\": true}, {\"detail\": \"\", \"name\": \"snapshot_never_exposes_secret_values\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fast_route_resolves_model_provider_effort_and_tier\", \"ok\": true}, {\"detail\": \"\", \"name\": \"deep_route_keeps_fallback_providers\", \"ok\": true}, {\"detail\": \"\", \"name\": \"local_route_uses_base_url_without_provider\", \"ok\": true}, {\"detail\": \"\", \"name\": \"unknown_route_is_refused_with_available_list\", \"ok\": true}, {\"detail\": \"\", \"name\": \"profile_route_work_resolves_profile_home_model_and_provider\", \"ok\": true}, {\"detail\": \"\", \"name\": \"unknown_profile_route_is_refused\", \"ok\": true}, {\"detail\": \"\", \"name\": \"role_file_binds_coder_to_deep_route\", \"ok\": true}, {\"detail\": \"\", \"name\": \"project_role_map_binds_verifier_to_work_profile_route\", \"ok\": true}, {\"detail\": \"\", \"name\": \"routes_text_is_read_only_and_points_to_host_config\", \"ok\": true}, {\"detail\": \"\", \"name\": \"auxiliary_tasks_register_once\", \"ok\": true}, {\"detail\": \"\", \"name\": \"auxiliary_tasks_second_call_is_idempotent\", \"ok\": true}, {\"detail\": \"\", \"name\": \"micro_call_routes_through_ctx_llm\", \"ok\": true}, {\"detail\": \"\", \"name\": \"micro_call_passes_system_user_messages_and_task_kwargs\", \"ok\": true}, {\"detail\": \"\", \"name\": \"micro_call_aliases_route_to_registered_tasks\", \"ok\": true}, {\"detail\": \"\", \"name\": \"micro_call_degrades_typed_on_missing_llm_unknown_task_and_trust_denial\", \"ok\": true}, {\"detail\": \"\", \"name\": \"zero_competing_delegation_provider_registered\", \"ok\": true}, {\"detail\": \"\", \"name\": \"hive_spawn_route_binding_applies_route_overrides\", \"ok\": true}, {\"detail\": \"\", \"name\": \"hive_spawn_route_binding_writes_packet_without_secrets\", \"ok\": true}, {\"detail\": \"\", \"name\": \"hive_spawn_profile_route_binding_resolves_profile_model_and_provider\", \"ok\": true}, {\"detail\": \"\", \"name\": \"spawn_bridge_is_idempotent\", \"ok\": true}, {\"detail\": \"\", \"name\": \"swarm_routes_text_lists_routes_and_points_to_host_config\", \"ok\": true}, {\"detail\": \"\", \"name\": \"coder_lane_has_an_isolated_worktree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"acp_seat_runs_confined_to_lane_worktree\", \"ok\": true}, {\"detail\": \"\", \"name\": \"acp_seat_clamps_depth_to_one\", \"ok\": true}, {\"detail\": \"\", \"name\": \"acp_turn_writes_only_inside_the_worktree_and_closes_the_client\", \"ok\": true}, {\"detail\": \"\", \"name\": \"acp_seat_refuses_missing_worktree_without_project_root_fallback\", \"ok\": true}, {\"detail\": \"\", \"name\": \"acp_seat_post_turn_verifier_failure_is_typed\", \"ok\": true}, {\"detail\": \"\", \"name\": \"host_adapter_exposes_optional_seams_without_changing_the_five\", \"ok\": true}, {\"detail\": \"\", \"name\": \"host_acp_client_seam_resolves_agent_acp_client\", \"ok\": true}, {\"detail\": \"\", \"name\": \"coder_one_landed_edit\", \"ok\": true}, {\"detail\": \"\", \"name\": \"coder_two_landed_docs\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verifier_records_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 6, \"cold_start_s\": 0.812, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"s19\": {\"acp_cwd_confined\": true, \"auxiliary_tasks\": [\"hermes_swarm_steward\", \"hermes_swarm_canonicalizer\", \"hermes_swarm_utterance_classifier\"], \"delegation_providers_registered\": 0, \"profiles\": [\"work\", \"lab\"], \"routes\": [\"fast\", \"deep\", \"local\"]}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.2 companion delegation and ACP: fast/deep/local & profile_routes reuse, zero DelegationProvider collision, ctx.llm micro-calls, worktree-clamped agent.acp_client\", \"production_gaps\": [], \"scenario\": 19, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-19-0\"], \"steps\": true, \"summary\": true}, \"title\": \"advanced-delegation routes and profile routes are reused read-only, micro-calls ride ctx.llm, and the ACP seat stays clamped to the lane worktree\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_19"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 19,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 6,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.812,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "s19": {
+          "routes": [
+            "fast",
+            "deep",
+            "local"
+          ],
+          "profiles": [
+            "work",
+            "lab"
+          ],
+          "auxiliary_tasks": [
+            "hermes_swarm_steward",
+            "hermes_swarm_canonicalizer",
+            "hermes_swarm_utterance_classifier"
+          ],
+          "delegation_providers_registered": 0,
+          "acp_cwd_confined": true
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.2 companion delegation and ACP: fast/deep/local & profile_routes reuse, zero DelegationProvider collision, ctx.llm micro-calls, worktree-clamped agent.acp_client",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 37,
+      "checks_passed": 37
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

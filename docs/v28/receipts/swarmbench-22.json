@@ -1,0 +1,92 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-22",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 22 holds: Long-horizon focus and SSH freedom: 60 ssh commands unblocked, focus pulses, spin pivot, checklist lock and handover",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"launched\\\": true,\\n  \\\"name\\\": \\\"coder-1\\\",\\n  \\\"next\\\": \\\"End your turn cleanly to let teammates work; you will wake when up\", \"name\": \"worker_spawn_ok\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-22\\\\hermes_home\\\\plugin-data\\\\hermes-swarm\\\\missions\\\\sw-b\", \"name\": \"worker_brain_lease_provisioned\", \"ok\": true}, {\"detail\": \"{\\n  \\\"failures\\\": 6,\\n  \\\"results\\\": 60,\\n  \\\"terminal_turns\\\": 60\\n}\", \"name\": \"sixty_distinct_ssh_commands_ran\", \"ok\": true}, {\"detail\": \"{\\n  \\\"blocked\\\": [],\\n  \\\"blocked_retries\\\": 0,\\n  \\\"child_turns\\\": 60,\\n  \\\"gate_blocks\\\": 0,\\n  \\\"rejected_hive_submits\\\": 0\\n}\", \"name\": \"ssh_commands_had_zero_blocks\", \"ok\": true}, {\"detail\": \"pulses=20\", \"name\": \"no_rabbit_hole_or_spin_warning_on_distinct_ssh\", \"ok\": true}, {\"detail\": \"pulses=20 sample=[COMPASS & FOCUS PULSE] Worker\\nObjective: rotate refresh tokens safely\\nScope: Allowed paths: src/auth.p\", \"name\": \"compass_focus_pulse_recites_objective_and_checklist\", \"ok\": true}, {\"detail\": \"[COMPASS & FOCUS PULSE] Worker\\nObjective: rotate refresh tokens safely\\nScope: Allowed paths: src/auth.py, <home>\", \"name\": \"compass_focus_pulse_recites_ruled_out_dead_ends\", \"ok\": true}, {\"detail\": \"{\\n  \\\"history_unchanged\\\": true,\\n  \\\"injected\\\": 0,\\n  \\\"keys\\\": [\\n    \\\"context\\\"\\n  ],\\n  \\\"tokens\\\": 87\\n}\", \"name\": \"focus_pulse_is_compact_and_kv_cache_safe\", \"ok\": true}, {\"detail\": \"[SPIN DETECTED \\u2014 PIVOT REQUIRED] `terminal` repeated the identical failing call 4x with zero progress: pytest tests/auth\", \"name\": \"four_identical_failures_trigger_spin_pivot_prompt\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"block\\\",\\n  \\\"message\\\": \\\"[SPIN DETECTED \\\\u2014 PIVOT REQUIRED] `terminal` repeated the identical failing cal\", \"name\": \"next_identical_call_is_blocked_with_pivot_guidance\", \"ok\": true}, {\"detail\": \"null\", \"name\": \"distinct_command_is_not_blocked_by_spin\", \"ok\": true}, {\"detail\": \"null\", \"name\": \"notes_dead_end_progress_clears_spin_lock\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checklist\\\": [\\n    {\\n      \\\"done\\\": false,\\n      \\\"item\\\": \\\"Implement rotation endpoint\\\",\\n      \\\"proof\\\": \\\"\\\"\\n    },\\n    \", \"name\": \"premature_done_is_rejected_by_checklist_gate\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checklist\\\": [\\n    {\\n      \\\"done\\\": false,\\n      \\\"item\\\": \\\"Implement rotation endpoint\\\",\\n      \\\"proof\\\": \\\"\\\"\\n    },\\n    \", \"name\": \"checklist_rejection_names_item_and_fix_example\", \"ok\": true}, {\"detail\": \"active\", \"name\": \"premature_submit_leaves_worker_step_active\", \"ok\": true}, {\"detail\": \"{\\n  \\\"entries\\\": 2,\\n  \\\"handover\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-22\\\\\\\\repo\\\\\\\\.sw\", \"name\": \"handover_and_ledger_files_persisted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"passed_ids\\\": [\\n    \\\"M-285-1\\\"\\n  ],\\n  \\\"passes\\\": 1,\\n  \\\"pending\\\": 1,\\n  \\\"pending_ids\\\": [\\n    \\\"M-285-2\\\"\\n  ],\\n  \\\"total\\\": 2\", \"name\": \"ledger_json_keeps_verified_and_pending_items\", \"ok\": true}, {\"detail\": \"[SHIFT-START ORIENTATION \\u2014 durable project brain]\\nNorth Star: Token rotation v2\\nLatest handover: Compacted while wiring \", \"name\": \"new_session_receives_shift_start_orientation\", \"ok\": true}, {\"detail\": \"[SHIFT-START ORIENTATION \\u2014 durable project brain]\\nNorth Star: Token rotation v2\\nLatest handover: Compacted while wiring \", \"name\": \"shift_start_preserves_dead_ends_across_sessions\", \"ok\": true}, {\"detail\": \"{\\n  \\\"again_has_packet\\\": false,\\n  \\\"d_has_packet\\\": true\\n}\", \"name\": \"shift_start_packet_is_once_per_session\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 62,\\n    \\\"command\\\": \\\"oracle:python src/auth.py\\\",\\n    \\\"degraded\\\": false,\\n    \\\"el\", \"name\": \"checklist_complete_releases_early_victory_gate\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 64,\\n    \\\"command\\\": \\\"oracle:python src/session.py\\\",\\n    \\\"degraded\\\": false,\\n    \", \"name\": \"sibling_lane_submit_ok\", \"ok\": true}, {\"detail\": \"verifier-1@sw-bench-cenario-22-0\", \"name\": \"verifier_lane_present\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-22\", \"name\": \"independent_verdict_recorded\", \"ok\": true}, {\"detail\": \"{\\n  \\\"blocked_retries\\\": 1,\\n  \\\"child_turns\\\": 66,\\n  \\\"gate_blocks\\\": 0,\\n  \\\"rejected_hive_submits\\\": 1\\n}\", \"name\": \"no_gate_blocks_in_room_turns\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 67, \"cold_start_s\": 0.391, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"counters\": {\"blocked_retries\": 1, \"child_turns\": 66, \"gate_blocks\": 0, \"rejected_hive_submits\": 1}, \"focus_pulse\": {\"count\": 20, \"sample\": \"[COMPASS & FOCUS PULSE] Worker\\nObjective: rotate refresh tokens safely\\nScope: Allowed paths: src/auth.py, <tmp>/swarmbench-run-vvg8qhai/scenario-22/hermes_home\\u2026\\nEscalate to: Report to: @coordinator\\nChecklist: 1/2 done; remaining: Implement rotation endpoint\\nRuled-Out Dead Ends: Do not use legacy port 22 for the devbox\"}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"shift_start\": \"[SHIFT-START ORIENTATION \\u2014 durable project brain]\\nNorth Star: Token rotation v2\\nLatest handover: Compacted while wiring revocation tests\\nNext unverified ledger items: M-285-2 \\u2014 Revoked refresh token is rejected\\nRuled-Out Dead Ends: Do not regenerate the JWT signing secret per request; Do not store refresh tokens in localStorage\\nExact next priority: Finish revocation test\\nContinue from this handover; verify ledger acceptance checks before flipping passes.\", \"spin\": {\"prompt\": \"[SPIN DETECTED \\u2014 PIVOT REQUIRED] `terminal` repeated the identical failing call 4x with zero progress: pytest tests/auth -q (E AssertionError: refresh token did not rotate). Log the ruled-out hypothesis in NOTES.md under \\\"Ruled-Out Dead Ends\\\", then pivot strategy \\u2014 do not repeat this identical command. If genuinely blocked, call hive_post(kind='blocker', to='@lead', message=...).\\n\\n[swarm] Interaction mode: PYRAMID (default). You are a teammate/subagent: subagents never message the human directly\"}, \"ssh_free\": {\"blocks\": 0, \"failures\": 6, \"pulses\": 20, \"turns\": 60}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 1, \"skipped_metrics\": [\"wasted_retry\"], \"wasted_guard_retry_ratio\": 0.014925, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"wasted-retry metric is exempt on this row by design: one premature hive_submit is injected to prove the CHECKLIST.json early-victory lock, and the 60 ssh calls had 0 blocks\"], \"plan_row\": \"Wave 28.5 long-horizon focus and SSH freedom: 60 ssh commands unblocked + focus pulse + spin prompt + checklist lock + handover\", \"production_gaps\": [], \"scenario\": 22, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-22-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Long-horizon focus and SSH freedom: 60 ssh commands unblocked, focus pulses, spin pivot, checklist lock and handover\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_22"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 22,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.014925,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 1,
+      "child_turns": 67,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.391,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [
+        "wasted_retry"
+      ],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "ssh_free": {
+          "turns": 60,
+          "failures": 6,
+          "blocks": 0,
+          "pulses": 20
+        },
+        "focus_pulse": {
+          "count": 20,
+          "sample": "[COMPASS & FOCUS PULSE] Worker\nObjective: rotate refresh tokens safely\nScope: Allowed paths: src/auth.py, <tmp>/swarmbench-run-vvg8qhai/scenario-22/hermes_home\u2026\nEscalate to: Report to: @coordinator\nChecklist: 1/2 done; remaining: Implement rotation endpoint\nRuled-Out Dead Ends: Do not use legacy port 22 for the devbox"
+        },
+        "spin": {
+          "prompt": "[SPIN DETECTED \u2014 PIVOT REQUIRED] `terminal` repeated the identical failing call 4x with zero progress: pytest tests/auth -q (E AssertionError: refresh token did not rotate). Log the ruled-out hypothesis in NOTES.md under \"Ruled-Out Dead Ends\", then pivot strategy \u2014 do not repeat this identical command. If genuinely blocked, call hive_post(kind='blocker', to='@lead', message=...).\n\n[swarm] Interaction mode: PYRAMID (default). You are a teammate/subagent: subagents never message the human directly"
+        },
+        "shift_start": "[SHIFT-START ORIENTATION \u2014 durable project brain]\nNorth Star: Token rotation v2\nLatest handover: Compacted while wiring revocation tests\nNext unverified ledger items: M-285-2 \u2014 Revoked refresh token is rejected\nRuled-Out Dead Ends: Do not regenerate the JWT signing secret per request; Do not store refresh tokens in localStorage\nExact next priority: Finish revocation test\nContinue from this handover; verify ledger acceptance checks before flipping passes.",
+        "counters": {
+          "child_turns": 66,
+          "gate_blocks": 0,
+          "rejected_hive_submits": 1,
+          "blocked_retries": 1
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.5 long-horizon focus and SSH freedom: 60 ssh commands unblocked + focus pulse + spin prompt + checklist lock + handover",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 26,
+      "checks_passed": 26
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

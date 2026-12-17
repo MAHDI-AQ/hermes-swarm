@@ -1,0 +1,105 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-43",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 43 holds: Scoped gateway callbacks never swallow core buttons, 8 Kanban hooks sync without private refs, and 7 sandbox backends burst",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"audience\\\": \\\"human\\\",\\n  \\\"board_seq\\\": 2,\\n  \\\"holder\\\": \\\"owner\\\",\\n  \\\"level\\\": 4,\\n  \\\"message_id\\\": 2,\\n  \\\"ok\\\": true,\\n  \\\"scope_\", \"name\": \"escalation_opened\", \"ok\": true}, {\"detail\": \"{\\n  \\\"handled\\\": false,\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"out_of_scope\\\"\\n}\", \"name\": \"slack_core_button_not_swallowed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"approve\\\",\\n  \\\"actor_id\\\": \\\"owner_1\\\",\\n  \\\"answer\\\": \\\"approved\\\",\\n  \\\"card\\\": {\\n    \\\"body\\\": \\\"approved\\\",\\n    \\\"butto\", \"name\": \"slack_scoped_approve_resolves_escalation\", \"ok\": true}, {\"detail\": \"{\\n  \\\"body\\\": \\\"approved\\\",\\n  \\\"buttons\\\": [\\n    {\\n      \\\"action\\\": \\\"option\\\",\\n      \\\"id\\\": \\\"swarm:option\\\",\\n      \\\"label\\\": \\\"Choos\", \"name\": \"scoped_card_buttons_are_namespaced\", \"ok\": true}, {\"detail\": \"{\\n  \\\"body\\\": \\\"\\\",\\n  \\\"buttons\\\": [\\n    {\\n      \\\"action\\\": \\\"approve\\\",\\n      \\\"id\\\": \\\"swarm:approve\\\",\\n      \\\"label\\\": \\\"\\\\u0645\\\\u064\", \"name\": \"progress_card_localised_and_scoped\", \"ok\": true}, {\"detail\": \"swarm: prefix\", \"name\": \"action_scoping_predicate\", \"ok\": true}, {\"detail\": \"{\\n  \\\"discord\\\": {\\n    \\\"foreign_ignored\\\": true,\\n    \\\"ok\\\": true\\n  },\\n  \\\"matrix\\\": {\\n    \\\"foreign_ignored\\\": true,\\n    \\\"ok\\\": t\", \"name\": \"all_platform_callbacks_resolve_scoped_escalations\", \"ok\": true}, {\"detail\": \"{\\n  \\\"discord\\\": {\\n    \\\"foreign_ignored\\\": true,\\n    \\\"ok\\\": true\\n  },\\n  \\\"matrix\\\": {\\n    \\\"foreign_ignored\\\": true,\\n    \\\"ok\\\": t\", \"name\": \"all_platform_callbacks_ignore_core_actions\", \"ok\": true}, {\"detail\": \"event observer filters core\", \"name\": \"platform_event_observer_scoped\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"approve\\\",\\n  \\\"error\\\": \\\"privileged action requires HERMES_SESSION_ACTOR_ID\\\",\\n  \\\"error_code\\\": \\\"actor_require\", \"name\": \"privileged_callback_requires_actor\", \"ok\": true}, {\"detail\": \"{\\n  \\\"forbidden\\\": {\\n    \\\"action\\\": \\\"undo\\\",\\n    \\\"error\\\": \\\"actor is not authorized for this swarm card\\\",\\n    \\\"error_code\\\": \\\"\", \"name\": \"actor_attestation_allows_owner_and_refuses_intruder\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"option\\\",\\n  \\\"actor_id\\\": \\\"\\\",\\n  \\\"answer\\\": \\\"B\\\",\\n  \\\"card\\\": {\\n    \\\"body\\\": \\\"B\\\",\\n    \\\"buttons\\\": [\\n      {\\n       \", \"name\": \"unprivileged_option_needs_no_actor\", \"ok\": true}, {\"detail\": \"[\\n  \\\"kanban_task_claimed\\\",\\n  \\\"kanban_task_completed\\\",\\n  \\\"kanban_task_blocked\\\",\\n  \\\"on_kanban_worker_spawned\\\",\\n  \\\"on_kanba\", \"name\": \"eight_kanban_hooks_declared\", \"ok\": true}, {\"detail\": \"{\\n  \\\"ok\\\": true,\\n  \\\"profile\\\": \\\"work\\\",\\n  \\\"registered\\\": [\\n    \\\"kanban_task_claimed\\\",\\n    \\\"kanban_task_completed\\\",\\n    \\\"kanb\", \"name\": \"kanban_hooks_registered_with_profile\", \"ok\": true}, {\"detail\": \"[\\n  [\\n    \\\"kanban_show\\\",\\n    {\\n      \\\"assignee\\\": \\\"worker\\\",\\n      \\\"board\\\": \\\"b1\\\",\\n      \\\"id\\\": \\\"t0\\\",\\n      \\\"profile\\\": \\\"work\", \"name\": \"kanban_hooks_dispatch_kanban_tools_with_profile\", \"ok\": true}, {\"detail\": \"8\", \"name\": \"kanban_sync_snapshot_tracks_tasks\", \"ok\": true}, {\"detail\": \"{\\n  \\\"board\\\": \\\"b1\\\",\\n  \\\"error\\\": \\\"RuntimeError: board offline\\\",\\n  \\\"hook\\\": \\\"kanban_task_completed\\\",\\n  \\\"ok\\\": false,\\n  \\\"profil\", \"name\": \"kanban_hook_failure_isolated\", \"ok\": true}, {\"detail\": \"profile fallback\", \"name\": \"kanban_profile_fallback\", \"ok\": true}, {\"detail\": \"static scan\", \"name\": \"kanban_sync_has_no_private_host_refs\", \"ok\": true}, {\"detail\": \"{\\n  \\\"automation\\\": [\\n    \\\"watchtower\\\",\\n    \\\"standup\\\"\\n  ],\\n  \\\"cli\\\": \\\"swarm\\\",\\n  \\\"errors\\\": {},\\n  \\\"kanban\\\": {\\n    \\\"ok\\\": true,\", \"name\": \"native_surfaces_register_rpc_cli_messaging_kanban_blueprints\", \"ok\": true}, {\"detail\": \"[\\n  \\\"telegram\\\",\\n  \\\"discord\\\",\\n  \\\"teams\\\",\\n  \\\"matrix\\\"\\n]\", \"name\": \"native_wiring_registers_scoped_slack_and_platform_handlers\", \"ok\": true}, {\"detail\": \"factory handles()\", \"name\": \"platform_factories_handle_only_scoped_actions\", \"ok\": true}, {\"detail\": \"[\\n  \\\"gateway_platform_event\\\",\\n  \\\"kanban_task_blocked\\\",\\n  \\\"kanban_task_claimed\\\",\\n  \\\"kanban_task_completed\\\",\\n  \\\"on_kanban_\", \"name\": \"native_wiring_registers_eight_kanban_and_gateway_hooks\", \"ok\": true}, {\"detail\": \"[\\n  \\\"watchtower\\\",\\n  \\\"standup\\\"\\n]\", \"name\": \"native_wiring_registers_blueprint_specs\", \"ok\": true}, {\"detail\": \"[\\n  \\\"watchtower\\\",\\n  \\\"standup\\\"\\n]\", \"name\": \"automation_blueprints_defined_for_watchtower_and_standup\", \"ok\": true}, {\"detail\": \"{\\n  \\\"api_version\\\": 3,\\n  \\\"ok\\\": true,\\n  \\\"open_swarms\\\": 0,\\n  \\\"rpc_protocol\\\": \\\"plugin-rpc-v1\\\",\\n  \\\"service\\\": \\\"hermes-swarm\\\",\\n\", \"name\": \"wired_rpc_handlers_answer_protocol\", \"ok\": true}, {\"detail\": \"[\\n  \\\"auto\\\",\\n  \\\"local\\\",\\n  \\\"docker\\\",\\n  \\\"ssh\\\",\\n  \\\"modal\\\",\\n  \\\"daytona\\\",\\n  \\\"vercel\\\"\\n]\", \"name\": \"seven_sandbox_backends_declared\", \"ok\": true}, {\"detail\": \"{\\n  \\\"daytona\\\": {\\n    \\\"available\\\": true,\\n    \\\"detail\\\": \\\"/usr/bin/daytona\\\",\\n    \\\"source\\\": \\\"path\\\"\\n  },\\n  \\\"docker\\\": {\\n    \\\"a\", \"name\": \"sandbox_backends_probe_available\", \"ok\": true}, {\"detail\": \"{\\n  \\\"availability\\\": {\\n    \\\"daytona\\\": true,\\n    \\\"docker\\\": true,\\n    \\\"local\\\": true,\\n    \\\"modal\\\": true,\\n    \\\"ssh\\\": true,\\n  \", \"name\": \"auto_selects_local_without_fallback\", \"ok\": true}, {\"detail\": \"{\\n  \\\"availability\\\": {\\n    \\\"daytona\\\": false,\\n    \\\"docker\\\": true,\\n    \\\"local\\\": false,\\n    \\\"modal\\\": false,\\n    \\\"ssh\\\": false\", \"name\": \"auto_falls_back_to_docker_typed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"invalid\\\": \\\"invalid_backend\\\",\\n  \\\"unavailable\\\": \\\"backend_unavailable\\\"\\n}\", \"name\": \"unavailable_and_invalid_backends_fail_typed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"availability\\\": {\\n    \\\"daytona\\\": false,\\n    \\\"docker\\\": true,\\n    \\\"local\\\": false,\\n    \\\"modal\\\": false,\\n    \\\"ssh\\\": false\", \"name\": \"sandbox_burst_plan_isolated_slots\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-43\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.172, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"native_wiring\": {\"automation\": [\"watchtower\", \"standup\"], \"cli\": \"swarm\", \"errors\": {}, \"rpc\": [\"state\", \"surfaces\", \"sandbox\"]}, \"platforms\": {\"discord\": {\"foreign_ignored\": true, \"ok\": true}, \"matrix\": {\"foreign_ignored\": true, \"ok\": true}, \"teams\": {\"foreign_ignored\": true, \"ok\": true}, \"telegram\": {\"foreign_ignored\": true, \"ok\": true}}, \"slack_scoped\": {\"handled\": true, \"ok\": true}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.21 Gateway, Kanban & Sandboxes (pattern-scoped Slack/Telegram callbacks, 8-hook Hermes Kanban sync without _cli_ref, /blueprint Watchtower registration, 7-backend sandbox bursting)\", \"production_gaps\": [], \"scenario\": 43, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-43-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Scoped gateway callbacks never swallow core buttons, 8 Kanban hooks sync without private refs, and 7 sandbox backends burst\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_43"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 43,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.172,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "slack_scoped": {
+          "handled": true,
+          "ok": true
+        },
+        "platforms": {
+          "telegram": {
+            "ok": true,
+            "foreign_ignored": true
+          },
+          "discord": {
+            "ok": true,
+            "foreign_ignored": true
+          },
+          "teams": {
+            "ok": true,
+            "foreign_ignored": true
+          },
+          "matrix": {
+            "ok": true,
+            "foreign_ignored": true
+          }
+        },
+        "native_wiring": {
+          "rpc": [
+            "state",
+            "surfaces",
+            "sandbox"
+          ],
+          "cli": "swarm",
+          "automation": [
+            "watchtower",
+            "standup"
+          ],
+          "errors": {}
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.21 Gateway, Kanban & Sandboxes (pattern-scoped Slack/Telegram callbacks, 8-hook Hermes Kanban sync without _cli_ref, /blueprint Watchtower registration, 7-backend sandbox bursting)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 34,
+      "checks_passed": 34
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

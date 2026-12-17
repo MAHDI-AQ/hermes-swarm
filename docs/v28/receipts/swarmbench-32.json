@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-32",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 32 holds: Wiki contradictions, SHA-256 extract cache, onboard brief, specialist recruitment, pivot and preference pills",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"spawn\\\",\\n    \\\"name\\\": \\\"builder-1\\\",\\n    \\\"ok\\\": true,\\n    \\\"role\\\": \\\"coder\\\",\\n    \\\"step_i\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"created\\\": [\\n    \\\"INDEX\\\",\\n    \\\"MAP\\\",\\n    \\\"LANDMINES\\\",\\n    \\\"DECISIONS\\\",\\n    \\\"GLOSSARY\\\",\\n    \\\"ENTITIES\\\",\\n    \\\"LESSONS\\\"\\n  ],\\n  \\\"dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-32\\\\\\\\repo\\\\\\\\.swarm\\\\\\\\wiki\\\",\\n  \\\"locked\\\": [\\n    \\\"INDEX\\\",\\n    \\\"MAP\\\",\\n    \\\"LANDMINES\\\",\\n    \\\"DECIS\", \"name\": \"seven_locked_wiki_pages\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"unknown wiki page 'RANDOM'; locked pages: INDEX, MAP, LANDMINES, DECISIONS, GLOSSARY, ENTITIES, LESSONS\\\",\\n  \\\"locked\\\": [\\n    \\\"INDEX\\\",\\n    \\\"MAP\\\",\\n    \\\"LANDMINES\\\",\\n    \\\"DECISIONS\\\",\\n    \\\"GLO\", \"name\": \"wiki_refuses_unlocked_page\", \"ok\": true}, {\"detail\": \"{\\n  \\\"alert\\\": true,\\n  \\\"contradictions\\\": [\\n    {\\n      \\\"id\\\": \\\"D-0001\\\",\\n      \\\"kind\\\": \\\"topic_conflict\\\",\\n      \\\"message\\\": \\\"contradicts D-0001 (Use SQLite for storage): topic 'storage' was decided as 'sqlite'\\\",\\n      \\\"new_choice\\\": \\\"postgres\\\",\\n      \\\"prior_choice\\\": \\\"sqlite\\\",\\n      \\\"title\\\": \\\"Use SQLite for storage\\\",\\n      \\\"topic\\\": \\\"storage\\\"\\n    }\\n  ],\\n  \\\"decision\\\": {\\n    \\\"choice\\\": \\\"postgres\\\",\\n    \\\"date\\\":\", \"name\": \"decisions_contradiction_alert\", \"ok\": true}, {\"detail\": \"{\\n  \\\"alert\\\": true,\\n  \\\"checked\\\": 2,\\n  \\\"contradictions\\\": [\\n    {\\n      \\\"id\\\": \\\"D-0001\\\",\\n      \\\"kind\\\": \\\"negated_choice\\\",\\n      \\\"match\\\": \\\"sqlite\\\",\\n      \\\"message\\\": \\\"contradicts D-0001 (Use SQLite for storage): text negates 'sqlite' and suggests 'postgres'\\\",\\n      \\\"new_choice\\\": \\\"postgres\\\",\\n      \\\"prior_ch\", \"name\": \"decisions_free_text_contradiction\", \"ok\": true}, {\"detail\": \"{\\n  \\\"alert\\\": true,\\n  \\\"blocked\\\": true,\\n  \\\"contradictions\\\": [\\n    {\\n      \\\"id\\\": \\\"D-0001\\\",\\n      \\\"kind\\\": \\\"topic_conflict\\\",\\n      \\\"message\\\": \\\"contradicts D-0001 (Use SQLite for storage): topic 'storage' was decided as 'sqlite'\\\",\\n      \\\"new_choice\\\": \\\"mysql\\\",\\n      \\\"prior_choice\\\": \\\"sqlite\\\",\\n      \\\"title\\\":\", \"name\": \"blocking_contradiction_refused\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cached\\\": false,\\n  \\\"chars\\\": 8,\\n  \\\"created_at\\\": 1797489287.7915301,\\n  \\\"kind\\\": \\\"pdf\\\",\\n  \\\"meta\\\": {},\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-32\\\\\\\\repo\\\\\\\\.swarm\\\\\\\\wiki\\\\\\\\.cache\\\\\\\\extracts\\\\\\\\7651c7b2d753ee7fd51a11b0031074898452a5e856ddfa984bea66648\", \"name\": \"extract_cache_sha256_key\", \"ok\": true}, {\"detail\": \"extractor calls=1\", \"name\": \"extract_cache_hit_no_reextract\", \"ok\": true}, {\"detail\": \"# Swarm onboard \\u2014 repo\\n\\n_2 active decision(s) \\u00b7 1 live fact(s) \\u00b7 1 landmine(s) \\u00b7 0 expired fact(s) pruned_\\n\\n## Taste (global)\\n- `tone`: Keep replies concise\\n\\n## Decisions (active)\\n- D-0001 \\u2014 Use SQLite for storage (topic: storage, choice: sqlite)\\n- D-0002 \\u2014 Use Postgres for storage (topic: storage, choice: postgres)\\n\\n## Landmines\\n- Never edit generated plugin.js by hand\\n\\n## Live facts\\n- [db] Prima\", \"name\": \"onboard_command_renders_brief\", \"ok\": true}, {\"detail\": \"{\\n  \\\"matched\\\": null,\\n  \\\"max_recruits\\\": 3,\\n  \\\"need\\\": \\\"database index tuning\\\",\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"recruited\\\",\\n  \\\"recruited\\\": true,\\n  \\\"recruited_roles\\\": 1,\\n  \\\"role\\\": {\\n    \\\"brief\\\": \\\"You are Database Index Tuning Specialist, recruited mid-flight for: database index tuning. Own this specialty end\", \"name\": \"mid_flight_recruit_creates_specialist\", \"ok\": true}, {\"detail\": \"{\\n  \\\"matched\\\": {\\n    \\\"brief\\\": \\\"You are Database Index Tuning Specialist, recruited mid-flight for: database index tuning. Own this specialty end to end, return concrete evidence, and stay inside this \", \"name\": \"mid_flight_recruit_dedupes\", \"ok\": true}, {\"detail\": \"{\\n  \\\"count\\\": 1,\\n  \\\"max_recruits\\\": 3,\\n  \\\"ok\\\": true,\\n  \\\"recruited\\\": [\\n    {\\n      \\\"brief\\\": \\\"You are Accessibility Audit Specialist, recruited mid-flight for: accessibility audit. Own this specialty end \", \"name\": \"mid_flight_recruit_caps_and_persists\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"blocked\\\": true,\\n  \\\"failure_count\\\": 2,\\n  \\\"failure_limit\\\": 2,\\n  \\\"matched\\\": \\\"add retry loop with timeout 30\\\",\\n  \\\"message\\\": \\\"strategy already failed 2x; repetition is forbidden \\\\u2014 pick an orthogonal approach\\\",\\n  \\\"ok\\\": true,\\n  \\\"pivot_required\\\": true,\\n  \\\"reason\\\": \\\"twice_failed\", \"name\": \"orthogonal_pivot_blocks_twice_failed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": [\\n    \\\"switch to event-driven webhook callbacks\\\"\\n  ],\\n  \\\"blocked\\\": [\\n    {\\n      \\\"candidate\\\": \\\"add retry loop with timeout 30\\\",\\n      \\\"matched\\\": \\\"add retry loop with timeout 30\\\",\\n      \\\"reason\\\": \\\"twice_failed_strategy\\\",\\n      \\\"similarity\\\": 1.0,\\n      \\\"strategy\\\": \\\"add retry loop with t\", \"name\": \"orthogonal_pivot_allows_orthogonal\", \"ok\": true}, {\"detail\": \"pivot ledger reloaded\", \"name\": \"orthogonal_pivot_persists\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"actions\\\": [\\n      \\\"accept\\\",\\n      \\\"dismiss\\\"\\n    ],\\n    \\\"confidence\\\": 0.8,\\n    \\\"created_at\\\": 6000.0,\\n    \\\"evidence\\\": 2,\\n    \\\"explicit\\\": false,\\n    \\\"id\\\": \\\"pill-776b12b2e894\\\",\\n    \\\"key\\\": \\\"style.indent\\\",\\n    \\\"kind\\\": \\\"preference_pill\\\",\\n    \\\"label\\\": \\\"Use spaces for indentation\\\",\\n    \\\"pill_text\\\"\", \"name\": \"apprentice_proposes_preference_pill\", \"ok\": true}, {\"detail\": \"# Taste \\u2014 global user defaults\\n\\n_Global style and quality defaults inherited by every project and space._\\n\\n## Preferences\\n- `tone`: Keep replies concise\\n<!-- trust_origin: human_direct -->\\n- `style.indent`: Use spaces for indentation\\n\", \"name\": \"apprentice_accept_writes_taste\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 31.0,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 2,\\n  \\\"handback_files\\\": [\\n    {\\n      \\\"artifact_id\\\": 3,\\n      \\\"mime\\\": \\\"application/javascript\\\",\\n\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-32-0\\\",\\n  \\\"step_id\\\": 2,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.766, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.13 wiki DECISIONS alert, extract cache, /swarm onboard, recruit specialist, Orthogonal Pivot, Silent Apprentice\", \"production_gaps\": [], \"scenario\": 32, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-32-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Wiki contradictions, SHA-256 extract cache, onboard brief, specialist recruitment, pivot and preference pills\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_32"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 32,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.766,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.13 wiki DECISIONS alert, extract cache, /swarm onboard, recruit specialist, Orthogonal Pivot, Silent Apprentice",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 20,
+      "checks_passed": 20
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

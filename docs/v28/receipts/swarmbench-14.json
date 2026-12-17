@@ -1,0 +1,109 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-14",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 14 holds: A child inherits skills and MCP servers with a port lease, and a failed git commit fails honestly",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"dropped_toolsets\\\": [\\n    \\\"web\\\",\\n    \\\"vision\\\"\\n  ],\\n  \\\"inherited_mcp\\\": [\\n    \\\"mcp-jira\\\",\\n    \\\"mcp__cloudflare\\\"\\n  ],\\n  \\\"launched\\\": true,\\n  \\\"name\\\": \\\"coder-1\\\",\\n  \\\"next\\\": \\\"End your turn cleanly to let teammates work; you will wake when updates arrive.\\\",\\n  \\\"ok\\\": true,\\n  \\\"port_lease\\\": {\\n    \\\"extra\\\": 47233,\\n    \\\"port\\\": 47232,\\n    \\\"url\\\": \\\"http://127.0.0.1:47232\\\"\\n  },\\n  \\\"profile\\\": {\\n    \\\"caps_roles\\\": fa\", \"name\": \"spawn_launched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed_toolsets\\\": [\\n    \\\"skills\\\",\\n    \\\"file\\\",\\n    \\\"terminal\\\",\\n    \\\"mcp-jira\\\",\\n    \\\"mcp__cloudflare\\\",\\n    \\\"swarm-leaf\\\",\\n    \\\"swarm-collab\\\"\\n  ],\\n  \\\"bound_claims\\\": [],\\n  \\\"brain_lease_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-14\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\her\", \"name\": \"spec_only_spawn_resolved_toolsets\", \"ok\": true}, {\"detail\": \"[\\n  \\\"skills\\\",\\n  \\\"file\\\",\\n  \\\"terminal\\\",\\n  \\\"mcp-jira\\\",\\n  \\\"mcp__cloudflare\\\",\\n  \\\"swarm-leaf\\\",\\n  \\\"swarm-collab\\\"\\n]\", \"name\": \"child_gets_the_skills_baseline\", \"ok\": true}, {\"detail\": \"[\\n  \\\"skills\\\",\\n  \\\"file\\\",\\n  \\\"terminal\\\",\\n  \\\"mcp-jira\\\",\\n  \\\"mcp__cloudflare\\\",\\n  \\\"swarm-leaf\\\",\\n  \\\"swarm-collab\\\"\\n]\", \"name\": \"resolved_toolsets_include_parent_mcp\", \"ok\": true}, {\"detail\": \"[\\n  \\\"mcp-jira\\\",\\n  \\\"mcp__cloudflare\\\"\\n]\", \"name\": \"child_inherits_parent_mcp_servers\", \"ok\": true}, {\"detail\": \"[\\n  \\\"mcp-jira\\\",\\n  \\\"mcp__cloudflare\\\"\\n]\", \"name\": \"spawn_report_names_the_inheritance\", \"ok\": true}, {\"detail\": \"[\\n  \\\"web\\\",\\n  \\\"vision\\\"\\n]\", \"name\": \"inherited_mcp_is_not_reported_as_dropped\", \"ok\": true}, {\"detail\": \"[\\n  \\\"skills\\\",\\n  \\\"file\\\",\\n  \\\"terminal\\\",\\n  \\\"mcp-jira\\\",\\n  \\\"mcp__cloudflare\\\",\\n  \\\"swarm-leaf\\\",\\n  \\\"swarm-collab\\\"\\n]\", \"name\": \"coordinator_only_toolsets_stay_dropped\", \"ok\": true}, {\"detail\": \"{\\n  \\\"extra\\\": 47233,\\n  \\\"port\\\": 47232,\\n  \\\"url\\\": \\\"http://127.0.0.1:47232\\\"\\n}\", \"name\": \"lane_got_a_port_lease\", \"ok\": true}, {\"detail\": \"47232/47233\", \"name\": \"leased_port_is_actually_free\", \"ok\": true}, {\"detail\": \"http://127.0.0.1:47232\", \"name\": \"lease_carries_a_localhost_url\", \"ok\": true}, {\"detail\": \"SWARM_PORT in packet\", \"name\": \"work_packet_exports_swarm_port\", \"ok\": true}, {\"detail\": \"{\\n  \\\"extra\\\": 47233,\\n  \\\"host\\\": \\\"127.0.0.1\\\",\\n  \\\"lane_key\\\": \\\"coder-1\\\",\\n  \\\"leased_ts\\\": 1797489143.3333144,\\n  \\\"pid\\\": 46684,\\n  \\\"port\\\": 47232,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-14-0\\\",\\n  \\\"url\\\": \\\"http://127.0.0.\", \"name\": \"lease_is_reusable_by_the_lane\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-14\\\\hermes_home\\\\plugin-data\\\\swarm-bus\\\\wt\\\\4938a6043471\", \"name\": \"lane_worktree_bound\", \"ok\": true}, {\"detail\": \"1 call(s)\", \"name\": \"commit_was_attempted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"branch_name\\\": \\\"swarm/sw-bench-cenario-14-0/coder-1\\\",\\n  \\\"error\\\": \\\"simulated git commit failure: pre-commit hook rejected the change\\\",\\n  \\\"error_code\\\": \\\"worktree_commit_failed\\\",\\n  \\\"fix_example\\\": \\\"{\\\\\\\"outcome\\\\\\\": \\\\\\\"done\\\\\\\", \\\\\\\"summary\\\\\\\": \\\\\\\"what changed and how it was verified\\\\\\\"}\\\",\\n  \\\"hint\\\": \\\"Inspect `git -C <tmp>/swarmbench-run-vvg8qhai/scenario-14/hermes_home/plugin-data/\", \"name\": \"failed_commit_is_not_a_success\", \"ok\": true}, {\"detail\": \"{\\n  \\\"branch_name\\\": \\\"swarm/sw-bench-cenario-14-0/coder-1\\\",\\n  \\\"error\\\": \\\"simulated git commit failure: pre-commit hook rejected the change\\\",\\n  \\\"error_code\\\": \\\"worktree_commit_failed\\\",\\n  \\\"fix_example\\\": \\\"{\\\\\\\"outcome\\\\\\\": \\\\\\\"done\\\\\\\", \\\\\\\"summary\\\\\\\": \\\\\\\"what changed and how it was verified\\\\\\\"}\\\",\\n  \\\"hint\\\": \\\"Inspect `g\", \"name\": \"failure_is_typed\", \"ok\": true}, {\"detail\": \"simulated git commit failure: pre-commit hook rejected the change\", \"name\": \"failure_names_the_commit_error\", \"ok\": true}, {\"detail\": \"Inspect `git -C <tmp>/swarmbench-run-vvg8qhai/scenario-14/hermes_home/plugin-data/swarm-bus/wt/4938a6043471 status` and `git -C <tmp>/swarmbench\", \"name\": \"failure_carries_a_remediation\", \"ok\": true}, {\"detail\": \"active\", \"name\": \"step_is_not_marked_done\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"error\\\": \\\"simulated git commit failure: pre-commit hook rejected the change\\\",\\n    \\\"error_code\\\": \\\"worktree_commit_failed\\\",\\n    \\\"ok\\\": false,\\n    \\\"step_id\\\": 1\\n  }\\n]\", \"name\": \"exactly_one_injected_rejection\", \"ok\": true}, {\"detail\": \"def slug(value):\\n    return value.strip()\\n\", \"name\": \"lane_edits_are_untouched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:python src/contract.py\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 0.0,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 3,\\n  \\\"lease_fold\\\": {\\n    \\\"attempt\\\": 1,\\n    \\\"carried_dead_ends\\\": [],\\n    \\\"dead_ends\\\": [],\\n    \\\"deleted\\\": true,\\n    \\\"deleted_lease_dir\\\": true,\\n    \\\"evidence_lines\\\": [],\\n    \\\"evidence_path\\\": \\\"C:\", \"name\": \"resubmit_after_repair_succeeds\", \"ok\": true}, {\"detail\": \"[\\n  \\\"merged\\\"\\n]\", \"name\": \"successful_submit_enqueues_the_lane\", \"ok\": true}, {\"detail\": \"verifier-1@sw-bench-cenario-14-0\", \"name\": \"verifier_lane_present\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-14-0\\\",\\n  \\\"step_id\\\": 1,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"independent_verdict_recorded\", \"ok\": true}], \"metrics\": {\"child_turns\": 5, \"cold_start_s\": 0.547, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"gate_refused\": \"scope has non-terminal or unverified steps\", \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"proj08\": {\"attempts\": 1, \"error_code\": \"worktree_commit_failed\", \"ok\": false, \"queue_states\": [\"merged\"], \"rejected_submits\": 1, \"step_status\": \"active\"}, \"tool01\": {\"allowed\": [], \"dropped\": [\"web\", \"vision\"], \"inherited_mcp\": [\"mcp-jira\", \"mcp__cloudflare\"], \"resolved\": [\"skills\", \"file\", \"terminal\", \"mcp-jira\", \"mcp__cloudflare\", \"swarm-leaf\", \"swarm-collab\"], \"spec_mode\": \"spec_only\"}, \"tool06\": {\"extra\": 47233, \"port\": 47232, \"url\": \"http://127.0.0.1:47232\"}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 1, \"skipped_metrics\": [\"wasted_retry\"], \"wasted_guard_retry_ratio\": 0.2, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"close gate refused a clean close (correct governance: unfinished plan lanes); teardown force-closed verified: scope has non-terminal or unverified steps\"], \"plan_row\": \"TOOL-01 + TOOL-06 + PROJ-08 toolset/MCP inheritance, per-lane SWARM_PORT, honest commit failure\", \"production_gaps\": [], \"scenario\": 14, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-14-0\"], \"steps\": true, \"summary\": true}, \"title\": \"A child inherits skills and MCP servers with a port lease, and a failed git commit fails honestly\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_14"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 14,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.2,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 1,
+      "child_turns": 5,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.547,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [
+        "wasted_retry"
+      ],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "tool01": {
+          "allowed": [],
+          "inherited_mcp": [
+            "mcp-jira",
+            "mcp__cloudflare"
+          ],
+          "dropped": [
+            "web",
+            "vision"
+          ],
+          "resolved": [
+            "skills",
+            "file",
+            "terminal",
+            "mcp-jira",
+            "mcp__cloudflare",
+            "swarm-leaf",
+            "swarm-collab"
+          ],
+          "spec_mode": "spec_only"
+        },
+        "tool06": {
+          "port": 47232,
+          "extra": 47233,
+          "url": "http://127.0.0.1:47232"
+        },
+        "proj08": {
+          "ok": false,
+          "error_code": "worktree_commit_failed",
+          "attempts": 1,
+          "step_status": "active",
+          "rejected_submits": 1,
+          "queue_states": [
+            "merged"
+          ]
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true,
+          "gate_refused": "scope has non-terminal or unverified steps"
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "TOOL-01 + TOOL-06 + PROJ-08 toolset/MCP inheritance, per-lane SWARM_PORT, honest commit failure",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 26,
+      "checks_passed": 26
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-21",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 21 holds: 3-tier file brain enforces single-writer ownership, stateless helpers, attempt-2 dead ends, and zero dead leases after close",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"[\\n  \\\"HANDOVER.md\\\",\\n  \\\"NORTH_STAR.md\\\",\\n  \\\"domains\\\",\\n  \\\"ledger.json\\\"\\n]\", \"name\": \"scope_opened_with_project_brain\", \"ok\": true}, {\"detail\": \"{\\n  \\\"brain_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-21\\\\\\\\repo\\\\\\\\.swarm\\\\\\\\brain\\\",\\n  \", \"name\": \"tier1_brain_layout_created\", \"ok\": true}, {\"detail\": \"{\\n  \\\"brief\\\": \\\"domain:auth\\\",\\n  \\\"handover\\\": \\\"primary\\\",\\n  \\\"ledger\\\": \\\"ledger\\\",\\n  \\\"north_star\\\": \\\"primary\\\"\\n}\", \"name\": \"tier1_ownership_keys\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"tier1_ensure_is_idempotent_and_preserves_primary_edit\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"acceptance_check\\\": \\\"pytest tests/test_auth_tokens.py -q\\\",\\n    \\\"domain\\\": \\\"auth\\\",\\n    \\\"evidence_ref\\\": null,\\n   \", \"name\": \"tier1_ledger_tracks_requirements_unverified\", \"ok\": true}, {\"detail\": \"{\\n  \\\"mission\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-21\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\\", \"name\": \"tier2_mission_and_coordinator_desk_created\", \"ok\": true}, {\"detail\": \"[\\n  \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-21\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\hermes-swar\", \"name\": \"tier2_three_lead_workstream_desks_created\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auth\\\": \\\"lead:auth\\\",\\n  \\\"cache\\\": \\\"lead:cache\\\",\\n  \\\"docs\\\": \\\"lead:docs\\\",\\n  \\\"plan\\\": \\\"coordinator\\\"\\n}\", \"name\": \"tier2_ownership_keys\", \"ok\": true}, {\"detail\": \"{\\n  \\\"count\\\": 12,\\n  \\\"first\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-21\\\\\\\\hermes_home\\\\\\\\\", \"name\": \"tier3_twelve_worker_leases_provisioned\", \"ok\": true}, {\"detail\": \"[\\n  \\\"worker:s-00_worker_702b\\\",\\n  \\\"worker:s-01_worker_7041\\\",\\n  \\\"worker:s-02_worker_fdb1\\\"\\n]\", \"name\": \"tier3_worker_ownership_keys\", \"ok\": true}, {\"detail\": \"[\\n  \\\"coordinator\\\",\\n  \\\"lead:auth\\\",\\n  \\\"lead:cache\\\",\\n  \\\"lead:docs\\\",\\n  \\\"primary\\\",\\n  \\\"worker:s-00_worker_702b\\\",\\n  \\\"worker:s-0\", \"name\": \"seventeen_single_writer_owners_cover_every_file\", \"ok\": true}, {\"detail\": \"{\\n  \\\"coordinator\\\": 3,\\n  \\\"lead:auth\\\": 3,\\n  \\\"lead:cache\\\": 3,\\n  \\\"lead:docs\\\": 3,\\n  \\\"primary\\\": 2,\\n  \\\"worker:s-00_worker_702b\\\"\", \"name\": \"ownership_report_has_no_shared_or_duplicate_paths\", \"ok\": true}, {\"detail\": \"17 owners wrote 4 rounds each with isolated tokens\", \"name\": \"concurrent_writers_never_bleed_into_other_agents_files\", \"ok\": true}, {\"detail\": \"{\\n  \\\"coordinator_file_by_lead\\\": true,\\n  \\\"lead_cross_write\\\": true,\\n  \\\"ledger_by_primary\\\": true,\\n  \\\"primary_file_by_coordi\", \"name\": \"single_writer_refuses_cross_owner_writes\", \"ok\": true}, {\"detail\": \"{\\n  \\\"dirs\\\": 12,\\n  \\\"helper_ok\\\": true\\n}\", \"name\": \"helpers_are_stateless_with_zero_lease_dirs\", \"ok\": true}, {\"detail\": \"{\\n  \\\"attempt\\\": 1,\\n  \\\"carried_dead_ends\\\": [],\\n  \\\"created\\\": true,\\n  \\\"files\\\": {\\n    \\\"checklist\\\": \\\"<home>\\\\\\\\AppData\", \"name\": \"attempt_one_lease_provisioned\", \"ok\": true}, {\"detail\": \"{\\n  \\\"dead_ends\\\": [\\n    \\\"Rewriting auth middleware broke refresh tokens\\\",\\n    \\\"pytest tests/auth -k legacy hangs on Windo\", \"name\": \"fold_up_distills_attempt_one_and_deletes_lease\", \"ok\": true}, {\"detail\": \"{\\n  \\\"attempt\\\": 2,\\n  \\\"carried\\\": [\\n    \\\"Rewriting auth middleware broke refresh tokens\\\",\\n    \\\"pytest tests/auth -k legacy \", \"name\": \"attempt_two_compass_carries_ruled_out_dead_ends\", \"ok\": true}, {\"detail\": \"[\\n  \\\"Rewriting auth middleware broke refresh tokens\\\",\\n  \\\"pytest tests/auth -k legacy hangs on Windows\\\"\\n]\", \"name\": \"attempt_two_folds_cleanly_and_accumulates_dead_ends\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 35,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-21\\\\\\\\\", \"name\": \"coder_lane_write_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:python src/auth.py\\\",\\n    \\\"degraded\\\": false,\\n    \\\"ela\", \"name\": \"coder_lane_submit_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 47,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-21\\\\\\\\\", \"name\": \"second_coder_lane_write_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 3,\\n    \\\"command\\\": \\\"oracle:markdown README.md\\\",\\n    \\\"degraded\\\": false,\\n    \\\"ela\", \"name\": \"second_coder_lane_submit_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-21\", \"name\": \"verifier_pass_before_close\", \"ok\": true}, {\"detail\": \"[\\n  \\\"s-00_worker_702b\\\",\\n  \\\"s-01_worker_7041\\\",\\n  \\\"s-02_worker_fdb1\\\",\\n  \\\"s-03_worker_4fcf\\\",\\n  \\\"s-04_worker_f1c0\\\",\\n  \\\"s-05_\", \"name\": \"worker_lease_dirs_present_before_close\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": true,\\n  \\\"apply_method\\\": \\\"ff-only\\\",\\n  \\\"close_summary\\\": {\\n    \\\"base_sha\\\": \\\"bdefc7e28642\\\",\\n    \\\"changed_path\", \"name\": \"scope_close_ok_and_verified\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-21\\\\hermes_home\\\\plugin-data\\\\hermes-swarm\\\\missions\\\\sw-b\", \"name\": \"scope_close_removes_mission_tree\", \"ok\": true}, {\"detail\": \"{\\n  \\\"compass\\\": 0,\\n  \\\"lease_dirs\\\": 0,\\n  \\\"remaining\\\": 0\\n}\", \"name\": \"zero_dead_worker_lease_dirs_after_scope_close\", \"ok\": true}, {\"detail\": \"{\\n  \\\"M-01\\\": {\\n    \\\"acceptance_check\\\": \\\"pytest tests/test_auth_tokens.py -q\\\",\\n    \\\"domain\\\": \\\"auth\\\",\\n    \\\"evidence_ref\\\": \\\"\", \"name\": \"scope_close_flips_verified_ledger_items\", \"ok\": true}, {\"detail\": \"{\\n  \\\"brief\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-21\\\\\\\\repo\\\\\\\\.swarm\\\\\\\\brain\\\\\\\\domains\", \"name\": \"scope_close_writes_handover_and_domain_brief\", \"ok\": true}, {\"detail\": \"[\\n  \\\"HANDOVER.md\\\",\\n  \\\"NORTH_STAR.md\\\",\\n  \\\"domains\\\",\\n  \\\"ledger.json\\\"\\n]\", \"name\": \"tier1_durable_brain_survives_close\", \"ok\": true}, {\"detail\": \"{\\n  \\\"capsule\\\": true,\\n  \\\"closed\\\": true,\\n  \\\"cost\\\": true,\\n  \\\"history_attempts\\\": 1,\\n  \\\"history_row\\\": true,\\n  \\\"rows_seen\\\": [\\n\", \"name\": \"closed_swarm_survives_for_fresh_session\", \"ok\": true}], \"metrics\": {\"child_turns\": 6, \"cold_start_s\": 1.281, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.4 3-tier file brain and fold-up GC: single-writer isolation, stateless helpers, attempt-2 dead ends, zero dead leases\", \"production_gaps\": [], \"scenario\": 21, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-21-0\"], \"steps\": true, \"summary\": true}, \"title\": \"3-tier file brain enforces single-writer ownership, stateless helpers, attempt-2 dead ends, and zero dead leases after close\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_21"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 21,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 6,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 1.281,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": []
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.4 3-tier file brain and fold-up GC: single-writer isolation, stateless helpers, attempt-2 dead ends, zero dead leases",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 32,
+      "checks_passed": 32
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

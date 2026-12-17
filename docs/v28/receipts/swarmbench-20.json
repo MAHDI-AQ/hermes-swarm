@@ -1,0 +1,70 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-20",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 20 holds: Folderless chats isolate into Topic Spaces, promote to Named Spaces, hot-reload the 3-layer cascade and leave zero files in Ghost Mode",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"profile\\\": \\\"P5\\\",\\n  \\\"seats\\\": 5,\\n  \\\"source\\\": \\\"explicit\\\",\\n  \\\"ui_surface\\\": \\\"inbox_board\\\"\\n}\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 61,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-20\\\\\\\\\", \"name\": \"coder_write_lane\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:python app.py\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_\", \"name\": \"coder_submit_done\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 64,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-20\\\\\\\\\", \"name\": \"second_coder_write_lane\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 3,\\n    \\\"command\\\": \\\"oracle:markdown README.md\\\",\\n    \\\"degraded\\\": false,\\n    \\\"ela\", \"name\": \"second_coder_submit_done\", \"ok\": true}, {\"detail\": \"homeless_default\", \"name\": \"default_dir_is_homeless_class\", \"ok\": true}, {\"detail\": \"project\", \"name\": \"git_project_is_project_class\", \"ok\": true}, {\"detail\": \"{\\n  \\\"a\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-20\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\hermes\", \"name\": \"concurrent_folderless_chats_get_isolated_topic_spaces\", \"ok\": true}, {\"detail\": \"[\\n  \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-20\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\hermes-swar\", \"name\": \"topic_spaces_have_standard_tree\", \"ok\": true}, {\"detail\": \"{\\n  \\\"alpha\\\": {\\n    \\\"conversation_id\\\": \\\"conv-alpha-bench\\\",\\n    \\\"created_ts\\\": 1797489191.13334,\\n    \\\"kind\\\": \\\"topic\\\",\\n    \\\"\", \"name\": \"topic_bindings_persist_per_conversation\", \"ok\": true}, {\"detail\": \"{\\n  \\\"again\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-20\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\he\", \"name\": \"topic_resolve_is_idempotent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"a\\\": \\\"sw-d60e7e6938\\\",\\n  \\\"b\\\": \\\"sw-2b31a7eccd\\\"\\n}\", \"name\": \"hive_scope_open_in_default_dir_binds_topic_space\", \"ok\": true}, {\"detail\": \"{\\n  \\\"a\\\": {\\n    \\\"conversation_id\\\": \\\"sess-bench-topic-a\\\",\\n    \\\"created_ts\\\": 1797489191.15738,\\n    \\\"kind\\\": \\\"topic\\\",\\n    \\\"pi\", \"name\": \"topic_scope_loop_spec_points_at_its_own_space\", \"ok\": true}, {\"detail\": \"{\\n  \\\"binding\\\": {\\n    \\\"conversation_id\\\": \\\"sess-bench-topic-a\\\",\\n    \\\"created_ts\\\": 1797489191.15738,\\n    \\\"kind\\\": \\\"named\\\",\\n \", \"name\": \"named_space_promotion_moves_topic_folder\", \"ok\": true}, {\"detail\": \"{\\n  \\\"conversation_id\\\": \\\"sess-bench-topic-a\\\",\\n  \\\"created_ts\\\": 1797489191.15738,\\n  \\\"kind\\\": \\\"named\\\",\\n  \\\"pinned\\\": true,\\n  \\\"s\", \"name\": \"promotion_pins_named_binding\", \"ok\": true}, {\"detail\": \"{\\n  \\\"attached\\\": true,\\n  \\\"binding\\\": {\\n    \\\"conversation_id\\\": \\\"sess-bench-topic-b\\\",\\n    \\\"created_ts\\\": 1797489191.6897056,\\n\", \"name\": \"second_chat_attaches_to_named_space\", \"ok\": true}, {\"detail\": \"[\\n  \\\"client-bench-roadmap\\\"\\n]\", \"name\": \"named_space_listed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"conversation_id\\\": \\\"sess-bench-topic-b\\\",\\n  \\\"detached\\\": true,\\n  \\\"ok\\\": true,\\n  \\\"previous\\\": {\\n    \\\"conversation_id\\\": \\\"s\", \"name\": \"detach_returns_chat_to_folderless_default\", \"ok\": true}, {\"detail\": \"{\\n  \\\"gitignore\\\": \\\"local.yaml\\\\noutbox/\\\\n\\\",\\n  \\\"ok\\\": true\\n}\", \"name\": \"swarm_tree_created_with_gitignored_local_overrides\", \"ok\": true}, {\"detail\": \"{\\n  \\\"layers\\\": {\\n    \\\"global\\\": {\\n      \\\"interaction_mode\\\": \\\"pyramid\\\",\\n      \\\"routes\\\": {\\n        \\\"default\\\": \\\"global-route\\\"\", \"name\": \"three_layer_cascade_precedence\", \"ok\": true}, {\"detail\": \"{\\n  \\\"roles\\\": [\\n    \\\"critic\\\"\\n  ]\\n}\", \"name\": \"cascade_inherits_taste_pinned_and_role_overrides\", \"ok\": true}, {\"detail\": \"{\\n  \\\"config\\\": {\\n    \\\"interaction_mode\\\": \\\"flat\\\",\\n    \\\"orchestration_mode\\\": \\\"auto\\\",\\n    \\\"remote_ssh\\\": {},\\n    \\\"routes\\\": {\\n\", \"name\": \"run_layer_overrides_without_poisoning_cache\", \"ok\": true}, {\"detail\": \"{\\n  \\\"config\\\": {\\n    \\\"interaction_mode\\\": \\\"pyramid\\\",\\n    \\\"orchestration_mode\\\": \\\"auto\\\",\\n    \\\"remote_ssh\\\": {},\\n    \\\"routes\\\":\", \"name\": \"cascade_hot_reloads_on_mtime_and_size_without_restart\", \"ok\": true}, {\"detail\": \"{\\n  \\\"entries\\\": 1,\\n  \\\"keys\\\": [\\n    \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-20\\\\\\\\cascade\", \"name\": \"cascade_cache_stays_bounded\", \"ok\": true}, {\"detail\": \"{\\n  \\\"hidden\\\": true,\\n  \\\"kind\\\": \\\"project\\\",\\n  \\\"swarm_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\", \"name\": \"ghost_mode_resolves_into_project_dna\", \"ok\": true}, {\"detail\": \"[\\n  \\\"README.md\\\",\\n  \\\"src/main.py\\\"\\n]\", \"name\": \"ghost_mode_keeps_project_root_untouched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"hidden\\\": true,\\n  \\\"ok\\\": true,\\n  \\\"swarm_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scena\", \"name\": \"ghost_mode_init_writes_full_tree_in_bus\", \"ok\": true}, {\"detail\": \"[\\n  \\\"README.md\\\",\\n  \\\"src/main.py\\\"\\n]\", \"name\": \"ghost_mode_init_leaves_zero_files_in_project_root\", \"ok\": true}, {\"detail\": \"{\\n  \\\"hidden\\\": true,\\n  \\\"mode\\\": \\\"room\\\"\\n}\", \"name\": \"ghost_mode_cascade_reads_bus_tree\", \"ok\": true}, {\"detail\": \"[\\n  \\\"README.md\\\",\\n  \\\"src/main.py\\\"\\n]\", \"name\": \"ghost_mode_edits_stay_out_of_project_root\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-20\", \"name\": \"verifier_pass_recorded\", \"ok\": true}, {\"detail\": \"verdict rows=1\", \"name\": \"verdict_artifact_stored\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 6, \"cold_start_s\": 0.422, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"harness Room.verdicts() selects a non-existent artifacts.ts column and returns []; the verdict artifact was asserted with a direct artifacts query\"], \"plan_row\": \"Wave 28.3 topic spaces and .swarm cascade: isolated folderless chats + named spaces + 3-layer hot-reload + ghost mode\", \"production_gaps\": [], \"scenario\": 20, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-20-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Folderless chats isolate into Topic Spaces, promote to Named Spaces, hot-reload the 3-layer cascade and leave zero files in Ghost Mode\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_20"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 20,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 6,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.422,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.3 topic spaces and .swarm cascade: isolated folderless chats + named spaces + 3-layer hot-reload + ghost mode",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 33,
+      "checks_passed": 33
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

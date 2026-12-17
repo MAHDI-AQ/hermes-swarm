@@ -1,0 +1,77 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-45",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 45 holds: Universal 0 = unlimited invariant: every numeric threshold/soft-cap disables cleanly without false blocks or division-by-zero",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"0 and negatives clamp to unlimited 0\", \"name\": \"clamp_int_preserves_zero_as_unlimited\", \"ok\": true}, {\"detail\": \"0.0 preserved\", \"name\": \"clamp_float_preserves_zero_as_unlimited\", \"ok\": true}, {\"detail\": \"non-zero path enforced\", \"name\": \"clamp_nonzero_limits_still_enforced\", \"ok\": true}, {\"detail\": \"[\\n  \\\"pytest-runner\\\",\\n  \\\"git-pr\\\",\\n  \\\"docs-writer\\\"\\n]\", \"name\": \"max_auto_skills_zero_routes_all_matches\", \"ok\": true}, {\"detail\": \"{\\n  \\\"max_polish_rounds\\\": 0,\\n  \\\"unlimited_polish\\\": true\\n}\", \"name\": \"polish_rounds_zero_is_unlimited\", \"ok\": true}, {\"detail\": \"2\", \"name\": \"polish_rounds_default_still_caps\", \"ok\": true}, {\"detail\": \"over-limit check\", \"name\": \"soft_target_zero_never_over_limit\", \"ok\": true}, {\"detail\": \"{\\n  \\\"actions\\\": [],\\n  \\\"changed\\\": false,\\n  \\\"demoted\\\": [],\\n  \\\"lines_after\\\": 81,\\n  \\\"lines_before\\\": 81,\\n  \\\"ok\\\": true,\\n  \\\"over_target\\\": false,\\n  \\\"target\\\": 0,\\n  \\\"text\\\": \\\"# Pinned\\\\n- rule 0 with enough words\\\\n- rule 1 with enough words\\\\n- rule 2 with enough \", \"name\": \"compaction_target_zero_leaves_text_untouched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"actions\\\": [],\\n  \\\"archived\\\": null,\\n  \\\"changed\\\": false,\\n  \\\"demoted\\\": [],\\n  \\\"dry_run\\\": false,\\n  \\\"kind\\\": \\\"pinned\\\",\\n  \\\"lines_after\\\": 90,\\n  \\\"lines_before\\\": 90,\\n  \\\"ok\\\": true,\\n  \\\"over_target\\\": false,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\sw\", \"name\": \"soft_target_file_zero_leaves_file_untouched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": true,\\n  \\\"compacted\\\": false\\n}\", \"name\": \"role_memory_zero_skips_compaction\", \"ok\": true}, {\"detail\": \"budget share\", \"name\": \"rsi_budget_zero_is_off_not_error\", \"ok\": true}, {\"detail\": \"threshold=0 digest=None\", \"name\": \"log_spill_threshold_zero_disables_spill\", \"ok\": true}, {\"detail\": \"{\\n  \\\"count\\\": 0,\\n  \\\"intervene\\\": false,\\n  \\\"prompt\\\": \\\"\\\",\\n  \\\"reason\\\": \\\"disabled\\\"\\n}\", \"name\": \"repeat_error_threshold_zero_never_intervenes\", \"ok\": true}, {\"detail\": \"no block\", \"name\": \"pre_tool_block_empty_when_spin_disabled\", \"ok\": true}, {\"detail\": \"{\\n  \\\"first\\\": false,\\n  \\\"second\\\": true\\n}\", \"name\": \"nonzero_spin_threshold_still_enforces\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bounces\\\": 0,\\n  \\\"children\\\": 0,\\n  \\\"scope\\\": 0,\\n  \\\"tree\\\": 0,\\n  \\\"wakes\\\": 0\\n}\", \"name\": \"runner_caps_preserve_zero\", \"ok\": true}, {\"detail\": \"{\\n  \\\"children_concurrency_max\\\": 0,\\n  \\\"children_count_cap\\\": 0,\\n  \\\"children_max\\\": 0,\\n  \\\"children_max_semantics\\\": \\\"concurrent_child_turns\\\",\\n  \\\"member_cap\\\": 0,\\n  \\\"source\\\": \\\"config\\\",\\n  \\\"spawn_depth\\\": 0,\\n  \\\"tree_cap\\\": 0,\\n  \\\"workers_max\\\": 0\\n}\", \"name\": \"pool_limits_preserve_zero\", \"ok\": true}, {\"detail\": \"{\\n  \\\"budget_json\\\": \\\"{}\\\",\\n  \\\"close_capsule_json\\\": \\\"{}\\\",\\n  \\\"closed_by\\\": null,\\n  \\\"closed_ts\\\": null,\\n  \\\"created_ts\\\": 1797489359.9530535,\\n  \\\"depth\\\": 2,\\n  \\\"domain_pack\\\": \\\"\\\",\\n  \\\"domain_profile\\\": \\\"auto\\\",\\n  \\\"loop_spec_json\\\": \\\"{}\\\",\\n  \\\"max_members\\\": 0,\\n  \\\"oracl\", \"name\": \"spawn_depth_zero_allows_nested_sub_swarms\", \"ok\": true}, {\"detail\": \"depth limit enforced\", \"name\": \"nonzero_spawn_depth_refuses_next_level\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-45-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.172, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"runner_caps_zero\": {\"bounces\": 0, \"children\": 0, \"scope\": 0, \"tree\": 0, \"wakes\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Universal 0 = unlimited Invariant Check (asserting 0 cleanly disables every numeric threshold/soft-cap across v28 without division-by-zero, errors, or false blocks)\", \"production_gaps\": [], \"scenario\": 45, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-45-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Universal 0 = unlimited invariant: every numeric threshold/soft-cap disables cleanly without false blocks or division-by-zero\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_45"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 45,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.172,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "runner_caps_zero": {
+          "children": 0,
+          "tree": 0,
+          "scope": 0,
+          "wakes": 0,
+          "bounces": 0
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Universal 0 = unlimited Invariant Check (asserting 0 cleanly disables every numeric threshold/soft-cap across v28 without division-by-zero, errors, or false blocks)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 21,
+      "checks_passed": 21
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

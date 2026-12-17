@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-25",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 25 holds: Orchestration 2.0: coupling-aware P4-Ring, shared Turn-0 context, bounty racing, @chore sweep, workstream harvest",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"band\\\": \\\"multi_file\\\",\\n  \\\"composition\\\": [\\n    {\\n      \\\"continuous\\\": true,\\n      \\\"count\\\": 1,\\n      \\\"label\\\": \\\"1 Continu\", \"name\": \"coupling_p4_ring_law\", \"ok\": true}, {\"detail\": \"{\\n  \\\"composition\\\": [\\n    {\\n      \\\"continuous\\\": true,\\n      \\\"count\\\": 1,\\n      \\\"label\\\": \\\"1 Continuous Builder (sole writer\", \"name\": \"p4_ring_single_builder_spine\", \"ok\": true}, {\"detail\": \"{\\n  \\\"trivial\\\": \\\"solo_turbo\\\",\\n  \\\"wide\\\": \\\"wide\\\",\\n  \\\"wide_seats\\\": 16\\n}\", \"name\": \"coupling_law_is_aware_and_deterministic\", \"ok\": true}, {\"detail\": \"{\\n  \\\"analysis_ts\\\": 0.0,\\n  \\\"budget\\\": 4000,\\n  \\\"symbols\\\": {\\n    \\\"src/alpha.py\\\": [\\n      \\\"fn:alpha_handler\\\",\\n      \\\"class:Al\", \"name\": \"shared_context_pack_deterministic_and_budgeted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"reduction_pct\\\": 100.0,\\n  \\\"stats\\\": {\\n    \\\"by_tool\\\": {\\n      \\\"read_file\\\": {\\n        \\\"calls\\\": 8,\\n        \\\"executed\\\": 0\", \"name\": \"shared_context_cache_cuts_duplicate_reads_35pct\", \"ok\": true}, {\"detail\": \"{\\n  \\\"heading\\\": \\\"Shared Turn-0 Workspace Context Pack (Stratum 1 \\\\u2014 identical for every teammate)\\\",\\n  \\\"section_chars\\\"\", \"name\": \"shared_context_pack_mounted_in_stratum1\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bounty_id\\\": \\\"find-auth-token-verifier-1\\\",\\n  \\\"closed_ts\\\": 0.0,\\n  \\\"created_by\\\": \\\"bench-primary-46684-36307\\\",\\n  \\\"creat\", \"name\": \"open_bounty_opens_race\", \"ok\": true}, {\"detail\": \"{\\n  \\\"live\\\": {\\n    \\\"1\\\": \\\"pending\\\",\\n    \\\"2\\\": \\\"pending\\\",\\n    \\\"3\\\": \\\"pending\\\",\\n    \\\"4\\\": \\\"pending\\\",\\n    \\\"5\\\": \\\"done\\\",\\n    \\\"6\\\": \", \"name\": \"open_bounty_cancels_siblings_instantly\", \"ok\": true}, {\"detail\": \"{\\n  \\\"land_action\\\": {\\n    \\\"blocked_reason\\\": \\\"\\\",\\n    \\\"command\\\": \\\"/swarm land --workstream ui\\\",\\n    \\\"enabled\\\": true,\\n    \\\"i\", \"name\": \"workstream_bound_and_land_action_exposed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"land\\\": {\\n    \\\"conflict_count\\\": 0,\\n    \\\"conflicts\\\": [],\\n    \\\"head_after\\\": \\\"b71d91ff2cf52b79f91604302961791bbcc9e9f3\\\"\", \"name\": \"single_workstream_partial_harvest_lands_independently\", \"ok\": true}, {\"detail\": \"07b-overview-workstreams.js bytes=74746\", \"name\": \"workstream_land_ui_contract_present\", \"ok\": true}, {\"detail\": \"{\\n  \\\"debug\\\": {\\n    \\\"applied\\\": true,\\n    \\\"dry_run\\\": false,\\n    \\\"files_changed\\\": [\\n      \\\"src/a.py\\\",\\n      \\\"src/b.js\\\"\\n    \", \"name\": \"post_wave_chore_formats_and_cleans_debug\", \"ok\": true}, {\"detail\": \"{\\n  \\\"submit\\\": {\\n    \\\"auto_verified\\\": {\\n      \\\"artifact_id\\\": 2,\\n      \\\"command\\\": \\\"oracle:markdown README.md\\\",\\n      \\\"degr\", \"name\": \"lane_write_submit_and_coordinator_closeout\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"scope_digest_ready\\\",\\n  \\\"app\\\": \\\"def run():\\\\n    return 1\\\\n\\\",\\n  \\\"chore\\\": {\\n    \\\"debug_prints_removed\\\": 1,\\n \", \"name\": \"outer_loop_post_wave_runs_chore_sweep\", \"ok\": true}, {\"detail\": \"9\", \"name\": \"verifier_step_created\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-25\", \"name\": \"independent_verdict_recorded\", \"ok\": true}, {\"detail\": \"verifier-final@sw-bench-cenario-25-0\", \"name\": \"verifier_session_bound\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 4, \"cold_start_s\": 1.578, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.8 Orchestration 2.0: Coupling-Aware P4-Ring single-builder spine selection, Shared Turn-0 Context Pack cutting duplicate worker read_file/rg calls >= 35%, Open Bounty instant sibling cancellation, post-wave @chore auto-formatting sweep, and single-workstream [Land Workstream Now] Partial Harvest\", \"production_gaps\": [], \"scenario\": 25, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-25-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Orchestration 2.0: coupling-aware P4-Ring, shared Turn-0 context, bounty racing, @chore sweep, workstream harvest\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_25"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 25,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 4,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 1.578,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.8 Orchestration 2.0: Coupling-Aware P4-Ring single-builder spine selection, Shared Turn-0 Context Pack cutting duplicate worker read_file/rg calls >= 35%, Open Bounty instant sibling cancellation, post-wave @chore auto-formatting sweep, and single-workstream [Land Workstream Now] Partial Harvest",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 18,
+      "checks_passed": 18
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

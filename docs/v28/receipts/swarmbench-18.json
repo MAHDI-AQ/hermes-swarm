@@ -1,0 +1,81 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-18",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 18 holds: 90% headroom steps the route down, exhausted routes wake at reset_at+60s, and the 15% verifier reserve lands at 85%",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"available\\\": true,\\n  \\\"reset_at\\\": 1797489291.755651,\\n  \\\"source\\\": \\\"cache\\\",\\n  \\\"used_percent\\\": 93.0\\n}\", \"name\": \"quota_cache_read_from_hermes_home\", \"ok\": true}, {\"detail\": \"{\\n  \\\"exhausted\\\": true,\\n  \\\"used_percent\\\": 93.0\\n}\", \"name\": \"ninety_percent_marks_provider_exhausted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"downshift\\\",\\n  \\\"new_model\\\": \\\"backup-1\\\",\\n  \\\"new_provider\\\": \\\"backup-llm\\\",\\n  \\\"provider\\\": \\\"acme-llm\\\",\\n  \\\"reaso\", \"name\": \"ninety_percent_route_downshift\", \"ok\": true}, {\"detail\": \"[\\n  \\\"backup-llm\\\"\\n]\", \"name\": \"downshift_considered_only_healthier_routes\", \"ok\": true}, {\"detail\": \"{\\n  \\\"model\\\": \\\"backup-1\\\",\\n  \\\"provider\\\": \\\"backup-llm\\\",\\n  \\\"quota_fallback\\\": {\\n    \\\"action\\\": \\\"downshift\\\",\\n    \\\"from_provider\", \"name\": \"tier_resolver_applies_quota_downshift\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"keep\\\",\\n  \\\"reason\\\": \\\"headroom_ok\\\",\\n  \\\"used_percent\\\": 89.0\\n}\", \"name\": \"below_ninety_percent_keeps_route\", \"ok\": true}, {\"detail\": \"coder-1@sw-bench-cenario-18-0\", \"name\": \"lane_provisioned\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action\\\": \\\"park\\\",\\n  \\\"park\\\": \\\"paused_quota_timer\\\",\\n  \\\"provider\\\": \\\"acme-llm\\\",\\n  \\\"reason\\\": \\\"all_routes_exhausted\\\",\\n  \\\"r\", \"name\": \"all_routes_exhausted_parks_paused_quota_timer\", \"ok\": true}, {\"detail\": \"reset_at=1797489291.755651 wake_at=1797489351.755651\", \"name\": \"wake_target_is_reset_plus_sixty_seconds\", \"ok\": true}, {\"detail\": \"{\\n  \\\"park\\\": \\\"paused_quota_timer\\\",\\n  \\\"provider\\\": \\\"acme-llm\\\",\\n  \\\"reset_at\\\": 1797489291.755651,\\n  \\\"resume\\\": \\\"auto_quota_wak\", \"name\": \"paused_quota_timer_record_persisted\", \"ok\": true}, {\"detail\": \"[\\n  \\\"coder-1@sw-bench-cenario-18-0\\\",\\n  \\\"spawning:sw-bench-cenario-18-0:4:6efeec8c\\\"\\n]\", \"name\": \"parked_lane_listed_on_the_record\", \"ok\": true}, {\"detail\": \"{\\n  \\\"pending_wake\\\": 1,\\n  \\\"state\\\": \\\"waiting\\\"\\n}\", \"name\": \"parked_lane_waits_without_failing\", \"ok\": true}, {\"detail\": \"1\", \"name\": \"watchdog_muted_while_parked\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"no_wake_before_reset_plus_sixty\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"provider\\\": \\\"acme-llm\\\",\\n    \\\"reset_at\\\": 1797489591.755651,\\n    \\\"rule\\\": \\\"paused_quota_timer_wake\\\",\\n    \\\"scope_i\", \"name\": \"moved_reset_reschedules_instead_of_waking_into_429\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"lane_count\\\": 2,\\n    \\\"provider\\\": \\\"acme-llm\\\",\\n    \\\"root_swarm_id\\\": \\\"sw-bench-cenario-18-0\\\",\\n    \\\"rule\\\": \\\"paused\", \"name\": \"auto_wake_fires_when_window_reset\", \"ok\": true}, {\"detail\": \"{\\n  \\\"pause\\\": false,\\n  \\\"wakes\\\": [\\n    \\\"quota_resume\\\",\\n    \\\"quota_resume\\\"\\n  ]\\n}\", \"name\": \"wake_clears_pause_unmutes_scope_and_rewakes_lane\", \"ok\": true}, {\"detail\": \"coder-1@sw-bench-cenario-18-0\", \"name\": \"woken_lane_resumes_on_its_own_step\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": null,\\n  \\\"submit\\\": true,\\n  \\\"write\\\": true\\n}\", \"name\": \"resumed_builder_landed_edit\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 3,\\n    \\\"command\\\": \\\"oracle:markdown README.md\\\",\\n    \\\"degraded\\\": false,\\n    \\\"ela\", \"name\": \"second_builder_landed_docs\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cost_builder_cap_usd\\\": 8.5,\\n  \\\"cost_reserve_usd\\\": 1.5,\\n  \\\"reserve_active\\\": true,\\n  \\\"reserve_fraction\\\": 0.15\\n}\", \"name\": \"fifteen_percent_cap_math\", \"ok\": true}, {\"detail\": \"{\\n  \\\"builder_cap_usd\\\": 8.5,\\n  \\\"phase\\\": \\\"wrapup\\\",\\n  \\\"ratio\\\": 0.86,\\n  \\\"reserve_remaining_usd\\\": 1.4,\\n  \\\"verifier_cap_usd\\\": \", \"name\": \"scope_at_85_percent_is_wrapup\", \"ok\": true}, {\"detail\": \"{\\n  \\\"directive\\\": \\\"[budget] Scope spend reached 85% of its ceiling. The final 15% close reserve is locked for @verifier/@\", \"name\": \"wrapup_phase_persisted_with_directive_and_event\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"message\\\": \\\"[budget] Scope spend reached 85% of its ceiling. The final 15% close reserve is lock\", \"name\": \"builders_locked_out_of_the_reserve_at_85_percent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"judge\\\": {\\n    \\\"allowed\\\": true,\\n    \\\"reserve_role\\\": true\\n  },\\n  \\\"synthesizer\\\": {\\n    \\\"allowed\\\": true,\\n    \\\"reserve_r\", \"name\": \"verifier_judge_and_synthesizer_may_spend_the_reserve\", \"ok\": true}, {\"detail\": \"{\\n  \\\"coder\\\": {\\n    \\\"allowed\\\": false,\\n    \\\"effort_steps_down\\\": 2,\\n    \\\"use_fast_route\\\": true\\n  },\\n  \\\"verifier\\\": {\\n    \\\"al\", \"name\": \"builder_route_downshifts_and_effort_clamps_while_verifier_keeps_its_seat\", \"ok\": true}, {\"detail\": \"{\\n  \\\"budget_locked\\\": true,\\n  \\\"model\\\": \\\"backup-1\\\",\\n  \\\"provider\\\": \\\"backup-llm\\\",\\n  \\\"reasoning_effort\\\": \\\"low\\\"\\n}\", \"name\": \"builder_tier_spec_is_locked_to_fast_route\", \"ok\": true}, {\"detail\": \"{\\n  \\\"budget_locked\\\": null,\\n  \\\"model\\\": \\\"acme-1\\\",\\n  \\\"provider\\\": \\\"acme-llm\\\",\\n  \\\"reasoning_effort\\\": \\\"high\\\"\\n}\", \"name\": \"verifier_tier_spec_keeps_the_reasoning_route\", \"ok\": true}, {\"detail\": \"{\\n  \\\"at_cap\\\": \\\"exhausted\\\",\\n  \\\"landed\\\": {\\n    \\\"phase\\\": \\\"wrapup\\\",\\n    \\\"remaining\\\": 0.6\\n  }\\n}\", \"name\": \"reserve_lands_verified_work_before_the_100_percent_freeze\", \"ok\": true}, {\"detail\": \"{\\n  \\\"has_judge_pass\\\": true,\\n  \\\"ok\\\": true,\\n  \\\"verdict\\\": \\\"PASS\\\",\\n  \\\"verdicts\\\": 0\\n}\", \"name\": \"verifier_records_pass_inside_the_reserve\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 6, \"cold_start_s\": 0.594, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"s18\": {\"budget_phase_at_86pct\": \"wrapup\", \"builder_cap_usd\": 8.5, \"route_downshift\": \"backup-llm\", \"verifier_cap_usd\": 10.0, \"wake_at_minus_reset\": 60.0, \"wakes\": [\"quota_resume\", \"quota_resume\"]}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"scope_lanes selects every non-retired roster child_session, so the paused_quota_timer record also lists the coordinator reservation placeholder(s) ['spawning:sw-bench-cenario-18-0:4:6efeec8c']; the wake path tolerates waking them. Observation only, not a failed check\"], \"plan_row\": \"Wave 28.2 quota and budget reserve: >=90% route downshift + reset_at+60s wake + 15% verifier reserve\", \"production_gaps\": [], \"scenario\": 18, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-18-0\"], \"steps\": true, \"summary\": true}, \"title\": \"90% headroom steps the route down, exhausted routes wake at reset_at+60s, and the 15% verifier reserve lands at 85%\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_18"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 18,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 6,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.594,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "s18": {
+          "route_downshift": "backup-llm",
+          "wake_at_minus_reset": 60.0,
+          "budget_phase_at_86pct": "wrapup",
+          "builder_cap_usd": 8.5,
+          "verifier_cap_usd": 10.0,
+          "wakes": [
+            "quota_resume",
+            "quota_resume"
+          ]
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.2 quota and budget reserve: >=90% route downshift + reset_at+60s wake + 15% verifier reserve",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 31,
+      "checks_passed": 31
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

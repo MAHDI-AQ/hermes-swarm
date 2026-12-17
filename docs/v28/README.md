@@ -97,7 +97,7 @@ exit gate and pod dispatch for each wave are in
 | **28.20** | Zero-fatigue review UX, diff workbench, visual outbox | not started |
 | **28.21** | Native single-user surfaces: `GET /ui`, gateway, Kanban, RTL | not started |
 | **28.22** | Marketplace validation and catalog admission gate | not started |
-| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `v28.0.0` release | not started |
+| **28.23** | `.swarmpack` gallery, `SwarmBench v28` (46 scenarios), `v28.0.0` release | `in progress` — 28.23A packs merge `056573b`, 28.23B SwarmBench 46 merge `58bae04` + integration `3a7876f`; live lab FAIL blocks release `0.28.0` |
 
 Recorded: `Wave 28.0`–`Wave 28.8`, `28.11`–`28.13`, `28.15`, `28.17`, `28.18` and `28.19` are logged
 in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); no code, config or version has moved off `27.0.0`

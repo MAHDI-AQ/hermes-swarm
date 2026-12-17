@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-28",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 28 holds: Casting Director confines personas, workflow overrides hot-reload, blind_round preserves dissent",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"s\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"('orchestrator', 'readonly_researcher', 'scoped_creator', 'blinded_judge', 'synthesizer')\", \"name\": \"five_security_skeletons\", \"ok\": true}, {\"detail\": \"{\\n  \\\"badge\\\": \\\"Occupancy Owl\\\",\\n  \\\"capabilities\\\": {\\n    \\\"allow_mutating_shell\\\": false,\\n    \\\"allowed_path_globs\\\": [],\\n    \\\"\", \"name\": \"persona_confined_to_skeleton\", \"ok\": true}, {\"detail\": \"{\\n  \\\"badge\\\": \\\"Lease Hound\\\",\\n  \\\"capabilities\\\": {\\n    \\\"allow_mutating_shell\\\": false,\\n    \\\"allowed_path_globs\\\": [],\\n    \\\"al\", \"name\": \"judge_persona_is_blinded_judge\", \"ok\": true}, {\"detail\": \"{\\n  \\\"badge\\\": \\\"Synthesizer\\\",\\n  \\\"capabilities\\\": {\\n    \\\"allow_mutating_shell\\\": false,\\n    \\\"allowed_path_globs\\\": [\\n      \\\"do\", \"name\": \"synthesizer_persona_badge\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cast\\\": [\\n    {\\n      \\\"badge\\\": \\\"Scout\\\",\\n      \\\"capabilities\\\": {\\n        \\\"allow_mutating_shell\\\": false,\\n        \\\"allo\", \"name\": \"casting_director_casts_three\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"persona 'mystery_role' must declare one of the 5 skeletons: orchestrator, readonly_researcher, scoped_crea\", \"name\": \"unknown_skeleton_refused\", \"ok\": true}, {\"detail\": \"{\\n  \\\"capabilities\\\": {\\n    \\\"allow_mutating_shell\\\": false,\\n    \\\"allowed_path_globs\\\": [],\\n    \\\"allowed_toolsets\\\": [\\n      \\\"\", \"name\": \"role_file_escalation_refused\", \"ok\": true}, {\"detail\": \"{\\n  \\\"badge\\\": \\\"Copy Chief\\\",\\n  \\\"capabilities\\\": {\\n    \\\"allow_mutating_shell\\\": false,\\n    \\\"allowed_path_globs\\\": [\\n      \\\"doc\", \"name\": \"markdown_persona_loads\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"\\\",\\n  \\\"error_code\\\": \\\"\\\",\\n  \\\"ok\\\": true,\\n  \\\"source\\\": \\\"<tmp>/swarmbench-run-vvg8qha\", \"name\": \"council_override_loaded\", \"ok\": true}, {\"detail\": \"{\\n  \\\"count\\\": 3,\\n  \\\"gather\\\": \\\"reduce\\\",\\n  \\\"names\\\": [\\n    \\\"shard-1\\\",\\n    \\\"shard-2\\\",\\n    \\\"shard-3\\\"\\n  ],\\n  \\\"role\\\": \\\"researche\", \"name\": \"override_composes_variants\", \"ok\": true}, {\"detail\": \"{\\n  \\\"blind_round\\\": false,\\n  \\\"breakpoints\\\": [],\\n  \\\"cast\\\": [],\\n  \\\"casting\\\": {\\n    \\\"casts\\\": [\\n      {\\n        \\\"capabilities\", \"name\": \"hot_override_no_restart\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"unknown or invalid workflow 'council'\\\",\\n  \\\"error_code\\\": \\\"unknown_workflow\\\",\\n  \\\"ok\\\": false,\\n  \\\"template\\\": n\", \"name\": \"invalid_override_refused\", \"ok\": true}, {\"detail\": \"Saved workflow \\u00b7 council-review\\n  path      .swarm/workflows/council-review.yaml\\n  topology  sequential\\n  steps     2\\n  \", \"name\": \"save_workflow_command\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-28\\\\repo\\\\.swarm\\\\workflows\\\\council-review.yaml\", \"name\": \"save_workflow_file_written\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"\\\",\\n  \\\"error_code\\\": \\\"\\\",\\n  \\\"ok\\\": true,\\n  \\\"source\\\": \\\"<tmp>/swarmbench-run-vvg8qha\", \"name\": \"saved_workflow_reloads\", \"ok\": true}, {\"detail\": \"{\\n  \\\"blind_round\\\": false,\\n  \\\"breakpoints\\\": [],\\n  \\\"casting\\\": {\\n    \\\"casts\\\": [\\n      {\\n        \\\"capabilities\\\": {\\n         \", \"name\": \"saved_workflow_compiles\", \"ok\": true}, {\"detail\": \"{\\n  \\\"approvals\\\": 0,\\n  \\\"artifact_ref\\\": \\\"artifact:plan\\\",\\n  \\\"author_name\\\": \\\"coordinator\\\",\\n  \\\"author_session\\\": \\\"bench-primar\", \"name\": \"blind_round_opened\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"blind_round\\\": true,\\n  \\\"blocked\\\": true,\\n  \\\"commitments_total\\\": 0,\\n  \\\"committed\\\": false,\\n  \\\"error\", \"name\": \"peer_read_blocked_before_commit\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"commit_hash does not match the commitment summary\\\",\\n  \\\"error_code\\\": \\\"commit_hash_mismatch\\\",\\n  \\\"ok\\\": false\\n\", \"name\": \"commit_hash_mismatch_rejected\", \"ok\": true}, {\"detail\": \"{\\n  \\\"already_committed\\\": false,\\n  \\\"approvals\\\": 0,\\n  \\\"artifact_ref\\\": \\\"artifact:plan\\\",\\n  \\\"author_name\\\": \\\"coordinator\\\",\\n  \\\"\", \"name\": \"reviewer_a_commit_hashed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"approvals\\\": 0,\\n  \\\"artifact_ref\\\": \\\"artifact:plan\\\",\\n  \\\"author_name\\\": \\\"coordinator\\\",\\n  \\\"author_session\\\": \\\"bench-primar\", \"name\": \"sibling_still_sealed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"approvals\\\": 0,\\n  \\\"artifact_ref\\\": \\\"artifact:plan\\\",\\n  \\\"author_name\\\": \\\"coordinator\\\",\\n  \\\"author_session\\\": \\\"bench-primar\", \"name\": \"both_committed_peer_readable\", \"ok\": true}, {\"detail\": \"changes_requested\", \"name\": \"round1_objection_opens_round2\", \"ok\": true}, {\"detail\": \"{\\n  \\\"approvals\\\": 0,\\n  \\\"artifact_ref\\\": \\\"artifact:council\\\",\\n  \\\"author_name\\\": \\\"coordinator\\\",\\n  \\\"author_session\\\": \\\"bench-pri\", \"name\": \"round2_started\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"Unjustified Round-2 flip toward majority consensus: a Round-1 objection cannot be reversed without a new v\", \"name\": \"unjustified_flip_refused\", \"ok\": true}, {\"detail\": \"{\\n  \\\"approvals\\\": 1,\\n  \\\"artifact_ref\\\": \\\"artifact:council\\\",\\n  \\\"author_name\\\": \\\"coordinator\\\",\\n  \\\"author_session\\\": \\\"bench-pri\", \"name\": \"held_objection_escalates\", \"ok\": true}, {\"detail\": \"{\\n  \\\"box_title\\\": \\\"PROTECTED MINORITY DISSENT BOX\\\",\\n  \\\"count\\\": 1,\\n  \\\"has_dissent\\\": true,\\n  \\\"ok\\\": true,\\n  \\\"review_id\\\": 2,\\n\", \"name\": \"protected_dissent_box_preserved\", \"ok\": true}, {\"detail\": \"{\\n  \\\"box_title\\\": \\\"PROTECTED MINORITY DISSENT BOX\\\",\\n  \\\"count\\\": 1,\\n  \\\"has_dissent\\\": true,\\n  \\\"ok\\\": true,\\n  \\\"review_id\\\": 2,\\n\", \"name\": \"receipt_carries_dissent_box\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elap\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-28\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.766, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.10 casting skeletons, .swarm/workflows hot override, save-workflow round-trip, blind_round dissent box\", \"production_gaps\": [], \"scenario\": 28, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-28-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Casting Director confines personas, workflow overrides hot-reload, blind_round preserves dissent\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_28"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 28,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.766,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.10 casting skeletons, .swarm/workflows hot override, save-workflow round-trip, blind_round dissent box",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 32,
+      "checks_passed": 32
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

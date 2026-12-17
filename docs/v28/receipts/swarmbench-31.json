@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-31",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 31 holds: Symbol partitioner, Red-first TDD lock, IaC Outbox, Compose lease teardown, /swarm split and watch-pr",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"s\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"[\\n  [\\n    \\\"pkg/b.py\\\",\\n    \\\"pkg/a.py\\\"\\n  ],\\n  [\\n    \\\"tests/test_b.py\\\",\\n    \\\"pkg/b.py\\\"\\n  ],\\n  [\\n    \\\"web/y.js\\\",\\n    \\\"web/x.\", \"name\": \"symbol_graph_edges\", \"ok\": true}, {\"detail\": \"coupling scores match\", \"name\": \"symbol_coupling_scores\", \"ok\": true}, {\"detail\": \"{\\n  \\\"pkg/__init__.py\\\": \\\"ws-1\\\",\\n  \\\"pkg/a.py\\\": \\\"ws-2\\\",\\n  \\\"pkg/b.py\\\": \\\"ws-2\\\",\\n  \\\"pkg/c.py\\\": \\\"ws-3\\\",\\n  \\\"tests/test_b.py\\\": \\\"w\", \"name\": \"partitioner_groups_coupled_files\", \"ok\": true}, {\"detail\": \"workstreams=5\", \"name\": \"partitioner_disjoint_and_deterministic\", \"ok\": true}, {\"detail\": \"{\\n  \\\"base\\\": {\\n    \\\"command\\\": \\\"pytest -q\\\",\\n    \\\"cwd\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\s\", \"name\": \"tdd_requires_red_base\", \"ok\": true}, {\"detail\": \"{\\n  \\\"base\\\": {\\n    \\\"command\\\": \\\"pytest -q\\\",\\n    \\\"cwd\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\s\", \"name\": \"tdd_red_then_green_unlocks\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checked\\\": 1,\\n  \\\"locked\\\": true,\\n  \\\"new_files\\\": [],\\n  \\\"ok\\\": false,\\n  \\\"violations\\\": [\\n    {\\n      \\\"actual_sha256\\\": \\\"c3\", \"name\": \"test_tamper_lock_catches_weakening\", \"ok\": true}, {\"detail\": \"{\\n  \\\"base\\\": {\\n    \\\"command\\\": \\\"pytest -q\\\",\\n    \\\"cwd\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\s\", \"name\": \"tampered_gate_rejected\", \"ok\": true}, {\"detail\": \"{\\n  \\\"base\\\": {\\n    \\\"command\\\": \\\"pytest -q\\\",\\n    \\\"cwd\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\s\", \"name\": \"stateful_tdd_gate_tamper_verify\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": true,\\n  \\\"command\\\": \\\"terraform -chdir=infra plan -out=tfplan\\\",\\n  \\\"decision\\\": \\\"allow\\\",\\n  \\\"is_iac\\\": true,\\n  \", \"name\": \"iac_plan_allowed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"command\\\": \\\"terraform apply -auto-approve\\\",\\n  \\\"decision\\\": \\\"outbox\\\",\\n  \\\"is_iac\\\": true,\\n  \\\"mutatin\", \"name\": \"iac_apply_routed_to_outbox\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"command\\\": \\\"terraform apply -auto-approve\\\",\\n  \\\"decision\\\": \\\"outbox\\\",\\n  \\\"is_iac\\\": true,\\n  \\\"mutatin\", \"name\": \"iac_apply_staged_with_plan_diff\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": true,\\n  \\\"command\\\": \\\"terraform plan\\\",\\n  \\\"decision\\\": \\\"allow\\\",\\n  \\\"is_iac\\\": true,\\n  \\\"mutating_segments\\\": [],\\n\", \"name\": \"iac_plan_not_staged\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"port 21555 is already leased by scope-1:ws-1\\\",\\n  \\\"error_code\\\": \\\"port_busy\\\",\\n  \\\"lease\\\": {\\n    \\\"created_ts\\\":\", \"name\": \"compose_port_lease_conflict\", \"ok\": true}, {\"detail\": \"{\\n  \\\"command\\\": [\\n    \\\"docker\\\",\\n    \\\"compose\\\",\\n    \\\"-p\\\",\\n    \\\"swarm_scope-lease_ws-lease\\\",\\n    \\\"up\\\",\\n    \\\"-d\\\",\\n    \\\"--rem\", \"name\": \"compose_lease_up\", \"ok\": true}, {\"detail\": \"{\\n  \\\"command\\\": [\\n    \\\"docker\\\",\\n    \\\"compose\\\",\\n    \\\"-p\\\",\\n    \\\"swarm_scope-lease_ws-lease\\\",\\n    \\\"down\\\",\\n    \\\"-v\\\",\\n    \\\"--r\", \"name\": \"compose_teardown_removes_volumes_and_orphans\", \"ok\": true}, {\"detail\": \"Workstream split \\u00b7 1 workstream(s) \\u00b7 1 file(s) \\u00b7 0ms\\n  1. fix app.js\\n     ws-1: app.js\\n  next      launch each bullet wi\", \"name\": \"swarm_split_command_partitions\", \"ok\": true}, {\"detail\": \"PR #12: Add widget\\n  state=open mergeable=False state=dirty\\n  checks: 3 total, failing=[unit], pending=[e2e]\\n  review: u\", \"name\": \"swarm_watch_pr_command_runs\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"approved\\\": false,\\n  \\\"auto_merge\\\": false,\\n  \\\"reason\\\": \\\"auto-merge is off by default; a human mus\", \"name\": \"pr_autopilot_never_merges_unapproved\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elap\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-31\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.781, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.12 SE/CI enforcers (symbol coupling, red-first TDD tamper lock, terraform plan vs apply Outbox, compose teardown)\", \"production_gaps\": [], \"scenario\": 31, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-31-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Symbol partitioner, Red-first TDD lock, IaC Outbox, Compose lease teardown, /swarm split and watch-pr\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_31"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 31,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.781,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.12 SE/CI enforcers (symbol coupling, red-first TDD tamper lock, terraform plan vs apply Outbox, compose teardown)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 23,
+      "checks_passed": 23
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}
