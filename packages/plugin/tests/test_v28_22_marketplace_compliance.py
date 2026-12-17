@@ -226,7 +226,7 @@ PRIVATE_BASELINE = sorted(
         "_hooks/db_queries.py:658 agent.subagents.registry",
         "_hooks/lifecycle.py:633 tools.calls.suppress_post_tool_call_hook",
         "_hooks/lifecycle.py:658 agent.subagents.sessions.stored_child_session",
-        "_hooks/opt_in.py:320 agent.title_generator",
+        "_hooks/opt_in.py:245 agent.title_generator",
         "_hooks/telemetry_store.py:266 agent.usage_pricing.CanonicalUsage",
         "_hooks/telemetry_store.py:266 agent.usage_pricing.estimate_usage_cost",
         "_hooks/telemetry_store.py:266 agent.usage_pricing.normalize_usage",
