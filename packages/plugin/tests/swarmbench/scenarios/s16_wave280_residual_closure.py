@@ -575,6 +575,9 @@ def run(room, case: Case) -> None:
             (time.time() - 2.0, room.scope_id, step_id),
         )
     first_edit_step = bus.step_get(room.conn, room.scope_id, step_id) or {}
+    # The write-once LRU is process-global; the same deterministic room scope/step id can be
+    # exercised more than once in one pytest process (suite + pod gate), so start clean here.
+    post_tool._FIRST_EDIT_DONE.pop((room.scope_id, step_id), None)
     first_edit_ms = post_tool._record_first_edit_ms(room.conn, room.scope_id, first_edit_step)
     stored_first = (bus.runtime_kv_get(room.conn, room.scope_id, "scope_metrics", default={}) or {}).get(
         "time_to_first_edit_ms"

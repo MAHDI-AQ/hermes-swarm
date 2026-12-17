@@ -108,6 +108,9 @@ def test_redacts_the_temp_tree_in_every_encoding(shape):
         (r"C:\Users\alice", "<home>"),
         ("/tmp/pytest-of-alice/pytest-2/test_case0/bench", "<tmp>/pytest-of-<user>/pytest-2/test_case0/bench"),
         ("/var/tmp/build", "<tmp>/build"),
+        # Embedded command output carries literal escaped newlines before absolute paths.
+        (r"stdout:\n/home/runner/work/repo/packages/plugin/plugin.yaml", r"stdout:\n<home>/work/repo/packages/plugin/plugin.yaml"),
+        (r"stdout:\n/tmp/build/app.js", r"stdout:\n<tmp>/build/app.js"),
     ],
 )
 def test_redacts_home_and_temp_roots(shape, expected):
