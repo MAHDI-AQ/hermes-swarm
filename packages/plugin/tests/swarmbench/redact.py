@@ -71,6 +71,9 @@ _GENERIC_NAMES = frozenset(
 )
 
 _SEP = r"[\\/]+"
+#: Paths also appear after JSON-escaped newlines/tabs (literal ``\n`` / ``\t``) inside embedded
+#: command output, where the preceding character is a word character (``n``/``t``).
+_POSIX_PATH_START = r"(?:(?<![\w.:/])|(?<=\\[nrt]))"
 #: ``C:\Users\<name>`` and, when the temp tree follows, the whole temp root (label decides which).
 _WIN_USER_PATH = re.compile(
     r"[A-Za-z]:" + _SEP + r"(?:Users|Documents and Settings)" + _SEP + r"(?P<name>[^\\/\s\"'<>]+)"
@@ -78,14 +81,14 @@ _WIN_USER_PATH = re.compile(
     re.IGNORECASE,
 )
 #: ``/root`` is itself the home root — there is no name segment to consume.
-_POSIX_HOME_ROOT = re.compile(r"(?<![\w.:/])(?:/[A-Za-z])?/root(?=[\\/])", re.IGNORECASE)
+_POSIX_HOME_ROOT = re.compile(_POSIX_PATH_START + r"(?:/[A-Za-z])?/root(?=[\\/])", re.IGNORECASE)
 #: The same shape without a drive letter (``/Users/<name>/…``, or MSYS ``/c/Users/<name>/…``).
 _POSIX_USER_PATH = re.compile(
-    r"(?<![\w.:/])(?:/[A-Za-z])?/(?:home|Users)/(?P<name>[^\\/\s\"'<>]+)"
+    _POSIX_PATH_START + r"(?:/[A-Za-z])?/(?:home|Users)/(?P<name>[^\\/\s\"'<>]+)"
     r"(?P<temp>(?:" + _SEP + r"AppData" + _SEP + r"(?:Local|Roaming)" + _SEP + r"[Tt]emp)?)",
     re.IGNORECASE,
 )
-_POSIX_TMP = re.compile(r"(?<![\w.])/(?:var/)?tmp(?=[\\/])", re.IGNORECASE)
+_POSIX_TMP = re.compile(r"(?:(?<![\w.])|(?<=\\[nrt]))/(?:var/)?tmp(?=[\\/])", re.IGNORECASE)
 _PYTEST_OF = re.compile(r"pytest-of-[A-Za-z0-9_.\-]+", re.IGNORECASE)
 
 
