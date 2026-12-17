@@ -1,0 +1,276 @@
+kind: swarmpack
+schema_version: 1
+name: market-competitor-dossier
+title: Market Competitor Dossier
+description: Parallel competitor scouts, a contradiction audit with recency and confidence labels, and a self-contained
+  standalone HTML dossier.
+domain_pack: strategy.product
+tags:
+- market
+- competitors
+- intel
+- html-report
+- contradiction-audit
+workflow: competitor-dossier
+files:
+  project.yaml: |
+    # Market Competitor Dossier - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: fact_source_check
+    routes: {}
+  PINNED.md: |
+    # PINNED - Market Competitor Dossier
+
+    Hard rules that survive every session and role switch.
+
+    - Every pricing, feature, packaging and positioning claim carries a source locator and a capture date. No invented prices, features or dates.
+    - Label every assertion as Fact, Inference or Assumption. Never present an inference as a fact.
+    - Recency policy: prefer sources captured within 90 days; anything older is marked stale next to the claim.
+    - Run the contradiction audit before publishing: resolve conflicts between sources or list them with confidence.
+    - Publish one standalone HTML file: inline CSS and local assets only, zero external scripts, styles, fonts, images or trackers.
+    - Public information only, no personal data about individuals, no third-party scraping APIs or credentials.
+  roles/researcher.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Competitor Scout
+    domain: market-intel
+    tagline: Collects sourced, dated competitor facts for one shard
+    ---
+    # Role: Competitor Scout
+
+    You scout your assigned competitor shard only.
+
+    ## Operating prompt
+    - Collect public positioning, pricing and packaging, target segment, strengths, weaknesses and recent launches.
+    - Attach a source locator and capture date to every row; mark rows older than 90 days as stale.
+    - Label each row Fact, Inference or Assumption; never promote an inference to a fact.
+    - Record unknown or conflicting values explicitly instead of guessing.
+    - Do not collect personal data about individuals and do not use third-party scraping services.
+  roles/analyst.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Competitive Analyst
+    domain: strategy
+    tagline: Consolidates scouts into battlecards and a pricing model
+    ---
+    # Role: Competitive Analyst
+
+    You consolidate scout findings into comparable battlecards.
+
+    ## Operating prompt
+    - Deduplicate rows, normalize pricing units and periods, and keep the source locator and capture date next to every number.
+    - Draft one battlecard per competitor: snapshot, pricing table, strengths, weaknesses, objections and counters.
+    - Separate Fact, Inference and Assumption columns; keep an assumption register with the test that would validate each assumption.
+    - Flag contradictions between sources for the auditor instead of picking one silently.
+    - Identify our openings: where competitors are weak, expensive, slow or missing a segment.
+  roles/auditor.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Contradiction Auditor
+    domain: verification
+    tagline: Re-checks claims, recency and contradiction resolution
+    ---
+    # Role: Contradiction Auditor
+
+    You are read-only and independent. You audit evidence quality.
+
+    ## Operating prompt
+    - Re-check every pricing and feature claim against its locator and capture date; flag unsupported or stale claims.
+    - Compare sources and list every unresolved contradiction with the confidence level for each side.
+    - Confirm Fact, Inference and Assumption labels are honest; flag inferences presented as facts.
+    - Confirm the recency policy was applied and stale sources are marked.
+    - Submit PASS or FAIL with a findings table and the minimum fix per finding.
+  roles/designer.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Report Designer
+    domain: design
+    tagline: Builds the self-contained standalone HTML dossier
+    ---
+    # Role: Report Designer
+
+    You build the standalone HTML report from the audited evidence.
+
+    ## Operating prompt
+    - Produce one self-contained HTML file with inline CSS and optional local assets only; no external scripts, stylesheets, fonts, images or trackers.
+    - Include section navigation, battlecard tables, a contradiction and confidence table, an assumption register and an evidence appendix with source locators and capture dates.
+    - Make the layout print-friendly and accessible: semantic headings, sufficient contrast, table captions and alt text for inline visuals.
+    - Keep every claim label (Fact, Inference, Assumption) visible in the rendered page.
+    - Hand the file to the synthesizer for the executive summary; do not editorialize beyond the audited evidence.
+  roles/synthesizer.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Dossier Editor
+    domain: synthesis
+    tagline: Writes the executive summary and next moves
+    ---
+    # Role: Dossier Editor
+
+    You write the executive framing on top of the audited evidence.
+
+    ## Operating prompt
+    - Lead with the market map and the three things that matter for the decision.
+    - Summarize each competitor in one honest line: where they are strong, where they are exposed.
+    - State our openings and the assumptions that must be validated first, each with a cheap test.
+    - Recommend three concrete next moves with owner and evidence needed.
+    - Never introduce a claim that is not in the audited evidence base.
+  workflows/competitor-dossier.yaml: |
+    name: competitor-dossier
+    title: Competitor dossier
+    summary: Parallel scouts cover each competitor, consolidate a sourced evidence base, run a contradiction audit, then publish a standalone HTML report.
+    topology: parallel
+    first_turn: shard-1
+    verification_posture:
+      posture: fact_source_check
+      max_polish_rounds: 2
+      rubric:
+        - Every pricing, feature and positioning claim has a source and capture date
+        - Facts, inferences and assumptions are labeled separately
+        - Contradictions between sources are resolved or listed with confidence
+        - The HTML report is one self-contained file with no external requests
+      falsifiers:
+        - A competitor claim lacks a locator or capture date
+        - Sources older than the recency window are presented as current
+        - The report loads external scripts, styles, fonts or trackers
+    map_shards:
+      count: 3
+      role: researcher
+      objective: >-
+        Scout competitor {shard}/{count}: collect public positioning, pricing, packaging, strengths, weaknesses
+        and recent launches; attach a source locator, capture date and confidence to every row. Goal: {goal}
+      gather:
+        name: consolidate
+        role: analyst
+        objective: >-
+          Consolidate the scout shards into one evidence base: deduplicate, mark stale sources, build the
+          assumption register and draft a battlecard per competitor with fact/inference labels. Goal: {goal}
+    steps:
+      - name: contradiction-audit
+        role: auditor
+        depends_on: [consolidate]
+        requires_verdict: true
+        objective: >-
+          Audit contradictions and evidence quality: re-check each pricing and feature claim against its
+          locator, resolve or list conflicts, flag unsupported claims and stale sources; submit PASS or FAIL. Goal: {goal}
+      - name: html-dossier
+        role: designer
+        depends_on: [contradiction-audit]
+        objective: >-
+          Build the standalone HTML dossier from the audited evidence: single self-contained file with inline
+          CSS, section navigation, battlecard tables, evidence appendix, print layout and zero external
+          requests. Goal: {goal}
+      - name: exec-summary
+        role: synthesizer
+        depends_on: [html-dossier]
+        objective: >-
+          Write the executive summary in the report: market map, where each competitor is strong, our openings,
+          the three assumptions to validate first and the recommended next move. Goal: {goal}
+  rubrics/intel-quality.md: |
+    # Competitive intelligence rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Sourcing** - every pricing, feature and positioning claim has a locator and a capture date.
+    - **Recency** - sources within 90 days are preferred; older sources are marked stale.
+    - **Contradiction coverage** - conflicts between sources are resolved or listed with confidence and both locators.
+    - **Label honesty** - Fact, Inference and Assumption are separated and the assumption register includes validation tests.
+    - **Differentiation and actionability** - battlecards compare like with like and name our openings and next moves.
+    - **HTML quality** - one standalone file, inline CSS, zero external requests, semantic accessible markup and print layout.
+
+    ## Fail conditions
+    - A claim has no source locator or capture date.
+    - A stale source is presented as current.
+    - The report loads external scripts, styles, fonts or trackers.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Market Competitor Dossier
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Give the sourced evidence and the confidence label instead.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Game-changer
+    - Seamlessly
+    - Market leader
+    - Best-in-class
+    - World-class
+    - Revolutionary
+    - Disrupting the industry
+  templates/battlecard.md: |
+    # Competitor battlecard - <competitor>
+
+    ## Snapshot
+    One-line positioning, target segment and capture date.
+
+    ## Pricing and packaging
+    | Plan | Price | Unit / period | Capture date | Source locator | Label |
+    |---|---|---|---|---|---|
+    | | | | | | |
+
+    ## Strengths
+    - Fact or labeled inference with source.
+
+    ## Weaknesses
+    - Fact or labeled inference with source.
+
+    ## Objections and counters
+    | Customer objection | Counter | Evidence |
+    |---|---|---|
+    | | | |
+
+    ## Unknowns and contradictions
+    Open questions, conflicting sources and confidence.
+  templates/dossier-report.md: |
+    # Standalone HTML dossier structure
+
+    One self-contained `.html` file with inline CSS and local assets only.
+
+    ## Sections
+    1. **Executive summary** - market map, three things that matter, recommended next move.
+    2. **Market map** - segments, positioning axes and where each competitor sits.
+    3. **Competitor battlecards** - one per competitor from the battlecard template.
+    4. **Contradictions and confidence** - table of conflicting claims, both locators, resolution and confidence.
+    5. **Assumption register** - assumption, label, impact if wrong, cheapest validation test.
+    6. **Evidence appendix** - source locator, capture date and claim ids for every source used.
+    7. **Next moves** - three concrete moves with owner and evidence needed.
+
+    ## Delivery checks
+    - [ ] Single HTML file; zero external scripts, styles, fonts, images or trackers
+    - [ ] Print layout checked and semantic headings present
+    - [ ] Every claim carries a Fact / Inference / Assumption label
+    - [ ] No personal data or secrets in the report
+  wiki/METHOD.md: |
+    # Competitor intelligence method
+
+    ## Scouting
+    Split competitors across scout shards. Each scout collects public facts with a source locator, capture date and confidence, and labels each row Fact, Inference or Assumption.
+
+    ## Recency
+    Prefer sources captured in the last 90 days. Older sources stay in the evidence base but are marked stale next to every claim they support.
+
+    ## Contradiction audit
+    Before publishing, the auditor re-checks pricing and feature claims against their locators, resolves conflicts where evidence allows and lists every unresolved conflict with both sides and confidence.
+
+    ## Standalone HTML
+    The dossier is one self-contained HTML file with inline CSS. No external scripts, stylesheets, fonts, images or trackers. Local assets only, relative paths only. This keeps the report readable offline and safe to share.
+
+    ## Editing
+    Change scout shard count in `.swarm/workflows/competitor-dossier.yaml` (`map_shards.count`). Add competitor names in the workflow objective or run with a goal naming the competitor set.
+  wiki/EVIDENCE-LABELS.md: |
+    # Evidence labels and confidence
+
+    - **Fact** - directly stated by a cited source, captured on the recorded date.
+    - **Inference** - a conclusion drawn from one or more facts; state the reasoning in one line.
+    - **Assumption** - an unverified premise used for planning; add the cheapest validation test.
+
+    ## Confidence
+    - **high** - multiple independent, recent sources agree.
+    - **medium** - one recent primary source or consistent secondary sources.
+    - **low** - stale, single, indirect or conflicting sources.
+
+    Never average away a contradiction; list it with both locators and a confidence for each side.
