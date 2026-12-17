@@ -219,7 +219,7 @@ def _row_for_history(row: dict[str, Any], *, owner_session: str, repo_root: str)
         with contextlib.suppress(Exception):
             got = rel_fn(str(row["db_relpath"]))
             resolved = str(got) if got is not None else ""
-    return {
+    out = {
         "swarm_id": str(row.get("root_swarm_id") or ""),
         "root_swarm_id": str(row.get("root_swarm_id") or ""),
         "goal": str(row.get("goal_title") or ""),
@@ -246,6 +246,71 @@ def _row_for_history(row: dict[str, Any], *, owner_session: str, repo_root: str)
         "available": bool(resolved and Path(resolved).is_file()),
         "repo_match": bool(repo_root and str(row.get("project_root_realpath") or "") == repo_root),
     }
+    if out["available"]:
+        live = _live_board_projection(Path(resolved), out["root_swarm_id"])
+        if live:
+            # Catalog rows are a snapshot written at open/close; an open swarm's steps are
+            # created after open (and on a crash may never close), so the live board is the
+            # honest count for history visibility.
+            if live.get("state"):
+                out["state"] = str(live["state"])
+            if live.get("goal") and not out["goal"]:
+                out["goal"] = str(live["goal"])
+            if "steps_total" in live:
+                out["steps_total"] = int(live["steps_total"])
+                out["steps_done"] = int(live["steps_done"])
+    return out
+
+
+def _live_board_projection(db_path: Path, root_swarm_id: str) -> dict[str, Any]:
+    """Read-only overlay of live scope state + step counts from one swarm database.
+
+    Never writes or creates files; a missing/pruned/unreadable database returns ``{}`` so the
+    catalog's snapshot values remain authoritative for tombstones.
+    """
+    rid = str(root_swarm_id or "").strip()
+    if not rid:
+        return {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_ro(db_path)
+        row = conn.execute(
+            "SELECT scope_id, state, vision_anchor_json FROM scopes"
+            " WHERE scope_id=? OR root_swarm_id=? ORDER BY depth ASC LIMIT 1",
+            (rid, rid),
+        ).fetchone()
+        if row is None:
+            return {}
+        out: dict[str, Any] = {}
+        state = str(row["state"] or "").strip().lower()
+        if state:
+            out["state"] = state
+        with contextlib.suppress(Exception):
+            va = json.loads(str(row["vision_anchor_json"] or "{}"))
+            if isinstance(va, dict):
+                goal = " ".join(str(va.get("goal") or "").split())[:200]
+                if goal:
+                    out["goal"] = goal
+        try:
+            counts: dict[str, int] = {}
+            for r in conn.execute(
+                "SELECT s.status AS status, COUNT(*) AS n FROM steps s"
+                " JOIN scopes c ON c.scope_id = s.scope_id WHERE c.root_swarm_id=?"
+                " GROUP BY s.status",
+                (rid,),
+            ).fetchall():
+                counts[str(r["status"] or "unknown").lower()] = int(r["n"] or 0)
+            out["steps_total"] = sum(counts.values())
+            out["steps_done"] = int(counts.get("done", 0) + counts.get("verified", 0))
+        except sqlite3.Error:
+            pass
+        return out
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def archive_history(
@@ -489,6 +554,7 @@ def archive_inspect(
             }
         )
         return out
+    out["swarm"] = _row_for_history(row, owner_session=owner_session, repo_root="")
     conn: sqlite3.Connection | None = None
     try:
         conn = _open_ro(Path(db_path))

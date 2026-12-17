@@ -134,7 +134,7 @@ def _missing_yaml_payload() -> dict[str, Any]:
         "ok": False,
         "error": (
             "Neither hermes_yaml (shipped with Hermes) nor PyYAML could be read, so "
-            "plugins.hermes-swarm.config overrides in config.yaml are ignored."
+            "hermes-swarm plugin overrides in config.yaml are ignored."
         ),
         "error_code": "dependency_missing",
         "retryable": False,
@@ -200,8 +200,38 @@ def get_runtime_config(*, refresh: bool = False) -> dict[str, Any]:
         return dict(_RUNTIME_CONFIG)
 
 
+def _plugin_config_from_yaml_data(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract this plugin's override map from parsed ``config.yaml``.
+
+    Supports both the legacy ``plugins.hermes-swarm.config`` / bare ``plugins.hermes-swarm``
+    subtrees and the host's namespaced settings layout
+    ``plugins.entries.hermes-swarm.{config,settings}``. Legacy values load first so the
+    host-namespaced entry wins when both exist.
+    """
+    plugins = data.get("plugins")
+    if not isinstance(plugins, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    legacy = plugins.get("hermes-swarm")
+    if isinstance(legacy, Mapping):
+        sub = legacy.get("config")
+        if isinstance(sub, Mapping):
+            out.update({str(k): v for k, v in sub.items()})
+        else:
+            out.update({str(k): v for k, v in legacy.items() if str(k) != "enabled"})
+    entries = plugins.get("entries")
+    if isinstance(entries, Mapping):
+        entry = entries.get("hermes-swarm")
+        if isinstance(entry, Mapping):
+            for source_key in ("config", "settings"):
+                sub = entry.get(source_key)
+                if isinstance(sub, Mapping):
+                    out.update({str(k): v for k, v in sub.items()})
+    return out
+
+
 def _read_yaml_plugin_overrides() -> dict[str, Any]:
-    """Read optional plugins.hermes-swarm(.config) overrides from HERMES_HOME/config.yaml."""
+    """Read optional plugin overrides from HERMES_HOME/config.yaml (legacy + entries layouts)."""
     global _YAML_PARSE_ERROR
     cfg_path = _hermes_home_dir() / "config.yaml"
     try:
@@ -257,15 +287,7 @@ def _read_yaml_plugin_overrides() -> dict[str, Any]:
     if not isinstance(data, Mapping):
         record_internal_warning("config", "yaml_not_mapping", f"top-level {type(data).__name__} at {cfg_path}")
         return {}
-    plugins = data.get("plugins")
-    if isinstance(plugins, Mapping):
-        entry = plugins.get("hermes-swarm")
-        if isinstance(entry, Mapping):
-            sub = entry.get("config")
-            if isinstance(sub, Mapping):
-                return dict(sub)
-            return {k: v for k, v in entry.items() if k != "enabled"}
-    return {}
+    return _plugin_config_from_yaml_data(data)
 
 
 def _coerce_bool(val: Any, default: bool) -> bool:
