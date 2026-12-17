@@ -1,17 +1,33 @@
 // ── registration ──────────────────────────────────────────────────────────
 
-export default {
+const HermesSwarmPlugin = {
   id: ID,
   name: 'Hermes Swarm',
   description:
     'In-session swarm cockpit above this session’s composer: Overview, Board, Members, and interactive Graph.',
   defaultEnabled: true,
+  standalone: {
+    budgetBytes: STANDALONE_MOUNT_BUDGET_BYTES,
+    createContext: createStandaloneContext,
+    mount: (target, options = {}) => executeStandaloneMount(HermesSwarmPlugin, target, options),
+    readConfig: readStandaloneConfig
+  },
 
   register(ctx) {
     ensureStyle(fn => ctx.onDispose(fn))
     ctx.onDispose(disposeFxLayer)
     ctx.onDispose(disposeAvatarFx)
     ctx.i18n.register({ en: EN, ar: AR })
+    if (ctx && ctx.standalone) {
+      const cfg = readStandaloneConfig()
+      if (cfg.locale || cfg.dir) {
+        try {
+          if (ctx.i18n && typeof ctx.i18n.setLocale === 'function') ctx.i18n.setLocale(cfg.locale || 'en', cfg.dir)
+        } catch {
+          /* standalone locale setter is best-effort */
+        }
+      }
+    }
 
     // UX-07 — notifications are observed at the plugin root, not inside a mounted surface: the
     // observer is keyed on (root_swarm_id, transition, seq) and survives collapse, remount and a
@@ -82,6 +98,17 @@ export default {
         }
       })
       if (typeof stopEvents === 'function') ctx.onDispose(stopEvents)
+
+      // Wave 28.21B — live settings reload: `plugin.hermes-swarm.settings.changed` fans out to the
+      // Settings page and mounted surfaces (refetch + motion pref) without reloading Hermes.
+      const settingsEvent = 'plugin.hermes-swarm.settings.changed'
+      const stopSettings = ctx.onEvent('plugin.hermes-swarm.settings.changed', ev => {
+        const type = String((ev && ev.type) || '')
+        if (type && type !== settingsEvent) return
+        const payload = ev && ev.payload && typeof ev.payload === 'object' ? ev.payload : ev || {}
+        applySwarmSettingsChanged(payload)
+      })
+      if (typeof stopSettings === 'function') ctx.onDispose(stopSettings)
     }
 
     const toggleFocused = () => {
@@ -181,4 +208,31 @@ export default {
     })
     ctx.onDispose(() => dispose())
   }
+}
+
+export default HermesSwarmPlugin
+
+/** Standalone `GET /ui` shell entry point (see 13c-standalone.js). */
+export function mountStandalone(target, options = {}) {
+  return executeStandaloneMount(HermesSwarmPlugin, target, options)
+}
+
+export function standaloneAutoMount() {
+  return scheduleStandaloneMount(HermesSwarmPlugin)
+}
+
+if (typeof window !== 'undefined') {
+  try {
+    window.HermesSwarmStandalone = {
+      budgetBytes: STANDALONE_MOUNT_BUDGET_BYTES,
+      createContext: createStandaloneContext,
+      mount: mountStandalone,
+      plugin: HermesSwarmPlugin,
+      readConfig: readStandaloneConfig
+    }
+    window.__HSW_STANDALONE_MOUNT__ = mountStandalone
+  } catch {
+    /* ignore frozen globals */
+  }
+  scheduleStandaloneMount(HermesSwarmPlugin)
 }
