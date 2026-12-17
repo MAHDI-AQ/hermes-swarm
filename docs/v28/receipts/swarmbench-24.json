@@ -1,0 +1,70 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-24",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 24 holds: Board 2.0: multi-@mention wakes, cc stays silent, discovery_alert steers, huddle collapses, reactions are zero-token",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"board_seq\\\": 2,\\n  \\\"cc\\\": [\\n    \\\"verifier-1@sw-bench-cenario-24-0\\\"\\n  ],\\n  \\\"channel\\\": \\\"contracts\\\",\\n  \\\"delivery_badge\\\": \", \"name\": \"multi_mention_posted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"mentions\\\": [\\n    \\\"coder-1@sw-bench-cenario-24-0\\\",\\n    \\\"coder-2@sw-bench-cenario-24-0\\\"\\n  ]\\n}\", \"name\": \"multi_mention_action_targets\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cc\\\": [\\n    \\\"verifier-1@sw-bench-cenario-24-0\\\"\\n  ]\\n}\", \"name\": \"cc_mention_is_fyi_only\", \"ok\": true}, {\"detail\": \"{\\n  \\\"injected\\\": [],\\n  \\\"woke\\\": [\\n    \\\"@coder-1\\\",\\n    \\\"@coder-2\\\"\\n  ]\\n}\", \"name\": \"cc_mention_never_woke\", \"ok\": true}, {\"detail\": \"{\\n  \\\"body\\\": \\\"@coder-1 and @coder-2 please verify the board contract; cc: @verifier-1\\\",\\n  \\\"cc_mentions_json\\\": \\\"[\\\\\\\"verifie\", \"name\": \"mention_columns_persisted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"acted_by\\\": {},\\n  \\\"acted_by_json\\\": \\\"{}\\\",\\n  \\\"attachments\\\": [],\\n  \\\"attachments_json\\\": \\\"[]\\\",\\n  \\\"audience\\\": \\\"\\\",\\n  \\\"board\", \"name\": \"cc_is_inbox_linked_zero_wake\", \"ok\": true}, {\"detail\": \"{\\n  \\\"action_sessions\\\": [\\n    \\\"coder-1@sw-bench-cenario-24-0\\\"\\n  ],\\n  \\\"action_tokens\\\": [\\n    \\\"coder-1\\\"\\n  ],\\n  \\\"broadcast\\\":\", \"name\": \"mention_parser_ignores_code_fences_and_emails\", \"ok\": true}, {\"detail\": \"{\\n  \\\"board_seq\\\": 3,\\n  \\\"cc\\\": [],\\n  \\\"channel\\\": \\\"ws:notes-md\\\",\\n  \\\"delivery_badge\\\": \\\"Posted\\\",\\n  \\\"delivery_state\\\": \\\"posted\\\",\\n\", \"name\": \"discovery_alert_posted_to_sibling\", \"ok\": true}, {\"detail\": \"[\\n  [\\n    \\\"\\\\u26a0\\\\ufe0f Hold On! [discovery_alert] from @coder-1 (#3): Shared premise broke: schema is now v10\\\",\\n    3\\n \", \"name\": \"discovery_alert_steers_live_sibling\", \"ok\": true}, {\"detail\": \"{\\n  \\\"directives\\\": [\\n    \\\"[info] @primary: @coder-1 and @coder-2 please verify the board contract; cc: @verifier-1\\\",\\n    \", \"name\": \"discovery_alert_is_first_class_priority_directive\", \"ok\": true}, {\"detail\": \"{\\n  \\\"h1\\\": {\\n    \\\"full\\\": false,\\n    \\\"max_turns\\\": 4,\\n    \\\"participants\\\": [\\n      \\\"coder-1@sw-bench-cenario-24-0\\\"\\n    ],\\n  \", \"name\": \"huddle_two_agent_turns_accepted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"huddle supports at most 2 agents\\\",\\n  \\\"error_code\\\": \\\"rejected\\\",\\n  \\\"fix_example\\\": \\\"{\\\\\\\"outcome\\\\\\\": \\\\\\\"done\\\\\\\", \\\\\", \"name\": \"huddle_refuses_third_agent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"capped\\\": \\\"huddle turn cap reached (4/4)\\\",\\n  \\\"status\\\": {\\n    \\\"full\\\": true,\\n    \\\"max_turns\\\": 4,\\n    \\\"participants\\\": [\", \"name\": \"huddle_default_cap_4_and_full\", \"ok\": true}, {\"detail\": \"{\\n  \\\"ack\\\": {\\n    \\\"actor_name\\\": \\\"coder-2\\\",\\n    \\\"actor_session\\\": \\\"coder-2@sw-bench-cenario-24-0\\\",\\n    \\\"message_id\\\": 2,\\n   \", \"name\": \"zero_token_reactions_accepted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"after_ack\\\": {\\n    \\\"acted_by\\\": [],\\n    \\\"badge\\\": \\\"Delivered\\\",\\n    \\\"message_id\\\": 2,\\n    \\\"reaction_counts\\\": {\\n      \\\"ac\", \"name\": \"reactions_advance_delivery_badges\", \"ok\": true}, {\"detail\": \"{\\n  \\\"injected_after\\\": 0,\\n  \\\"injected_before\\\": 0\\n}\", \"name\": \"reactions_are_zero_wake\", \"ok\": true}, {\"detail\": \"{\\n  \\\"board_msg\\\": {\\n    \\\"acted_by\\\": {},\\n    \\\"attachments\\\": [],\\n    \\\"audience\\\": \\\"\\\",\\n    \\\"body\\\": \\\"@coder-1 and @coder-2 ple\", \"name\": \"board_slice_has_board_v2_metadata\", \"ok\": true}, {\"detail\": \"{\\n  \\\"board_bytes\\\": 74868,\\n  \\\"files\\\": [\\n    \\\"<home>\\\\\\\\Projects\\\\\\\\MAHDI-AQ\\\\\\\\hermes-swarm-native\\\\\\\\packages\\\\\\\\desktop\", \"name\": \"mission_control_boardcard_ui_preserved\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"zero_consumer_chat_app_strings\", \"ok\": true}, {\"detail\": \"{\\n  \\\"w1\\\": {\\n    \\\"bytes\\\": 33,\\n    \\\"ok\\\": true,\\n    \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qha\", \"name\": \"lane_writes_virtualized\", \"ok\": true}, {\"detail\": \"{\\n  \\\"coder-1\\\": {\\n    \\\"auto_verified\\\": {\\n      \\\"artifact_id\\\": 1,\\n      \\\"command\\\": \\\"oracle:markdown README.md\\\",\\n      \\\"deg\", \"name\": \"lane_submits_accepted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-24\", \"name\": \"independent_verdict_recorded\", \"ok\": true}, {\"detail\": \"verifier-1@sw-bench-cenario-24-0\", \"name\": \"verifier_session_bound\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 16, \"cold_start_s\": 0.781, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.7 Board 2.0: multi-@mention + zero-wake cc: + discovery_alert steer + side huddle + zero-token reactions\", \"production_gaps\": [], \"scenario\": 24, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-24-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Board 2.0: multi-@mention wakes, cc stays silent, discovery_alert steers, huddle collapses, reactions are zero-token\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_24"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 24,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 16,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.781,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.7 Board 2.0: multi-@mention + zero-wake cc: + discovery_alert steer + side huddle + zero-token reactions",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 24,
+      "checks_passed": 24
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

@@ -1,0 +1,94 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-38",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 38 holds: AX v2 seat packets stay jargon-free and Tools v2 delivers one-turn compound submit and stateless helpers",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"\", \"name\": \"six_seat_composers_exist\", \"ok\": true}, {\"detail\": \"\", \"name\": \"every_seat_composer_composes\", \"ok\": true}, {\"detail\": \"\", \"name\": \"seat_classification_matches\", \"ok\": true}, {\"detail\": \"\", \"name\": \"noncode_packet_has_no_code_jargon\", \"ok\": true}, {\"detail\": \"\", \"name\": \"noncode_packet_keeps_submit_and_objective\", \"ok\": true}, {\"detail\": \"\", \"name\": \"folderless_packet_has_no_code_jargon\", \"ok\": true}, {\"detail\": \"\", \"name\": \"helper_packet_is_micro\", \"ok\": true}, {\"detail\": \"\", \"name\": \"helper_composer_is_stateless_micro\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_packet_has_candidate_cwd_and_shas\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_packet_flags_test_tamper\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_packet_carries_rubric_and_oracle\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_packet_is_blinded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"judge_packet_targets_role\", \"ok\": true}, {\"detail\": \"\", \"name\": \"worker_lease_created\", \"ok\": true}, {\"detail\": \"\", \"name\": \"active_seat_capsule_points_at_lease_and_compass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"active_seat_capsule_keeps_objective\", \"ok\": true}, {\"detail\": \"\", \"name\": \"active_seat_capsule_within_250_tokens\", \"ok\": true}, {\"detail\": \"\", \"name\": \"capsule_bounded_even_with_huge_objective\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_ok_and_done\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_returns_checklist_and_inline_artifacts\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_records_fact\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_routes_handoff\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_persists_artifact\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_persists_fact_row\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_posts_handoff_message\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compound_submit_folds_up_lease\", \"ok\": true}, {\"detail\": \"\", \"name\": \"worker_step_claimed_before_submit\", \"ok\": true}, {\"detail\": \"\", \"name\": \"request_helper_ok_toolsmith\", \"ok\": true}, {\"detail\": \"\", \"name\": \"request_helper_step_is_stateless_helper\", \"ok\": true}, {\"detail\": \"\", \"name\": \"request_helper_lane_key_is_toolsmith\", \"ok\": true}, {\"detail\": \"\", \"name\": \"request_helper_errors_carry_fix_example\", \"ok\": true}, {\"detail\": \"\", \"name\": \"loose_in_coerces_aliases_and_singletons\", \"ok\": true}, {\"detail\": \"\", \"name\": \"loose_in_parses_python_literal_lists\", \"ok\": true}, {\"detail\": \"\", \"name\": \"errors_carry_valid_json_fix_example\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fix_example_names_the_missing_field\", \"ok\": true}, {\"detail\": \"\", \"name\": \"nine_public_schemas_preserved\", \"ok\": true}, {\"detail\": \"\", \"name\": \"micro_submit_has_compound_fields\", \"ok\": true}, {\"detail\": \"\", \"name\": \"micro_task_has_request_helper_enum\", \"ok\": true}, {\"detail\": \"\", \"name\": \"seat_micro_schemas_under_800_tokens\", \"ok\": true}, {\"detail\": \"\", \"name\": \"radix_shared_prefix_uses_public_schemas\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.484, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"capsule\": {\"chars\": 493, \"tokens\": 124}, \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"compound_submit\": {\"handoff\": \"coord\", \"inline_artifacts\": 1, \"ok\": true, \"status\": \"done\"}, \"coordinator_closeout\": [\"coordinator:ok\"], \"helper_tokens\": 124, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"micro_schema_tokens\": {\"coordinator\": 686, \"helper\": 392, \"judge\": 613, \"lead\": 686, \"primary\": 548, \"worker\": 665}, \"request_helper\": {\"helper\": \"toolsmith\", \"ok\": true, \"step_id\": 9}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.18 AX v2 & Tools v2 (6 seat packet composers with zero git/pytest jargon in non-code/folderless scopes, compaction-proof Active Seat Capsule, 1-turn compound hive_submit, request_helper('toolsmith'), Loose-In v2 fix_example)\", \"production_gaps\": [], \"scenario\": 38, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-38-0\", \"sc2818-38-reqhelper\", \"sc2818-38-worker\", \"sc2818-38-helper\", \"sc2818-38-writing\"], \"steps\": true, \"summary\": true}, \"title\": \"AX v2 seat packets stay jargon-free and Tools v2 delivers one-turn compound submit and stateless helpers\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_38"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 38,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.484,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "helper_tokens": 124,
+        "capsule": {
+          "tokens": 124,
+          "chars": 493
+        },
+        "compound_submit": {
+          "ok": true,
+          "status": "done",
+          "inline_artifacts": 1,
+          "handoff": "coord"
+        },
+        "request_helper": {
+          "ok": true,
+          "helper": "toolsmith",
+          "step_id": 9
+        },
+        "micro_schema_tokens": {
+          "primary": 548,
+          "coordinator": 686,
+          "lead": 686,
+          "worker": 665,
+          "helper": 392,
+          "judge": 613
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.18 AX v2 & Tools v2 (6 seat packet composers with zero git/pytest jargon in non-code/folderless scopes, compaction-proof Active Seat Capsule, 1-turn compound hive_submit, request_helper('toolsmith'), Loose-In v2 fix_example)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 42,
+      "checks_passed": 42
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

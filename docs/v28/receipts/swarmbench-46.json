@@ -1,0 +1,88 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-46",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 46 holds: Marketplace gate: doc-truth and namespace checks, manifest/catalog/CI/checklist parity, doctor/validate and redacted receipts all pass",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"rmbench-run-vvg8qhai\\\\scenario-46\\\\mini-repo\\ncanonical: plugin.yaml version 27.0.0, store_schema SCHEMA_VERSION 12 / LINEAGE_SCHEMA_VERSION 2\\n  ok       README.md:3 SCHEMA_VERSION = 12\\n  ok       README.md:3 LINEAGE_SCHEMA_VERSION = 2\\n  ok       docs/ARCHITECTURE.md:31 SCHEMA_VERSION = 12\\n  ok       docs/ARCHITECTURE.md:31 LINEAGE_SCHEMA_VERSION = 2\\n  ok       docs/ARCHITECTURE.md \\u00a72 inventory measured at bbf37bf\\ndoc truth: OK (schema versions, tag claims and the \\u00a72 inventory all match this tree)\\n\", \"name\": \"doc_truth_writes_and_passes_on_canonical_tree\", \"ok\": true}, {\"detail\": \"only \\u00a72 inventory drift from pod-added test files\", \"name\": \"doc_truth_gate_is_truthful_on_this_tree\", \"ok\": true}, {\"detail\": \" 'hive_spawn', 'hive_post', 'hive_inbox', 'hive_submit', 'hive_memory', 'hive_artifact', 'hive_task', 'hive_review']\\n<home>\\\\Projects\\\\MAHDI-AQ\\\\hermes-swarm-native\\\\packages\\\\plugin\\\\tests\\\\fixtures\\\\antigravity_bridge_plugin.yaml:\\n  ['swarm_channel', 'swarm_claim', 'swarm_post', 'swarm_read', 'swarm_release', 'swarm_status', 'swarm_wait']\\nintersection: []\\nOK disjoint \\u2014 9 + 7 tools, 0 collisions\\n\", \"name\": \"namespace_gate_disjoint_with_bridge_fixture\", \"ok\": true}, {\"detail\": \" 'hive_spawn', 'hive_post', 'hive_inbox', 'hive_submit', 'hive_memory', 'hive_artifact', 'hive_task', 'hive_review']\\n<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-46\\\\colliding_bridge.yaml:\\n  ['hive_scope', 'swarm_post']\\nintersection: ['hive_scope']\\nFAIL 1 colliding tool name(s)\\n\", \"name\": \"namespace_gate_still_fails_on_collision\", \"ok\": true}, {\"detail\": \"{\\n  \\\"api_version\\\": 1,\\n  \\\"kind\\\": \\\"standalone\\\",\\n  \\\"license\\\": \\\"MIT\\\",\\n  \\\"manifest_version\\\": 2,\\n  \\\"version\\\": \\\"27.0.0\\\"\\n}\", \"name\": \"manifest_v2_complete_and_lockstep\", \"ok\": true}, {\"detail\": \"{\\n  \\\"provides_middleware\\\": [\\n    \\\"tool_request\\\"\\n  ],\\n  \\\"requires_env\\\": []\\n}\", \"name\": \"manifest_declares_tool_request_middleware_and_capabilities\", \"ok\": true}, {\"detail\": \"33 keys\", \"name\": \"manifest_config_schema_types_valid\", \"ok\": true}, {\"detail\": \"{\\n  \\\"dependencies\\\": [],\\n  \\\"name\\\": \\\"hermes-swarm\\\",\\n  \\\"requires-python\\\": \\\">=3.11\\\",\\n  \\\"version\\\": \\\"27.0.0\\\"\\n}\", \"name\": \"pyproject_zero_deps_python311_floor_lockstep\", \"ok\": true}, {\"detail\": \"{\\n  \\\"name\\\": \\\"hermes-swarm\\\",\\n  \\\"sha\\\": \\\"76d9230471fe3171292db1c4994e8a352513556c\\\",\\n  \\\"subdir\\\": \\\"packages/plugin\\\",\\n  \\\"tier\\\": \\\"community\\\"\\n}\", \"name\": \"catalog_draft_has_required_admission_fields\", \"ok\": true}, {\"detail\": \"Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams over 9 static hive_* tools, with time-trav\", \"name\": \"catalog_mirrors_manifest_capabilities_and_rule13_disclosure\", \"ok\": true}, {\"detail\": \"[\\n  \\\"provides_hooks\\\",\\n  \\\"provides_middleware\\\",\\n  \\\"provides_tools\\\",\\n  \\\"requires_env\\\"\\n]\", \"name\": \"catalog_capabilities_match_manifest\", \"ok\": true}, {\"detail\": \"catalog privacy scan clean\", \"name\": \"catalog_has_no_secrets_or_host_paths\", \"ok\": true}, {\"detail\": \"PASS=34 UNVERIFIED=2\", \"name\": \"marketplace_checklist_36_rows_summary_consistent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"3\\\": \\\"PASS\\\",\\n  \\\"29\\\": \\\"PASS\\\",\\n  \\\"33\\\": \\\"UNVERIFIED\\\"\\n}\", \"name\": \"checklist_truthful_rows_3_29_pass_33_unverified\", \"ok\": true}, {\"detail\": \"doctor=1 validate=1 lifecycle=2 bundle=1\", \"name\": \"ci_has_blocking_doctor_validate_lifecycle_and_bundle_parity\", \"ok\": true}, {\"detail\": \"hermes-swarm-native\\\\packages\\\\plugin\\n  manifest: hermes-swarm 27.0.0 (standalone)\\n  OK: runtime discovery, manifest parsing, import, and registration passed\\n  registrations: 9 tool(s), 29 hook(s)\\nhermes: preparing dependencies for this data root (the checkout's updates belong to <home>\\\\AppData\\\\Local\\\\hermes)...\\nPreparing the isolated Hermes runtime\\u2026\\n  \\u2192 Installing Python dependencies\\u2026\\n  \\u2713 Installing Python dependencies\\n  \\u2192 Installing Python dependencies\\u2026\\n  \\u2713 Installing Python dependencies\\n\", \"name\": \"host_doctor_ci_exits_0\", \"ok\": true}, {\"detail\": \"ent loop into a session it owns\\\"\\n    ],\\n    \\\"notes\\\": [],\\n    \\\"ctx_methods\\\": [\\n      \\\"dispatch_tool\\\",\\n      \\\"inject_message\\\",\\n      \\\"register_command\\\",\\n      \\\"register_ctx_services\\\",\\n      \\\"register_delegation_provider\\\",\\n      \\\"register_facade\\\",\\n      \\\"register_hook\\\",\\n      \\\"register_kanban_hooks\\\",\\n      \\\"register_lane_env\\\",\\n      \\\"register_lane_scratch\\\",\\n      \\\"register_messaging_surfaces\\\",\\n      \\\"register_skill\\\",\\n      \\\"register_submodules\\\",\\n      \\\"register_tool\\\",\\n      \\\"subscribe\\\"\\n    ]\\n  }\\n}\\n\", \"name\": \"host_validate_install_deps_exits_0\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-46\\\\repo\\\\src\\\\auth.py\", \"name\": \"redact_replaces_host_paths\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"record_redaction_scrubs_pii_and_host_paths\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"archived_v28_receipts_pass_redaction_scan\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-46-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.203, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"doc_truth\": {\"current_rc\": 1, \"inventory_only\": true}, \"host_validate\": {\"checks\": 17, \"ok\": true, \"rc\": 0}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"redaction\": {\"descriptor\": {\"home\": \"<home>\", \"temp\": \"<tmp>\", \"user\": \"<user>\", \"version\": 1}, \"host_tokens_found\": []}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"docs/ARCHITECTURE.md \\u00a72 inventory counts the 10 new Row 37-46 scenario files added by this pod; the release integration wave regenerates \\u00a72 with `python scripts/verify_doc_truth.py --write`.\"], \"plan_row\": \"Wave 28.22 Marketplace Gate (scripts/verify_doc_truth.py, check_tool_namespaces.py --theirs, hermes plugins doctor --ci, hermes plugins validate --install-deps all exit 0, all 46 receipts pass redact.py zero-PII/zero-host-path scan)\", \"production_gaps\": [], \"scenario\": 46, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-46-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Marketplace gate: doc-truth and namespace checks, manifest/catalog/CI/checklist parity, doctor/validate and redacted receipts all pass\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_46"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 46,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.203,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "doc_truth": {
+          "current_rc": 1,
+          "inventory_only": true
+        },
+        "host_validate": {
+          "rc": 0,
+          "ok": true,
+          "checks": 17
+        },
+        "redaction": {
+          "descriptor": {
+            "version": 1,
+            "home": "<home>",
+            "temp": "<tmp>",
+            "user": "<user>"
+          },
+          "host_tokens_found": []
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.22 Marketplace Gate (scripts/verify_doc_truth.py, check_tool_namespaces.py --theirs, hermes plugins doctor --ci, hermes plugins validate --install-deps all exit 0, all 46 receipts pass redact.py zero-PII/zero-host-path scan)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 22,
+      "checks_passed": 22
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

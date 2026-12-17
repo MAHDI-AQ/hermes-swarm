@@ -1,0 +1,75 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-42",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 42 holds: Standalone /ui serves an authenticated sub-400KB shell with plugin-rpc-v1, CLI subcommands and live settings sync",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"[\\n  \\\"/approvals/resolve\\\",\\n  \\\"/artifact\\\",\\n  \\\"/attachment\\\",\\n  \\\"/audit/verify\\\",\\n  \\\"/brief\\\",\\n  \\\"/campaign/control\\\",\\n  \\\"/events\\\",\\n  \\\"/flamegraph\\\",\\n  \\\"/fork\\\",\\n  \\\"/replay\\\",\\n  \\\"/say\\\",\\n  \\\"/state\\\",\\n  \\\"/swarms\\\",\\n  \\\"/swarms/detail\\\",\\n  \\\"/swarms/pin\\\",\\n  \\\"/telemetry\\\",\\n  \\\"/transcript\\\",\\n  \\\"/ui\\\",\\n  \\\"/ws\\\",\\n  \\\"/{unmatc\", \"name\": \"ui_route_registered\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"viewer is required\\\",\\n  \\\"error_code\\\": \\\"viewer_required\\\",\\n  \\\"http_status\\\": 400,\\n  \\\"ok\\\": false\\n}\", \"name\": \"ui_refuses_unauthenticated_with_typed_envelope\", \"ok\": true}, {\"detail\": \"200\", \"name\": \"ui_shell_returns_200_html\", \"ok\": true}, {\"detail\": \"<!doctype html>\\n<html lang=\\\"en\\\" dir=\\\"ltr\\\">\\n<head>\\n<meta charset=\\\"utf-8\\\">\\n<meta name=\\\"viewport\\\" content=\\\"width=device-width, initial-scale=1\\\">\\n<meta name=\\\"color-scheme\\\" content=\\\"dark light\\\">\\n<meta name=\\\"hermes-swarm-rpc\\\" content=\\\"plugin-rpc-v1\\\">\\n<meta name=\\\"hermes-swarm-locale\\\" content=\\\"en\\\">\\n<meta na\", \"name\": \"ui_shell_mounts_cockpit_and_boot_contract\", \"ok\": true}, {\"detail\": \"en ltr\", \"name\": \"ui_shell_is_ltr_english_by_default\", \"ok\": true}, {\"detail\": \"1.7 KB < 400 KB\", \"name\": \"ui_shell_under_400kb_boot_budget\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cache-control\\\": \\\"no-store\\\",\\n  \\\"content-length\\\": \\\"1693\\\",\\n  \\\"content-security-policy\\\": \\\"default-src 'self'; script-src 'self' 'nonce-8wYLLudmXU8fqD0YDMAl3w'; style-src 'self' 'nonce-8wYLLudmXU8fqD0YDMAl3w'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-ancestors 'self'; base-uri \", \"name\": \"ui_shell_sets_security_headers\", \"ok\": true}, {\"detail\": \"ar rtl\", \"name\": \"ui_shell_serves_arabic_rtl\", \"ok\": true}, {\"detail\": \"{\\n  \\\"dir\\\": \\\"rtl\\\",\\n  \\\"locale\\\": \\\"ar\\\",\\n  \\\"rtl\\\": true\\n}\", \"name\": \"ui_locale_metadata_rtl_flag\", \"ok\": true}, {\"detail\": \"{\\n  \\\"api_version\\\": 3,\\n  \\\"ok\\\": true,\\n  \\\"open_swarms\\\": 0,\\n  \\\"rpc_protocol\\\": \\\"plugin-rpc-v1\\\",\\n  \\\"service\\\": \\\"hermes-swarm\\\",\\n  \\\"session_present\\\": true\\n}\", \"name\": \"rpc_state_answers_service_descriptor\", \"ok\": true}, {\"detail\": \"[\\n  \\\"blueprints\\\",\\n  \\\"cli\\\",\\n  \\\"events\\\",\\n  \\\"kanban_sync\\\",\\n  \\\"messaging_cards\\\",\\n  \\\"platforms:discord\\\",\\n  \\\"platforms:matrix\\\",\\n  \\\"platforms:slack\\\",\\n  \\\"platforms:teams\\\",\\n  \\\"platforms:telegram\\\",\\n  \\\"rpc\\\",\\n  \\\"state\\\",\\n  \\\"ui\\\",\\n  \\\"ws\\\"\\n]\", \"name\": \"rpc_surfaces_lists_native_capabilities\", \"ok\": true}, {\"detail\": \"{\\n  \\\"backends\\\": [\\n    \\\"auto\\\",\\n    \\\"local\\\",\\n    \\\"docker\\\",\\n    \\\"ssh\\\",\\n    \\\"modal\\\",\\n    \\\"daytona\\\",\\n    \\\"vercel\\\"\\n  ],\\n  \\\"locales\\\": [\\n    \\\"ar\\\",\\n    \\\"en\\\"\\n  ]\\n}\", \"name\": \"rpc_surfaces_lists_locales_and_sandbox_backends\", \"ok\": true}, {\"detail\": \"8\", \"name\": \"rpc_surfaces_lists_kanban_hooks\", \"ok\": true}, {\"detail\": \"{\\n  \\\"availability\\\": {\\n    \\\"daytona\\\": false,\\n    \\\"docker\\\": true,\\n    \\\"local\\\": true,\\n    \\\"modal\\\": false,\\n    \\\"ssh\\\": false,\\n    \\\"vercel\\\": false\\n  },\\n  \\\"available\\\": true,\\n  \\\"backend\\\": \\\"local\\\",\\n  \\\"count\\\": 2,\\n  \\\"error\\\": \\\"\\\",\\n  \\\"error_code\\\": \\\"\\\",\\n  \\\"fallback\\\": false,\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"host platform \", \"name\": \"rpc_sandbox_returns_burst_plan\", \"ok\": true}, {\"detail\": \"[\\n  \\\"status\\\",\\n  \\\"eval\\\",\\n  \\\"history\\\",\\n  \\\"hygiene\\\",\\n  \\\"packs\\\",\\n  \\\"evolution\\\",\\n  \\\"open-ui\\\"\\n]\", \"name\": \"cli_exposes_all_native_subcommands\", \"ok\": true}, {\"detail\": \"rc=0 out=/api/plugins/hermes-swarm/ui\", \"name\": \"cli_open_ui_prints_standalone_url_exit_0\", \"ok\": true}, {\"detail\": \"rc=2\", \"name\": \"cli_without_command_prints_usage_exit_2\", \"ok\": true}, {\"detail\": \"14-index onEvent registration\", \"name\": \"desktop_registers_settings_changed_event\", \"ok\": true}, {\"detail\": \"13b-settings fanout\", \"name\": \"settings_module_fans_out_reload_event\", \"ok\": true}, {\"detail\": \"13c-standalone subscription\", \"name\": \"standalone_shell_subscribes_to_plugin_events\", \"ok\": true}, {\"detail\": \"plugin.js contains event wiring\", \"name\": \"committed_bundle_contains_settings_sync\", \"ok\": true}, {\"detail\": \"standalone mount contract in bundle\", \"name\": \"standalone_mount_contract_shipped\", \"ok\": true}, {\"detail\": \"standalone renderer + serialisable rpc payload\", \"name\": \"standalone_ui_module_serves_boot_config\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-42-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.265, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"ui\": {\"budget\": 409600, \"bytes\": 1693, \"status\": 200}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.21 Standalone GET /ui, RPC & CLI (authenticated headless-boot shell < 400 KB, plugin-rpc-v1 handlers, hermes swarm CLI subcommands, plugin.hermes-swarm.settings.changed live sync)\", \"production_gaps\": [], \"scenario\": 42, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-42-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Standalone /ui serves an authenticated sub-400KB shell with plugin-rpc-v1, CLI subcommands and live settings sync\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_42"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 42,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.265,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "ui": {
+          "status": 200,
+          "bytes": 1693,
+          "budget": 409600
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.21 Standalone GET /ui, RPC & CLI (authenticated headless-boot shell < 400 KB, plugin-rpc-v1 handlers, hermes swarm CLI subcommands, plugin.hermes-swarm.settings.changed live sync)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 25,
+      "checks_passed": 25
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

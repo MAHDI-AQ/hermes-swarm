@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-35",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 35 holds: Steward Guild spends zero tokens on clean runs, PROTEA locates Step-2 drop, coach lesson cuts retries",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"spawn\\\",\\n    \\\"name\\\": \\\"builder-1\\\",\\n    \\\"ok\\\": true,\\n    \\\"role\\\": \\\"coder\\\",\\n    \\\"step_i\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"alchemist\\\": \\\"workflow\\\",\\n  \\\"calibrator\\\": \\\"verification\\\",\\n  \\\"cartographer\\\": \\\"project\\\",\\n  \\\"coach\\\": \\\"agents\\\",\\n  \\\"kaizen\\\": \\\"swarm\\\",\\n  \\\"warden\\\": \\\"constitution\\\"\\n}\", \"name\": \"six_steward_profiles_off_critical_path\", \"ok\": true}, {\"detail\": \"handles resolve as Stewards\", \"name\": \"steward_handles_resolve\", \"ok\": true}, {\"detail\": \"no delta trigger\", \"name\": \"clean_run_has_no_triggers\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": [],\\n  \\\"budget_share\\\": 0.03,\\n  \\\"critical_path_wait_ms\\\": 0,\\n  \\\"llm_calls\\\": 0,\\n  \\\"mode\\\": \\\"canary_auto\\\",\\n  \\\"mutations\\\": [],\\n  \\\"ok\\\": true,\\n  \\\"pending\\\": [],\\n  \\\"proposals\\\": [],\\n  \\\"reason\\\": \\\"clean_run_no_trigger\\\",\\n  \\\"registered_idle_task\\\": false,\\n  \\\"rejected\\\": [],\\n  \\\"results\\\": {},\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-35-0\\\",\\n  \\\"skipped_reason\\\": \\\"\\\",\\n  \\\"tokens\\\": 0,\\n  \\\"triggers\\\": [],\\n  \\\"woke\\\": []\\n}\", \"name\": \"clean_run_zero_steward_tokens\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_path_wait_ms\\\": 0,\\n  \\\"reason\\\": \\\"clean_run_no_trigger\\\"\\n}\", \"name\": \"clean_run_zero_critical_path_wait\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": [],\\n  \\\"budget_share\\\": 0.03,\\n  \\\"critical_path_wait_ms\\\": 0,\\n  \\\"llm_calls\\\": 0,\\n  \\\"mode\\\": \\\"canary_auto\\\",\\n  \\\"mutations\\\": [],\\n  \\\"ok\\\": true,\\n  \\\"pending\\\": [],\\n  \\\"proposals\\\": [],\\n  \\\"reason\\\": \\\"cl\", \"name\": \"clean_run_deferred_registers_nothing\", \"ok\": true}, {\"detail\": \"{\\n  \\\"candidates\\\": [\\n    {\\n      \\\"distance\\\": 2,\\n      \\\"dropped\\\": [\\n        \\\"fact:api-shape\\\"\\n      ],\\n      \\\"reason\\\": \\\"inferred_dropped_fact\\\",\\n      \\\"step_id\\\": 2,\\n      \\\"topo_rank\\\": 1\\n    }\\n  ],\\n  \\\"confidence\\\": 0.75,\\n  \\\"dropped\\\": [\\n    \\\"fact:api-shape\\\"\\n  ],\\n  \\\"failing_step_id\\\": 4,\\n  \\\"fault_distance\\\": 2,\\n  \\\"fault_step_id\\\": 2,\\n  \\\"missing\\\": [\\n    \\\"fact:api-shape\\\"\\n  ],\\n  \\\"ok\\\": true,\\n  \\\"path\\\": [\\n    1,\\n \", \"name\": \"protea_finds_step2_fault\", \"ok\": true}, {\"detail\": \"{\\n  \\\"candidates\\\": [\\n    {\\n      \\\"distance\\\": 2,\\n      \\\"dropped\\\": [\\n        \\\"constraint:first\\\"\\n      ],\\n      \\\"reason\\\": \\\"declared_dropped_fact\\\",\\n      \\\"step_id\\\": 1,\\n      \\\"topo_rank\\\": 0\\n    },\\n    {\\n      \\\"distance\\\": 1,\\n      \\\"dropped\\\": [\\n        \\\"constraint:second\\\"\\n      ],\\n      \\\"reason\\\": \\\"declared_\", \"name\": \"protea_prefers_earliest_upstream\", \"ok\": true}, {\"detail\": \"{\\n  \\\"candidates\\\": [],\\n  \\\"dropped\\\": [],\\n  \\\"fault_step_id\\\": null,\\n  \\\"missing\\\": [],\\n  \\\"ok\\\": true,\\n  \\\"path\\\": [],\\n  \\\"reason\\\": \\\"no_failure_signal\\\"\\n}\", \"name\": \"protea_clean_dag_no_fault\", \"ok\": true}, {\"detail\": \"{\\n  \\\"coupling\\\": \\\"strict\\\",\\n  \\\"mode\\\": \\\"sequential_checkpointed\\\",\\n  \\\"routes\\\": {\\n    \\\"coder\\\": \\\"reasoning\\\"\\n  }\\n}\", \"name\": \"kaizen_proposal_uses_protea_fault\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": [\\n    {\\n      \\\"gate\\\": {\\n        \\\"allowed\\\": true,\\n        \\\"budget\\\": {\\n          \\\"allowed\\\": true,\\n          \\\"base_usd\\\": 0.0,\\n          \\\"cap_usd\\\": 0.0,\\n          \\\"ok\\\": true,\\n          \\\"projected_cost_usd\\\": 0.0,\\n          \\\"reason\\\": \\\"zero_cost_allowed\\\",\\n          \\\"remaining_usd\\\": 0.0,\\n          \\\"rsi_spent_usd\\\": 0.0,\\n          \\\"share\\\": 0.03\\n        },\\n        \\\"canonical_replacements\\\": [],\", \"name\": \"kaizen_hints_land_via_canary\", \"ok\": true}, {\"detail\": \"{\\n  \\\"delta\\\": {\\n    \\\"changed_paths\\\": [\\n      \\\"tests/conftest.py\\\"\\n    ],\\n    \\\"fail\\\": \\\"pytest failed: no module named app\\\",\\n    \\\"fix\\\": \\\"+ sys.path insert for app\\\"\\n  },\\n  \\\"fail\\\": \\\"pytest failed: no module named app\\\",\\n  \\\"fix\\\": \\\"+ sys.path insert for app\\\",\\n  \\\"lesson\\\": \\\"[Fail vs. Fix] pytest failed: no mod\", \"name\": \"coach_distills_fail_fix_delta\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": [\\n    {\\n      \\\"gate\\\": {\\n        \\\"allowed\\\": true,\\n        \\\"budget\\\": {\\n          \\\"allowed\\\": true,\\n          \\\"base_usd\\\": 0.0,\\n          \\\"cap_usd\\\": 0.0,\\n          \\\"ok\\\": true,\\n          \\\"projected_cost_usd\\\": 0.0,\\n          \\\"reason\\\": \\\"zero_cost_allowed\\\",\\n          \\\"remaining_usd\\\": 0.0,\\n          \\\"rsi_spent_usd\\\": 0.0,\\n          \\\"share\\\": 0.03\\n        },\\n        \\\"canonical_replacements\\\": [],\", \"name\": \"coach_lesson_applied_as_canary\", \"ok\": true}, {\"detail\": \"run1=2 run2=0\", \"name\": \"coach_lesson_cuts_run2_retries\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": [],\\n  \\\"budget\\\": {\\n    \\\"allowed\\\": true,\\n    \\\"base_usd\\\": 0.0,\\n    \\\"cap_usd\\\": 0.0,\\n    \\\"ok\\\": true,\\n    \\\"projected_cost_usd\\\": 0.0,\\n    \\\"reason\\\": \\\"zero_cost_allowed\\\",\\n    \\\"remaining_usd\\\": 0.0,\\n    \\\"rsi_spent_usd\\\": 0.0,\\n    \\\"share\\\": 0.03\\n  },\\n  \\\"budget_share\\\": 0.03,\\n  \\\"critical_path_wait_ms\", \"name\": \"coach_replay_no_duplicate_lesson\", \"ok\": true}, {\"detail\": \"default share 0.03 / 0 off\", \"name\": \"warden_budget_share_default_three_percent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"off\\\": {\\n    \\\"allowed\\\": false,\\n    \\\"base_usd\\\": 100.0,\\n    \\\"cap_usd\\\": 0.0,\\n    \\\"ok\\\": true,\\n    \\\"projected_cost_usd\\\": 0.0,\\n    \\\"reason\\\": \\\"rsi_budget_off\\\",\\n    \\\"remaining_usd\\\": 0.0,\\n    \\\"rsi_spent_usd\\\": 0.0,\\n    \\\"share\\\": 0.0\\n  },\\n  \\\"over\\\": {\\n    \\\"allowed\\\": false,\\n    \\\"base_usd\\\": 100.0,\\n    \\\"cap_usd\\\": 3.0,\\n    \\\"ok\\\": true,\\n    \\\"projected_cost_usd\\\": 0.0,\\n    \\\"reason\\\": \\\"budget_share_exceeded\\\",\\n    \\\"r\", \"name\": \"warden_blocks_above_three_percent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"coach_tokens\\\": 0,\\n  \\\"kaizen_tokens\\\": 0\\n}\", \"name\": \"steward_dispatch_wait_and_tokens_zero\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 31.0,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 2,\\n  \\\"handback_files\\\": [\\n    {\\n      \\\"artifact_id\\\": 3,\\n      \\\"mime\\\": \\\"application/javascript\\\",\\n\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-35-0\\\",\\n  \\\"step_id\\\": 2,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.625, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.16 Steward RSI (0 tokens clean run, @kaizen PROTEA Step-2 fault, @coach delta lesson <=3% budget 0 ms wait)\", \"production_gaps\": [], \"scenario\": 35, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-35-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Steward Guild spends zero tokens on clean runs, PROTEA locates Step-2 drop, coach lesson cuts retries\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_35"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 35,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.625,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.16 Steward RSI (0 tokens clean run, @kaizen PROTEA Step-2 fault, @coach delta lesson <=3% budget 0 ms wait)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 22,
+      "checks_passed": 22
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

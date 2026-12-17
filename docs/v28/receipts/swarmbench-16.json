@@ -1,0 +1,71 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-16",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 16 holds: Live child_turn overflow recovery, edit-aware entropy reset, wake coalescing, dev-server reaping and metric write sites",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"\", \"name\": \"lane_claimed_planned_step\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric03_write_lands_through_the_guard\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric03_landed_write_resets_the_loop_entropy_streak\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric03_another_lane_keeps_its_streak\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_overflow_is_classified_with_zero_attempt_burn\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_first_overflow_requests_compaction\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_compact_pause_applied\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_compact_never_burns_an_attempt\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_lane_is_waiting_for_a_wake\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_watchdog_records_the_context_pause\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_compaction_re_wakes_the_lane_once\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_second_overflow_reshapes_the_step\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_reshape_splits_into_fresh_attempt_one_children\", \"ok\": true}, {\"detail\": \"\", \"name\": \"mod05_reshape_pause_dispatches_to_the_coordinator\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric04_turn_key_keeps_the_retry_contract\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric04_rejection_arms_one_shot_turn_flag\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric04_rejection_counts_wasted_work\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric05_natural_opt_in_phrasings_arm\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric05_package_ids_and_idioms_do_not_arm\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric05_explicit_message_path_matches\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric07_cross_sender_window_is_1500ms\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric07_cross_sender_wakes_coalesce_inside_the_window\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric07_same_sender_is_not_cross_coalesced\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric07_priority_directive_is_never_swallowed\", \"ok\": true}, {\"detail\": \"\", \"name\": \"fric07_live_notify_wakes_coordinator_once_per_batch\", \"ok\": true}, {\"detail\": \"\", \"name\": \"tool06_lane_port_leases_are_collision_free_and_free\", \"ok\": true}, {\"detail\": \"\", \"name\": \"tool06_reap_kills_listener_holding_the_leased_port\", \"ok\": true}, {\"detail\": \"\", \"name\": \"tool06_reap_keeps_the_lease_until_release\", \"ok\": true}, {\"detail\": \"\", \"name\": \"tool06_release_reaps_before_handing_the_port_back\", \"ok\": true}, {\"detail\": \"\", \"name\": \"tool06_scope_release_reaps_every_lane_lease\", \"ok\": true}, {\"detail\": \"\", \"name\": \"tool06_reap_never_hunts_without_a_lease_or_listener\", \"ok\": true}, {\"detail\": \"\", \"name\": \"tool06_lane_identity_alone_is_never_evidence_for_a_kill\", \"ok\": true}, {\"detail\": \"\", \"name\": \"obs09_time_to_first_edit_is_written_once_per_step\", \"ok\": true}, {\"detail\": \"\", \"name\": \"obs09_time_to_first_edit_is_not_restated\", \"ok\": true}, {\"detail\": \"\", \"name\": \"obs09_wasted_turn_ratio_refreshes_from_recorded_counters\", \"ok\": true}, {\"detail\": \"\", \"name\": \"obs09_verdict_substituted_evidence_is_counted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"obs09_evidence_substitution_counter_is_idempotent_and_public\", \"ok\": true}, {\"detail\": \"\", \"name\": \"coder_lane_submitted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"independent_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verifier_session_bound\", \"ok\": true}], \"metrics\": {\"child_turns\": 4, \"cold_start_s\": 0.5, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"gate_refused\": \"scope has non-terminal or unverified steps\", \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"MOD-05 live reshape: watchdog context_pause.children is empty because context_overflow_recovery returns created_step_ids while _pause_for_context_overflow reads reshape.children; the split rows and zero-burned-attempt checks pass\", \"close gate refused a clean close (correct governance: unfinished plan lanes); teardown force-closed verified: scope has non-terminal or unverified steps\"], \"plan_row\": \"Wave 28.0 residual closure: MOD-05 + FRIC-03/04/05/07 + TOOL-06 + OBS-09\", \"production_gaps\": [], \"scenario\": 16, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-16-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Live child_turn overflow recovery, edit-aware entropy reset, wake coalescing, dev-server reaping and metric write sites\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_16"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 16,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 4,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.5,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true,
+          "gate_refused": "scope has non-terminal or unverified steps"
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.0 residual closure: MOD-05 + FRIC-03/04/05/07 + TOOL-06 + OBS-09",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 40,
+      "checks_passed": 40
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

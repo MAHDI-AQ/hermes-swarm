@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-36",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 36 holds: @warden canary rollback restores before_snapshot atomically when retry or undo metrics regress",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"spawn\\\",\\n    \\\"name\\\": \\\"builder-1\\\",\\n    \\\"ok\\\": true,\\n    \\\"role\\\": \\\"coder\\\",\\n    \\\"step_i\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": true,\\n  \\\"budget\\\": {\\n    \\\"allowed\\\": true,\\n    \\\"base_usd\\\": 0.0,\\n    \\\"cap_usd\\\": 0.0,\\n    \\\"ok\\\": true,\\n    \\\"projected_cost_usd\\\": 0.0,\\n    \\\"reason\\\": \\\"zero_cost_allowed\\\",\\n    \\\"remaining_usd\\\": 0.0,\\n    \\\"rsi_spent_usd\\\": 0.0,\\n    \\\"share\\\": 0.03\\n  },\\n  \\\"canonical_replacements\\\": [],\\n  \\\"canonicaliz\", \"name\": \"warden_allows_clean_kaizen_proposal\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"budget\\\": {\\n    \\\"allowed\\\": true,\\n    \\\"base_usd\\\": 0.0,\\n    \\\"cap_usd\\\": 0.0,\\n    \\\"ok\\\": true,\\n    \\\"projected_cost_usd\\\": 0.0,\\n    \\\"reason\\\": \\\"zero_cost_allowed\\\",\\n    \\\"remaining_usd\\\": 0.0,\\n    \\\"rsi_spent_usd\\\": 0.0,\\n    \\\"share\\\": 0.03\\n  },\\n  \\\"canonical_replacements\\\": [],\\n  \\\"canonicali\", \"name\": \"warden_blocks_self_and_tainted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"applied\\\": true,\\n  \\\"before_existed\\\": true,\\n  \\\"before_sha256\\\": \\\"5fa0112404725de525f64dd20e1540eaab420d3c34facbcd77f25d334a40d40d\\\",\\n  \\\"before_snapshot\\\": \\\"a: 1\\\\r\\\\n# caf\\\\u00e9\\\\r\\\\n\\\",\\n  \\\"mode\\\": \\\"canary_auto\\\",\\n  \\\"mutation_id\\\": 1,\\n  \\\"ok\\\": true,\\n  \\\"required_runs\\\": 3,\\n  \\\"row\\\": {\\n    \\\"after_snapshot\\\": \\\"a: 2\\\\n\\\",\\n    \\\"baseline_metrics\\\": {\\n      \\\"pass_rate\\\": 0.9,\\n      \\\"retries\\\": 1\\n    },\\n    \\\"baseline_metr\", \"name\": \"canary_applied_with_exact_snapshot\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": true,\\n  \\\"mutation_id\\\": 1,\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"metric_regression:retries\\\",\\n  \\\"regressions\\\": [\\n    {\\n      \\\"baseline\\\": 1.0,\\n      \\\"direction\\\": \\\"lower_is_better\\\",\\n      \\\"metric\\\": \\\"retries\\\",\\n      \\\"observed\\\": 3.0\\n    }\\n  ],\\n  \\\"restored\\\": true,\\n  \\\"restored_to\\\": \\\"a: 1\\\\r\\\\n# caf\\\\u00e9\\\\r\\\\n\\\",\\n  \\\"row\\\": {\\n    \\\"after_snapshot\\\": \\\"a: 2\\\\n\\\",\\n    \\\"baseline_metrics\\\": {\\n      \\\"pass_rate\\\": 0.9,\\n \", \"name\": \"regressive_retries_auto_revert\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": \\\"a: 1\\\\r\\\\n# caf\\\\u00e9\\\\r\\\\n\\\",\\n  \\\"regression_count\\\": 1,\\n  \\\"row_status\\\": \\\"auto_reverted\\\"\\n}\", \"name\": \"auto_revert_restores_before_snapshot\", \"ok\": true}, {\"detail\": \"later observation is a no-op\", \"name\": \"auto_reverted_row_is_final\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": true,\\n  \\\"mutation_id\\\": 2,\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"undo_during_canary\\\",\\n  \\\"regressions\\\": [\\n    {\\n      \\\"baseline\\\": 0,\\n      \\\"direction\\\": \\\"lower_is_better\\\",\\n      \\\"metric\\\": \\\"undo\\\",\\n      \\\"observed\\\": 1\\n    }\\n  ],\\n  \\\"restored\\\": true,\\n  \\\"restored_to\\\": \\\"a: 1\\\\r\\\\n# caf\\\\u00e9\\\\r\\\\n\\\",\\n  \\\"row\\\": {\\n    \\\"after_snapshot\\\": \\\"a: 4\\\\n\\\",\\n    \\\"baseline_metrics\\\": {\\n      \\\"retries\\\": 0\\n    },\\n    \\\"baseline\", \"name\": \"undo_during_canary_auto_reverts\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": true,\\n  \\\"mutation_id\\\": 3,\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"metric_regression:pass_rate\\\",\\n  \\\"regressions\\\": [\\n    {\\n      \\\"baseline\\\": 0.9,\\n      \\\"direction\\\": \\\"higher_is_better\\\",\\n      \\\"metric\\\": \\\"pass_rate\\\",\\n      \\\"observed\\\": 0.7\\n    }\\n  ],\\n  \\\"restored\\\": true,\\n  \\\"restored_to\\\": \\\"a: 1\\\\r\\\\n# caf\\\\u00e9\\\\r\\\\n\\\",\\n  \\\"row\\\": {\\n    \\\"after_snapshot\\\": \\\"a: 5\\\\n\\\",\\n    \\\"baseline_metrics\\\": {\\n      \\\"pass_rate\\\": 0\", \"name\": \"regressive_pass_rate_auto_reverts\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": true,\\n  \\\"mutation_id\\\": 4,\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"metric_regression:retries\\\",\\n  \\\"regressions\\\": [\\n    {\\n      \\\"baseline\\\": 0.0,\\n      \\\"direction\\\": \\\"lower_is_better\\\",\\n      \\\"metric\\\": \\\"retries\\\",\\n      \\\"observed\\\": 2.0\\n    }\\n  ],\\n  \\\"restored\\\": true,\\n  \\\"restored_to\\\": \\\"\\\",\\n  \\\"row\\\": {\\n    \\\"a\", \"name\": \"new_target_deleted_on_auto_revert\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": false,\\n  \\\"error\\\": \\\"restore_failed:simulated_failure\\\",\\n  \\\"ok\\\": false\\n}\", \"name\": \"failed_restore_stays_canary_atomically\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": true,\\n  \\\"mutation_id\\\": 5,\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"test_recovery\\\",\\n  \\\"restored\\\": true,\\n  \\\"restored_to\\\": \\\"a: 1\\\\r\\\\n# caf\\\\u00e9\\\\r\\\\n\\\",\\n  \\\"row\\\": {\\n    \\\"after_snapshot\\\": \\\"a: 6\\\\n\\\",\\n    \\\"baseline_metrics\\\": {\\n      \\\"retries\\\": 0\\n    },\\n    \\\"baseline_metrics_json\\\": \\\"{\\\\\\\"retries\\\\\\\": 0}\\\",\\n    \\\"bef\", \"name\": \"canary_can_still_revert_after_recovery\", \"ok\": true}, {\"detail\": \"{\\n  \\\"off\\\": \\\"off\\\",\\n  \\\"proposed\\\": \\\"proposed\\\"\\n}\", \"name\": \"propose_only_and_off_modes\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 16.0,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 2,\\n  \\\"handback_files\\\": [\\n    {\\n      \\\"artifact_id\\\": 3,\\n      \\\"mime\\\": \\\"application/javascript\\\",\\n\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-36-0\\\",\\n  \\\"step_id\\\": 2,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.703, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.16 @warden canary rollback (canary -> auto_reverted on regressive retry/undo metrics, exact snapshot restore)\", \"production_gaps\": [], \"scenario\": 36, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-36-0\"], \"steps\": true, \"summary\": true}, \"title\": \"@warden canary rollback restores before_snapshot atomically when retry or undo metrics regress\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_36"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 36,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.703,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.16 @warden canary rollback (canary -> auto_reverted on regressive retry/undo metrics, exact snapshot restore)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 16,
+      "checks_passed": 16
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

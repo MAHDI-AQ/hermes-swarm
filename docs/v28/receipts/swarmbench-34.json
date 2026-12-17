@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-34",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 34 holds: Typo canonicalizer, utterance horizon, slot compaction, janitor sweep/restore, host memory silence, hygiene backup",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"spawn\\\",\\n    \\\"name\\\": \\\"builder-1\\\",\\n    \\\"ok\\\": true,\\n    \\\"role\\\": \\\"coder\\\",\\n    \\\"step_i\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"typos canonicalize\", \"name\": \"canonicalizer_typo_map\", \"ok\": true}, {\"detail\": \"case and quoted literals preserved\", \"name\": \"canonicalizer_preserves_case_and_literals\", \"ok\": true}, {\"detail\": \"{\\n  \\\"canonical\\\": \\\"repair the board\\\",\\n  \\\"changed\\\": true,\\n  \\\"ok\\\": true,\\n  \\\"original\\\": \\\"repair the baord\\\",\\n  \\\"replacements\\\": [\\n    {\\n      \\\"from\\\": \\\"baord\\\",\\n      \\\"to\\\": \\\"board\\\"\\n    }\\n  ]\\n}\", \"name\": \"canonicalizer_reports_replacements\", \"ok\": true}, {\"detail\": \"filenames/slugs rewritten with collision guard\", \"name\": \"canonicalizer_filenames_and_slugs\", \"ok\": true}, {\"detail\": \"{\\n  \\\"ephemeral\\\": \\\"EPHEMERAL_TURN\\\",\\n  \\\"scoped\\\": \\\"SCOPE_LOCAL\\\"\\n}\", \"name\": \"utterance_horizon_blocks_turn_only\", \"ok\": true}, {\"detail\": \"{\\n  \\\"explicit\\\": false,\\n  \\\"horizon\\\": \\\"DURABLE_CANDIDATE\\\",\\n  \\\"normalized_rule\\\": \\\"Prefer pnpm for installs.\\\",\\n  \\\"ok\\\": true,\\n  \\\"reason\\\": \\\"general preference wording\\\",\\n  \\\"required_support\\\": 3,\\n  \\\"scope_id\\\": null,\\n  \\\"should_persist\\\": true,\\n  \\\"support_count\\\": 3\\n}\", \"name\": \"utterance_horizon_promotes_durable\", \"ok\": true}, {\"detail\": \"{\\n  \\\"counts\\\": {\\n    \\\"DURABLE_CANDIDATE\\\": 2,\\n    \\\"EPHEMERAL_TURN\\\": 1,\\n    \\\"SCOPE_LOCAL\\\": 1\\n  },\\n  \\\"discarded\\\": [\\n    {\\n      \\\"explicit\\\": false,\\n      \\\"horizon\\\": \\\"EPHEMERAL_TURN\\\",\\n      \\\"index\\\": 0,\\n      \\\"normalized_rule\\\": \\\"\\\",\\n      \\\"ok\\\": true,\\n      \\\"reason\\\": \\\"turn-only wording\\\",\\n      \\\"required_supp\", \"name\": \"utterance_horizon_batch_filter\", \"ok\": true}, {\"detail\": \"{\\n  \\\"package_manager\\\": \\\"pnpm\\\"\\n}\", \"name\": \"keyed_slots_overwrite_in_place\", \"ok\": true}, {\"detail\": \"slot aliases parse\", \"name\": \"slot_keys_and_parsing\", \"ok\": true}, {\"detail\": \"[\\n  \\\"DEMOTE\\\",\\n  \\\"MERGE\\\",\\n  \\\"SUPERSEDE\\\"\\n]\", \"name\": \"soft_target_compaction_actions\", \"ok\": true}, {\"detail\": \"0 = unlimited\", \"name\": \"soft_target_zero_is_unlimited\", \"ok\": true}, {\"detail\": \"{\\n  \\\"actions\\\": [\\n    {\\n      \\\"action\\\": \\\"MERGE\\\",\\n      \\\"index\\\": 2,\\n      \\\"into\\\": \\\"- rule 1 with enough words\\\",\\n      \\\"line\\\": \\\"- rule 0 with enough words\\\"\\n    },\\n    {\\n      \\\"action\\\": \\\"MERGE\\\",\\n      \\\"index\\\": 3,\\n      \\\"into\\\": \\\"- rule 2 with enough words\\\",\\n      \\\"line\\\": \\\"- rule 1 with enough words\\\"\\n    \", \"name\": \"soft_target_applies_and_archives\", \"ok\": true}, {\"detail\": \"{\\n  \\\"allowed\\\": false,\\n  \\\"blocked\\\": true,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-34\\\\\\\\hermes_home\\\\\\\\MEMORY.md\\\",\\n  \\\"reason\\\": \\\"host MEMORY.md is quarantined from swarm writes\\\",\\n  \\\"target_kind\\\": \\\"host_memory\\\"\\n}\", \"name\": \"host_memory_write_blocked\", \"ok\": true}, {\"detail\": \"child turns in swarms suppressed\", \"name\": \"host_memory_auto_memory_silenced\", \"ok\": true}, {\"detail\": \"{\\n  \\\"archived_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-34\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\sessions\\\\\\\\owner-1\\\\\\\\archived_scratch\\\\\\\\scope-9\\\",\\n  \\\"dry_run\\\": true,\\n  \\\"errors\", \"name\": \"repo_janitor_dry_run_keeps_files\", \"ok\": true}, {\"detail\": \"{\\n  \\\"archived_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-34\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\sessions\\\\\\\\owner-1\\\\\\\\archived_scratch\\\\\\\\scope-9\\\",\\n  \\\"dry_run\\\": false,\\n  \\\"errors\\\": [],\\n  \\\"items\\\": [\\n    {\\n      \\\"archived_to\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-34\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\sessions\\\\\\\\owner-1\\\\\\\\archived_scratch\\\\\\\\scope-9\\\\\\\\d\", \"name\": \"repo_janitor_sweeps_scratch_with_manifest\", \"ok\": true}, {\"detail\": \"{\\n  \\\"errors\\\": [],\\n  \\\"manifest\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-34\\\\\\\\hermes_home\\\\\\\\plugin-data\\\\\\\\sessions\\\\\\\\owner-1\\\\\\\\archived_scratch\\\\\\\\scope-9\\\\\\\\manifest.json\\\",\\n \", \"name\": \"repo_janitor_restore_is_reversible\", \"ok\": true}, {\"detail\": \"{\\n  \\\"dead_ref\\\": 1,\\n  \\\"scratch_litter\\\": 1,\\n  \\\"soft_target_exceeded\\\": 1,\\n  \\\"typo_filename\\\": 1\\n}\", \"name\": \"hygiene_doctor_grades_dirty_tree\", \"ok\": true}, {\"detail\": \"Hygiene: B (88/100) | dead_ref=1 | backup=<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-34\\\\hermes_home\\\\.hermes-swarm-backups\\\\hygiene-20261217T063501Z\\n  - dead_ref \\u00b7 <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-34\\u2026: dead ref(s): PINNED.md\\n  fixes     4 applied\", \"name\": \"hygiene_command_fix_backs_up_timestamped\", \"ok\": true}, {\"detail\": \"{\\n  \\\"board_exists\\\": true,\\n  \\\"typo_exists\\\": false\\n}\", \"name\": \"hygiene_fix_repairs_and_protects_host_files\", \"ok\": true}, {\"detail\": \"{\\n  \\\"backup_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-34\\\\\\\\hermes_home\\\\\\\\.hermes-swarm-backups\\\\\\\\hygiene-20261217T063501Z\\\",\\n  \\\"errors\\\": [],\\n  \\\"ok\\\": true,\\n  \\\"restored\\\": [\\n    {\\n      \\\"from\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario\", \"name\": \"hygiene_fix_reversible\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 31.0,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 2,\\n  \\\"handback_files\\\": [\\n    {\\n      \\\"artifact_id\\\": 3,\\n      \\\"mime\\\": \\\"application/javascript\\\",\\n\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-34-0\\\",\\n  \\\"step_id\\\": 2,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 1.016, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.15 anti-entropy (baord->board, turn-only gate, keyed slots, repo janitor, MEMORY.md silence, /swarm hygiene)\", \"production_gaps\": [], \"scenario\": 34, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-34-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Typo canonicalizer, utterance horizon, slot compaction, janitor sweep/restore, host memory silence, hygiene backup\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_34"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 34,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 1.016,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.15 anti-entropy (baord->board, turn-only gate, keyed slots, repo janitor, MEMORY.md silence, /swarm hygiene)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 25,
+      "checks_passed": 25
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

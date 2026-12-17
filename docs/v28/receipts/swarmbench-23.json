@@ -1,0 +1,110 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-23",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 23 holds: Default pyramid keeps User <-> Primary <-> @coordinator; opt-in room unlocks direct /swarm say; /swarm init and dry-run",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"\", \"name\": \"plugin_schema_defaults_to_pyramid\", \"ok\": true}, {\"detail\": \"\", \"name\": \"dry_run_is_a_fast_zero_token_preview\", \"ok\": true}, {\"detail\": \"\", \"name\": \"dry_run_defaults_to_pyramid_cast_rubric_and_spend\", \"ok\": true}, {\"detail\": \"\", \"name\": \"launch_defaults_to_pyramid_contract\", \"ok\": true}, {\"detail\": \"\", \"name\": \"pyramid_primary_directive_keeps_the_human_chain\", \"ok\": true}, {\"detail\": \"\", \"name\": \"pyramid_teammate_directive_forbids_direct_human_contact\", \"ok\": true}, {\"detail\": \"\", \"name\": \"pyramid_say_refuses_and_posts_nothing\", \"ok\": true}, {\"detail\": \"\", \"name\": \"swarm_init_asks_via_ctx_ask_choice\", \"ok\": true}, {\"detail\": \"\", \"name\": \"swarm_init_persists_room_mode_and_links_instructions\", \"ok\": true}, {\"detail\": \"\", \"name\": \"room_mode_opt_in_resolves_in_cascade\", \"ok\": true}, {\"detail\": \"\", \"name\": \"room_primary_directive_enables_direct_group_interaction\", \"ok\": true}, {\"detail\": \"\", \"name\": \"room_teammate_directive_allows_direct_room_reply\", \"ok\": true}, {\"detail\": \"\", \"name\": \"room_say_delivers_direct_steer_to_agent\", \"ok\": true}, {\"detail\": \"\", \"name\": \"room_say_is_persisted_on_the_bus\", \"ok\": true}, {\"detail\": \"\", \"name\": \"dry_run_reflects_room_mode_without_dispatching\", \"ok\": true}, {\"detail\": \"\", \"name\": \"coder_lane_submitted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"second_lane_submitted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verifier_lane_present\", \"ok\": true}, {\"detail\": \"\", \"name\": \"independent_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 6, \"cold_start_s\": 0.625, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"dry_run_pyramid\": {\"ms\": 0, \"out\": \"hermes-swarm dry run \\u2014 nothing started, 0 tokens spent\\n  goal        tune the gpu kernel benchmark on the devbox\\n  cast        @coordinator \\u00b7 @devops \\u00b7 @coder \\u00b7 @verifier (4 seats)\\n  mode        auto (pyramid) \\u00b7 interaction pyramid (you talk to Primary)\\n  rubric      standard \\u2014 standard \\u2014 evidence-backed acceptance + an independent @verifier verdict\\n  spend       ~$0.02\\u2013$0.09 estimate (4 seats) \\u00b7 cap off (0 = unlimited)\\n  preview     0 ms (budget 2000 ms, zero tokens)\\n  next        /swarm <goal> starts it for real \\u00b7 /swarm suggest for other fits\"}, \"init\": {\"asks\": 2, \"out\": \"Swarm workspace initialized\\n  kind        project\\n  space       <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-23\\\\repo\\n  control     <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-23\\\\repo\\\\.swarm\\n  mode        room \\u00b7 saved to .swarm/project.yaml (Room: direct @agent chat is on)\\n  detected    AGENTS.md \\u00b7 linked into .swarm/wiki/INSTRUCTIONS.md\\n  next        tiny: project.yaml \\u00b7 local.yaml \\u00b7 PINNED.md \\u00b7 brain/ roles/ workflows/ rubrics/ templates/ wiki/ tools\"}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"pyramid_contract\": {\"board_direct_chat\": \"tucked_away\", \"course_correction\": \"Primary updates NORTH_STAR.md and issues one executive steer to @coordinator\", \"direct_human_to_worker\": false, \"escalation_path\": [\"worker\", \"lead\", \"coordinator\", \"primary\", \"human\"], \"group_room_enabled\": false, \"human_chain\": [\"user\", \"primary\", \"coordinator\"], \"human_contact_chain\": \"User <-> Primary <-> @coordinator\", \"human_direct_say\": false, \"label\": \"Pyramid (default)\", \"mode\": \"pyramid\", \"needs_you_policy\": \"genuine ambiguity or Tier-3 approval only\", \"subagents_may_message_human\": false}, \"pyramid_primary_pre\": \"[SHIFT-START ORIENTATION \\u2014 durable project brain]\\nNorth Star: (the milestone horizon in flight right now)\\nContinue from this handover; verify ledger acceptance checks before flipping passes.\\n\\n[swarm] Interaction mode: PYRAMID (default). Human interaction is strictly User <-> Primary <-> @coordinator: the human talks only to Primary; subagents never message the human directly. Escalations climb Worker -> @lead -> @coordinator -> Primary; Primary surfaces needs_you only on genuine product ambiguity or Tier-3 Outbox approvals and relays course corrections to @coordinator as one executive steer (update NORTH_STAR.md first).\\n\\n[swarm] Concierge proactive suggestions: SMART. When a request is open-\", \"say_pyramid\": \"hermes-swarm: direct room chat is off in pyramid mode \\u2014 you talk to Primary and the team runs underneath.\\n  turn it on: add `interaction_mode: room` to .swarm/project.yaml, or run /swarm --room <goal>\\n  asked for @coder-1 \\u00b7 /swarm help room\", \"say_room\": {\"calls\": [\"hive_post\"], \"out\": \"hermes-swarm: said to @coder-1 in the room.\\n  /swarm status shows the reply; /swarm help room explains the mode.\"}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.6 Pyramid vs. Room & Concierge: default pyramid chain, opt-in room direct /say @agent, ctx.ask_choice /swarm init, /swarm dry-run\", \"production_gaps\": [], \"scenario\": 23, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-23-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Default pyramid keeps User <-> Primary <-> @coordinator; opt-in room unlocks direct /swarm say; /swarm init and dry-run\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_23"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 23,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 6,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.625,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "dry_run_pyramid": {
+          "ms": 0,
+          "out": "hermes-swarm dry run \u2014 nothing started, 0 tokens spent\n  goal        tune the gpu kernel benchmark on the devbox\n  cast        @coordinator \u00b7 @devops \u00b7 @coder \u00b7 @verifier (4 seats)\n  mode        auto (pyramid) \u00b7 interaction pyramid (you talk to Primary)\n  rubric      standard \u2014 standard \u2014 evidence-backed acceptance + an independent @verifier verdict\n  spend       ~$0.02\u2013$0.09 estimate (4 seats) \u00b7 cap off (0 = unlimited)\n  preview     0 ms (budget 2000 ms, zero tokens)\n  next        /swarm <goal> starts it for real \u00b7 /swarm suggest for other fits"
+        },
+        "pyramid_contract": {
+          "mode": "pyramid",
+          "label": "Pyramid (default)",
+          "human_chain": [
+            "user",
+            "primary",
+            "coordinator"
+          ],
+          "human_contact_chain": "User <-> Primary <-> @coordinator",
+          "subagents_may_message_human": false,
+          "direct_human_to_worker": false,
+          "group_room_enabled": false,
+          "human_direct_say": false,
+          "needs_you_policy": "genuine ambiguity or Tier-3 approval only",
+          "escalation_path": [
+            "worker",
+            "lead",
+            "coordinator",
+            "primary",
+            "human"
+          ],
+          "course_correction": "Primary updates NORTH_STAR.md and issues one executive steer to @coordinator",
+          "board_direct_chat": "tucked_away"
+        },
+        "pyramid_primary_pre": "[SHIFT-START ORIENTATION \u2014 durable project brain]\nNorth Star: (the milestone horizon in flight right now)\nContinue from this handover; verify ledger acceptance checks before flipping passes.\n\n[swarm] Interaction mode: PYRAMID (default). Human interaction is strictly User <-> Primary <-> @coordinator: the human talks only to Primary; subagents never message the human directly. Escalations climb Worker -> @lead -> @coordinator -> Primary; Primary surfaces needs_you only on genuine product ambiguity or Tier-3 Outbox approvals and relays course corrections to @coordinator as one executive steer (update NORTH_STAR.md first).\n\n[swarm] Concierge proactive suggestions: SMART. When a request is open-",
+        "say_pyramid": "hermes-swarm: direct room chat is off in pyramid mode \u2014 you talk to Primary and the team runs underneath.\n  turn it on: add `interaction_mode: room` to .swarm/project.yaml, or run /swarm --room <goal>\n  asked for @coder-1 \u00b7 /swarm help room",
+        "init": {
+          "asks": 2,
+          "out": "Swarm workspace initialized\n  kind        project\n  space       <tmp>\\swarmbench-run-vvg8qhai\\scenario-23\\repo\n  control     <tmp>\\swarmbench-run-vvg8qhai\\scenario-23\\repo\\.swarm\n  mode        room \u00b7 saved to .swarm/project.yaml (Room: direct @agent chat is on)\n  detected    AGENTS.md \u00b7 linked into .swarm/wiki/INSTRUCTIONS.md\n  next        tiny: project.yaml \u00b7 local.yaml \u00b7 PINNED.md \u00b7 brain/ roles/ workflows/ rubrics/ templates/ wiki/ tools"
+        },
+        "say_room": {
+          "out": "hermes-swarm: said to @coder-1 in the room.\n  /swarm status shows the reply; /swarm help room explains the mode.",
+          "calls": [
+            "hive_post"
+          ]
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.6 Pyramid vs. Room & Concierge: default pyramid chain, opt-in room direct /say @agent, ctx.ask_choice /swarm init, /swarm dry-run",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 20,
+      "checks_passed": 20
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

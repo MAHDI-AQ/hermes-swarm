@@ -1,0 +1,89 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-40",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 40 holds: Radix 3-strata prefix sharing: 16 heterogeneous agents share >= 90% byte-identical prefix with zero volatile tokens",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"[\\n  \\\"hive_artifact\\\",\\n  \\\"hive_inbox\\\",\\n  \\\"hive_memory\\\",\\n  \\\"hive_post\\\",\\n  \\\"hive_review\\\",\\n  \\\"hive_scope\\\",\\n  \\\"hive_spawn\\\",\\n  \\\"hive_submit\\\",\\n  \\\"hive_task\\\"\\n]\", \"name\": \"canonical_schema_has_nine_hive_tools\", \"ok\": true}, {\"detail\": \"sorted compact json digest\", \"name\": \"canonical_schema_is_deterministic\", \"ok\": true}, {\"detail\": \"19424 chars\", \"name\": \"stratum0_shared_by_all_16_agents\", \"ok\": true}, {\"detail\": \"[Stratum 0 \\u2014 canonical tool schema + fixed base system]\", \"name\": \"stratum0_has_marker_and_schema_block\", \"ok\": true}, {\"detail\": \"base system constant\", \"name\": \"base_system_block_is_stable\", \"ok\": true}, {\"detail\": \"1360 chars vs 1360\", \"name\": \"stratum1_identical_across_agents\", \"ok\": true}, {\"detail\": \"shared docs present\", \"name\": \"stratum1_contains_pinned_northstar_and_pack\", \"ok\": true}, {\"detail\": \"uuid scrubbed\", \"name\": \"stratum1_scrubs_volatile_uuid\", \"ok\": true}, {\"detail\": \"timestamp scrubbed\", \"name\": \"stratum1_scrubs_volatile_timestamp\", \"ok\": true}, {\"detail\": \"[Stratum 0 \\u2014 canonical tool schema + fixed base system]\\n\\nShared swarm operating \", \"name\": \"blinded_judge_keeps_stratum0\", \"ok\": true}, {\"detail\": \"pack withheld\", \"name\": \"blinded_judge_withholds_shared_pack\", \"ok\": true}, {\"detail\": \"0 < 19426 < 20786\", \"name\": \"strata_are_ordered_markers\", \"ok\": true}, {\"detail\": \"distinct tails\", \"name\": \"agent_tails_differ\", \"ok\": true}, {\"detail\": \"[Stratum 2 \\u2014 agent seat / objective / COMPASS]\\nCache-Affinity: 1366ba5c7d1bcaf69a4ceb83ffed93aa (sticky scope-level; TTL 300s)\\nYou are @coder-0 (coder).\\n\\nAssignment:\\nOwn lane 0: implement slice 0 for coder with evidence\\n\\nEditable paths: src/mod0.py, .swarm/**\\n\\nScratch directory: <home>/AppDa\", \"name\": \"tail_names_seat_objective_compass_affinity\", \"ok\": true}, {\"detail\": \"prefix clean\", \"name\": \"objective_and_seat_absent_from_shared_prefix\", \"ok\": true}, {\"detail\": \"1366ba5c7d1bcaf69a4ceb83ffed93aa\", \"name\": \"sticky_affinity_key_shared_across_agents\", \"ok\": true}, {\"detail\": \"16 distinct\", \"name\": \"sixteen_distinct_agent_packets\", \"ok\": true}, {\"detail\": \"93.40%\", \"name\": \"prefix_share_at_least_90_pct\", \"ok\": true}, {\"detail\": \"20922 chars\", \"name\": \"longest_common_prefix_at_least_90_pct\", \"ok\": true}, {\"detail\": \"{\\n  \\\"agents\\\": 16,\\n  \\\"cross_agent_prefix_share_pct\\\": 91.0,\\n  \\\"min_agent_share_pct\\\": 84.9,\\n  \\\"prefill_tokens_saved\\\": 77955,\\n  \\\"scope_id\\\": \\\"sc2819-40\\\",\\n  \\\"shared_prefix_chars\\\": 20786,\\n  \\\"total_chars\\\": 365578\\n}\", \"name\": \"scope_stats_report_16_agents\", \"ok\": true}, {\"detail\": \"{\\n  \\\"agents\\\": 16,\\n  \\\"cross_agent_prefix_share_pct\\\": 91.0,\\n  \\\"min_agent_share_pct\\\": 84.9,\\n  \\\"prefill_tokens_saved\\\": 77955,\\n  \\\"scope_id\\\": \\\"sc2819-40\\\",\\n  \\\"shared_prefix_chars\\\": 20786,\\n  \\\"total_chars\\\": 365578\\n}\", \"name\": \"scope_stats_prefix_share_and_tokens_saved\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cache_hit_pct\\\": 33.3,\\n  \\\"cache_read_tokens\\\": 500,\\n  \\\"cache_write_tokens\\\": 0,\\n  \\\"calls\\\": 2,\\n  \\\"cost_usd\\\": 0.1,\\n  \\\"cross_agent_prefix_share_pct\\\": 91.0,\\n  \\\"input_tokens\\\": 1000,\\n  \\\"output_tokens\\\": 200,\\n  \\\"prefill_tokens_saved\\\": 77955,\\n  \\\"radix_agents\\\": 16,\\n  \\\"tool_calls\\\": 1\\n}\", \"name\": \"telemetry_prefix_share_and_saved_tokens\", \"ok\": true}, {\"detail\": \"16\", \"name\": \"telemetry_reports_16_radix_agents\", \"ok\": true}, {\"detail\": \"33.3\", \"name\": \"telemetry_cache_hit_pct_preserved\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cacheHitRate\\\": 0.0,\\n  \\\"cacheWrite\\\": 0,\\n  \\\"cache_hit_pct\\\": 0.0,\\n  \\\"cached\\\": 0,\\n  \\\"calls\\\": 0,\\n  \\\"cost\\\": 0.0,\\n  \\\"cost_usd\\\": 0.0,\\n  \\\"cross_agent_prefix_share_pct\\\": 91.0,\\n  \\\"out\\\": 0,\\n  \\\"prefill_tokens_saved\\\": 77955,\\n  \\\"proc\\\": 0,\\n  \\\"pure\\\": 0,\\n  \\\"rateLimitErrors\\\": 0,\\n  \\\"reasoning\\\": 0,\\n  \\\"tool_calls\\\": \", \"name\": \"room_telemetry_scope_carries_prefix_metrics\", \"ok\": true}, {\"detail\": \"sticky key\", \"name\": \"affinity_key_is_sticky_and_scope_scoped\", \"ok\": true}, {\"detail\": \"provider gate\", \"name\": \"provider_cache_affinity_gated\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cache_affinity\\\": \\\"66fe2a16d71451a7a80f8b9f012efa17\\\",\\n  \\\"field\\\": \\\"prompt_cache_key\\\",\\n  \\\"prompt_cache_key\\\": \\\"66fe2a16d71451a7a80f8b9f012efa17\\\",\\n  \\\"provider\\\": \\\"openai\\\",\\n  \\\"scope_level\\\": true,\\n  \\\"sticky\\\": true,\\n  \\\"ttl_s\\\": 300.0\\n}\", \"name\": \"affinity_hint_shapes\", \"ok\": true}, {\"detail\": \"{\\n  \\\"ok\\\": {\\n    \\\"prompt_cache_key\\\": \\\"1366ba5c7d1bcaf69a4ceb83ffed93aa\\\"\\n  },\\n  \\\"undeclared\\\": {},\\n  \\\"unknown\\\": {}\\n}\", \"name\": \"bridge_forwards_prompt_cache_key_only_when_accepted\", \"ok\": true}, {\"detail\": \"[Stratum 0 \\u2014 canonical tool schema + fixed base system]\\n\\nShared swarm operating contract (fixed base system; identical f\", \"name\": \"radix_context_prefix_idempotent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-40-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.562, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"radix\": {\"lcp_chars\": 20922, \"share_pct\": 93.4, \"stats\": {\"agents\": 16, \"cross_agent_prefix_share_pct\": 91.0, \"min_agent_share_pct\": 84.9, \"prefill_tokens_saved\": 77955, \"scope_id\": \"sc2819-40\", \"shared_prefix_chars\": 20786, \"total_chars\": 365578}}, \"stratum0_chars\": 19424, \"telemetry\": {\"radix_agents\": 16, \"saved\": 77955, \"share\": 91.0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.19 Radix 3-Strata Prefix Sharing (16 concurrent heterogeneous teammates sharing >= 90% prefix tokens, no volatile timestamps/UUIDs in Strata 0-1, cross_agent_prefix_share_pct & prefill_tokens_saved telemetry)\", \"production_gaps\": [], \"scenario\": 40, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-40-0\", \"sc2819-40-blind\", \"sc2819-40\"], \"steps\": true, \"summary\": true}, \"title\": \"Radix 3-strata prefix sharing: 16 heterogeneous agents share >= 90% byte-identical prefix with zero volatile tokens\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_40"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 40,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.562,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "stratum0_chars": 19424,
+        "radix": {
+          "share_pct": 93.4,
+          "lcp_chars": 20922,
+          "stats": {
+            "scope_id": "sc2819-40",
+            "agents": 16,
+            "cross_agent_prefix_share_pct": 91.0,
+            "prefill_tokens_saved": 77955,
+            "shared_prefix_chars": 20786,
+            "total_chars": 365578,
+            "min_agent_share_pct": 84.9
+          }
+        },
+        "telemetry": {
+          "share": 91.0,
+          "saved": 77955,
+          "radix_agents": 16
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.19 Radix 3-Strata Prefix Sharing (16 concurrent heterogeneous teammates sharing >= 90% prefix tokens, no volatile timestamps/UUIDs in Strata 0-1, cross_agent_prefix_share_pct & prefill_tokens_saved telemetry)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 32,
+      "checks_passed": 32
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

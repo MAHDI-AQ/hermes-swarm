@@ -1,0 +1,101 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-37",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 37 holds: SkillsBench discipline: top-2 routing, L3 executable linter, crystallize export and paired /swarm eval receipts",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"candidates_matched\\\": 3,\\n  \\\"catalog_size\\\": 4,\\n  \\\"errors\\\": [],\\n  \\\"max_auto_skills\\\": 2,\\n  \\\"names\\\": [\\n    \\\"pytest-runne\", \"name\": \"router_ok\", \"ok\": true}, {\"detail\": \"fallback\", \"name\": \"router_uses_hermes_home_fallback\", \"ok\": true}, {\"detail\": \"[\\n  \\\"pytest-runner\\\",\\n  \\\"git-pr\\\"\\n]\", \"name\": \"router_returns_top_two\", \"ok\": true}, {\"detail\": \"[\\n  \\\"pytest-runner\\\",\\n  \\\"git-pr\\\"\\n]\", \"name\": \"router_top_is_pytest_runner\", \"ok\": true}, {\"detail\": \"[\\n  \\\"docs-writer\\\"\\n]\", \"name\": \"router_omits_third_candidate\", \"ok\": true}, {\"detail\": \"3\", \"name\": \"router_counted_three_matches\", \"ok\": true}, {\"detail\": \"[\\n  \\\"pytest-runner\\\",\\n  \\\"git-pr\\\",\\n  \\\"docs-writer\\\"\\n]\", \"name\": \"router_zero_is_unlimited\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"router_zero_omits_nothing\", \"ok\": true}, {\"detail\": \"0 preserved\", \"name\": \"router_resolve_zero_preserved\", \"ok\": true}, {\"detail\": \"{\\n  \\\"code\\\": \\\"unsafe_skill_name\\\",\\n  \\\"error\\\": \\\"Skill name cannot contain '..' path traversal components.\\\",\\n  \\\"ok\\\": false\\n}\", \"name\": \"router_refuses_traversal\", \"ok\": true}, {\"detail\": \"{\\n  \\\"dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-37\\\\\\\\hermes_home\\\\\\\\skills\\\\\\\\pytest-ru\", \"name\": \"router_resolves_fallback_path\", \"ok\": true}, {\"detail\": \"[\\n  \\\"missing_executable_example\\\",\\n  \\\"missing_io_shape\\\",\\n  \\\"missing_anti_patterns\\\"\\n]\", \"name\": \"l3_rejects_prose_skill\", \"ok\": true}, {\"detail\": \"[\\n  \\\"missing_executable_example\\\",\\n  \\\"missing_io_shape\\\",\\n  \\\"missing_anti_patterns\\\"\\n]\", \"name\": \"l3_prose_has_io_and_antipattern_errors\", \"ok\": true}, {\"detail\": \"L2\", \"name\": \"l3_prose_is_l2\", \"ok\": true}, {\"detail\": \"{\\n  \\\"code_blocks\\\": 0,\\n  \\\"code_langs\\\": [],\\n  \\\"description\\\": \\\"Run a quick test check.\\\",\\n  \\\"error_codes\\\": [],\\n  \\\"errors\\\": [\", \"name\": \"l3_accepts_runnable_skill\", \"ok\": true}, {\"detail\": \"{\\n  \\\"code_blocks\\\": 0,\\n  \\\"code_langs\\\": [],\\n  \\\"description\\\": \\\"Run a quick test check.\\\",\\n  \\\"error_codes\\\": [],\\n  \\\"errors\\\": [\", \"name\": \"l3_accepts_prompt_example_io_and_antipattern\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"l3_accepts_rendered_skill\", \"ok\": true}, {\"detail\": \"Crystallized skill \\u00b7 deploy-helper\\n  path      <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-37\\\\rep\", \"name\": \"crystallize_command_acknowledged\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-37\\\\repo\\\\skills\\\\deploy-helper\", \"name\": \"crystallize_exported_skill_md\", \"ok\": true}, {\"detail\": \"{\\n  \\\"code_blocks\\\": 1,\\n  \\\"code_langs\\\": [\\n    \\\"bash\\\"\\n  ],\\n  \\\"description\\\": \\\"Deploy the service with kubectl and verify the\", \"name\": \"crystallized_directory_passes_l3\", \"ok\": true}, {\"detail\": \"{\\n  \\\"description\\\": \\\"A skill made only of prose essays.\\\",\\n  \\\"dry_run\\\": false,\\n  \\\"error\\\": \\\"L3 lint failed\\\",\\n  \\\"export_form\", \"name\": \"crystallize_rejects_prose_and_writes_nothing\", \"ok\": true}, {\"detail\": \"eval skill=deploy-helper \\u00b7 without_skill vs with_skill \\u00b7 runs=1\\n  Without Skill  pass_rate=0 turns=5 seconds=2 tokens=12\", \"name\": \"eval_skill_receipt_paired\", \"ok\": true}, {\"detail\": \"e=0 turns=5 seconds=2 tokens=1200\\n  With Skill     pass_rate=1 turns=3 seconds=1.2 tokens=800\\n  delta: pass_rate=+1 turn\", \"name\": \"eval_skill_promotes\", \"ok\": true}, {\"detail\": \"{\\\"ok\\\": true, \\\"schema_version\\\": 1, \\\"kind\\\": \\\"modes\\\", \\\"comparison\\\": \\\"solo vs parallel\\\", \\\"created_at\\\": \\\"2026-12-17T06:35:22+\", \"name\": \"eval_modes_receipt_ok\", \"ok\": true}, {\"detail\": \"[\\n  \\\"solo\\\",\\n  \\\"parallel\\\"\\n]\", \"name\": \"eval_modes_arms_solo_and_parallel\", \"ok\": true}, {\"detail\": \"parallel\", \"name\": \"eval_modes_winner_parallel\", \"ok\": true}, {\"detail\": \"Eval receipts \\u00b7 2 in <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-37\\\\eval-receipts\\neval modes=solo\", \"name\": \"eval_receipts_persisted_and_listed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"arms\\\": {\\n    \\\"with_skill\\\": {\\n      \\\"critical_steps\\\": 1.0,\\n      \\\"kind\\\": \\\"skill\\\",\\n      \\\"label\\\": \\\"With Skill\\\",\\n     \", \"name\": \"paired_eval_real_evidence_cmd_ok\", \"ok\": true}, {\"detail\": \"{\\n  \\\"with_skill\\\": {\\n    \\\"critical_steps\\\": 1.0,\\n    \\\"kind\\\": \\\"skill\\\",\\n    \\\"label\\\": \\\"With Skill\\\",\\n    \\\"pass_rate\\\": 1.0,\\n   \", \"name\": \"paired_eval_arms_differ_by_skill_env\", \"ok\": true}, {\"detail\": \"promote\", \"name\": \"paired_eval_promotes_winning_skill\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-37\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.5, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"crystallize\": \"Crystallized skill \\u00b7 deploy-helper\\n  path      <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-37\\\\repo\\\\skills\\\\deploy-helper\\n  files     1 \\u00b7 SKILL.md\\n  status    review candidate (needs paired evidence or --force-promote)\", \"eval_modes\": {\"kind\": \"modes\", \"ok\": true, \"winner\": \"parallel\"}, \"evidence_cmd\": {\"ok\": true, \"verdict\": \"promote\", \"with\": 1.0, \"without\": 0.0}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"lint\": {\"bad\": [\"missing_executable_example\", \"missing_io_shape\", \"missing_anti_patterns\"], \"level\": \"L2\"}, \"route\": {\"candidates_matched\": 3, \"names\": [\"pytest-runner\", \"git-pr\"], \"omitted\": [\"docs-writer\"], \"source\": \"fallback\"}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.17 SkillsBench discipline & /swarm eval (surgical top-2 routing, L3 executable-example linter, crystallize agentskills.io export, paired with-skill vs no-skill & mode A vs mode B receipts)\", \"production_gaps\": [], \"scenario\": 37, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-37-0\"], \"steps\": true, \"summary\": true}, \"title\": \"SkillsBench discipline: top-2 routing, L3 executable linter, crystallize export and paired /swarm eval receipts\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_37"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 37,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.5,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "route": {
+          "names": [
+            "pytest-runner",
+            "git-pr"
+          ],
+          "omitted": [
+            "docs-writer"
+          ],
+          "candidates_matched": 3,
+          "source": "fallback"
+        },
+        "lint": {
+          "bad": [
+            "missing_executable_example",
+            "missing_io_shape",
+            "missing_anti_patterns"
+          ],
+          "level": "L2"
+        },
+        "crystallize": "Crystallized skill \u00b7 deploy-helper\n  path      <tmp>\\swarmbench-run-vvg8qhai\\scenario-37\\repo\\skills\\deploy-helper\n  files     1 \u00b7 SKILL.md\n  status    review candidate (needs paired evidence or --force-promote)",
+        "eval_modes": {
+          "ok": true,
+          "winner": "parallel",
+          "kind": "modes"
+        },
+        "evidence_cmd": {
+          "ok": true,
+          "without": 0.0,
+          "with": 1.0,
+          "verdict": "promote"
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.17 SkillsBench discipline & /swarm eval (surgical top-2 routing, L3 executable-example linter, crystallize agentskills.io export, paired with-skill vs no-skill & mode A vs mode B receipts)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 32,
+      "checks_passed": 32
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

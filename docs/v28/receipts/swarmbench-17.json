@@ -1,0 +1,71 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-17",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 17 holds: Official SDK seams: open_persistence_reader fallback, register_session_env, hermes_yaml, resolve_agent_cwd, conversation_id and instant session delete",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"mode\\\": \\\"legacy\\\",\\n  \\\"models\\\": {\\n    \\\"coder-1@sw-bench-cenario-17-0\\\": \\\"swarmbench/mock\\\"\\n  },\\n  \\\"page_rows\\\": 2,\\n  \\\"row\", \"name\": \"sdk_reader_falls_back_to_legacy_without_opener\", \"ok\": true}, {\"detail\": \"sha=e239da585425->e239da585425\", \"name\": \"sdk_legacy_read_never_writes_the_host_store\", \"ok\": true}, {\"detail\": \"{\\n  \\\"calls\\\": [\\n    \\\"get:hermes-swarm-reader-probe\\\",\\n    \\\"get:coder-1@sw-bench-cenario-17-0\\\",\\n    \\\"page:coder-1@sw-bench-\", \"name\": \"sdk_reader_prefers_open_persistence_reader\", \"ok\": true}, {\"detail\": \"{\\n  \\\"calls\\\": [\\n    \\\"get:hermes-swarm-reader-probe\\\",\\n    \\\"get:coder-1@sw-bench-cenario-17-0\\\",\\n    \\\"page:coder-1@sw-bench-\", \"name\": \"sdk_reader_pages_the_transcript_through_repositories\", \"ok\": true}, {\"detail\": \"{\\n  \\\"error\\\": \\\"RuntimeError: store unavailable\\\",\\n  \\\"mode\\\": \\\"legacy\\\",\\n  \\\"models\\\": {\\n    \\\"coder-1@sw-bench-cenario-17-0\\\": \\\"\", \"name\": \"sdk_broken_store_degrades_to_legacy_and_keeps_the_reason\", \"ok\": true}, {\"detail\": \"mode=none\", \"name\": \"sdk_reader_without_path_answers_empty\", \"ok\": true}, {\"detail\": \"{\\n  \\\"names\\\": [\\n    \\\"SWARM_LANE_ID\\\",\\n    \\\"SWARM_WORKSPACE_ROOT\\\",\\n    \\\"SWARM_PORT\\\",\\n    \\\"SWARM_PORT_EXTRA\\\",\\n    \\\"SWARM_DEV\", \"name\": \"session_env_is_declared_once_with_seven_nonreserved_names\", \"ok\": true}, {\"detail\": \"{\\n  \\\"names\\\": [],\\n  \\\"reason\\\": \\\"host has no register_session_env\\\",\\n  \\\"registered\\\": false\\n}\", \"name\": \"session_env_registration_degrades_without_host_support\", \"ok\": true}, {\"detail\": \"{\\n  \\\"resolved\\\": {\\n    \\\"SWARM_LANE_ID\\\": \\\"sw-bench-cenario-17-0:w_env_probe\\\",\\n    \\\"SWARM_PORT\\\": \\\"47123\\\",\\n    \\\"SWARM_WORKSP\", \"name\": \"session_env_resolver_answers_lane_and_none_for_stranger\", \"ok\": true}, {\"detail\": \"{\\n  \\\"plugins\\\": {\\n    \\\"hermes-swarm\\\": {\\n      \\\"config\\\": {\\n        \\\"max_spawn_depth\\\": 7\\n      }\\n    }\\n  }\\n}\", \"name\": \"hermes_yaml_seam_is_available_and_parses\", \"ok\": true}, {\"detail\": \"config.py uses the SDK seam\", \"name\": \"config_reader_never_imports_yaml_directly\", \"ok\": true}, {\"detail\": \"{\\n  \\\"from_hermes_yaml\\\": true,\\n  \\\"raw\\\": \\\"a: 1\\\"\\n}\", \"name\": \"sdk_yaml_resolver_prefers_hermes_yaml\", \"ok\": true}, {\"detail\": \"{\\n  \\\"overrides\\\": {\\n    \\\"max_spawn_depth\\\": 7\\n  },\\n  \\\"parse_error\\\": null,\\n  \\\"status\\\": \\\"ok\\\"\\n}\", \"name\": \"config_overrides_parse_through_the_yaml_seam\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-17\\\\session-project\", \"name\": \"resolve_agent_cwd_prefers_the_session_folder\", \"ok\": true}, {\"detail\": \"{\\n  \\\"host_fallback\\\": true,\\n  \\\"session_wins\\\": true\\n}\", \"name\": \"resolve_agent_cwd_host_resolver_cannot_hide_the_session_folder\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-17\\\\repo\", \"name\": \"resolve_agent_cwd_always_returns_an_absolute_path\", \"ok\": true}, {\"detail\": \"{\\n  \\\"conversation\\\": \\\"conv-rotated-1\\\",\\n  \\\"env\\\": {\\n    \\\"SWARM_LANE_ID\\\": \\\"sw-bench-cenario-17-0:w_before\\\",\\n    \\\"SWARM_PORT\\\"\", \"name\": \"conversation_id_binds_lane_env_for_the_session\", \"ok\": true}, {\"detail\": \"{\\n  \\\"members\\\": [\\n    \\\"w_before\\\",\\n    \\\"w_after_rotation\\\"\\n  ],\\n  \\\"room\\\": \\\"conv-rotated-1\\\"\\n}\", \"name\": \"conversation_id_survives_compaction_rotation\", \"ok\": true}, {\"detail\": \"{\\n  \\\"key\\\": \\\"w_solo\\\",\\n  \\\"room\\\": \\\"w_solo\\\"\\n}\", \"name\": \"conversation_room_falls_back_to_the_session_id\", \"ok\": true}, {\"detail\": \"{\\n  \\\"delete\\\": true,\\n  \\\"finalize\\\": true\\n}\", \"name\": \"session_delete_and_finalize_hooks_are_registered\", \"ok\": true}, {\"detail\": \"{\\n  \\\"env_after\\\": {},\\n  \\\"env_before\\\": true,\\n  \\\"members\\\": [\\n    \\\"conv-del-1\\\"\\n  ],\\n  \\\"room\\\": \\\"w_del\\\"\\n}\", \"name\": \"on_session_delete_is_an_instant_tombstone\", \"ok\": true}, {\"detail\": \"{\\n  \\\"env\\\": {},\\n  \\\"members\\\": [\\n    \\\"conv-fin-1\\\"\\n  ]\\n}\", \"name\": \"on_session_finalize_drops_lane_env_and_room\", \"ok\": true}, {\"detail\": \"{\\n  \\\"identity\\\": true,\\n  \\\"popen_patch_installed\\\": false,\\n  \\\"spawn_capture_active\\\": false,\\n  \\\"stock_seam\\\": true\\n}\", \"name\": \"zero_process_wide_popen_patch_is_installed\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"no_runtime_module_assigns_the_popen_init\", \"ok\": true}, {\"detail\": \"{\\n  \\\"bytes\\\": 28,\\n  \\\"ok\\\": true,\\n  \\\"path\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-17\\\\\\\\\", \"name\": \"coder_write_lands\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:python src/app.py\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elap\", \"name\": \"coder_lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-17\", \"name\": \"independent_verdict_recorded\", \"ok\": true}, {\"detail\": \"verifier-1@sw-bench-cenario-17-0\", \"name\": \"verifier_session_bound\", \"ok\": true}], \"metrics\": {\"child_turns\": 4, \"cold_start_s\": 0.985, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"gate_refused\": \"scope has non-terminal or unverified steps\", \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [\"close gate refused a clean close (correct governance: unfinished plan lanes); teardown force-closed verified: scope has non-terminal or unverified steps\"], \"plan_row\": \"Wave 28.1 official SDK foundation: open_persistence_reader + ctx.register_session_env + hermes_yaml + resolve_agent_cwd + conversation_id compaction survival + on_session_delete instant tombstone + zero Popen.__init__ monkeypatching\", \"production_gaps\": [], \"scenario\": 17, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-17-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Official SDK seams: open_persistence_reader fallback, register_session_env, hermes_yaml, resolve_agent_cwd, conversation_id and instant session delete\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_17"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 17,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 4,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.985,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true,
+          "gate_refused": "scope has non-terminal or unverified steps"
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.1 official SDK foundation: open_persistence_reader + ctx.register_session_env + hermes_yaml + resolve_agent_cwd + conversation_id compaction survival + on_session_delete instant tombstone + zero Popen.__init__ monkeypatching",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 28,
+      "checks_passed": 28
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

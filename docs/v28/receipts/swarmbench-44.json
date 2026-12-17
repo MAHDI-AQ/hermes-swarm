@@ -1,0 +1,74 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-44",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 44 holds: Cross-profile repo lock refuses work vs bot collisions, en/ar RTL locale packs validate and j/k/r/a/u/1-5/Esc a11y ships",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"git_common_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\\\\repo\\\\\\\\.git\\\",\\n  \\\"git_lock\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\\\\repo\\\\\\\\.git\\\\\\\\hermes-swarm.lock\\\",\\n  \\\"key\\\": \\\"2fe9083da84f9f2a59841b59\\\",\\n  \\\"project_root\\\": \\\"C:\\\\\\\\U\", \"name\": \"lock_paths_live_in_git_and_temp_mirror\", \"ok\": true}, {\"detail\": \"<class 'hermes_cli.config_read_errors.EmptyConfigRead'>\", \"name\": \"load_root_config_is_mapping\", \"ok\": true}, {\"detail\": \"{\\n  \\\"acquired\\\": true,\\n  \\\"holder\\\": {\\n    \\\"config_profile\\\": \\\"default\\\",\\n    \\\"owner\\\": \\\"bench-primary-46684-55365\\\",\\n    \\\"pid\\\": 46684,\\n    \\\"profile\\\": \\\"work\\\",\\n    \\\"project_root\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\", \"name\": \"same_profile_lock_acquired\", \"ok\": true}, {\"detail\": \"lock files exist\", \"name\": \"lock_files_and_metadata_written\", \"ok\": true}, {\"detail\": \"{\\n  \\\"config_profile\\\": \\\"default\\\",\\n  \\\"owner\\\": \\\"bench-primary-46684-55365\\\",\\n  \\\"pid\\\": 46684,\\n  \\\"profile\\\": \\\"work\\\",\\n  \\\"project_root\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\\\\repo\\\",\\n  \\\"ts\\\": 1797489355.653915\\n}\", \"name\": \"lock_metadata_names_profile_and_pid\", \"ok\": true}, {\"detail\": \"{\\n  \\\"held\\\": true,\\n  \\\"holder\\\": {\\n    \\\"config_profile\\\": \\\"default\\\",\\n    \\\"owner\\\": \\\"bench-primary-46684-55365\\\",\\n    \\\"pid\\\": 46684,\\n    \\\"profile\\\": \\\"work\\\",\\n    \\\"project_root\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\\\\repo\\\",\\n    \\\"ts\\\": 1797489355.653915\\n  },\\n  \\\"live\\\": tru\", \"name\": \"lock_status_reports_live_holder\", \"ok\": true}, {\"detail\": \"{\\n  \\\"acquired\\\": true,\\n  \\\"holder\\\": {\\n    \\\"pid\\\": 46684,\\n    \\\"profile\\\": \\\"work\\\"\\n  },\\n  \\\"paths\\\": {\\n    \\\"git_common_dir\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\\\\repo\\\\\\\\.git\\\",\\n    \\\"git_lock\\\": \\\"<home>\\\\\\\\AppData\", \"name\": \"same_pid_profile_is_reentrant\", \"ok\": true}, {\"detail\": \"repository <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-44\\\\repo is locked by profile work (pid 46684)\", \"name\": \"competing_profile_is_refused_with_holder\", \"ok\": true}, {\"detail\": \"released\", \"name\": \"lock_released_cleanly\", \"ok\": true}, {\"detail\": \"{\\n  \\\"acquired\\\": true,\\n  \\\"holder\\\": {\\n    \\\"config_profile\\\": \\\"default\\\",\\n    \\\"owner\\\": \\\"\\\",\\n    \\\"pid\\\": 46684,\\n    \\\"profile\\\": \\\"work\\\",\\n    \\\"project_root\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\\\\repo\\\",\\n    \\\"ts\\\": 1797489\", \"name\": \"dead_pid_stale_lock_is_reaped\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-44\\\\repo\\\\.git\\\\hermes-swarm.lock\", \"name\": \"reaped_lock_released_after_exit\", \"ok\": true}, {\"detail\": \"[\\n  \\\"en\\\",\\n  \\\"ar\\\"\\n]\", \"name\": \"manifest_declares_en_and_ar_locales\", \"ok\": true}, {\"detail\": \"{\\n  \\\"ar\\\": {\\n    \\\"endonym\\\": \\\"\\\\u0627\\\\u0644\\\\u0639\\\\u0631\\\\u0628\\\\u064a\\\\u0629\\\",\\n    \\\"id\\\": \\\"ar\\\",\\n    \\\"rtl\\\": true\\n  },\\n  \\\"en\\\": {\\n    \\\"endonym\\\": \\\"English\\\",\\n    \\\"id\\\": \\\"en\\\",\\n    \\\"rtl\\\": false\\n  }\\n}\", \"name\": \"manifest_marks_arabic_rtl_and_endonym\", \"ok\": true}, {\"detail\": \"[\\n  \\\"en\\\",\\n  \\\"ar\\\"\\n]\", \"name\": \"host_locale_parser_accepts_manifest\", \"ok\": true}, {\"detail\": \"24 keys\", \"name\": \"locale_en_strings_non_empty\", \"ok\": true}, {\"detail\": \"24 keys\", \"name\": \"locale_ar_strings_non_empty\", \"ok\": true}, {\"detail\": \"en/ar key parity\", \"name\": \"locale_catalogs_have_matching_keys\", \"ok\": true}, {\"detail\": \"\\u0648\\u0627\\u062c\\u0647\\u0629 \\u0633\\u0631\\u0628 \\u0647\\u064a\\u0631\\u0645\\u064a\\u0633\", \"name\": \"arabic_catalog_carries_rtl_and_translation\", \"ok\": true}, {\"detail\": \"verified=2 issues=[]\", \"name\": \"installer_locale_parity_accepts_repo_packs\", \"ok\": true}, {\"detail\": \"[\\n  \\\"locale parity: ar must declare rtl: true in plugin.yaml provides_locales\\\"\\n]\", \"name\": \"installer_locale_parity_rejects_wrong_rtl_flag\", \"ok\": true}, {\"detail\": \"[\\n  \\\"locale parity: provides_locales declares 'fr' but <tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-44\\\\\\\\broken-locales\\\\\\\\locales\\\\\\\\fr.yaml is missing\\\"\\n]\", \"name\": \"installer_locale_parity_rejects_missing_pack\", \"ok\": true}, {\"detail\": \"COCKPIT_SHORTCUT_KEYS\", \"name\": \"keyboard_shortcut_keys_cover_jkrau_1to5_esc\", \"ok\": true}, {\"detail\": \"editable/modifier guard\", \"name\": \"keyboard_guard_ignores_typing_and_modifiers\", \"ok\": true}, {\"detail\": \"resolver actions\", \"name\": \"shortcut_resolver_binds_expected_actions\", \"ok\": true}, {\"detail\": \"rtl roving tabs\", \"name\": \"roving_tablist_rtl_navigation_resolver\", \"ok\": true}, {\"detail\": \"a11y markers\", \"name\": \"panel_exposes_a11y_marker_and_aria_shortcuts\", \"ok\": true}, {\"detail\": \"en/ar hints\", \"name\": \"shortcut_hints_localised_in_en_and_ar\", \"ok\": true}, {\"detail\": \"bundle parity\", \"name\": \"committed_bundle_carries_a11y_contract\", \"ok\": true}, {\"detail\": \"direction resolver\", \"name\": \"standalone_locales_rtl_direction\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-44-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.39, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"lock_paths\": {\"git_lock\": \"hermes-swarm.lock\", \"temp_lock\": \"2fe9083da84f9f2a59841b59.lock\"}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.21 Multi-Profile, Locales & a11y (cross-profile load_root_config() repo lock preventing -p work vs -p bot collisions, provides_locales en+ar RTL validation, keyboard j/k/r/a/u/1-5/Esc + ARIA a11y)\", \"production_gaps\": [], \"scenario\": 44, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-44-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Cross-profile repo lock refuses work vs bot collisions, en/ar RTL locale packs validate and j/k/r/a/u/1-5/Esc a11y ships\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_44"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 44,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.39,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "lock_paths": {
+          "git_lock": "hermes-swarm.lock",
+          "temp_lock": "2fe9083da84f9f2a59841b59.lock"
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.21 Multi-Profile, Locales & a11y (cross-profile load_root_config() repo lock preventing -p work vs -p bot collisions, provides_locales en+ar RTL validation, keyboard j/k/r/a/u/1-5/Esc + ARIA a11y)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 31,
+      "checks_passed": 31
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

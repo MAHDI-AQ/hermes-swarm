@@ -1,0 +1,122 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-26",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 26 holds: Topologies Part 1 (solo, sequential, parallel, router, hierarchical, generator_critic) compute CriticalSteps math",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"s\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"[\\n  \\\"solo\\\",\\n  \\\"sequential\\\",\\n  \\\"parallel\\\",\\n  \\\"router\\\",\\n  \\\"hierarchical\\\",\\n  \\\"generator_critic\\\"\\n]\", \"name\": \"first_six_topologies_listed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"fanout_gather\\\": \\\"parallel\\\",\\n  \\\"generator-critic\\\": \\\"generator_critic\\\",\\n  \\\"pyramid\\\": \\\"hierarchical\\\"\\n}\", \"name\": \"aliases_normalize\", \"ok\": true}, {\"detail\": \"{\\n  \\\"errors\\\": [],\\n  \\\"ok\\\": true\\n}\", \"name\": \"plan_valid_solo\", \"ok\": true}, {\"detail\": \"1\", \"name\": \"plan_nodes_six_solo\", \"ok\": true}, {\"detail\": \"{\\n  \\\"errors\\\": [],\\n  \\\"ok\\\": true\\n}\", \"name\": \"plan_valid_sequential\", \"ok\": true}, {\"detail\": \"3\", \"name\": \"plan_nodes_six_sequential\", \"ok\": true}, {\"detail\": \"{\\n  \\\"errors\\\": [],\\n  \\\"ok\\\": true\\n}\", \"name\": \"plan_valid_parallel\", \"ok\": true}, {\"detail\": \"4\", \"name\": \"plan_nodes_six_parallel\", \"ok\": true}, {\"detail\": \"{\\n  \\\"errors\\\": [],\\n  \\\"ok\\\": true\\n}\", \"name\": \"plan_valid_router\", \"ok\": true}, {\"detail\": \"2\", \"name\": \"plan_nodes_six_router\", \"ok\": true}, {\"detail\": \"{\\n  \\\"errors\\\": [],\\n  \\\"ok\\\": true\\n}\", \"name\": \"plan_valid_hierarchical\", \"ok\": true}, {\"detail\": \"7\", \"name\": \"plan_nodes_six_hierarchical\", \"ok\": true}, {\"detail\": \"{\\n  \\\"errors\\\": [],\\n  \\\"ok\\\": true\\n}\", \"name\": \"plan_valid_generator_critic\", \"ok\": true}, {\"detail\": \"2\", \"name\": \"plan_nodes_six_generator_critic\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"solo_is_one_node_no_edges\", \"ok\": true}, {\"detail\": \"[\\n  [\\n    \\\"seq-1\\\",\\n    \\\"seq-2\\\"\\n  ],\\n  [\\n    \\\"seq-2\\\",\\n    \\\"seq-3\\\"\\n  ]\\n]\", \"name\": \"sequential_is_typed_chain\", \"ok\": true}, {\"detail\": \"{\\n  \\\"depends_on\\\": [\\n    \\\"shard-1\\\",\\n    \\\"shard-2\\\",\\n    \\\"shard-3\\\"\\n  ],\\n  \\\"id\\\": \\\"gather-1\\\",\\n  \\\"kind\\\": \\\"gather\\\",\\n  \\\"label\\\": \", \"name\": \"parallel_fanout_gather_shape\", \"ok\": true}, {\"detail\": \"fanout width 3\", \"name\": \"parallel_alias_plan_matches\", \"ok\": true}, {\"detail\": \"{\\n  \\\"ownership_transfer\\\": \\\"100%\\\",\\n  \\\"routing\\\": {\\n    \\\"candidates\\\": [\\n      \\\"@builder\\\",\\n      \\\"@researcher\\\",\\n      \\\"@veri\", \"name\": \"router_selects_owner_with_full_transfer\", \"ok\": true}, {\"detail\": \"{\\n  \\\"depth\\\": 3,\\n  \\\"leads\\\": [\\n    \\\"lead_1\\\",\\n    \\\"lead_2\\\"\\n  ],\\n  \\\"tier_count\\\": 3,\\n  \\\"workers_per_lead\\\": 2\\n}\", \"name\": \"pyramid_three_tiers\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"from\\\": \\\"critic-1\\\",\\n    \\\"max_rounds\\\": 2,\\n    \\\"to\\\": \\\"generator-1\\\",\\n    \\\"until\\\": \\\"oracle_pass\\\"\\n  }\\n]\", \"name\": \"generator_critic_blinded_feedback\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_path\\\": [\\n    \\\"solo-1\\\"\\n  ],\\n  \\\"critical_steps\\\": 4.0,\\n  \\\"mode\\\": \\\"solo\\\",\\n  \\\"node_count\\\": 1,\\n  \\\"node_steps\\\": {\", \"name\": \"critical_math_solo\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_path\\\": [\\n    \\\"seq-1\\\",\\n    \\\"seq-2\\\",\\n    \\\"seq-3\\\"\\n  ],\\n  \\\"critical_steps\\\": 6.0,\\n  \\\"mode\\\": \\\"sequential\\\",\\n  \\\"no\", \"name\": \"critical_math_sequential\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_path\\\": [\\n    \\\"shard-1\\\",\\n    \\\"gather-1\\\"\\n  ],\\n  \\\"critical_steps\\\": 4.0,\\n  \\\"mode\\\": \\\"parallel\\\",\\n  \\\"node_count\\\":\", \"name\": \"critical_math_parallel\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_path\\\": [\\n    \\\"router-1\\\",\\n    \\\"specialist-1\\\"\\n  ],\\n  \\\"critical_steps\\\": 5.0,\\n  \\\"mode\\\": \\\"router\\\",\\n  \\\"node_coun\", \"name\": \"critical_math_router\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_path\\\": [\\n    \\\"coord-1\\\",\\n    \\\"lead-2\\\",\\n    \\\"worker-2-2\\\"\\n  ],\\n  \\\"critical_steps\\\": 7.0,\\n  \\\"mode\\\": \\\"hierarchic\", \"name\": \"critical_math_hierarchical\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_path\\\": [\\n    \\\"generator-1\\\",\\n    \\\"critic-1\\\"\\n  ],\\n  \\\"critical_steps\\\": 7.0,\\n  \\\"mode\\\": \\\"generator_critic\\\",\\n  \\\"\", \"name\": \"critical_math_generator_critic\", \"ok\": true}, {\"detail\": \"persisted=True\", \"name\": \"topology_mode_persisted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"explicit\\\": true,\\n  \\\"reason\\\": \\\"explicit\\\",\\n  \\\"topology\\\": \\\"parallel\\\"\\n}\", \"name\": \"live_topology_recorded\", \"ok\": true}, {\"detail\": \"[\\n  \\\"shard-1\\\",\\n  \\\"shard-2\\\",\\n  \\\"shard-3\\\",\\n  \\\"gather-1\\\"\\n]\", \"name\": \"live_plan_is_parallel_plan\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_steps\\\": 2.0,\\n  \\\"parallel_speedup_factor\\\": 1.0,\\n  \\\"total_steps\\\": 2.0\\n}\", \"name\": \"live_telemetry_math_consistent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"critical_steps\\\": 2.0,\\n  \\\"parallel_speedup_factor\\\": 1.0,\\n  \\\"topology\\\": \\\"parallel\\\",\\n  \\\"topology_reason\\\": \\\"explicit\\\",\\n\", \"name\": \"scope_metrics_carry_critical_steps\", \"ok\": true}, {\"detail\": \"{\\n  \\\"cwd\\\": \\\"<tmp>\\\\\\\\swarmbench-run-vvg8qhai\\\\\\\\scenario-26\\\\\\\\repo\\\",\\n  \\\"domain_profile\\\": \\\"so\", \"name\": \"loop_spec_keeps_selected_topology\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elap\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-26\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.656, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"generator_critic\": {\"critical_path\": [\"generator-1\", \"critic-1\"], \"critical_steps\": 7.0, \"parallel_speedup_factor\": 1.0, \"total_steps\": 7.0}, \"hierarchical\": {\"critical_path\": [\"coord-1\", \"lead-2\", \"worker-2-2\"], \"critical_steps\": 7.0, \"parallel_speedup_factor\": 2.1429, \"total_steps\": 15.0}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"parallel\": {\"critical_path\": [\"shard-1\", \"gather-1\"], \"critical_steps\": 4.0, \"parallel_speedup_factor\": 2.5, \"total_steps\": 10.0}, \"router\": {\"critical_path\": [\"router-1\", \"specialist-1\"], \"critical_steps\": 5.0, \"parallel_speedup_factor\": 1.0, \"total_steps\": 5.0}, \"sequential\": {\"critical_path\": [\"seq-1\", \"seq-2\", \"seq-3\"], \"critical_steps\": 6.0, \"parallel_speedup_factor\": 1.0, \"total_steps\": 6.0}, \"solo\": {\"critical_path\": [\"solo-1\"], \"critical_steps\": 4.0, \"parallel_speedup_factor\": 1.0, \"total_steps\": 4.0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.9 topologies 1-6 (canonical plans + critical_steps/parallel_speedup_factor telemetry)\", \"production_gaps\": [], \"scenario\": 26, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-26-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Topologies Part 1 (solo, sequential, parallel, router, hierarchical, generator_critic) compute CriticalSteps math\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_26"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 26,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.656,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "solo": {
+          "critical_steps": 4.0,
+          "total_steps": 4.0,
+          "parallel_speedup_factor": 1.0,
+          "critical_path": [
+            "solo-1"
+          ]
+        },
+        "sequential": {
+          "critical_steps": 6.0,
+          "total_steps": 6.0,
+          "parallel_speedup_factor": 1.0,
+          "critical_path": [
+            "seq-1",
+            "seq-2",
+            "seq-3"
+          ]
+        },
+        "parallel": {
+          "critical_steps": 4.0,
+          "total_steps": 10.0,
+          "parallel_speedup_factor": 2.5,
+          "critical_path": [
+            "shard-1",
+            "gather-1"
+          ]
+        },
+        "router": {
+          "critical_steps": 5.0,
+          "total_steps": 5.0,
+          "parallel_speedup_factor": 1.0,
+          "critical_path": [
+            "router-1",
+            "specialist-1"
+          ]
+        },
+        "hierarchical": {
+          "critical_steps": 7.0,
+          "total_steps": 15.0,
+          "parallel_speedup_factor": 2.1429,
+          "critical_path": [
+            "coord-1",
+            "lead-2",
+            "worker-2-2"
+          ]
+        },
+        "generator_critic": {
+          "critical_steps": 7.0,
+          "total_steps": 7.0,
+          "parallel_speedup_factor": 1.0,
+          "critical_path": [
+            "generator-1",
+            "critic-1"
+          ]
+        },
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.9 topologies 1-6 (canonical plans + critical_steps/parallel_speedup_factor telemetry)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 37,
+      "checks_passed": 37
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

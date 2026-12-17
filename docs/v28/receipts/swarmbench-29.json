@@ -1,0 +1,67 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-29",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 29 holds: Verification postures, anti-slop/voice, forensics badges, prose math and stdlib document auditor",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"{\\n  \\\"action\\\": \\\"launch\\\",\\n  \\\"auto_team\\\": true,\\n  \\\"dispatch\\\": {\\n    \\\"attempted\\\": true,\\n    \\\"launched\\\": true,\\n    \\\"mode\\\": \\\"spawn\\\",\\n    \\\"name\\\": \\\"builder-1\\\",\\n    \\\"ok\\\": true,\\n    \\\"role\\\": \\\"coder\\\",\\n    \\\"step_i\", \"name\": \"scope_launched\", \"ok\": true}, {\"detail\": \"[\\n  \\\"flow_off\\\",\\n  \\\"fact_source_check\\\",\\n  \\\"dynamic_rubric\\\",\\n  \\\"executable_oracle\\\"\\n]\", \"name\": \"four_canonical_postures\", \"ok\": true}, {\"detail\": \"{\\n  \\\"code\\\": \\\"executable_oracle\\\",\\n  \\\"empty\\\": \\\"flow_off\\\",\\n  \\\"essay\\\": \\\"dynamic_rubric\\\",\\n  \\\"research\\\": \\\"fact_source_check\\\"\\n}\", \"name\": \"posture_auto_selection\", \"ok\": true}, {\"detail\": \"{\\n  \\\"canonical\\\": true,\\n  \\\"id\\\": \\\"dynamic_rubric\\\",\\n  \\\"label\\\": \\\"Dynamic rubric\\\",\\n  \\\"max_polish_rounds\\\": 0,\\n  \\\"requested\\\": \\\"dynamic_rubric\\\",\\n  \\\"requires_oracle\\\": false,\\n  \\\"requires_sources\\\": false,\\n  \\\"ski\", \"name\": \"zero_polish_rounds_is_unlimited\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": true,\\n  \\\"cleaned\\\": \\\"We use modern tools.\\\\n\\\\n```python\\\\n# It's important to note that this is a code comment\\\\n```\\\\n\\\",\\n  \\\"findings\\\": [\\n    {\\n      \\\"match\\\": \\\"It's important to note that \\\",\\n      \\\"note\\\": \\\"filler opener\\\",\\n      \\\"pattern\\\": \\\"(?i)\\\\\\\\bit(?:'s| is) important to note that\\\\\\\\s+\\\",\\n \", \"name\": \"anti_slop_strips_keeps_code_fence\", \"ok\": true}, {\"detail\": \"Voice rubric learned \\u00b7 .swarm/rubrics/voice.md\\n  samples   4 \\u00b7 words 69\\n  tone      concise, conversational, calm, technical\\n  rules     5 distilled\", \"name\": \"learn_voice_command_writes_rubric\", \"ok\": true}, {\"detail\": \"voice rubric readable\", \"name\": \"voice_rubric_loads\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checked\\\": 5,\\n  \\\"supported\\\": 3,\\n  \\\"unsupported\\\": 2\\n}\", \"name\": \"forensics_splits_supported_unsupported\", \"ok\": true}, {\"detail\": \"Revenue grew 45% in 2024. Analysts said \\\"Growth was broad-based across regions.\\\" See https://example.org/report and https://fake.example/x [Assumption]. Costs rose 17% [Estimate].\", \"name\": \"forensics_badges_unsupported_claims\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checked\\\": {\\n    \\\"equations\\\": 0,\\n    \\\"percentage_sentences\\\": 1\\n  },\\n  \\\"count\\\": 1,\\n  \\\"findings\\\": [\\n    {\\n      \\\"expected\\\": 100.0,\\n      \\\"got\\\": 108.0,\\n      \\\"kind\\\": \\\"percentage_sum\\\",\\n      \\\"message\\\": \\\"percentage shares total 108% (must be 100% for a whole)\\\",\\n      \\\"sentence\\\": \\\"Housing is 60% of sp\", \"name\": \"prose_math_catches_108_percent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"checked\\\": {\\n    \\\"equations\\\": 0,\\n    \\\"percentage_sentences\\\": 1\\n  },\\n  \\\"count\\\": 0,\\n  \\\"findings\\\": [],\\n  \\\"ok\\\": true,\\n  \\\"summary\\\": \\\"no prose arithmetic errors\\\"\\n}\", \"name\": \"prose_math_accepts_100_percent\", \"ok\": true}, {\"detail\": \"{\\n  \\\"check\\\": \\\"static_total\\\",\\n  \\\"count\\\": 2,\\n  \\\"detail\\\": \\\"sheet1!D2 is a hardcoded total (25) for 'Total'; use a live formula such as =SUM(...); sheet1!D3 is a hardcoded total (10) for 'Total'; use a live formula such as =SUM(...)\\\",\\n  \\\"name\\\": \\\"static_total\\\",\\n  \\\"ok\\\": false\\n}\", \"name\": \"xlsx_catches_static_total_and_ref_error\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"xlsx_live_formulas_pass\", \"ok\": true}, {\"detail\": \"{\\n  \\\"check\\\": \\\"placeholders\\\",\\n  \\\"count\\\": 1,\\n  \\\"detail\\\": \\\"leftover placeholder '[TODO]' in paragraph 2\\\",\\n  \\\"name\\\": \\\"placeholders\\\",\\n  \\\"ok\\\": false\\n}\", \"name\": \"docx_catches_todo_and_missing_heading\", \"ok\": true}, {\"detail\": \"{\\n  \\\"check\\\": \\\"slide_density\\\",\\n  \\\"count\\\": 1,\\n  \\\"detail\\\": \\\"slide 2 has 401 words (limit 400) \\\\u2014 split or trim it\\\",\\n  \\\"name\\\": \\\"slide_density\\\",\\n  \\\"ok\\\": false\\n}\", \"name\": \"pptx_catches_blank_and_overflow\", \"ok\": true}, {\"detail\": \"[\\n  {\\n    \\\"check\\\": \\\"prose_math\\\",\\n    \\\"detail\\\": \\\"percentage shares total 108% (must be 100% for a whole)\\\",\\n    \\\"file\\\": \\\"draft.md\\\",\\n    \\\"kind\\\": \\\"markdown\\\",\\n    \\\"ok\\\": false\\n  },\\n  {\\n    \\\"check\\\": \\\"anti_slop\\\",\\n    \\\"detail\\\": \\\"anti-slop: important_to_note:\\\\\\\"It's important to note that \\\\\\\"\\\",\\n    \\\"file\\\": \\\"draft.md\\\",\\n    \\\"kind\\\": \\\"markdown\\\",\\n    \\\"ok\\\": false\\n  }\\n]\", \"name\": \"builtins_dynamic_rubric_flags_slop_and_math\", \"ok\": true}, {\"detail\": \"[]\", \"name\": \"builtins_clean_draft_passes\", \"ok\": true}, {\"detail\": \"{\\n  \\\"auto_verified\\\": {\\n    \\\"artifact_id\\\": 1,\\n    \\\"command\\\": \\\"oracle:javascript app.js\\\",\\n    \\\"degraded\\\": false,\\n    \\\"elapsed_ms\\\": 31.0,\\n    \\\"oracle_type\\\": \\\"builtin\\\",\\n    \\\"returncode\\\": 0\\n  },\\n  \\\"board_seq\\\": 2,\\n  \\\"handback_files\\\": [\\n    {\\n      \\\"artifact_id\\\": 3,\\n      \\\"mime\\\": \\\"application/javascript\\\",\\n\", \"name\": \"lane_submitted\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-29-0\\\",\\n  \\\"step_id\\\": 2,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_pass\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 3, \"cold_start_s\": 0.656, \"cold_start_target_s\": 10.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P3\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.11 four postures, learn-voice, forensics badges, 108% prose sum, xlsx/docx/pptx doc_file_auditor\", \"production_gaps\": [], \"scenario\": 29, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-29-0\"], \"steps\": true, \"summary\": true}, \"title\": \"Verification postures, anti-slop/voice, forensics badges, prose math and stdlib document auditor\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_29"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 29,
+    "metrics": {
+      "profile": "P3",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 3,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.656,
+      "cold_start_target_s": 10.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.11 four postures, learn-voice, forensics badges, 108% prose sum, xlsx/docx/pptx doc_file_auditor",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 20,
+      "checks_passed": 20
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

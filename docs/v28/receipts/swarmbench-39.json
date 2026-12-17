@@ -1,0 +1,89 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-39",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 39 holds: Middleware virtualizes paths, distills 60 KB failing logs to a 3 KB digest and stages external mutations in the outbox",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"[\\n  \\\"swarm\\\",\\n  \\\"swarm-cooperation\\\"\\n]\", \"name\": \"bundled_skills_registered\", \"ok\": true}, {\"detail\": \"[\\n  \\\"<home>\\\\\\\\Projects\\\\\\\\MAHDI-AQ\\\\\\\\hermes-swarm-native\\\\\\\\packages\\\\\\\\plugin\\\\\\\\skills\\\\\\\\swarm\\\\\\\\SKILL.md\\\",\\n  \\\"<home>\\\\\\\\Projects\\\\\\\\MAHDI-AQ\\\\\\\\hermes-swarm-native\\\\\\\\packages\\\\\\\\plugin\\\\\\\\skills\\\\\\\\swarm-cooperation\\\\\\\\SKILL.md\\\"\\n]\", \"name\": \"registered_skill_files_exist\", \"ok\": true}, {\"detail\": \"{\\n  \\\"reason\\\": \\\"\\\",\\n  \\\"registered\\\": true\\n}\", \"name\": \"tool_request_middleware_registered\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-39\\\\wt-sc2818b-39 / <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-39\\\\hermes_home\\\\plugin-data\\\\hermes-swarm\\\\missions\\\\sc2818b-39\\\\leases\\\\5_coder_3dfb\", \"name\": \"worker_worktree_ready\", \"ok\": true}, {\"detail\": \"{\\n  \\\"args\\\": {\\n    \\\"path\\\": \\\"<tmp>/swarmbench-run-vvg8qhai/scenario-39/wt-sc2818b-39/src/auth/rotate.py\\\"\\n  },\\n  \\\"name\\\": \\\"path_virtualization\\\",\\n  \\\"reason\\\": \\\"path -> <tmp>/swarmbench-run-vvg8qhai/scenario-39/wt-sc2818b-39/src/auth/rotate.py\\\",\\n  \\\"so\", \"name\": \"tool_request_returns_rewrite\", \"ok\": true}, {\"detail\": \"<tmp>/swarmbench-run-vvg8qhai/scenario-39/wt-sc2818b-39/src/auth/rotate.py\", \"name\": \"tool_request_rewrites_into_worktree\", \"ok\": true}, {\"detail\": \"{\\n  \\\"name\\\": \\\"path_virtualization\\\",\\n  \\\"source\\\": \\\"hermes-swarm\\\"\\n}\", \"name\": \"tool_request_labels_source_and_name\", \"ok\": true}, {\"detail\": \"{\\n  \\\"changed\\\": true,\\n  \\\"entries\\\": [\\n    {\\n      \\\"name\\\": \\\"path_virtualization\\\",\\n      \\\"reason\\\": \\\"path -> <tmp>/swarmbench-run-vvg8qhai/scenario-39/wt-sc2818b-39/src/auth/rotate.py\\\",\\n      \\\"source\\\": \\\"hermes-swarm\\\"\\n    }\\n  ],\\n  \\\"session_id\\\": \\\"w-39\\\",\\n  \\\"source\\\": \\\"hermes-swarm\", \"name\": \"middleware_trace_records_change\", \"ok\": true}, {\"detail\": \"{\\n  \\\"args\\\": {\\n    \\\"edits\\\": [\\n      {\\n        \\\"file_path\\\": \\\"<tmp>/swarmbench-run-vvg8qhai/scenario-39/wt-sc2818b-39/src/auth/rotate.py\\\",\\n        \\\"new\\\": \\\"b\\\",\\n        \\\"old\\\": \\\"a\\\"\\n      }\\n    ],\\n    \\\"path\\\": \\\"relative/ok.py\\\"\\n  },\\n  \\\"name\\\": \\\"path_virtualization\\\",\\n  \\\"reason\\\": \\\"ed\", \"name\": \"tool_request_rewrites_edit_paths_only\", \"ok\": true}, {\"detail\": \"host trace recorded\", \"name\": \"host_middleware_trace_audited\", \"ok\": true}, {\"detail\": \"{\\n  \\\"arguments\\\": {\\n    \\\"brief\\\": \\\"Implement token rotation\\\",\\n    \\\"name\\\": \\\"coder\\\",\\n    \\\"objective\\\": \\\"rotate\\\",\\n    \\\"role\\\": \\\"coder\\\"\\n  },\\n  \\\"name\\\": \\\"hive_spawn\\\"\\n}\", \"name\": \"role_as_tool_repaired_to_hive_spawn\", \"ok\": true}, {\"detail\": \"[\\n  \\\"role_as_tool_repair\\\"\\n]\", \"name\": \"role_repair_traced\", \"ok\": true}, {\"detail\": \"80609 chars, threshold 12000\", \"name\": \"terminal_output_fixture_is_large\", \"ok\": true}, {\"detail\": \"1777\", \"name\": \"terminal_output_returns_failure_digest\", \"ok\": true}, {\"detail\": \"[swarm] Large output spilled (80609 chars / 1020 lines > threshold) \\u2014 full log: <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-39\\\\hermes_home\\\\plugin-data\\\\hermes-swarm\\\\missions\\\\sc2818b-39\\\\leases\\\\5_coder_3dfb\\\\raw_logs\\\\cmd_001.log\\nCommand: pytest -q tests/test_auth.py (exit 1)\\n\\n--- \", \"name\": \"digest_names_first_failure_and_spill_file\", \"ok\": true}, {\"detail\": \"<tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-39\\\\hermes_home\\\\plugin-data\\\\hermes-swarm\\\\missions\\\\sc2818b-39\\\\leases\\\\5_coder_3dfb\\\\raw_logs\\\\cmd_001.log\", \"name\": \"raw_log_spilled_verbatim\", \"ok\": true}, {\"detail\": \"[swarm] Large output spilled (80609 chars / 1020 lines > threshold) \\u2014 full log: <tmp>\\\\swarmbench-run-vvg8qhai\\\\scenario-39\\\\hermes_home\\\\plugin-data\\\\hermes-swarm\\\\missions\\\\sc28\", \"name\": \"second_spill_gets_next_sequence\", \"ok\": true}, {\"detail\": \"None for small output\", \"name\": \"small_successful_output_passes_through\", \"ok\": true}, {\"detail\": \"None\", \"name\": \"spill_threshold_zero_disables_spill\", \"ok\": true}, {\"detail\": \"echo '{\\\"ok\\\":true,\\\"status\\\":\\\"staged_in_outbox\\\",\\\"staged_in_outbox\\\":true,\\\"requires_approval\\\":true,\\\"id\\\":\\\"iac-dd3984f5adf7\\\",\\\"outbox_path\\\":\\\".swarm/outbox/iac-apply-20261217T063532Z-dd3984f5.json\\\",\\\"message\\\":\\\"External mutation staged for human approval in the Outbox tray; it was not executed.\\\"}'\", \"name\": \"middleware_stages_iac_mutation\", \"ok\": true}, {\"detail\": \"[\\n  \\\"iac-apply-20261217T063532Z-dd3984f5.json\\\"\\n]\", \"name\": \"outbox_record_written_pending_approval\", \"ok\": true}, {\"detail\": \"{\\n  \\\"attachments\\\": [],\\n  \\\"command\\\": \\\"terraform apply -auto-approve\\\",\\n  \\\"context\\\": {\\n    \\\"session_id\\\": \\\"w-39\\\",\\n    \\\"source\\\": \\\"hermes-swarm\\\",\\n    \\\"tool\\\": \\\"terminal\\\"\\n  },\\n  \\\"created_ts\\\": 1797489332.0212162,\\n  \\\"created_utc\\\": \\\"2026-12-17T06:35:32.021216+00:00\\\",\\n  \\\"decision\\\": \\\"outbox\\\",\\n  \\\"id\\\": \\\"iac-dd3984\", \"name\": \"outbox_record_requires_approval\", \"ok\": true}, {\"detail\": \"[\\n  \\\"staged_in_outbox\\\"\\n]\", \"name\": \"staged_in_outbox_traced\", \"ok\": true}, {\"detail\": \"plan/pytest untouched\", \"name\": \"read_only_and_plain_commands_untouched\", \"ok\": true}, {\"detail\": \"{\\n  \\\"id\\\": \\\"iac-2404a94f74f0\\\",\\n  \\\"message\\\": \\\"External mutation staged for human approval in the Outbox tray; it was not executed.\\\",\\n  \\\"ok\\\": true,\\n  \\\"outbox_path\\\": \\\".swarm/outbox/iac-delete-20261217T063532Z-2404a94f.json\\\",\\n  \\\"requires_approval\\\": true,\\n  \\\"staged_in_outbox\\\": true,\\n  \\\"status\\\": \\\"staged_in\", \"name\": \"pre_tool_fallback_stages_non_error_outbox\", \"ok\": true}, {\"detail\": \".swarm/outbox/iac-delete-20261217T063532Z-2404a94f.json\", \"name\": \"pre_tool_outbox_file_exists\", \"ok\": true}, {\"detail\": \"External mutation staged for human approval in the Outbox tray; it was not executed.\", \"name\": \"outbox_confirmation_says_not_executed\", \"ok\": true}, {\"detail\": \"{\\n  \\\"next\\\": \\\"End your turn cleanly now unless another task is active.\\\",\\n  \\\"ok\\\": true,\\n  \\\"scope_id\\\": \\\"sw-bench-cenario-39-0\\\",\\n  \\\"step_id\\\": 3,\\n  \\\"target_step_id\\\": 1,\\n  \\\"verdict\\\": \\\"PASS\\\"\\n}\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.218, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"digest\": {\"chars\": 1777, \"limit\": 3072}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"middleware_registration\": {\"reason\": \"\", \"registered\": true}, \"pre_tool_outbox\": {\"action\": \"block\", \"status\": \"staged_in_outbox\"}, \"skills\": [\"swarm\", \"swarm-cooperation\"], \"trace_entries\": [\"path_virtualization\"]}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.18 Middleware & log distillation (ctx.register_skill namespaced skills, tool_request path-virtualization with middleware_trace, 60KB->3KB failure digest spilled to $SWARM_LEASE_DIR/raw_logs/, staged_in_outbox non-error mediation)\", \"production_gaps\": [], \"scenario\": 39, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-39-0\", \"sc2818b-39\"], \"steps\": true, \"summary\": true}, \"title\": \"Middleware virtualizes paths, distills 60 KB failing logs to a 3 KB digest and stages external mutations in the outbox\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_39"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 39,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.218,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "skills": [
+          "swarm",
+          "swarm-cooperation"
+        ],
+        "middleware_registration": {
+          "registered": true,
+          "reason": ""
+        },
+        "trace_entries": [
+          "path_virtualization"
+        ],
+        "digest": {
+          "chars": 1777,
+          "limit": 3072
+        },
+        "pre_tool_outbox": {
+          "action": "block",
+          "status": "staged_in_outbox"
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.18 Middleware & log distillation (ctx.register_skill namespaced skills, tool_request path-virtualization with middleware_trace, 60KB->3KB failure digest spilled to $SWARM_LEASE_DIR/raw_logs/, staged_in_outbox non-error mediation)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 29,
+      "checks_passed": 29
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}

@@ -1,0 +1,118 @@
+{
+  "audit_id": "v27-2026-12-17",
+  "auditor": "swarmbench",
+  "commit": "3a7876f66b8f1a5262b6cb07b70699dd9da85c69",
+  "domain": "OPS",
+  "findings": [
+    {
+      "question_id": "BENCH-41",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "SwarmBench 41 holds: Review UX parks gold-plating, renders Red/Yellow/Green zones and lands inline edits, while the Outbox batch-approves and undoes externally",
+      "evidence": {
+        "kind": "test",
+        "detail": "{\"checks\": [{\"detail\": \"\", \"name\": \"gold_plating_gate_ok_and_flags_out_of_scope\", \"ok\": true}, {\"detail\": \"\", \"name\": \"gold_plating_keeps_in_scope_file\", \"ok\": true}, {\"detail\": \"\", \"name\": \"gold_plating_parks_out_of_scope_and_prose_bloat\", \"ok\": true}, {\"detail\": \"\", \"name\": \"requested_prose_file_is_not_bloat\", \"ok\": true}, {\"detail\": \"\", \"name\": \"attention_zones_order_and_red_first\", \"ok\": true}, {\"detail\": \"\", \"name\": \"red_zone_never_buries_risk\", \"ok\": true}, {\"detail\": \"\", \"name\": \"yellow_zone_explains_why\", \"ok\": true}, {\"detail\": \"\", \"name\": \"green_zone_is_collapsed_verified_boilerplate\", \"ok\": true}, {\"detail\": \"\", \"name\": \"momentum_chips_offer_approve_all\", \"ok\": true}, {\"detail\": \"\", \"name\": \"completion_receipt_carries_zones_and_parked_followups\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_comments_route_to_coder\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_comments_persisted_as_message\", \"ok\": true}, {\"detail\": \"\", \"name\": \"review_retry_is_replayed_not_duplicated\", \"ok\": true}, {\"detail\": \"\", \"name\": \"worker_cannot_post_review_comments\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_edit_lands_file_and_artifact\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_edit_writes_the_source_file\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_edit_updates_artifact_body_and_meta\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_edit_stale_text_refuses_409\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_edit_refuses_non_owner\", \"ok\": true}, {\"detail\": \"\", \"name\": \"inline_edit_route_wired_in_plugin_api\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_stages_api_and_mcp\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_lists_three_kinds\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_cards_are_dry_run_editable_with_compensation\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_list_route_owner_authenticated\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_route_refuses_worker\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_batch_approve_executes_three\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_compensation_descriptors_cover_all_kinds\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_override_and_file_status_persisted\", \"ok\": true}, {\"detail\": \"\", \"name\": \"outbox_second_approve_is_noop\", \"ok\": true}, {\"detail\": \"\", \"name\": \"external_undo_dry_run_lists_compensations\", \"ok\": true}, {\"detail\": \"\", \"name\": \"compensations_pending_before_undo\", \"ok\": true}, {\"detail\": \"\", \"name\": \"external_undo_compensates_all\", \"ok\": true}, {\"detail\": \"\", \"name\": \"external_undo_clears_pending_compensations\", \"ok\": true}, {\"detail\": \"\", \"name\": \"external_undo_writes_receipt_artifact\", \"ok\": true}, {\"detail\": \"\", \"name\": \"external_undo_second_call_noop\", \"ok\": true}, {\"detail\": \"\", \"name\": \"verifier_verdict_recorded\", \"ok\": true}, {\"detail\": \"\", \"name\": \"close_clean\", \"ok\": true}], \"metrics\": {\"child_turns\": 2, \"cold_start_s\": 0.812, \"cold_start_target_s\": 20.0, \"cross_session_survival\": 1.0, \"cross_session_survival_target\": 1.0, \"extras\": {\"blocked_calls\": [], \"close\": {\"closed\": true, \"ok\": true, \"verified\": true}, \"coordinator_closeout\": [\"coordinator:ok\"], \"external_undo\": {\"compensated\": 3, \"method\": \"compensating_external\"}, \"gold_plating\": {\"out_of_scope\": [\"src/marketing/landing.py\"], \"parked\": [\"docs/guide.md\", \"src/marketing/landing.py\"], \"within_scope\": false}, \"inline_edit\": {\"applied\": 1, \"landed\": true, \"ok\": true}, \"interrupt_detail\": {\"escape_blocks\": 0, \"human_escalations\": 0, \"needs_you\": false, \"total\": 0}, \"outbox_approval\": {\"compensations\": 3, \"count\": 3, \"executed\": 3}, \"outbox_cards\": [\"api\", \"iac\", \"mcp\"], \"review\": {\"comments\": 2, \"label\": \"[Request Changes (2 comments)]\", \"ok\": true}, \"zones\": {\"counts\": {\"green\": 2, \"red\": 9, \"total\": 12, \"yellow\": 1}, \"order\": [\"red\", \"yellow\", \"green\"], \"show_first\": \"red\"}}, \"false_positive_human_interrupt_rate\": 0.0, \"false_positive_human_interrupt_target\": 0.0, \"false_positive_human_interrupts\": 0, \"gate_blocks\": 0, \"profile\": \"P5\", \"rejected_hive_submits\": 0, \"skipped_metrics\": [], \"wasted_guard_retry_ratio\": 0.0, \"wasted_guard_retry_target\": 0.02}, \"notes\": [], \"plan_row\": \"Wave 28.20 Review UX & Outbox (Anti-Gold-Plating gate + parked_followups[], Red/Yellow/Green Attention-Zone Receipt, interactive diff comments & POST /artifact/inline-edit, Outbox batch approval + /swarm undo --external)\", \"production_gaps\": [], \"scenario\": 41, \"survival\": {\"capsule\": true, \"closed\": true, \"cost\": true, \"history_attempts\": 1, \"history_row\": true, \"rows_seen\": [\"sw-bench-cenario-41-0\", \"sw-2820-41\"], \"steps\": true, \"summary\": true}, \"title\": \"Review UX parks gold-plating, renders Red/Yellow/Green zones and lands inline edits, while the Outbox batch-approves and undoes externally\"}",
+        "repro": "python -m pytest packages/plugin/tests/swarmbench -q -k scenario_41"
+      },
+      "confidence": "high"
+    }
+  ],
+  "swarmbench": {
+    "scenario": 41,
+    "metrics": {
+      "profile": "P5",
+      "wasted_guard_retry_ratio": 0.0,
+      "wasted_guard_retry_target": 0.02,
+      "gate_blocks": 0,
+      "rejected_hive_submits": 0,
+      "child_turns": 2,
+      "false_positive_human_interrupts": 0,
+      "false_positive_human_interrupt_rate": 0.0,
+      "false_positive_human_interrupt_target": 0.0,
+      "cold_start_s": 0.812,
+      "cold_start_target_s": 20.0,
+      "cross_session_survival": 1.0,
+      "cross_session_survival_target": 1.0,
+      "skipped_metrics": [],
+      "extras": {
+        "interrupt_detail": {
+          "human_escalations": 0,
+          "needs_you": false,
+          "escape_blocks": 0,
+          "total": 0
+        },
+        "blocked_calls": [],
+        "gold_plating": {
+          "within_scope": false,
+          "out_of_scope": [
+            "src/marketing/landing.py"
+          ],
+          "parked": [
+            "docs/guide.md",
+            "src/marketing/landing.py"
+          ]
+        },
+        "zones": {
+          "order": [
+            "red",
+            "yellow",
+            "green"
+          ],
+          "counts": {
+            "red": 9,
+            "yellow": 1,
+            "green": 2,
+            "total": 12
+          },
+          "show_first": "red"
+        },
+        "review": {
+          "ok": true,
+          "label": "[Request Changes (2 comments)]",
+          "comments": 2
+        },
+        "inline_edit": {
+          "ok": true,
+          "applied": 1,
+          "landed": true
+        },
+        "outbox_cards": [
+          "api",
+          "iac",
+          "mcp"
+        ],
+        "outbox_approval": {
+          "count": 3,
+          "executed": 3,
+          "compensations": 3
+        },
+        "external_undo": {
+          "method": "compensating_external",
+          "compensated": 3
+        },
+        "coordinator_closeout": [
+          "coordinator:ok"
+        ],
+        "close": {
+          "ok": true,
+          "closed": true,
+          "verified": true
+        }
+      }
+    },
+    "extras": {
+      "plan_row": "Wave 28.20 Review UX & Outbox (Anti-Gold-Plating gate + parked_followups[], Red/Yellow/Green Attention-Zone Receipt, interactive diff comments & POST /artifact/inline-edit, Outbox batch approval + /swarm undo --external)",
+      "gaps": [],
+      "gap_count": 0,
+      "checks_failed": "",
+      "checks_total": 37,
+      "checks_passed": 37
+    },
+    "redaction": {
+      "version": 1,
+      "home": "<home>",
+      "temp": "<tmp>",
+      "user": "<user>"
+    }
+  }
+}
