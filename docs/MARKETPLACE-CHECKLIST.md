@@ -1,10 +1,10 @@
 # Marketplace Readiness Checklist
 
-Candidate: `hermes-swarm` `25.0.0`, tagged **`v25.0.0` at `d13d2d5`** on branch
-`v25-production-readiness`. This checklist was updated after the V25.3/V25.4/V25.6 workstreams and the
-v25 release gate, and re-verified against CI run `48961535052` at that commit. The tag exists; no
-GitHub Release and no marketplace listing is published, so the publish rows below stay `UNVERIFIED`
-until they are actually done.
+Candidate: `hermes-swarm` `27.0.0` (version held until the Wave 28.23 release bump), at the v28
+integration base `76d9230` on branch `v28-master`. Rows 1–36 were first verified at the v25 gate
+(`v25.0.0` at `d13d2d5`, CI run `48961535052`); Wave 28.22 re-verified the rows it owns for Hermes
+Marketplace admission and refreshed their evidence. No GitHub Release and no marketplace listing is
+published; the publish row stays `UNVERIFIED` until it is actually done.
 
 Legend:
 
@@ -21,7 +21,7 @@ supports it.
 |---:|---|---|---|
 | 1 | License is present and consistent | **PASS** | `LICENSE` is MIT (`Copyright (c) 2026 Hermes Swarm Contributors`); `packages/plugin/plugin.yaml:5` declares `license: MIT`. |
 | 2 | README cold-start path exists | **PASS** | `README.md` documents prerequisites, Windows/macOS/Linux commands, install, verify, uninstall, limitations, privacy, and support links. `python scripts/install.py --dry-run` exited `0` on this host. |
-| 3 | Clean-profile cold install | **UNVERIFIED** | No fresh user profile or clean VM was used. The current installed copy predates this branch. |
+| 3 | Clean-profile cold install | **PASS** | `python scripts/install.py --hermes-home <fresh> --lifecycle --require-hermes-cli` exited `0` in a throwaway home on this host: cold install → `--verify` (285 files) → `hermes plugins enable hermes-swarm --no-allow-tool-override` → `hermes plugins config hermes-swarm` → `hermes plugins idle-tasks hermes-swarm` → update (re-install + `--verify`) → `hermes plugins remove hermes-swarm` → `--uninstall`, with `plugin-data/hermes-swarm/` intact afterwards. CI runs the same `--lifecycle` step on the 3-OS test matrix and with `--require-hermes-cli` in the host-doctor job. |
 | 4 | Installer dry-run | **PASS** | `python scripts/install.py --dry-run` printed the plugin, desktop, and both skill targets; config was already enabled; exit `0`. |
 | 5 | Installer `--verify` after install | **PASS** | `test_v25_install_matrix.py` installs into a temp `--hermes-home`, then `--verify` exits `0` with matching SHA-256 manifest; the live user home remains older than this branch (expected drift). |
 | 6 | Uninstaller | **PASS** | `test_v25_install_matrix.py` uninstalls from a temp home (including read-only files) and re-runs idempotently; it does not delete `$HERMES_HOME/plugin-data/swarm-bus/`. |
@@ -39,19 +39,19 @@ supports it.
 | 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
 | 19 | Support matrix | **PASS** | Document exists: `docs/SUPPORT-MATRIX.md` separates Tested, Best effort, Unverified, and Unsupported, with explicit `UNVERIFIED` OS/Python/Hermes/feature rows. |
 | 20 | Contribution guide | **PASS** | `CONTRIBUTING.md` documents the `uv` setup, test/build/install commands, architecture links, and PR rules including the no-core-edit invariant. |
-| 21 | Version lockstep in the repository | **PASS** | `plugin.yaml`, `packages/desktop/.hermes-package.json`, both `SKILL.md` files, and `plugin.js` all report `25.0.0`. |
-| 22 | Changelog | **PASS** | `CHANGELOG.md` has a `25.0.0` entry dated 2026-12-12. |
+| 21 | Version lockstep in the repository | **PASS** | `plugin.yaml`, `packages/plugin/pyproject.toml`, `packages/desktop/.hermes-package.json`, both `SKILL.md` files, and `packages/desktop/plugin.js` all report `27.0.0`; `test_v28_01a_sdk_foundation.py` enforces the lockstep. |
+| 22 | Changelog | **PASS** | `CHANGELOG.md` has the `27.0.0` entry dated 2026-12-14 (annotated tag `v27.0.0` at `5aad76d`); the v28 release entry is owed by Wave 28.23. |
 | 23 | Secret scan (credentials) | **PASS** | `git grep` for AWS/GitHub/OpenAI/Slack/Google/private-key shapes found no live credential. The matches are obvious fake fixtures: `sk-sec...1234` in `test_v20_mission_control_ade.py:119`, and `AKIAIO...MPLE`, `ghp_AB...2345`, `xoxb-1...ghij` in the concurrent `test_v25_security_redteam.py`. |
 | 24 | PII / personal-path scan | **PASS** | Docs, packaging and installed files contain no personal home path (fixtures use `C:/Users/user/...`). The only remaining `C:\Users\<name>` strings are guard-test inputs in `test_v24_guard_hardening.py` / `test_v25_api_residuals.py` that assert redaction and measurement-path classification; they do not ship. |
 | 25 | Docs links resolve | **PASS** | A relative-link scan over `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `docs/SUPPORT-MATRIX.md`, and this checklist reported no missing targets. |
 | 26 | Screenshots are honest | **PASS** | No PNG/JPG/WebP/MP4 assets are tracked (`git ls-files` count = 0); `README.md` explicitly says no screenshots are included. |
 | 27 | Issue/PR templates and code of conduct | **PASS** | `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, and `CODE_OF_CONDUCT.md` are present; YAML parses and links resolve. |
 | 28 | Support-bundle recipe (no secrets) | **PASS** | `scripts/support_bundle.py` builds a redacted zip (versions, bus counters, doctor, log tail); `docs/SUPPORT-BUNDLE.md` documents the command, contents, and omissions. `test_v25_ops_recovery.py::test_support_bundle_redacts_secrets_and_paths` plants a key/token/email/home path and asserts none survive. |
-| 29 | Dependency and supply-chain policy | **UNVERIFIED** | No vendored Python packages; desktop `plugin.js` is zero-dependency. But `PyYAML` is required by the installer and custom packs, and FastAPI/Starlette/Uvicorn are host-provided. The plan's "zero runtime dependencies" claim does not hold as written. |
-| 30 | Architecture dossiers regenerated for v25 | **UNVERIFIED** | `docs/architecture/01`–`06` are v23 behavioral dossiers with v24 addenda; `file:line` pointers were not regenerated against this branch. |
+| 29 | Dependency and supply-chain policy | **PASS** | `packages/plugin/pyproject.toml` declares `dependencies = []`, `requires-python = ">=3.11"`, no `[build-system]` and no optional/dependency groups; `hermes plugins validate packages/plugin --install-deps` prints `Validation passed.` and exits `0` on this host; the plugin runtime needs nothing beyond the standard library and the host Hermes runtime (PyYAML/FastAPI/Starlette/Uvicorn are host-provided; only the repo installer script and test suite import PyYAML). No vendored packages; desktop `plugin.js` is zero-dependency. |
+| 30 | Architecture dossiers regenerated for v25 | **UNVERIFIED** | `docs/architecture/01`–`06` are v23 behavioral dossiers with v24 addenda; `file:line` pointers were not regenerated against the v28 tree (v28 documentation lives in `docs/v28/`). |
 | 31 | No core files or bridge coupling | **PASS** | `git ls-files` has `0` files under `hermes-agent/` and `0` tracked `antigravity*` files; no static `import`/`from` of `antigravity*` exists under `packages/`. Host internals are accessed through the host API, not modified. |
-| 32 | Version frozen at `25.0.0` and tagged | **PASS** | All version-bearing files report `25.0.0`; `v25.0.0` is an annotated tag at `d13d2d5`. |
-| 33 | Marketplace listing | **UNVERIFIED** | The tag exists at `d13d2d5`; no GitHub Release, listing, or store metadata exists. Do not publish until the rows above are resolved and OS-02's manual Mac checklist is run. |
+| 32 | Version frozen at `27.0.0` and tagged | **PASS** | All version-bearing files report `27.0.0`; `v27.0.0` is an annotated tag at `5aad76d`. The v28 branch intentionally keeps `27.0.0` until Wave 28.23 bumps it to the v28 release version. |
+| 33 | Marketplace listing | **UNVERIFIED** | No GitHub Release, catalog submission PR, or marketplace listing exists yet. The admission-shaped draft entry is `docs/v28/plugin-catalog-entry.yaml` (validated with the host's catalog schema), but submitting it belongs to Wave 28.23 after the release pin and version bump. |
 | 34 | V25.3 platform/install matrix | **PASS (CI + live lab)** | Windows real-handle lock/upgrade/uninstall passes; CI installs, verifies and runs the suite on macOS/Linux; the isolated WSL2 lab installs, verifies and runs a model-backed swarm. A non-admin clean-profile run is still unverified. |
 | 35 | V25.4 security red team | **PASS** | `test_v25_security_redteam.py` covers SEC-01..08 with negative controls; fixed Tier-3 PowerShell/execute_code bypasses, metadata SSRF, and dashboard error redaction. Residual: `Origin: null` is accepted for Desktop compatibility (defense-in-depth, documented). |
 | 36 | V25.5 scenario E2E | **PASS (one live software scenario)** | Isolated WSL2 `/swarm` run built and verified a self-contained Snake game: 18,229-byte `index.html`, real coder/documenter/verifier team, QA 18/19, Chromium loop/score/pause/restart/game-over checks. Knowledge task, crash/restart, 50-member scale and 24→25 upgrade remain unverified; four P1 usability defects are recorded in `docs/v25/live-lab-report.md`. |
@@ -60,24 +60,34 @@ supports it.
 
 | Status | Count |
 |---|---:|
-| PASS | 32 |
-| UNVERIFIED | 4 |
+| PASS | 34 |
+| UNVERIFIED | 2 |
 | **Total** | **36** |
 
-The repository is **release-ready on the tested evidence, and `v25.0.0` is tagged at `d13d2d5`**:
+Wave 28.22 re-verified the marketplace-admission rows: rows 3 (clean-profile cold install, via
+`scripts/install.py --lifecycle` locally and in the 3-OS CI matrix + host-doctor CLI run) and 29
+(zero-dependency packaging, `hermes plugins validate --install-deps` exit `0`) are now PASS, and rows
+21/22/32 were refreshed to the current `27.0.0` tree. The host's own gates pass on this tree:
+`hermes plugins doctor packages/plugin --ci` → `OK: runtime discovery, manifest parsing, import, and
+registration passed` (exit `0`) and `hermes plugins validate packages/plugin --install-deps` →
+`Validation passed.` (exit `0`), with the manifest now declaring `provides_middleware: [tool_request]`
+so the "declared middleware" check matches registrations.
+
+Remaining UNVERIFIED rows (not claimed as PASS): **30** (v23/v24 architecture dossiers were not
+regenerated against v28 — v28 documentation lives in `docs/v28/`) and **33** (no GitHub Release,
+catalog submission PR, or marketplace listing is published; the draft entry
+`docs/v28/plugin-catalog-entry.yaml` is ready for the Wave 28.23 release pin and submission). The
+v25-gate narrative below is retained as historical context for the earlier rows:
+
+The repository was **release-ready on the v25 tested evidence, and `v25.0.0` is tagged at `d13d2d5`**:
 documentation, license, namespace separation, version lockstep, full unit/SSR/Chromium checks,
 install/uninstall/rollback, the 101-question audit, the 3-OS CI matrix, host-doctor, templates, and one
-live model-backed software scenario pass. Remaining UNVERIFIED rows are 4 (clean-profile cold install),
-29 (dependency/supply-chain policy), 30 (v25 dossier regeneration), and 33 (marketplace listing). The
-release gate is **PASS** — `records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`,
-exit `0` — with OS-02 (P1, `UNVERIFIED`) carried by a signed exception until `2027-03-12` and
-`ARCH-08` (P2) the one non-blocking FAIL. "Ready" here means the code is tagged and installable from
-the tag; it does not mean OS-02 is measured or that anything is published: the manual non-FDA Mac
-checklist in [v25/os02-tcc-exception.md](v25/os02-tcc-exception.md) is still owed. The
-live lab found four P1 usability defects
-(worktree path confusion, submit-without-verification, escape-latch recovery, orphan browser on
-stop); they are recorded in [v25/live-lab-report.md](v25/live-lab-report.md) and are not claimed as
-fixed.
+live model-backed software scenario pass. The release gate was **PASS** —
+`records=101 passed=99 unresolved=2 blockers=0 accepted_exceptions=1`, exit `0` — with OS-02 (P1,
+`UNVERIFIED`) carried by a signed exception until `2027-03-12` and `ARCH-08` (P2) the one
+non-blocking FAIL. The manual non-FDA Mac checklist in [v25/os02-tcc-exception.md](v25/os02-tcc-exception.md)
+is still owed; four P1 usability defects from that live lab are recorded in
+[v25/live-lab-report.md](v25/live-lab-report.md) and are not claimed as fixed here.
 
 ## Evidence commands
 
@@ -92,6 +102,11 @@ pytest packages/plugin/tests -q --tb=short
 node packages/desktop/tests/surface.test.mjs
 python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
 python scripts/audit_score.py --selftest
+
+# Host admission gates (Wave 28.22)
+hermes plugins doctor packages/plugin --ci
+hermes plugins validate packages/plugin --install-deps
+python scripts/install.py --hermes-home <fresh-dir> --lifecycle --require-hermes-cli
 
 # Install behavior (dry-run only in this pass)
 python scripts/install.py --dry-run
