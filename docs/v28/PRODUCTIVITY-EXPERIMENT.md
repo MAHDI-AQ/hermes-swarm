@@ -1,9 +1,14 @@
 # Productivity experiment — Hermes Swarm vs. normal delegation (`TaskFlow`)
 
-**Status: protocol ready; experiment not yet run.** No arm has been executed, no result exists, and
-no number in this document is a measurement. The tables below are empty report templates. When the
-experiment runs, results go in a separate report (§9) and this file keeps its protocol text
-unchanged except for the status line and a link.
+**Status: one paired run complete, with material deviations — pilot only, no demonstrated
+productivity or acceptance win.** Results, the sealed X/Y mapping, the blind judge scores and the
+deviation list are in [`PRODUCTIVITY-EXPERIMENT-RESULTS.md`](PRODUCTIVITY-EXPERIMENT-RESULTS.md).
+The run did not test the pre-registered comparison: Arm A never called `delegate_task` (so the
+contrast is Swarm vs a solo agent), the pre-registered hidden suite was invalid through an unstated
+`POST /api/v1/tokens` auth rule (both arms `accepted = false`), and no reference dry-run reached
+100% before the arms. No number in the protocol text below is a measurement; the template tables
+are retained unchanged as the protocol record. This file keeps its protocol text unchanged except
+for the status lines and the link.
 
 **Question:** for a fixed, realistic engineering task delivered on the same host, model route and
 clock, does **Hermes Swarm** (Arm B: Vision-Only Primary → `@coordinator` team with builder and
@@ -446,9 +451,27 @@ then the secondary outcomes, then the confounders observed (stalls, rate limits,
 
 ## 12. Status
 
-**Protocol ready; experiment not yet run.** No arm data, no scores, no timing, no token counts exist
-for this experiment. The 60-minute limit, hidden acceptance suite, blind judge and metric table are
-specified above and are binding once the first run starts. The v28 live lab
-([`live-lab-report.md`](live-lab-report.md)) is prior evidence that a real-model swarm run can
-complete in the `hermes-lab` harness; it is **not** a result of this experiment and does not
-substitute for Arm A/Arm B data.
+**Paired run `n = 1` complete, with deviations; no result that separates the arms.** The run and
+its blind judging are recorded in [`PRODUCTIVITY-EXPERIMENT-RESULTS.md`](PRODUCTIVITY-EXPERIMENT-RESULTS.md)
+(one `TaskFlow` task, one run per arm, one judge). Summary of what happened against this protocol:
+
+- **Arm A never delegated** — `delegate_task` was available and unused (0 subagents), so the
+  comparison is Swarm vs a **solo** agent, not Swarm vs normal delegation. The requested
+  two-orchestrator comparison was **not tested**.
+- **The pre-registered hidden suite was invalid** — the spec left `POST /api/v1/tokens` auth unstated
+  and the suite assumed open; both arms required bearer auth, cascading 57–58 failures
+  (15/74 vs 16/74, `accepted = false` for both). A post-hoc judge-corrected probe (admin token) scored
+  77/78 vs 76/78, is exploratory, and has its own bad assertion.
+- **The §6 dry-run gate was missed** — no reference solution reached 100% before the arms, which is
+  the root cause of the suite defect.
+- **Measurements:** Arm A 599.6 s / 19 turns / 36 tool calls / 133,018 in+out tokens; Arm B 982.5 s /
+  180 turns / 275 tool calls / 9 subagent sessions / 832,649 in+out tokens; cost not reported by
+  route. Blind rubric weighted: Arm A 3.80, Arm B 4.50.
+- **Next run must** force Arm A to use `delegate_task` (and treat 0 subagents as `invalid`), fix the
+  spec's `/tokens` rule and dry-run the suite to 100/100 first, then run 3–5 paired tasks with blind
+  judges and cost capture.
+
+The 60-minute limit, hidden acceptance suite, blind judge and metric table above remain the binding
+design for that rerun. The v28 live lab ([`live-lab-report.md`](live-lab-report.md)) is prior evidence
+that a real-model swarm run can complete in the `hermes-lab` harness; it is **not** a result of this
+experiment and does not substitute for a valid Arm A/Arm B pair.
