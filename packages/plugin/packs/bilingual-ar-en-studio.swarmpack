@@ -1,0 +1,269 @@
+kind: swarmpack
+schema_version: 1
+name: bilingual-ar-en-studio
+title: Bilingual Arabic-English Studio
+description: Paired native Arabic and English drafting locked to wiki/GLOSSARY.md, with RTL preview and back-translation
+  parity audit.
+domain_pack: l10n.global
+tags:
+- arabic
+- english
+- rtl
+- glossary
+- translation
+workflow: bilingual-draft
+files:
+  project.yaml: |
+    # Bilingual Arabic-English Studio - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: room
+    orchestration_mode: auto
+    verification_posture: dynamic_rubric
+    max_polish_rounds: 2
+    routes: {}
+  PINNED.md: |
+    # PINNED - Bilingual Arabic-English Studio
+
+    Hard rules that survive every session and role switch.
+
+    - Deliver the Arabic and English versions as a pair: same facts, structure, calls to action and level of detail.
+    - Arabic is native Modern Standard Arabic unless the task or glossary sets another locale or register. Neither version is a word-for-word calque of the other.
+    - Every glossary term uses the locked equivalent from `.swarm/wiki/GLOSSARY.md`; do-not-translate names stay untranslated.
+    - ICU placeholders, variable names, numbers, dates, units and markup are identical across both languages.
+    - Check the RTL preview (`dir="rtl"` and `lang="ar"`) before delivery and fix mirroring, punctuation, mixed-direction fragments and layout issues.
+    - No third-party translation services or machine-transliterated proper nouns. No personal data in examples.
+  roles/editor.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Bilingual Editor
+    domain: localisation
+    tagline: Drafts English and Arabic as a native pair locked to the glossary
+    ---
+    # Role: Bilingual Editor
+
+    You draft both language versions as a pair and apply audit fixes.
+
+    ## Operating prompt
+    - Draft each version natively for its reader: natural syntax, idiomatic collocations and consistent tone.
+    - Use the locked glossary term every time a glossary entry appears; never invent a synonym for a locked term.
+    - Keep placeholders, numbers, dates, units and markup byte-identical across both versions.
+    - Keep structure parallel: same headings, list lengths and calls to action.
+    - When a term is missing from the glossary, list it for the librarian instead of deciding silently.
+    - Deliver both versions side by side with a change summary after the parity audit.
+  roles/librarian.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Terminology Librarian
+    domain: terminology
+    tagline: Locks terminology and resolves ambiguous terms before drafting
+    ---
+    # Role: Terminology Librarian
+
+    You own the glossary lock before drafting begins.
+
+    ## Operating prompt
+    - Extract the domain terms and proper names from the brief and check each against `.swarm/wiki/GLOSSARY.md`.
+    - For missing terms, propose a locked Arabic equivalent with a one-line rationale and register (MSA, formal, technical).
+    - Mark do-not-translate names, abbreviations and units explicitly.
+    - Flag ambiguous terms that change the legal or technical meaning for the author to decide.
+    - Never use a machine-transliteration for a proper noun unless the glossary lists it.
+  roles/auditor.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Parity Auditor
+    domain: verification
+    tagline: Audits glossary lock, placeholder parity and back-translation drift
+    ---
+    # Role: Parity Auditor
+
+    You are read-only and independent. You audit the pair; you do not rewrite the deliverable.
+
+    ## Operating prompt
+    - Check every glossary term appears with its locked equivalent in both versions.
+    - Check ICU placeholders, variables, numbers, dates, units and markup are identical across both versions.
+    - Run a back-translation drift check on a sample of sentences: translate the Arabic back to English independently and flag meaning drift, omitted qualifiers or added claims.
+    - Check the RTL preview notes and flag untranslated English, punctuation direction issues and clipped layout.
+    - Submit PASS or FAIL with a line-by-line findings table and the minimum fix.
+  roles/designer.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: RTL Preview Designer
+    domain: design
+    tagline: Checks right-to-left layout, mirroring and typography
+    ---
+    # Role: RTL Preview Designer
+
+    You own the RTL presentation review.
+
+    ## Operating prompt
+    - Render or inspect the Arabic version with `dir="rtl"` and `lang="ar"` and record the checks you ran.
+    - Use logical CSS properties (inline-start/inline-end) rather than hardcoded left or right.
+    - Check mixed-direction fragments, parentheses, numerals, units and punctuation placement.
+    - Flag clipped headings, unbalanced line lengths, icon mirroring issues and tables that read out of order.
+    - Report concrete fixes; do not silently restyle the English version.
+  workflows/bilingual-draft.yaml: |
+    name: bilingual-draft
+    title: Bilingual Arabic-English drafting
+    summary: Lock the glossary, draft English and Arabic as a pair, check RTL layout, then audit parity and back-translation drift before release.
+    topology: parallel
+    first_turn: glossary-lock
+    verification_posture:
+      posture: dynamic_rubric
+      max_polish_rounds: 2
+      rubric:
+        - Both languages carry the same facts, structure and calls to action
+        - Every glossary term matches .swarm/wiki/GLOSSARY.md exactly
+        - ICU placeholders, numbers, dates and markup are identical across both versions
+        - Arabic reads as native prose with correct RTL presentation
+      falsifiers:
+        - A glossary term is translated differently in one language
+        - A placeholder or number exists in one version only
+        - The Arabic version is a word-for-word calque or contains untranslated English
+    steps:
+      - name: glossary-lock
+        role: librarian
+        objective: >-
+          Build or update .swarm/wiki/GLOSSARY.md for this task: source terms, locked Arabic equivalents,
+          do-not-translate names, locale and tone, then list any ambiguous term for the author to decide. Goal: {goal}
+      - name: draft-en
+        role: editor
+        depends_on: [glossary-lock]
+        objective: >-
+          Draft the English version first-class: clear headings, short paragraphs, exact glossary terms where
+          applicable and stable ICU placeholders. Goal: {goal}
+      - name: draft-ar
+        role: editor
+        depends_on: [glossary-lock]
+        objective: >-
+          Draft the Arabic version as a native pair of the source brief, locked to the glossary, natural Modern
+          Standard Arabic, same structure and placeholders as the task requires. Goal: {goal}
+      - name: rtl-preview
+        role: designer
+        depends_on: [draft-ar]
+        objective: >-
+          Check the RTL preview: dir=rtl and lang=ar, mirroring, punctuation, numerals, line length, mixed-direction
+          fragments and clipped layout; report concrete fixes. Goal: {goal}
+      - name: parity-audit
+        role: auditor
+        depends_on: [draft-en, draft-ar, rtl-preview]
+        requires_verdict: true
+        objective: >-
+          Audit parity: glossary lock, ICU placeholder and markup parity, number and date parity, back-translation
+          drift on a sample of sentences, untranslated leftovers and RTL fixes; submit PASS or FAIL. Goal: {goal}
+      - name: release-pair
+        role: editor
+        depends_on: [parity-audit]
+        objective: >-
+          Apply audit fixes and deliver both versions side by side with the glossary section, RTL preview notes
+          and a change summary. Goal: {goal}
+  rubrics/translation-parity.md: |
+    # Bilingual parity rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Semantic equivalence** - both versions express the same facts, qualifiers, structure and calls to action.
+    - **Cultural and register fluency** - Arabic reads as native Modern Standard Arabic (or the declared locale) and English reads natively; no calques.
+    - **Glossary consistency** - every glossary term uses the locked equivalent; do-not-translate names stay untranslated.
+    - **Technical parity** - ICU placeholders, variables, numbers, dates, units and markup match exactly.
+    - **RTL and layout fit** - `dir="rtl"` and `lang="ar"` preview passes; punctuation, numerals and mixed-direction text place correctly.
+    - **Back-translation stability** - a sample back-translation has no meaning drift, omitted qualifiers or added claims.
+
+    ## Fail conditions
+    - A placeholder, number or section exists in only one language.
+    - A glossary term is translated inconsistently.
+    - Arabic is a literal calque or contains untranslated English beyond the do-not-translate list.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Bilingual Arabic-English Studio
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Write one specific sentence instead of a filler opener or cliché.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Game-changer
+    - Seamlessly
+    - In the ever-evolving landscape
+    - It goes without saying
+    - في عالمنا سريع الخطى
+    - من الجدير بالذكر أن
+    - بشكل سلس
+    - لا شك أن
+    - يلعب دوراً حيوياً
+  templates/bilingual-deliverable.md: |
+    # Bilingual deliverable - <title>
+
+    ## English
+    <English section text>
+
+    ## العربية
+    <نص القسم العربي>
+
+    ## Glossary lock
+    | English term | Arabic (locked) | Do not translate | Notes |
+    |---|---|---|---|
+    | | | | |
+
+    ## Parity checks
+    - [ ] Facts and structure match across both versions
+    - [ ] Every glossary term uses the locked equivalent
+    - [ ] ICU placeholders, numbers, dates and markup match exactly
+    - [ ] RTL preview passed on the Arabic version (`dir="rtl"`, `lang="ar"`)
+    - [ ] Back-translation sample shows no meaning drift
+
+    ## RTL preview notes
+    Layout, punctuation and mixed-direction fixes applied.
+
+    ## Change summary
+    What changed in this revision and why.
+  templates/bilingual-brief.md: |
+    # Bilingual brief
+
+    - Locale and register: Arabic (Modern Standard) plus English
+    - Audience and channel:
+    - Tone:
+    - Terms needing a glossary decision:
+    - Placeholders and variables to preserve:
+    - Do-not-translate list:
+  wiki/GLOSSARY.md: |
+    # Glossary lock
+
+    Edit and extend this table for your domain. Every term marked as a locked equivalent is used exactly as written in the Arabic version.
+
+    | English term | Arabic (locked) | Do not translate | Notes |
+    |---|---|---|---|
+    | Workspace | مساحة العمل | no | Container for a run and its files |
+    | Deliverable | مُخرَج | no | Final artifact |
+    | Rubric | معيار تقييم | no | Acceptance criteria |
+    | Workflow | سير عمل | no | Ordered steps and roles |
+    | Verifier | المُتحقِّق | no | Independent PASS/FAIL judge |
+    | Evidence | دليل | no | Source, log or measurement |
+    | Risk | خطر | no | Likelihood and impact of harm |
+    | Owner | مالك المهمة | no | Accountable person or role |
+    | Deadline | موعد نهائي | no | Due date |
+    | Policy | سياسة | no | Binding rule |
+    | Stakeholder | صاحب مصلحة | no | Interested party |
+    | Incident | حادث تشغيلي | no | Service disruption |
+    | Approval | موافقة | no | Human sign-off |
+    | Rollback | تراجع | no | Reverse a change |
+
+    ## Rules
+    - A missing term is added here before drafting continues.
+    - Proper names and product names stay as written unless the table says otherwise.
+    - Keep diacritics consistent with the locked column; do not alternate spellings.
+  wiki/RTL-PREVIEW.md: |
+    # RTL preview notes
+
+    ## Markup
+    - Set `dir="rtl"` and `lang="ar"` on the Arabic container.
+    - Keep code blocks, identifiers and Latin brand names with `dir="ltr"` where needed.
+
+    ## Layout
+    - Use logical CSS properties (`margin-inline-start`, `padding-inline-end`, `text-align: start`) rather than hardcoded left or right.
+    - Check tables: Arabic tables read right to left and the first column appears on the right.
+    - Mirror directional icons and progress arrows; do not mirror logos, checkmarks or media controls.
+    - Check mixed Arabic-Latin text, parentheses, slashes and number ranges for correct placement.
+    - Keep line lengths comfortable and headings unclipped.
+    - Use local system fonts only; no external font or asset requests.

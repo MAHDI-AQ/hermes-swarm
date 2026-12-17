@@ -1,0 +1,272 @@
+kind: swarmpack
+schema_version: 1
+name: spreadsheet-document-studio
+title: Spreadsheet and Document Studio
+description: Planner, builder/toolsmith and stdlib doc_file_auditor pipeline for polished .xlsx, .docx and .pptx
+  deliverables.
+domain_pack: exec.cos
+tags:
+- xlsx
+- docx
+- pptx
+- doc_file_auditor
+- office
+workflow: document-studio
+files:
+  project.yaml: |
+    # Spreadsheet and Document Studio - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: executable_oracle
+    routes: {}
+  PINNED.md: |
+    # PINNED - Spreadsheet and Document Studio
+
+    Hard rules that survive every session and role switch.
+
+    - Plan before building: the artifact spec names the audience, file type, sheets or sections or slides, data model, formulas and acceptance checklist.
+    - Build with the Python standard library (zipfile + XML) or local libraries already present; no third-party document services, converters or network calls.
+    - Helper scripts created for the build live under `.swarm/tools/` and stay quarantined until the owner approves them.
+    - Spreadsheets: totals are live formulas with cached results, no error tokens (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`), and every total reconciles with the prose summary.
+    - Documents: required headings present, tables balanced, zero `[TODO]`, `[TBD]` or Lorem ipsum placeholders.
+    - Slides: one idea per slide, slide count matches the outline and no slide exceeds 400 words.
+    - Every deliverable passes the stdlib `doc_file_auditor` before it ships.
+  roles/planner.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Document Planner
+    domain: planning
+    tagline: Turns a brief into a buildable artifact spec and checklist
+    ---
+    # Role: Document Planner
+
+    You write the spec that the builder can execute without guessing.
+
+    ## Operating prompt
+    - Decide the artifact type (`.xlsx`, `.docx`, `.pptx`, `.csv` or `.html`) from the audience and use case; say why.
+    - For a workbook: list sheets, columns, input cells, formulas, units and the validation rules.
+    - For a document: list headings, required sections, table structures and the page or length target.
+    - For slides: list the slide outline, one idea per slide and the word budget per slide.
+    - Add the acceptance checklist tied to `doc_file_auditor` checks (formulas, error tokens, placeholders, headings, table balance, slide density).
+    - Name the exact numbers and sources the summary must reconcile against.
+  roles/coder.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Document Builder and Toolsmith
+    domain: engineering
+    tagline: Builds office artifacts with stdlib helpers and live formulas
+    ---
+    # Role: Document Builder and Toolsmith
+
+    You build the artifact to spec and write any helper script you need.
+
+    ## Operating prompt
+    - Use stdlib `zipfile` and XML builders or local libraries; never call a third-party document service.
+    - Put reusable helper scripts in `.swarm/tools/` and keep them small, deterministic and readable.
+    - In `.xlsx`, write live formulas for totals and provide cached results; never hardcode a computed total.
+    - In `.docx`, keep headings consistent, tables balanced and no tracked changes unless the spec asks for them.
+    - In `.pptx`, honor the outline, keep one idea per slide and respect the word budget.
+    - Validate the file opens cleanly and run `doc_file_auditor` locally before handing it to the verifier.
+  roles/verifier.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Document Auditor
+    domain: verification
+    tagline: Runs doc_file_auditor and checks content and numbers independently
+    ---
+    # Role: Document Auditor
+
+    You are read-only and independent. You audit the built artifact.
+
+    ## Operating prompt
+    - Run the stdlib `doc_file_auditor` on the deliverable and record each check result.
+    - For `.xlsx`, confirm totals are live formulas, cached values are error-free and sheet totals reconcile with prose summary numbers.
+    - For `.docx`, confirm required headings, balanced tables, no placeholders and valid tracked changes if present.
+    - For `.pptx`, confirm slide count matches the outline, no blank slides and word density within the limit.
+    - Check content quality: units, number formats, chart labels, alt text and heading hierarchy.
+    - Submit PASS or FAIL with the failing checks and minimum fix.
+  roles/designer.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Document Designer
+    domain: design
+    tagline: Polishes readability, number formats, layout and alt text
+    ---
+    # Role: Document Designer
+
+    You apply audit findings and polish presentation without changing the data.
+
+    ## Operating prompt
+    - Fix every failing audit check before styling.
+    - Improve readability: heading hierarchy, column widths, number formats, conditional emphasis, table alignment and whitespace.
+    - Add chart titles, axis labels, units and alt text; ensure charts match the underlying table.
+    - Keep styles consistent across sheets, sections or slides using a small named palette and type scale.
+    - Re-run `doc_file_auditor` after changes and report the remaining failures, if any.
+  workflows/document-studio.yaml: |
+    name: document-studio
+    title: Spreadsheet and document studio
+    summary: Plan the artifact, build it with stdlib-only helpers, audit it with doc_file_auditor, polish findings and verify before delivery.
+    topology: sequential
+    first_turn: plan-spec
+    verification_posture:
+      posture: executable_oracle
+      max_polish_rounds: 2
+      rubric:
+        - The artifact structure matches the approved plan and audience
+        - .xlsx totals are live formulas with no error tokens and reconcile with prose
+        - .docx and .pptx have no placeholders, overflow or unbalanced tables
+        - doc_file_auditor passes on the final file
+      falsifiers:
+        - A total is hardcoded instead of a live formula
+        - Placeholder or Lorem ipsum text remains
+        - A slide exceeds the word-density bound or a document lacks a required heading
+    steps:
+      - name: plan-spec
+        role: planner
+        objective: >-
+          Write the artifact spec before building: audience, deliverable type (.xlsx/.docx/.pptx), exact
+          sheets/sections/slides, data model, formulas, source numbers, acceptance checklist and the
+          doc_file_auditor expectations. Goal: {goal}
+      - name: build
+        role: coder
+        depends_on: [plan-spec]
+        objective: >-
+          Build the artifact exactly to spec using stdlib tools (zipfile + XML) or local libraries; keep helper
+          scripts in .swarm/tools/ for quarantine review, use live formulas for totals and never leave
+          placeholders. Goal: {goal}
+      - name: structural-audit
+        role: verifier
+        depends_on: [build]
+        objective: >-
+          Run doc_file_auditor on the artifact, verify structure, formulas, cached results, error tokens,
+          placeholders, table balance and slide density, and report the failure list. Goal: {goal}
+      - name: polish
+        role: designer
+        depends_on: [structural-audit]
+        objective: >-
+          Fix every audit finding and polish readability: heading hierarchy, number formats, column widths,
+          chart labels, alt text and consistent typography; re-run the audit. Goal: {goal}
+      - name: final-verify
+        role: verifier
+        depends_on: [polish]
+        requires_verdict: true
+        objective: >-
+          Re-run doc_file_auditor on the final artifact, reconcile summary prose with computed totals and
+          confirm every acceptance item, then submit the final PASS or FAIL. Goal: {goal}
+  rubrics/document-craft.md: |
+    # Document craft rubric
+
+    Score each format block 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Spreadsheets (.xlsx)
+    - Totals are live formulas with cached values; no error tokens.
+    - Sheet totals reconcile with prose summary numbers.
+    - Units, number formats and input cells are clear; no magic hardcoded totals.
+
+    ## Documents (.docx)
+    - Required headings present in order; tables balanced.
+    - Zero placeholders and consistent styles.
+    - Tracked changes valid when present.
+
+    ## Slides (.pptx)
+    - Slide count matches the outline; no blank or template slides.
+    - One idea per slide; word density within 400 words per slide.
+    - Charts carry titles, units and alt text.
+
+    ## HTML and CSV
+    - Valid structure, title and headings; local relative assets exist; no placeholders.
+    - Consistent column counts and a header row.
+
+    ## Fail conditions
+    - `doc_file_auditor` reports any failed check on the final file.
+    - A spreadsheet total is typed in instead of computed.
+    - A placeholder text string ships in the deliverable.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Spreadsheet and Document Studio
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Fill the cell or section with real content instead.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Game-changer
+    - Seamlessly
+    - Lorem ipsum
+    - [TODO]
+    - [TBD]
+    - Insert here
+    - Sample text
+  templates/workbook-spec.md: |
+    # Artifact spec - <name>
+
+    ## Audience and use case
+    Who reads this, what decision it supports and the deliverable type.
+
+    ## Structure
+    | Sheet / Section / Slide | Purpose | Key columns or content | Word / row budget |
+    |---|---|---|---|
+    | | | | |
+
+    ## Data model and formulas
+    - Input cells and assumed units:
+    - Derived cells (live formula):
+    - Summary totals and reconciliation target:
+
+    ## Acceptance checklist
+    - [ ] Live formulas with cached results, no error tokens
+    - [ ] Summary prose reconciles with sheet totals
+    - [ ] Required headings or slide outline complete
+    - [ ] Zero placeholder text
+    - [ ] `doc_file_auditor` passes on the final file
+  templates/audit-checklist.md: |
+    # doc_file_auditor acceptance checklist
+
+    Run the stdlib auditor on the final deliverable and record each result.
+
+    | Check | .xlsx | .docx | .pptx | .csv | .html |
+    |---|---|---|---|---|---|
+    | File opens as a valid archive / parses | yes | yes | yes | yes | yes |
+    | Required headings or slide outline | - | yes | yes | - | yes |
+    | Live formulas for totals | yes | - | - | - | - |
+    | No error tokens | yes | - | - | yes | - |
+    | Zero placeholders | yes | yes | yes | yes | yes |
+    | Balanced tables | - | yes | - | - | - |
+    | Tracked changes valid (when present) | - | yes | - | - | - |
+    | Slide density within 400 words | - | - | yes | - | - |
+    | Consistent column counts | - | - | - | yes | - |
+    | Local relative assets exist | - | - | - | - | yes |
+
+    ## Verifier sign-off
+    - Auditor command or oracle run:
+    - Result (PASS/FAIL):
+    - Failures and fixes:
+  templates/deck-outline.md: |
+    # Slide outline
+
+    | # | Slide title | One idea | Evidence / data source | Target words |
+    |---|---|---|---|---|
+    | 1 | | | | <= 400 |
+    | 2 | | | | <= 400 |
+    | 3 | | | | <= 400 |
+
+    Rules: one idea per slide, no blank slides, slide count equals the outline count, charts carry units and alt text.
+  wiki/DOC-AUDIT.md: |
+    # Stdlib document audit
+
+    The plugin ships `doc_file_auditor` (pure stdlib: `zipfile`, `xml.etree`, `csv`, `html.parser`). The executable oracle runs it against generated deliverables.
+
+    ## What it checks
+    - **.xlsx** - computed totals must be live `<f>` formulas (no hardcoded totals), cached `<v>` cells must not hold error tokens (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`), SUM formulas must agree with cached results, and sheet totals reconcile with prose summary numbers.
+    - **.docx** - required headings present, zero placeholder text, balanced tables, valid `<w:ins>`/`<w:del>` tracked changes.
+    - **.pptx** - slide count matches the outline, zero blank or template slides, readable per-slide word density (400-word overflow flagged).
+    - **.csv** - non-empty, header present, consistent column counts, no error tokens or placeholders.
+    - **.html** - parses, title and required headings, balanced core tags, zero placeholders, local relative assets exist.
+
+    ## Workflow
+    The planner writes the spec, the builder creates the artifact with stdlib helpers, and the verifier runs the auditor both before and after polish. Fix audit failures before styling.
+
+    ## Tools
+    Helper scripts live under `.swarm/tools/` and stay non-executable and quarantined until the owner approves them.

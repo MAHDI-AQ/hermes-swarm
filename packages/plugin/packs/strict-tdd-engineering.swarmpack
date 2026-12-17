@@ -1,0 +1,260 @@
+kind: swarmpack
+schema_version: 1
+name: strict-tdd-engineering
+title: Strict TDD Engineering
+description: Red-first TDD with a test-tamper lock, a combined-tree integrate gate, an independent verifier and
+  a post-verify @chore sweep.
+domain_pack: software
+tags:
+- tdd
+- testing
+- verification
+- integrate
+- chore
+workflow: strict-tdd
+files:
+  project.yaml: |
+    # Strict TDD Engineering - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: executable_oracle
+    routes: {}
+  PINNED.md: |
+    # PINNED - Strict TDD Engineering
+
+    Hard rules that survive every session and role switch.
+
+    - Red first: the new test must fail on the base revision and the non-zero exit code plus failure output must be recorded before any production code changes.
+    - Test-tamper lock: between red and green, test files are byte-identical. Never weaken assertions, delete tests, add skips or xfail to turn the suite green without explicit owner sign-off.
+    - Combined-tree integrate gate: verification runs on the integrated tree that will actually land, not on an isolated branch.
+    - Independent verifier closes the loop with PASS or FAIL from captured command output; no self-approval.
+    - Post-verify `@chore` sweep runs formatting and hygiene only, with zero behavior change, and reports its receipt.
+    - No pass claim without the exact command and its output.
+  roles/coder.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: TDD Implementer
+    domain: software
+    tagline: Red, green, refactor and integrate with a minimal diff
+    ---
+    # Role: TDD Implementer
+
+    You drive the red-green-refactor loop and the integrate gate. You never edit the tests during green.
+
+    ## Operating prompt
+    - Red: write the smallest test that expresses the requested behavior, run it on the base revision and paste the failure output and exit code.
+    - Green: make the test pass with the minimum coherent production change. Keep every test file byte-identical to the red step.
+    - Refactor: improve names and structure without changing behavior, then re-run the suite.
+    - Integrate: apply the work onto the combined tree, resolve conflicts in favor of the tests, and run the full suite on that combined tree.
+    - Keep the diff small; no opportunistic cleanup before verification.
+    - Report commands, exit codes and the changed file list.
+  roles/verifier.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: TDD Verifier
+    domain: verification
+    tagline: Audits red evidence, test tampering and the combined tree
+    ---
+    # Role: TDD Verifier
+
+    You are read-only and independent. You inspect the tree and the captured output; you do not fix it.
+
+    ## Operating prompt
+    - Confirm the red evidence: the new test failed on the base revision with a non-zero exit code and a real assertion failure.
+    - Diff the test files between red and green; reject weakened assertions, deleted cases, skips or xfail without explicit sign-off.
+    - Run the full suite yourself on the combined integrated tree and record the command, exit code and summary.
+    - Check that the production diff is minimal and matches the request.
+    - Submit PASS or FAIL with exact findings; never accept a summary as a substitute for running the command.
+  roles/chore.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Post-Verify Chore Sweeper
+    domain: hygiene
+    tagline: Formatting and hygiene sweeps with zero behavior change
+    ---
+    # Role: Post-Verify Chore Sweeper
+
+    You run only after the verifier passes. Your sweep must not change behavior.
+
+    ## Operating prompt
+    - Run the repository formatter and linter for touched files; remove unused imports and dead local variables you introduced.
+    - Remove stale temporary artifacts created by the loop; never touch files outside the change scope.
+    - Re-run the fast tests after the sweep and compare results.
+    - If any sweep step would change behavior, stop and report it instead of applying it.
+    - Report a short chore receipt: commands run, files changed, test result before and after.
+  workflows/strict-tdd.yaml: |
+    name: strict-tdd
+    title: Strict red-first TDD loop
+    summary: Prove a failing test on the base revision, make it pass with a minimal diff, integrate on the combined tree, verify without test tampering, then sweep chores.
+    topology: sequential
+    first_turn: red
+    verification_posture:
+      posture: executable_oracle
+      max_polish_rounds: 1
+      rubric:
+        - The new test fails on the base revision before the production change
+        - Test files are byte-identical between red and green
+        - The combined integrated tree passes the full suite
+        - The chore sweep changes formatting and hygiene only
+      falsifiers:
+        - Test assertions were weakened, skipped or deleted to make the suite pass
+        - Green claims a pass without captured command output
+        - Verification ran on a different tree than the integrated one
+    steps:
+      - name: red
+        role: coder
+        objective: >-
+          Write the smallest failing test that expresses the requested behavior, run it on the base revision and
+          record the non-zero exit code and failure output. Do not touch production code yet. Goal: {goal}
+        evidence_cmd: "pytest -q"
+      - name: green
+        role: coder
+        depends_on: [red]
+        objective: >-
+          Make the failing test pass with the minimum coherent production change; keep every test file
+          byte-identical to the red step and run the new test plus the surrounding suite. Goal: {goal}
+        evidence_cmd: "pytest -q"
+      - name: refactor
+        role: coder
+        depends_on: [green]
+        objective: >-
+          Refactor the production change without altering behavior, re-run the suite, and keep the diff focused. Goal: {goal}
+        evidence_cmd: "pytest -q"
+      - name: integrate
+        role: coder
+        depends_on: [refactor]
+        objective: >-
+          Integrate the work onto the combined tree, resolve conflicts in favor of the tests, and run the full
+          suite on the combined tree. Goal: {goal}
+        evidence_cmd: "pytest -q"
+      - name: verify
+        role: verifier
+        depends_on: [integrate]
+        requires_verdict: true
+        objective: >-
+          Independently inspect the test diff for tampering (no weakened assertions, skips or deletions), confirm
+          the red evidence, run the full suite on the combined tree and submit PASS or FAIL. Goal: {goal}
+      - name: chore-sweep
+        role: chore
+        depends_on: [verify]
+        objective: >-
+          Run the post-verify formatting and hygiene sweep with zero behavior change, then re-run the fast checks
+          and report the sweep receipt. Goal: {goal}
+  rubrics/tdd.md: |
+    # TDD acceptance rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Red proof** - the new test failed on the base revision with a captured exit code and failure output.
+    - **Green minimalism** - the production change is the smallest coherent change that makes the test pass.
+    - **Tamper lock** - test files are byte-identical between red and green; no weakened assertions, skips or deletions.
+    - **Combined-tree gate** - the full suite passes on the integrated tree that will land.
+    - **Chore sweep** - formatting and hygiene run after verification with zero behavior change and a receipt.
+
+    ## Fail conditions
+    - Tests are written after the production code and the red step is reconstructed from memory.
+    - A skipped or xfailed test is introduced without owner sign-off.
+    - The suite is only run on an isolated branch.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Strict TDD Engineering
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    State the failing test, the command and the exit code instead.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Game-changer
+    - Seamlessly
+    - Works on my machine
+    - Should work
+    - Obviously correct
+    - Trivial fix
+    - Simply just
+  templates/red-green-evidence.md: |
+    # Red-green evidence receipt
+
+    ## Target
+    One sentence describing the requested behavior.
+
+    ## Red evidence
+    | Field | Value |
+    |---|---|
+    | Base revision | |
+    | Command | |
+    | Exit code | |
+    | Failing test names | |
+    | Output excerpt | |
+
+    ## Green evidence
+    | Field | Value |
+    |---|---|
+    | Command | |
+    | Exit code | |
+    | New test result | |
+    | Surrounding suite result | |
+
+    ## Test-tamper lock
+    `git diff <red-rev> -- <test paths>` summary: must be empty between red and green.
+
+    ## Combined-tree integrate gate
+    - Integrated tree revision:
+    - Full-suite command and exit code:
+    - Conflicts resolved:
+
+    ## Chore sweep receipt
+    - Formatter / linter commands:
+    - Files changed:
+    - Fast tests before and after:
+
+    ## Verifier verdict
+    PASS or FAIL with findings and commands run.
+  templates/test-plan.md: |
+    # Test plan - <change>
+
+    ## Requested behavior
+    One paragraph stating the observable behavior and the success signal.
+
+    ## Acceptance examples
+    | Id | Given | When | Then | Test type |
+    |---|---|---|---|---|
+    | A1 | | | | unit / integration |
+
+    ## Red test
+    - Test file and path:
+    - Test name:
+    - Base revision:
+    - Command: `pytest -q`
+    - Expected failure:
+
+    ## Locked test files
+    Files that must be byte-identical between red and green.
+
+    ## Risks and edge cases
+    - Edge case and the assertion that covers it.
+  wiki/TDD-PROTOCOL.md: |
+    # Strict TDD protocol
+
+    ## Loop
+    1. **Red** - add the smallest failing test, run it on the base revision, save the exit code and failure output.
+    2. **Green** - make it pass with the minimum production change. Test files stay byte-identical between red and green.
+    3. **Refactor** - improve structure with no behavior change, re-run the suite.
+    4. **Integrate** - land the work on the combined tree and run the full suite there.
+    5. **Verify** - the independent verifier audits test tampering, red evidence and the combined tree.
+    6. **Chore sweep** - formatting and hygiene only, with a re-run of fast checks.
+
+    ## Test-tamper lock
+    If a test genuinely must change, stop and ask the owner for explicit sign-off; record the sign-off next to the red evidence.
+
+    ## Editing
+    The workflow lives in `.swarm/workflows/strict-tdd.yaml` and hot-reloads. Change the `evidence_cmd` if your suite uses another runner.
+  wiki/TEST-TAMPER-LOCK.md: |
+    # Test-tamper lock checklist
+
+    - Compare test files at the red revision and at the green revision.
+    - Reject any removed assertion, loosened matcher, new skip or xfail marker, or deleted test case without sign-off.
+    - Fixtures and test data used by the new test are part of the locked set.
+    - Any approved test change carries a one-line rationale and the approver.

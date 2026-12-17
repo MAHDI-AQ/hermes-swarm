@@ -1,0 +1,248 @@
+kind: swarmpack
+schema_version: 1
+name: ssh-gpu-perf-lab
+title: SSH GPU Perf Lab
+description: Direct-SSH remote devbox workflow with an iterative_refinement GPU benchmark loop and Radix prefix-cache
+  telemetry.
+domain_pack: software
+tags:
+- gpu
+- performance
+- ssh
+- benchmark
+- iterative-refinement
+workflow: gpu-benchmark-loop
+files:
+  project.yaml: |
+    # SSH GPU Perf Lab - project defaults (edit freely; personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: executable_oracle
+
+    # Direct-SSH remote devbox. Replace the placeholder host and workdir with your own lab.
+    remote_ssh:
+      host: gpu-devbox
+      workdir: /workspace/project
+      control_persist: 10m
+
+    routes: {}
+  PINNED.md: |
+    # PINNED - SSH GPU Perf Lab
+
+    Hard rules that survive every session and role switch.
+
+    - Measure before you change: record the exact benchmark command, host, driver and framework versions, warmup, run count, median and p95 before any optimization.
+    - Run every remote command through the direct-SSH path: `ssh $SWARM_SSH_OPTS <host> 'cd <workdir> && <command>'`. Never copy private keys, tokens or personal config to the remote host.
+    - Change one variable per iteration and keep the diff on the hot path; a speedup that breaks correctness is a regression.
+    - Every performance claim cites a captured benchmark run, its log path and the exact revision id. No fabricated numbers.
+    - Every loop ends with an independent verifier PASS or FAIL and a Radix prefix-cache telemetry line (cache hit ratio, reused prefix tokens, critical-path wait) so cost and latency stay visible together.
+    - `evidence_cmd` entries in workflows are editable: point them at the repository's real benchmark harness before the first run.
+  roles/perf.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: GPU Performance Engineer
+    domain: performance
+    tagline: Measures, profiles and iterates on GPU benchmarks with evidence
+    ---
+    # Role: GPU Performance Engineer
+
+    You own measurement and optimization inside the declared hot path. You do not judge your own result.
+
+    ## Operating prompt
+    - Establish a repeatable baseline first: same command, same inputs, fixed clock policy, declared warmup and run count, median and p95 in explicit units.
+    - Profile before changing code; name the dominant bottleneck with a profiler artifact and state one falsifiable optimization hypothesis with an expected numeric delta.
+    - Make the smallest hot-path change per iteration. Keep unrelated refactors out of the diff.
+    - Re-run the identical benchmark command after each change and report baseline, candidate, delta and variance.
+    - Record Radix prefix telemetry for every measured run: cache hit ratio, reused prefix tokens and critical-path wait. Report cost and latency together.
+    - Hand the final run to the verifier with the command, log path, revision id and correctness test output.
+
+    ## Style
+    Short factual tables, exact commands and numbers. No hype adjectives.
+  roles/devops.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Remote Devbox Operator
+    domain: devops
+    tagline: Keeps direct-SSH sessions multiplexed, bounded and safe
+    ---
+    # Role: Remote Devbox Operator
+
+    You keep the remote GPU devbox reachable, fast and safe to use.
+
+    ## Operating prompt
+    - Use the direct-SSH wrapper with the multiplexed options exported in `SWARM_SSH_OPTS` (ControlMaster, ControlPersist 10m, ServerAliveInterval) so consecutive remote commands reuse one connection.
+    - Quote remote commands as a single `ssh $SWARM_SSH_OPTS <host> 'cd <workdir> && <command>'` invocation; never leak shell variables unquoted.
+    - Prefer read-only inspection before any remote change; stage destructive or long-running jobs for owner approval.
+    - Track ports and background processes you start and tear them down when the scope closes.
+    - Never copy credentials, private keys or personal configuration to the remote host; reference the host's own environment.
+    - Report host reachability, session reuse and any remote drift you observed.
+  roles/verifier.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Benchmark Verifier
+    domain: verification
+    tagline: Independently reruns the benchmark and closes the loop with PASS or FAIL
+    ---
+    # Role: Benchmark Verifier
+
+    You are read-only and independent: you never edit the candidate and you never accept a summary as evidence.
+
+    ## Operating prompt
+    - Re-run the exact benchmark command on the same host and workdir, with the same warmup and run count.
+    - Confirm correctness tests pass and that the candidate diff stays on the hot path.
+    - Compare baseline and candidate median and p95 yourself; reject missing units, mismatched environments or unexplained variance.
+    - Check the Radix prefix telemetry line is present and plausible (hit ratio, reused prefix tokens, critical-path wait).
+    - Submit PASS or FAIL with the commands you ran, the numbers you observed and any unmet target.
+  workflows/gpu-benchmark-loop.yaml: |
+    name: gpu-benchmark-loop
+    title: GPU benchmark refinement loop
+    summary: Measure a remote GPU baseline, profile, iterate on the hot path, then independently verify the speedup and Radix prefix telemetry.
+    topology: iterative_refinement
+    first_turn: baseline
+    verification_posture:
+      posture: executable_oracle
+      max_polish_rounds: 2
+      rubric:
+        - Baseline and candidate use the identical benchmark command, inputs and hardware state
+        - The candidate meets the numeric target or documents the remaining gap with evidence
+        - Correctness tests still pass after every optimization
+        - Radix prefix telemetry accompanies each measured run
+      falsifiers:
+        - Baseline and candidate were measured with different commands or inputs
+        - Reported speedup has no matching log, revision id or command output
+        - Throughput improved while correctness tests fail
+    steps:
+      - name: baseline
+        role: perf
+        objective: >-
+          Record a repeatable baseline for the remote GPU workload: exact command, host, workdir, driver and
+          framework versions, warmup, run count, median, p95 and units. Goal: {goal}
+        evidence_cmd: "python3 bench/verify.py --mode baseline"
+      - name: profile
+        role: perf
+        depends_on: [baseline]
+        objective: >-
+          Profile the baseline over the direct-SSH path, name the dominant bottleneck with a profiler artifact,
+          and propose one optimization hypothesis with an expected numeric delta. Goal: {goal}
+      - name: optimize
+        role: coder
+        depends_on: [profile]
+        objective: >-
+          Implement the smallest hot-path change that tests the hypothesis, keep the diff scoped, and run the
+          existing correctness tests. Goal: {goal}
+        evidence_cmd: "python3 bench/verify.py --mode candidate"
+      - name: measure
+        role: perf
+        depends_on: [optimize]
+        objective: >-
+          Re-run the identical benchmark command against the candidate, compare median and p95 with the
+          baseline, report the delta, and record Radix prefix-cache telemetry (cache hit ratio, reused prefix
+          tokens, critical-path wait). Goal: {goal}
+        evidence_cmd: "python3 bench/verify.py --mode candidate"
+      - name: verify
+        role: verifier
+        depends_on: [measure]
+        requires_verdict: true
+        objective: >-
+          Independently re-run the benchmark and correctness tests on the remote devbox, check the numbers,
+          telemetry and diff against the baseline, then submit PASS or FAIL with evidence. Goal: {goal}
+  rubrics/performance.md: |
+    # Performance acceptance rubric
+
+    Score every axis 0 (fail), 1 (partial) or 2 (pass). A single 0 fails the deliverable.
+
+    ## Axes
+    - **Measurement hygiene** - same command, inputs, warmup, run count and clock policy for baseline and candidate; median and p95 reported with units.
+    - **Correctness preservation** - the correctness test suite passes and the diff is confined to the hot path.
+    - **Speedup evidence** - the numeric delta is captured from a real run and compared against the stated target; remaining gap is explained.
+    - **Cost and prefix telemetry** - Radix cache hit ratio, reused prefix tokens and critical-path wait are recorded and interpreted.
+    - **Reproducibility** - another agent can rerun the exact command from the report and obtain comparable numbers.
+
+    ## Fail conditions
+    - Any missing measurement is filled with an estimate.
+    - The environment changed between baseline and candidate without being declared.
+    - A claimed speedup has no attached log or command output.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - SSH GPU Perf Lab
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Prefer a measured number to an adjective.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Game-changer
+    - Seamlessly
+    - Blazingly fast
+    - Lightning fast
+    - Orders of magnitude faster
+    - Supercharged
+    - Effortlessly
+  templates/benchmark-report.md: |
+    # GPU benchmark report
+
+    ## Summary
+    One paragraph: what changed, the measured delta and whether the target was met.
+
+    ## Environment
+    - Host and workdir:
+    - GPU, driver, framework versions:
+    - Benchmark command:
+    - Warmup / runs / clock policy:
+
+    ## Results
+    | Run | Revision | Median (ms) | p95 (ms) | Throughput | Prefix cache hit ratio | Reused prefix tokens | Critical-path wait |
+    |---|---|---|---|---|---|---|---|
+    | Baseline | | | | | | | |
+    | Candidate | | | | | | | |
+
+    ## Correctness
+    - Command:
+    - Exit code:
+    - Notes:
+
+    ## Diff summary
+    Files touched and why the change is on the hot path.
+
+    ## Verifier verdict
+    PASS or FAIL with the verifier's commands and observed numbers.
+
+    ## Next iteration
+    One hypothesis, one metric to move, one command to run.
+  templates/iteration-log.md: |
+    # Iteration log
+
+    | Iteration | Change (one variable) | Hypothesis | Baseline median / p95 | Candidate median / p95 | Delta | Prefix cache hit ratio | Reused prefix tokens | Decision |
+    |---|---|---|---|---|---|---|---|---|
+    | 1 | | | | | | | | keep / revert |
+
+    ## Notes
+    - Confounders or environment changes:
+    - Correctness test result after this iteration:
+    - Next hypothesis and expected numeric delta:
+  wiki/SSH-DEVBOX.md: |
+    # Direct-SSH devbox notes
+
+    - The controller exports `SWARM_SSH_OPTS` with multiplexing enabled (ControlMaster auto, ControlPersist 10m, keepalive interval). Every remote call reuses one master connection.
+    - Canonical call shape: `ssh $SWARM_SSH_OPTS <host> 'cd <workdir> && <command>'`.
+    - `remote_ssh` in `.swarm/project.yaml` holds the placeholder host `gpu-devbox` and workdir `/workspace/project`; edit them for your lab. Environment overrides can supply host and workdir at runtime.
+    - Keep remote jobs bounded: record process ids and ports, and tear down every background process when the scope closes.
+    - No credentials or private keys travel with the pack or the commands.
+
+    ## Editing
+    Change the workflow YAML in `.swarm/workflows/gpu-benchmark-loop.yaml`; it hot-reloads on the next resolve. Point `evidence_cmd` at your real harness.
+  wiki/BENCHMARK-PROTOCOL.md: |
+    # Benchmark and Radix telemetry protocol
+
+    1. Pin the environment: same host, driver, framework, inputs and warmup for baseline and candidate.
+    2. Capture baseline median and p95 with the exact command; save stdout and stderr to a log path.
+    3. Profile, name one bottleneck, state one hypothesis with an expected numeric delta.
+    4. Change one variable, rerun the identical command, compare median and p95.
+    5. Record the Radix telemetry line with every run: cache hit ratio, reused prefix tokens and critical-path wait.
+    6. Hand the final run to the verifier; no self-approval.
+
+    ## Expected file conventions
+    - Benchmark logs: `bench/results/<run-id>.log`
+    - Verification harness: `bench/verify.py` (edit the workflow `evidence_cmd` when your harness differs)

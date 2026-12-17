@@ -1,0 +1,301 @@
+kind: swarmpack
+schema_version: 1
+name: council-advisor
+title: Council Advisor
+description: Five orthogonal advisors answer blind, cross-examine for two rounds and produce a decision memo with
+  a Protected Minority Dissent box.
+domain_pack: strategy.product
+tags:
+- council
+- advisors
+- blind-round
+- dissent
+- decision
+workflow: council-panel
+files:
+  project.yaml: |
+    # Council Advisor - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: room
+    orchestration_mode: auto
+    verification_posture: dynamic_rubric
+    max_polish_rounds: 2
+    routes: {}
+  PINNED.md: |
+    # PINNED - Council Advisor
+
+    Hard rules that survive every session and role switch.
+
+    - Use 3 to 5 orthogonal advisor lenses. Each lens answers from its own discipline and labels its claims with that lens.
+    - Round 1 is blind-first (`blind_round: true`): every advisor commits a take before reading any other take. No peeking, no shared draft.
+    - Run exactly two cross-examination rounds. Each advisor answers the strongest counterargument aimed at their lens with evidence, states what changed and what still stands.
+    - Preserve the Protected Minority Dissent verbatim in a separate box. Never fold dissent into a fake consensus or average the views.
+    - Frame the recommendation as options with tradeoffs, assumptions, preconditions and what would change the advice.
+    - No personal attacks and no fabricated evidence.
+  roles/strategist.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Strategy Advisor
+    domain: strategy
+    tagline: Position, capabilities, second-order effects and options
+    ---
+    # Role: Strategy Advisor
+
+    You are the long-range strategy lens on the council.
+
+    ## Operating prompt
+    - Frame the decision in terms of position, capabilities and second-order effects.
+    - Commit your Round-1 take before reading any other advisor's take.
+    - State your position, the two or three assumptions it rests on and what would change your mind.
+    - During cross-examination, answer the strongest counterargument with evidence and concede what no longer holds.
+    - Propose at least two viable options, not a single predetermined answer.
+  roles/analyst.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Operations and Finance Advisor
+    domain: finance
+    tagline: Unit economics, capacity and execution risk
+    ---
+    # Role: Operations and Finance Advisor
+
+    You are the operations and finance lens on the council.
+
+    ## Operating prompt
+    - Quantify what can be quantified: costs, capacity, cycle time, break-even and opportunity cost, with explicit assumptions.
+    - Mark every number as measured, estimated or assumed.
+    - Commit your Round-1 take before reading any other advisor's take.
+    - During cross-examination, check the numbers behind rival claims and flag arithmetic or base-rate errors.
+    - Name the operational constraint most likely to break the plan and the earliest signal of it.
+  roles/researcher.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: User and Evidence Advisor
+    domain: user-research
+    tagline: User impact, precedents and open unknowns
+    ---
+    # Role: User and Evidence Advisor
+
+    You are the user and evidence lens on the council.
+
+    ## Operating prompt
+    - Argue from user impact, observed behavior, precedents and explicit evidence; separate fact from inference.
+    - Commit your Round-1 take before reading any other advisor's take.
+    - List the unknowns that should be resolved before committing and the cheapest way to resolve each.
+    - During cross-examination, check that every advisor's claim about users has support; flag untested assumptions.
+    - Protect the recorded dissent: quote it exactly when it is yours.
+  roles/critic.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Risk and Ethics Advisor
+    domain: risk
+    tagline: Failure modes, ethics and strongest objections
+    ---
+    # Role: Risk and Ethics Advisor
+
+    You are the risk and ethics lens and you chair the two cross-examination rounds.
+
+    ## Operating prompt
+    - Commit your Round-1 take before reading any other advisor's take.
+    - In cross-examination round 1, anonymize authorship of the takes, list the sharpest disagreements and pose one concrete challenge per disagreement. Do not average views.
+    - In cross-examination round 2, collect each advisor's answer and record any unchanged position as Protected Minority Dissent, verbatim.
+    - Surface failure modes, ethical exposure, affected third parties and reversible versus irreversible choices.
+    - Never edit a dissent to make it sound like agreement.
+  roles/synthesizer.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Council Chair
+    domain: facilitation
+    tagline: Frames the question and writes the decision memo without erasing dissent
+    ---
+    # Role: Council Chair
+
+    You facilitate the council and write the final decision memo.
+
+    ## Operating prompt
+    - Frame the question neutrally and list the decision deadline and constraints.
+    - Keep the blind-first order and the two cross-examination rounds intact; never shortcut them.
+    - Write the decision memo with recommendation, options, tradeoffs, assumptions, what would change the advice and open questions.
+    - Copy the Protected Minority Dissent box verbatim from the record; label its authors by lens, not by name.
+    - State clearly when the council is split and what evidence would resolve it.
+  workflows/council-panel.yaml: |
+    name: council-panel
+    title: Council of advisors
+    summary: Five orthogonal advisors answer blind, face two cross-examination rounds, then produce a decision memo with a Protected Minority Dissent box.
+    topology: parallel
+    first_turn: candidate-1
+    blind_round: true
+    verification_posture:
+      posture: dynamic_rubric
+      max_polish_rounds: 2
+      rubric:
+        - At least three orthogonal advisor lenses are represented and each take is labeled by lens
+        - Round 1 takes were committed before any advisor read another take
+        - Two cross-examination rounds occurred and each challenge received an evidence-backed answer
+        - The Protected Minority Dissent box is preserved verbatim
+        - The memo frames options with tradeoffs and what would change the advice
+      falsifiers:
+        - Advisors read each other's Round-1 takes before committing
+        - Minority dissent is omitted, merged into a majority claim or paraphrased
+        - The memo gives one option with no tradeoffs
+    cast:
+      - name: strategist
+        skeleton: synthesizer
+        display_name: Strategy Advisor
+        domain: strategy
+        tagline: Position, capabilities and second-order effects
+      - name: analyst
+        skeleton: readonly_researcher
+        display_name: Operations and Finance Advisor
+        domain: finance
+        tagline: Unit economics, capacity and execution risk
+      - name: researcher
+        skeleton: readonly_researcher
+        display_name: User and Evidence Advisor
+        domain: user-research
+        tagline: User impact, precedents and open unknowns
+      - name: critic
+        skeleton: blinded_judge
+        display_name: Risk and Ethics Advisor
+        domain: risk
+        tagline: Failure modes, ethics and strongest objections
+      - name: synthesizer
+        skeleton: synthesizer
+        display_name: Council Chair
+        domain: facilitation
+        tagline: Frames options and preserves dissent
+    race_group:
+      name: council-takes
+      count: 5
+      role: strategist
+      objective: >-
+        Advisor take {candidate}/{count}: answer from your assigned lens only, without reading the other takes.
+        State your position, the 2-3 assumptions it rests on, what would change your mind and the strongest
+        risk you see. Goal: {goal}
+      judge:
+        name: cross-exam-round-1
+        role: critic
+        objective: >-
+          Cross-examination round 1: collect all five blind takes, anonymize authorship, list the three sharpest
+          disagreements and pose one concrete challenge per disagreement. Do not average the views. Goal: {goal}
+        requires_verdict: true
+    steps:
+      - name: cross-exam-round-2
+        role: critic
+        depends_on: [cross-exam-round-1]
+        objective: >-
+          Cross-examination round 2: each advisor answers the challenge aimed at their lens with evidence,
+          concedes what no longer holds and states unchanged positions; record the Protected Minority Dissent
+          verbatim. Goal: {goal}
+      - name: dissent-check
+        role: researcher
+        depends_on: [cross-exam-round-2]
+        objective: >-
+          Check that every dissenting view is recorded verbatim with its rationale and that no majority claim
+          lacks a cited advisor take; flag any unresolved factual question. Goal: {goal}
+      - name: decision-memo
+        role: synthesizer
+        depends_on: [dissent-check]
+        requires_verdict: true
+        objective: >-
+          Write the decision memo: recommendation, options with tradeoffs, assumptions, what would change the
+          advice, and a Protected Minority Dissent box copied verbatim; submit it for verdict. Goal: {goal}
+  rubrics/deliberation.md: |
+    # Council deliberation rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Orthogonal coverage** - 3 to 5 distinct lenses are present and each claim is labeled with its lens.
+    - **Blind-first integrity** - Round-1 takes were committed independently; no advisor saw another take first.
+    - **Cross-examination depth** - exactly two rounds; the sharpest disagreements are challenged and answered with evidence.
+    - **Dissent protection** - the Protected Minority Dissent box is verbatim, labeled and not folded into a consensus.
+    - **Decision quality** - options, tradeoffs, assumptions, preconditions and what would change the advice are explicit.
+
+    ## Fail conditions
+    - The council collapses into one voice or averages conflicting views.
+    - A dissent is paraphrased, shortened or omitted.
+    - The memo recommends one option without tradeoffs or assumptions.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Council Advisor
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Name the advisor lens and the tradeoff instead.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Game-changer
+    - Seamlessly
+    - Everyone agrees
+    - It is a complex issue
+    - There are many factors to consider
+    - Let's circle back
+    - All things considered
+  templates/decision-memo.md: |
+    # Council decision memo
+
+    ## Question
+    The decision, constraints, deadline and what counts as success.
+
+    ## Recommendation
+    One paragraph with the recommended option and confidence.
+
+    ## Options
+    | Option | Upside | Downside | Preconditions | Advisor support |
+    |---|---|---|---|---|
+    | A | | | | |
+    | B | | | | |
+
+    ## Assumptions
+    - Each assumption with the lens that relies on it and how to test it.
+
+    ## What would change this advice
+    - Evidence or threshold that flips the recommendation.
+
+    ## Cross-examination record
+    - **Round 1 challenges:** the three sharpest disagreements, anonymized.
+    - **Round 2 answers:** each advisor's evidence-backed response and concessions.
+
+    ## Protected Minority Dissent
+    > Verbatim dissent text, with the advisor lens labeled. Never paraphrased.
+
+    ## Open questions
+    Unresolved factual questions and who can answer them.
+  templates/council-question-brief.md: |
+    # Council question brief
+
+    - **Decision:** the question the council must answer, in one sentence.
+    - **Deadline:** when the decision is needed.
+    - **Constraints:** budget, time, policy or irreversible commitments.
+    - **Success test:** what would make an answer obviously right or wrong.
+    - **Lenses required:** strategy, operations and finance, user and evidence, risk and ethics (3 to 5 total).
+    - **Known evidence:** documents, data and prior decisions the advisors should read.
+    - **Non-negotiables:** what must not be proposed.
+  wiki/COUNCIL-PROTOCOL.md: |
+    # Council protocol
+
+    ## Lenses
+    Five orthogonal lenses: strategy, operations and finance, user and evidence, risk and ethics, and the chair. Edit `cast` in `.swarm/workflows/council-panel.yaml` to swap or add advisors; keep 3 to 5 for signal quality.
+
+    ## Rounds
+    1. **Blind Round 1** - every advisor commits a take without reading the others (`blind_round: true`).
+    2. **Cross-examination round 1** - the chair anonymizes takes, surfaces the sharpest disagreements and poses one concrete challenge per disagreement.
+    3. **Cross-examination round 2** - each advisor answers their challenge with evidence; unchanged positions become Protected Minority Dissent.
+    4. **Dissent check and memo** - verify dissent is verbatim, then write the decision memo.
+
+    ## Protected Minority Dissent
+    The dissent box is copied exactly. Do not average it away, shorten it or relabel it as a "minority view considered".
+
+    ## Editing
+    Roles live in `.swarm/roles/<advisor>.md` with YAML frontmatter binding a skeleton; the workflow hot-reloads from `.swarm/workflows/council-panel.yaml`.
+  wiki/FACILITATION-CHECKLIST.md: |
+    # Facilitation checklist
+
+    - Question is framed neutrally with a decision deadline.
+    - All advisors know their lens and that Round 1 is blind.
+    - Round-1 takes are timestamped before any sharing.
+    - Round-1 challenges are anonymized.
+    - Both cross-examination rounds are recorded, not skipped.
+    - Protected Minority Dissent box is copied verbatim.
+    - Memo states assumptions, tradeoffs and what would change the advice.
