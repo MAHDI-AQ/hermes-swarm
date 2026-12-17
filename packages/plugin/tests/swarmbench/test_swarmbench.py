@@ -1,4 +1,4 @@
-"""SwarmBench: fifteen end-to-end scenarios and the four programme metrics.
+"""SwarmBench: forty-six end-to-end scenarios and the four programme metrics.
 
 Run::
 
@@ -7,8 +7,8 @@ Run::
 Every scenario opens a real scope, drives real guard/handler code with a deterministic
 loopback SSE model, asserts the plan's four metrics, and writes one finding-shaped JSON
 record per scenario (``SWARMBENCH_RECORD_DIR`` overrides where). Rows 11-15 are the v27
-Wave 5 expansion; the tagged-run receipt they roll up into is written by
-``runner.write_receipt`` (``docs/v27/receipts/``).
+Wave 5 expansion and rows 16-46 are the v28 expansion; the tagged-run receipt they roll up
+into is written by ``runner.write_receipt`` (``docs/v27/receipts/`` and ``docs/v28/receipts/``).
 """
 
 from __future__ import annotations
@@ -141,7 +141,7 @@ def test_records_carry_no_host_paths_or_usernames(record_dir):
 
 
 def test_wave5_rows_record_no_production_gaps(record_dir):
-    """Rows 11-15 are v27 proof: a gap in one of them is a defect report, not a pass."""
+    """Plan rows 11-46 prove v27 Wave 5 and the v28 waves: a gap is a defect report, not a pass."""
     found: dict[int, list[str]] = {}
     for path in sorted(Path(record_dir).glob("swarmbench-[0-9][0-9].json")):
         rec = json.loads(path.read_text(encoding="utf-8"))
@@ -156,58 +156,63 @@ def test_archived_receipt_matches_the_committed_records():
     """An archived receipt is proof, not a stale file: it must agree with the records beside it.
 
     A release line keeps two receipts — the pre-tag proof and the tagged one measured at the tag
-    commit — while the fifteen sidecars beside them can only describe one tree (the live one). So the
+    commit — while the sidecars beside them can only describe one tree (the live one). So the
     cross-file comparison runs against the receipt that measured that tree, and every other receipt
     must still describe itself honestly: its rows, its embedded records and its own commit.
     """
-    receipts_dir = record_mod.REPO_ROOT / "docs" / "v27" / "receipts"
-    receipts = sorted(receipts_dir.glob("swarmbench-v*.json"))
-    if not receipts:
-        pytest.skip("no archived receipt in this checkout")
     try:  # schema validation is a bonus; the consistency checks below always run.
         import jsonschema
     except ImportError:
         jsonschema = None
-    numbers = list(range(1, record_mod.MAX_SCENARIO + 1))
-    sidecars = {number: receipts_dir / f"swarmbench-{number:02d}.json" for number in numbers}
-    assert all(path.is_file() for path in sidecars.values()), sorted(
-        name for name, path in sidecars.items() if not path.is_file()
-    )
-    sidecar_commits = {json.loads(sidecars[number].read_text(encoding="utf-8"))["commit"] for number in numbers}
-    assert len(sidecar_commits) == 1, f"sidecars mix commits: {sorted(sidecar_commits)}"
-    live = 0
-    for path in receipts:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if jsonschema is not None:
-            jsonschema.validate(instance=payload, schema=_receipt_schema())
-        assert payload["suite"]["scenarios_total"] == record_mod.MAX_SCENARIO, path.name
-        assert payload["suite"]["plan_rows_covered"] == numbers, path.name
-        # The summary must agree with the rows it summarises — a hand-edited verdict fails here.
-        row_failures = sum(1 for row in payload["rows"] if row["status"] != "PASS")
-        assert payload["suite"]["failed"] == row_failures, path.name
-        assert payload["suite"]["passed"] == len(payload["rows"]) - row_failures, path.name
-        assert payload["suite"]["all_passed"] is (row_failures == 0), path.name
-        assert payload["suite"]["production_gaps_open"] == sum(
-            len(row["production_gaps"]) for row in payload["rows"]
-        ), path.name
-        assert [row["scenario"] for row in payload["rows"]] == numbers, path.name
-        assert all(row["checks_total"] > 0 for row in payload["rows"]), path.name
+    checked = 0
+    for release, expected in (("v27", 15), ("v28", record_mod.MAX_SCENARIO)):
+        receipts_dir = record_mod.REPO_ROOT / "docs" / release / "receipts"
+        receipts = sorted(receipts_dir.glob("swarmbench-v*.json"))
+        if not receipts:
+            continue
+        checked += 1
+        numbers = list(range(1, expected + 1))
+        sidecars = {number: receipts_dir / f"swarmbench-{number:02d}.json" for number in numbers}
+        assert all(path.is_file() for path in sidecars.values()), sorted(
+            name for name, path in sidecars.items() if not path.is_file()
+        )
+        sidecar_commits = {json.loads(sidecars[number].read_text(encoding="utf-8"))["commit"] for number in numbers}
+        assert len(sidecar_commits) == 1, f"sidecars mix commits: {sorted(sidecar_commits)}"
+        live = 0
+        for path in receipts:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if jsonschema is not None:
+                jsonschema.validate(instance=payload, schema=_receipt_schema())
+            assert payload["suite"]["scenarios_total"] == expected, path.name
+            assert payload["suite"]["plan_rows_covered"] == numbers, path.name
+            # The summary must agree with the rows it summarises — a hand-edited verdict fails here.
+            row_failures = sum(1 for row in payload["rows"] if row["status"] != "PASS")
+            assert payload["suite"]["failed"] == row_failures, path.name
+            assert payload["suite"]["passed"] == len(payload["rows"]) - row_failures, path.name
+            assert payload["suite"]["all_passed"] is (row_failures == 0), path.name
+            assert payload["suite"]["production_gaps_open"] == sum(
+                len(row["production_gaps"]) for row in payload["rows"]
+            ), path.name
+            assert [row["scenario"] for row in payload["rows"]] == numbers, path.name
+            assert all(row["checks_total"] > 0 for row in payload["rows"]), path.name
 
-        # A receipt always names the tree it measured, and a tag that is not a real git tag
-        # leaves ``tag_commit`` empty instead of borrowing a commit the run never measured.
-        assert len(payload["commit"]) >= 7 and payload["git_describe"], path.name
-        assert payload["tag_commit"] == "" or len(payload["tag_commit"]) >= 7, path.name
-        embedded = {int(rec["swarmbench"]["scenario"]): rec for rec in payload["records"]}
-        assert sorted(embedded) == numbers, path.name
-        # The receipt's own evidence must carry the commit the receipt claims to have measured.
-        assert {rec["commit"] for rec in embedded.values()} == {payload["commit"]}, path.name
-        if payload["commit"] not in sidecar_commits:
-            continue  # a historical measurement keeps its embedded copy; nothing else can back it
-        live += 1
-        for number, rec in embedded.items():
-            assert json.loads(sidecars[number].read_text(encoding="utf-8")) == rec, sidecars[number].name
-            assert rec["findings"][0]["question_id"] == f"BENCH-{number:02d}", sidecars[number].name
-    assert live == 1, f"{live} archived receipts claim the recorded tree: {[path.name for path in receipts]}"
+            # A receipt always names the tree it measured, and a tag that is not a real git tag
+            # leaves ``tag_commit`` empty instead of borrowing a commit the run never measured.
+            assert len(payload["commit"]) >= 7 and payload["git_describe"], path.name
+            assert payload["tag_commit"] == "" or len(payload["tag_commit"]) >= 7, path.name
+            embedded = {int(rec["swarmbench"]["scenario"]): rec for rec in payload["records"]}
+            assert sorted(embedded) == numbers, path.name
+            # The receipt's own evidence must carry the commit the receipt claims to have measured.
+            assert {rec["commit"] for rec in embedded.values()} == {payload["commit"]}, path.name
+            if payload["commit"] not in sidecar_commits:
+                continue  # a historical measurement keeps its embedded copy; nothing else can back it
+            live += 1
+            for number, rec in embedded.items():
+                assert json.loads(sidecars[number].read_text(encoding="utf-8")) == rec, sidecars[number].name
+                assert rec["findings"][0]["question_id"] == f"BENCH-{number:02d}", sidecars[number].name
+        assert live == 1, f"{live} archived receipts claim the recorded tree: {[path.name for path in receipts]}"
+    if not checked:
+        pytest.skip("no archived receipt in this checkout")
 
 
 def test_partial_run_archives_no_receipt(tmp_path, capsys, monkeypatch):
@@ -298,7 +303,7 @@ def test_mock_model_is_loopback_only_and_really_sse():
 
 
 def test_plan_rows_are_covered_one_to_one():
-    """Fifteen plan rows, fifteen scenarios, numbered 1..15 with no duplicates and a row label each."""
+    """Forty-six plan rows, forty-six scenarios, numbered 1..46 with no duplicates and a row label each."""
     numbers = [scenario.number for scenario in SCENARIOS]
     assert numbers == list(range(1, len(SCENARIOS) + 1))
     assert len(SCENARIOS) == record_mod.MAX_SCENARIO

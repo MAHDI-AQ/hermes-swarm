@@ -161,7 +161,15 @@ def run(room, case: Case) -> None:
     case.extras["cli"] = {"outputs": {k: len(v) for k, v in outputs.items()}, "dispatched": [n for n, _a in dispatched]}
     case.check("no_desktop_dead_ends", not any(h in joined for h in DESKTOP_HINTS), joined[:400])
     case.check("no_http_route_was_used", all(name.startswith("hive_") for name, _a in dispatched), as_json([n for n, _a in dispatched]))
-    desktop_modules = [name for name in sys.modules if "desktop" in name.lower() and "swarm" not in name.lower()]
+    desktop_modules = [
+        name
+        for name in sys.modules
+        if "desktop" in name.lower()
+        and "swarm" not in name.lower()
+        # Host Hermes builtin tool modules (``tools.desktop_ui`` etc.) are loaded by the host
+        # tool registry, not by the plugin's CLI steering path; ignore that namespace.
+        and not name.startswith("tools.")
+    ]
     case.check("no_desktop_module_loaded", not desktop_modules, as_json(desktop_modules)[:200])
     case.check("every_action_answered_typed", all(v and "Traceback" not in v for v in outputs.values()), as_json({k: len(v) for k, v in outputs.items()}))
 

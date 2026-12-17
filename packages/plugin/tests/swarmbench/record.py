@@ -3,7 +3,7 @@
 The bench does not invent a second reporting format: a scenario result is one *finding*
 in the audit vocabulary the release gate already parses — ``audit_id`` / ``auditor`` /
 ``commit`` / ``domain`` / ``findings[]`` — where ``question_id`` is the scenario number
-(``BENCH-01`` … ``BENCH-15``), ``verdict`` is ``PASS``/``FAIL`` and ``severity`` marks
+(``BENCH-01`` … ``BENCH-46``), ``verdict`` is ``PASS``/``FAIL`` and ``severity`` marks
 the gate weight.
 
 Two schema deltas are deliberate and asserted by the suite (``test_swarmbench.py``):
@@ -34,7 +34,7 @@ AUDITOR = "swarmbench"
 #: The release line these records belong to. ``SWARMBENCH_AUDIT_PREFIX`` lets a later release
 #: archive receipts without editing code, exactly like ``SWARMBENCH_COMMIT``.
 AUDIT_PREFIX = "v27"
-MAX_SCENARIO = 15
+MAX_SCENARIO = 46
 
 
 

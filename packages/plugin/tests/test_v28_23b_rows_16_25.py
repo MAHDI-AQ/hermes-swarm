@@ -153,9 +153,8 @@ def test_pod_records_validate_against_the_audit_schema(tmp_path):
     rec = json.loads(Path(path).read_text(encoding="utf-8"))
     record_mod.validate_record(rec, jsonschema=jsonschema)
     record_mod.validate_against_upstream(rec, jsonschema=jsonschema)
-    # ``record.MAX_SCENARIO`` still caps at the 15 pre-v28 rows until the integration wave
-    # registers rows 16-46; this pod does not edit record.py, so the sidecar schema is checked
-    # with its scenario bound widened while every other constraint stays exactly as shipped.
+    # ``record.MAX_SCENARIO`` now covers all 46 rows; the sidecar schema is checked with
+    # its scenario bound widened defensively while every other constraint stays as shipped.
     metrics_schema = json.loads(json.dumps(record_mod.record_metrics_schema()))
     metrics_schema["properties"]["scenario"]["maximum"] = max(int(record_mod.MAX_SCENARIO), 46)
     jsonschema.validate(instance=rec["swarmbench"], schema=metrics_schema)
