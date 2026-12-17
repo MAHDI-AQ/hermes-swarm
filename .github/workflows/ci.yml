@@ -93,6 +93,11 @@ jobs:
       - name: Build the desktop bundle
         run: node packages/desktop/build.mjs
 
+      # Wave 28.22: the committed bundle must equal a fresh build. Without this gate a stale
+      # packages/desktop/plugin.js passes because the build step overwrites it before any test runs.
+      - name: Fresh desktop bundle parity
+        run: git diff --exit-code -- packages/desktop/plugin.js
+
       - name: Desktop SSR surface checks
         run: |
           mkdir -p "$RUNNER_TEMP/desktop-deps"
@@ -110,6 +115,18 @@ jobs:
           python scripts/install.py --hermes-home "$HOME_DIR" --dry-run
           python scripts/install.py --hermes-home "$HOME_DIR"
           python scripts/install.py --hermes-home "$HOME_DIR" --verify
+
+      # Wave 28.22 clean-profile lifecycle matrix (Windows, macOS, Linux): cold install ->
+      # verify -> enable -> config -> idle-tasks -> update -> remove, asserting
+      # plugin_data_dir("hermes-swarm") persists. The test matrix does not bootstrap the host
+      # CLI, so install.py's lifecycle driver runs the repo half of every host step and skips
+      # the `hermes plugins` verbs; the host-doctor job runs the same driver with
+      # --require-hermes-cli against the real bootstrapped CLI.
+      - name: Clean-profile lifecycle (cold install → remove, plugin-data persists)
+        env:
+          LIFE_HOME: ${{ runner.temp }}/ci-lifecycle-home
+        run: |
+          python scripts/install.py --hermes-home "$LIFE_HOME" --lifecycle
 
       - name: Plugin test suite (bus, tools, hooks, board, installer)
         env:
@@ -376,6 +393,34 @@ jobs:
           hermes pm repair
           hermes --version
 
+      # Wave 28.22 admission gates (Catalog CI parity): the catalog entry pins
+      # `subdir: packages/plugin`, so doctor and validate run directly on that directory as
+      # blocking steps; --install-deps is the exact gate catalog CI runs (zero declared deps).
+      - name: hermes plugins doctor (checkout packages/plugin, blocking)
+        env:
+          HERMES_HOME: ${{ runner.temp }}/host-home
+        run: |
+          set -o pipefail
+          hermes plugins doctor packages/plugin --ci | tee "$RUNNER_TEMP/doctor-checkout.txt"
+
+      - name: hermes plugins validate (checkout packages/plugin --install-deps, blocking)
+        env:
+          HERMES_HOME: ${{ runner.temp }}/host-home
+        run: |
+          set -o pipefail
+          hermes plugins validate packages/plugin --install-deps | tee "$RUNNER_TEMP/validate-checkout.txt"
+          grep -q "Validation passed" "$RUNNER_TEMP/validate-checkout.txt"
+
+      # Clean-profile lifecycle with the real host CLI (Wave 28.22): cold install -> verify ->
+      # hermes plugins enable -> config -> idle-tasks -> update -> hermes plugins remove,
+      # asserting plugin_data_dir("hermes-swarm") survives removal.
+      - name: Clean-profile lifecycle against the host CLI
+        env:
+          HERMES_HOME: ${{ runner.temp }}/host-home
+          LIFE_HOME: ${{ runner.temp }}/lifecycle-home
+        run: |
+          python scripts/install.py --hermes-home "$LIFE_HOME" --lifecycle --require-hermes-cli
+
       - name: Install the plugin into a throwaway HERMES_HOME
         env:
           PLUGIN_HOME: ${{ runner.temp }}/plugin-home
@@ -465,7 +510,9 @@ jobs:
           path: |
             ${{ runner.temp }}/doctor-receipt.txt
             ${{ runner.temp }}/doctor.txt
+            ${{ runner.temp }}/doctor-checkout.txt
             ${{ runner.temp }}/doctor-negative.txt
+            ${{ runner.temp }}/validate-checkout.txt
           if-no-files-found: warn
           retention-days: 30
 
