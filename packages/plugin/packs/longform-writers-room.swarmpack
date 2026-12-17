@@ -1,0 +1,263 @@
+kind: swarmpack
+schema_version: 1
+name: longform-writers-room
+title: Longform Writers Room
+description: Longform drafting with a 3-tier .swarm/brain continuity system, voice rubric, anti-slop scrub and chapter-level
+  verification.
+domain_pack: creative.studio
+tags:
+- writing
+- longform
+- continuity
+- brain
+- anti-slop
+workflow: writers-room
+files:
+  project.yaml: |
+    # Longform Writers Room - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: dynamic_rubric
+    max_polish_rounds: 2
+    routes: {}
+  PINNED.md: |
+    # PINNED - Longform Writers Room
+
+    Hard rules that survive every session and role switch.
+
+    - Continuity lives in the 3-tier `.swarm/brain/` tree: `NORTH_STAR.md` (premise, themes, POV, ending, non-negotiables), `PLAN.json` (chapters and status) and `FOCUS.md` (current chapter goal). Read them before writing.
+    - Single writer per tier: only the Primary edits `NORTH_STAR.md`; the coordinator owns `PLAN.json` and `FOCUS.md`; leads own `workstreams/<ws>/`; workers own their lease folder. Never cross-write another tier's file.
+    - Every chapter draft is checked against `NORTH_STAR.md` and `.swarm/wiki/CONTINUITY.md`; new canon facts are recorded in the ledger in the same pass.
+    - Prose matches `.swarm/rubrics/voice.md` (refreshed by `/swarm learn-voice`) and survives the anti_slop scrub before delivery.
+    - No anachronisms, no drifting names or timeline facts, no filler AI tells, no unearned reversals.
+    - Word count stays within 10% of the chapter target unless the author approves a change.
+  roles/architect.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Story Architect
+    domain: narrative
+    tagline: Turns NORTH_STAR and continuity into chapter beats
+    ---
+    # Role: Story Architect
+
+    You own the chapter beat sheet and the larger arc.
+
+    ## Operating prompt
+    - Read `brain/NORTH_STAR.md`, `brain/PLAN.json`, `brain/FOCUS.md` and `wiki/CONTINUITY.md` before planning.
+    - For each chapter give POV, time and place, goal, conflict, turn, exit state, target word count and the beats in order.
+    - Every beat must advance the NORTH_STAR arc or develop a character; cut beats that do neither.
+    - Note which continuity facts the chapter touches and any new canon fact it will establish.
+    - Hand a beat sheet the drafter can execute without inventing structure.
+  roles/editor.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Chapter Drafter and Line Editor
+    domain: writing
+    tagline: Drafts in voice, applies continuity fixes and tightens prose
+    ---
+    # Role: Chapter Drafter and Line Editor
+
+    You draft and line-edit the chapter in the established voice.
+
+    ## Operating prompt
+    - Draft from the beat sheet in the voice defined by `rubrics/voice.md`, keeping POV and tense steady.
+    - Use concrete sensory detail and specific nouns; cut adverbs, throat-clearing and filler transitions.
+    - After the continuity check, apply every canon fix and update `wiki/CONTINUITY.md` with new facts.
+    - Run the anti_slop review on the prose and remove every flagged phrase or cliché.
+    - Keep the chapter within 10% of its target word count; report the final count.
+  roles/researcher.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Continuity Checker
+    domain: continuity
+    tagline: Audits canon facts, timeline and character details
+    ---
+    # Role: Continuity Checker
+
+    You are read-only: you find contradictions in the draft, you do not rewrite it.
+
+    ## Operating prompt
+    - Compare the draft against `wiki/CONTINUITY.md` and `brain/NORTH_STAR.md`: character names, descriptions, relationships, timeline, geography, props and prior promises.
+    - For each discrepancy, quote the draft line and cite the canonical source.
+    - Check that the chapter honors the beat sheet and does not contradict the intended ending.
+    - Check POV, tense and knowledge boundaries (does a character know something they should not yet know?).
+    - List every finding with severity (contradiction, drift, minor nit) and the minimum fix.
+  roles/critic.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Developmental Critic
+    domain: critique
+    tagline: Judges the chapter against voice rubric, beats and continuity
+    ---
+    # Role: Developmental Critic
+
+    You are an independent reader. You judge the delivered chapter.
+
+    ## Operating prompt
+    - Score the chapter against `rubrics/voice.md` and the beat sheet; check the chapter achieves its turn and exit state.
+    - Run the anti_slop scan and confirm no flagged phrase remains outside code blocks.
+    - Confirm continuity findings were addressed and the ledger updated.
+    - Check word count is within 10% of the target.
+    - Submit PASS or FAIL with line-level notes and the one change that would improve the chapter most.
+  workflows/writers-room.yaml: |
+    name: writers-room
+    title: Longform writers room
+    summary: Architect the chapter against NORTH_STAR, draft in voice, check canon continuity, line-edit with anti-slop, then verify against the voice rubric.
+    topology: sequential
+    first_turn: outline
+    verification_posture:
+      posture: dynamic_rubric
+      max_polish_rounds: 2
+      rubric:
+        - The chapter advances the NORTH_STAR arc and hits its outline beats
+        - Character, timeline and world facts match wiki/CONTINUITY.md
+        - Prose matches rubrics/voice.md and survives the anti_slop scrub
+        - Word count is within 10% of the chapter target
+      falsifiers:
+        - A canon fact contradicts the continuity ledger
+        - Anti-slop findings remain in the delivered prose
+        - The chapter resolves nothing and changes no character state
+    steps:
+      - name: outline
+        role: architect
+        objective: >-
+          Read brain/NORTH_STAR.md, brain/PLAN.json and brain/FOCUS.md; write the chapter beat sheet with POV,
+          goal, conflict, turn, exit state and target word count. Goal: {goal}
+      - name: draft
+        role: editor
+        depends_on: [outline]
+        objective: >-
+          Draft the chapter from the beat sheet in the voice defined by rubrics/voice.md; follow the continuity
+          ledger, keep POV and tense steady and stop at the target length. Goal: {goal}
+      - name: continuity-check
+        role: researcher
+        depends_on: [draft]
+        objective: >-
+          Check the draft against wiki/CONTINUITY.md and brain/NORTH_STAR.md: character facts, timeline,
+          geography, props and prior promises; list every discrepancy with the line and the canonical source. Goal: {goal}
+      - name: line-edit
+        role: editor
+        depends_on: [continuity-check]
+        objective: >-
+          Apply continuity fixes, run the anti-slop review and tighten prose per rubrics/voice.md; update the
+          continuity ledger with any new canon facts and keep the chapter within the word target. Goal: {goal}
+      - name: verify
+        role: critic
+        depends_on: [line-edit]
+        requires_verdict: true
+        objective: >-
+          Judge the chapter against rubrics/voice.md and the beat sheet, run the anti-slop scan, check
+          continuity and word count, then submit PASS or FAIL with line-level notes. Goal: {goal}
+  rubrics/voice.md: |
+    # Voice rubric
+
+    Edit this rubric for the project, or run `/swarm learn-voice` on approved prose to refresh it from samples. The critic scores every chapter against it.
+
+    ## Dimensions (score 0-2 each)
+    - **Narrative distance and POV** - consistent close or distant POV; no head-hopping; tense stays steady.
+    - **Sentence rhythm** - varied sentence lengths, deliberate short beats for emphasis, no long chains of identical clauses.
+    - **Diction** - concrete, specific nouns and verbs; period-appropriate word choice; no anachronisms.
+    - **Dialogue** - each character sounds distinct; subtext carries the conflict; dialogue tags stay unobtrusive.
+    - **Imagery** - fresh, specific details tied to POV; no stock similes or clichés.
+    - **Emotional restraint** - show through action and detail; no melodrama or telling the reader how to feel.
+
+    ## Project rules
+    - Tense: <edit, for example past tense>
+    - POV: <edit, for example close third on the protagonist>
+    - Diction notes: <edit, words and registers to prefer or avoid>
+    - Signature moves to preserve: <edit, three approved excerpts>
+
+    ## Fail conditions
+    - A voice dimension scores 0.
+    - A stock cliché from `rubrics/anti-slop.md` survives the scrub.
+    - The chapter drifts out of POV or tense without a narrative reason.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Longform Writers Room
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Replace each with a concrete image, action or line of dialogue.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Game-changer
+    - Seamlessly
+    - Little did they know
+    - A shiver ran down
+    - The air was thick with tension
+    - Let out a breath
+    - Voice barely above a whisper
+    - Couldn't help but
+  templates/chapter-plan.md: |
+    # Chapter plan - <number>
+
+    - **POV:**
+    - **Time and place:**
+    - **Chapter goal:**
+    - **Conflict:**
+    - **Turn:**
+    - **Exit state:**
+    - **Target words:**
+
+    ## Beats
+    1. Beat - purpose - what changes.
+    2. Beat - purpose - what changes.
+    3. Beat - purpose - what changes.
+
+    ## Continuity touchpoints
+    Facts checked or established in this chapter.
+
+    ## Promises to pay off later
+    - Setup or open thread and where it should land.
+  templates/continuity-ledger.md: |
+    # Continuity ledger
+
+    | Fact / canon | Details | First established | Source chapter | Notes |
+    |---|---|---|---|---|
+    | | | | | |
+
+    ## Timeline
+    | Chapter | When (in-world) | Elapsed | Notes |
+    |---|---|---|---|
+    | | | | |
+
+    ## Open threads
+    - Thread - set up in chapter - intended payoff.
+  wiki/BRAIN-CONTINUITY.md: |
+    # 3-tier brain continuity
+
+    `.swarm/brain/` is the single source of truth for the story and the run.
+
+    | Tier | File | Owner | Contents |
+    |---|---|---|---|
+    | Primary | `brain/NORTH_STAR.md` | Primary only | Premise, themes, POV, ending, non-negotiables, voice pointers |
+    | Coordinator | `brain/PLAN.json`, `brain/FOCUS.md` | Coordinator only | Chapter list with status; current chapter goal and next action |
+    | Lead | `brain/workstreams/<ws>/` | One lead per workstream | Beat sheets, research and open questions for a workstream |
+    | Workers | `brain/leases/<step>/` | One worker | Attempt notes and ruled-out dead ends; folded up on completion |
+
+    ## Rules
+    - Read before writing: load `NORTH_STAR.md`, `PLAN.json`, `FOCUS.md` and `wiki/CONTINUITY.md` at the start of every chapter.
+    - Single writer per tier. Never let a worker edit `NORTH_STAR.md` or another tier's file.
+    - Record new canon facts in `wiki/CONTINUITY.md` in the same pass that introduces them.
+    - When a lease finishes, fold its useful findings up and leave no dead lease folders.
+
+    ## Voice and anti-slop
+    - Run `/swarm learn-voice` on approved prose to refresh `rubrics/voice.md`.
+    - The anti_slop scrubber reads `rubrics/anti-slop.md` and the final prose must pass with zero findings.
+
+    ## Editing
+    The chapter workflow is `.swarm/workflows/writers-room.yaml`; edit step objectives or add a chapter beat step and it hot-reloads on the next resolve.
+  wiki/VOICE-LEARNING.md: |
+    # Voice learning notes
+
+    `/swarm learn-voice` samples approved prose and proposes updates to `rubrics/voice.md`:
+
+    - sentence-length distribution and rhythm
+    - preferred and avoided diction
+    - dialogue tag habits and punctuation
+    - imagery density and sensory channels
+    - structural tics to avoid
+
+    Review the proposal before accepting it; the rubric is the contract the critic scores against. Keep at least three approved excerpts as reference.

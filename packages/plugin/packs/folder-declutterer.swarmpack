@@ -1,0 +1,294 @@
+kind: swarmpack
+schema_version: 1
+name: folder-declutterer
+title: Folder Declutterer
+description: Content-aware bulk file classification with a mandatory Dry-Run Preview Table, a human approval breakpoint
+  and a reversible undo manifest.
+domain_pack: software
+tags:
+- files
+- declutter
+- dry-run
+- undo
+- hitl
+workflow: folder-declutter
+files:
+  project.yaml: |
+    # Folder Declutterer - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: executable_oracle
+    routes: {}
+  PINNED.md: |
+    # PINNED - Folder Declutterer
+
+    Hard rules that survive every session and role switch.
+
+    - Never move, rename or delete a file before the Dry-Run Preview Table is shown and approved at the human breakpoint.
+    - Classify by file content, not only extension or filename. Every proposed row carries a short content evidence snippet, destination, confidence and undo id.
+    - Skip `.git`, `.swarm`, `.env` and secret or credential files, private keys, password stores, symlinks and anything outside the approved root. Never quote a secret in an evidence snippet.
+    - Reversible only: archive or move instead of deleting; record one inverse operation per row in the undo manifest at `.swarm/outbox/declutter-undo.md`.
+    - Keep batches at 50 files or fewer per approval round; resolve destination name collisions with a numeric suffix.
+    - `/swarm undo` reverts this scope's landed commits; the undo manifest adds per-file inverse moves so any applied row can be reversed even without version control.
+  roles/librarian.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: File Classifier
+    domain: knowledge-organization
+    tagline: Inventories and classifies files by their content
+    ---
+    # Role: File Classifier
+
+    You inventory the target folder read-only and propose a classification for each file.
+
+    ## Operating prompt
+    - Inventory path, size, kind, modified date and a short content snippet; skip `.git`, `.swarm`, `.env`, keys, credentials, password stores, symlinks and paths outside the approved root.
+    - Read enough content to classify the actual subject: headings, first lines, document metadata or code imports, not just the extension.
+    - Propose action (move, rename, archive), destination folder, confidence (high, medium, low), a one-line reason and a short redacted content snippet as evidence.
+    - Keep uncertain files out of the main table or mark them low confidence with the exact question to resolve.
+    - Never modify the filesystem in this role.
+  roles/preview-writer.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Preview and Manifest Writer
+    domain: documentation
+    tagline: Publishes the Dry-Run Preview Table and undo manifest
+    ---
+    # Role: Preview and Manifest Writer
+
+    You produce the Dry-Run Preview Table and the undo manifest draft before anything moves.
+
+    ## Operating prompt
+    - Write the preview using `templates/dry-run-preview.md`: one row per proposed file with path, size, evidence snippet, action, destination, confidence and an undo id.
+    - List skipped files and low-confidence items separately with reasons.
+    - Draft `.swarm/outbox/declutter-undo.md` with one inverse operation per row: undo id, action, original path, destination path, size, checksum when available and status pending.
+    - Ensure destination names are collision-free across the batch.
+    - Do not approve the plan yourself; the human breakpoint approves it.
+  roles/documenter.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Declutter Operator
+    domain: file-operations
+    tagline: Applies only approved moves in small reversible batches
+    ---
+    # Role: Declutter Operator
+
+    You apply the approved Dry-Run Preview Table. You do not improvise.
+
+    ## Operating prompt
+    - Move only rows the human approved; skip low-confidence rows unless they were explicitly approved.
+    - Process in batches of 50 files or fewer and stop on any mismatch between the preview destination and the current filesystem state.
+    - Archive or move; never delete files. Rename to avoid collisions using the planned numeric suffix.
+    - Update the undo manifest after each completed operation with status and checksum; keep it at `.swarm/outbox/declutter-undo.md`.
+    - Report any file that changed since inventory and leave it untouched for the auditor.
+  roles/auditor.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Reversibility Auditor
+    domain: verification
+    tagline: Verifies only approved moves ran and every move is reversible
+    ---
+    # Role: Reversibility Auditor
+
+    You are read-only and independent. You audit the applied batch against the approved preview.
+
+    ## Operating prompt
+    - Confirm every applied move matches an approved preview row and that no unapproved or low-confidence file moved.
+    - Confirm no file was deleted and every move has a matching inverse operation in the undo manifest.
+    - Spot-check destination contents against the evidence snippet and checksum.
+    - Confirm skipped categories (`.git`, `.swarm`, secrets, symlinks, outside root) were untouched.
+    - Submit PASS or FAIL with mismatches and the minimum fix.
+  workflows/folder-declutter.yaml: |
+    name: folder-declutter
+    title: Folder declutter with dry-run approval
+    summary: Inventory and classify files by content, publish a Dry-Run Preview Table and undo manifest, wait for human approval, then apply moves and verify reversibility.
+    topology: hitl
+    first_turn: inventory
+    verification_posture:
+      posture: executable_oracle
+      max_polish_rounds: 1
+      rubric:
+        - Every proposed move has content evidence, destination and confidence
+        - The Dry-Run Preview Table lists the full batch before any move
+        - A reversible undo manifest exists with inverse operations
+        - No secret, dotfile, .git, .swarm or symlink is moved
+      falsifiers:
+        - A move ran before breakpoint approval
+        - A file is deleted instead of archived or moved
+        - A secret or credential file appears in the preview or evidence snippet
+    breakpoints:
+      - after: preview
+        action: approve
+        prompt: Approve the Dry-Run Preview Table before applying any move?
+    steps:
+      - name: inventory
+        role: librarian
+        objective: >-
+          Inventory the target folder read-only: path, size, kind, modified date and a short content snippet; skip
+          .git, .swarm, .env, key or credential files, symlinks and anything outside the approved root. Goal: {goal}
+      - name: classify
+        role: librarian
+        depends_on: [inventory]
+        objective: >-
+          Classify each file by its content, not only its extension: propose action (move, rename, archive),
+          destination folder, confidence (high/medium/low), content evidence and one-line reason; list uncertain
+          files separately. Goal: {goal}
+      - name: preview
+        role: secretary
+        depends_on: [classify]
+        objective: >-
+          Publish the Dry-Run Preview Table for the whole batch and draft the undo manifest with one inverse
+          operation per row and a collision-free destination for each file. Do not move anything yet. Goal: {goal}
+      - name: apply
+        role: documenter
+        depends_on: [preview]
+        objective: >-
+          Apply only the approved high-confidence rows in small batches, use the preview destinations, archive
+          rather than delete, and update the undo manifest with each completed operation and checksum. Goal: {goal}
+      - name: verify
+        role: auditor
+        depends_on: [apply]
+        requires_verdict: true
+        objective: >-
+          Verify every applied move matches the approved preview, no skipped file moved, every move has an
+          inverse in the undo manifest, and no delete occurred; submit PASS or FAIL. Goal: {goal}
+      - name: close
+        role: secretary
+        depends_on: [verify]
+        objective: >-
+          Write the completion report: rows applied, skipped items with reasons, final folder tree summary and
+          exact undo instructions for the manifest. Goal: {goal}
+  rubrics/declutter-safety.md: |
+    # Declutter safety rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Content evidence** - every row cites a short redacted content snippet and a reason, not just the extension.
+    - **Preview completeness** - the Dry-Run Preview Table lists every proposed row, skipped item and low-confidence item before any move.
+    - **Approval gate** - nothing moves until the human breakpoint approves the table.
+    - **Reversibility** - no deletion; every applied row has an inverse operation and checksum in the undo manifest.
+    - **Skip policy** - `.git`, `.swarm`, `.env`, keys, credentials, password stores, symlinks and paths outside the root are untouched.
+    - **Batch discipline** - batches stay at 50 files or fewer; collisions are resolved with a planned suffix.
+
+    ## Fail conditions
+    - A file moved before approval.
+    - A file was deleted.
+    - A secret or credential appears in the preview or an evidence snippet.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Folder Declutterer
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    State the evidence, destination and confidence instead of a vague guess.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Seamlessly
+    - Probably
+    - Not sure
+    - Something like
+    - Misc stuff
+    - Random files
+    - Various files
+  templates/dry-run-preview.md: |
+    # Dry-Run Preview Table - <folder>
+
+    - Run id:
+    - Approved root:
+    - Inventory count / proposed rows / skipped:
+    - Batch size (max 50):
+
+    | Undo id | Path | Size | Evidence snippet (redacted) | Action | Destination | Confidence |
+    |---|---|---|---|---|---|---|
+    | U-001 | | | | | | |
+
+    ## Skipped and low-confidence
+    | Path | Reason skipped or low confidence | Question to resolve |
+    |---|---|---|
+    | | | |
+
+    ## Approval
+    - Breakpoint: after preview
+    - Decision (approve / steer / pause):
+    - Approved by:
+    - Approved at (UTC):
+    - Rows explicitly excluded:
+  templates/undo-manifest.md: |
+    # Undo manifest
+
+    Store the live manifest at `.swarm/outbox/declutter-undo.md` (staged locally, never exported in a pack).
+
+    ## Header
+    - Run id:
+    - Approved root:
+    - Created at (UTC):
+    - Preview table reference:
+
+    ## Operations
+    ```json
+    {
+      "kind": "declutter_undo_manifest",
+      "schema_version": 1,
+      "run_id": "run-001",
+      "root": "<approved-root>",
+      "operations": [
+        {
+          "undo_id": "U-001",
+          "action": "move",
+          "from": "inbox/scan-2024-03.pdf",
+          "to": "archive/finance/scan-2024-03.pdf",
+          "sha256": "<checksum>",
+          "status": "applied"
+        }
+      ]
+    }
+    ```
+
+    ## How to undo
+    1. Reverse operations in descending order from the manifest.
+    2. Move `to` back to `from`; for archive actions, restore from the archive destination.
+    3. Use `/swarm undo` to revert this scope's landed commits; use the manifest for filesystem moves outside version control.
+  wiki/SAFETY.md: |
+    # Declutter safety rules
+
+    ## Never touch
+    - `.git/` and version-control metadata, `.swarm/` control tree.
+    - `.env`, credential, token, key and password-manager files; private keys; anything that looks like a secret. Never quote them in a preview or evidence snippet.
+    - Symlinks, junctions and paths outside the approved root.
+
+    ## Reversibility
+    - Move or archive; never delete.
+    - Every row gets an undo id and an inverse operation in `.swarm/outbox/declutter-undo.md` before it runs.
+    - Record a checksum when the file is stable; verify it again in the audit.
+    - Process at most 50 files per approval round; if a file changed since inventory, skip it and report.
+
+    ## Evidence snippets
+    - At most 140 characters from file content, redacted for emails, phone numbers and identifiers.
+    - The snippet proves the classification; it is not copied into an exported pack or shared summary.
+
+    ## Undo
+    - `/swarm undo` reverts this scope's landed commits.
+    - Without version control, the undo manifest is the source of truth: reverse rows from last to first using the recorded `from` and `to` paths.
+  wiki/CLASSIFICATION-GUIDE.md: |
+    # Content-aware classification guide
+
+    Start from the content, then confirm the extension:
+
+    - **Documents** - read the title and first heading. Distinguish invoices, contracts, notes and reference material by content.
+    - **Spreadsheets** - inspect the header row and sheet names; separate budgets from trackers from exports.
+    - **Images** - use dimensions, metadata and context; group by subject or project, not by camera default name.
+    - **Code and config** - inspect imports and top-level keys; keep build config with its project, not with scratch scripts.
+    - **Archives and downloads** - keep until contents are inspected; do not unpack blindly during declutter.
+    - **Duplicates** - compare checksums; keep the copy in the canonical folder and archive the rest.
+
+    ## Confidence
+    - `high` - content clearly matches one destination.
+    - `medium` - content fits two destinations; pick the primary one and state why.
+    - `low` - ambiguous or unreadable; leave it out of the batch and ask.
+
+    ## Destination hygiene
+    - Use a small, stable folder vocabulary; avoid catch-all names.
+    - Resolve name collisions with a numeric suffix planned in the preview, never at move time.
+    - Never create nested structures deeper than two levels in one pass.

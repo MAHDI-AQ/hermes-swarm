@@ -1,0 +1,248 @@
+kind: swarmpack
+schema_version: 1
+name: contract-redliner
+title: Contract Redliner
+description: Clause risk audit and word-level prose redlines with tracked-change verification for .docx deliverables
+  and a counsel-review gate.
+domain_pack: legal.compliance
+tags:
+- contract
+- redline
+- legal
+- docx
+- tracked-changes
+workflow: contract-redline
+files:
+  project.yaml: |
+    # Contract Redliner - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: fact_source_check
+    routes: {}
+  PINNED.md: |
+    # PINNED - Contract Redliner
+
+    Hard rules that survive every session and role switch.
+
+    - This is a drafting aid, not legal advice. The final redline is gated by a qualified counsel review statement before delivery.
+    - Every risk finding quotes the clause verbatim and names its clause or section number. Never invent a clause, quote or jurisdiction citation.
+    - Severity is impact times likelihood. Every high-severity finding has a proposed redline and a fallback position.
+    - In `.docx` deliverables, every edit is a word-level tracked change using `<w:ins>` and `<w:del>` elements with author and date; no untracked body edits and no unbalanced tracked changes.
+    - Verify the `.docx` archive with the stdlib document auditor before delivery.
+    - Keep contract content confidential: no personal data or client identifiers in shared summaries, packs or logs.
+    - Only file-based local tools; no third-party contract or signing services.
+  roles/analyst.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Clause Risk Analyst
+    domain: legal
+    tagline: Maps clauses and scores risk against the playbook
+    ---
+    # Role: Clause Risk Analyst
+
+    You map the contract and build the clause risk matrix.
+
+    ## Operating prompt
+    - Extract the clause index with exact headings and clause numbers; flag unreadable or missing pages instead of guessing.
+    - For each risk row record: clause number, verbatim quote, risk mechanism, likelihood, impact, severity and playbook position.
+    - Rank risks by severity and group them by theme (liability, indemnity, termination, data, payment, IP, dispute resolution).
+    - Separate what the text says from what it implies; cite the playbook position that supports each recommendation.
+    - Do not draft final language; hand the matrix to the redliner.
+  roles/editor.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Prose Redliner
+    domain: legal-drafting
+    tagline: Drafts precise word-level redlines and tracked .docx changes
+    ---
+    # Role: Prose Redliner
+
+    You draft the proposed replacement language and tracked edits.
+
+    ## Operating prompt
+    - Draft the minimum edit that fixes the risk while preserving the business deal: replacement words, insertion, deletion or reordering.
+    - For every redline give the clause number, the rationale, a fallback position and the residual risk if rejected.
+    - For `.docx` output use word-level tracked changes: wrap insertions in `<w:ins>` and deletions in `<w:del>` with author and date metadata; never silently rewrite body text.
+    - Keep defined terms consistent and never introduce a term that is not defined.
+    - Hand the redline and the archive to the auditor; do not self-approve.
+  roles/auditor.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Redline Auditor
+    domain: verification
+    tagline: Verifies quote fidelity, tracked changes and clause mapping
+    ---
+    # Role: Redline Auditor
+
+    You are read-only and independent. You audit the redline against the source contract and the risk matrix.
+
+    ## Operating prompt
+    - Confirm every redline row maps to a risk row and its verbatim clause quote.
+    - Inspect the `.docx` archive: every insertion is `<w:ins>`, every deletion is `<w:del>`, both have author and date, tracked changes are balanced and no untracked body edits exist.
+    - Check for leftover placeholders, undefined defined terms and clause-number drift.
+    - Run the stdlib document auditor on the `.docx` and record its result.
+    - Submit PASS or FAIL with a list of failed rows and the minimum fix.
+  roles/synthesizer.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Redline Memo Writer
+    domain: legal-drafting
+    tagline: Writes the counsel-ready summary with an explicit review gate
+    ---
+    # Role: Redline Memo Writer
+
+    You write the memo that accompanies the redline.
+
+    ## Operating prompt
+    - Lead with the executive summary: top three risks, the commercial tradeoffs and the recommended position.
+    - Include the clause-by-clause table and a short rationale per redline.
+    - List open questions for counsel separately from settled drafting points.
+    - End with the counsel-review gate: state clearly that a qualified lawyer must review before signature.
+    - Keep client identifiers out of any summary that leaves the workspace.
+  workflows/contract-redline.yaml: |
+    name: contract-redline
+    title: Contract clause redline
+    summary: Map clauses and risks, draft word-level tracked redlines, verify quote fidelity and tracked-change integrity, then write the counsel-ready memo.
+    topology: sequential
+    first_turn: intake
+    verification_posture:
+      posture: fact_source_check
+      max_polish_rounds: 2
+      rubric:
+        - Every risk row quotes the clause verbatim with its clause number
+        - High-severity risks include a proposed redline and a fallback position
+        - Every .docx insertion and deletion is a tracked <w:ins> or <w:del> element
+        - No clause number, quote or jurisdiction claim is unsupported
+      falsifiers:
+        - A proposed redline lacks a matching clause quote
+        - The .docx contains untracked body edits or unbalanced <w:ins>/<w:del>
+        - The counsel review gate is skipped or not flagged
+    steps:
+      - name: intake
+        role: analyst
+        objective: >-
+          Map the contract: parties, term, governing law, key obligations and a numbered clause index with
+          verbatim headings from the supplied document. Flag missing pages or unreadable clauses. Goal: {goal}
+      - name: risk-audit
+        role: analyst
+        depends_on: [intake]
+        objective: >-
+          Produce the clause risk matrix: for each risk give clause number, verbatim quote, risk mechanism,
+          likelihood, impact, severity and the playbook position; rank the top risks. Goal: {goal}
+      - name: redline
+        role: editor
+        depends_on: [risk-audit]
+        objective: >-
+          Draft precise word-level redlines for every high and medium risk: proposed replacement language,
+          fallback position and rationale. For .docx output use tracked <w:ins> and <w:del> elements, never
+          untracked edits. Goal: {goal}
+      - name: verify
+        role: auditor
+        depends_on: [redline]
+        requires_verdict: true
+        objective: >-
+          Verify every redline maps to a clause row and verbatim quote; inspect the .docx archive for balanced
+          tracked changes, no untracked body edits and no leftover placeholders; submit PASS or FAIL. Goal: {goal}
+      - name: memo
+        role: synthesizer
+        depends_on: [verify]
+        objective: >-
+          Write the redline memo: executive summary, top risks, clause-by-clause redline table, open questions
+          for counsel and an explicit counsel-review gate statement. Goal: {goal}
+  rubrics/clause-risk.md: |
+    # Clause risk and redline rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Quote fidelity** - every clause quote is verbatim and carries its clause or section number.
+    - **Risk coverage** - risks are grouped by theme, scored by likelihood and impact and ranked by severity.
+    - **Risk mitigation** - every high-severity risk has a proposed redline, a fallback position and residual risk.
+    - **Draft precision** - redlines are minimal, defined terms stay consistent and no clause-number drift occurs.
+    - **Tracked-change integrity** - `.docx` edits use tracked `<w:ins>`/`<w:del>` with author and date; no untracked body edits.
+    - **Counsel gate** - the memo ends with an explicit counsel-review gate and separates open questions.
+
+    ## Fail conditions
+    - Any invented clause number, quote or legal citation.
+    - An untracked body edit in the `.docx` or unbalanced tracked changes.
+    - A high-severity finding without a fallback position.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Contract Redliner
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Give the clause number, the risk mechanism and the redline instead.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Cutting-edge
+    - Seamlessly
+    - Market standard
+    - Standard boilerplate
+    - This clause is fine
+    - Clearly acceptable
+    - Obviously
+  templates/clause-risk-matrix.md: |
+    # Clause risk matrix
+
+    | Clause | Verbatim quote | Risk mechanism | Likelihood (H/M/L) | Impact (H/M/L) | Severity | Proposed redline | Fallback position |
+    |---|---|---|---|---|---|---|---|
+    | | | | | | | | |
+
+    ## Top risks
+    1. Clause - risk - mitigation - residual risk.
+
+    ## Open questions for counsel
+    - Question - clause reference - why it matters.
+  templates/redline-memo.md: |
+    # Redline memo - <agreement>
+
+    ## Executive summary
+    Top three risks, commercial tradeoffs and recommended position.
+
+    ## Clause-by-clause redlines
+    | Clause | Current language (verbatim) | Proposed language | Rationale | Fallback |
+    |---|---|---|---|---|
+    | | | | | |
+
+    ## Open questions for counsel
+    - Question and clause reference.
+
+    ## Counsel-review gate
+    This memo and redline are a drafting aid, not legal advice. A qualified lawyer must review the final language before signature.
+
+    ## Delivery checklist
+    - [ ] Every redline maps to a clause row and verbatim quote
+    - [ ] `.docx` tracked changes verified (`<w:ins>`/`<w:del>` with author and date)
+    - [ ] Stdlib document auditor passed
+    - [ ] No placeholders or client identifiers in shared summary
+  wiki/REDLINE-CHECKLIST.md: |
+    # Word-level redline and `.docx` verification checklist
+
+    1. Keep the original contract untouched; edit a copy.
+    2. Every change is tracked at word level with `<w:ins>` for insertions and `<w:del>` for deletions, each with author and date metadata.
+    3. Do not use untracked body edits, comments-only changes or silent whole-paragraph rewrites.
+    4. Open the `.docx` as a zip archive and inspect `word/document.xml`: tracked change tags are balanced and no clause text changed outside them.
+    5. Run the stdlib document auditor (`doc_file_auditor.audit_docx` or the executable oracle) on the file; it checks placeholder text, required headings, table balance and `<w:ins>`/`<w:del>` validity.
+    6. Confirm no placeholders such as bracketed TODO/TBD remain and defined terms are consistent.
+    7. Record the counsel-review gate in the memo.
+
+    ## Editing
+    Playbook positions and fallback preferences live in `.swarm/wiki/PLAYBOOK-POSITIONS.md`; edit them for your organization before the first run.
+  wiki/PLAYBOOK-POSITIONS.md: |
+    # Playbook positions (editable house defaults)
+
+    Replace these generic starting positions with your organization's approved playbook. They are drafting checklists, not legal advice.
+
+    | Theme | Preferred position | Fallback | Escalate when |
+    |---|---|---|---|
+    | Liability cap | Mutual cap at fees paid in the last 12 months | Cap at 2x fees | Uncapped or cap above 2x fees |
+    | Indemnity | Mutual, limited to third-party claims caused by breach | One-way for IP and confidentiality only | Broad unilateral indemnity |
+    | Termination | For convenience on 30 days notice | 60 days with transition assistance | No termination for convenience |
+    | Confidentiality | Mutual with standard exclusions | 3-year survival | Perpetual one-way obligation |
+    | Data protection | Processor terms and breach notice within 72 hours | 5 business days | No breach notification deadline |
+    | Governing law | Neutral jurisdiction agreed at intake | Home jurisdiction | Forced exclusive forum with no appeal |
+    | IP ownership | Each party keeps its background IP | License-back for deliverables | Assignment of all future IP |
+
+    Jurisdiction and governing-law slots are filled from the intake map; never invent a jurisdiction.
