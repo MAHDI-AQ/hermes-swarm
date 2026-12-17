@@ -1,9 +1,12 @@
 # Live lab report — 20261217T101227Z
 
+- **Status: PASS** — live-lab release gate satisfied for `0.28.0`
 - Date (UTC): 2026-12-17T10:12:27Z → 2026-12-17T10:45:03Z
 - Distro / OS: `hermes-lab`, WSL2 (Ubuntu 24.04.5 LTS, kernel `6.18.33.2-microsoft-standard-WSL2`)
-- Repo commit: `ee0167b` on `v28-master` (report branch `wave/28.23-live-lab2`)
-- Plugin version: `27.0.0` (manifest/verify output) — installed from repo via `scripts/install.py`
+- Repo commit: `ee0167b` on `v28-master` (lab run tree; merged into the `0.28.0` release commit with
+  no runtime-code change beyond the version-string lockstep; report branch `wave/28.23-live-lab2`)
+- Plugin version: `27.0.0` at the lab run (manifest/verify output at `ee0167b`; the `0.28.0` release
+  lockstep changes only version strings) — installed from repo via `scripts/install.py`
 - Hermes CLI: `Hermes Agent v1.0.1 (2026.9.24) · stable · local 1432f26bd6df`
 - Model route: host-configured route (current lab route: DeepSeek 4.1 Flash); no credentials,
   provider/model IDs, or capability values recorded here

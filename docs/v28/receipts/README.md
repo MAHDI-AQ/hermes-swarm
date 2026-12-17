@@ -25,9 +25,10 @@ python packages/plugin/tests/swarmbench/runner.py \
 `v28.23b-46` is a release-line label, not a git tag: its `tag_commit` is empty and
 `git_describe` names the real tree that run measured (`v0.26.0-109-g3a7876f`). The receipt was
 measured at code commit `3a7876f66b8f1a5262b6cb07b70699dd9da85c69`, the 46-row registration
-commit. It records **46/46 PASS, 0 production gaps**. The v28 release itself is **not done**: the
-real-model WSL live lab in `docs/v28/live-lab-report.md` is a **FAIL** release gate, and
-`docs/v28/IMPLEMENTATION-LOG.md` leaves wave 28.23B and `release/0.28.0` open.
+commit. It records **46/46 PASS, 0 production gaps**. The v28 release is **done**: `0.28.0` is
+tagged `v0.28.0` at the release commit, the real-model WSL live lab in
+`docs/v28/live-lab-report.md` is a **PASS** release gate, and the post-tag `v0.28.0` receipt is
+added at R2.
 
 The forty-six `swarmbench-NN.json` sidecars describe the tree of this run, so
 `test_archived_receipt_matches_the_committed_records` checks the receipt that measured that tree

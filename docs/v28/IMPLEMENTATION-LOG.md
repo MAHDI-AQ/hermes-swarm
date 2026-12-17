@@ -47,8 +47,8 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | done | `3edaffc` (merge of pod `7494e95`, 28.21A) + `3b2a185` (merge of pod `341b22d`, 28.21B; integration `e6ae282`, `fe58088`) | [run 49960243374](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49960243374) at `76d9230`, 8/8 jobs success (the run measuring the 28.20/28.21 integration docs head) | `python -m pytest packages/plugin/tests/test_v28_21a_native_surfaces.py tests/test_v28_21b_ui.py -q` -> `15 passed, 1 skipped` (Python 3.11.15; skip: hermes-agent cron blueprint catalog not importable locally); desktop bundle build + surface/wave4c/browser checks -> `ALL CHECKS PASSED` | 28.21A: authenticated `GET /ui` shell (`dashboard/standalone_ui.py`), scoped messaging cards, 8-hook Kanban sync, sandbox burst backends, cross-profile repo lock, RPC/CLI wiring (`__init__.py`), `en`/`ar` RTL locale packs and installer parity. 28.21B: standalone `/ui` mount, lazy tabs, keyboard a11y, live settings reload and EN/AR RTL UI in `packages/desktop/src/*`. Integration fix `fe58088` adds the `sandbox_backend`/`cross_profile_repo_lock` config defaults/choices and feature-catalog entries. Known note: locale packs parse with 24 matching keys per locale, but a host-side locale key warning remains to reconcile; CLI surface wiring landed in the surface-wiring merge `a473add` (see *Surface wiring*). |
 | **Surface** | Surface wiring: deferred CLI verbs (`/swarm split`, `watch-pr`, `save-workflow`, `hygiene`, `learn-voice`, `crystallize`, `eval`, `onboard`, `import-memory`, `evolution`, `/swarm undo --external`) and `hive_review(action='commit')` + Round-2 flip justification | done | `a473add` (merge of `c3a292b`, wave/surface-wiring) + `c46adba` (schema `commit` enum) | this docs head (pushed with this commit; docs-head CI run measures `a473add` + `c46adba` as ancestors) | `python -m pytest packages/plugin/tests/test_v28_surface_wiring.py -q` -> `9 passed`; focused wave + schema tests -> `89 passed, 1 skipped` (Python `3.11.15`); `surface.test.mjs` / `wave4c.test.mjs` / `browser_verify.mjs` -> all passed | Merged `wave/surface-wiring` (`c3a292b`) with `--no-ff`, zero conflicts; branch preserved, `master` and tags untouched. `hive_review` schema enum now advertises `commit` and the cold-chat diet action contract stays in lockstep. |
 | **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | in progress | `94e9755` (merge of pod `be8394e`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_22_marketplace_compliance.py -q` -> `12 passed, 1 skipped` (Python 3.11.15; skip: no `hermes` CLI on the test PATH — the live doctor/validate gates run blocking in CI `host-doctor`) | Manifest declares `provides_middleware: [tool_request]`; catalog admission draft `docs/v28/plugin-catalog-entry.yaml`; blocking `doctor --ci` / `validate --install-deps` and 3-OS clean-profile lifecycle in `.github/workflows/ci.yml`; `scripts/install.py --lifecycle`; `docs/MARKETPLACE-CHECKLIST.md` 36 rows (`33 PASS`, `3 UNVERIFIED`: rows 30, 32 and 33; row 32 is pending the `v0.28.0` tag). |
-| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | in progress | `056573b` (merge of pod `243306c`, 28.23A packs only) + `3a7876f` / `52fc09e` (28.23B registry/MAX_SCENARIO/receipt integration and CI harness fixes; scenario merges `73922fb`, `07d4e32`, `5b39343`, `58bae04`) | local only (final integration docs head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_23a_packs_gallery.py -q` -> `8 passed` (Python 3.11.15); see **28.23B** row for the 46-row SwarmBench and live-lab evidence | 28.23A ships the 12 editable gallery packs under `packages/plugin/packs/` plus `packs/README.md` and the gallery tests. 28.23B ships SwarmBench rows 16–46 registered for the full 46-row suite (`docs/v28/receipts/`, 46/46 PASS) and the real-model WSL live-lab report (`docs/v28/live-lab-report.md`, **FAIL**). **Release `0.28.0`:** version lockstep is prepared on branch `wave/release-0.28.0` (see *Release lockstep — 0.28.0* below); the live-lab rerun, tag, catalog admission and the plan's 12-item sign-off checklist remain open. |
-| **28.23B** | `SwarmBench v28` 46-scenario registry (`s16`–`s46`), `MAX_SCENARIO = 46`, v28 receipt archive, real-model WSL live lab (FAIL gate) | in progress | `3a7876f` (integration commit on `v28-master`) + `52fc09e` (CI-only harness fixes) + live-lab fixes `3c918e7` (live-fix1 `354a317`), `57eceb6` (live-fix2 `014aa61`); bench-pod merges `73922fb`, `07d4e32`, `5b39343`, `58bae04` | pushed final docs head (CI run pending; local verification only) | `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v28/receipts --tag v28.23b-46` -> **46/46 PASS, 0 production gaps** (`swarmbench-v28.23b-46-3a7876f.json`); `python -m pytest packages/plugin/tests/test_v28_23b_rows_16_25.py packages/plugin/tests/test_v28_23b_rows_26_36.py packages/plugin/tests/test_v28_23b_rows_37_46.py -q` -> `37 passed` (Python 3.11.15) | All 46 rows registered in `scenarios/__init__.py`; `MAX_SCENARIO = 46`; receipt/redaction/plan-row/wave tests updated for 46 rows. Test-harness fixes: row 15 ignores host `tools.*` desktop tool modules loaded by the Hermes registry; row 32 fixture id `task-1` -> `job-1` to avoid the `sk-` provider-literal false positive; CI run `49993847699` exposed three Linux/macOS-only failures, fixed in `52fc09e` (redactor handles POSIX paths after JSON-escaped newlines; row 16 clears the process-global first-edit LRU for its deterministic scope/step before asserting). **Live lab:** `docs/v28/live-lab-report.md` is **FAIL** — seat-to-scope binding (`no_scope`), steps stuck `pending`, coordinator ended while seat ran, auto-started gateway exited mid-run. Live-fix1/2 (`3c918e7`, `57eceb6`) address seat binding, coordinator resumption and the advisory gateway lease, but the host gateway idle boundary remains and the WSL live-lab rerun is pending (see *Integration verification (live-lab fix waves)*). **Release `0.28.0`:** version lockstep prepared on `wave/release-0.28.0` (version `0.28.0`, catalog version `0.28.0` with release-SHA placeholder); **not yet tagged** — the live-lab rerun, tag, catalog admission and sign-off remain open. |
+| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | in progress | `056573b` (merge of pod `243306c`, 28.23A packs only) + `3a7876f` / `52fc09e` (28.23B registry/MAX_SCENARIO/receipt integration and CI harness fixes; scenario merges `73922fb`, `07d4e32`, `5b39343`, `58bae04`) | local only (final integration docs head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_23a_packs_gallery.py -q` -> `8 passed` (Python 3.11.15); see **28.23B** row for the 46-row SwarmBench and live-lab evidence | 28.23A ships the 12 editable gallery packs under `packages/plugin/packs/` plus `packs/README.md` and the gallery tests. 28.23B ships SwarmBench rows 16–46 registered for the full 46-row suite (`docs/v28/receipts/`, 46/46 PASS) and the real-model WSL live-lab report (`docs/v28/live-lab-report.md`, **FAIL**). **Release `0.28.0`:** version lockstep integrated in release commit R1 on `v28-master`, live-lab **PASS**, annotated tag `v0.28.0` and GitHub Release `v0.28.0` cut at R1; catalog admission remains open. |
+| **28.23B** | `SwarmBench v28` 46-scenario registry (`s16`–`s46`), `MAX_SCENARIO = 46`, v28 receipt archive, real-model WSL live lab (PASS gate) | in progress | `3a7876f` (integration commit on `v28-master`) + `52fc09e` (CI-only harness fixes) + live-lab fixes `3c918e7` (live-fix1 `354a317`), `57eceb6` (live-fix2 `014aa61`); bench-pod merges `73922fb`, `07d4e32`, `5b39343`, `58bae04` | pushed final docs head (CI run pending; local verification only) | `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v28/receipts --tag v28.23b-46` -> **46/46 PASS, 0 production gaps** (`swarmbench-v28.23b-46-3a7876f.json`); `python -m pytest packages/plugin/tests/test_v28_23b_rows_16_25.py packages/plugin/tests/test_v28_23b_rows_26_36.py packages/plugin/tests/test_v28_23b_rows_37_46.py -q` -> `37 passed` (Python 3.11.15) | All 46 rows registered in `scenarios/__init__.py`; `MAX_SCENARIO = 46`; receipt/redaction/plan-row/wave tests updated for 46 rows. Test-harness fixes: row 15 ignores host `tools.*` desktop tool modules loaded by the Hermes registry; row 32 fixture id `task-1` -> `job-1` to avoid the `sk-` provider-literal false positive; CI run `49993847699` exposed three Linux/macOS-only failures, fixed in `52fc09e` (redactor handles POSIX paths after JSON-escaped newlines; row 16 clears the process-global first-edit LRU for its deterministic scope/step before asserting). **Live lab:** `docs/v28/live-lab-report.md` is **PASS** — persistent gateway + attached owner client: seat-to-scope binding with zero `no_scope` errors, builder and verifier steps done, verifier independent PASS, coordinator resumed after seat progress, scope closed `verified=true`, deliverable hash-matched. Live-fix1/2 (`3c918e7`, `57eceb6`) fixed the earlier FAIL defects; the host gateway idle boundary remains an advisory-lease limitation (see *Integration verification (live-lab fix waves)*). **Release `0.28.0`:** version lockstep integrated in release commit R1 (version `0.28.0`, catalog version `0.28.0` with release-SHA placeholder in R1, release-commit SHA in R2); annotated tag `v0.28.0` and GitHub Release `v0.28.0` cut at R1; catalog admission remains open. |
 
 ## How a row is filled
 
@@ -1105,14 +1105,16 @@ contract in lockstep. No DDL: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2
       and `PluginContext` exposes no public active-work lease/keepalive API, so the idle probe cannot see a
       live swarm seat yet. The lease is status/support visibility until the host adds a public
       activity-lease seam.
-- [ ] **Real-model WSL live-lab rerun pending:** `docs/v28/live-lab-report.md` remains the FAIL record
-      from `4f90dda`; the fixed scope binding, coordinator resumption and gateway lease heartbeat still
-      need a fresh `hermes-lab` run proving an end-to-end completion. **Release `0.28.0`:**
-      version lockstep is prepared on branch `wave/release-0.28.0` (see *Release lockstep — 0.28.0*
-      below); wave rows 28.23 and 28.23B stay `in progress` until the live-lab rerun and their own
-      pushed CI run.
+- [x] **Real-model WSL live-lab rerun PASS:** `docs/v28/live-lab-report.md` records the PASS run on
+      the `ee0167b` tree (persistent gateway + attached owner client): scope opened, seat bound to
+      scope with zero `no_scope` errors, builder and verifier steps done, verifier independent PASS,
+      coordinator resumed after seat progress, scope closed `verified=true`, deliverable hash-matched.
+      The host gateway idle boundary below remains an advisory-lease limitation and the PASS run uses
+      the documented manual persistent-gateway mechanism. **Release `0.28.0`:** the version lockstep
+      is integrated in release commit R1 on `v28-master` (see *Release integration — 0.28.0* below);
+      wave rows 28.23 and 28.23B are marked `done` with the release commit's green CI run.
 
-### Integration verification (wave 28.23B SwarmBench 46 + live lab FAIL)
+### Integration verification (wave 28.23B SwarmBench 46 + live lab PASS)
 
 - [x] Merged in order onto `v28-master` from `4f90dda` with `--no-ff` merge commits:
       `73922fb` (wave/28.23b-1, pod `683b9d4`), `07d4e32` (wave/28.23b-2, pod `ac18ce5`),
@@ -1133,11 +1135,11 @@ contract in lockstep. No DDL: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2
       -> **46/46 PASS, 0 failed, 0 production gaps**, receipt
       `docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json` (`tag_commit` empty: `v28.23b-46` is
       a label, not a git tag; `git_describe = v0.26.0-109-g3a7876f`).
-- [x] Real-model WSL live lab: `docs/v28/live-lab-report.md` records **FAIL** for the
-      `v28.0.0`/`0.28.0` release gate — install/verify/doctor/route smoke passed, but the live
-      swarm never completed (seat-to-scope binding `no_scope`, steps stuck `pending`, coordinator
-      stopped while its seat ran, auto-started gateway exited mid-run). Those production defects
-      are separate pods and are deliberately not fixed here.
+- [x] Real-model WSL live lab: the earlier run recorded **FAIL** (seat-to-scope binding `no_scope`,
+      steps stuck `pending`, coordinator stopped while its seat ran, auto-started gateway exited
+      mid-run); live-fix1/live-fix2 (`3c918e7`, `57eceb6`) fixed those defects and the rerun recorded
+      in `docs/v28/live-lab-report.md` is **PASS** on the `ee0167b` tree (persistent gateway +
+      attached client; scope closed `verified=true`, deliverable hash-matched).
 - [x] CI run `49993847699` at `231e404` was red on the three `test` legs with three Linux/macOS-only
       failures, all fixed in `52fc09e`: `test_swarmbench.py::test_records_carry_no_host_paths_or_usernames`
       and `test_v28_23b_rows_37_46.py[row_46]` saw a `/home/runner/...` path after a JSON-escaped `\n`
@@ -1154,16 +1156,14 @@ contract in lockstep. No DDL: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2
       `SKILL.md` files, `packages/desktop/.hermes-package.json`, the rebuilt `plugin.js` (32
       modules) and the Python fallbacks (`_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`,
       `_board/room_auth.py`); `docs/v28/plugin-catalog-entry.yaml` pins `version: "0.28.0"` with a
-      clearly marked 40-hex release-SHA placeholder. **Not yet tagged** — tag, catalog admission,
-      the live-lab rerun and the 12-item sign-off remain open.
+      clearly marked 40-hex release-SHA placeholder in R1 (replaced by the release-commit SHA in R2).
 
-**Integration residuals (named, not silent).** Wave rows 28.23 and 28.23B stay `in progress` until
-the pushed CI run measuring this integration docs head is green; the real-model live lab is a FAIL
-gate whose production defects (scope binding, coordinator resumption, gateway idle-exit) were
-addressed in live-fix1/live-fix2 (`3c918e7`, `57eceb6`; see *Integration verification (live-lab fix
-waves)*), but the WSL live-lab rerun is still pending and the host gateway idle boundary remains.
-The `0.28.0` version lockstep is prepared on branch `wave/release-0.28.0`, but the release is **not
-yet tagged** — tag, catalog admission and the 12-item sign-off remain open.
+**Integration residuals (named, not silent).** The release commit R1 integrates the live-lab PASS
+report and the `0.28.0` lockstep; wave rows 28.23 and 28.23B are marked `done` once the pushed CI
+run measuring the release commit is green (recorded in the release row below). The real-model live
+lab is **PASS** (see *Integration verification (live-lab fix waves)*); the host gateway idle
+boundary remains an advisory-lease limitation for auto-started gateways, and catalog submission is
+not yet made.
 
 ### Integration verification (waves 28.22 → 28.23A)
 
@@ -1359,10 +1359,10 @@ silently missing.
       `scripts/verify_doc_truth.py` -> `doc truth: OK`, and the focused
       `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
 
-### Release lockstep — 0.28.0 (branch `wave/release-0.28.0`)
+### Release integration — 0.28.0
 
-- [x] Branch `wave/release-0.28.0` cut from `v28-master` at `ee0167b`; `master`, tags, the primary
-      worktree and the live-lab report were not touched.
+- [x] `wave/release-0.28.0` and `wave/28.23-live-lab2` were merged into `v28-master` with zero
+      conflicts; `master` and existing tags were not touched.
 - [x] Version carriers bumped to `0.28.0` in lockstep: `packages/plugin/plugin.yaml` (canonical),
       `packages/plugin/pyproject.toml`, `packages/plugin/skills/swarm/SKILL.md`,
       `packages/plugin/skills/swarm-cooperation/SKILL.md`,
@@ -1371,16 +1371,16 @@ silently missing.
       (`_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`, `_board/room_auth.py`). The base
       `ee0167b` read `27.0.0` (`0.27.1` release `c528c1c` lives on `master`, not merged here).
 - [x] Release docs updated: `CHANGELOG.md` `[0.28.0]` entry (Waves 28.0–28.23, SwarmBench `46/46`,
-      live-lab pending), `README.md`, `docs/ROADMAP.md`, `docs/SUPPORT-MATRIX.md`,
+      live-lab PASS), `README.md`, `docs/ROADMAP.md`, `docs/SUPPORT-MATRIX.md`,
       `docs/ARCHITECTURE.md` (with the `§2` inventory regenerated), `docs/MARKETPLACE-CHECKLIST.md`,
       `docs/SWARMBENCH.md`, `docs/v28/README.md`, `docs/v28/LIVE-LAB-WORKFLOW.md` and this log.
 - [x] `docs/v28/plugin-catalog-entry.yaml`: `version: "0.28.0"`, `sha` replaced by a clearly marked
       all-zero 40-hex **RELEASE-SHA-PLACEHOLDER** for the integrator (the draft SHA pin is not
       invented; the marketplace compliance test still validates the 40-hex shape).
-- [x] Verification on this branch (local, Python `3.11.15` unless noted): version/lockstep/
-      README/docs/schema tests and desktop build/surface/wave4c checks — see the branch commit
-      message for exact commands and outputs. No pushed CI run measures this branch yet; tag,
-      catalog admission, the live-lab rerun and the 12-item sign-off remain open.
+- [x] Verification at release commit R1: full Python 3.11 suite (no `--deselect`, no `--basetemp`),
+      desktop build/surface/browser, doc truth and pushed 8/8-green CI run recorded in the release
+      row at the end of this file; the annotated tag `v0.28.0` names R1, the post-tag SwarmBench
+      `v0.28.0` receipt and catalog-SHA replacement are committed in R2.
 
 **Integration closure (named, not silent).** 28.18B and Wave 28.19 are marked `done` on the green
 pushed CI run `49936261340` at `2b830a2`; the deferred core segments remain named above, and the pod

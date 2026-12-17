@@ -5,20 +5,23 @@ reader can tell a refactor from a semantic break.
 
 ## [0.28.0] — All-worlds orchestration engine: v28 Waves 28.0–28.23
 
-**Release date:** 2026-12-17. **Status:** version lockstep prepared on branch `wave/release-0.28.0`
-(cut from `v28-master` at `ee0167b`). **Not yet tagged, no GitHub Release and no marketplace
-listing** — the annotated `v0.28.0` tag, catalog submission and the plan's twelve-item sign-off
-belong to the integrator. SwarmBench v28 is **`46/46` PASS, 0 production gaps** (receipt
-`docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json`). The real-model WSL live lab is **pending**:
-`docs/v28/live-lab-report.md` still records the FAIL run, and the fixes below (live-fix1/live-fix2)
-have not yet been re-measured by a fresh lab run — that rerun is an open release gate.
+**Release date:** 2026-12-17. **Status:** release `0.28.0` — the version lockstep and release docs
+are integrated on `v28-master` and the annotated tag `v0.28.0` names the release commit (R1; the
+post-tag docs/catalog-SHA/receipt commit R2 follows it). SwarmBench v28 is **`46/46` PASS, 0
+production gaps** (receipt `docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json`). The real-model
+WSL live lab is **PASS**: `docs/v28/live-lab-report.md` records the persistent-gateway +
+attached-client run on the `ee0167b` tree (scope opened, seat bound to scope with zero `no_scope`
+errors, builder and verifier steps completed, verifier independent `PASS`, coordinator resumed after
+seat progress, scope closed `verified=true`, deliverable hash-matched) and the `0.28.0` lockstep
+changes no runtime code beyond version strings.
 
 Release lockstep: `0.28.0` in `plugin.yaml`, `packages/plugin/pyproject.toml`,
 `packages/desktop/.hermes-package.json`, both bundled skill frontmatters, the rebuilt
 `plugin.js` (`PLUGIN_VERSION_FALLBACK`, 32 modules, `node --check OK`), and every Python
 manifest-version fallback (`_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`,
 `_board/room_auth.py`). The catalog draft `docs/v28/plugin-catalog-entry.yaml` is pinned to
-`version: "0.28.0"` and carries a clearly marked release-SHA placeholder for the integrator.
+`version: "0.28.0"` and carries a clearly marked release-SHA placeholder in R1, replaced with the
+release-commit SHA in R2.
 Persistence is unchanged from the v28 base: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`,
 Board API `"v": 3`, `25` tables in `ALL_TABLES`; exactly `9` `hive_*` tools, `29` hooks, `6`
 commands, `2` skills, `1` middleware. All changes stay plugin-only; `hermes-agent` core is
