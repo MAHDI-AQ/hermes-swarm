@@ -46,8 +46,8 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.20** | Zero-fatigue review UX: anti-gold-plating gate, 🔴/🟡/🟢 attention-zone receipt, interactive diff workbench, visual outbox staging tray, `/swarm undo --external` | done | `61b1ff2` (merge of pod `11bd802`; integration `e6ae282`, `fe58088`) | [run 49960243374](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49960243374) at `76d9230`, 8/8 jobs success (the run measuring the 28.20/28.21 integration docs head) | `python -m pytest packages/plugin/tests/test_v28_20_review_ux_and_outbox.py -q` -> `9 passed` (Python 3.11.15) | Anti-gold-plating gate and attention zones in `_bus/verification.py`, inline review/edit + outbox actions + external undo in `_bus/governance.py` and `dashboard/routes_write.py`, receipt grouping in `_tools/scope_lifecycle.py`, and desktop review/outbox surfaces in `04-markdown.js`, `07f-reversibility.js`, `11-panel.js`, `18-outbox.js`. Deferred: the desktop `POST /artifact/inline-edit` caller is backed by the owner-authenticated `/say` `inline_edit` action, but the standalone inline-edit route is not mounted in `plugin_api.py`; CLI surface wiring landed in the surface-wiring merge `a473add` (see *Surface wiring*). |
 | **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | done | `3edaffc` (merge of pod `7494e95`, 28.21A) + `3b2a185` (merge of pod `341b22d`, 28.21B; integration `e6ae282`, `fe58088`) | [run 49960243374](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/49960243374) at `76d9230`, 8/8 jobs success (the run measuring the 28.20/28.21 integration docs head) | `python -m pytest packages/plugin/tests/test_v28_21a_native_surfaces.py tests/test_v28_21b_ui.py -q` -> `15 passed, 1 skipped` (Python 3.11.15; skip: hermes-agent cron blueprint catalog not importable locally); desktop bundle build + surface/wave4c/browser checks -> `ALL CHECKS PASSED` | 28.21A: authenticated `GET /ui` shell (`dashboard/standalone_ui.py`), scoped messaging cards, 8-hook Kanban sync, sandbox burst backends, cross-profile repo lock, RPC/CLI wiring (`__init__.py`), `en`/`ar` RTL locale packs and installer parity. 28.21B: standalone `/ui` mount, lazy tabs, keyboard a11y, live settings reload and EN/AR RTL UI in `packages/desktop/src/*`. Integration fix `fe58088` adds the `sandbox_backend`/`cross_profile_repo_lock` config defaults/choices and feature-catalog entries. Known note: locale packs parse with 24 matching keys per locale, but a host-side locale key warning remains to reconcile; CLI surface wiring landed in the surface-wiring merge `a473add` (see *Surface wiring*). |
 | **Surface** | Surface wiring: deferred CLI verbs (`/swarm split`, `watch-pr`, `save-workflow`, `hygiene`, `learn-voice`, `crystallize`, `eval`, `onboard`, `import-memory`, `evolution`, `/swarm undo --external`) and `hive_review(action='commit')` + Round-2 flip justification | done | `a473add` (merge of `c3a292b`, wave/surface-wiring) + `c46adba` (schema `commit` enum) | this docs head (pushed with this commit; docs-head CI run measures `a473add` + `c46adba` as ancestors) | `python -m pytest packages/plugin/tests/test_v28_surface_wiring.py -q` -> `9 passed`; focused wave + schema tests -> `89 passed, 1 skipped` (Python `3.11.15`); `surface.test.mjs` / `wave4c.test.mjs` / `browser_verify.mjs` -> all passed | Merged `wave/surface-wiring` (`c3a292b`) with `--no-ff`, zero conflicts; branch preserved, `master` and tags untouched. `hive_review` schema enum now advertises `commit` and the cold-chat diet action contract stays in lockstep. |
-| **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | not started | — | — | — | — |
-| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | not started | — | — | — | Final wave; needs the 12-item sign-off checklist in the plan to be fully `[x]`. |
+| **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | in progress | `94e9755` (merge of pod `be8394e`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_22_marketplace_compliance.py -q` -> `12 passed, 1 skipped` (Python 3.11.15; skip: no `hermes` CLI on the test PATH — the live doctor/validate gates run blocking in CI `host-doctor`) | Manifest declares `provides_middleware: [tool_request]`; catalog admission draft `docs/v28/plugin-catalog-entry.yaml`; blocking `doctor --ci` / `validate --install-deps` and 3-OS clean-profile lifecycle in `.github/workflows/ci.yml`; `scripts/install.py --lifecycle`; `docs/MARKETPLACE-CHECKLIST.md` 36 rows (`34 PASS`, `2 UNVERIFIED`: rows 30 and 33). |
+| **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | in progress | `056573b` (merge of pod `243306c`, 28.23A packs only) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_23a_packs_gallery.py -q` -> `8 passed` (Python 3.11.15) | 28.23A ships the 12 editable gallery packs under `packages/plugin/packs/` plus `packs/README.md` and the gallery tests. Remaining, not done: 28.23B `SwarmBench v28` 46 scenarios, multi-domain live lab, release version bump/catalog admission; the plan's 12-item sign-off checklist stays open. |
 
 ## How a row is filled
 
@@ -1056,6 +1056,41 @@ contract in lockstep. No DDL: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2
 - [x] Schema/doc truth: no DDL (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables);
       `docs/ARCHITECTURE.md` §2 regenerated last with `python scripts/verify_doc_truth.py --write`;
       `scripts/verify_doc_truth.py` -> `doc truth: OK`.
+
+### Integration verification (waves 28.22 → 28.23A)
+
+- [x] Both pod branches merged in order onto `v28-master` from `ae6a6e6` with `--no-ff` merge commits:
+      `94e9755` (wave/28.22, pod `be8394e`) and `056573b` (wave/28.23a, pod `243306c`). Both pods were
+      based on `76d9230`; the only conflict was the generated `§2` block of `docs/ARCHITECTURE.md`,
+      resolved by keeping the integration inventory and regenerating it last below. Branches preserved;
+      `master` and all tags untouched.
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_22_marketplace_compliance.py packages/plugin/tests/test_v28_23a_packs_gallery.py -q`
+      -> `20 passed, 1 skipped` (`12 passed, 1 skipped` marketplace compliance + `8 passed` gallery; the
+      skip is the optional live host-CLI gate when no `hermes` binary is on the test PATH, matching the
+      CI test job; the `host-doctor` job runs doctor/validate blocking).
+- [x] Full suite at integration code head `056573b`, no `--deselect`, no `--basetemp`, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests -q` -> **`30 failed, 2113 passed, 20 skipped, 1 warning,
+      2 errors in 645.58s`**. Baseline `ae6a6e6` full suite, same interpreter, environment and command:
+      **`30 failed, 2093 passed, 19 skipped, 1 warning, 2 errors in 599.96s`**. Classification: the
+      failing and erroring node-id sets are identical (host MSYS `NtCreateDirectoryObject` shell/git
+      probes, sandbox path/network permission denials and pre-existing suite-order interactions); no
+      wave-caused failures. The pass delta `2093 -> 2113` is exactly the `20` new wave cases, and the
+      skip delta `19 -> 20` is the one live host-CLI test. After the `§2` regeneration below,
+      `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` passes.
+- [x] Desktop: `node packages/desktop/build.mjs` -> `plugin.js` unchanged; `surface.test.mjs` ->
+      `ALL CHECKS PASSED`; `wave4c.test.mjs` -> `ALL WAVE 4C CHECKS PASSED`; `browser_verify.mjs` ->
+      `ALL BROWSER VERIFICATION CHECKS PASSED` (the narrow 280px overflow check is intermittently flaky
+      on this host, reproducing on baseline `ae6a6e6` too; both trees pass on retry).
+- [x] Schema/doc truth: no DDL (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables in
+      `ALL_TABLES`); `docs/ARCHITECTURE.md` §2 regenerated last with
+      `python scripts/verify_doc_truth.py --write`; `scripts/verify_doc_truth.py` -> `doc truth: OK`.
+
+**Integration residuals (named, not silent).** Wave rows 28.22 and 28.23 stay `in progress` until the
+pushed CI run measuring this integration docs head is green; 28.22's live host-CLI test is skipped
+locally and runs in CI `host-doctor`. Wave 28.23 remains split: only 28.23A (packs) is landed here;
+28.23B `SwarmBench v28`, the multi-domain live lab, the release version bump and catalog admission
+are still open.
 
 ### Integration verification (waves 28.20 → 28.21A → 28.21B)
 
