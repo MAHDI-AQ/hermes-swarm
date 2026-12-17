@@ -1039,6 +1039,7 @@ const CSS = `
 @container hsw-panel (max-width: 340px){
   .hsw-head{gap:4px;padding-block:5px 2px;padding-inline:8px 6px}
   .hsw-live-badge{margin-inline-end:0}
+  .hsw-kbd,.hsw-past-head-btn{display:none}
   .hsw-tabs{flex-wrap:wrap;gap:0 8px;padding:0 10px}
   .hsw-tab{height:26px;font-size:.7rem}
   .hsw-hive-compact-grid{grid-template-columns:minmax(0,1fr)}
