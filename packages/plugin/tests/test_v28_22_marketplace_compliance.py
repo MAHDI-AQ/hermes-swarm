@@ -224,8 +224,8 @@ PRIVATE_BASELINE = sorted(
     [
         "_guard/paths.py:398 tools.env_var_tools.get_current_working_directory",
         "_hooks/db_queries.py:658 agent.subagents.registry",
-        "_hooks/lifecycle.py:572 tools.calls.suppress_post_tool_call_hook",
-        "_hooks/lifecycle.py:597 agent.subagents.sessions.stored_child_session",
+        "_hooks/lifecycle.py:633 tools.calls.suppress_post_tool_call_hook",
+        "_hooks/lifecycle.py:658 agent.subagents.sessions.stored_child_session",
         "_hooks/opt_in.py:320 agent.title_generator",
         "_hooks/telemetry_store.py:266 agent.usage_pricing.CanonicalUsage",
         "_hooks/telemetry_store.py:266 agent.usage_pricing.estimate_usage_cost",
@@ -234,6 +234,7 @@ PRIVATE_BASELINE = sorted(
         "_host/delegation_compat.py:369 hermes_cli.profiles",
         "_policies/capability.py:363 agent.subagents.toolsets._expand_parent_toolsets",
         "_runner/hermes_bridge.py:85 agent.daemon_pool.DaemonThreadPoolExecutor",
+        "_runner/spawn.py:702 agent.subagents.sessions.stored_child_session",
         "_runner/stream_callbacks.py:79 agent.display.get_tool_emoji",
     ]
 )
