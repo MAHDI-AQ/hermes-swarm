@@ -66,6 +66,7 @@ from .hermes_bridge import (
     _is_quota_or_rate_error,
     _is_real_ai_agent,
     _lazy_hermes_attr,
+    _load_plugin_submodule,
     _parse_endpoint_tuple,
     _promote_direct_hive_tools,
     _resolve_live_parent_agent,
@@ -949,6 +950,80 @@ def _record_and_check_breaker(
     return True, ""
 
 
+def bind_seat_child_session(
+    conn: Any,
+    scope_id: str,
+    canon_sid: str,
+    child_session: str,
+    *,
+    root_swarm_id: str = "",
+    role_profile: str = "",
+    subagent_id: str = "",
+) -> dict[str, Any]:
+    """Bind the host's live child session id to its roster row and the in-RAM scope maps.
+
+    A persistent seat rebuilt by the host (cold relaunch / compaction) can receive a session id
+    that differs from the roster's canonical ``child_session`` (or from a ``spawning:`` launch
+    placeholder). Without this binding the seat's ``hive_*`` calls resolve no scope and report
+    ``no_scope``. Promotes a placeholder when applicable, otherwise records the live id as the
+    row's tip and aliases it back to the canonical id in RAM.
+    """
+    cs = str(child_session or "").strip()
+    canon = str(canon_sid or "").strip()
+    sc = str(scope_id or "").strip()
+    if not (cs and sc):
+        return {"ok": False, "error": "scope_id and child_session are required"}
+    canon_eff = canon or cs
+    row: dict[str, Any] | None = None
+    try:
+        is_placeholder = bool(canon_eff.startswith(("spawning:", "pending-")) or not canon)
+        if is_placeholder:
+            bind_fn = getattr(_bus, "roster_bind_session", None)
+            if callable(bind_fn):
+                row = bind_fn(
+                    conn, sc, cs,
+                    placeholder_session=canon_eff,
+                    subagent_id=subagent_id,
+                    role_profile=role_profile,
+                )
+            if row is not None:
+                canon_eff = str(row.get("child_session") or cs)
+        else:
+            if cs != canon_eff:
+                tip_fn = getattr(_bus, "roster_update_tip", None)
+                if callable(tip_fn):
+                    try:
+                        tip_fn(conn, canon_eff, cs, bump_compaction=False)
+                    except Exception:
+                        pass
+            # Re-activate a parked/spawning row so resolution sees the live seat.
+            write_fn = getattr(_bus, "roster_bind_session", None)
+            if callable(write_fn):
+                row = write_fn(conn, sc, cs, placeholder_session="", subagent_id=subagent_id, role_profile=role_profile)
+            if row is None:
+                row = getattr(_bus, "member_row", lambda *a, **k: None)(conn, sc, canon_eff)
+            if row is not None:
+                canon_eff = str(row.get("child_session") or canon_eff)
+    except Exception as exc:
+        logger.debug("seat child-session bind failed (%s / %s -> %s): %s", sc, canon, cs, exc)
+    try:
+        rs = _load_plugin_submodule("runtime_state")
+        bind_ram = getattr(rs, "_bind_session_to_scope", None) if rs is not None else None
+        if callable(bind_ram):
+            bind_ram(
+                cs,
+                root_swarm_id,
+                sc,
+                canonical=(canon_eff if canon_eff and canon_eff != cs else ""),
+                role_profile=role_profile,
+            )
+            if canon_eff and canon_eff != cs:
+                bind_ram(canon_eff, root_swarm_id, sc, role_profile=role_profile)
+    except Exception as exc:
+        logger.debug("seat RAM scope bind failed (%s / %s): %s", sc, cs, exc)
+    return {"ok": row is not None, "child_session": cs, "canonical": canon_eff, "member": row}
+
+
 def _submit_persistent_child_turn(
     *,
     root_swarm_id: str,
@@ -998,6 +1073,9 @@ def _submit_persistent_child_turn(
         worker_close = False
         effective_wake_text = wakeup_text
         lane_lease = ""
+        run_subagent_id = str(subagent_id or "")
+        seat_session_for_resume = str(canon_sid or "")
+        seat_role_for_resume = ""
         try:
             if _SHUTTING_DOWN:
                 with _RUNNERS_LOCK:
@@ -1429,6 +1507,28 @@ def _submit_persistent_child_turn(
                     scope_id, canon_sid, active_child, subagent_id=subagent_id, run_token=wake_token
                 )
 
+            # The host may assign a rebuilt/continued child a session id that differs from the
+            # roster's canonical child_session (or from a `spawning:` launch placeholder). Bind
+            # that live id to the roster row and in-RAM scope maps before the turn runs, so every
+            # hive_* call from the seat resolves the scope instead of reporting no_scope.
+            if active_child is not None:
+                try:
+                    active_sid = str(getattr(active_child, "session_id", "") or "").strip()
+                    if active_sid:
+                        seat_bind = bind_seat_child_session(
+                            conn,
+                            scope_id,
+                            canon_sid,
+                            active_sid,
+                            root_swarm_id=root_swarm_id,
+                            role_profile=str((m_now or {}).get("role_profile") or ""),
+                            subagent_id=run_subagent_id or str((m_now or {}).get("subagent_id") or ""),
+                        )
+                        seat_session_for_resume = str(seat_bind.get("canonical") or active_sid or canon_sid)
+                except Exception as exc:
+                    logger.debug("seat session bind before turn skipped (%s / %s): %s", scope_id, canon_sid, exc)
+            seat_role_for_resume = str((m_now or {}).get("role_profile") or "").strip().lower()
+
             # R-08: bind this run generation to the steps it now owns and carry the token
             # in a contextvar for the whole turn so hive_submit can fence stale owners.
             run_context_token = RUN_TOKEN_CTX.set(int(run_token or 0))
@@ -1557,6 +1657,40 @@ def _submit_persistent_child_turn(
                     with contextlib.suppress(Exception):
                         err_conn.close()
         finally:
+            # Coordinator resumption fallback: when a persistent seat turn ends (request
+            # finished or aborted), wake the coordinator/owner if they are parked or their turn
+            # already ended. The stop hook normally does this; this covers hosts where the stop
+            # hook is skipped or arrives under a different session id.
+            if seat_session_for_resume and seat_role_for_resume and seat_role_for_resume not in ("coordinator", "lead"):
+                try:
+                    from . import wake_steer as _ws
+                    rc = None
+                    rc_close = False
+                    rc, rc_close = _connect_for_scope(worker_db)
+                    if rc is not None:
+                        sc_row = _bus.scope_get(rc, scope_id) or {}
+                        owner_sid = str(sc_row.get("owner_session") or "")
+                        if (
+                            str(sc_row.get("state") or "") == "open"
+                            and not sc_row.get("closed_ts")
+                            and seat_session_for_resume != owner_sid
+                        ):
+                            _ws.resume_coordinator_after_seat(
+                                rc,
+                                root_swarm_id,
+                                scope_id,
+                                seat_session=seat_session_for_resume,
+                                step_id=0,
+                                status="turn_end",
+                                summary="seat turn ended",
+                                reason="seat_progress",
+                                ctx=ctx,
+                            )
+                    if rc_close and rc is not None:
+                        with contextlib.suppress(Exception):
+                            rc.close()
+                except Exception as exc:
+                    logger.debug("coordinator resume on worker exit skipped (%s / %s): %s", scope_id, canon_sid, exc)
             if worker_close and worker_conn is not None:
                 with contextlib.suppress(Exception):
                     worker_conn.close()

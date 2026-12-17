@@ -20,7 +20,7 @@ from .state import (
     _SESSION_COORDS_LOCK, _SLASH_OPT_IN_SESSIONS, _STICKY_PROMPT_MODE, _SUSPENDED_SCOPES,
     _SWARM_ARMED_HINT, _SWARM_DISCOVERY_SESSIONS, _SWARM_OPT_IN_SESSIONS, _TELEMETRY_CAP, _TOOL_CALL_COUNTED,
     _TOOL_CALL_ERR_COUNTED, _TOOL_CALL_INNER, _TOOL_CALL_LOCK, _TURN_MUTATING_CWD, _TURN_MUTATING_TERMINAL,
-    _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_get, _bus_mod, REARM_CAP, REARM_MAX_CHARS,
+    _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_get, _tip_alias_set, _bus_mod, REARM_CAP, REARM_MAX_CHARS,
     _SESSION_ROLE_PROFILES, _TERMINAL_CAP, _TERMINAL_TTL_SECONDS, _TIP_ALIAS_LOCK, _TIP_ALIAS_MAP,
     _loop_driver,
 )
@@ -101,6 +101,47 @@ def _is_in_ram_swarm_maps(session_id: str) -> bool:
     if isinstance(tip_to_canon, Mapping) and sid in tip_to_canon:
         return True
     return False
+
+def _bind_session_to_scope(
+    session_id: str,
+    root_swarm_id: str = "",
+    scope_id: str = "",
+    *,
+    canonical: str = "",
+    role_profile: str = "",
+) -> None:
+    """Bind a live seat session id (including a freshly rebuilt child id) to its scope in RAM.
+
+    The host may run a persistent seat under a session id that differs from the roster's
+    canonical ``child_session``: a launch placeholder, a cold relaunch, or a compacted tip.
+    Tool handlers and wake routing resolve through the in-RAM coordinates / tip alias first,
+    so an unbound real session reports ``no_scope`` even though the DB row exists. This helper
+    keeps the positive maps authoritative and clears any cached negative ("non-swarm") entry.
+    """
+    sid = str(session_id or "").strip()
+    canon = str(canonical or "").strip()
+    if not sid and not canon:
+        return
+    root = str(root_swarm_id or "").strip()
+    sc = str(scope_id or "").strip()
+    ids = tuple(dict.fromkeys(x for x in (sid, canon) if x))
+    if canon and sid and sid != canon:
+        try:
+            _tip_alias_set(sid, canon)
+        except Exception:
+            pass
+    for one in ids:
+        if root or sc:
+            with _SESSION_COORDS_LOCK:
+                _SESSION_COORDS[one] = (root, sc)
+                while len(_SESSION_COORDS) > _TELEMETRY_CAP:
+                    _SESSION_COORDS.pop(next(iter(_SESSION_COORDS)), None)
+        if role_profile:
+            with _SESSION_COORDS_LOCK:
+                _SESSION_ROLE_PROFILES[one] = str(role_profile).strip().lower()
+        _clear_non_swarm_seen(one)
+        _mark_recent_swarm_session(one)
+
 
 def _is_known_cold_session(session_id: str) -> bool:
     sid = str(session_id or "").strip()

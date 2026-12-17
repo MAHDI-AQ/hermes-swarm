@@ -205,6 +205,115 @@ def roster_promote_spawn(
     _b._partition_sync_member(conn, scope_id, out)
     return out
 
+def roster_bind_session(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    *,
+    placeholder_session: str = "",
+    subagent_id: str = "",
+    goal: str = "",
+    context: str = "",
+    toolsets: Any = None,
+    model: str = "",
+    provider: str = "",
+    endpoint: str = "",
+    root_parent_session_id: str = "",
+    allowed_paths: Any = None,
+    role_name: str = "",
+    role_profile: str = "",
+) -> dict[str, Any] | None:
+    """Bind a live seat session id to its roster row, promoting a launch placeholder if present.
+
+    The host can run a spawned seat under a session id that differs from the roster's canonical
+    ``child_session``: a spawn placeholder (``spawning:...`` / ``pending-...``), a cold relaunch,
+    or a compacted tip. This resolves the row by placeholder, exact child session, or subagent id;
+    promotes a placeholder to the live session (moving steps/claims/messages/cursors), or records
+    the live id as ``tip_session_id`` and re-activates the row so tool resolution finds the scope.
+    """
+    cs = str(child_session or "").strip()
+    sc_id = str(scope_id or "").strip()
+    if not cs or not sc_id:
+        return None
+    ph = str(placeholder_session or "").strip()
+    sub_id = str(subagent_id or "").strip()
+
+    def _lookup() -> dict[str, Any] | None:
+        if ph:
+            row = conn.execute("SELECT * FROM roster WHERE scope_id=? AND child_session=?", (sc_id, ph)).fetchone()
+            if row is not None:
+                return dict(row)
+        row = conn.execute(
+            "SELECT * FROM roster WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?))"
+            " ORDER BY (state!='retired') DESC, started_ts DESC LIMIT 1",
+            (sc_id, cs, cs),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+        if sub_id:
+            row = conn.execute(
+                "SELECT * FROM roster WHERE scope_id=? AND subagent_id=? AND state!='retired'"
+                " ORDER BY started_ts DESC LIMIT 1",
+                (sc_id, sub_id),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+        return None
+
+    row = _lookup()
+    if row is None:
+        return None
+    canon = str(row.get("child_session") or "").strip()
+    is_placeholder_canon = bool(canon and (canon.startswith("spawning:") or canon.startswith("pending-")))
+    if canon and canon != cs and (is_placeholder_canon or (ph and canon == ph)):
+        if ph and ph != canon:
+            # explicit placeholder was not the row's session (stale handle); still promote canon
+            pass
+        promoted = roster_promote_spawn(
+            conn,
+            sc_id,
+            canon,
+            cs,
+            subagent_id=sub_id or str(row.get("subagent_id") or ""),
+            goal=goal,
+            context=context,
+            toolsets=toolsets,
+            model=model,
+            provider=provider,
+            endpoint=endpoint,
+            root_parent_session_id=root_parent_session_id,
+            allowed_paths=allowed_paths,
+        )
+        if promoted is not None:
+            return promoted
+        return member_row(conn, sc_id, cs)
+
+    def _rebind() -> dict[str, Any] | None:
+        now, pid = _b._now(), os.getpid()
+        sets = ["tip_session_id=?", "last_seen_ts=?", "owner_pid=?", "boot_epoch_id=?", "orphaned=0"]
+        vals: list[Any] = [cs, now, pid, _b.BOOT_EPOCH_ID]
+        sets.append("subagent_id=COALESCE(NULLIF(?, ''), subagent_id)")
+        vals.append(sub_id)
+        sets.append("state=CASE WHEN state IN ('spawning','waiting','idle','sleeping','error','dormant') THEN 'active' ELSE state END")
+        sets.append("stopped_ts=NULL")
+        if role_name and not str(row.get("role_name") or "").strip():
+            sets.append("role_name=?")
+            vals.append(role_name.strip()[:128])
+        if role_profile and not str(row.get("role_profile") or "").strip():
+            sets.append("role_profile=?")
+            vals.append(role_profile.strip().lower())
+        vals.extend([sc_id, canon])
+        conn.execute(
+            f"UPDATE roster SET {', '.join(sets)} WHERE scope_id=? AND child_session=? AND state!='retired'",
+            tuple(vals),
+        )
+        return member_row(conn, sc_id, canon)
+
+    out = _b._run_immediate(conn, _rebind)
+    _b._partition_sync_member(conn, sc_id, out)
+    return out
+
+
 def roster_upsert(
     conn: sqlite3.Connection, scope_id: str, child_session: str, *, subagent_id: str | None = None,
     role_name: str = "", role_profile: str = "coder", parent_session: str = "", model: str = "",
