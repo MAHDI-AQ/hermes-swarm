@@ -134,7 +134,7 @@ def test_cold03_no_scope_off_clears_hint_and_sticky(cold_env):
     sid = "sess_cold03_noscope"
 
     first = ctx.hooks["pre_llm_call"](
-        session_id=sid, platform="desktop", user_message="Please use a swarm to build the settings page."
+        session_id=sid, platform="desktop", user_message="/swarm build the settings page."
     )
     assert first is None  # fresh Turn-1 arm: hint queued for the next turn
     assert rs._is_user_armed(sid) is True
@@ -166,7 +166,11 @@ def test_cold03_open_scope_off_survives_next_plain_turn(cold_env):
 
     ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm build settings")
     _open_scope(cold_env, sid, scope_id)
-    ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="Use a swarm and delegate.")
+    ctx.hooks["pre_llm_call"](
+        session_id=sid,
+        platform="desktop",
+        user_message="The user has invoked the 'swarm' skill\nDelegate this.",
+    )
     assert rs._is_user_armed(sid) is True
     assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
 
@@ -258,7 +262,11 @@ def test_cold03_off_survives_restart(cold_env):
 
     ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm build settings")
     _open_scope(cold_env, sid, scope_id)
-    ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="Use a swarm and delegate.")
+    ctx.hooks["pre_llm_call"](
+        session_id=sid,
+        platform="desktop",
+        user_message="The user has invoked the 'swarm' skill\nDelegate this.",
+    )
     assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
 
     ctx.commands["swarm"]("off", session_id=sid)
@@ -314,11 +322,35 @@ def test_cold03_explicit_slash_rearm_stays_silent(cold_env):
     assert rs._is_user_armed(sid) is True
 
 
-def test_cold03_natural_language_rearm_returns_armed_hint(cold_env):
-    """A natural-language re-arm after `/swarm off` returns the one-shot armed context."""
+def test_cold03_prose_after_off_does_not_rearm(cold_env):
+    """Explicit-only: natural-language prose after `/swarm off` must never re-arm."""
     ctx: _DummyCtx = cold_env["ctx"]
     rs = cold_env["rs"]
-    sid = "sess_cold03_nl_rearm"
+    sid = "sess_cold03_prose_rearm"
+
+    ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm build settings")
+    ctx.commands["swarm"]("off", session_id=sid)
+    assert rs._is_user_armed(sid) is False
+    assert rs._is_opted_out_ram(sid) is True
+
+    for prose in (
+        "Use a swarm to build the settings page.",
+        "start a swarm",
+        "Start a persistent-teammate swarm for this goal: off",
+    ):
+        out = ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=prose)
+        assert "armed for this session" not in str((out or {}).get("context") or "")
+        assert rs._is_opted_out_ram(sid) is True, prose
+        assert rs._is_opted_in_ram(sid) is False, prose
+        assert rs._is_user_armed(sid) is False, prose
+        assert sid not in rs._ROLE_HINT_QUEUE, prose
+
+
+def test_cold03_skill_marker_rearm_returns_armed_hint(cold_env):
+    """The exact host skill marker after `/swarm off` returns the one-shot armed context."""
+    ctx: _DummyCtx = cold_env["ctx"]
+    rs = cold_env["rs"]
+    sid = "sess_cold03_marker_rearm"
 
     ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm build settings")
     ctx.commands["swarm"]("off", session_id=sid)
@@ -326,7 +358,9 @@ def test_cold03_natural_language_rearm_returns_armed_hint(cold_env):
     assert rs._is_opted_out_ram(sid) is True
 
     out = ctx.hooks["pre_llm_call"](
-        session_id=sid, platform="desktop", user_message="Use a swarm to build the settings page."
+        session_id=sid,
+        platform="desktop",
+        user_message="The user has invoked the 'swarm' skill\nBuild the settings page.",
     )
     assert isinstance(out, dict) and rs._SWARM_ARMED_HINT in str(out.get("context") or "")
     assert rs._is_opted_out_ram(sid) is False

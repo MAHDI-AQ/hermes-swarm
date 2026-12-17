@@ -160,7 +160,7 @@ def _open_scope(ctx: _FakeCtx, session_id: str, scope_id: str, goal: str) -> str
     return str(payload["scope_id"])
 
 
-def _arm(ctx: _FakeCtx, session_id: str, message: str = "Use a swarm and delegate the build.") -> None:
+def _arm(ctx: _FakeCtx, session_id: str, message: str = "/swarm build the settings page.") -> None:
     ctx.hooks["pre_llm_call"](session_id=session_id, platform="desktop", user_message=message)
     assert init._is_user_armed(session_id) is True
 
@@ -270,7 +270,7 @@ def test_armed_session_without_scope_fails_closed_and_unblocks_after_close(cold_
     sid = "sess_cold08_unbound"
 
     # Armed, nothing opened yet: mutations must not be allowed to slip through.
-    _arm(ctx, sid, "Please use a swarm to build the settings page.")
+    _arm(ctx, sid, "/swarm build the settings page.")
 
     for tool_name, tool_args in (
         ("write_file", {"path": str(ws_dir / "unbound.py"), "content": "x=1\n"}),

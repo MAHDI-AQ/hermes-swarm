@@ -425,19 +425,24 @@ def test_nc29_nc30_nc31_opt_in_false_arming_and_disarm(guard_env):
     assert init._is_user_armed(sid_off) is False
     assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "pytest tests/ -q"}, session_id=sid_off) is None
 
-    # NC-31: Casual bug reports and quoted code must NOT arm; genuine task launches still DO arm
+    # NC-31: Casual bug reports, quoted code and natural-language prose must NOT arm; only
+    # explicit `/swarm ...` or the exact host skill marker arms.
     for benign in (
         "There is a bug with hermes-swarm on Windows",
         "It breaks globally, not just when using swarm!",
         "I noticed a weird glitch when using swarm yesterday",
         "Let's check `use a swarm` in hooks.py",
+        "Use a swarm to refactor the billing engine",
+        "start a swarm for this task",
+        "Start a persistent-teammate swarm for this goal: off",
+        "Build the API with a swarm",
+        "Feature Factory v5 (swarm edition)",
     ):
         assert hooks._is_explicit_swarm_opt_in_message(benign) is False, f"False opt-in on: {benign!r}"
     for real_launch in (
         "/swarm Build a React dashboard",
-        "Use a swarm to refactor the billing engine",
-        "Build the API with a swarm",
-        "Feature Factory v5 (swarm edition)",
+        "The user has invoked the 'swarm' skill\nBuild the API",
+        '[IMPORTANT: The user has invoked the "swarm" skill]\nShip it',
     ):
         assert hooks._is_explicit_swarm_opt_in_message(real_launch) is True, f"Missed opt-in on: {real_launch!r}"
 

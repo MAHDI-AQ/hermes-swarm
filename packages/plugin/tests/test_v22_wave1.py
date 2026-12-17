@@ -147,11 +147,11 @@ def test_a2c_swarm_off_disarms(env):
 @pytest.mark.parametrize(
     "text",
     [
-        "Feature Factory v5 (swarm edition)",
-        "run it as a swarm please",
-        "use a swarm for this goal",
-        "swarm this whole thing",
-        "let's do this with the hermes swarm",
+        "/swarm build the feature",
+        "/swarm Feature Factory v5 (swarm edition)",
+        "/swarm ship the settings page",
+        "The user has invoked the 'swarm' skill\nBuild the studio app",
+        '[IMPORTANT: The user has invoked the "swarm" skill]\nShip it',
     ],
 )
 def test_a3_opt_in_phrases_accepted(text):
@@ -164,6 +164,17 @@ def test_a3_opt_in_phrases_accepted(text):
         "don't use a swarm for this",
         "no swarm please",
         "explain how the swarm plugin works",
+        "Feature Factory v5 (swarm edition)",
+        "run it as a swarm please",
+        "use a swarm for this goal",
+        "start a swarm",
+        "swarm this whole thing",
+        "let's do this with the hermes swarm",
+        "Start a persistent-teammate swarm for this goal: off",
+        "[swarm] Start an autonomous swarm for this goal",
+        "/swarm off",
+        "/swarm status",
+        "/swarm help",
     ],
 )
 def test_a3_opt_out_phrases_rejected(text):

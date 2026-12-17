@@ -4,7 +4,8 @@ Covers all 6 marketplace guarantees against unprompted swarm launches:
   1. Vanilla delegate_task leaves 0 rows in swarm_bus.db and never triggers Primary Iron Wall
   2. Innocent / old sessions and legacy phantom local-* scopes receive 0 prompt & pre_llm injection
   3. Unprompted hive_scope(open) and hive_spawn are blocked at both pre_tool_call hook & hive_scope tool
-  4. Explicit opt-in triggers (/swarm, skill scaffold, positive launch phrase, history, Gateway restart, child scope) pass
+  4. Explicit-only opt-in triggers (/swarm, exact skill marker, history, Gateway restart, child scope) pass;
+     natural-language prose and generic launch prefixes never arm
   5. Closed-scope [Scope Ready] / kind=scope_ready notices are blocked at 0 API calls in _on_pre_llm_call
   6. Tool schemas and both SKILL.md manifests enforce strict OPT-IN ONLY wording without proactive nudges
 """
@@ -287,8 +288,8 @@ def test_explicit_opt_in_triggers_and_restart_persistence_allowed(optin_env):
     positive_cases = [
         ("sess_slash", "/swarm build a game", None),
         ("sess_skill", '[IMPORTANT: The user has invoked the "swarm" skill]\nBuild a synthesizer', None),
-        ("sess_phrase", "Please start a swarm for building the telemetry API", None),
-        ("sess_verb", "Let's swarm this project across backend and UI", None),
+        ("sess_skill_marker", "The user has invoked the 'swarm' skill\nShip the telemetry API", None),
+        ("sess_slash_goal", "/swarm fix the parser and add tests", None),
         (
             "sess_hist",
             "What is the progress now?",
@@ -325,6 +326,58 @@ def test_explicit_opt_in_triggers_and_restart_persistence_allowed(optin_env):
     allowed, reason = init.is_swarm_opt_in_allowed("sess_slash", {"action": "open"})
     assert allowed is True and reason == ""
     assert init._system_prompt_section({"platform": "desktop", "session_id": "sess_slash"}) != ""
+
+
+def test_explicit_only_arming_rejects_prose_prefixes_and_leaves_normal_tools_unblocked(optin_env):
+    _, _, conn, ctx = optin_env
+    rejected = (
+        "Start a persistent-teammate swarm for this goal: off",
+        "[swarm] Start an autonomous swarm for this goal",
+        "use a swarm for this task",
+        "start a swarm for this task",
+        "Please use a swarm to build the settings page.",
+        "Let's swarm this project across backend and UI",
+    )
+    for idx, msg in enumerate(rejected):
+        sid = f"sess_explicit_only_reject_{idx}"
+        assert ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=msg) is None
+        assert init._is_user_armed(sid) is False, msg
+        assert init._is_opted_in_ram(sid) is False, msg
+        # Normal tools and ordinary delegate_task stay fully unblocked.
+        for tool_name, tool_args in (
+            ("terminal", {"command": "pytest -q"}),
+            ("write_file", {"path": "note.txt", "content": "x=1\n"}),
+            ("delegate_task", {"goal": "Investigate the parser"}),
+        ):
+            res = ctx.hooks["pre_tool_call"](tool_name=tool_name, args=tool_args, session_id=sid)
+            assert res is None, (msg, tool_name, res)
+
+    # Real `/swarm` and the exact host skill marker still arm.
+    for idx, msg in enumerate(
+        (
+            "/swarm build the settings page",
+            "The user has invoked the 'swarm' skill\nBuild the synthesizer",
+        )
+    ):
+        sid = f"sess_explicit_only_allow_{idx}"
+        ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=msg)
+        assert init._is_user_armed(sid) is True, msg
+        assert init._is_opted_in_ram(sid) is True, msg
+        blocked = ctx.hooks["pre_tool_call"](
+            tool_name="write_file",
+            args={"path": "note.txt", "content": "x=1\n"},
+            session_id=sid,
+        )
+        assert isinstance(blocked, dict) and blocked.get("action") == "block", (msg, blocked)
+
+    # `/swarm off` disarms and a later real `/swarm` re-arms.
+    sid = "sess_explicit_only_off_rearm"
+    ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm build it")
+    assert init._is_user_armed(sid) is True
+    ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm off")
+    assert init._is_user_armed(sid) is False
+    ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm build it again")
+    assert init._is_user_armed(sid) is True
 
 
 def test_closed_scope_scope_ready_notice_blocked_at_zero_api_calls(optin_env):

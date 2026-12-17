@@ -227,9 +227,9 @@ def test_v13_version_lockstep_and_tool_namespaces():
 def test_v13_dynamic_relaylab_activation_kv_cache_sticky_and_same_turn(v13_env):
     tmp_path, ws_dir, ctx = v13_env
     sid = "sess_relaylab_dyn"
-    # Phrase triggers dynamic delegation cleanly without explicit opt-in regex so Turn-1 sticky prefix freezes to ""
+    # Natural prose on Turn-1 no longer arms (explicit-only): sticky prefix freezes to "" and nothing is written.
     prompt = "Assemble a lean cross-functional team to build RelayLab from end to end."
-    phrase_prompt = "How to run this swarm smoothly? Assemble a lean cross-functional team to build RelayLab."
+    phrase_prompt = "/swarm build RelayLab from end to end."
 
     # 1. Cold Turn-1 without /swarm writes 0 disk files and freezes prompt section to "" for KV-cache safety
     assert ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=prompt) is None
@@ -242,9 +242,18 @@ def test_v13_dynamic_relaylab_activation_kv_cache_sticky_and_same_turn(v13_env):
     with init._OPT_IN_LOCK:
         assert init._STICKY_PROMPT_MODE.get(sid) is False
 
-    # Natural swarm phrasing without /swarm also activates cleanly
+    # Natural prose never arms; a real `/swarm` command activates cleanly.
+    sid_prose = "sess_relaylab_prose"
+    assert ctx.hooks["pre_llm_call"](
+        session_id=sid_prose,
+        platform="desktop",
+        user_message="How to run this swarm smoothly? Assemble a lean cross-functional team to build RelayLab.",
+    ) is None
+    assert init._is_user_armed(sid_prose) is False
+    assert init._is_opted_in_ram(sid_prose) is False
     sid_phrase = "sess_relaylab_phrase"
     assert ctx.hooks["pre_llm_call"](session_id=sid_phrase, platform="desktop", user_message=phrase_prompt) is None
+    assert init._is_user_armed(sid_phrase) is True
     assert json.loads(tools.hive_scope({"action": "open", "goal": "RelayLab phrase", "scope_id": "sw-relay-phrase"}, session_id=sid_phrase))["ok"] is True
 
     # 2. Same-turn activation via hive_scope(open) returns dynamic orchestration_guidance and activates hooks immediately

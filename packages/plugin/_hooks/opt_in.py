@@ -15,10 +15,14 @@ from .facade import import_plugin_module as _import_plugin_module
 
 _policies = _import_plugin_module(__package__, "policies")
 _rs = _import_plugin_module(__package__, "runtime_state")
-_SKILL_SWARM_INVOKED_RE = re.compile(
-    r"""(?:\bThe user has invoked the ["']swarm["'] skill\b|^/swarm(?:\s|$))""",
+# Explicit-only arming: a real `/swarm` slash command at the start of the user body, or the exact
+# host-injected skill marker. Prose mentions ("use a swarm", "start a swarm") and the old generic
+# launch prefixes must never arm Vision-Only Primary.
+_SWARM_SKILL_MARKER_RE = re.compile(
+    r"""\bThe user has invoked the ['"]swarm['"] skill\b""",
     re.IGNORECASE,
 )
+_SLASH_SWARM_AT_START_RE = re.compile(r"^/swarm(?:\s|$)", re.IGNORECASE)
 _SWARM_STATUS_CMD_RE = re.compile(
     r"^/swarm(?:-status|\s+(?:status|stop|off|disarm|suspend|resume|help)\b)",
     re.IGNORECASE,
@@ -41,7 +45,6 @@ _SYNTHETIC_USER_FRAME_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_MARKDOWN_FENCE_OR_CODE_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
 _OPT_IN_NEGATION_RE = re.compile(
     r"(?:"
     r"\b(?:don't|do\s+not|didn't|did\s+not|never|not|without|no|stop|cancel|disable|avoid|skip)\s+(?:\w+\s+){0,3}swarm\b"
@@ -64,57 +67,6 @@ _OPT_IN_DIAGNOSTIC_QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 _OPT_IN_QUESTION_RE = _OPT_IN_DIAGNOSTIC_QUESTION_RE
-_OPT_IN_LAUNCH_RE = re.compile(
-    r"(?:"
-    r"\b(?:use|start|launch|run|create|spin\s+up|open|invoke|activate|trigger|deploy)\s+"
-    r"(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm(?!-[\w])"
-    r"|\b(?:run|build|implement|fix|refactor|ship|do|solve|handle|execute|audit|review|write|make|work\s+on)\b[^.\n?!]{0,60}"
-    r"\b(?:with|via|using|as)\s+(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm(?!-[\w])"
-    r"|\bswarm\s+(?:this|it|them|the\s+(?:task|project|repo|app|codebase)|our\s+agents|a\s+team)\b"
-    # COLD-05: a bare `swarm mode` is Docker/Kubernetes product vocabulary, never a request.
-    # Only the Hermes-qualified form ("hermes swarm mode" / "hermes-swarm mode") may arm.
-    r"|\bhermes[- ]?swarm\s+(?:edition|mode)\b"
-    # `swarm edition` stays a Hermes-only product label (v22 A3); no Docker/K8s product says it.
-    r"|\bswarm\s+edition\b"
-    # FRIC-05: natural launch phrasings. "spawn/assemble/get/have a swarm", "put a swarm on it".
-    # `(?!-[\w])` keeps hyphenated package identifiers (`swarm-js`, `swarm-cli`, `swarm-*`) out:
-    # "npm i swarm-js" is a dependency, not a request. A closed negative list keeps the idioms
-    # ("a swarm of bees", "a swarm of errors") from arming a launch.
-    r"|\b(?:spawn|assemble|convene|stand\s+up|put(?:\s+together)?|bring\s+up|get|have|form|raise)\s+"
-    r"(?:(?:me|us|myself)\s+)?(?:(?:a|the|an|this|that|our|my|new|whole)\s+){0,2}(?:hermes[- ]?)?swarm(?!-[\w])"
-    r"(?!\s+of\s+(?:bees?|birds?|errors?|bugs?|issues?|alerts?|notifications?|warnings?|"
-    r"messages?|emails?|tweets?|prompts?|requests?|tests?|failures?|problems?)\b)"
-    # FRIC-05: "a swarm of <roles>" / "a swarm of 5 agents" — the role noun is what makes it a
-    # crew request rather than scenery, so the list is closed on purpose.
-    r"|\b(?:(?:a|the|an|this|that|our|my|new|whole)\s+)?swarm\s+of\s+"
-    r"(?:\d+\s+|a\s+few\s+|several\s+)?(?:agents?|sub-?agents?|teammates?|coders?|developers?|"
-    r"engineers?|workers?|helpers?|specialists?|researchers?|reviewers?|verifiers?|testers?|analysts?)\b"
-    # FRIC-05: "put a team of agents on it" — the same intent expressed without the word swarm.
-    r"|\b(?:put|set|task|have|get|assemble|spin\s+up|stand\s+up|organi[sz]e|form|create|build|manage)\s+"
-    r"(?:(?:me|us)\s+)?(?:(?:a|the|an|this|that|our|my|new)\s+)?team\s+of\s+"
-    r"(?:\d+\s+|several\s+|a\s+few\s+|three\s+|four\s+|five\s+)?(?:\w+\s+){0,2}?"
-    r"(?:agents?|sub-?agents?|teammates?|coders?|developers?|engineers?)\b"
-    r")",
-    re.IGNORECASE,
-)
-# COLD-05: Docker Swarm / Kubernetes "swarm mode" talk must never arm Vision-Only Primary.
-# A product-scoped `swarm` mention is blanked out before _OPT_IN_LAUNCH_RE runs, so a message
-# that both names Docker and asks for a real swarm ("Use a swarm to update docker-compose.yml")
-# still arms, while "How do I enable Docker Swarm mode?" cannot.
-_PRODUCT_SWARM_TERM_RE = re.compile(
-    r"\b(?:docker(?:\s*[- ]?\s*compose)?|k8s|kubernetes)\b",
-    re.IGNORECASE,
-)
-# A `swarm` word that is not already part of the Hermes product name (hermes-swarm).
-_BARE_SWARM_RE = re.compile(r"(?<!hermes-)(?<!hermes )\bswarm\b", re.IGNORECASE)
-_PRODUCT_SWARM_PHRASE_RE = re.compile(
-    r"(?:"
-    r"\b(?:docker(?:\s*[- ]?\s*compose)?|k8s|kubernetes)\b\s*(?:'s\s+)?(?<!hermes-)(?<!hermes )\bswarm\b"
-    r"|(?<!hermes-)(?<!hermes )\bswarm\b\s+(?:mode|clusters?|services?|nodes?|managers?|workers?|stacks?|overlay|tasks?)\b"
-    r"[^\n]{0,40}?\b(?:docker(?:\s*[- ]?\s*compose)?|k8s|kubernetes)\b"
-    r")",
-    re.IGNORECASE,
-)
 _ATTACHED_CONTEXT_SPLIT_RE = re.compile(r"(?:^|\r?\n)--- Attached Context ---(?:\r?\n|$)")
 _CONTEXT_WARNINGS_SPLIT_RE = re.compile(r"(?:^|\r?\n)--- Context Warnings ---(?:\r?\n|$)")
 _ATTACHED_HEADER_SPLIT_RE = re.compile(
@@ -195,43 +147,16 @@ def _is_synthetic_user_frame(text: Any) -> bool:
 
 
 def _is_slash_or_skill_segment(segment: str) -> bool:
+    """Explicit-only arming: `/swarm ...` at the segment start, or the exact host skill marker."""
     s = str(segment or "").strip()
     if not s or _SWARM_STATUS_CMD_RE.match(s):
         return False
-    if s.startswith(("Start a persistent-teammate swarm for ", "[swarm] Start an autonomous")):
-        return True
-    return bool(_SKILL_SWARM_INVOKED_RE.search(s))
-
-
-def _strip_product_swarm_phrases(text: str) -> str:
-    """Blank Docker/Kubernetes `swarm` mentions so product talk can never look like a launch."""
-    if not _PRODUCT_SWARM_PHRASE_RE.search(text):
-        return text
-    return _PRODUCT_SWARM_PHRASE_RE.sub(" ", text)
-
-
-def _is_product_swarm_mode_talk(text: str) -> bool:
-    """True when every bare `swarm` mention belongs to a Docker/Kubernetes product phrase (COLD-05)."""
-    if not _BARE_SWARM_RE.search(text) or not _PRODUCT_SWARM_TERM_RE.search(text):
-        return False
-    return not _BARE_SWARM_RE.search(_strip_product_swarm_phrases(text))
+    return bool(_SLASH_SWARM_AT_START_RE.match(s) or _SWARM_SKILL_MARKER_RE.search(s))
 
 
 def _is_opt_in_text_segment(segment: str) -> bool:
-    s = str(segment or "").strip()
-    if not s or _SWARM_STATUS_CMD_RE.match(s):
-        return False
-    if _is_slash_or_skill_segment(s):
-        return True
-    if _OPT_IN_NEGATION_RE.search(s) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(s):
-        return False
-    # Strip markdown code blocks/inline code so quoting `use a swarm` in prose never arms swarm.
-    prose = _MARKDOWN_FENCE_OR_CODE_RE.sub(" ", s)
-    # COLD-05: "docker swarm", "docker-compose … swarm mode", "k8s/kubernetes swarm" are
-    # third-party product talk, not a request to launch the Hermes swarm.
-    if _is_product_swarm_mode_talk(prose):
-        return False
-    return bool(_OPT_IN_LAUNCH_RE.search(_strip_product_swarm_phrases(prose)))
+    """Explicit-only: only an actual `/swarm` command or the host skill marker arms the session."""
+    return _is_slash_or_skill_segment(segment)
 
 
 def _is_slash_or_skill_opt_in_message(text: Any) -> bool:

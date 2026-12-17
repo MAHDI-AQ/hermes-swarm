@@ -301,10 +301,12 @@ def test_v23_a2_opt_in_skill_view_unlock_and_suspend_resume(v23_env):
     blk_skill = _pre_tool(ctx, "hive_scope", {"action": "open", "scope_id": "sw-v23-nope", "goal": "no"}, sid)
     assert isinstance(blk_skill, dict) and blk_skill.get("action") == "block"
 
-    # Plain-text opt-in arms Primary
+    # Explicit `/swarm` opt-in arms Primary (natural-language prose never does)
     ctx.cfg["activation_mode"] = "dynamic"
     runtime_state._maybe_refresh_config(force=True)
     assert _pre_llm(ctx, session_id=sid, user_message="use swarm to build this module") is None
+    assert runtime_state._is_opted_in_ram(sid) is False
+    assert _pre_llm(ctx, session_id=sid, user_message="/swarm build this module") is None
     assert runtime_state._is_opted_in_ram(sid) is True
     op = json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-v23-a2", "goal": "Build module"}, session_id=sid))
     assert op["ok"] is True
