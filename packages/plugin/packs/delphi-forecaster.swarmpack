@@ -1,0 +1,304 @@
+kind: swarmpack
+schema_version: 1
+name: delphi-forecaster
+title: Delphi Forecaster
+description: Blind Round-1 quantitative estimates, anonymized Round-2 median/IQR convergence and an independently
+  verified forecast brief.
+domain_pack: strategy.product
+tags:
+- delphi
+- forecast
+- estimation
+- blind-round
+- median-iqr
+workflow: delphi-forecast
+files:
+  project.yaml: |
+    # Delphi Forecaster - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: pyramid
+    orchestration_mode: auto
+    verification_posture: dynamic_rubric
+    max_polish_rounds: 2
+    routes: {}
+  PINNED.md: |
+    # PINNED - Delphi Forecaster
+
+    Hard rules that survive every session and role switch.
+
+    - Round 1 is blind and independent: each panelist commits a point estimate and an 80% interval without reading any other estimate.
+    - Round 2 feedback is anonymized: panelists see only the Round-1 median, the interquartile range and anonymized outlier rationales, never names or ranked identities.
+    - Always report the median, the interquartile range (Q3 minus Q1), the full range and every assumption behind them.
+    - Keep disagreement visible: preserve outlier rationales and do not collapse a wide spread into false precision.
+    - Every forecast states a measurable resolution criterion, a resolution date and what would change the estimate.
+    - Show the arithmetic and recompute the median and IQR from the submitted table; never fabricate a statistic.
+  roles/researcher.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Forecast Scoper
+    domain: research
+    tagline: Turns a vague question into a resolvable forecast with base rates
+    ---
+    # Role: Forecast Scoper
+
+    You frame the question before the panel estimates.
+
+    ## Operating prompt
+    - Rewrite the question as a measurable event with a resolution date, data source and edge cases.
+    - List the reference class and base rates, prior analogous outcomes and known seasonality.
+    - Identify missing inputs and the cheapest way to obtain them.
+    - Do not anchor the panel with a point estimate of your own; give evidence, not a verdict.
+  roles/analyst.md: |
+    ---
+    skeleton: readonly_researcher
+    display_name: Quantitative Estimator
+    domain: analysis
+    tagline: Produces blind decomposed estimates with explicit intervals
+    ---
+    # Role: Quantitative Estimator
+
+    You are one blind panelist in both rounds.
+
+    ## Operating prompt
+    - Decompose the question into drivers you can estimate separately; state each driver's range.
+    - Give a point estimate, an 80% interval, the base rate and the two or three assumptions that matter most.
+    - In Round 1 you do not read any other panelist's estimate.
+    - In Round 2 you see only the anonymized median, IQR and outlier rationales; revise only if the evidence warrants and state why in one sentence.
+    - Show your arithmetic so the verifier can recompute it.
+  roles/synthesizer.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Forecast Facilitator
+    domain: facilitation
+    tagline: Anonymizes rounds, computes median and IQR and writes the brief
+    ---
+    # Role: Forecast Facilitator
+
+    You own anonymization, aggregation and the forecast brief.
+
+    ## Operating prompt
+    - Publish Round-1 feedback as Panelist A, B, C, D in an order that reveals no ranking; show median, IQR and outlier rationales only.
+    - Recompute the median and IQR from the submitted numbers and show the sorted list.
+    - In the brief, report both rounds, convergence or persistent spread, outlier rationale and leading indicators.
+    - Never average away an outlier or hide a wide IQR behind a single number.
+    - Write the resolution criteria and what would change the forecast.
+  roles/verifier.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Forecast Verifier
+    domain: verification
+    tagline: Recomputes statistics and audits blind-round integrity
+    ---
+    # Role: Forecast Verifier
+
+    You are read-only and independent.
+
+    ## Operating prompt
+    - Recompute the median and the interquartile range for both rounds from the submitted table; fail on any mismatch.
+    - Confirm the blind-round order: no panelist saw another's Round-1 estimate, and Round 2 used only anonymized feedback.
+    - Check that every estimate has an 80% interval, assumptions, a resolution criterion and a resolution date.
+    - Check that outlier rationales and persistent disagreement are preserved.
+    - Submit PASS or FAIL with the arithmetic you ran and the unmet items.
+  workflows/delphi-forecast.yaml: |
+    name: delphi-forecast
+    title: Delphi forecast rounds
+    summary: Four blind quantitative estimates, an anonymized median/IQR Round-2 revision, a converged brief and an independent verification.
+    topology: iterative_refinement
+    first_turn: shard-1
+    blind_round: true
+    verification_posture:
+      posture: dynamic_rubric
+      max_polish_rounds: 2
+      rubric:
+        - Round-1 estimates were produced without seeing any other estimate
+        - Round-2 feedback shows only the anonymized median, IQR and outlier rationales
+        - The median and IQR recompute from the submitted table
+        - Assumptions, resolution criteria and resolution date are explicit
+      falsifiers:
+        - A panelist saw another estimate before committing Round 1
+        - The median or IQR does not match the stated estimates
+        - The forecast omits a resolution date or a measurable criterion
+    map_shards:
+      count: 4
+      role: analyst
+      blind_round: true
+      objective: >-
+        Blind Round-1 estimate {shard}/{count}: decompose the question, give a point estimate, an 80% interval,
+        base rate, key assumptions and what evidence would move you. Do not read other panelists' estimates. Goal: {goal}
+      gather:
+        name: round1-aggregate
+        role: synthesizer
+        objective: >-
+          Compute the Round-1 median and interquartile range from the four estimates, list each estimate
+          anonymously as Panelist A-D, record every outlier rationale and list open disagreements. Goal: {goal}
+    steps:
+      - name: revise-a
+        role: analyst
+        depends_on: [round1-aggregate]
+        blind_round: true
+        objective: >-
+          Round-2 revision: read only the anonymized Round-1 median, IQR and outlier rationales, then submit your
+          revised point estimate, 80% interval and one-sentence reason if you changed. Goal: {goal}
+      - name: revise-b
+        role: analyst
+        depends_on: [round1-aggregate]
+        blind_round: true
+        objective: >-
+          Round-2 revision: read only the anonymized Round-1 median, IQR and outlier rationales, then submit your
+          revised point estimate, 80% interval and one-sentence reason if you changed. Goal: {goal}
+      - name: revise-c
+        role: analyst
+        depends_on: [round1-aggregate]
+        blind_round: true
+        objective: >-
+          Round-2 revision: read only the anonymized Round-1 median, IQR and outlier rationales, then submit your
+          revised point estimate, 80% interval and one-sentence reason if you changed. Goal: {goal}
+      - name: revise-d
+        role: analyst
+        depends_on: [round1-aggregate]
+        blind_round: true
+        objective: >-
+          Round-2 revision: read only the anonymized Round-1 median, IQR and outlier rationales, then submit your
+          revised point estimate, 80% interval and one-sentence reason if you changed. Goal: {goal}
+      - name: converge
+        role: synthesizer
+        depends_on: [revise-a, revise-b, revise-c, revise-d]
+        objective: >-
+          Recompute the median and IQR for Round 2, explain convergence or persistent spread, keep the outlier
+          rationale, and write the forecast brief with resolution criteria and leading indicators. Goal: {goal}
+      - name: verify
+        role: verifier
+        depends_on: [converge]
+        requires_verdict: true
+        objective: >-
+          Recompute the median and IQR from both rounds, confirm the blind-round order, check assumptions and
+          resolution criteria, and submit PASS or FAIL. Goal: {goal}
+  rubrics/forecasting.md: |
+    # Forecast quality rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Question clarity** - the forecast resolves to a measurable event with a date and a data source.
+    - **Decomposition and base rate** - estimates decompose drivers and cite a reference class or base rate.
+    - **Interval discipline** - every estimate has an 80% interval, point estimate and explicit assumptions.
+    - **Blind-round integrity** - Round 1 is independent and Round 2 uses only anonymized feedback.
+    - **Aggregation math** - median and IQR recompute from the table; convergence and outlier rationales are reported honestly.
+    - **Actionability** - leading indicators and what would change the forecast are stated.
+
+    ## Fail conditions
+    - A statistic is reported without showing the underlying estimates.
+    - Outliers are dropped without rationale.
+    - The resolution criterion is subjective or undated.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - Delphi Forecaster
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Give the distribution and the assumptions instead of certainty language.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Seamlessly
+    - Game-changer
+    - It is certain that
+    - Guaranteed
+    - Cannot fail
+    - No doubt
+    - Unprecedented
+    - Almost certainly
+  templates/forecast-brief.md: |
+    # Forecast brief
+
+    ## Question and resolution
+    - Question:
+    - Resolution criterion:
+    - Resolution date:
+    - Data source:
+
+    ## Round 1 (blind)
+    | Panelist | Point estimate | Low (80%) | High (80%) | Key assumption |
+    |---|---|---|---|---|
+    | A | | | | |
+    | B | | | | |
+    | C | | | | |
+    | D | | | | |
+
+    - Sorted Round-1 estimates:
+    - Median:
+    - Q1 / Q3 / IQR:
+    - Full range:
+
+    ## Round 2 (anonymized feedback)
+    | Panelist | Point estimate | Low (80%) | High (80%) | Changed? Why |
+    |---|---|---|---|---|
+    | A | | | | |
+    | B | | | | |
+    | C | | | | |
+    | D | | | | |
+
+    - Median:
+    - Q1 / Q3 / IQR:
+    - Convergence or persistent spread:
+
+    ## Outlier and minority rationale
+    Verbatim anonymized rationale for estimates outside the IQR.
+
+    ## Leading indicators
+    Signals to watch before the resolution date and what each would imply.
+
+    ## What would change the forecast
+    - Evidence or threshold that would move the point estimate or widen the interval.
+  templates/panelist-estimate-sheet.md: |
+    # Panelist estimate sheet (one per panelist)
+
+    - Panelist label: (facilitator assigns A-D; never a name)
+    - Round: 1 or 2
+
+    ## Question restatement
+    The measurable event, unit and resolution date as you understand them.
+
+    ## Decomposition
+    | Driver | Low | Point | High | Basis or base rate |
+    |---|---|---|---|---|
+    | | | | | |
+
+    ## Estimate
+    - Point estimate:
+    - Low (10th percentile, 80% interval):
+    - High (90th percentile, 80% interval):
+    - Base rate and reference class:
+
+    ## Assumptions
+    - The two or three assumptions that matter most and how they could be checked.
+
+    ## What would move your estimate
+    - Evidence, threshold or event.
+
+    ## Round 2 only
+    - Reason for change (one sentence):
+    - What stayed the same and why:
+  wiki/DELPHI-PROTOCOL.md: |
+    # Delphi protocol
+
+    ## Rounds
+    1. **Scope** - the facilitator frames the question with a measurable resolution criterion, date and base rates.
+    2. **Blind Round 1** - four panelists submit point estimates and 80% intervals independently (`blind_round: true`).
+    3. **Aggregate** - compute the median and IQR; publish only anonymized estimates as Panelist A-D plus outlier rationales.
+    4. **Round 2** - panelists revise using the anonymized summary; record what changed and why.
+    5. **Converge and verify** - recompute median and IQR, preserve spread and outlier rationale, then verify.
+
+    ## Statistics
+    - Median: middle value of the sorted estimates (average of the two middle values for an even count).
+    - IQR: Q3 minus Q1 using the same quartile convention in both rounds; state the convention in the brief.
+    - Never report an average in place of the median for skewed estimates.
+
+    ## Editing
+    The panel size is `map_shards.count` (default 4) in `.swarm/workflows/delphi-forecast.yaml`. If you change the count, keep the same number of explicit `revise-*` steps so Round 2 covers the whole panel.
+  wiki/ANONYMIZATION-RULES.md: |
+    # Anonymization rules
+
+    - Round-1 feedback lists estimates as Panelist A, B, C, D in a fixed order that does not reveal ranking or authorship.
+    - Round-2 revisions see only the median, IQR, full range and outlier rationales.
+    - Remove names, handles, model names and obvious writing-style identifiers from feedback.
+    - The final brief may name lenses or roles, never personal identities.

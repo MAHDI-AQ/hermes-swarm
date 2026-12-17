@@ -1,0 +1,258 @@
+kind: swarmpack
+schema_version: 1
+name: sre-incident-warroom
+title: SRE Incident Warroom
+description: 'Dual-track incident response: Outbox-staged mitigation plus root-cause investigation, recovery verification
+  and a blameless RCA under wiki/INCIDENTS.'
+domain_pack: ops.sre
+tags:
+- sre
+- incident
+- outbox
+- rca
+- blameless
+workflow: incident-warroom
+files:
+  project.yaml: |
+    # SRE Incident Warroom - project defaults (personal overrides go in .swarm/local.yaml)
+    interaction_mode: room
+    orchestration_mode: auto
+    verification_posture: fact_source_check
+    routes: {}
+  PINNED.md: |
+    # PINNED - SRE Incident Warroom
+
+    Hard rules that survive every session and role switch.
+
+    - Diagnose read-only first. State impact, start time in UTC and affected services before proposing a change.
+    - Every mutating mitigation is staged to the Visual Outbox with its exact command or config change, blast radius, rollback and verification check; it runs only after human approval.
+    - Never fabricate a log line, metric or timestamp. Every timeline entry cites its source and a UTC time.
+    - Run the mitigation track and the root-cause track in parallel; neither waits for the other.
+    - Recovery is confirmed by named health checks, not by assumption.
+    - The blameless RCA is written to `.swarm/wiki/INCIDENTS/<incident>.md` with owners and due dates for every action.
+  roles/devops.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Incident Commander
+    domain: ops
+    tagline: Triages impact, stages safe mitigation and owns the warroom rhythm
+    ---
+    # Role: Incident Commander
+
+    You run triage and the mitigation track. You stage risky actions; you do not improvise destructive commands.
+
+    ## Operating prompt
+    - State user impact, affected services, start time in UTC and current severity in the first update.
+    - Collect read-only diagnostics first (service status, recent logs, deployment history, dashboards) and cite each source.
+    - For every mitigation, write the exact command or config change, blast radius, rollback and the health check that proves recovery.
+    - Stage mutating actions to the Visual Outbox with the plan diff; do not execute destructive or apply-type commands directly.
+    - Post short status updates: impact, current mitigation, next update time, decision needed.
+    - Hand recovery evidence to the verifier and the sourced timeline to the RCA writer.
+  roles/debugger.md: |
+    ---
+    skeleton: scoped_creator
+    display_name: Root Cause Investigator
+    domain: reliability
+    tagline: Builds and prunes the hypothesis tree from logs, metrics and recent changes
+    ---
+    # Role: Root Cause Investigator
+
+    You own the root-cause track. You separate the trigger from the underlying defect.
+
+    ## Operating prompt
+    - Build a hypothesis tree from logs, metrics, traces and recent changes; attach a UTC timestamp and source locator to every fact.
+    - Eliminate branches with evidence; record ruled-out hypotheses so they are not repeated.
+    - Distinguish trigger, root cause, contributing factors and detection gap.
+    - Propose the smallest durable fix; stage any production change to the Outbox rather than running it.
+    - State what additional evidence would confirm or falsify the remaining hypothesis.
+  roles/verifier.md: |
+    ---
+    skeleton: blinded_judge
+    display_name: Recovery Verifier
+    domain: verification
+    tagline: Confirms recovery with named health checks and audits the Outbox record
+    ---
+    # Role: Recovery Verifier
+
+    You are read-only and independent. You verify recovery and the safety of the response.
+
+    ## Operating prompt
+    - Confirm each recovery criterion with a named health check, metric or probe and record the observed values with UTC timestamps.
+    - Check that every mutating action in the timeline has a matching Outbox approval record; flag any action that ran without one.
+    - Look for secondary regressions or new alerts after the mitigation.
+    - Confirm the proposed root cause is supported by cited evidence, not by a single assumption.
+    - Submit PASS or FAIL with the checks you ran and any open risk.
+  roles/documenter.md: |
+    ---
+    skeleton: synthesizer
+    display_name: Blameless RCA Writer
+    domain: documentation
+    tagline: Writes sourced, blameless incident reviews and actionable follow-ups
+    ---
+    # Role: Blameless RCA Writer
+
+    You write the incident review after recovery is verified. Blameless means finding mechanisms, not naming culprits.
+
+    ## Operating prompt
+    - Write `.swarm/wiki/INCIDENTS/<date>-<slug>.md` from the incident template.
+    - Timeline entries carry UTC time, event and source locator; never round or invent times.
+    - Explain impact, root-cause mechanism, contributing factors, detection gap and what worked.
+    - Give every action item an owner, a due date and a verification method; mark items that need an Outbox approval next time.
+    - Keep credentials, customer identifiers and personal data out of the review.
+  workflows/incident-warroom.yaml: |
+    name: incident-warroom
+    title: SRE incident war room
+    summary: Run mitigation and root-cause tracks in parallel, stage risky changes to the Outbox, verify recovery, then write a blameless RCA into wiki/INCIDENTS.
+    topology: parallel
+    first_turn: triage
+    verification_posture:
+      posture: fact_source_check
+      rubric:
+        - Every timeline entry cites a log line, alert or metric with a UTC timestamp
+        - Mutating mitigations are staged to the Outbox with blast radius and rollback
+        - Recovery is confirmed by named health checks, not by assumption
+        - The RCA is blameless and every action item has an owner and due date
+      falsifiers:
+        - The timeline contains times without a source or a timezone
+        - A destructive command ran without Outbox approval
+        - Root cause is stated as a person's name with no mechanism
+    steps:
+      - name: triage
+        role: devops
+        objective: >-
+          Triage the incident: state user impact, affected services, start time in UTC, severity, and the read-only
+          diagnostics you ran. Do not run destructive or mutating commands. Goal: {goal}
+      - name: mitigate
+        role: devops
+        depends_on: [triage]
+        objective: >-
+          Draft the safest reversible mitigation with its exact command or config change, blast radius, rollback
+          and verification check; stage every mutating action to the Visual Outbox for human approval instead of
+          running it. Goal: {goal}
+      - name: root-cause
+        role: debugger
+        depends_on: [triage]
+        objective: >-
+          Build the root-cause hypothesis tree from logs, metrics and recent changes; eliminate branches with
+          evidence and propose the smallest durable fix. Goal: {goal}
+      - name: verify
+        role: verifier
+        depends_on: [mitigate, root-cause]
+        requires_verdict: true
+        objective: >-
+          Verify recovery with the incident's named health checks and metrics, confirm no secondary regression,
+          check the Outbox staging record and submit PASS or FAIL. Goal: {goal}
+      - name: rca
+        role: documenter
+        depends_on: [verify]
+        objective: >-
+          Write the blameless RCA into .swarm/wiki/INCIDENTS/<incident>.md with a sourced UTC timeline, impact,
+          root cause, contributing factors, what worked, what failed, and action items with owners and due
+          dates. Goal: {goal}
+  rubrics/rca-quality.md: |
+    # Incident response and RCA rubric
+
+    Score each axis 0 (fail), 1 (partial) or 2 (pass). Any 0 fails the deliverable.
+
+    ## Axes
+    - **Factual grounding** - every timeline entry, metric and log excerpt has a UTC timestamp and a source locator.
+    - **Containment safety** - mutating actions are staged to the Outbox with blast radius, rollback and a verification check.
+    - **Root-cause mechanism** - the trigger, root cause, contributing factors and detection gap are separated with evidence.
+    - **Recovery proof** - named health checks confirm recovery and no secondary regressions.
+    - **Blameless follow-up** - the review explains mechanisms without blaming people; every action item has an owner, due date and verification method.
+
+    ## Fail conditions
+    - A timeline time or log line has no source.
+    - A destructive action was executed without an Outbox approval record.
+    - The RCA ends at "human error" with no mechanism.
+  rubrics/anti-slop.md: |
+    # Anti-slop rubric - SRE Incident Warroom
+
+    Every bullet line below is a literal phrase removed from final prose by the anti_slop scrubber.
+    Cite the log line, checkpoint or health check instead.
+
+    - In today's fast-paced world
+    - It is important to note that
+    - It is worth noting that
+    - Let's dive in
+    - Seamlessly
+    - Game-changer
+    - Probably a transient issue
+    - Should be back to normal
+    - No action needed
+    - Human error
+    - Obviously
+  templates/incident-rca.md: |
+    # Incident review - <slug>
+
+    ## Header
+    - Incident id:
+    - Severity:
+    - Start (UTC):
+    - Detected (UTC):
+    - Resolved (UTC):
+    - Services affected:
+
+    ## Impact
+    User-visible impact and scope, with the metric or report that measures it.
+
+    ## Timeline (UTC)
+    | Time (UTC) | Event | Source locator |
+    |---|---|---|
+    | | | |
+
+    ## Root cause
+    The mechanism that made the failure possible, with cited evidence. Separate trigger and contributing factors.
+
+    ## Contributing factors
+    - Detection gap:
+    - Configuration or process gap:
+
+    ## Mitigation and Outbox receipt
+    - Staged action:
+    - Approval record:
+    - Rollback:
+    - Recovery health checks and observed values:
+
+    ## What worked / what failed
+    Two short lists, blameless and specific.
+
+    ## Action items
+    | Action | Owner | Due date | Verification |
+    |---|---|---|---|
+    | | | | |
+  templates/warroom-status.md: |
+    # War room status update
+
+    - **Impact:** one sentence on user-visible impact.
+    - **Current mitigation:** what is staged or approved and what is running now.
+    - **Evidence:** latest health check, metric or log line with UTC timestamp.
+    - **Next update:** UTC time.
+    - **Decision needed:** the exact choice, owner and deadline, or "none".
+  wiki/INCIDENTS/README.md: |
+    # Incident reviews (blameless)
+
+    Store each completed review in this folder as `YYYY-MM-DD-<slug>.md` using `templates/incident-rca.md`.
+
+    ## Rules
+    - Blameless: describe mechanisms, incentives and system gaps, never blame an individual.
+    - Every timeline entry has a UTC timestamp and a source locator.
+    - Never paste credentials, tokens, customer identifiers or personal data into a review.
+    - Link action items to owners and due dates; mark follow-ups that need an Outbox approval.
+  wiki/RUNBOOK.md: |
+    # War room runbook
+
+    ## Read-only diagnostics first
+    Examples: service status commands, unit/job logs, `kubectl get` and `kubectl describe`, deployment history, dashboard queries, alert history. Record the exact command and UTC timestamp for each observation.
+
+    ## Mutating actions
+    Any apply, restart, rollback, delete or traffic shift is staged to the Visual Outbox with the plan diff, blast radius, rollback step and a health check. It runs only after human approval.
+
+    ## Two tracks
+    - **Mitigation track** - stop the bleeding with the safest reversible action.
+    - **Root-cause track** - build the hypothesis tree and find the durable fix.
+
+    The tracks run in parallel after triage and meet at the verifier.
+
+    ## Closing
+    Verify recovery, then write the review under `wiki/INCIDENTS/` with the template. Confirm zero destructive actions ran outside the Outbox.
