@@ -1,11 +1,15 @@
 # Architecture — `hermes-swarm`
 
-> **Current tree:** `27.0.0` — **tagged** as the annotated `v27.0.0` (tag object `08c9372`, peeling to
-> commit `5aad76d`; the docs-only head is later). The public surface is unchanged
-> from v26: `9` `hive_*` tools, `20` host hooks, `6` commands, `2` skills, `Board API "v": 3`,
-> `SCHEMA_VERSION = 12` (Wave 28.7 Board 2.0 bumped it from 9 to 10; Wave 28.8 added `workstreams` at 11; Wave 28.10 added `reviews` columns and Wave 28.16 added `rsi_mutations` at 12) and `LINEAGE_SCHEMA_VERSION = 2`. The v27 waves changed behaviour *inside*
-> those boundaries — no tenth tool, no hook removal, no schema migration, no new module boundary — and
-> the desktop bundle now builds from `29` modules (`packages/desktop/src/*` → `plugin.js`).
+> **Current tree:** `0.28.0` — the v28 release lockstep on branch `wave/release-0.28.0` (cut from
+> `v28-master` at `ee0167b`), **not yet tagged**: no `v0.28.0` tag, GitHub Release or marketplace
+> listing exists. The latest released tag is `v0.27.1` (over `v0.27.0` / legacy `v27.0.0` at
+> `5aad76d`). The public surface is `9` `hive_*` tools, `29` host hooks, `6` commands, `2` skills,
+> `1` middleware (`tool_request`), `Board API "v": 3`, `SCHEMA_VERSION = 12` (Wave 28.7 Board 2.0
+> bumped it from 9 to 10; Wave 28.8 added `workstreams` at 11; Wave 28.10 added `reviews` columns
+> and Wave 28.16 added `rsi_mutations` at 12) and `LINEAGE_SCHEMA_VERSION = 2`. Exactly nine tools
+> and no schema-DDL beyond those additive waves are preserved across v28, and the desktop bundle now
+> builds from `32` modules (`packages/desktop/src/*` → `plugin.js`). SwarmBench v28 is `46/46` PASS;
+> the real-model WSL live-lab rerun is pending (the recorded report is a FAIL).
 >
 > **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` (module measurements) · manifest `version: "25.0.0"` at the `v25.0.0` lockstep (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`. **`§2.1` is generated from the tree it is committed in** by `scripts/verify_doc_truth.py --write` and CI fails when it drifts; the `cf2d47e` measurement is kept as the v25 record in `§2.2`, so read *that* for module shape and ownership, not for current line counts.
 >
@@ -37,7 +41,7 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `3541c60`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `ee0167b`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
@@ -57,7 +61,7 @@ measures the same as an LF one.
 | `_tools/` | 13 | 18,837 |
 | `_watchdog/` | 7 | 4,724 |
 | `dashboard/` | 8 | 7,734 |
-| `scripts/` | 8 | 5,246 |
+| `scripts/` | 8 | 5,261 |
 | `packages/desktop/src/` | 32 | 30,632 |
 | `packages/plugin/tests/` | 219 | 100,114 |
 | **runtime Python (no tests)** | **226** | **184,490** |
