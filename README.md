@@ -9,35 +9,28 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it has no runtime dependency on `antigravity-hermes-bridge`.
 
-> **Status:** `27.0.0` is **released as the annotated tag `v27.0.0`** — tag object `08c9372`, peeling
-> to commit `5aad76d` — and that tagged tree is CI-green on all six jobs (Windows, macOS, Linux,
-> desktop browser, host-doctor, docs); SwarmBench is `15/15` with no production gap open. The version
-> is in lockstep across `plugin.yaml`, both bundled skills, the desktop package manifest, the generated
-> `plugin.js` and every Python manifest-version fallback at the documentation head, which is three
-> docs-only commits after the tag (`ec91377`, `03e994f`, `b1bd28b` and the docs corrections that
-> followed them). There is **no GitHub Release and
-> no marketplace listing**, so the release is not published to any registry: install from a checkout
-> of the tag (`git checkout v27.0.0`).
-> The previous release is the annotated tag `v26.0.0`; the tag before it is `v25.0.0` on
-> `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02, macOS
-> TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
+> **Status:** `0.28.0` — the v28 release lockstep is **prepared on branch `wave/release-0.28.0`**
+> (cut from `v28-master` at `ee0167b`). **No `v0.28.0` tag, GitHub Release or marketplace listing
+> exists yet**: tagging, catalog admission and the twelve-item release sign-off belong to the
+> integrator. The version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled skills,
+> the desktop package manifest, the rebuilt `plugin.js` (32 modules) and every Python
+> manifest-version fallback. All waves `28.0`–`28.23` are landed on `v28-master` and SwarmBench v28
+> is `46/46` PASS with 0 production gaps. The real-model WSL live lab is **pending**: the recorded
+> report is a FAIL, and the live-fix1/live-fix2 changes still need a fresh lab run before release;
+> see [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) for the authoritative status.
+> The latest released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
+> before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
+> `d13d2d5`** on `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02,
+> macOS TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
 > See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
 >
-> **v28 is in progress on `v28-master`, and the version stays `27.0.0`.** `Wave 28.0` (`v27.0.0`
-> residual closure) landed at `d46ab78` and its landing commit carries a green 8/8 CI run;
-> `Wave 28.1` (one SDK seam, manifest v2, gateway-safe cwd, conversation rooms) landed at `ba49c35`,
-> `Wave 28.2` (quota/budget reserve, advanced-delegation reuse, `ctx.llm` micro-calls and optional
-> `agent.acp_client` workers) landed at `9951340`, `Wave 28.3` (`.swarm/` project tree, 3-layer
-> hot-reload cascade, isolated folderless Topic Spaces and `.swarmpack` bundles) landed at `794c6cd`,
-> `Wave 28.4` (3-tier file-backed project/domain brain, single-writer ownership, stateless helpers
-> and lease fold-up GC) landed at `3c75d89`, `Wave 28.5` (long-horizon focus and anti-drift:
-> recency-window goal recitation, shift handovers and zero-progress spin detection) landed at
-> `c4e0832`, `Wave 28.6` (pyramid/room interaction modes, Primary concierge and `/swarm help` QoL)
-> landed at `f892e7d`, and `Wave 28.7` (Board 2.0: inter-agent `@mention` bus, zero-wake `cc:`,
-> mid-turn `⚠️ discovery_alert` steering, 2-agent side huddles, scoped channels, reactions and live
-> delivery state) landed at `72c2732`; all seven are verified locally on `v28-master` and remain
-> `in progress` until their own pushed CI runs measure them. No v28 wave cuts a tag, a GitHub Release or a marketplace listing —
-> [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) is the authoritative status.
+> **v28 waves 28.0–28.23 are landed on `v28-master`.** `Wave 28.0` (`v27.0.0` residual closure) is
+> `done` with CI run `49234907483`; `Waves 28.4`, `28.18`, `28.19`, `28.20` and `28.21` are `done`
+> with pushed green CI runs (`49422655154`, `49936261340`, `49960243374`); the remaining waves are
+> locally verified `in progress` in the implementation log until their own pushed CI runs measure
+> them. `Wave 28.23B` ships the 46-row SwarmBench (`46/46` PASS) and live-fix1/live-fix2
+> (`3c918e7`, `57eceb6`) address the reported live-lab defects, but the WSL live-lab rerun is still
+> pending. No v28 tag, GitHub Release or marketplace listing has been cut.
 >
 > **How v27 got here.** Five waves, all recorded in
 > [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) — that file is the authoritative
@@ -59,8 +52,8 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
    read-only for implementation work. It owns the goal, product calls, and final acceptance.
 2. **`@coordinator`** — plans the task DAG, spawns and reassigns specialists in parallel waves,
    tracks blockers, and closes work only after independent QA.
-3. **Specialists** — 25 role profiles (builders, architects, researchers, writers, and independent
-   judges) plus the Primary session, spawned through the `hive_spawn` tool.
+3. **Specialists** — role profiles (builders, architects, researchers, writers, independent
+   judges, and the six Steward Guild roles) plus the Primary session, spawned through the `hive_spawn` tool.
 4. **Local coordination** — SQLite stores scopes, steps, messages, claims, verdicts, artifacts, and
    an audit chain under `$HERMES_HOME/plugin-data/swarm-bus/`.
 5. **Optional cockpit** — a Hermes Desktop plugin (`packages/desktop/plugin.js`) adds live status,
@@ -117,7 +110,7 @@ installed. Run them from the repository root.
 ```bash
 git clone https://github.com/MAHDI-AQ/hermes-swarm.git
 cd hermes-swarm
-git checkout v25.0.0            # the released tag; no GitHub Release artifact exists yet
+git checkout v0.27.1            # latest released tag; v28 is not released yet
 ```
 
 **Windows (PowerShell or cmd):**
@@ -241,13 +234,17 @@ pretend otherwise.
 
 ## Known limitations
 
-- **v27.0.0 is tagged and is not published to a registry.** The annotated tag `v27.0.0` (`08c9372`)
-  peels to `5aad76d`, and docs-only commits follow it (`ec91377`, `03e994f`, `b1bd28b`, then the docs
-  corrections) without moving the tag. GitHub Releases and the marketplace listing are still empty, so a tag is the
-  artifact: install with `git checkout v27.0.0` or from a checkout. The tag message's
-  "Additive persistence 9 → 10" line was stale for the tagged v27.0.0 tree: the schema stayed at v9
-  with no v27 migration; Wave 28.7 later bumped the current schema to v10, Wave 28.8 to v11, and
-  Waves 28.10/28.16 to v12 (`SCHEMA_VERSION` = `12`). See the erratum in [docs/v27/README.md](docs/v27/README.md).
+- **`0.28.0` is a release candidate, not a tagged release.** The version lockstep is prepared on
+  branch `wave/release-0.28.0`; there is **no `v0.28.0` tag, no GitHub Release and no marketplace
+  listing** yet. `docs/v28/plugin-catalog-entry.yaml` carries a clearly marked release-SHA
+  placeholder that the integrator must replace before submission. SwarmBench v28 is `46/46` PASS,
+  but the real-model WSL live lab is **pending**: `docs/v28/live-lab-report.md` still records the
+  FAIL run and live-fix1/live-fix2 have not been re-measured by a fresh lab run, so the live-lab
+  gate remains open. The latest released tag is `v0.27.1` (and `v0.27.0` before it); install from a
+  released tag or a checkout. The v27 tag message's "Additive persistence 9 → 10" line was stale for
+  the tagged v27.0.0 tree: the schema stayed at v9 with no v27 migration; Wave 28.7 later bumped the
+  current schema to v10, Wave 28.8 to v11, and Waves 28.10/28.16 to v12 (`SCHEMA_VERSION` = `12`).
+  See the erratum in [docs/v27/README.md](docs/v27/README.md).
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
@@ -279,7 +276,10 @@ pretend otherwise.
 - **Live multi-agent scenarios are partially verified.** Deterministic P3/P5/P7 profile E2E covers
   seats, claims, escalation, verification, close, and capacity queueing without model calls. The
   isolated WSL2 lab additionally ran one model-backed `/swarm` software scenario (a self-contained
-  Snake game, QA 18/19); see [docs/v25/live-lab-report.md](docs/v25/live-lab-report.md). Knowledge
+  Snake game, QA 18/19); see [docs/v25/live-lab-report.md](docs/v25/live-lab-report.md). For v28,
+  `docs/v28/live-lab-report.md` records a **FAIL** real-model run (seat-to-scope binding, pending
+  steps, coordinator exit, gateway idle exit); live-fix1/live-fix2 address those defects and the
+  fresh WSL live-lab rerun is still pending, so the v28 live-lab release gate is open. Knowledge
   tasks, crash/restart, 50-member scale and 24→25 upgrade remain unexecuted.
 - **Desktop cockpit mounting is unverified in this tree.** The SSR contract, headless Chromium
   browser verification, and capacity/profile checks pass; a real Hermes Desktop mount was not
@@ -325,9 +325,10 @@ CHANGELOG.md         Versioned release notes
 
 ## Versions
 
-`packages/plugin/plugin.yaml` is canonical (`27.0.0`). The desktop package manifest, bundled skill
-frontmatter, and generated `plugin.js` must stay on the same version. `scripts/install.py --verify`
-checks the manifest, desktop package, and skill versions; it does not rewrite them.
+`packages/plugin/plugin.yaml` is canonical (`0.28.0`). The desktop package manifest, bundled skill
+frontmatter, `pyproject.toml`, and generated `plugin.js` must stay on the same version.
+`scripts/install.py --verify` checks the manifest, desktop package, and skill versions; it does not
+rewrite them.
 
 ## License
 

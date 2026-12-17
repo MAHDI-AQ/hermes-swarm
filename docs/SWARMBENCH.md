@@ -1,15 +1,19 @@
 # SwarmBench — the continuous verification suite
 
-Fifteen end-to-end scenarios that exercise the plugin the way a live swarm does, then assert the
-same four programme metrics on every row. A wave that improves a feature but regresses a metric
-does not ship (`docs/v26/AUTONOMIC-SWARM-PLAN.md`, "Quantitative exit targets"). Rows 1–10 are the
-v26 Wave 4 table; rows 11–15 are the v27 Wave 5 expansion, and their tagged-run receipt is archived
-in `docs/v27/receipts/` so the proof outlives CI artifacts.
+Forty-six end-to-end scenarios (v28) — ten in v26, fifteen in v27 — that exercise the plugin the way
+a live swarm does, then assert the same four programme metrics on every row. A wave that improves a
+feature but regresses a metric does not ship (`docs/v26/AUTONOMIC-SWARM-PLAN.md`, "Quantitative exit
+targets"). Rows 1–10 are the v26 Wave 4 table; rows 11–15 are the v27 Wave 5 expansion; rows 16–46
+are the v28 expansion (`SwarmBench v28`, `MAX_SCENARIO = 46`). Their receipts are archived in
+`docs/v27/receipts/` and `docs/v28/receipts/` so the proof outlives CI artifacts.
 
-**Release status (v27.0.0, tagged at `5aad76d`):** all fifteen rows are green —
-`15/15 PASS`, `production_gaps_open: 0`, 26–41 checks per row — on the `27.0.0` tree, and the
-committed receipt is `docs/v27/receipts/swarmbench-v27.0.0-5aad76d.json`, written at tag time with
-`tag_commit: 5aad76d…` and `git_describe: v27.0.0`. The earlier pre-tag receipt
+**Release status (`0.28.0` release candidate on `v28-master` / `wave/release-0.28.0`):** all 46 rows
+are green — **`46/46` PASS, `production_gaps_open: 0`** — with the receipt
+`docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json` (a pre-tag label receipt, so `tag_commit` is
+empty and `git_describe` names the measured tree). No `v0.28.0` tag exists yet. The last tagged
+release is `v27.0.0` at `5aad76d`: `15/15` PASS, receipt
+`docs/v27/receipts/swarmbench-v27.0.0-5aad76d.json`, written at tag time with `tag_commit: 5aad76d…`
+and `git_describe: v27.0.0`. The earlier pre-tag receipt
 `docs/v27/receipts/swarmbench-v27.0.0-wave5-07026e2.json` names the tag *line* `v27.0.0-wave5`, not a
 git tag, so it carries an empty `tag_commit` and `git_describe` names the measured tree instead. The
 pair is the audit trail: pre-tag proof, then tagged proof.

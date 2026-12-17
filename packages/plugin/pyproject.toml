@@ -14,7 +14,7 @@
 [project]
 name = "hermes-swarm"
 # Kept in lockstep with packages/plugin/plugin.yaml by tests/test_v28_01_sdk_foundation.py.
-version = "27.0.0"
+version = "0.28.0"
 description = "Dynamic, session-bound multi-agent orchestration for Hermes: Vision-Only Primary + @coordinator teams over the 9 hive_* tools."
 requires-python = ">=3.11"
 license = { text = "MIT" }

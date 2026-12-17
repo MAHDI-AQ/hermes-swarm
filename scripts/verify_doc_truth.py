@@ -116,6 +116,21 @@ def version_tuple(text: str) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
 
 
+def release_key(version: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Order pre-1.0 semver and legacy ``N.0.P`` tags on one axis.
+
+    The repository uses ``0.<minor>.<patch>`` permanently, while older documents were stamped
+    with legacy tags such as ``v25.0.0``.  A raw tuple compare would order ``25.0.0`` after
+    ``0.28.0`` and treat every historical document as a claim about the current tree.  Legacy
+    ``N.0.P`` tags alias ``0.N.P`` (see ``docs/VERSION-MAP.md``), so map major >= 1 onto the
+    pre-1.0 minor axis before comparing.
+    """
+    major, minor, patch = version
+    if major >= 1:
+        return (0, major, patch)
+    return (major, minor, patch)
+
+
 def current_version(root: Path) -> tuple[int, int, int]:
     """Read the canonical version out of ``plugin.yaml`` without needing PyYAML."""
     path = root / "packages/plugin/plugin.yaml"
@@ -173,7 +188,7 @@ def doc_is_snapshot(text: str, version: tuple[int, int, int]) -> str:
     lines = text.splitlines()
     first_heading = next((line for line in lines if line.startswith("# ")), "")
     stamped = version_tuple(first_heading)
-    if stamped and stamped < version:
+    if stamped and release_key(stamped) < release_key(version):
         return f"document title names an older release: {first_heading.strip('# ').strip()!r}"
     for line in lines[:24]:
         if line.startswith("## "):
@@ -182,7 +197,7 @@ def doc_is_snapshot(text: str, version: tuple[int, int, int]) -> str:
         if not stripped.lower().startswith(_SCOPE_PREFIXES):
             continue
         stamped = version_tuple(stripped)
-        if stamped and stamped < version:
+        if stamped and release_key(stamped) < release_key(version):
             label = "v" + ".".join(str(n) for n in stamped)
             return f"header scope line names {label}: {stripped[:70]!r}"
     return ""
@@ -203,7 +218,7 @@ def path_is_snapshot(rel: str, version: tuple[int, int, int]) -> str:
         if not match:
             continue
         stamped = (int(match.group(1)), int(match.group(2) or 0), int(match.group(3) or 0))
-        if stamped < version:
+        if release_key(stamped) < release_key(version):
             label = "v" + ".".join(str(n) for n in stamped)
             return f"path marks it as a {label} record: {part!r}"
         return ""
@@ -225,12 +240,12 @@ def section_is_snapshot(
     """
     head = lines[index] if claim_pos < 0 else lines[index][:claim_pos]
     stamped = version_tuple(head)
-    if stamped and stamped < version:
+    if stamped and release_key(stamped) < release_key(version):
         return f"claim line names an older release: v{stamped[0]}.{stamped[1]}.{stamped[2]}"
     for line in reversed(lines[:index]):
         if line.startswith("#"):
             stamped = version_tuple(line)
-            if stamped and stamped < version:
+            if stamped and release_key(stamped) < release_key(version):
                 return f"section heading names an older release: {line.strip('# ').strip()!r}"
             break
     return ""

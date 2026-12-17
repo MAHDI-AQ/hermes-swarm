@@ -3,6 +3,104 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## [0.28.0] — All-worlds orchestration engine: v28 Waves 28.0–28.23
+
+**Release date:** 2026-12-17. **Status:** version lockstep prepared on branch `wave/release-0.28.0`
+(cut from `v28-master` at `ee0167b`). **Not yet tagged, no GitHub Release and no marketplace
+listing** — the annotated `v0.28.0` tag, catalog submission and the plan's twelve-item sign-off
+belong to the integrator. SwarmBench v28 is **`46/46` PASS, 0 production gaps** (receipt
+`docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json`). The real-model WSL live lab is **pending**:
+`docs/v28/live-lab-report.md` still records the FAIL run, and the fixes below (live-fix1/live-fix2)
+have not yet been re-measured by a fresh lab run — that rerun is an open release gate.
+
+Release lockstep: `0.28.0` in `plugin.yaml`, `packages/plugin/pyproject.toml`,
+`packages/desktop/.hermes-package.json`, both bundled skill frontmatters, the rebuilt
+`plugin.js` (`PLUGIN_VERSION_FALLBACK`, 32 modules, `node --check OK`), and every Python
+manifest-version fallback (`_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`,
+`_board/room_auth.py`). The catalog draft `docs/v28/plugin-catalog-entry.yaml` is pinned to
+`version: "0.28.0"` and carries a clearly marked release-SHA placeholder for the integrator.
+Persistence is unchanged from the v28 base: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`,
+Board API `"v": 3`, `25` tables in `ALL_TABLES`; exactly `9` `hive_*` tools, `29` hooks, `6`
+commands, `2` skills, `1` middleware. All changes stay plugin-only; `hermes-agent` core is
+untouched and nothing imports `antigravity-hermes-bridge`.
+
+- **Wave 28.0 — `v27.0.0` residual closure, harness and CI truth gates** (`d46ab78`, CI run
+  `49234907483`): live `MOD-05` `child_turn` caller, `FRIC-03/04/05/07`, `TOOL-06` dev-server
+  daemon reaping on leased ports, `OBS-09` metric write sites, Python 3.11–3.14 zero-deselect
+  suite and CI truth gates.
+- **Wave 28.1 — Plugin SDK seam and manifest v2** (`ba49c35`): `hermes_yaml`,
+  `open_persistence_reader`, `ctx.register_session_env`, `resolve_agent_cwd`, `conversation_id`
+  bindings, the runner moved off host internals, and no core/`Popen` monkeypatching.
+- **Wave 28.2 — Lean companion ecosystem bridges** (`9951340`): quota/budget reserve cache with
+  paused-timer wake, optional `advanced-delegation` reuse, `ctx.llm` micro-calls, optional
+  worktree-clamped ACP workers, and a `15%` `@verifier` budget reserve.
+- **Wave 28.3 — `.swarm/` project architecture and Topic Spaces** (`794c6cd`): three-layer
+  `Global → Project → Run` config cascade with hot reload, folderless Topic Spaces, and Ghost
+  Mode leaving zero files in `project_root`.
+- **Wave 28.4 — Three-tier file-backed cognitive brain** (`3c75d89`, CI run `49422655154`):
+  single-writer `NORTH_STAR.md` / `PLAN.json`+`FOCUS.md` / workstreams / leases, stateless
+  helpers, and lease fold-up GC on scope close.
+- **Wave 28.5 — Long-horizon focus and anti-drift** (`c4e0832`): recency-window goal recitation,
+  shift handovers (`HANDOVER.md` + `ledger.json`), zero-progress spin detection, `0 = unlimited`
+  thresholds.
+- **Wave 28.6 — Pyramid default, room opt-in and Primary concierge** (`f892e7d`): interaction
+  modes, `/swarm help`/`suggest`/`init`/`dry-run` via `ctx.ask_choice`, and
+  `hive_scope(action='capabilities')`.
+- **Wave 28.7 — Board 2.0** (`72c2732`): inter-agent `@mention` bus, zero-wake `cc:`, mid-turn
+  `discovery_alert` steering, side huddles, scoped channels, reactions and live delivery state;
+  additive schema v10.
+- **Wave 28.8 — Orchestration 2.0** (`c8314b3` / `95069cb`): coupling-aware scaling, first-class
+  workstreams, shared Turn-0 context pack, bounty board, `@chore` pit crew and partial harvest;
+  additive schema v11.
+- **Wave 28.9 — Twelve canonical topologies** (`482bd08`, `0dd0fb6`): one graph runtime with
+  `CriticalSteps` and `parallel_speedup_factor` telemetry, `/swarm --mode` selection and desktop
+  overview chrome.
+- **Wave 28.10 — Dynamic role casting and workflow runner** (`7cf4a5a`): five immutable
+  skeletons, `.swarm/workflows/*.yaml` runner, commit-before-read `blind_round` and protected
+  minority dissent; additive `reviews` columns in schema v12.
+- **Wave 28.11 — Four-posture verification and document craft** (`5930574`): postures, co-evolving
+  rubrics, `anti_slop`, forensics, `prose_math`, pure-stdlib `.xlsx`/`.docx`/`.pptx` auditor and
+  voice distiller registered as oracles.
+- **Wave 28.12 — Software engineering and Direct-SSH devbox** (`9a1e204`): remote devbox claims
+  and evidence, Red-first TDD gate, PR autopilot, IaC-to-Outbox guard, port-leased Compose
+  teardown and project symbol graph.
+- **Wave 28.13 — Compiled `.swarm/wiki/` and metacognitive self-healing** (`4b7999e`): locked
+  seven-page wiki, `taste.md`, contradiction alerts, extract cache, mid-flight recruitment,
+  orthogonal pivot and silent apprentice.
+- **Wave 28.14 — Memory security (`ASI06`) and cost shield** (`dc4e8bf`): origin trust tiers and
+  fencing for durable memory, `.swarmpack`/swarm-tool quarantine (`ASI04`), pre-flight cost
+  shield.
+- **Wave 28.15 — Anti-entropy and anti-literalism** (`03643a4`): typo canonicalizer,
+  utterance-horizon guard, keyed-slot compaction, litter janitor, reversible hygiene doctor and
+  ref fsck.
+- **Wave 28.16 — The Steward Guild** (`b067490`): six `@warden`-governed RSI roles off the
+  critical path, `<= 3%` budget share, three-run canary auto-revert and the `rsi_mutations`
+  ledger (schema v12, 25 tables).
+- **Wave 28.17 — SkillsBench L3 and paired eval** (`9061b65`): executable L3 skill standard,
+  surgical top-2 routing, crystallizer, paired skill/mode ablation receipts and promotion gate.
+- **Wave 28.18A/28.18B — AX v2, tools v2, skills v2 and middleware** (`84cc8a7`, `80fa5c3`, CI
+  run `49936261340`): six seat packet composers, Active Seat Capsule across compaction, 1-turn
+  compound `hive_submit`, `request_helper`, Loose-In v2 coercion, `tool_request` middleware,
+  Outbox staging, terminal log distillation and namespaced read-only skills v2.
+- **Wave 28.19 — Radix 3-strata prefix sharing** (`4f0f76a`, CI run `49936261340`): canonical
+  schema/prefix strata with `cross_agent_prefix_share_pct` and `prefill_tokens_saved` telemetry
+  and provider-gated cache-affinity hints.
+- **Wave 28.20 — Zero-fatigue review UX** (`61b1ff2`, CI run `49960243374`): anti-gold-plating
+  gate, attention-zone receipts, interactive diff workbench, visual outbox tray and
+  `/swarm undo --external`.
+- **Wave 28.21A/28.21B — Native single-user surfaces** (`3edaffc`, `3b2a185`, CI run
+  `49960243374`): authenticated `GET /ui` shell, gateway cards, eight-hook Kanban sync, sandbox
+  burst backends, cross-profile repo locks, `en`/`ar` RTL locales and keyboard accessibility.
+- **Wave 28.22 — Marketplace compliance and catalog admission gate** (`94e9755`): manifest
+  middleware declaration, `verify_doc_truth`/doctor/validate CI gates, clean-profile lifecycle,
+  three-OS clean-install checks and the admission-shaped catalog draft.
+- **Wave 28.23A/28.23B — Gallery, SwarmBench v28 and live-lab fixes** (`056573b`, `3a7876f`,
+  `52fc09e`; live-fix1 `3c918e7`, live-fix2 `57eceb6`): twelve editable starter `.swarmpack`
+  packs, all 46 SwarmBench scenarios registered and green (`46/46`, 0 production gaps), seat
+  session-to-scope binding, coordinator resumption on seat progress, advisory gateway active-work
+  lease, config-path adapter and live history counts. Release tagging, catalog admission, the
+  live-lab rerun and the plan's sign-off checklist remain open.
+
 ## [27.0.0] — Engine perfection: ground-truth verification, agent experience, lifecycle integrity and a fifteen-row SwarmBench
 
 **Release date:** 2026-12-14. **Status:** released as the annotated tag `v27.0.0` (tag object
