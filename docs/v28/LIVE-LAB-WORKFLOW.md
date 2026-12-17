@@ -1,9 +1,14 @@
 # Real-model WSL live-lab workflow
 
-A real-model live lab is a **release gate for `v28.0.0`**. Unit tests, `SwarmBench`, and CI are
+A real-model live lab is a **release gate for `0.28.0`** (legacy `v28.0.0`). Unit tests, `SwarmBench`, and CI are
 necessary but **not a substitute** for a real-model run: only the live lab proves that a real model,
 the installed plugin, the gateway, and the swarm tools work together on an actual project task.
 A green unit/SwarmBench CI run without a completed live lab is not release evidence.
+
+**Current status:** the recorded run in [`live-lab-report.md`](live-lab-report.md) is **FAIL**
+(seat-to-scope binding, pending steps, coordinator exit, gateway idle exit). Live-fix1/live-fix2
+(`3c918e7`, `57eceb6`) address those defects, but a fresh `hermes-lab` run has not yet completed;
+the live-lab gate for `0.28.0` is therefore **pending** and blocks tagging.
 
 This runbook is written for the dedicated WSL2 distro `hermes-lab`. Commands use placeholders
 (`<distro-user>`, `<path-to-repo>`, `<run-id>`, `<swarm-id>`, `<gateway-port>`) and shell variables —
