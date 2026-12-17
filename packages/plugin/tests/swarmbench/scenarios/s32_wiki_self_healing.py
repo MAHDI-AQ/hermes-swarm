@@ -109,16 +109,16 @@ def run(room, case: Case) -> None:
     pivot_state = room.tmp / "pivot.json"
     policy = apprentice.PivotPolicy(failure_limit=2, state_path=pivot_state)
     strategy = "add retry loop with timeout 30"
-    policy.record_attempt("task-1", strategy, False, note="still times out", now=2000.0)
-    policy.record_attempt("task-1", strategy, False, note="timed out again", now=2001.0)
-    blocked_check = policy.check("task-1", strategy)
-    near_check = policy.check("task-1", "add retry loop with timeout 60")
-    orthogonal = policy.check("task-1", "switch to event-driven webhook callbacks")
-    choice = policy.choose("task-1", [strategy, "add retry loop with timeout 60", "switch to event-driven webhook callbacks"])
+    policy.record_attempt("job-1", strategy, False, note="still times out", now=2000.0)
+    policy.record_attempt("job-1", strategy, False, note="timed out again", now=2001.0)
+    blocked_check = policy.check("job-1", strategy)
+    near_check = policy.check("job-1", "add retry loop with timeout 60")
+    orthogonal = policy.check("job-1", "switch to event-driven webhook callbacks")
+    choice = policy.choose("job-1", [strategy, "add retry loop with timeout 60", "switch to event-driven webhook callbacks"])
     reloaded_policy = apprentice.PivotPolicy(failure_limit=2, state_path=pivot_state)
     case.check("orthogonal_pivot_blocks_twice_failed", blocked_check["blocked"] is True and blocked_check["reason"] == "twice_failed_strategy" and near_check["blocked"] is True, as_json(blocked_check)[:300])
     case.check("orthogonal_pivot_allows_orthogonal", orthogonal["allowed"] is True and orthogonal["reason"] == "orthogonal" and choice["candidate"] == "switch to event-driven webhook callbacks" and len(choice["blocked"]) == 2, as_json(choice)[:300])
-    case.check("orthogonal_pivot_persists", reloaded_policy.pivot_required("task-1") is True and reloaded_policy.is_blocked("task-1", strategy) is True, "pivot ledger reloaded")
+    case.check("orthogonal_pivot_persists", reloaded_policy.pivot_required("job-1") is True and reloaded_policy.is_blocked("job-1", strategy) is True, "pivot ledger reloaded")
 
     # ── Silent Apprentice preference pill -> taste.md ──
     app = apprentice.PreferenceApprentice(swarm_dir=swarm, home=home, now_fn=lambda: 6000.0)

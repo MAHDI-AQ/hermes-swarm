@@ -29,6 +29,7 @@ from swarmbench import runner as bench_runner
 
 REPO_ROOT = record_mod.REPO_ROOT
 RECEIPTS_DIR = REPO_ROOT / "docs" / "v27" / "receipts"
+RECEIPTS_DIRS = (RECEIPTS_DIR, REPO_ROOT / "docs" / "v28" / "receipts")
 
 #: The same temp tree as it appears in evidence: native, JSON-doubled, JSON-quadrupled, forward
 #: slash, lower-case, drive-less and MSYS.
@@ -203,7 +204,7 @@ def test_a_receipt_cannot_reach_disk_with_a_host_path(tmp_path):
 
 def test_every_archived_record_and_receipt_is_host_and_secret_free():
     """The committed proof is clean today, and says which rules produced it."""
-    files = sorted(RECEIPTS_DIR.glob("swarmbench-*.json"))
+    files = sorted(path for directory in RECEIPTS_DIRS for path in directory.glob("swarmbench-*.json"))
     if not files:
         pytest.skip("no archived receipts in this checkout")
     offenders: dict[str, list[str]] = {}

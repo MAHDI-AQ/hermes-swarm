@@ -2,8 +2,8 @@
 
 Runs each new scenario module through the same ``Scenario.execute`` + ``Case`` harness the
 SwarmBench suite uses, asserting every row passes its concrete checks with zero production
-gaps. The scenarios stay outside ``scenarios/__init__.py`` until the 28.23B integration merges
-the full 46-row registry.
+gaps. The integration wave registers the same rows in ``scenarios/__init__.py``; this pod
+keeps its own metadata table so the test also guards the registry wiring.
 """
 
 from __future__ import annotations
