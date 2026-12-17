@@ -265,7 +265,7 @@ HIVE_REVIEW = {
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["open", "critique", "vote", "resolve", "status"]},
+            "action": {"type": "string", "enum": ["open", "critique", "commit", "vote", "resolve", "status"]},
             "review_id": {"type": "integer"},
             "artifact_ref": _s(),
             "reviewers": _arr(),
