@@ -194,6 +194,8 @@ def test_every_advertised_command_head_is_routable(env):
         "init", "space", "pack", "help", "suggest", "dry-run", "why", "say", "status", "history",
         "stop", "pause", "resume", "undo", "harvest", "export", "import", "reply", "approve",
         "reject", "fork", "retire", "nudge", "pin", "pod", "<goal>",
+        "split", "watch-pr", "save-workflow", "hygiene", "learn-voice", "crystallize",
+        "eval", "onboard", "import-memory", "evolution",
     }
     for intent in commands.HELP_INTENTS:
         for cmd, desc in intent["commands"]:
