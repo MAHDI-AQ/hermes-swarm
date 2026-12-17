@@ -1470,6 +1470,7 @@ const Panel = memo(function Panel({
         },
         'body'
       ),
+      jsx(OutboxTray, { t, ctx, viewer, scopeId, data, onMutate }, 'outbox-tray'),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
       jsx(
         SwarmSection,

@@ -854,3 +854,806 @@ def audit_chain_reanchor(
         }
 
     return _b._run_immediate(conn, _op)
+
+
+# ---------------------------------------------------------------------------
+# Wave 28.20 — Visual Outbox staging cards, batch approval & compensating undo
+# ---------------------------------------------------------------------------
+_OUTBOX_COMP_KEY = "outbox_compensations"
+_HTTP_VERBS = ("POST", "PUT", "PATCH", "DELETE")
+_IAC_TOOLS = ("terraform", "tofu", "kubectl", "helm", "ansible", "aws", "gcloud", "az", "pulumi")
+
+
+def _outbox_parse_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        val = json.loads(str(raw or "{}"))
+        return val if isinstance(val, dict) else {"value": val}
+    except Exception:
+        return {"raw": str(raw or "")}
+
+
+def _outbox_infer_kind(tool_name: str, args: dict[str, Any], *, record_kind: str = "") -> str:
+    explicit = str(record_kind or args.get("kind") or args.get("card_kind") or "").strip().lower()
+    if explicit in ("iac", "iac_action", "terraform", "infra"):
+        return "iac"
+    if explicit in ("mcp", "mcp_tool", "tool"):
+        return "mcp"
+    if explicit in ("api", "http", "rest", "external_api"):
+        return "api"
+    if explicit:
+        return explicit
+    blob = f"{tool_name} {args.get('command') or args.get('cmd') or ''} {args.get('tool') or ''}".lower()
+    if any(tok in blob for tok in _IAC_TOOLS):
+        return "iac"
+    if tool_name.lower().startswith("mcp") or "__" in tool_name.lower() or args.get("mcp"):
+        return "mcp"
+    if str(args.get("method") or "").upper() in _HTTP_VERBS or args.get("url") or args.get("endpoint"):
+        return "api"
+    return "external"
+
+
+def _outbox_compensation_for_card(card: dict[str, Any]) -> dict[str, Any]:
+    args = card.get("args") if isinstance(card.get("args"), dict) else {}
+    explicit = card.get("compensation") if isinstance(card.get("compensation"), dict) else args.get("compensation")
+    comp: dict[str, Any] = dict(explicit) if isinstance(explicit, dict) else {}
+    kind = str(card.get("kind") or "external").strip().lower()
+    comp.setdefault("kind", kind)
+    comp.setdefault("action", comp.get("compensating_action") or "manual_rollback")
+    cmd = str(card.get("command") or args.get("command") or args.get("cmd") or "")
+    if kind == "iac":
+        inv = str(args.get("undo_command") or args.get("inverse_command") or comp.get("command") or "")
+        if not inv:
+            if args.get("method") or args.get("url"):
+                inv = cmd
+            elif " apply" in f" {cmd}":
+                inv = cmd.replace(" apply", " destroy", 1)
+            elif "delete" in cmd.lower() or "destroy" in cmd.lower():
+                inv = f"restore previous state captured by plan: {cmd}"
+            else:
+                inv = cmd
+        comp["action"] = comp.get("action") if comp.get("action") != "manual_rollback" else "revert_iac"
+        comp.setdefault("command", inv)
+        comp.setdefault("target", cmd)
+        comp.setdefault("note", "re-apply the inverse IaC plan/destroy to roll back the staged apply")
+    elif kind == "api":
+        method = str(args.get("method") or card.get("method") or "POST").upper()
+        url = str(args.get("url") or args.get("endpoint") or args.get("target") or comp.get("target") or "")
+        if comp.get("action") == "manual_rollback":
+            comp["action"] = "delete_created_resource" if method == "POST" else "restore_previous_state"
+        comp.setdefault("method", "DELETE" if method == "POST" else "PATCH")
+        comp.setdefault("target", url)
+        comp.setdefault(
+            "inverse",
+            {
+                "method": "DELETE" if method == "POST" else "PATCH",
+                "url": url,
+                "restore": args.get("previous_state") or args.get("previous_body") or args.get("body"),
+            },
+        )
+    elif kind == "mcp":
+        tool = str(card.get("tool_name") or args.get("tool") or args.get("tool_name") or comp.get("tool") or "mcp.tool")
+        if comp.get("action") == "manual_rollback":
+            comp["action"] = "invoke_inverse"
+        comp.setdefault("tool", tool)
+        comp.setdefault("target", tool)
+        comp.setdefault(
+            "inverse",
+            args.get("inverse_args") or {"tool": tool, "undo": True, "original_args": args},
+        )
+    else:
+        comp.setdefault("tool", str(card.get("tool_name") or args.get("tool") or ""))
+        comp.setdefault("target", str(args.get("target") or args.get("url") or cmd))
+    comp.setdefault("card_id", card.get("card_id"))
+    comp.setdefault("descriptor_id", f"comp:{card.get('card_id')}")
+    comp.setdefault("scope_id", str(card.get("scope_id") or ""))
+    comp.setdefault("title", str(card.get("title") or comp.get("target") or comp.get("tool") or "external mutation"))
+    comp.setdefault("status", "pending")
+    comp.setdefault("created_ts", _b._now())
+    comp.setdefault("dry_run", True)
+    comp.setdefault("idempotent", True)
+    return comp
+
+
+def _outbox_read_comp_store(conn: sqlite3.Connection, root_id: str) -> dict[str, Any]:
+    raw = _b.runtime_kv_get(conn, root_id, _OUTBOX_COMP_KEY, default={})
+    if isinstance(raw, dict):
+        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+    if isinstance(raw, list):
+        out: dict[str, Any] = {}
+        for item in raw:
+            if isinstance(item, dict):
+                key = str(item.get("descriptor_id") or item.get("id") or len(out))
+                out[key] = dict(item)
+        return out
+    return {}
+
+
+def _outbox_write_comp_store(conn: sqlite3.Connection, root_id: str, store: dict[str, Any]) -> None:
+    _b.runtime_kv_set(conn, root_id, _OUTBOX_COMP_KEY, store)
+
+
+def _outbox_card_from_action(row: dict[str, Any]) -> dict[str, Any]:
+    args = _outbox_parse_args(row.get("args_json"))
+    tool = str(row.get("tool_name") or "").strip()
+    kind = _outbox_infer_kind(tool, args, record_kind=str(args.get("record_kind") or ""))
+    command = str(args.get("command") or args.get("cmd") or args.get("operation") or tool)
+    plan_diff = str(args.get("plan_diff") or args.get("diff") or "")
+    title = str(args.get("title") or args.get("summary") or command or tool)
+    card: dict[str, Any] = {
+        "card_id": int(row.get("id") or 0),
+        "approval_id": int(row.get("id") or 0),
+        "source": "pending_action",
+        "scope_id": str(row.get("scope_id") or ""),
+        "kind": kind,
+        "tool_name": tool,
+        "title": title,
+        "command": command,
+        "args": args,
+        "args_json": str(row.get("args_json") or "{}"),
+        "args_sha256": str(row.get("args_sha256") or ""),
+        "plan_diff": plan_diff,
+        "plan_summary": str(args.get("plan_summary") or ""),
+        "reason": str(row.get("reason") or ""),
+        "status": str(row.get("status") or "pending").strip().lower(),
+        "created_ts": float(row.get("created_ts") or 0.0),
+        "dry_run": True,
+        "editable": True,
+        "requires_approval": True,
+        "is_dry_run_card": True,
+        "selected": str(row.get("status") or "").strip().lower() == "pending",
+    }
+    card["compensation"] = _outbox_compensation_for_card(card)
+    return card
+
+
+def _outbox_card_from_file(record: dict[str, Any], path: Path, project_root: Path) -> dict[str, Any]:
+    command = str(record.get("command") or record.get("cmd") or "")
+    kind = _outbox_infer_kind(str(record.get("tool") or ""), record, record_kind=str(record.get("kind") or record.get("type") or "iac"))
+    stem = path.stem
+    plan_diff = str(record.get("plan_diff") or record.get("diff") or "")
+    if not plan_diff:
+        for cand in (path.with_suffix(".diff"), path.with_suffix(".patch")):
+            if cand.is_file():
+                try:
+                    plan_diff = cand.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    plan_diff = ""
+                break
+    if not plan_diff and isinstance(record.get("attachments"), list):
+        for att in record.get("attachments") or []:
+            if isinstance(att, dict):
+                rel = str(att.get("path") or att.get("name") or "")
+                if rel:
+                    cand = project_root / rel
+                    if cand.is_file():
+                        try:
+                            plan_diff = cand.read_text(encoding="utf-8", errors="replace")[:200_000]
+                        except Exception:
+                            pass
+                        break
+    rec_kind = str(record.get("kind") or "")
+    title = str(record.get("title") or record.get("summary") or command or record.get("id") or stem)
+    card: dict[str, Any] = {
+        "card_id": f"file:{path.name}",
+        "approval_id": int(record.get("approval_id") or 0),
+        "source": "outbox_file",
+        "scope_id": str(record.get("scope_id") or ""),
+        "kind": kind if kind != "external" else "iac",
+        "record_kind": rec_kind,
+        "tool_name": str(record.get("tool") or record.get("tool_name") or kind),
+        "title": title,
+        "command": command,
+        "args": {k: record[k] for k in ("tool", "verb", "subverb", "context", "plan_summary") if k in record},
+        "plan_diff": plan_diff,
+        "plan_summary": str(record.get("plan_summary") or ""),
+        "reason": str(record.get("reason") or ""),
+        "status": str(record.get("status") or "pending").strip().lower(),
+        "created_ts": float(record.get("created_ts") or 0.0),
+        "path": str(path.relative_to(project_root).as_posix()) if project_root in path.parents else path.name,
+        "outbox_diff_path": str(record.get("diff_path") or ""),
+        "dry_run": True,
+        "editable": True,
+        "requires_approval": True,
+        "is_dry_run_card": True,
+        "selected": str(record.get("status") or "pending").strip().lower() == "pending",
+    }
+    card["compensation"] = _outbox_compensation_for_card(card)
+    return card
+
+
+def _outbox_file_records(project_root: Any) -> list[tuple[Path, dict[str, Any]]]:
+    root = Path(project_root).expanduser() if str(project_root or "").strip() else None
+    if root is None:
+        return []
+    outbox_dir = root / ".swarm" / "outbox"
+    if not outbox_dir.is_dir():
+        return []
+    rows: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted(outbox_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            rows.append((path, data))
+    return rows
+
+
+def outbox_cards(
+    conn: sqlite3.Connection,
+    scope_id: str = "",
+    *,
+    project_root: Any = "",
+    status: str = "",
+    include_resolved: bool = False,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Editable dry-run cards for pending MCP/API mutations and ``.swarm/outbox/`` IaC plans."""
+    root = _scope_root_of(conn, scope_id) if scope_id else str(scope_id or "")
+    rows: list[sqlite3.Row] = []
+    try:
+        if root:
+            rows = conn.execute(
+                "SELECT a.* FROM pending_external_actions a JOIN scopes s ON s.scope_id=a.scope_id"
+                " WHERE s.root_swarm_id=? ORDER BY a.id ASC LIMIT ?",
+                (root, max(1, int(limit or 200))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM pending_external_actions ORDER BY id ASC LIMIT ?",
+                (max(1, int(limit or 200)),),
+            ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    cards: list[dict[str, Any]] = []
+    by_action_id: dict[int, dict[str, Any]] = {}
+    all_action_ids: set[int] = set()
+    for r in rows:
+        card = _outbox_card_from_action(dict(r))
+        aid_int = int(card.get("approval_id") or 0)
+        if aid_int:
+            all_action_ids.add(aid_int)
+        st = card["status"]
+        if status and st != str(status).strip().lower():
+            continue
+        if not include_resolved and st not in ("pending", "approved"):
+            continue
+        by_action_id[aid_int] = card
+        cards.append(card)
+    project = Path(project_root).expanduser() if str(project_root or "").strip() else None
+    if project is not None:
+        for path, record in _outbox_file_records(project):
+            approval_id = int(record.get("approval_id") or 0)
+            if approval_id and approval_id in all_action_ids:
+                # The DB row is canonical (even after it resolves); attach the card file path.
+                card = by_action_id.get(approval_id)
+                if card is None:
+                    continue
+                card["file_path"] = str(path.relative_to(project).as_posix()) if project in path.parents else path.name
+                if not card.get("plan_diff"):
+                    diff_path = path.with_suffix(".diff")
+                    if diff_path.is_file():
+                        try:
+                            card["plan_diff"] = diff_path.read_text(encoding="utf-8", errors="replace")[:200_000]
+                        except Exception:
+                            pass
+                continue
+            card = _outbox_card_from_file(record, path, project)
+            st = card["status"]
+            if status and st != str(status).strip().lower():
+                continue
+            if not include_resolved and st not in ("pending", "approved"):
+                continue
+            cards.append(card)
+    cards.sort(key=lambda c: (0 if c.get("status") == "pending" else 1, -float(c.get("created_ts") or 0)))
+    return cards[: max(1, int(limit or 200))]
+
+
+def outbox_list(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    """Alias for :func:`outbox_cards` (tray/list spelling)."""
+    return outbox_cards(*args, **kwargs)
+
+
+def outbox_stage(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    project_root: Any = "",
+    kind: str = "external",
+    tool_name: str = "",
+    args: Any = None,
+    command: str = "",
+    plan_diff: str = "",
+    reason: str = "",
+    actor_session: str = "",
+    title: str = "",
+    compensation: dict[str, Any] | None = None,
+    epoch_num: int = 0,
+    tier: int = 3,
+) -> dict[str, Any]:
+    """Stage one external MCP/API/IaC mutation as a pending DB action + editable dry-run card."""
+    payload = _outbox_parse_args(args if args is not None else {})
+    kin = _outbox_infer_kind(str(tool_name or ""), payload, record_kind=str(kind or ""))
+    payload.setdefault("kind", kin)
+    if command:
+        payload.setdefault("command", command)
+    if plan_diff:
+        payload.setdefault("plan_diff", plan_diff)
+    if title:
+        payload.setdefault("title", title)
+    if isinstance(compensation, dict):
+        payload.setdefault("compensation", compensation)
+    tool = str(tool_name or payload.get("tool") or payload.get("tool_name") or f"{kin}.mutation").strip()
+    args_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    res = pending_action_enqueue(
+        conn,
+        scope_id,
+        epoch_num=epoch_num,
+        actor_session=actor_session,
+        tool_name=tool,
+        args_json=args_json,
+        tier=tier,
+        reason=reason or f"staged {kin} mutation for Outbox review",
+    )
+    if not res.get("ok"):
+        return res
+    card = _outbox_card_from_action(dict(res))
+    outbox_path = ""
+    if str(project_root or "").strip():
+        try:
+            root = Path(project_root).expanduser()
+            outbox_dir = root / ".swarm" / "outbox"
+            outbox_dir.mkdir(parents=True, exist_ok=True)
+            stem = f"outbox-{kin}-{int(res.get('id') or 0)}"
+            document = {
+                **card,
+                "kind": kin,
+                "id": f"outbox-{int(res.get('id') or 0)}",
+                "approval_id": int(res.get("id") or 0),
+                "status": "pending",
+                "created_ts": float(res.get("created_ts") or _b._now()),
+                "editable": True,
+                "requires_approval": True,
+            }
+            jpath = outbox_dir / f"{stem}.json"
+            tmp = jpath.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(jpath)
+            if plan_diff:
+                dpath = outbox_dir / f"{stem}.diff"
+                dpath.write_text(plan_diff, encoding="utf-8")
+                document["outbox_diff_path"] = str(dpath.relative_to(root).as_posix())
+                outbox_path = str(jpath.relative_to(root).as_posix())
+                card["outbox_diff_path"] = document["outbox_diff_path"]
+            else:
+                outbox_path = str(jpath.relative_to(root).as_posix())
+            card["file_path"] = outbox_path
+        except Exception:
+            outbox_path = ""
+    return {"ok": True, "card": card, "action": dict(res), "approval_id": int(res.get("id") or 0), "outbox_path": outbox_path}
+
+
+def _outbox_normalize_ids(card_ids: Any) -> list[str]:
+    if card_ids is None:
+        return []
+    if isinstance(card_ids, (str, int)):
+        card_ids = [card_ids]
+    out: list[str] = []
+    for cid in card_ids or []:
+        s = str(cid or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _outbox_match_card(card: dict[str, Any], wanted: set[str]) -> bool:
+    cands = {
+        str(card.get("card_id") or ""),
+        str(card.get("approval_id") or ""),
+        f"action:{card.get('approval_id')}",
+        f"#{card.get('approval_id')}",
+        str(card.get("file_path") or ""),
+        str(card.get("path") or ""),
+    }
+    return bool(cands & wanted)
+
+
+def _outbox_apply_override_db(conn: sqlite3.Connection, action_id: int, override: dict[str, Any]) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM pending_external_actions WHERE id=?", (int(action_id),)).fetchone()
+    if row is None:
+        return None
+    args = _outbox_parse_args(row["args_json"])
+    if isinstance(override.get("args"), dict):
+        args.update(override["args"])
+    for key in ("command", "plan_diff", "title", "tool_name", "reason"):
+        if override.get(key) is not None and str(override.get(key)).strip() != "":
+            if key == "tool_name":
+                continue
+            args[key] = override[key]
+    if override.get("args_json") is not None and isinstance(override["args_json"], str):
+        raw = override["args_json"]
+        args = _outbox_parse_args(raw)
+    args_json = json.dumps(args, ensure_ascii=False, sort_keys=True)
+    sha = hashlib.sha256(args_json.encode("utf-8")).hexdigest()
+    tool = str(override.get("tool_name") or row["tool_name"] or "").strip()
+    reason = str(override.get("reason") or row["reason"] or "").strip()[:1000]
+    now = _b._now()
+
+    def _op() -> dict[str, Any]:
+        conn.execute(
+            "UPDATE pending_external_actions SET tool_name=?, args_json=?, args_sha256=?, reason=? WHERE id=? AND status='pending'",
+            (tool, args_json[:16000], sha, reason, int(action_id)),
+        )
+        updated = conn.execute("SELECT * FROM pending_external_actions WHERE id=?", (int(action_id),)).fetchone()
+        return dict(updated) if updated is not None else {}
+
+    with contextlib_suppress_sqlite():
+        return _b._run_immediate(conn, _op)
+
+
+class contextlib_suppress_sqlite:
+    """Tiny context manager: ignore sqlite errors during best-effort override updates."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return bool(exc_type and issubclass(exc_type, sqlite3.Error))
+
+
+def _outbox_override_for(overrides: Any, card: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(overrides, dict):
+        if isinstance(overrides, list):
+            for item in overrides:
+                if isinstance(item, dict) and _outbox_match_card(card, {str(item.get("card_id") or item.get("id") or "")}):
+                    return dict(item)
+        return {}
+    keys = [
+        str(card.get("card_id")),
+        str(card.get("approval_id")),
+        f"action:{card.get('approval_id')}",
+        f"#{card.get('approval_id')}",
+        str(card.get("file_path") or ""),
+        str(card.get("path") or ""),
+    ]
+    found: dict[str, Any] = {}
+    for k in keys:
+        if k and isinstance(overrides.get(k), dict):
+            found.update(overrides[k])
+    return found
+
+
+def outbox_batch_approve(
+    conn: sqlite3.Connection,
+    scope_id: str = "",
+    card_ids: Any = None,
+    *,
+    project_root: Any = "",
+    actor_session: str = "host",
+    reason: str = "Approved & executed from Visual Outbox",
+    execute: bool = True,
+    overrides: Any = None,
+    executor: Any = None,
+) -> dict[str, Any]:
+    """Approve every selected editable card in one batch and record compensating descriptors."""
+    root = _scope_root_of(conn, scope_id) if scope_id else str(scope_id or "")
+    cards = outbox_cards(conn, root, project_root=project_root, include_resolved=False)
+    wanted = _outbox_normalize_ids(card_ids)
+    if want_all := (not wanted or wanted == ["all"] or wanted == ["*"]):
+        targets = [c for c in cards if c.get("status") == "pending"]
+    else:
+        wset = set(wanted)
+        targets = [c for c in cards if _outbox_match_card(c, wset)]
+    approved: list[dict[str, Any]] = []
+    executed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    comps: list[dict[str, Any]] = []
+
+    for card in targets:
+        st = str(card.get("status") or "").strip().lower()
+        if st != "pending":
+            skipped.append({"card_id": card.get("card_id"), "reason": f"status is {st or 'unknown'}, not pending"})
+            continue
+        override = _outbox_override_for(overrides, card)
+        if card.get("source") == "pending_action":
+            aid = int(card.get("approval_id") or 0)
+            if override and not _outbox_apply_override_db(conn, aid, override):
+                skipped.append({"card_id": card.get("card_id"), "reason": "pending action vanished during edit"})
+                continue
+            if override:
+                # Refresh card from the edited row before approving.
+                row = conn.execute("SELECT * FROM pending_external_actions WHERE id=?", (aid,)).fetchone()
+                if row is not None:
+                    card = _outbox_card_from_action(dict(row))
+                    card["file_path"] = card.get("file_path") or ""
+            sc_for_row = str(card.get("scope_id") or root)
+            try:
+                host_approval_attest(
+                    conn,
+                    aid,
+                    decision="approved",
+                    actor_session=str(actor_session or "host"),
+                    role="human",
+                    scope_id=root or sc_for_row,
+                    reason=reason,
+                )
+                res = pending_action_resolve(
+                    conn,
+                    aid,
+                    status="approved",
+                    actor_session=str(actor_session or "host"),
+                    reason=reason,
+                    scope_id=root or sc_for_row,
+                    actor_role="human",
+                    host_attested=True,
+                )
+            except Exception as exc:
+                skipped.append({"card_id": card.get("card_id"), "reason": f"approval failed: {type(exc).__name__}: {exc}"})
+                continue
+            if not isinstance(res, dict) or not res.get("ok"):
+                skipped.append({"card_id": card.get("card_id"), "reason": str((res or {}).get("error") or "approval rejected")})
+                continue
+            card = {**card, "status": "approved", "approved_ts": _b._now(), "selected": False}
+            approved.append(card)
+            if execute:
+                exec_res: dict[str, Any] = {"ok": True, "dry_run": True}
+                if callable(executor):
+                    try:
+                        exec_res = executor(card) or {"ok": True}
+                    except Exception as exc:
+                        exec_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                if exec_res.get("ok", True):
+                    with contextlib_suppress_sqlite():
+                        def _mark_exec() -> None:
+                            conn.execute(
+                                "UPDATE pending_external_actions SET status='consumed', resolved_ts=? WHERE id=? AND status='approved'",
+                                (_b._now(), aid),
+                            )
+                        _b._run_immediate(conn, _mark_exec)
+                    card = {**card, "status": "executed", "executed_ts": _b._now(), "execution": exec_res}
+                    executed.append(card)
+                else:
+                    card["execution_error"] = str(exec_res.get("error") or "executor failed")
+        else:
+            # File-backed IaC card: apply editable overrides and flip status atomically.
+            path = None
+            proj = Path(project_root).expanduser() if str(project_root or "").strip() else None
+            if proj is not None:
+                rel = str(card.get("path") or card.get("file_path") or "")
+                if rel:
+                    cand = proj / rel
+                    if cand.is_file() and (proj / ".swarm" / "outbox") in cand.resolve().parents:
+                        path = cand
+            if path is None:
+                skipped.append({"card_id": card.get("card_id"), "reason": "outbox card file not found"})
+                continue
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                skipped.append({"card_id": card.get("card_id"), "reason": f"unreadable outbox card: {exc}"})
+                continue
+            if isinstance(override.get("args"), dict):
+                record.update(override["args"])
+            for key in ("command", "plan_diff", "title", "reason"):
+                if override.get(key) is not None and str(override.get(key)).strip() != "":
+                    record[key] = override[key]
+            if override.get("args_json"):
+                record.update(_outbox_parse_args(override["args_json"]))
+            record["status"] = "executed" if execute else "approved"
+            record["approved_ts"] = _b._now()
+            if execute:
+                record["executed_ts"] = _b._now()
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+            refreshed = _outbox_card_from_file(record, path, proj) if proj is not None else card
+            refreshed["status"] = str(record["status"])
+            approved.append(refreshed)
+            if execute:
+                executed.append(refreshed)
+            card = refreshed
+
+        comp = _outbox_compensation_for_card(card)
+        comp["status"] = "pending"
+        comp["approved_ts"] = _b._now()
+        comps.append(comp)
+        if root:
+            store = _outbox_read_comp_store(conn, root)
+            store[str(comp["descriptor_id"])] = comp
+            _outbox_write_comp_store(conn, root, store)
+        with contextlib_suppress_sqlite():
+            audit_append(
+                conn,
+                scope_id=str(card.get("scope_id") or root),
+                epoch_num=int(card.get("epoch_num") or 0) if isinstance(card.get("epoch_num"), (int, float)) else 0,
+                actor_session=str(actor_session or "host"),
+                role="human",
+                event_type="outbox.batch_approve",
+                tool_name=str(card.get("tool_name") or card.get("kind") or ""),
+                args_sha256=str(card.get("args_sha256") or ""),
+                decision="allow",
+                reason=reason,
+            )
+
+    return {
+        "ok": True,
+        "scope_id": root,
+        "approved": approved,
+        "executed": executed,
+        "skipped": skipped,
+        "compensation_descriptors": comps,
+        "count": len(approved),
+        "executed_count": len(executed),
+        "all_selected": bool(want_all),
+        "execute": bool(execute),
+    }
+
+
+def outbox_batch_reject(
+    conn: sqlite3.Connection,
+    scope_id: str = "",
+    card_ids: Any = None,
+    *,
+    project_root: Any = "",
+    actor_session: str = "host",
+    reason: str = "Rejected from Visual Outbox",
+) -> dict[str, Any]:
+    """Reject selected pending Outbox cards in one batch (terminal, no compensation)."""
+    root = _scope_root_of(conn, scope_id) if scope_id else str(scope_id or "")
+    cards = outbox_cards(conn, root, project_root=project_root, include_resolved=False)
+    wanted = _outbox_normalize_ids(card_ids)
+    want_all = not wanted or wanted == ["all"] or wanted == ["*"]
+    wset = set(wanted)
+    targets = [c for c in cards if c.get("status") == "pending" and (want_all or _outbox_match_card(c, wset))]
+    rejected: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for card in targets:
+        if card.get("source") == "pending_action":
+            aid = int(card.get("approval_id") or 0)
+            res = pending_action_resolve(
+                conn,
+                aid,
+                status="rejected",
+                actor_session=str(actor_session or "host"),
+                reason=reason,
+                scope_id=root or "",
+                actor_role="human",
+                host_attested=True,
+            )
+            if not isinstance(res, dict) or not res.get("ok"):
+                skipped.append({"card_id": card.get("card_id"), "reason": str((res or {}).get("error") or "reject failed")})
+                continue
+            rejected.append({**card, "status": "rejected"})
+        else:
+            proj = Path(project_root).expanduser() if str(project_root or "").strip() else None
+            rel = str(card.get("path") or card.get("file_path") or "")
+            cand = (proj / rel) if (proj is not None and rel) else None
+            if cand is None or not cand.is_file():
+                skipped.append({"card_id": card.get("card_id"), "reason": "outbox card file not found"})
+                continue
+            try:
+                record = json.loads(cand.read_text(encoding="utf-8"))
+                record["status"] = "rejected"
+                record["rejected_ts"] = _b._now()
+                tmp = cand.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(cand)
+                rejected.append({**card, "status": "rejected"})
+            except Exception as exc:
+                skipped.append({"card_id": card.get("card_id"), "reason": f"unreadable outbox card: {exc}"})
+    return {"ok": True, "scope_id": root, "rejected": rejected, "skipped": skipped, "count": len(rejected)}
+
+
+def outbox_compensations(
+    conn: sqlite3.Connection,
+    scope_id: str = "",
+    *,
+    status: str = "",
+    pending_only: bool = False,
+) -> list[dict[str, Any]]:
+    """List stored compensating-undo descriptors for the room's approved external mutations."""
+    root = _scope_root_of(conn, scope_id) if scope_id else str(scope_id or "")
+    if not root:
+        return []
+    store = _outbox_read_comp_store(conn, root)
+    out: list[dict[str, Any]] = []
+    for comp in store.values():
+        st = str(comp.get("status") or "pending").lower()
+        if status and st != str(status).strip().lower():
+            continue
+        if pending_only and st in ("compensated", "undone"):
+            continue
+        out.append(comp)
+    out.sort(key=lambda c: float(c.get("created_ts") or 0))
+    return out
+
+
+def outbox_mark_compensated(
+    conn: sqlite3.Connection,
+    scope_id: str = "",
+    descriptor_ids: Any = None,
+    *,
+    dry_run: bool = False,
+    actor_session: str = "host",
+    project_root: Any = "",
+) -> dict[str, Any]:
+    """Compensate (or dry-run) stored Outbox descriptors; idempotent and terminal per descriptor."""
+    root = _scope_root_of(conn, scope_id) if scope_id else str(scope_id or "")
+    store = _outbox_read_comp_store(conn, root) if root else {}
+    wanted = set(_outbox_normalize_ids(descriptor_ids))
+    results: list[dict[str, Any]] = []
+    compensated: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    now = _b._now()
+    for did, comp in store.items():
+        if wanted and did not in wanted and str(comp.get("card_id")) not in wanted:
+            continue
+        st = str(comp.get("status") or "pending").lower()
+        if st in ("compensated", "undone"):
+            skipped.append({"descriptor_id": did, "reason": f"already {st}"})
+            continue
+        row = {
+            "descriptor_id": did,
+            "card_id": comp.get("card_id"),
+            "kind": comp.get("kind"),
+            "action": comp.get("action"),
+            "target": comp.get("target"),
+            "command": comp.get("command"),
+            "tool": comp.get("tool"),
+            "method": comp.get("method"),
+            "inverse": comp.get("inverse"),
+            "dry_run": bool(dry_run),
+            "ok": True,
+            "compensated": not dry_run,
+        }
+        results.append(row)
+        if not dry_run:
+            comp = {**comp, "status": "compensated", "compensated_ts": now, "compensated_by": str(actor_session or "host")}
+            store[did] = comp
+            compensated.append(dict(comp))
+        else:
+            compensated.append({**comp, "would_compensate": True})
+    if root and not dry_run and compensated:
+        _outbox_write_comp_store(conn, root, store)
+        with contextlib_suppress_sqlite():
+            audit_append(
+                conn,
+                scope_id=root,
+                actor_session=str(actor_session or "host"),
+                role="human",
+                event_type="outbox.external_undo",
+                decision="allow",
+                reason=f"compensated {len(compensated)} external outbox mutation(s)",
+            )
+    # Refresh any file-backed card records as compensated when a project root is known.
+    if not dry_run and compensated and str(project_root or "").strip():
+        proj = Path(project_root).expanduser()
+        for comp in compensated:
+            cid = str(comp.get("card_id") or "")
+            if not cid.startswith("file:"):
+                continue
+            name = cid.split(":", 1)[1]
+            cand = proj / ".swarm" / "outbox" / name
+            if not cand.is_file():
+                continue
+            try:
+                rec = json.loads(cand.read_text(encoding="utf-8"))
+                rec["status"] = "compensated"
+                rec["compensated_ts"] = now
+                tmp = cand.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(cand)
+            except Exception:
+                pass
+    return {
+        "ok": True,
+        "scope_id": root,
+        "dry_run": bool(dry_run),
+        "descriptors": results,
+        "compensated": compensated,
+        "skipped": skipped,
+        "compensated_count": len(compensated),
+        "remaining": len([c for c in store.values() if str(c.get("status") or "pending").lower() == "pending"]),
+    }
