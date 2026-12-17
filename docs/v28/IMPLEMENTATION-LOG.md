@@ -48,7 +48,7 @@ files that appear in the working tree without an evidence row do not change a st
 | **Surface** | Surface wiring: deferred CLI verbs (`/swarm split`, `watch-pr`, `save-workflow`, `hygiene`, `learn-voice`, `crystallize`, `eval`, `onboard`, `import-memory`, `evolution`, `/swarm undo --external`) and `hive_review(action='commit')` + Round-2 flip justification | done | `a473add` (merge of `c3a292b`, wave/surface-wiring) + `c46adba` (schema `commit` enum) | this docs head (pushed with this commit; docs-head CI run measures `a473add` + `c46adba` as ancestors) | `python -m pytest packages/plugin/tests/test_v28_surface_wiring.py -q` -> `9 passed`; focused wave + schema tests -> `89 passed, 1 skipped` (Python `3.11.15`); `surface.test.mjs` / `wave4c.test.mjs` / `browser_verify.mjs` -> all passed | Merged `wave/surface-wiring` (`c3a292b`) with `--no-ff`, zero conflicts; branch preserved, `master` and tags untouched. `hive_review` schema enum now advertises `commit` and the cold-chat diet action contract stays in lockstep. |
 | **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | in progress | `94e9755` (merge of pod `be8394e`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_22_marketplace_compliance.py -q` -> `12 passed, 1 skipped` (Python 3.11.15; skip: no `hermes` CLI on the test PATH — the live doctor/validate gates run blocking in CI `host-doctor`) | Manifest declares `provides_middleware: [tool_request]`; catalog admission draft `docs/v28/plugin-catalog-entry.yaml`; blocking `doctor --ci` / `validate --install-deps` and 3-OS clean-profile lifecycle in `.github/workflows/ci.yml`; `scripts/install.py --lifecycle`; `docs/MARKETPLACE-CHECKLIST.md` 36 rows (`34 PASS`, `2 UNVERIFIED`: rows 30 and 33). |
 | **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | in progress | `056573b` (merge of pod `243306c`, 28.23A packs only) + `3a7876f` / `52fc09e` (28.23B registry/MAX_SCENARIO/receipt integration and CI harness fixes; scenario merges `73922fb`, `07d4e32`, `5b39343`, `58bae04`) | local only (final integration docs head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_23a_packs_gallery.py -q` -> `8 passed` (Python 3.11.15); see **28.23B** row for the 46-row SwarmBench and live-lab evidence | 28.23A ships the 12 editable gallery packs under `packages/plugin/packs/` plus `packs/README.md` and the gallery tests. 28.23B ships SwarmBench rows 16–46 registered for the full 46-row suite (`docs/v28/receipts/`, 46/46 PASS) and the real-model WSL live-lab report (`docs/v28/live-lab-report.md`, **FAIL**). **Not done:** the live-lab FAIL gate blocks `release/0.28.0`; version bump/catalog admission and the plan's 12-item sign-off checklist remain open. |
-| **28.23B** | `SwarmBench v28` 46-scenario registry (`s16`–`s46`), `MAX_SCENARIO = 46`, v28 receipt archive, real-model WSL live lab (FAIL gate) | in progress | `3a7876f` (integration commit on `v28-master`) + `52fc09e` (CI-only harness fixes); bench-pod merges `73922fb`, `07d4e32`, `5b39343`, `58bae04` | pushed final docs head (CI run pending; local verification only) | `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v28/receipts --tag v28.23b-46` -> **46/46 PASS, 0 production gaps** (`swarmbench-v28.23b-46-3a7876f.json`); `python -m pytest packages/plugin/tests/test_v28_23b_rows_16_25.py packages/plugin/tests/test_v28_23b_rows_26_36.py packages/plugin/tests/test_v28_23b_rows_37_46.py -q` -> `37 passed` (Python 3.11.15) | All 46 rows registered in `scenarios/__init__.py`; `MAX_SCENARIO = 46`; receipt/redaction/plan-row/wave tests updated for 46 rows. Test-harness fixes: row 15 ignores host `tools.*` desktop tool modules loaded by the Hermes registry; row 32 fixture id `task-1` -> `job-1` to avoid the `sk-` provider-literal false positive; CI run `49993847699` exposed three Linux/macOS-only failures, fixed in `52fc09e` (redactor handles POSIX paths after JSON-escaped newlines; row 16 clears the process-global first-edit LRU for its deterministic scope/step before asserting). **Live lab:** `docs/v28/live-lab-report.md` is **FAIL** — seat-to-scope binding (`no_scope`), steps stuck `pending`, coordinator ended while seat ran, auto-started gateway exited mid-run. Those production defects are separate pods and were not fixed here. **Release `0.28.0` is NOT done** (no version bump/tag/catalog admission); `release/0.28.0` remains open. |
+| **28.23B** | `SwarmBench v28` 46-scenario registry (`s16`–`s46`), `MAX_SCENARIO = 46`, v28 receipt archive, real-model WSL live lab (FAIL gate) | in progress | `3a7876f` (integration commit on `v28-master`) + `52fc09e` (CI-only harness fixes) + live-lab fixes `3c918e7` (live-fix1 `354a317`), `57eceb6` (live-fix2 `014aa61`); bench-pod merges `73922fb`, `07d4e32`, `5b39343`, `58bae04` | pushed final docs head (CI run pending; local verification only) | `python packages/plugin/tests/swarmbench/runner.py --receipts docs/v28/receipts --tag v28.23b-46` -> **46/46 PASS, 0 production gaps** (`swarmbench-v28.23b-46-3a7876f.json`); `python -m pytest packages/plugin/tests/test_v28_23b_rows_16_25.py packages/plugin/tests/test_v28_23b_rows_26_36.py packages/plugin/tests/test_v28_23b_rows_37_46.py -q` -> `37 passed` (Python 3.11.15) | All 46 rows registered in `scenarios/__init__.py`; `MAX_SCENARIO = 46`; receipt/redaction/plan-row/wave tests updated for 46 rows. Test-harness fixes: row 15 ignores host `tools.*` desktop tool modules loaded by the Hermes registry; row 32 fixture id `task-1` -> `job-1` to avoid the `sk-` provider-literal false positive; CI run `49993847699` exposed three Linux/macOS-only failures, fixed in `52fc09e` (redactor handles POSIX paths after JSON-escaped newlines; row 16 clears the process-global first-edit LRU for its deterministic scope/step before asserting). **Live lab:** `docs/v28/live-lab-report.md` is **FAIL** — seat-to-scope binding (`no_scope`), steps stuck `pending`, coordinator ended while seat ran, auto-started gateway exited mid-run. Live-fix1/2 (`3c918e7`, `57eceb6`) address seat binding, coordinator resumption and the advisory gateway lease, but the host gateway idle boundary remains and the WSL live-lab rerun is pending (see *Integration verification (live-lab fix waves)*). **Release `0.28.0` is NOT done** (no version bump/tag/catalog admission); `release/0.28.0` remains open. |
 
 ## How a row is filled
 
@@ -1058,6 +1058,58 @@ contract in lockstep. No DDL: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2
       `docs/ARCHITECTURE.md` §2 regenerated last with `python scripts/verify_doc_truth.py --write`;
       `scripts/verify_doc_truth.py` -> `doc truth: OK`.
 
+### Integration verification (live-lab fix waves: live-fix1 + live-fix2)
+
+- [x] Both live-lab fix branches cherry-picked onto `v28-master` from `c7916c2` as separate commits with
+      zero conflicts; branches preserved, `master` and tags untouched: `3c918e7` (`wave/live-fix1`
+      `354a317`) binds live seat sessions to their swarm scope (`_bus/roster.py`, `_hooks/lifecycle.py`,
+      `_hooks/session_maps.py`, `_runner/spawn.py`) and resumes the coordinator on seat progress
+      (`_runner/child_turn.py`, `_runner/wake_steer.py`); `57eceb6` (`wave/live-fix2` `014aa61`) adds the
+      plugin-side gateway active-work lease heartbeat (`_watchdog/service.py`), the config-path adapter
+      (`_hooks/config.py`) and live history/archive counts (`_bus/archive.py`, `_hooks/state.py`,
+      `_tools/scope.py`).
+- [x] New live-fix tests, Python 3.11.15:
+      `python -m pytest packages/plugin/tests/test_v28_livefix1_binding_resume.py packages/plugin/tests/test_v28_livefix2_gateway_config_history.py -q`
+      -> `8 passed`.
+- [x] Integration fix `3541c60`: refreshed `PRIVATE_BASELINE` in
+      `packages/plugin/tests/test_v28_22_marketplace_compliance.py` for the live-fix1 seam (two shifted
+      `_hooks/lifecycle.py` line numbers plus the guarded
+      `_runner/spawn.py:702 agent.subagents.sessions.stored_child_session` fallback); focused run
+      `python -m pytest packages/plugin/tests/test_v28_22_marketplace_compliance.py packages/plugin/tests/test_v28_livefix1_binding_resume.py packages/plugin/tests/test_v28_livefix2_gateway_config_history.py -q`
+      -> `21 passed`.
+- [x] Full suite at code head `57eceb6` (before the `§2` regeneration), no `--deselect`, no `--basetemp`,
+      Python 3.11.15: `python -m pytest packages/plugin/tests -q --tb=short` -> `7 failed, 2217 passed,
+      19 skipped, 1 warning in 1820.85s`. Baseline `c7916c2` in a clean worktree, same interpreter and
+      command -> `2 failed, 2214 passed, 19 skipped, 1 warning in 1860.33s`. Classification: both baseline
+      failures (`test_v25_ops_recovery.py::test_missing_yaml_override_is_typed_not_silent`,
+      `test_v27_wave2c_domain_visual_oracles.py::test_visual_helper_reports_a_missing_asset_as_a_warning_not_a_failure`)
+      reproduce identically at `c7916c2` (host/order-only, not regressions); the five head-only failures
+      are all integration artifacts: `test_v28_22_marketplace_compliance.py::test_private_core_import_audit_is_exact_and_guarded`
+      (fixed in `3541c60`) and the four stale-`§2` doc-truth failures
+      (`test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree`,
+      `test_swarmbench.py::test_scenario[scenario_46]`,
+      `test_swarmbench.py::test_records_roll_up_into_a_tagged_run_receipt`,
+      `test_v28_23b_rows_37_46.py::test_pod_scenario_passes_with_zero_gaps_and_redacted_record[row_46]`),
+      which pass after the `verify_doc_truth.py --write` regeneration below. No other regression; the pass
+      delta is the 8 new live-fix cases.
+- [x] Desktop: neither wave touched `packages/desktop/`, so no rebuild was needed;
+      `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`;
+      `node packages/desktop/tests/wave4c.test.mjs` -> `ALL WAVE 4C CHECKS PASSED`;
+      `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED`.
+- [x] Schema/doc truth: no DDL (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables in
+      `ALL_TABLES` unchanged; version carriers stay `27.0.0`); `docs/ARCHITECTURE.md` §2 regenerated last
+      with `python scripts/verify_doc_truth.py --write`; `scripts/verify_doc_truth.py` -> `doc truth: OK`.
+- [ ] **Host gateway idle boundary remains:** `_watchdog/service.py` records an advisory plugin-side
+      active-work lease (`active-work-lease.json`, TTL default 180 s), but Hermes 1.0.x
+      `gateway/run_idle_exit.py::busy_reason()` holds an auto-started gateway only for host-owned signals
+      and `PluginContext` exposes no public active-work lease/keepalive API, so the idle probe cannot see a
+      live swarm seat yet. The lease is status/support visibility until the host adds a public
+      activity-lease seam.
+- [ ] **Real-model WSL live-lab rerun pending:** `docs/v28/live-lab-report.md` remains the FAIL record
+      from `4f90dda`; the fixed scope binding, coordinator resumption and gateway lease heartbeat still
+      need a fresh `hermes-lab` run proving an end-to-end completion. **Release `0.28.0` is NOT done**
+      (no version bump/tag/catalog admission); wave rows 28.23 and 28.23B stay `in progress`.
+
 ### Integration verification (wave 28.23B SwarmBench 46 + live lab FAIL)
 
 - [x] Merged in order onto `v28-master` from `4f90dda` with `--no-ff` merge commits:
@@ -1100,8 +1152,10 @@ contract in lockstep. No DDL: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2
 
 **Integration residuals (named, not silent).** Wave rows 28.23 and 28.23B stay `in progress` until
 the pushed CI run measuring this integration docs head is green; the real-model live lab is a FAIL
-gate whose production defects (scope binding, coordinator resumption, gateway idle-exit) belong to
-separate pods; `release/0.28.0` is not done.
+gate whose production defects (scope binding, coordinator resumption, gateway idle-exit) were
+addressed in live-fix1/live-fix2 (`3c918e7`, `57eceb6`; see *Integration verification (live-lab fix
+waves)*), but the WSL live-lab rerun is still pending, the host gateway idle boundary remains, and
+`release/0.28.0` is not done.
 
 ### Integration verification (waves 28.22 → 28.23A)
 
