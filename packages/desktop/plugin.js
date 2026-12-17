@@ -30441,7 +30441,7 @@ return { mountStandalone, standaloneAutoMount, __HSW_DEFAULT_EXPORT__ }
 const { mountStandalone, standaloneAutoMount, __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_31
 
 // ── module 18-outbox.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_30 = (() => {
+const __HSW_MODULE_32 = (() => {
 // ── Wave 28.20: Visual Outbox Staging Tray (`.swarm/outbox/`) ───────────────────────────────
 //
 // Batch external MCP/API mutations and IaC `apply` plans as editable dry-run cards. Every card
