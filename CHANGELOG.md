@@ -5,23 +5,29 @@ reader can tell a refactor from a semantic break.
 
 ## [0.28.0] — All-worlds orchestration engine: v28 Waves 28.0–28.23
 
-**Release date:** 2026-12-17. **Status:** release `0.28.0` — the version lockstep and release docs
-are integrated on `v28-master` and the annotated tag `v0.28.0` names the release commit (R1; the
-post-tag docs/catalog-SHA/receipt commit R2 follows it). SwarmBench v28 is **`46/46` PASS, 0
-production gaps** (receipt `docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json`). The real-model
-WSL live lab is **PASS**: `docs/v28/live-lab-report.md` records the persistent-gateway +
-attached-client run on the `ee0167b` tree (scope opened, seat bound to scope with zero `no_scope`
-errors, builder and verifier steps completed, verifier independent `PASS`, coordinator resumed after
-seat progress, scope closed `verified=true`, deliverable hash-matched) and the `0.28.0` lockstep
-changes no runtime code beyond version strings.
+**Release date:** 2026-12-17. **Status:** released — annotated tag `v0.28.0` (tag object
+`0bd773b7…`) peeled to release commit R1 `405e468` on `v28-master`; GitHub Release `v0.28.0`
+published non-draft; the tagged tree is CI-green on 8/8 jobs (run `50055656162`). R2 (`c9e9470`)
+is the post-tag docs/catalog-SHA/tagged-receipt commit. SwarmBench v28 at the tag is **`46/46`
+PASS, 0 production gaps** (tagged receipt `docs/v28/receipts/swarmbench-v0.28.0-405e468.json`; the
+pre-tag receipt `swarmbench-v28.23b-46-3a7876f.json` is retained as integration-tree evidence). The
+real-model WSL live lab is **PASS** on the `ee0167b` tree (one of the four labs the plan named):
+`docs/v28/live-lab-report.md` records the persistent-gateway + attached-client run (scope opened,
+seat bound to scope with zero `no_scope` errors, builder and verifier steps completed, verifier
+independent `PASS`, coordinator resumed after seat progress, scope closed `verified=true`,
+deliverable hash-matched). R1 itself is five commits and is **not** docs-only: it includes the
+explicit-only opt-in arming fix (`c4acfe0`) and narrow-header CSS fix (`91fb7f3`) in addition to
+the version-string lockstep, README truth fix and `§2` inventory regeneration; the live-lab PASS
+predates those two runtime/desktop changes. Catalog admission (no catalog PR; marketplace 34/36)
+and the plan's twelve-item sign-off checklist remain open.
 
 Release lockstep: `0.28.0` in `plugin.yaml`, `packages/plugin/pyproject.toml`,
 `packages/desktop/.hermes-package.json`, both bundled skill frontmatters, the rebuilt
 `plugin.js` (`PLUGIN_VERSION_FALLBACK`, 32 modules, `node --check OK`), and every Python
 manifest-version fallback (`_policies/config.py`, `_bus/pool.py`, `_hooks/state.py`,
 `_board/room_auth.py`). The catalog draft `docs/v28/plugin-catalog-entry.yaml` is pinned to
-`version: "0.28.0"` and carries a clearly marked release-SHA placeholder in R1, replaced with the
-release-commit SHA in R2.
+`version: "0.28.0"` and `sha: "405e468cd3509f5258143f0c9029425f37a91de8"` (R1); no catalog PR has
+been opened and there is no marketplace listing yet.
 Persistence is unchanged from the v28 base: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`,
 Board API `"v": 3`, `25` tables in `ALL_TABLES`; exactly `9` `hive_*` tools, `29` hooks, `6`
 commands, `2` skills, `1` middleware. All changes stay plugin-only; `hermes-agent` core is
@@ -101,8 +107,11 @@ untouched and nothing imports `antigravity-hermes-bridge`.
   `52fc09e`; live-fix1 `3c918e7`, live-fix2 `57eceb6`): twelve editable starter `.swarmpack`
   packs, all 46 SwarmBench scenarios registered and green (`46/46`, 0 production gaps), seat
   session-to-scope binding, coordinator resumption on seat progress, advisory gateway active-work
-  lease, config-path adapter and live history counts. Release tagging, catalog admission, the
-  live-lab rerun and the plan's sign-off checklist remain open.
+  lease, config-path adapter and live history counts; the real-model WSL live lab PASSed on
+    `ee0167b`, and R1 added the explicit-only opt-in arming policy (`c4acfe0`) plus narrow-header
+    CSS (`91fb7f3`). Release tagging (`v0.28.0` → R1 `405e468`, GitHub Release published) and the
+    live-lab rerun are done; catalog admission and the plan's sign-off checklist remain open (one of
+    four planned live labs ran; marketplace 34/36).
 
 ## [27.0.0] — Engine perfection: ground-truth verification, agent experience, lifecycle integrity and a fifteen-row SwarmBench
 
