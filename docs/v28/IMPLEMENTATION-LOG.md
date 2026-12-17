@@ -43,8 +43,8 @@ files that appear in the working tree without an evidence row do not change a st
 | **28.17** | `SkillsBench` skill engineering: `L3` executable standard, surgical top-2 routing, `/swarm crystallize`, paired ablation evaluator `/swarm eval` | in progress | `9061b65` (merge of pod `1852d24`; YAML-order fix `5f48c12`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_17a_skillsbench_eval.py -q` -> `15 passed, 1 failed` (Python 3.11.15; the lone failure is the host-only MSYS `NtCreateDirectoryObject` `evidence_cmd` shell probe) | `_spaces/crystallizer.py` (`L3` linter/export), `_spaces/skill_router.py` (top-N routing, used by `paired_eval`), `_oracles/paired_eval.py` (paired skill/mode ablation receipts + promotion gate). Deferred: `/swarm crystallize` and `/swarm eval` commands, tool/hook wiring and skill UI. |
 | **28.18** | Agent experience `AX v2`: 6 seat packet composers, compaction-proof active seat capsule, 1-turn compound `hive_submit`, tools `v2`, `ctx.register_skill` skills `v2`, middleware/hooks `v2`, log distillation | in progress | `84cc8a7` (merge of pod `0765d14`, 28.18A) + `80fa5c3` (merge of `a28809f`, 28.18B) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_18a_ax_tools_v2.py packages/plugin/tests/test_v28_18b_middleware_skills.py -q` -> `18 passed` (Python 3.11.15) | 28.18A: six seat packet composers + Active Seat Capsule (`_runner/packets/*`, `work_packet.py`), compound 1-turn `hive_submit`, `hive_task(action='request_helper')`, Loose-In v2 coercion and `fix_example` JSON errors, seat micro-schemas keeping exactly 9 tools. 28.18B: `_hooks/middleware.py` `tool_request` middleware (pre-guardrail path virtualization into the worktree, role-as-tool repair to `hive_spawn`, bounded `middleware_trace`), Outbox staging of mutating IaC terminal calls with pre-tool fallback, `>12 KB -> <=3 KB` terminal log distillation spill, read-only namespaced `ctx.register_skill` skills v2 with 10 reference cards, and post-compaction Active Seat Capsule restore. Deferred: CLI/desktop surfaces for middleware/outbox/skills and a visual Outbox tray (Wave 28.20). |
 | **28.19** | DeepSeek / `RadixAttention` cross-agent 3-strata prefix-tree KV-cache optimization, `cross_agent_prefix_share_pct` and `prefill_tokens_saved` telemetry | in progress | `4f0f76a` (merge of pod `60b4134`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_19_radix_prefix_caching.py -q` -> `7 passed` (Python 3.11.15) | `_runner/packets/radix.py` three-strata prefix (`Stratum 0` canonical tool-schema + fixed base system, `Stratum 1` shared PINNED/NORTH_STAR/Turn-0 pack free of volatile bytes, `Stratum 2` agent tail; 16 heterogeneous agents share `>= 90%` prefix chars), `schemas.py` canonical schema JSON/digest (`RADIX_SCHEMA_VERSION = 1`), provider-gated sticky scope cache-affinity hint in `_runner/hermes_bridge.py`, warm-teammate preference inside the cache TTL in `_runner/wake_steer.py`, prefix telemetry in `_board/telemetry_shared.py` and desktop `05a-telemetry-hud.js`. No DDL: schema stays v12 / `25` tables. Deferred: live provider/model prefix-cache execution and backend-measured latency/token savings (affinity is provider-gated, telemetry is locally observed), plus CLI surfaces for prefix telemetry. |
-| **28.20** | Zero-fatigue review UX: anti-gold-plating gate, 🔴/🟡/🟢 attention-zone receipt, interactive diff workbench, visual outbox staging tray, `/swarm undo --external` | not started | — | — | — | — |
-| **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | not started | — | — | — | — |
+| **28.20** | Zero-fatigue review UX: anti-gold-plating gate, 🔴/🟡/🟢 attention-zone receipt, interactive diff workbench, visual outbox staging tray, `/swarm undo --external` | in progress | `61b1ff2` (merge of pod `11bd802`; integration `e6ae282`, `fe58088`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_20_review_ux_and_outbox.py -q` -> `9 passed` (Python 3.11.15) | Anti-gold-plating gate and attention zones in `_bus/verification.py`, inline review/edit + outbox actions + external undo in `_bus/governance.py` and `dashboard/routes_write.py`, receipt grouping in `_tools/scope_lifecycle.py`, and desktop review/outbox surfaces in `04-markdown.js`, `07f-reversibility.js`, `11-panel.js`, `18-outbox.js`. Deferred: the desktop `POST /artifact/inline-edit` caller is backed by the owner-authenticated `/say` `inline_edit` action, but the standalone inline-edit route is not mounted in `plugin_api.py`; CLI surface wiring is owned by the separate surface-wiring pod. |
+| **28.21** | Native single-user surfaces: standalone `GET /ui`, gateway buttons, 8-hook `Hermes Kanban`, `/blueprint` watchtowers, sandbox bursting, cross-profile repo locks, `en`/`ar` RTL locales, keyboard `a11y` | in progress | `3edaffc` (merge of pod `7494e95`, 28.21A) + `3b2a185` (merge of pod `341b22d`, 28.21B; integration `e6ae282`, `fe58088`) | local only (final integration head awaiting its pushed CI run) | `python -m pytest packages/plugin/tests/test_v28_21a_native_surfaces.py tests/test_v28_21b_ui.py -q` -> `15 passed, 1 skipped` (Python 3.11.15; skip: hermes-agent cron blueprint catalog not importable locally); desktop bundle build + surface/wave4c/browser checks -> `ALL CHECKS PASSED` | 28.21A: authenticated `GET /ui` shell (`dashboard/standalone_ui.py`), scoped messaging cards, 8-hook Kanban sync, sandbox burst backends, cross-profile repo lock, RPC/CLI wiring (`__init__.py`), `en`/`ar` RTL locale packs and installer parity. 28.21B: standalone `/ui` mount, lazy tabs, keyboard a11y, live settings reload and EN/AR RTL UI in `packages/desktop/src/*`. Integration fix `fe58088` adds the `sandbox_backend`/`cross_profile_repo_lock` config defaults/choices and feature-catalog entries. Known note: locale packs parse with 24 matching keys per locale, but a host-side locale key warning remains to reconcile; CLI surface wiring is handled by the separate surface-wiring pod. |
 | **28.22** | Hermes Marketplace validation and packaging compliance: `verify_doc_truth.py`, `check_tool_namespaces.py --theirs`, `hermes plugins doctor --ci`, `hermes plugins validate --install-deps`, catalog entry | not started | — | — | — | — |
 | **28.23** | Starter `.swarmpack` gallery (12 editable packs), `SwarmBench v28` (46 E2E scenarios), multi-domain live lab, annotated `v28.0.0` tag and catalog admission | not started | — | — | — | Final wave; needs the 12-item sign-off checklist in the plan to be fully `[x]`. |
 
@@ -977,6 +977,89 @@ No DDL is added: `SCHEMA_VERSION` stays `12` with `25` tables in `ALL_TABLES`.
 **Deferred segments (named, not silent).** Live provider/model prefix-cache execution and
 backend-measured latency/token savings are deferred (the affinity hint is provider-gated and the
 telemetry is locally observed); CLI surfaces for prefix telemetry are deferred.
+
+### Wave 28.20 — Zero-fatigue review UX, interactive diff workbench and visual outbox
+
+Integrated as merge `61b1ff2` of pod `11bd802` (28.20). Adds `_bus/verification.py` anti-gold-plating
+gate (parks out-of-scope files and prose bloat into `parked_followups[]`) and 🔴/🟡/🟢 attention-zone
+receipts, `_bus/governance.py` + `dashboard/routes_write.py` owner-authenticated inline diff comments,
+`inline_edit` quick-edit landing with conflict 409, visual Outbox card batch approve/override with
+compensating descriptors and idempotent `/swarm undo --external`, `_tools/scope_lifecycle.py` receipt
+grouping, and the desktop review/outbox surfaces in `04-markdown.js`, `07f-reversibility.js`,
+`11-panel.js` and `18-outbox.js`.
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_20_review_ux_and_outbox.py -q` -> `9 passed`.
+- [x] Desktop bundle rebuilt in `e6ae282` after the merge (see integration section).
+
+**Deferred segments (named, not silent).** The desktop caller `POST /artifact/inline-edit` is backed
+by `routes_write`'s owner-authenticated inline-edit handler, but that standalone route is not mounted
+in `plugin_api.py` (only the `/say` `inline_edit` action is exposed); CLI surface wiring is owned by
+the separate surface-wiring pod.
+
+### Wave 28.21 — Native single-user surfaces (28.21A backend + 28.21B UI)
+
+Integrated as merges `3edaffc` of pod `7494e95` (28.21A) and `3b2a185` of pod `341b22d` (28.21B).
+28.21A adds the authenticated `GET /ui` shell (`dashboard/standalone_ui.py`), scoped messaging cards
+(`_host/messaging_cards.py`), 8-hook Kanban sync (`_host/kanban_sync.py`), sandbox backends
+(`_host/sandbox_burst.py`), cross-profile repo lock in `_bus/lineage.py`, RPC/CLI/hook wiring in
+`__init__.py` and `plugin.yaml`, and `en`/`ar` RTL locale packs with installer parity (`scripts/install.py`).
+28.21B adds the standalone `/ui` mount, lazy tabs, keyboard a11y, live settings reload and EN/AR RTL UI
+across `packages/desktop/src/*` (`build.mjs`, `00-rtl`, `01-state`, `07a-overview-chrome`,
+`10z-keyboard`, `11-panel`, `12-styles`, `13-i18n`, `13b-settings`, `13c-standalone`, `14-index`).
+Integration fix `fe58088` wires the two new `plugin.yaml` config keys (`sandbox_backend`,
+`cross_profile_repo_lock`) into runtime-state/policies defaults+choices, feature-catalog entries and
+updates `/ui` in the route-inventory expectations. No DDL: `SCHEMA_VERSION = 12`, `25` tables and
+`LINEAGE_SCHEMA_VERSION = 2` are unchanged.
+
+- [x] New wave tests, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_21a_native_surfaces.py tests/test_v28_21b_ui.py -q`
+      -> `15 passed, 1 skipped` (skip: hermes-agent cron blueprint catalog is not importable locally).
+- [x] Desktop bundle rebuilt in `e6ae282` (`node packages/desktop/build.mjs` -> `32` modules,
+      `node --check OK`); `surface.test.mjs`, `wave4c.test.mjs` and `browser_verify.mjs` -> all pass.
+
+**Deferred segments (named, not silent).** Locale packs parse with 24 matching keys per locale and
+`_verify_locale_packs` is clean, but the host-side locale key warning remains to reconcile; CLI
+surface wiring is handled by the separate surface-wiring pod.
+
+### Integration verification (waves 28.20 → 28.21A → 28.21B)
+
+- [x] Merged in order onto `v28-master` from `2b830a2` with `--no-ff` merge commits: `61b1ff2`
+      (wave/28.20, pod `11bd802`), `3edaffc` (wave/28.21A, pod `7494e95`) and `3b2a185` (wave/28.21B,
+      pod `341b22d`). All three merged without textual conflicts; branches preserved; `master` and all
+      tags untouched. Integration fixes: `e6ae282` rebuilds `packages/desktop/plugin.js` (auto-merge had
+      mis-numbered the `18-outbox.js` module index) and `fe58088` wires the 28.21A config defaults,
+      feature catalog and `/ui` route parity.
+- [x] New wave tests at final code head, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests/test_v28_20_review_ux_and_outbox.py -q` -> `9 passed`;
+      `python -m pytest packages/plugin/tests/test_v28_21a_native_surfaces.py tests/test_v28_21b_ui.py -q`
+      -> `15 passed, 1 skipped`.
+- [x] Full suite at code head `fe58088`, no `--deselect`, no `--basetemp`, Python `3.11.15`:
+      `python -m pytest packages/plugin/tests -q` -> **`24 failed, 2092 passed, 19 skipped, 1 warning
+      in 562.64s`**. Baseline `2b830a2` full suite in a clean worktree, same interpreter and command:
+      **`24 failed, 2075 passed, 18 skipped, 1 warning in 554.82s`**. Classification:
+      - The only head-only failure is
+        `test_v28_00_v27_residuals.py::test_doc_truth_gate_is_true_on_this_tree` on the stale `§2`
+        inventory; it passes after `verify_doc_truth.py --write` below.
+      - Baseline's `test_v25_policies_facade.py::test_role_profile_objects_round_trip_through_capability_code`
+        passes at the head — not a regression.
+      - Every other failure is baseline-identical (23 failures: host MSYS
+        `NtCreateDirectoryObject` shell/git probes, sandbox path/network permission denials, local
+        Chromium visual-QA, and the pre-existing YAML-override/order interactions) — no new regressions.
+      - The pass delta `2075 -> 2092` is the `18` new cases under `packages/plugin/tests` (`9` + `9`,
+        including the one host skip); the `7` 28.21B UI cases live at `tests/test_v28_21b_ui.py` and are
+        run separately above.
+- [x] Desktop: `node packages/desktop/build.mjs` -> `32` modules, `node --check OK`;
+      `node packages/desktop/tests/surface.test.mjs` -> `ALL CHECKS PASSED`;
+      `node packages/desktop/tests/wave4c.test.mjs` -> `ALL WAVE 4C CHECKS PASSED`;
+      `node packages/desktop/tests/browser_verify.mjs` -> `ALL BROWSER VERIFICATION CHECKS PASSED`.
+- [x] Schema/doc truth: neither wave adds DDL — `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`
+      and `25` tables in `ALL_TABLES` are unchanged. `docs/ARCHITECTURE.md` §2 regenerated last with
+      `python scripts/verify_doc_truth.py --write`; `scripts/verify_doc_truth.py` -> `doc truth: OK`.
+
+**Integration residuals (named, not silent).** Wave rows 28.20 and 28.21 stay `in progress` until the
+pushed CI run measuring this integration docs head is green; deferred segments and the 28.20/28.21
+surface wiring notes are named in their sections above.
 
 ### Integration verification (waves 28.18B → 28.19)
 
