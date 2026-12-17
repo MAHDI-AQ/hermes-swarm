@@ -37,6 +37,7 @@ CONFIG_CHOICES: dict[str, tuple[str, ...]] = {
     "tier3_overnight_policy": ("queue", "block"),
     "activation_mode": ("dynamic", "explicit", "slash_only", "off"),
     "claims_enforce": ("auto", "off", "warn", "refuse"),
+    "sandbox_backend": ("auto", "local", "docker", "ssh", "modal", "daytona", "vercel"),
     # Profile presets (P3…P128) plus `auto` (size the team from the goal at launch):
     # the presets mirror ``_bus.profiles.PROFILE_NAMES`` and `auto` is
     # ``_bus.profiles.AUTO_PROFILE``; tests/test_v25_profiles.py enforces the lockstep.
@@ -71,6 +72,8 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "enable_flamegraph_spans": True,
     "dynamic_topology_morph": True,
     "record_globs": "",
+    "sandbox_backend": "auto",
+    "cross_profile_repo_lock": True,
     "activation_mode": "dynamic",
     "claims_enforce": "auto",
     "profile": "P5",

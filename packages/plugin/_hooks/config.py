@@ -467,6 +467,9 @@ def _apply_config(ctx: Any) -> None:
     eff_morph = _coerce_bool(_cfg_get("dynamic_topology_morph", True), True)
     raw_rec = _cfg_get("record_globs", "")
     eff_record_globs = str(raw_rec or "").strip() if not isinstance(raw_rec, (list, tuple)) else ",".join(str(x).strip() for x in raw_rec if str(x).strip())
+    raw_sandbox = str(_cfg_get("sandbox_backend", "auto") or "auto").strip().lower()
+    eff_sandbox = raw_sandbox if raw_sandbox in _policies.CONFIG_CHOICES.get("sandbox_backend", ()) else "auto"
+    eff_repo_lock = _coerce_bool(_cfg_get("cross_profile_repo_lock", True), True)
 
     with _CONFIG_LOCK:
         _rt.claims_enforce_override = eff_claims_enforce if eff_claims_enforce in ("off", "warn", "refuse") else None
@@ -506,6 +509,8 @@ def _apply_config(ctx: Any) -> None:
                 "enable_flamegraph_spans": eff_flame,
                 "dynamic_topology_morph": eff_morph,
                 "record_globs": eff_record_globs,
+                "sandbox_backend": eff_sandbox,
+                "cross_profile_repo_lock": eff_repo_lock,
             }
         )
         _rt.config_last_refresh_ts = time.monotonic()

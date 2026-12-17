@@ -197,6 +197,7 @@ for _key, _values, _key_intent in (
     ("isolation_mode", ("auto", "worktree", "shared_claims"), "code_ssh_architecture"),
     ("tier3_overnight_policy", ("queue", "block"), "organize_customize"),
     ("claims_enforce", ("auto", "off", "warn", "refuse"), "code_ssh_architecture"),
+    ("sandbox_backend", ("auto", "local", "docker", "ssh", "modal", "daytona", "vercel"), "devops_incidents"),
     ("mascot_motion", ("smooth", "minimal", "reduced", "full", "off"), "organize_customize"),
     ("default_members_density", ("auto", "cards", "matrix", "compact", "expanded"), "organize_customize"),
 ):
