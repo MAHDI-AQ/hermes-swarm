@@ -987,7 +987,9 @@ python scripts/install.py --hermes-home <throwaway> --dry-run
 The live-lab runbook (isolated `hermes-lab` home, persistent gateway + attached client, evidence
 capture, teardown) is [`LIVE-LAB-WORKFLOW.md`](../v28/LIVE-LAB-WORKFLOW.md). The productivity
 experiment that compares Hermes Swarm with normal delegation on a fixed microservice task is specified
-in [`PRODUCTIVITY-EXPERIMENT.md`](../v28/PRODUCTIVITY-EXPERIMENT.md) — protocol ready, not yet run.
+in [`PRODUCTIVITY-EXPERIMENT.md`](../v28/PRODUCTIVITY-EXPERIMENT.md); one paired run has been
+executed and its results are in
+[`PRODUCTIVITY-EXPERIMENT-RESULTS.md`](../v28/PRODUCTIVITY-EXPERIMENT-RESULTS.md) (§14).
 
 ---
 
@@ -1067,3 +1069,53 @@ review identified; no version, tag, runtime code, or test changed, and no extra 
 Verification after the corrections: `python scripts/verify_doc_truth.py` → `doc truth: OK`, and the
 CI docs-consistency relative-link/count checks pass on the modified docs. The changes are docs-only:
 no runtime code, version carrier, tag, or test was modified.
+
+---
+
+## 14. Productivity experiment — one paired run, complete with deviations (pilot only)
+
+The pre-registered protocol ([`PRODUCTIVITY-EXPERIMENT.md`](../v28/PRODUCTIVITY-EXPERIMENT.md)) was
+executed once per arm (`n = 1`) on the `TaskFlow` microservice task and blindly judged; results are in
+[`PRODUCTIVITY-EXPERIMENT-RESULTS.md`](../v28/PRODUCTIVITY-EXPERIMENT-RESULTS.md). **Verdict: no
+demonstrated productivity or acceptance win, and the pre-registered comparison was not actually
+tested.**
+
+| | Arm A — "normal" (Y) | Arm B — Hermes Swarm (X) |
+|---|---|---|
+| Wall-clock | 599.6 s | 982.5 s (1.64×) |
+| Turns / tool calls | 19 / 36 | 180 / 275 |
+| Subagents | **0** — never called `delegate_task` | 9 subagent sessions, `hive_spawn` ×3 |
+| Tokens in / out | 84,928 / 48,090 | 597,610 / 235,039 (7.0× / 4.9×) |
+| Cache read | 793,088 | 8,275,712 (10.4×) |
+| Files / Python LOC | 14 / 1,786 | 20 / 2,344 |
+| Repo tests | claimed 11; judge host 10 passed, 1 failed (SIGTERM) | 32 tests; 9/9 steps done, 12 verdicts (11 PASS), scope closed `verified=true` |
+| Pre-registered hidden suite | 15/74, `accepted=false` | 16/74, `accepted=false` |
+| Post-hoc corrected probe | 77/78 | 76/78 |
+| Blind rubric (weighted) | 3.80 | 4.50 |
+
+Three deviations dominate the read:
+
+1. **Arm A never delegated.** `delegate_task` was allowed but unused, so the contrast is Swarm vs a
+   *solo* agent — not Swarm vs normal `delegate_task`. The requested two-orchestrator comparison was
+   not tested and nothing here says Swarm beats or loses to normal delegation.
+2. **The pre-registered hidden suite was invalid.** The frozen spec never stated whether
+   `POST /api/v1/tokens` requires auth; the suite assumed open while both arms independently required
+   bearer auth, cascading 57–58 failures each. Both `accepted=false`. A judge-corrected admin-token
+   probe (77 vs 76) is post-hoc and exploratory, has an inverted assertion, and leaves a `due_before`
+   boundary (`<` vs `≤`) unresolved. The protocol's reference dry-run-to-100% gate was missed — that
+   is the root cause and the most preventable deviation.
+3. **One run, one mixer.** Judge ran on the Windows host (Arm A's tests reportedly passed under WSL);
+   `n = 1`, one task, one blind judge; cost not reported by route (`not available`).
+
+**What survives.** Swarm was ~1.64× slower and ~6.3× the input+output tokens (10.4× cache reads) for
+more tests, more files, a verified-close trail and a higher rubric score (4.50 vs 3.80, driven by
+test quality, structure, security and docs; spec adherence and verification discipline tied at 4 and
+3). Arm A overclaimed its tests (claimed 11, measured 10/1 fail on the judge host). Acceptance was
+a tie at 15/74 vs 16/74 pre-registered and 77 vs 76 at best post-hoc. **Pilot only; no statistical
+claim; cannot claim Swarm beats `delegate_task` because Arm A did not delegate.**
+
+**Next run:** force Arm A to use `delegate_task` via prompt + tool constraint (0 subagents ⇒ run
+`invalid`); state the `/tokens` auth rule in the spec and dry-run the suite to 100/100 before any arm
+and pre-register the corrected probe; rerun 3–5 paired tasks with blind judges and counterbalanced
+order; capture monetary cost and per-seat token splits. This section adds no release claim: no code,
+tag, version carrier or test changed; docs only.
