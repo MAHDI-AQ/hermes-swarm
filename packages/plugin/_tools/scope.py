@@ -37,6 +37,30 @@ def _feature_catalog_module() -> Any:
     return _FEATURE_CATALOG
 
 
+def _renew_gateway_activity_lease(conn: Any, ctx: Any) -> None:
+    """Refresh the advisory gateway active-work lease right after a scope opens/launches."""
+    mod = None
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._watchdog.service"] if root else []) + ["_watchdog.service"]:
+        try:
+            mod = importlib.import_module(dotted)
+            break
+        except Exception:
+            mod = None
+    fn = getattr(mod, "renew_gateway_activity_lease", None) if mod is not None else None
+    if not callable(fn):
+        return
+    db_path = ""
+    try:
+        db_path = str(_t._conn_db_file(conn) or "")
+    except Exception:
+        db_path = ""
+    try:
+        fn(db_paths=[db_path] if db_path else None, ctx=ctx)
+    except Exception:
+        pass
+
+
 def _scope_interaction_settings(
     scope: Any = None,
     *,
@@ -520,6 +544,7 @@ def _open_scope_impl(
         if str(loop_spec.get("space_kind") or "") in ("topic", "named") and actual_sid and inferred_root:
             _ensure_space_shadow_repo(conn, actual_sid, inferred_root)
         _t._ensure_watchdog_started(ctx)
+    _renew_gateway_activity_lease(conn, ctx)
     return scope if isinstance(scope, dict) else {"scope": scope}
 
 def generate_morning_digest(store: Any, campaign_id: str, *, conn: Any = None, ctx: Any = None) -> dict[str, Any]:

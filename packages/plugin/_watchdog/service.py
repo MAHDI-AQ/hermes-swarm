@@ -4,9 +4,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from . import discovery as _discovery
@@ -385,6 +387,7 @@ def get_status() -> dict[str, Any]:
         "last_paused_pod": dict(stats.get("last_paused_pod") or {}),
         "campaign_epoch_advanced": int(stats.get("campaign_epoch_advanced") or 0),
         "branch_gc": dict(stats.get("branch_gc") or {}),
+        "gateway_lease": gateway_lease_status(),
     }
 
 
@@ -446,6 +449,8 @@ def _watchdog_loop(local_stop: threading.Event) -> None:
             # Periodic: the same closing-only partitions are still invisible to the open-scope
             # sweep above, so reconcile them on every tick as well.
             _sweep.reconcile_stuck_closing_partitions(reason="watchdog periodic reconcile")
+            with contextlib.suppress(Exception):
+                _maybe_renew_gateway_activity_lease()
             _state.loop_note_recovered()
         except BaseException as exc:  # noqa: BLE001 - the daemon must survive anything
             if local_stop.is_set() or _state._STOP_EVENT.is_set():
@@ -464,6 +469,362 @@ def _watchdog_loop(local_stop: threading.Event) -> None:
 
 #: Sentinel: the caller has no expectation about which loop thread is current.
 _ANY_THREAD = object()
+
+# ── gateway active-work lease (advisory, plugin-side) ────────────────────────
+#
+# Host boundary (Hermes 1.0.x): gateway/run_idle_exit.py::busy_reason() keeps an auto-started
+# gateway alive only for host-owned signals — runner._active_work_count() (gateway turns, cron,
+# API-server runs, deferred executor workers, agent.subagents.background async delegations),
+# runner._scale_to_zero_has_live_background_work() (runner._background_tasks, background
+# delegations, terminal process_registry), messaging adapters, session-ledger admissions /
+# live workers / hosted rooms, cron jobs, kanban tasks, and session-store heartbeat/loop/handoff
+# gates. PluginContext exposes no public API to declare active plugin work or acquire a gateway
+# lease; ctx.subagent_lifecycle.launch() runs on its own daemon executor outside
+# agent.subagents.background._records and ctx.spawn_task() only tracks the plugin-manager ledger, so
+# the idle probe cannot see a live swarm seat. The lease below is therefore an advisory, plugin-
+# owned heartbeat (visible to status/support tooling) until the host adds a public activity-lease
+# API; the exact boundary string travels with every lease record.
+GATEWAY_LEASE_DEFAULT_TTL_S = 180.0
+GATEWAY_LEASE_RENEW_MIN_INTERVAL_S = 5.0
+GATEWAY_LEASE_FILENAME = "active-work-lease.json"
+GATEWAY_LEASE_HOST_BOUNDARY = (
+    "gateway.run_idle_exit.busy_reason() holds an auto-started gateway only for host-owned "
+    "signals (runner._active_work_count, _scale_to_zero_has_live_background_work, messaging "
+    "adapters, session-ledger admissions/live workers/hosted rooms, cron, kanban, session-store "
+    "heartbeat/loop/handoff gates). PluginContext has no public active-work lease/keepalive API; "
+    "ctx.subagent_lifecycle runs on a private executor outside agent.subagents.background records."
+)
+_LEASE_LOCK = threading.RLock()
+_LEASE_STATE: dict[str, Any] = {}
+_LEASE_LAST_LOOP_RENEW_MONO = 0.0
+_LEASE_ACTIVE_LOGGED = False
+_TERMINAL_STEP_STATUSES = frozenset(
+    {"done", "verified", "completed", "cancelled", "canceled", "skipped", "archived"}
+)
+_LIVE_MEMBER_STATES = frozenset(
+    {"active", "spawning", "starting", "running", "working", "waiting", "claimed"}
+)
+
+
+def _gateway_lease_ttl_s() -> float:
+    raw = str(os.environ.get("HERMES_SWARM_GATEWAY_LEASE_TTL_S") or "").strip()
+    if not raw:
+        return GATEWAY_LEASE_DEFAULT_TTL_S
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return GATEWAY_LEASE_DEFAULT_TTL_S
+    if value <= 0:
+        return GATEWAY_LEASE_DEFAULT_TTL_S
+    return max(15.0, min(3600.0, value))
+
+
+def _gateway_lease_data_dir() -> Path:
+    override = str(os.environ.get("HERMES_SWARM_DATA_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "plugin-data" / "hermes-swarm"
+    try:
+        pu = _state._path_utils
+        fn = getattr(pu, "hermes_home", None) if pu is not None else None
+        if callable(fn):
+            return Path(fn()) / "plugin-data" / "hermes-swarm"
+    except Exception:
+        pass
+    return Path.home() / ".hermes" / "plugin-data" / "hermes-swarm"
+
+
+def _gateway_lease_path() -> Path:
+    return _gateway_lease_data_dir() / GATEWAY_LEASE_FILENAME
+
+
+def _gateway_lease_db_paths() -> list[str]:
+    """Every existing swarm DB that may hold open scopes (catalog + lineage + base override)."""
+    candidates: list[str] = []
+    env_override = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    if env_override:
+        candidates.append(env_override)
+    b = _state._bus()
+    if b is None:
+        return _existing_unique_paths(candidates)
+    base_path: str | None = None
+    try:
+        base_fn = getattr(b, "db_path", None)
+        if callable(base_fn):
+            base_path = str(base_fn() or "").strip() or None
+    except Exception:
+        base_path = None
+    if base_path:
+        candidates.append(base_path)
+    try:
+        roots_fn = getattr(b, "lineage_active_roots", None)
+        if callable(roots_fn):
+            for entry in roots_fn(state="open", base_db_path=base_path) or []:
+                p = str((entry or {}).get("db_path") or "").strip()
+                if p:
+                    candidates.append(p)
+    except Exception:
+        pass
+    try:
+        list_fn = getattr(b, "catalog_list", None)
+        rel_fn = getattr(b, "lineage_db_for_relpath", None)
+        if callable(list_fn):
+            rows = list_fn(state="open", limit=200, base_db_path=base_path) or []
+            for row in rows:
+                rel = str((row or {}).get("db_relpath") or "").strip()
+                if not rel or not callable(rel_fn):
+                    continue
+                try:
+                    p = rel_fn(rel, base_db_path=base_path)
+                except TypeError:
+                    p = rel_fn(rel)
+                except Exception:
+                    p = None
+                if p:
+                    candidates.append(str(p))
+    except Exception:
+        pass
+    return _existing_unique_paths(candidates)
+
+
+def _existing_unique_paths(paths: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in paths:
+        p = str(raw or "").strip()
+        if not p:
+            continue
+        try:
+            resolved = Path(p).expanduser().resolve()
+        except Exception:
+            continue
+        if not resolved.is_file():
+            continue
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(str(resolved))
+    return out
+
+
+def _scan_gateway_lease_scopes(db_paths: list[str]) -> list[dict[str, Any]]:
+    """Open scopes with unfinished steps or live members across *db_paths* (read-only)."""
+    out: list[dict[str, Any]] = []
+    for db_path in db_paths:
+        conn: sqlite3.Connection | None = None
+        try:
+            uri = f"file:{Path(db_path).as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=2000")
+            conn.execute("PRAGMA query_only=ON")
+            try:
+                scopes = conn.execute(
+                    "SELECT scope_id, root_swarm_id, owner_session, state FROM scopes"
+                    " WHERE state='open' AND closed_ts IS NULL"
+                ).fetchall()
+            except sqlite3.Error:
+                scopes = []
+            for sc in scopes:
+                sid = str(sc["scope_id"] or "").strip()
+                if not sid:
+                    continue
+                root = str(sc["root_swarm_id"] or sid).strip() or sid
+                counts: dict[str, int] = {}
+                try:
+                    for r in conn.execute(
+                        "SELECT status, COUNT(*) AS n FROM steps WHERE scope_id=? GROUP BY status",
+                        (sid,),
+                    ).fetchall():
+                        counts[str(r["status"] or "unknown").strip().lower()] = int(r["n"] or 0)
+                except sqlite3.Error:
+                    pass
+                total = sum(counts.values())
+                done = sum(n for st, n in counts.items() if st in _TERMINAL_STEP_STATUSES)
+                unfinished = max(0, total - done)
+                live_members = 0
+                try:
+                    for r in conn.execute(
+                        "SELECT state, COUNT(*) AS n FROM roster WHERE scope_id=? GROUP BY state",
+                        (sid,),
+                    ).fetchall():
+                        if str(r["state"] or "").strip().lower() in _LIVE_MEMBER_STATES:
+                            live_members += int(r["n"] or 0)
+                except sqlite3.Error:
+                    pass
+                if unfinished <= 0 and live_members <= 0:
+                    continue
+                out.append(
+                    {
+                        "scope_id": sid,
+                        "root_swarm_id": root,
+                        "db_path": str(db_path),
+                        "steps_total": total,
+                        "steps_done": done,
+                        "steps_unfinished": unfinished,
+                        "live_members": live_members,
+                        "steps": counts,
+                    }
+                )
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+    return out
+
+
+def host_active_work_api(ctx: Any = None) -> dict[str, Any]:
+    """Probe the public plugin context for an active-work/keepalive surface (none exists today)."""
+    ctx_obj = ctx if ctx is not None else _state._get_ctx()
+    candidates = (
+        "register_active_work",
+        "acquire_gateway_lease",
+        "hold_gateway_activity",
+        "declare_active_work",
+        "gateway_keepalive",
+    )
+    found = [name for name in candidates if ctx_obj is not None and callable(getattr(ctx_obj, name, None))]
+    return {
+        "available": bool(found),
+        "method": found[0] if found else "",
+        "checked": list(candidates),
+    }
+
+
+def _write_gateway_lease_file(path: Path, payload: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except Exception:
+        with contextlib.suppress(Exception):
+            if "tmp" in locals() and Path(tmp).exists():
+                Path(tmp).unlink()
+        raise
+
+
+def _clear_gateway_lease_file() -> None:
+    with contextlib.suppress(Exception):
+        path = _gateway_lease_path()
+        if path.exists():
+            path.unlink()
+
+
+def renew_gateway_activity_lease(
+    *,
+    db_paths: list[str] | None = None,
+    ctx: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Refresh the advisory plugin active-work lease from live open-swarm state.
+
+    Writes ``active-work-lease.json`` while any open scope has unfinished steps or live members,
+    stamps a TTL heartbeat, and removes it once no such work remains. Never raises.
+    """
+    global _LEASE_ACTIVE_LOGGED
+    wall = float(now if now is not None else time.time())
+    ttl = _gateway_lease_ttl_s()
+    try:
+        paths = list(db_paths) if db_paths is not None else _gateway_lease_db_paths()
+        existing = _existing_unique_paths(paths)
+        scopes = _scan_gateway_lease_scopes(existing)
+        active = bool(scopes)
+        unfinished = sum(int(s.get("steps_unfinished") or 0) for s in scopes)
+        live_members = sum(int(s.get("live_members") or 0) for s in scopes)
+        snapshot: dict[str, Any] = {
+            "schema_version": 1,
+            "advisory": True,
+            "active": active,
+            "reason": (
+                f"{len(scopes)} open scope(s), {unfinished} unfinished step(s), {live_members} live member(s)"
+                if active
+                else ""
+            ),
+            "scopes": scopes,
+            "scope_count": len(scopes),
+            "steps_unfinished": unfinished,
+            "live_members": live_members,
+            "ttl_s": ttl,
+            "updated_ts": wall,
+            "expires_ts": wall + ttl if active else 0.0,
+            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall)),
+            "pid": os.getpid(),
+            "host_api": host_active_work_api(ctx),
+            "host_boundary": GATEWAY_LEASE_HOST_BOUNDARY,
+        }
+        with _LEASE_LOCK:
+            _LEASE_STATE.clear()
+            _LEASE_STATE.update(snapshot)
+        if active:
+            _write_gateway_lease_file(_gateway_lease_path(), snapshot)
+            if not _LEASE_ACTIVE_LOGGED:
+                _LEASE_ACTIVE_LOGGED = True
+                _state._log.info(
+                    "hermes-swarm gateway lease active (advisory): %s; host auto-started gateway "
+                    "idle exit is not plugin-controllable — %s",
+                    snapshot["reason"],
+                    GATEWAY_LEASE_HOST_BOUNDARY,
+                )
+        else:
+            _LEASE_ACTIVE_LOGGED = False
+            _clear_gateway_lease_file()
+        return dict(snapshot)
+    except Exception as exc:
+        _state._log.debug("gateway activity lease renewal failed: %s", exc)
+        return dict(_LEASE_STATE)
+
+
+def _maybe_renew_gateway_activity_lease(*, force: bool = False) -> dict[str, Any]:
+    """Loop-side throttle around :func:`renew_gateway_activity_lease`."""
+    global _LEASE_LAST_LOOP_RENEW_MONO
+    mono = time.monotonic()
+    with _LEASE_LOCK:
+        if not force and _LEASE_LAST_LOOP_RENEW_MONO and (
+            mono - _LEASE_LAST_LOOP_RENEW_MONO < GATEWAY_LEASE_RENEW_MIN_INTERVAL_S
+        ):
+            return dict(_LEASE_STATE)
+    _LEASE_LAST_LOOP_RENEW_MONO = mono
+    return renew_gateway_activity_lease()
+
+
+def gateway_lease_status(*, now: float | None = None) -> dict[str, Any]:
+    """Current lease snapshot (memory, falling back to the on-disk heartbeat) + freshness."""
+    wall = float(now if now is not None else time.time())
+    with _LEASE_LOCK:
+        snap = dict(_LEASE_STATE)
+    if not snap:
+        try:
+            path = _gateway_lease_path()
+            if path.is_file():
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    snap = parsed
+        except Exception:
+            snap = {}
+    if not snap:
+        return {
+            "active": False,
+            "fresh": False,
+            "expired": False,
+            "scopes": [],
+            "scope_count": 0,
+            "host_api": host_active_work_api(),
+            "host_boundary": GATEWAY_LEASE_HOST_BOUNDARY,
+        }
+    out = dict(snap)
+    expires = float(out.get("expires_ts") or 0.0)
+    active = bool(out.get("active"))
+    fresh = bool(active and expires > wall)
+    out["fresh"] = fresh
+    out["expired"] = bool(active and not fresh)
+    out["scopes"] = list(out.get("scopes") or [])
+    return out
 
 
 def _spawn_loop_thread(
@@ -713,6 +1074,11 @@ def reset_state_for_tests() -> None:
         _state._STATS["sweep_cursor"] = None
         _state._SWEEP_LOCK_OWNER = ""
         _state._SWEEP_LOCK_TS = 0.0
+    global _LEASE_LAST_LOOP_RENEW_MONO, _LEASE_ACTIVE_LOGGED
+    with _LEASE_LOCK:
+        _LEASE_STATE.clear()
+        _LEASE_LAST_LOOP_RENEW_MONO = 0.0
+        _LEASE_ACTIVE_LOGGED = False
     _state.reset_cross_process_cache()
     _state.reset_heartbeat_anchors()
     try:

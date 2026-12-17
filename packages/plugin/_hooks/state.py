@@ -410,12 +410,121 @@ def _remove_relay_noise_filter() -> None:
         pass
 
 
+_CONFIG_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_CONFIG_RESERVED_ROOTS = frozenset({"model", "plugins", "security", "settings"})
+
+
+def _is_plugin_relative_config_key(key: Any) -> bool:
+    """Return True when the host's ``PluginContext.get_config`` accepts *key*.
+
+    Mirrors the host's validation (``hermes_cli.plugins_state._plugin_relative_segments``):
+    only plugin-relative dotted keys are legal; global/core roots are rejected and logged by
+    the host as ``Rejected config path``.
+    """
+    if not isinstance(key, str) or not key or "/" in key or "\\" in key:
+        return False
+    segments = key.split(".")
+    if segments[0].lower() in _CONFIG_RESERVED_ROOTS:
+        return False
+    return all(_CONFIG_SEGMENT_RE.fullmatch(seg) for seg in segments)
+
+
+def _plugin_yaml_config_blob() -> dict[str, Any]:
+    """Plugin override map from config.yaml through the shared config reader (fail-safe)."""
+    mod = None
+    for attempt in ("package", "bare"):
+        try:
+            if attempt == "package":
+                mod = _import_plugin_module(__package__, "_hooks.config")
+            else:
+                root = str(_PLUGIN_PKG_ROOT)
+                if root not in sys.path:
+                    sys.path.insert(0, root)
+                mod = __import__("_hooks.config", fromlist=["_read_yaml_plugin_overrides"])
+            break
+        except Exception:
+            mod = None
+    fn = getattr(mod, "_read_yaml_plugin_overrides", None) if mod is not None else None
+    if not callable(fn):
+        return {}
+    try:
+        return dict(fn() or {})
+    except Exception:
+        return {}
+
+
+class _ConfigPathAdaptingContext:
+    """Transparent proxy over the host PluginContext that normalizes legacy config paths.
+
+    The host's ``ctx.get_config`` accepts only plugin-relative keys and logs a warning for
+    reserved/global paths such as ``plugins.hermes-swarm.config``. This plugin's configured code
+    (e.g. ``_brain.recitation``) uses that legacy key to read its config.yaml overrides; the
+    proxy resolves those paths locally instead of forwarding a path the host will reject, so the
+    warning flood stops at the source while valid plugin-relative reads still reach the host.
+    """
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any) -> None:
+        object.__setattr__(self, "_inner", inner)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __repr__(self) -> str:
+        return f"<hermes-swarm context adapter for {object.__getattribute__(self, '_inner')!r}>"
+
+    def __dir__(self) -> list[str]:
+        inner = object.__getattribute__(self, "_inner")
+        return sorted(set(dir(inner)) | {"get_config", "set_config"})
+
+    def get_config(self, key: Any, default: Any = None) -> Any:
+        inner = object.__getattribute__(self, "_inner")
+        if _is_plugin_relative_config_key(key):
+            return inner.get_config(key, default)
+        if isinstance(key, str):
+            parts = key.split(".")
+            if parts[:2] == ["plugins", "hermes-swarm"]:
+                rest = parts[2:]
+                if rest and rest[0] == "config":
+                    rest = rest[1:]
+                cur: Any = _plugin_yaml_config_blob()
+                for seg in rest:
+                    if not isinstance(cur, Mapping) or seg not in cur:
+                        return default
+                    cur = cur[seg]
+                return cur if cur is not None else default
+            if len(parts) >= 3 and parts[:3] == ["plugins", "entries", "hermes-swarm"]:
+                tail = parts[3:]
+                if tail and tail[0] in ("settings", "config"):
+                    rel = ".".join(tail[1:])
+                    if rel and _is_plugin_relative_config_key(rel):
+                        try:
+                            return inner.get_config(rel, default)
+                        except Exception:
+                            return default
+                if not tail:
+                    return _plugin_yaml_config_blob()
+        return default
+
+    def set_config(self, key: Any, value: Any) -> None:
+        if not _is_plugin_relative_config_key(key):
+            raise ValueError(
+                "Expected a plugin-relative config key such as 'endpoint' or 'retry.policy'; "
+                "global, cross-plugin, and traversal paths are forbidden"
+            )
+        object.__getattribute__(self, "_inner").set_config(key, value)
+
+
 def get_plugin_ctx() -> Any:
     return _rt.plugin_ctx
 
 
 def set_plugin_ctx(ctx: Any) -> None:
-    _rt.plugin_ctx = ctx
+    if ctx is None or isinstance(ctx, _ConfigPathAdaptingContext):
+        _rt.plugin_ctx = ctx
+        return
+    _rt.plugin_ctx = _ConfigPathAdaptingContext(ctx)
 
 
 def _hermes_home_dir() -> Path:
