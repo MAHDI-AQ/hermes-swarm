@@ -762,7 +762,10 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
         try:
             action = _t._text(args.get("action"), "action", limit=32).strip().lower()
             if not action:
-                return _t._fail("action is required", next="Pass action='open'|'critique'|'vote'|'resolve'|'status'.")
+                return _t._fail(
+                    "action is required",
+                    next="Pass action='open'|'critique'|'commit'|'vote'|'resolve'|'status'.",
+                )
             root_id = str(scope_row.get("root_swarm_id") or scope_id)
             labels = _t._driver._scope_session_labels(conn, scope_id, scope_row)
 
@@ -786,6 +789,13 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 blind = bool(_t._parse_bool(args.get("blind"), True))
                 ab_swap = bool(_t._parse_bool(args.get("ab_swap"), False))
                 max_rounds = _t._int(args.get("max_rounds"), 2, low=1)
+                blind_round = bool(_t._parse_bool(args.get("blind_round"), False))
+                protected_dissent_raw = args.get("protected_dissent")
+                protected_dissent = (
+                    bool(_t._parse_bool(protected_dissent_raw, True))
+                    if protected_dissent_raw is not None
+                    else None
+                )
                 cross_family_judge = ""
                 if _t._policies is not None and callable(getattr(_t._policies, "infer_model_family", None)):
                     author_row = _t._bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
@@ -813,6 +823,8 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     quorum={"approve": need_app, "of": of_n},
                     blind=blind,
                     max_rounds=max_rounds,
+                    blind_round=blind_round,
+                    protected_dissent=protected_dissent,
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
                     return _t._fail(str(res.get("error") or "review open failed"), scope_id=scope_id)
@@ -826,9 +838,46 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     max_rounds=res["max_rounds"],
                     quorum=res["quorum"],
                     blind=res["blind"],
+                    blind_round=bool(res.get("blind_round", blind_round)),
+                    protected_dissent=bool(res.get("protected_dissent", bool(protected_dissent) or blind_round)),
                     ab_swap=ab_swap,
                     **({"cross_family_judge": cross_family_judge} if cross_family_judge else {}),
                     reviewers=[f"@{labels.get(r, r)}" if r in labels else r for r in (res.get("reviewers") or [])],
+                )
+
+            if action == "commit":
+                review_id = _t._int(args.get("review_id"), 0, low=0)
+                if review_id <= 0:
+                    return _t._fail("review_id is required for action='commit'")
+                summary = _t._text(args.get("summary") or args.get("body"), "summary", limit=4000).strip()
+                if not summary:
+                    return _t._fail(
+                        "a non-empty summary (or body) is required for action='commit'",
+                        next="Persist your Round-1 commitment hash + summary before reading sibling conclusions.",
+                    )
+                commit_hash = _t._text(args.get("commit_hash"), "commit_hash", limit=128).strip()
+                res = _t._bus.review_commit(
+                    conn,
+                    scope_id,
+                    review_id,
+                    reviewer_session=canon_caller or session_id or caller_name,
+                    reviewer_name=caller_name,
+                    summary=summary,
+                    commit_hash=commit_hash,
+                )
+                if isinstance(res, dict) and not res.get("ok", True):
+                    return _t._fail(str(res.get("error") or "review commit failed"), scope_id=scope_id)
+                _t._driver.signal_board_event()
+                commitment = res.get("commit") if isinstance(res.get("commit"), dict) else {}
+                return _t._ok(
+                    scope_id=scope_id,
+                    review_id=res.get("review_id") or res.get("id") or review_id,
+                    state=res.get("state") or "",
+                    round=res.get("round") or 1,
+                    committed=True,
+                    already_committed=bool(res.get("already_committed")),
+                    commit_hash=str(commitment.get("commit_hash") or ""),
+                    commitment=commitment,
                 )
 
             if action == "critique":
@@ -875,6 +924,21 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 s_bundle, c_err = _extract_review_bundle(args, scope_id, "vote")
                 if c_err:
                     return c_err
+                # Wave 28.10 anti-fold: a Round-2 flip toward approve needs a concrete falsifier
+                # or new verified tool output; forward all evidence fields to the reviews API.
+                falsifier = _t._text(args.get("falsifier"), "falsifier", limit=2000).strip()
+                tool_output = _t._text(args.get("tool_output"), "tool_output", limit=4000).strip()
+                if not tool_output:
+                    tool_output = _t._text(args.get("evidence"), "evidence", limit=4000).strip()
+                verified_tool_output = _t._text(
+                    args.get("verified_tool_output"), "verified_tool_output", limit=4000
+                ).strip()
+                new_evidence = _t._text(args.get("new_evidence"), "new_evidence", limit=4000).strip()
+                evidence_ref = _t._text(
+                    args.get("evidence_ref") or args.get("evidence_ref_id"),
+                    "evidence_ref",
+                    limit=500,
+                ).strip()
                 res = _t._bus.review_vote(
                     conn,
                     scope_id,
@@ -883,6 +947,11 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     reviewer_name=caller_name,
                     decision=decision,
                     rationale=body,
+                    falsifier=falsifier,
+                    tool_output=tool_output,
+                    new_evidence=new_evidence,
+                    verified_tool_output=verified_tool_output,
+                    evidence_ref=evidence_ref,
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
                     return _t._fail(str(res.get("error") or "review vote failed"), scope_id=scope_id)
@@ -911,6 +980,16 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                             ctx=ctx,
                             by_session=canon_caller or caller_name,
                         )
+                justification: dict[str, Any] = {}
+                for key, val in (
+                    ("falsifier", falsifier),
+                    ("tool_output", tool_output),
+                    ("verified_tool_output", verified_tool_output),
+                    ("new_evidence", new_evidence),
+                    ("evidence_ref", evidence_ref),
+                ):
+                    if val:
+                        justification[key] = val
                 return _t._ok(
                     scope_id=scope_id,
                     review_id=res["review_id"],
@@ -920,6 +999,7 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     votes_expected=res["votes_expected"],
                     sealed=res["sealed"],
                     quorum=res["quorum"],
+                    **(justification or {}),
                     **s_bundle,
                 )
 
@@ -960,7 +1040,7 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 )
                 return json.dumps(_frame_review_read(res, scope_id))
 
-            return _t._fail("action must be one of: open, critique, vote, resolve, status")
+            return _t._fail("action must be one of: open, critique, commit, vote, resolve, status")
         except ValueError as exc:
             return _t._fail(str(exc))
         except Exception as exc:
