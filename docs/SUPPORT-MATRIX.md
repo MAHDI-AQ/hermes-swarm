@@ -1,15 +1,24 @@
 # Support Matrix
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
-current release is the annotated tag
-[`v27.0.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v27.0.0) (tag object `08c9372`, peeling to
-commit `5aad76d`) on branch `v27-engine-perfection`; that tagged tree is CI-green on all six jobs with
-SwarmBench `15/15` and no open production gaps. Documentation commits follow the tag —
-`ec91377`, `03e994f`, `b1bd28b` and the docs corrections after them — without moving it. GitHub
-Releases for this repository is empty and there is no marketplace listing, so install from a tag
-(`git checkout v27.0.0`) or from a checkout. The
-release before it is the annotated tag **`v26.0.0`** on `v25.1-invisible-plumbing`; before that, the
-annotated tag **`v25.0.0` at `d13d2d5`** on branch `v25-production-readiness`.
+current tree is the `0.28.0` release lockstep on branch `wave/release-0.28.0` (cut from `v28-master`
+at `ee0167b`), **not yet tagged**: there is no `v0.28.0` tag, GitHub Release or marketplace listing.
+All waves `28.0`–`28.23` are landed, SwarmBench v28 is `46/46` PASS with 0 production gaps, and the
+real-model WSL live lab is **pending** — `docs/v28/live-lab-report.md` is the FAIL record and the
+live-fix1/live-fix2 changes have not yet been re-measured by a fresh run. The latest released tag is
+[`v0.27.1`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.27.1) on `master` (global-memory guard
+patch over `v0.27.0`); before it, the annotated tag
+[`v0.27.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.27.0) (legacy `v27.0.0`, tag object
+`08c9372`, peeling to commit `5aad76d`), which was CI-green on all six jobs with SwarmBench `15/15`,
+then [`v0.26.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.26.0) and the annotated tag
+**`v0.25.0` at `d13d2d5`** on branch `v25-production-readiness`. Install from a released tag
+(for example `git checkout v0.27.1`) or from a checkout; v28 has no pushed release CI run yet.
+
+Evidence for the v28 release candidate: SwarmBench v28 `46/46` PASS (`docs/v28/receipts/`), the
+recorded wave tests and desktop checks in `docs/v28/IMPLEMENTATION-LOG.md`, and pushed CI runs
+`49234907483` (Wave 28.0), `49422655154` (Wave 28.4), `49936261340` (Waves 28.18/28.19) and
+`49960243374` (Waves 28.20/28.21). The remaining wave rows are locally verified and await their own
+pushed CI runs; the live-lab gate is open.
 
 Evidence for the tagged `27.0.0` release is CI run **49189565557** at `5aad76d` (green on Windows,
 macOS, Linux, desktop browser, host-doctor and docs; every matrix job also builds the desktop bundle,
@@ -56,7 +65,7 @@ passed, 19 skipped`) and its local Windows pass was `1057 passed, 11 skipped` (`
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `27.0.0` (annotated tag `v27.0.0`, `08c9372` → `5aad76d`), CI-green on all six jobs at the tagged tree, SwarmBench `15/15`, no open production gaps; **no GitHub Release and no marketplace listing**. Previous release: annotated tag `v26.0.0`. Before that: `v25.0.0` at `d13d2d5` |
+| Hermes Swarm | `0.28.0` release lockstep on branch `wave/release-0.28.0` (cut from `v28-master` at `ee0167b`), **not yet tagged** — no `v0.28.0` tag, GitHub Release or marketplace listing; SwarmBench v28 `46/46` PASS, live-lab rerun pending and release gate open. Latest released tag: `v0.27.1` on `master` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`, CI-green on all six jobs, SwarmBench `15/15`). Before that: `v0.26.0` and `v0.25.0` at `d13d2d5` |
 
 ## Support tiers
 

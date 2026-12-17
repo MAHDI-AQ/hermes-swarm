@@ -1,22 +1,28 @@
-# Draft Hermes Plugin Catalog entry for hermes-swarm (Wave 28.22).
+# Draft Hermes Plugin Catalog entry for hermes-swarm (Wave 28.22 / 0.28.0 release lockstep).
 #
 # Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
 # This file is a DRAFT kept in this repository so the packaging stays reviewable before
-# submission. Wave 28.23 (the v0.28.0 release wave) re-pins `sha` to the release commit and
-# bumps `version` in lockstep with packages/plugin/plugin.yaml (the version here MUST match the
-# manifest at the pinned commit; it stays 27.0.0 for this draft because the release wave owns
-# the bump). Store no secrets, tokens, or personal paths in this file.
+# submission. The 0.28.0 release lockstep pins `version` in lockstep with
+# packages/plugin/plugin.yaml (it MUST match the manifest at the pinned commit).
+#
+# ┌────────────────────────────────────────────────────────────────────────────────────────────┐
+# │ RELEASE-SHA PLACEHOLDER — integrator action required before catalog submission.            │
+# │ `sha` below is an all-zero 40-hex placeholder, NOT a real commit. Replace it with the      │
+# │ 40-hex commit SHA of the v0.28.0 release commit (the commit that carries the final         │
+# │ version lockstep/tag target) and re-run the marketplace gates. Do not admit this entry    │
+# │ with the placeholder in place.                                                             │
+# └────────────────────────────────────────────────────────────────────────────────────────────┘
 name: hermes-swarm
 title: Hermes Swarm
 repo: https://github.com/MAHDI-AQ/hermes-swarm
-# 40-char commit SHA pin slot. This is the v28 integration base (76d9230) the draft was
-# validated against; 28.23 replaces it with the v0.28.0 release commit.
-sha: 76d9230471fe3171292db1c4994e8a352513556c
+# 40-char commit SHA pin slot. RELEASE-SHA-PLACEHOLDER: replace the zero SHA below with the
+# v0.28.0 release commit SHA before submission; do not invent or leave a zero SHA in a catalog PR.
+sha: "0000000000000000000000000000000000000000"  # RELEASE-SHA-PLACEHOLDER (integrator)
 subdir: packages/plugin
 maintainer: MAHDI-AQ
 tier: community
 category: automation
-version: "27.0.0"
+version: "0.28.0"
 requires_hermes: ">=0.21.4"
 docs_url: https://github.com/MAHDI-AQ/hermes-swarm/tree/main/docs
 readme: true
