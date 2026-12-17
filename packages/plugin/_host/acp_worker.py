@@ -366,11 +366,16 @@ def resolve_acp_config(ctx: Any = None, *, config: Any = None) -> dict[str, Any]
     if not command:
         provider = str(section.get("provider") or "").strip()
         if provider:
+            resolver = None
+            try:
+                # Public plugin API (hermes_cli/data/plugin_api.json):
+                # hermes_cli.auth:resolve_external_process_provider_credentials.
+                from hermes_cli.auth import (  # type: ignore[import-not-found]
+                    resolve_external_process_provider_credentials as resolver,
+                )
+            except Exception:
+                resolver = None
             with contextlib.suppress(Exception):
-                import importlib
-
-                auth = importlib.import_module("hermes_cli.auth")
-                resolver = getattr(auth, "resolve_external_process_provider_credentials", None)
                 if callable(resolver):
                     creds = resolver(provider)
                     if isinstance(creds, Mapping):

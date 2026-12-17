@@ -66,6 +66,11 @@ provides_hooks:
   - on_kanban_worker_stale_claim
   - on_kanban_task_updated
   - on_kanban_dispatch_tick
+# Wave 28.18B registers ``ctx.register_middleware("tool_request", ...)``; the manifest must
+# declare it or ``hermes plugins validate`` fails the "declared middleware" check (Catalog
+# Rule 6: declared capabilities match what the plugin registers).
+provides_middleware:
+  - tool_request
 provides_commands:
   - swarm
   - swarm-status
