@@ -55,7 +55,7 @@ EXPECTED_ACTIONS = {
         "skip", "requeue", "lease", "checkpoint", "adopt_winner",
         "pause_step", "resume_step",
     },
-    "hive_review": {"open", "critique", "vote", "resolve", "status"},
+    "hive_review": {"open", "critique", "commit", "vote", "resolve", "status"},
     "hive_scope": {
         "status", "list", "retire", "cancel", "open", "launch", "resize", "close",
         "reopen", "suspend", "resume", "fork", "integrate", "campaign_open",
