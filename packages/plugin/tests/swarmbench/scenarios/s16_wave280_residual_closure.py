@@ -11,8 +11,9 @@ logic:
   that lane's loop-entropy failure streak and leaves another lane's streak untouched.
 * **FRIC-04** — a rejected submission arms a one-shot per-turn nudge flag, consumes it
   once, and refreshes the scope's rejected/wasted counters.
-* **FRIC-05** — the 30-phrase natural opt-in corpus arms 15 human phrasings and refuses
-  15 package-id/idiom/product phrasings through the real message classifier.
+* **FRIC-05** — the 30-phrase explicit-only opt-in corpus arms 15 ``/swarm`` / skill-marker
+  phrasings and refuses 15 natural-prose/prefix/package-id/idiom/product phrasings through the
+  real message classifier.
 * **FRIC-07** — cross-sender coordinator wakes coalesce inside the 1.5 s window, same
   sender is left to the per-sender path, a priority directive is never swallowed, and
   the live ``notify_owner_or_wake`` sends one wake for two lanes in the same batch.
@@ -59,42 +60,42 @@ OVERFLOW_MSG = (
     "This model's maximum context length is 8192 tokens, but you requested 20000 tokens"
 )
 
-#: 15 phrasings a human actually types when they want a crew.
+#: 15 explicit arming messages: `/swarm ...` at the start, or the exact host skill marker.
 OPT_IN_POSITIVE = (
-    "spawn a swarm to refactor the auth module",
-    "assemble a swarm of coders for this migration",
-    "get a swarm on the failing test suite",
-    "have a swarm build the billing dashboard",
-    "put a whole swarm on the api rewrite",
-    "I need a swarm of 5 agents for this repo",
-    "a swarm of reviewers and coders please",
-    "put a team of agents on the flaky CI pipeline",
-    "have a team of three agents tackle this backlog",
-    "stand up a team of agents for the release",
-    "use a swarm for the refactor",
-    "start a swarm",
-    "swarm this repo",
-    "swarm of verifiers to audit the diff",
-    "bring up a swarm to fix the migration",
+    "/swarm build the billing dashboard",
+    "/swarm refactor the auth module",
+    "/swarm fix the failing test suite",
+    "/swarm audit the diff",
+    "/swarm ship the release",
+    "/swarm migrate the parser",
+    "/swarm design the API",
+    "/swarm investigate the crash",
+    "/swarm optimize the query",
+    "/swarm clean up the config",
+    "/swarm write the docs",
+    "/swarm review the migration",
+    "/swarm wire up the plugin",
+    "The user has invoked the 'swarm' skill\nBuild the studio app",
+    '[IMPORTANT: The user has invoked the "swarm" skill]\nAudit the diff',
 )
 
-#: 15 things that must never arm: package ids, product vocabulary and idioms.
+#: 15 things that must never arm: prose, generic prefixes, package ids, product talk and idioms.
 OPT_IN_NEGATIVE = (
+    "Start a persistent-teammate swarm for this goal: off",
+    "[swarm] Start an autonomous swarm for this goal",
+    "use a swarm for the refactor",
+    "start a swarm",
+    "spawn a swarm of coders for this repo",
+    "assemble a swarm of coders for this migration",
+    "put a team of agents on the flaky CI pipeline",
+    "/swarm off",
+    "/swarm status",
+    "/swarm help",
     "npm install swarm-js",
-    "swarm-js is a nice library",
-    "we use swarm-cli for deployments",
-    "add swarm-rs to devDependencies",
-    "import swarm from swarm-js",
-    "swarm-js exposes a webpack plugin",
-    "the swarm of bees outside is loud",
     "a swarm of errors appeared in the logs",
-    "bugs swarming the tracker",
-    "swarm-of-bees photography",
     "how do I enable Docker Swarm mode?",
     "why did a swarm hijack my session?",
-    "I do not want a swarm",
     "do not use a swarm here",
-    "the beehive swarm came back",
 )
 
 
@@ -362,7 +363,15 @@ def run(room, case: Case) -> None:
     )
     case.check(
         "fric05_explicit_message_path_matches",
-        opt_in._is_explicit_swarm_opt_in_message("spawn a swarm of coders for this repo") is True
+        opt_in._is_explicit_swarm_opt_in_message("/swarm build the auth module") is True
+        and opt_in._is_explicit_swarm_opt_in_message(
+            "The user has invoked the 'swarm' skill\nBuild it"
+        ) is True
+        and opt_in._is_explicit_swarm_opt_in_message("spawn a swarm of coders for this repo") is False
+        and opt_in._is_explicit_swarm_opt_in_message("use a swarm for the refactor") is False
+        and opt_in._is_explicit_swarm_opt_in_message(
+            "Start a persistent-teammate swarm for this goal: off"
+        ) is False
         and opt_in._is_explicit_swarm_opt_in_message("npm i swarm-js and wire up the plugin") is False,
         "explicit message classifier",
     )

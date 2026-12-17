@@ -1,20 +1,19 @@
-"""v25 COLD-05 — Docker/Kubernetes "swarm mode" must never arm Vision-Only Primary.
+"""v25 COLD-05 lineage — explicit-only opt-in and the product/non-swarm negative corpus.
 
 Semantics chosen here (the finding leaves the exact shape open):
 
-- A bare ``swarm mode`` is third-party product vocabulary (Docker Swarm, Kubernetes et al.)
-  and NEVER matches. Only the Hermes-qualified forms ``hermes swarm mode`` and
-  ``hermes-swarm mode`` arm the session — see
-  ``test_cold05_hermes_qualified_swarm_mode_arms_but_bare_swarm_mode_never_does``.
-- ``swarm edition`` keeps arming: it is a Hermes-only product label (v22 A3) with no Docker/K8s
-  equivalent, and the v22/v24 launch controls assert it.
-- Docker/K8s product ``swarm`` spans (``docker swarm``, ``docker-compose … swarm mode``,
-  ``swarm mode in k8s``) are masked before the launch regex runs, so a message that both names
-  Docker and asks for a real swarm ("Use a swarm to update docker-compose.yml") still arms.
+- Arming requires ONLY an actual ``/swarm`` slash command at the start of the user body
+  (not ``status`` / ``help`` / ``off``) or the exact host marker
+  ``The user has invoked the 'swarm' skill``.
+- Natural-language launch phrasings (``use a swarm``, ``start a swarm``, ``spawn a swarm ...``),
+  generic launch prefixes (``Start a persistent-teammate swarm for ...``,
+  ``[swarm] Start an autonomous ...``), product vocabulary (Docker/Kubernetes swarm mode) and
+  idioms must never arm Vision-Only Primary.
+- Docker/K8s product ``swarm`` talk is covered by the 14-phrase negative corpus below.
 
 Coverage: the 14-phrase negative corpus from ``docs/v25/findings/cold-start.json`` (COLD-05)
 parametrized over ``_is_explicit_swarm_opt_in_message``, a real ``pre_llm_call``, the write gate
-and the (previously leaking) ``conversation_history`` scan; plus the four positive controls.
+and the (previously leaking) ``conversation_history`` scan; plus the explicit positive controls.
 """
 
 from __future__ import annotations
@@ -47,10 +46,10 @@ NEGATIVE_PHRASES = [
 ]
 
 POSITIVE_LAUNCH_PHRASES = [
-    "Use a swarm to refactor the billing engine",
-    "Please start a swarm on the parser work",
+    "/swarm refactor the billing engine",
+    "/swarm fix the parser work",
     "/swarm build the settings page",
-    "Run this with a swarm.",
+    "The user has invoked the 'swarm' skill\nShip the parser fix",
 ]
 
 
@@ -194,46 +193,72 @@ def test_cold05_positive_launch_controls_still_arm(cold05_env: dict[str, Any], p
     _assert_write_blocked(cold05_env, sid, phrase)
 
 
-def test_cold05_hermes_qualified_swarm_mode_arms_but_bare_swarm_mode_never_does(cold05_env: dict[str, Any]):
-    """Semantics: `hermes swarm mode` / `hermes-swarm mode` arm; a bare `swarm mode` never does."""
+def test_explicit_only_hermes_swarm_mode_and_swarm_edition_never_arm(cold05_env: dict[str, Any]):
+    """Prose product labels (`hermes swarm mode`, `swarm edition`) no longer arm under explicit-only."""
     hooks = cold05_env["hooks"]
     ctx = cold05_env["ctx"]
     init = cold05_env["init"]
 
-    for qualified in ("hermes swarm mode", "hermes-swarm mode: build the widget"):
-        assert hooks._is_explicit_swarm_opt_in_message(qualified) is True, qualified
+    for phrase in (
+        "hermes swarm mode",
+        "hermes-swarm mode: build the widget",
+        "hermes swarm mode for this build",
+        "Feature Factory v5 (swarm edition)",
+        "build this in swarm edition",
+    ):
+        assert hooks._is_explicit_swarm_opt_in_message(phrase) is False, phrase
+        sid = _sid("prose_mode", phrase)
+        ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=phrase)
+        _assert_not_armed(cold05_env, sid, phrase)
+        _assert_writes_allowed(cold05_env, sid, phrase)
 
-    for bare in ("swarm mode", "enable swarm mode", "swarm mode is on"):
-        assert hooks._is_explicit_swarm_opt_in_message(bare) is False, bare
-
-    sid = _sid("hermes_mode", "hermes swarm mode")
-    ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="hermes swarm mode for this build")
-    assert init._is_user_armed(sid) is True
-    _assert_write_blocked(cold05_env, sid, "hermes swarm mode for this build")
-
-    sid_bare = _sid("bare_mode", "swarm mode")
-    ctx.hooks["pre_llm_call"](session_id=sid_bare, platform="desktop", user_message="swarm mode")
-    _assert_not_armed(cold05_env, sid_bare, "swarm mode")
-    _assert_writes_allowed(cold05_env, sid_bare, "swarm mode")
+    # A real `/swarm` command still arms and blocks writes for the armed Primary.
+    sid_explicit = _sid("explicit_arm", "/swarm build the widget")
+    ctx.hooks["pre_llm_call"](session_id=sid_explicit, platform="desktop", user_message="/swarm build the widget")
+    assert init._is_user_armed(sid_explicit) is True
+    _assert_write_blocked(cold05_env, sid_explicit, "/swarm build the widget")
 
 
-def test_cold05_docker_topic_with_genuine_launch_still_arms(cold05_env: dict[str, Any]):
-    """The product guard must not over-suppress a real swarm request that also mentions Docker."""
+def test_cold05_docker_topic_with_genuine_prose_never_arms(cold05_env: dict[str, Any]):
+    """Natural-language launches that also mention Docker stay prose under explicit-only."""
     hooks = cold05_env["hooks"]
     ctx = cold05_env["ctx"]
     init = cold05_env["init"]
     phrase = "Use a swarm to update docker-compose.yml and the Dockerfile."
 
-    assert hooks._is_explicit_swarm_opt_in_message(phrase) is True, phrase
+    assert hooks._is_explicit_swarm_opt_in_message(phrase) is False, phrase
 
     sid = _sid("docker_launch", phrase)
     ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=phrase)
-    assert init._is_user_armed(sid) is True
-    _assert_write_blocked(cold05_env, sid, phrase)
+    assert init._is_user_armed(sid) is False
+    _assert_not_armed(cold05_env, sid, phrase)
+    _assert_writes_allowed(cold05_env, sid, phrase)
 
 
-def test_cold05_swarm_edition_label_still_arms_without_docker_collision(cold05_env: dict[str, Any]):
-    """`swarm edition` is a Hermes-only product label (v22 A3) and keeps arming."""
+def test_explicit_only_slash_and_skill_marker_arm(cold05_env: dict[str, Any]):
+    """Only `/swarm ...` at user-body start or the exact skill marker arm."""
     hooks = cold05_env["hooks"]
-    for phrase in ("Feature Factory v5 (swarm edition)", "build this in swarm edition"):
+    ctx = cold05_env["ctx"]
+    init = cold05_env["init"]
+
+    for phrase in (
+        "/swarm build the settings page",
+        "The user has invoked the 'swarm' skill\nBuild the settings page",
+    ):
         assert hooks._is_explicit_swarm_opt_in_message(phrase) is True, phrase
+        sid = _sid("explicit", phrase)
+        ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=phrase)
+        assert init._is_user_armed(sid) is True, phrase
+        _assert_write_blocked(cold05_env, sid, phrase)
+
+    for rejected in (
+        "Start a persistent-teammate swarm for this goal: off",
+        "[swarm] Start an autonomous swarm for this goal",
+        "use a swarm for this goal",
+        "start a swarm",
+        "please run /swarm build the settings page later",
+        "/swarm off",
+        "/swarm status",
+        "/swarm help",
+    ):
+        assert hooks._is_explicit_swarm_opt_in_message(rejected) is False, rejected

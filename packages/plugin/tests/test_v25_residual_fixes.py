@@ -283,7 +283,9 @@ def _armed_then_off(env: dict[str, Any], sid: str, scope_id: str) -> _DummyCtx:
     )
     _open_scope(env, sid, scope_id)
     ctx.hooks["pre_llm_call"](
-        session_id=sid, platform="desktop", user_message="Use a swarm and delegate this."
+        session_id=sid,
+        platform="desktop",
+        user_message="The user has invoked the 'swarm' skill\nDelegate this.",
     )
     assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
     msg = ctx.commands["swarm"]("off", session_id=sid)
@@ -352,8 +354,8 @@ def test_cold03_r1_injected_launch_rearms_suspended_scope(cold_env):
         session_id=sid,
         platform="desktop",
         user_message=(
-            "Start a persistent-teammate swarm for this goal: ship the pricing page "
-            "(see the `hermes-swarm:swarm` skill)."
+            "The user has invoked the 'swarm' skill\n"
+            "Ship the pricing page (see the `hermes-swarm:swarm` skill)."
         ),
     )
     assert isinstance(out, dict), out

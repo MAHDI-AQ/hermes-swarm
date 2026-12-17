@@ -579,44 +579,45 @@ def test_fric03_workspace_write_resets_the_loop_entropy_streak():
     swarm_telemetry._failure_streak_reset_session(sid, other)
 
 
-# ── FRIC-05: 30-phrase natural opt-in corpus ────────────────────────────────
+# ── FRIC-05: 30-phrase explicit-only opt-in corpus ──────────────────────────
 
-#: 15 phrasings a human actually types when they want a crew.
+#: 15 explicit arming messages: `/swarm ...` at the start, or the exact host skill marker.
 _OPT_IN_POSITIVE = (
-    "spawn a swarm to refactor the auth module",
-    "assemble a swarm of coders for this migration",
-    "get a swarm on the failing test suite",
-    "have a swarm build the billing dashboard",
-    "put a whole swarm on the api rewrite",
-    "I need a swarm of 5 agents for this repo",
-    "a swarm of reviewers and coders please",
-    "put a team of agents on the flaky CI pipeline",
-    "have a team of three agents tackle this backlog",
-    "stand up a team of agents for the release",
-    "use a swarm for the refactor",
-    "start a swarm",
-    "swarm this repo",
-    "swarm of verifiers to audit the diff",
-    "bring up a swarm to fix the migration",
+    "/swarm build the billing dashboard",
+    "/swarm refactor the auth module",
+    "/swarm fix the failing test suite",
+    "/swarm audit the diff",
+    "/swarm ship the release",
+    "/swarm migrate the parser",
+    "/swarm design the API",
+    "/swarm investigate the crash",
+    "/swarm optimize the query",
+    "/swarm clean up the config",
+    "/swarm write the docs",
+    "/swarm review the migration",
+    "/swarm wire up the plugin",
+    "The user has invoked the 'swarm' skill\nBuild the studio app",
+    '[IMPORTANT: The user has invoked the "swarm" skill]\nAudit the diff',
 )
 
-#: 15 things that must never arm: package ids, product vocabulary and idioms.
+#: 15 things that must never arm: natural prose, generic launch prefixes, package ids,
+#: product vocabulary, idioms, and non-arming `/swarm` verbs.
 _OPT_IN_NEGATIVE = (
+    "Start a persistent-teammate swarm for this goal: off",
+    "[swarm] Start an autonomous swarm for this goal",
+    "use a swarm for the refactor",
+    "start a swarm",
+    "spawn a swarm of coders for this repo",
+    "assemble a swarm of coders for this migration",
+    "put a team of agents on the flaky CI pipeline",
+    "/swarm off",
+    "/swarm status",
+    "/swarm help",
     "npm install swarm-js",
-    "swarm-js is a nice library",
-    "we use swarm-cli for deployments",
-    "add swarm-rs to devDependencies",
-    "import swarm from swarm-js",
-    "swarm-js exposes a webpack plugin",
-    "the swarm of bees outside is loud",
     "a swarm of errors appeared in the logs",
-    "bugs swarming the tracker",
-    "swarm-of-bees photography",
     "how do I enable Docker Swarm mode?",
     "why did a swarm hijack my session?",
-    "I do not want a swarm",
     "do not use a swarm here",
-    "the beehive swarm came back",
 )
 
 
@@ -624,12 +625,20 @@ def test_fric05_natural_opt_in_corpus_is_30_phrases():
     assert len(_OPT_IN_POSITIVE) == 15 and len(_OPT_IN_NEGATIVE) == 15
     droppers = [p for p in _OPT_IN_POSITIVE if not swarm_opt_in._is_opt_in_text_segment(p)]
     false_arms = [p for p in _OPT_IN_NEGATIVE if swarm_opt_in._is_opt_in_text_segment(p)]
-    assert droppers == [], f"natural opt-in phrasings must arm: {droppers}"
-    assert false_arms == [], f"package ids / idioms / product talk must not arm: {false_arms}"
+    assert droppers == [], f"explicit opt-in phrasings must arm: {droppers}"
+    assert false_arms == [], f"prose / prefixes / package ids / idioms must not arm: {false_arms}"
 
 
 def test_fric05_launch_phrasings_survive_the_full_message_path():
-    assert swarm_opt_in._is_explicit_swarm_opt_in_message("spawn a swarm of coders for this repo") is True
+    assert swarm_opt_in._is_explicit_swarm_opt_in_message("/swarm build the auth module") is True
+    assert swarm_opt_in._is_explicit_swarm_opt_in_message(
+        "The user has invoked the 'swarm' skill\nBuild it"
+    ) is True
+    assert swarm_opt_in._is_explicit_swarm_opt_in_message("spawn a swarm of coders for this repo") is False
+    assert swarm_opt_in._is_explicit_swarm_opt_in_message("use a swarm for the refactor") is False
+    assert swarm_opt_in._is_explicit_swarm_opt_in_message(
+        "Start a persistent-teammate swarm for this goal: off"
+    ) is False
     assert swarm_opt_in._is_explicit_swarm_opt_in_message("npm i swarm-js and wire up the plugin") is False
 
 

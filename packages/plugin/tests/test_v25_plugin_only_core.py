@@ -274,14 +274,16 @@ def _assert_one_hop_instruction(text: str) -> None:
     _assert_no_positive_tool_search_instruction(text)
 
 
-def test_frozen_stock_host_natural_language_arm_delivers_one_hop_hint_once(v25_env):
+def test_frozen_stock_host_skill_marker_arm_delivers_one_hop_hint_once(v25_env):
     ctx = _LegacyCoreCtx(str(v25_env))
     init.register(ctx)
-    sid = "sess_v25_frozen_natural_language"
+    sid = "sess_v25_frozen_skill_marker"
     frozen = _frozen_cold_prompt(ctx, sid)
 
     out = ctx.hooks["pre_llm_call"](
-        session_id=sid, platform="desktop", user_message="Use a swarm to build the studio app"
+        session_id=sid,
+        platform="desktop",
+        user_message="The user has invoked the 'swarm' skill\nBuild the studio app",
     )
     text = _context_text(out)
     assert init._is_user_armed(sid) is True
@@ -353,10 +355,12 @@ def test_frozen_defer_aware_host_gets_no_one_hop_hint(v25_env):
     init.register(ctx)
     assert HOST_DEFER_SECTION not in ctx.prompt_sections
 
-    sid = "sess_v25_frozen_defer_nl"
+    sid = "sess_v25_frozen_defer_skill_marker"
     _frozen_cold_prompt(ctx, sid)
     out = ctx.hooks["pre_llm_call"](
-        session_id=sid, platform="desktop", user_message="Use a swarm to build the studio app"
+        session_id=sid,
+        platform="desktop",
+        user_message="The user has invoked the 'swarm' skill\nBuild the studio app",
     )
     text = _context_text(out)
     assert init._SWARM_ARMED_HINT in text
