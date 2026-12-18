@@ -12,6 +12,7 @@ the only roadmap; sprint detail lives in the per-release plans it links to.
 | **v27.0** | Engine perfection across three layers: verification ground truth (judges test the real candidate/integrated tree), agent experience (tools, skills, MCP, context, topologies, models) and user experience (CLI/SSH parity, Cockpit hardening, fast tests) | **tagged `v27.0.0` at `5aad76d`** — annotated tag object `08c9372`, pushed and read back on `origin`, peels to `5aad76d`; the tagged tree is CI run `49189565557`, six jobs green, SwarmBench `15/15`; post-tag documentation commits follow it (`ec91377`, `03e994f`, `b1bd28b`, then docs corrections); **no GitHub Release and no marketplace listing** | Waves 1–5 each landed with its own recorded evidence in the implementation log; CI runs the unit suite on three OSes, the desktop build/SSR/browser checks and `check_tool_namespaces.py`; SwarmBench `15/15` | [`docs/v27/README.md`](v27/README.md), [`docs/v27/IMPLEMENTATION-LOG.md`](v27/IMPLEMENTATION-LOG.md) |
 | **v27 discovery** | Read-only 120-question universal-harness discovery: 12 domains across tools, topologies, projects, context, models, silent bugs, friction, lifecycle, verification, UX, observability and simplification | **discovery complete** — three reports, the merged scorecard and the executive summary are in the directory and are the evidence base for the v27.0 plan; both entry gates were closed before it ran | 120/120 answered with `file:line` evidence; 3 reports + scorecard returned to the external consultant | [`docs/v27-discovery/README.md`](v27-discovery/README.md), [`QUESTION-BANK.md`](v27-discovery/QUESTION-BANK.md) |
 | **v28.0** | All-worlds orchestration engine: `v27` residual closure, official Hermes Plugin SDK foundation, `.swarm/` project architecture and 3-tier file brain, all 12 industry topologies, Direct-SSH devbox and CI/DevOps enforcers, memory immunity, Steward RSI, `SkillsBench` skills, Radix prefix KV engineering and marketplace readiness | **tagged [`v0.28.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.28.0) at the release commit (R1)** on `v28-master`, GitHub Release `v0.28.0` published (non-draft), marketplace listing not yet submitted; all waves `28.0`–`28.23` are landed, SwarmBench v28 is `46/46` PASS, and the real-model WSL live lab is **PASS** | Each wave lands alone: its commit pushed and green on its own CI run before the next wave starts, recorded in the implementation log; the release gate is the 12-item sign-off checklist, `SwarmBench v28` `46/46`, and a fresh green real-model WSL live-lab run | [`docs/v28/README.md`](v28/README.md), [`docs/v28/V28-MASTER-PLAN.md`](v28/V28-MASTER-PLAN.md) |
+| **v29.0** | Proportional excellence: per-seat FinOps forensics, zero-token Python baton and runner stall fixes, Silent Craftsman workers, Primary-led cognitive dispatch with verbatim source pinning, obligation-falsifying verification and cohesion, complete live `v0.28` hook wiring, and the anti-overfitting four-archetype generalization benchmark | **release-prepped `0.29.0` on `release/0.29.0`** (base `e0b8a36`); waves `29.0`–`29.5` landed with pushed green 8/8 CI runs, all five benchmark instruments frozen and validated, marketplace checklist **35/36 PASS**; Wave 29.6 benchmark results, annotated tag `v0.29.0`, tagged CI receipt, GitHub Release and catalog pin are pending integrator sign-off. `v0.28.0` remains the latest tagged release | Wave 29.6 paired blind-judged runs across the four archetypes (including held-out tasks), the plan's eight-item sign-off checklist, and a clean tagged release with 8/8 CI, SwarmBench, doctor/validate and `verify_doc_truth.py` green | [`docs/v29/README.md`](v29/README.md), [`docs/v29/V29-PROPORTIONAL-EXCELLENCE-PLAN.md`](v29/V29-PROPORTIONAL-EXCELLENCE-PLAN.md), [`docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md`](v29/GENERALIZATION-BENCHMARK-PROTOCOL.md) |
 | **SwarmBench** | Continuous end-to-end verification suite: 10 scripted scenarios in v26, 15 in v27, 46 in v28, deterministic mock model in CI, real models in release labs | **implemented and green** — `15/15` in the `v27.0.0` tag and **`46/46` PASS, 0 production gaps** on `v28-master` (`docs/v28/receipts/swarmbench-v28.23b-46-3a7876f.json`); CI runs it and uploads the records; **grows with every wave** | 46/46 scenarios green on the release candidate plus a green real-model live lab | [`docs/v28/README.md`](v28/README.md), [`docs/SWARMBENCH.md`](SWARMBENCH.md) |
 
 ## The one rule
@@ -73,6 +74,18 @@ the release commit of `v25.1-invisible-plumbing`.
   28.8, v10 in Wave 28.7; the v27 schema stayed at v9), SwarmBench v28 is `46/46` PASS, and the
   real-model WSL live lab is **PASS** (`docs/v28/live-lab-report.md`).
   The v27 record above is unchanged by this row.
+- **v29 release `0.29.0` is release-prepped on `release/0.29.0`** (base `e0b8a36`), and the
+  annotated tag `v0.29.0`, tagged CI receipt, Wave 29.6 benchmark results, GitHub Release and
+  catalog pin are pending integrator sign-off; `v0.28.0` remains the latest tagged release.
+  The governing plan is
+  [`docs/v29/V29-PROPORTIONAL-EXCELLENCE-PLAN.md`](V29-PROPORTIONAL-EXCELLENCE-PLAN.md), indexed
+  by [`docs/v29/README.md`](v29/README.md), with per-wave evidence in
+  [`docs/v29/IMPLEMENTATION-LOG.md`](v29/IMPLEMENTATION-LOG.md) and the pre-registered benchmark
+  in [`docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md`](v29/GENERALIZATION-BENCHMARK-PROTOCOL.md).
+  Waves `29.0`–`29.5` are landed with pushed green 8/8 CI runs; Wave `29.6` is benchmark/release
+  prep in flight. Version carriers read `0.29.0`, `SCHEMA_VERSION` stays `12`,
+  `LINEAGE_SCHEMA_VERSION` stays `2`, Board API stays `"v": 3`, and the marketplace checklist is
+  `35/36` PASS (row 33 open).
 - Work that would only make sense after v26 (capacity shapes beyond the host profile, distributed
   execution, hosted sync) is **not** on this roadmap and must not be pre-built behind flags.
 
@@ -110,6 +123,10 @@ the release commit of `v25.1-invisible-plumbing`.
 | [`docs/v28/README.md`](v28/README.md) | The v28 wave sequence, hard invariants and read order (`v28-master`, in progress) |
 | [`docs/v28/V28-MASTER-PLAN.md`](v28/V28-MASTER-PLAN.md) | The complete `v28.0` master plan: waves `28.0`–`28.23`, pod table, ten laws, sign-off checklist |
 | [`docs/v28/IMPLEMENTATION-LOG.md`](v28/IMPLEMENTATION-LOG.md) | Per-wave record for v28: scope, status, commit, CI run, tests |
+| [`docs/v29/README.md`](v29/README.md) | The v29 wave sequence, invariants, benchmark protocol index and release-prep status |
+| [`docs/v29/V29-PROPORTIONAL-EXCELLENCE-PLAN.md`](v29/V29-PROPORTIONAL-EXCELLENCE-PLAN.md) | The complete `v29.0` plan: waves `29.0`–`29.6`, pod table, sign-off checklist |
+| [`docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md`](v29/GENERALIZATION-BENCHMARK-PROTOCOL.md) | Pre-registered four-archetype benchmark protocol and validated instrument registry |
+| [`docs/v29/IMPLEMENTATION-LOG.md`](v29/IMPLEMENTATION-LOG.md) | Per-wave record for v29: scope, status, commit, CI run, tests |
 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | How the current system is built |
 | [`docs/BOARD-API.md`](BOARD-API.md) | Board API v3 contract the desktop cockpit consumes |
 | [`docs/PROFILES.md`](PROFILES.md) | Role profiles and capability flags the elastic sizing builds on |

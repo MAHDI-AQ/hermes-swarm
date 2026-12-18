@@ -23,12 +23,14 @@ and automation.
 
 ## Next release
 
-- `v0.28.0` is the next release.
-- Patch releases in this line are `0.28.x` (`v0.28.0` -> `v0.28.1`, and so on).
+- `v0.29.0` is the release being prepared on `release/0.29.0` (version carriers `0.29.0`);
+  the annotated tag, benchmark results and release evidence are pending integrator sign-off.
+  `v0.28.0` is the latest tagged release.
+- Patch releases in this line are `0.29.x` (`v0.29.0` -> `v0.29.1`, and so on).
 
 ## Rules
 
 - Release tags are `v0.<minor>.<patch>`.
-- Use the patch octet for fixes (`0.28.0 -> 0.28.1`); do not bump the middle number on every change.
+- Use the patch octet for fixes (`0.29.0 -> 0.29.1`); do not bump the middle number on every change.
 - Never use a major version `>= 1` and never use legacy `27.0.0` / `28.0.0`-style numbers.
 - Update all version carriers in lockstep and bump only when the release wave requires it.
