@@ -1,21 +1,28 @@
-# v29 — proportional excellence: release preparation
+# v29 — proportional excellence: release `0.29.0`
 
-> **Status: release-prepped `0.29.0` on branch `release/0.29.0` (base `e0b8a36` on
-> `v28-master`); Wave 29.6 benchmark and release evidence are pending integrator.**
-> The latest tagged release remains `v0.28.0` (release commit R1 `405e468`, GitHub Release
-> published). All version carriers in this tree read `0.29.0`; the annotated tag `v0.29.0`,
-> tagged CI receipt, GitHub Release and catalog-submission pin are prepared here as
-> placeholders and are completed by the integrator after Wave 29.6. Waves `29.0`–`29.5` are
-> landed and recorded in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); Wave 29.6's
-> benchmark results are not written in this release-prep pass.
+> **Status: `0.29.0` RELEASED** at release commit **R1** on `v28-master` (the merge of
+> `release/0.29.0` `17d2173`, which carries the `0.29.0` version lockstep, into `v28-master`
+> over base `e0b8a36`), tagged annotated **`v0.29.0`**, with a published non-draft GitHub
+> Release. R2 is the post-tag catalog-SHA/receipt commit. **Waves `29.0`–`29.5` are `done`**
+> with their own pushed 8/8 green CI runs recorded in
+> [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md). **Wave `29.6` benchmark is WAIVED (not
+> passed):** the five instruments were frozen and validated and attempts were executed, but no
+> valid paired Arm A / Arm B evidence exists (see
+> [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md)). The release
+> ships with that disclosed gap and makes **no benchmark-result claim**. The previous release
+> is `v0.28.0` (R1 `405e468`, GitHub Release published).
 
 **Source plan:** [`V29-PROPORTIONAL-EXCELLENCE-PLAN.md`](V29-PROPORTIONAL-EXCELLENCE-PLAN.md) —
 Primary-led proportional orchestration, zero-ceremony execution, obligation-falsifying
 verification, live `v0.28` hook completion and anti-overfitting multi-domain generalization
-(`Wave 29.0` through `Wave 29.6`). **Benchmark protocol:**
-[`GENERALIZATION-BENCHMARK-PROTOCOL.md`](GENERALIZATION-BENCHMARK-PROTOCOL.md) — pre-registered
-paired blind-judged protocol across four orthogonal archetypes; instrument validation is
-recorded in its Appendix A.
+(`Wave 29.0` through `Wave 29.6`). **Benchmark protocol & results:**
+[`GENERALIZATION-BENCHMARK-PROTOCOL.md`](GENERALIZATION-BENCHMARK-PROTOCOL.md) (pre-registered;
+Appendix A validated instruments) and
+[`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md) (all attempts,
+invalidity reasons, harness bugs, verdict). **Completion report:**
+[`COMPLETION-REPORT.md`](COMPLETION-REPORT.md). **Combined consultation report:**
+[`../consultation/10-v29-full-report.md`](../consultation/10-v29-full-report.md) (completion
+report + benchmark results; links the prior v28 full report for Experiments 1–2).
 
 **Horizon and gate:** [`docs/ROADMAP.md`](../ROADMAP.md) carries the v29 row, the standing
 constraints and the prior release history.
@@ -49,9 +56,9 @@ These hold for the whole v29 line and are restated in the plan and in
 
 Statuses are the honest value for this tree. Waves `29.0`–`29.5` are `done` with their own
 pushed green CI runs recorded in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md); Wave `29.6`
-is benchmark/release prep in flight, with results, tag, CI receipt and GitHub Release pending
-integrator sign-off. The theme is a pointer; the binding scope, exit gate and pod dispatch
-for each wave are in [the plan](V29-PROPORTIONAL-EXCELLENCE-PLAN.md).
+delivered the release artifact and had its benchmark **WAIVED (not passed)** — no valid paired
+evidence. The theme is a pointer; the binding scope, exit gate and pod dispatch for each wave
+are in [the plan](V29-PROPORTIONAL-EXCELLENCE-PLAN.md).
 
 | Wave | Theme | Status |
 |---|---|---|
@@ -61,24 +68,36 @@ for each wave are in [the plan](V29-PROPORTIONAL-EXCELLENCE-PLAN.md).
 | **29.3** | Primary-led cognitive topology dispatch, verbatim source pinning and promotion safety net | `done` — `379102f` + merge `c633f95` + `ca1afed` + `68b8cb3`, CI run `50269433147` at `68b8cb3`, 8/8 green |
 | **29.4** | Source-obligation adversarial verifier and architectural cohesion finisher | `done` — `debf66c` + merge `a3838f3` + `49f9c48`, CI run `50275786784` at `49f9c48`, 8/8 green |
 | **29.5** | Deferred `v0.28` live hook wiring, documentation refresh and marketplace row 30 (35/36) | `done` — `6410dee` + merge `07fb5b6` + `fd78f1f` + `3bd1258`, CI run `50286930485` at `3bd1258`, 8/8 green |
-| **29.6** | Anti-overfitting four-archetype generalization benchmark and `0.29.0` release | release prep landed (`0.29.0` lockstep, protocol Appendix A validated instruments, catalog placeholder); benchmark results, annotated tag, tagged CI receipt and GitHub Release pending integrator |
+| **29.6** | Anti-overfitting four-archetype generalization benchmark and `0.29.0` release | **release artifact prepared and `0.29.0` released; benchmark WAIVED (not passed)** — protocol/validated instruments, `0.29.0` lockstep, catalog pin at R2; no valid paired evidence, no judge, H1–H4 not confirmed (`GENERALIZATION-BENCHMARK-RESULTS.md`) |
 
 Recorded: waves `29.0`–`29.5` are logged in [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) with
 their commits, CI runs and test commands. The version carriers read `0.29.0`; `SCHEMA_VERSION`
 stays `12`, `LINEAGE_SCHEMA_VERSION` stays `2`, Board API stays `"v": 3`, and the desktop
 bundle builds from `32` modules. The marketplace checklist is **35/36 PASS** — only row 33
 (upstream catalog PR / published marketplace listing) remains `UNVERIFIED`. The plan's
-eight-item sign-off checklist is completed by the integrator alongside the Wave 29.6
-results and tag evidence.
+eight-item sign-off checklist marks items 1–6 met, **item 7 explicitly WAIVED (not passed)**, and
+item 8 met for the release artifact with the external catalog PR tracked as marketplace residual.
+
+## Release evidence
+
+- R1 commit, annotated tag `v0.29.0` object, green 8/8 push CI run and the published GitHub
+  Release URL are recorded in the post-tag receipt section of
+  [`COMPLETION-REPORT.md`](COMPLETION-REPORT.md) and in the CHANGELOG [0.29.0] entry at R2.
+- Catalog pin: `docs/v29/plugin-catalog-entry.yaml` `sha` is R1's full 40-hex commit SHA at R2.
+- No benchmark result is claimed for Wave 29.6; see
+  [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md).
 
 ## Read order
 
 1. [`docs/ROADMAP.md`](../ROADMAP.md) — the v29 horizon row and the standing constraints.
 2. [`V29-PROPORTIONAL-EXCELLENCE-PLAN.md`](V29-PROPORTIONAL-EXCELLENCE-PLAN.md) §0 — the
-   orchestration protocol, wave blueprints and anti-overfitting laws.
+   orchestration protocol, wave blueprints, anti-overfitting laws and sign-off checklist.
 3. [`GENERALIZATION-BENCHMARK-PROTOCOL.md`](GENERALIZATION-BENCHMARK-PROTOCOL.md) — the
    pre-registered four-archetype benchmark, validated instruments and harness deviation note.
-4. [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — the per-wave evidence rows.
+4. [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md) — all attempts,
+   invalidity reasons, harness/validator bugs and the waived verdict.
+5. [`IMPLEMENTATION-LOG.md`](IMPLEMENTATION-LOG.md) — the per-wave evidence rows.
+6. [`COMPLETION-REPORT.md`](COMPLETION-REPORT.md) — the full completion report and release receipt.
 
 ## Not in v29
 
@@ -87,4 +106,5 @@ results and tag evidence.
 - A Board API version bump or a non-additive schema change; `SCHEMA_VERSION` moves only with real DDL.
 - Task-specific heuristics tuned to a benchmark task; every mechanism must be primary-led and
   domain-general across all four archetypes.
-- Benchmark results or release evidence written before the runs and integrator sign-off exist.
+- A passed Wave 29.6 benchmark claim, or any benchmark win/parity/loss claim: the benchmark is
+  waived (not passed) and no valid paired evidence exists.

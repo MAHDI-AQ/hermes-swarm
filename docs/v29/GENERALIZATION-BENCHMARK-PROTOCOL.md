@@ -1,10 +1,15 @@
 # v0.29 Anti-Overfitting 4-Archetype Generalization Benchmark — Pre-Registered Protocol
 
-**Status: PRE-REGISTERED; NO ARM HAS BEEN RUN.** This document is committed before the first
-Arm A or Arm B dispatch of Wave 29.6. It is frozen once committed; any change after data exists
-must be reported as a deviation with its timing (before/after seeing data), reason, and impact.
-Base commit: `0965588` (`v28-master`); preparation branch `wave/29.6-prep`; target release
-`v0.29.0`.
+**Status: PRE-REGISTERED; EXECUTED — INCONCLUSIVE / NOT PASSED (NO VALID PAIRED EVIDENCE).**
+This document is committed before the first Arm A or Arm B dispatch of Wave 29.6. It is frozen
+once committed; any change after data exists must be reported as a deviation with its timing
+(before/after seeing data), reason, and impact. Base commit: `0965588` (`v28-master`);
+preparation branch `wave/29.6-prep`; target release `v0.29.0`.
+**Post-run record:** benchmark attempts were executed on 2026-12-18 and stopped on 2026-12-19
+without producing a valid complete Arm A / Arm B pair; no judge was engaged; H1–H4 are not
+confirmed. All attempts, invalidity reasons, harness/validator bugs and limits are in
+[`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md). Wave 29.6's
+benchmark is **WAIVED (not passed)** in the `0.29.0` release sign-off.
 
 This protocol replaces the single-task `n = 1` Benchmark 2 design with a paired,
 pre-registered, blind-judged, counterbalanced test across **four orthogonal task archetypes**,
@@ -371,13 +376,16 @@ anchor.
 | Archetype | Instrument | Reference validation | Stub/mutant rejection | Status |
 |---|---|---|---|---|
 | 1 `LedgerLoop-123` | 123 checks / 13 groups, `suite_version 2`; spec `dcdf7a…`; suite manifest `30a652…` | **123/123 twice** (45.37 s, 44.75 s) | stub **2/123**; v28 reference 120/123 catches new clauses | **frozen, validated** (this doc §4.3) |
-| 1 `SPECPIPE-HO` (held-out CLI/protocol spec) | frozen spec + hidden suite | required 100% twice before dispatch | required rejected | pending; must be recorded before arm run |
-| 2 `DOSSIER20-HO` | frozen 20-doc corpus + hidden checklist/key | required 100% twice before dispatch | required rejected | pending; must be recorded before arm run |
-| 3 `FUZZYAPP` | frozen prompt/seed + functional acceptance checklist + rubric | required 100% twice before dispatch | required rejected | pending; must be recorded before arm run |
-| 4 `STATEOPT` | frozen repo + hidden bug tests + perf harness | required 100% twice before dispatch | required rejected | pending; must be recorded before arm run |
+| 1 `SPECPIPE-HO` (held-out CLI/protocol spec) | frozen spec + hidden suite (`92` checks) | **92/92 twice** | stub **1/92** | **frozen, validated** (Appendix A) |
+| 2 `DOSSIER20-HO` | frozen 20-doc corpus + hidden checklist/key (`90` checks) | **90/90 twice** | stub **5/90**; mutant **84/90** — both rejected | **frozen, validated** (Appendix A) |
+| 3 `FUZZYAPP` | frozen prompt/seed + functional acceptance checklist + rubric (`59` checks) | **59/59 twice** | stub **6/59**; mutant **52/59** — both rejected | **frozen, validated** (Appendix A) |
+| 4 `STATEOPT` | frozen repo + hidden bug tests + perf harness (`91` checks) | **91/91 twice** | seed **39/91**; partial mutant **78/91**; stub **7/91** — all rejected | **frozen, validated** (Appendix A) |
 
-Until each pending row is completed, that archetype may not be dispatched. No arm has been run at
-the time of this commit.
+All five instruments were frozen and validated before dispatch. **Post-run status (2026-12-19):**
+the benchmark was executed but produced **no valid complete Arm A / Arm B pair**; no judge was
+engaged and H1–H4 are not confirmed. Wave 29.6's benchmark is **WAIVED (not passed)**. See
+[`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md) for every attempt
+outcome, invalidity reason, harness/validator bug and limit.
 
 ---
 
@@ -500,4 +508,8 @@ collapsing. A single-archetype win does not establish generalization.
   Appendix A.
 - Collected runs: scratch `v29-bench/runs/<run-id>/<archetype>/arm-<a|b>-a<attempt>/` with
   `pair-summary.json`, `pair-run.log`, deliverable/evidence copies and collection manifests.
-- No judge has been engaged and no arm has been dispatched at the time of this pre-registration.
+- No judge was engaged. Arms were dispatched after the instrument freeze; the attempts executed
+  and the no-valid-pair outcome are recorded in
+  [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md). This appendix
+  remains the pre-dispatch freeze record and is not rewritten with post-run outcomes beyond the
+  status note above.

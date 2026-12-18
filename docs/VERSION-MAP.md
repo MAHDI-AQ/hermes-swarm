@@ -23,9 +23,11 @@ and automation.
 
 ## Next release
 
-- `v0.29.0` is the release being prepared on `release/0.29.0` (version carriers `0.29.0`);
-  the annotated tag, benchmark results and release evidence are pending integrator sign-off.
-  `v0.28.0` is the latest tagged release.
+- `v0.29.0` is released: annotated tag `v0.29.0` on release commit R1 on `v28-master` (the
+  merge of `release/0.29.0` `17d2173`), version carriers `0.29.0`, published non-draft GitHub
+  Release; R2 records the tagged receipt and pins the catalog draft to R1. Wave 29.6's
+  generalization benchmark is **WAIVED (not passed)** — no valid paired evidence; the previous
+  release remains `v0.28.0`.
 - Patch releases in this line are `0.29.x` (`v0.29.0` -> `v0.29.1`, and so on).
 
 ## Rules
