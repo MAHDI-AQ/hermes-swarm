@@ -35,6 +35,62 @@ _SLASH_SWARM_CMD_RE = re.compile(r"^/swarm(?:-goal)?(?:\s|$)", re.IGNORECASE)
 _HANDOVER_PAUSE_RE = re.compile(r"^/swarm(?:-pause|\s+pause)\b", re.IGNORECASE)
 _HANDOVER_WRAP_RE = re.compile(r"^/swarm\s+wrap\b", re.IGNORECASE)
 
+# Wave 29.5 (08-v28 §9 Q6): cold-chat discoverability for a clear multi-agent-team ask made
+# without `/swarm` while the swarm is un-armed. One line, never arms anything.
+_COLD_TEAM_HINT = (
+    "[hermes-swarm] This looks like a request to launch a multi-agent team, but no swarm is armed "
+    "(explicit-only arming). If the user wants a team, say `/swarm <goal>` to start one; otherwise "
+    "continue solo."
+)
+_TEAM_ASK_RE = re.compile(
+    r"\b(multi[- ]?agent|multiple agents|team of agents|agent team|agent crew|sub[- ]?agents?|"
+    r"parallel agents|several agents|workforce of agents|group of agents)\b",
+    re.IGNORECASE,
+)
+_TEAM_LAUNCH_RE = re.compile(
+    r"\b(start|launch|create|build|spawn|run|assemble|form|set up|setup|use|hire|orchestrate|"
+    r"put together|spin up|deploy|assign)\b",
+    re.IGNORECASE,
+)
+_COLD_HINT_QUESTION_RE = re.compile(
+    r"^\s*(?:why|what|how|when|where|who|which|did|does|do|is|are|can|could|should|would|will|has|have)\b",
+    re.IGNORECASE,
+)
+_COLD_HINT_NEGATIVE_RE = re.compile(r"\b(don't|do not|not use|no team|no agents|without a team|stop)\b", re.IGNORECASE)
+
+
+def _cold_chat_team_hint(session_id: str, user_msg: Any) -> str:
+    """One-line ``/swarm <goal>`` hint when an un-armed message clearly asks for a team.
+
+    Deliberately narrow: an imperative request for a multi-agent team that does not already
+    use the word "swarm" (existing explicit-only contract keeps prose "swarm" mentions silent),
+    is not a question, and not a negative/opt-out statement.
+    """
+    try:
+        if not str(session_id or "").strip() or user_msg is None:
+            return ""
+        if _rs._is_opted_in_ram(session_id) or _rs._is_user_armed(session_id):
+            return ""
+        if _rs._is_opted_out_ram(session_id) or _rs._is_turn_status_only(session_id):
+            return ""
+        if _is_synthetic_user_frame(user_msg) or _parse_swarm_notice(user_msg) is not None:
+            return ""
+        raw = str(user_msg if isinstance(user_msg, str) else _extract_message_text(user_msg, 2000) or "")
+        if raw.lstrip().startswith("/"):
+            return ""
+        text = _extract_message_text(user_msg, 2000) or raw
+        if not text or len(text) > 1200:
+            return ""
+        if _COLD_HINT_QUESTION_RE.match(text) or _COLD_HINT_NEGATIVE_RE.search(text):
+            return ""
+        if re.search(r"\bswarm\b", text, re.IGNORECASE):
+            return ""
+        if _TEAM_ASK_RE.search(text) and _TEAM_LAUNCH_RE.search(text):
+            return _COLD_TEAM_HINT
+    except Exception:
+        return ""
+    return ""
+
 
 def _brain_focus_module(name: str) -> Any:
     """Lazy, fail-safe loader for the Wave 28.5 ``_brain`` focus engines."""
@@ -450,6 +506,16 @@ def _on_pre_llm_call(
         has_sender_notice = (
             "user_message" in kwargs and not has_notice and _parse_swarm_notice_details(user_msg) is not None
         )
+        # Wave 29.5: cold-chat discoverability hint (un-armed multi-agent-team ask without /swarm).
+        cold_hint = ""
+        if (
+            not is_subagent
+            and "user_message" in kwargs
+            and not has_notice
+            and not _rs._is_opted_in_ram(session_id)
+            and not _rs._is_user_armed(session_id)
+        ):
+            cold_hint = _cold_chat_team_hint(session_id, user_msg)
         if is_subagent or "user_message" in kwargs:
             _rs._record_live_llm_session(session_id)
 
@@ -478,6 +544,7 @@ def _on_pre_llm_call(
             and not role_hint
             and not has_notice
             and not shift_packet
+            and not cold_hint
             and _rs._is_known_cold_session(session_id)
             and not _rs._is_opted_in_ram(session_id)
             and not _rs._is_discovery_locked(session_id)
@@ -594,6 +661,7 @@ def _on_pre_llm_call(
             or has_notice
             or explicit_opt_in
             or shift_packet
+            or cold_hint
             or _rs._is_opted_in_ram(session_id)
             or _rs._is_discovery_locked(session_id)
         ):
@@ -609,7 +677,7 @@ def _on_pre_llm_call(
         # read-only handle never runs schema init/CREATE TABLE on first use.
         conn, must_close = _rs._open_hook_conn(session_id, read_only=True)
         if conn is None:
-            parts = [p for p in (role_hint, rearmed, shift_packet) if p]
+            parts = [p for p in (role_hint, rearmed, shift_packet, cold_hint) if p]
             return {"context": "\n\n".join(parts)[: _rs.REARM_MAX_CHARS * 2]} if parts else None
         try:
             stale_reason = _stale_notice_block_reason(conn, session_id, user_msg)
@@ -948,6 +1016,7 @@ def _on_pre_llm_call(
                     role_hint,
                     rearmed,
                     shift_packet,
+                    cold_hint,
                     pulse_line,
                     dyn_reminder,
                     interaction_line,

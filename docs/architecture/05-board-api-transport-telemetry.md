@@ -1,8 +1,29 @@
 # 05 — Board API, Projection Engine, Transport & Telemetry Architecture
 
 > **v24 post-decomposition addendum (2026-12-11):** `board_state.py` is a 77 L facade over `_board/*`; `dashboard/plugin_api.py` is a 155 L router facade over `dashboard/{auth,attachments,ws_transport,sse_shim,routes_read,routes_write}.py`. Line references below are **v23 baseline** pointers; see [`00-v24-decomposition-map.md`](00-v24-decomposition-map.md).
+>
+> **v0.29 refresh (Wave 29.5, 2026-12-18):** module map and `file:line` pointers re-measured against the `v0.29` tree; the v23 narrative below is retained as design rationale.
 
-**Scope:** `hermes-swarm` v23.0.0 (`API_VERSION = 3`, `SCHEMA_VERSION = 8`, 19 tables + `facts_fts` + 3-table `session_lineage.db`)  
+## 0. v0.29 Module Map & Verified `file:line` Pointers
+
+| Module (`packages/plugin/`) | LOC | Verified pointers (`file:line`) |
+|---|---:|---|
+| `board_state.py` (facade) | 77 | re-exports `_board/*` (`API_VERSION = 3`) |
+| `dashboard/plugin_api.py` | 249 | `router.post("/say")` :135 · `router.post("/artifact/inline-edit")` :153 · `api_unmatched()` :186 |
+| `dashboard/routes_read.py` | 1895 | `telemetry()` :526 · `state()` :583 · `brief()` :662 · `flamegraph_endpoint()` :928 |
+| `dashboard/routes_write.py` | 2195 | `_interaction_mode()` :58 · `say()` :974 · `_room_project_root()` :1500 · `_handle_inline_edit_payload()` :1848 · `artifact_inline_edit()` :2114 |
+| `dashboard/ws_transport.py` | 844 | WS `/ws` reader/coalescer |
+| `dashboard/sse_shim.py` | 223 | SSE `/events` lease + shim |
+| `dashboard/auth.py` | 1335 | viewer/room auth + typed error envelopes |
+| `dashboard/standalone_ui.py` | 198 | `locale_metadata()` :58 · `ui()` :157 (`GET /ui`) |
+| `dashboard/attachments.py` | 845 | artifact/attachment blob vault reads |
+| `_board/projection.py` | 1516 | board projection |
+| `_board/blackboard.py` | 382 | blackboard slice |
+| `_board/telemetry_shared.py` | 927 | shared telemetry rollups (Seat/Overhead HUD) |
+
+Live wiring (Wave 29.5): the standalone `POST /artifact/inline-edit` route is mounted on the gateway router (`plugin_api.py:153`); room interaction mode resolves its `project_root` (`routes_write.py:58` + `:1500`) so `.swarm/project.yaml` overrides apply in dashboard room mode.
+
+**Scope:** `hermes-swarm` v0.29 refresh (`API_VERSION = 3`, `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, 25 tables + `facts_fts` + 3-table `session_lineage.db`)
 **Primary Source Files:**
 - `packages/plugin/board_state.py` (7,434 lines) — deterministic read-only board projection engine
 - `packages/plugin/dashboard/plugin_api.py` (4,676 lines) — FastAPI HTTP/WS gateway router

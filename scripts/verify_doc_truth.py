@@ -484,6 +484,117 @@ def write_inventory(root: Path) -> int:
     return 0
 
 
+# ── check 4: wave-status / release-doc truth after a release tag exists ──────
+
+_WAVE_ROW_RE = re.compile(r"^\s*[-*]\s*\*\*(?P<wave>\d+\.\d+[A-Za-z]?)\*\*")
+_STATUS_CELLS = ("in progress", "not started")
+_TAGGING_OPEN_RE = re.compile(
+    r"\b(?:tagging|release\s+tagging|tag)\b[^.\n]{0,80}\b(?:still\s+)?(?:remain|remains|is|are)\s+open\b",
+    re.IGNORECASE,
+)
+_TAGGING_NOT_TAGGED_RE = re.compile(
+    r"\b(?:not\s+(?:yet\s+)?tagged|tag\s+(?:is\s+)?(?:still\s+)?(?:missing|pending|open))\b", re.IGNORECASE
+)
+
+
+def _release_doc_dir(version: tuple[int, int, int]) -> str:
+    """``docs/v28`` for 0.28.x and legacy 28.0.0 tags; ``docs/v29`` for 0.29.x."""
+    major, minor, _patch = version
+    return f"v{major}" if major >= 1 else f"v{minor}"
+
+
+def _wave_status_problems(rel: str, lines: list[str]) -> list[str]:
+    """Table rows / bullet rows that still describe a wave as in progress / not started."""
+    problems: list[str] = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if len(cells) < 3:
+                continue
+            first = cells[0].replace("*", "").strip()
+            if not re.match(r"^\d+\.\d+[A-Za-z]?$", first):
+                continue
+            for pos, cell in enumerate(cells[2:], start=2):
+                if cell.strip().strip("`*_ ").lower() in _STATUS_CELLS:
+                    problems.append(
+                        f"{rel}:{index + 1}: wave row {first} still says {cell.strip()!r} in column {pos + 1} "
+                        "while the release tag exists"
+                    )
+                    break
+            continue
+        if _WAVE_ROW_RE.match(line):
+            plain = stripped.replace("`", "").replace("*", "").lower()
+            if any(cell in plain for cell in _STATUS_CELLS):
+                problems.append(
+                    f"{rel}:{index + 1}: wave row still reads in progress / not started while the release tag exists"
+                )
+    return problems
+
+
+def check_wave_status(root: Path, version: tuple[int, int, int]) -> tuple[list[str], list[str]]:
+    """No wave row in the current release's log/README may still be in progress after the tag.
+
+    Only runs when ``v<version>`` is listed by ``git tag -l``: before the tag exists, "in
+    progress" is a truthful description of the release in flight. Covers ``docs/v<minor>/
+    IMPLEMENTATION-LOG.md`` and ``docs/v<minor>/README.md`` for the canonical version.
+    """
+    problems: list[str] = []
+    notes: list[str] = []
+    if git(root, "rev-parse", "--git-dir") is None:
+        notes.append("skipped  wave status: not a git repository")
+        return problems, notes
+    tag = "v" + ".".join(str(n) for n in version)
+    tags = set((git(root, "tag", "-l") or "").splitlines())
+    if tag not in tags:
+        notes.append(f"skipped  wave status: release tag {tag} does not exist yet")
+        return problems, notes
+    doc_dir = _release_doc_dir(version)
+    checked = 0
+    for rel in (f"docs/{doc_dir}/IMPLEMENTATION-LOG.md", f"docs/{doc_dir}/README.md"):
+        path = root / rel
+        if not path.is_file():
+            continue
+        checked += 1
+        lines = path.read_text(encoding="utf-8").splitlines()
+        found = _wave_status_problems(rel, lines)
+        problems.extend(found)
+        if not found:
+            notes.append(f"ok       {rel}: no wave row still in progress/not started at {tag}")
+    if checked == 0:
+        notes.append(f"skipped  wave status: no docs/{doc_dir}/IMPLEMENTATION-LOG.md or README.md")
+    return problems, notes
+
+
+def check_changelog_tagging_claims(root: Path, version: tuple[int, int, int]) -> tuple[list[str], list[str]]:
+    """The live CHANGELOG entry may not claim tagging is open on a commit that is tagged."""
+    problems: list[str] = []
+    notes: list[str] = []
+    path = root / CHANGELOG
+    if not path.is_file():
+        notes.append("skipped  changelog tagging claims: no CHANGELOG.md")
+        return problems, notes
+    tag = "v" + ".".join(str(n) for n in version)
+    tags = set((git(root, "tag", "-l") or "").splitlines())
+    if tag not in tags:
+        notes.append(f"skipped  changelog tagging claims: release tag {tag} does not exist yet")
+        return problems, notes
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for index in _current_release_indexes(lines):
+        line = lines[index]
+        plain = line.replace("`", "").replace("*", "")
+        if _TAGGING_OPEN_RE.search(plain) or _TAGGING_NOT_TAGGED_RE.search(plain):
+            problems.append(
+                f"{CHANGELOG}:{index + 1}: current release entry claims tagging is still open, "
+                f"but `git tag -l {tag}` lists it"
+            )
+    if not problems:
+        notes.append(f"ok       {CHANGELOG}: current entry does not claim tagging is open at {tag}")
+    return problems, notes
+
+
 # ── main ────────────────────────────────────────────────────────────────────
 
 
@@ -501,7 +612,8 @@ def run(root: Path, write: bool = False) -> int:
 
     problems: list[str] = []
     for check in (lambda: check_schema_claims(root, version, schema), lambda: check_tag_claims(root, version),
-                  lambda: check_inventory(root)):
+                  lambda: check_inventory(root), lambda: check_wave_status(root, version),
+                  lambda: check_changelog_tagging_claims(root, version)):
         found, notes = check()
         problems.extend(found)
         for note in notes:

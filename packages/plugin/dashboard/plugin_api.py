@@ -105,7 +105,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
     ),
     _routes_write: (
         "_write_say", "say", "campaign_control", "approvals_resolve", "fork_endpoint",
-        "swarms_pin",
+        "swarms_pin", "artifact_inline_edit",
     ),
     _standalone_ui: (
         "UI_PATH", "PLUGIN_JS_PATH", "RPC_PROTOCOL", "SUPPORTED_LOCALES", "RTL_LOCALES",
@@ -148,6 +148,9 @@ router.api_route("/swarms/detail", methods=_READ_METHODS)(_routes_read.swarms_de
 router.post("/swarms/pin")(_routes_write.swarms_pin)
 # Wave 28.21A: standalone browser/IDE cockpit shell (authenticated, serves plugin.js mount).
 router.get("/ui")(_standalone_ui.ui)
+# Wave 29.5 (28.20): the standalone inline quick-edit route was implemented in routes_write
+# but never mounted; mount it on the gateway router (owner-authenticated, typed refusals).
+router.post("/artifact/inline-edit")(_routes_write.artifact_inline_edit)
 
 # --- unmatched-route envelope -------------------------------------------------------------
 # FastAPI/Starlette answer a wrong method with 405 {"detail": "Method Not Allowed"} and an
