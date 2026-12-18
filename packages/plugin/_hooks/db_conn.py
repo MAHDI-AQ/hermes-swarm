@@ -735,7 +735,14 @@ class _ScopeUsageBuffer:
             d_err = int(b["tool_errors"])
             spans = list(b["spans"])
             has_num = bool(d_cost > 0.0 or d_tok > 0 or d_wall > 0.0 or d_files > 0 or d_loc > 0 or d_err > 0)
-            if not has_num and not spans:
+            bus_m = _bus_mod()
+            finops_ops: list[Any] = []
+            if hasattr(bus_m, "finops_drain_pending"):
+                try:
+                    finops_ops = list(bus_m.finops_drain_pending(sc) or [])
+                except Exception:
+                    finops_ops = []
+            if not has_num and not spans and not finops_ops:
                 b["last_flush_ts"] = now_m
                 return None
             # Drain optimistically under lock
@@ -749,7 +756,6 @@ class _ScopeUsageBuffer:
             b["last_flush_ts"] = now_m
 
         eff_dbp = target_key[0] or dbp_hint
-        bus_m = _bus_mod()
         own_conn = conn is None
         must_close = False
         c = conn
@@ -770,6 +776,11 @@ class _ScopeUsageBuffer:
                 b_rest["tool_errors"] += d_err
                 if spans:
                     b_rest["spans"] = (spans + b_rest["spans"])[:_BUDGET_MAX_PENDING_SPANS]
+            if finops_ops and hasattr(bus_m, "finops_restore_pending"):
+                try:
+                    bus_m.finops_restore_pending(sc, finops_ops)
+                except Exception:
+                    pass
             return None
 
         bud_res: dict[str, Any] | None = None
@@ -806,7 +817,12 @@ class _ScopeUsageBuffer:
                         "VALUES(?, ?, ?, ?, ?, ?)",
                         rows,
                     )
-                return dict(res_local) if isinstance(res_local, Mapping) else None
+                fin_res_local = None
+                if finops_ops and hasattr(bus_m, "finops_apply_ops_in_tx"):
+                    fin_res_local = bus_m.finops_apply_ops_in_tx(c, sc, finops_ops)
+                if isinstance(res_local, Mapping):
+                    return dict(res_local)
+                return dict(fin_res_local) if isinstance(fin_res_local, Mapping) else None
 
             bud_res = _run_write(c, _batch_tx)
         except Exception as exc:
@@ -821,6 +837,11 @@ class _ScopeUsageBuffer:
                 b_rest["tool_errors"] += d_err
                 if spans:
                     b_rest["spans"] = (spans + b_rest["spans"])[:_BUDGET_MAX_PENDING_SPANS]
+            if finops_ops and hasattr(bus_m, "finops_restore_pending"):
+                try:
+                    bus_m.finops_restore_pending(sc, finops_ops)
+                except Exception:
+                    pass
             return None
         finally:
             if own_conn:

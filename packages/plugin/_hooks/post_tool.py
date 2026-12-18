@@ -631,8 +631,7 @@ def _record_finops_after_tool(
                 continue
             failed = _result_is_error(name, result, status, em.get("term_rc"))
             rejected = bool(failed and finops.finops_is_protocol_tool(name))
-            finops.finops_record_tool_call(
-                conn,
+            finops.finops_queue_tool_call(
                 scope_id,
                 canon,
                 name,
