@@ -141,12 +141,17 @@ def run(room, case: Case) -> None:
 
     catalogs: dict[str, dict] = {}
     for lid in ids:
-        doc = yaml.safe_load((plugin_dir / "locales" / f"{lid}.yaml").read_text(encoding="utf-8"))
-        flat = _flat(doc)
+        # Wave 29.5: `locales/` stays a host-compatible (possibly empty) pack; the plugin-owned
+        # Cockpit strings that used to live there are now in `i18n/<lid>.yaml` and registered via
+        # `ctx.register_locale`, so parity/translation is checked against the i18n catalog.
+        host_doc = yaml.safe_load((plugin_dir / "locales" / f"{lid}.yaml").read_text(encoding="utf-8"))
+        case.check(f"host_locale_{lid}_is_mapping", isinstance(host_doc, dict), type(host_doc).__name__)
+        i18n_doc = yaml.safe_load((plugin_dir / "i18n" / f"{lid}.yaml").read_text(encoding="utf-8"))
+        flat = _flat(i18n_doc)
         case.check(f"locale_{lid}_strings_non_empty", bool(flat) and all(isinstance(v, str) and v for v in flat.values()), f"{len(flat)} keys")
         catalogs[lid] = flat
     case.check("locale_catalogs_have_matching_keys", set(catalogs.get("en", {})) == set(catalogs.get("ar", {})) and bool(catalogs.get("ar")), "en/ar key parity")
-    case.check("arabic_catalog_carries_rtl_and_translation", "rtl: true" in (plugin_dir / "locales" / "ar.yaml").read_text(encoding="utf-8") and "سرب" in str(catalogs["ar"].get("swarm.cockpit.title") or ""), str(catalogs["ar"].get("swarm.cockpit.title")))
+    case.check("arabic_catalog_carries_rtl_and_translation", "rtl: true" in (plugin_dir / "i18n" / "ar.yaml").read_text(encoding="utf-8") and "سرب" in str(catalogs["ar"].get("swarm.cockpit.title") or ""), str(catalogs["ar"].get("swarm.cockpit.title")))
 
     spec = importlib.util.spec_from_file_location("install_script_2823b44", repo_root / "scripts" / "install.py")
     install_mod = importlib.util.module_from_spec(spec)
