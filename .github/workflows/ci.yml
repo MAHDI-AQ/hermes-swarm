@@ -65,7 +65,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       # Tool names are the only contract between this plugin and a co-installed
       # swarm bridge: ours must stay `hive_*` and the two lists must not intersect.
@@ -302,7 +302,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Build the desktop bundle
         run: node packages/desktop/build.mjs
