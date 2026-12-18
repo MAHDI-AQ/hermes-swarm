@@ -1,0 +1,93 @@
+# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.29.0 release preparation).
+#
+# Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
+# This file is a DRAFT kept in this repository so the packaging stays reviewable before
+# submission. No catalog PR has been opened yet. `version` is in lockstep with
+# packages/plugin/plugin.yaml at the pinned commit; `sha` is intentionally the 40-zero
+# RELEASE-SHA-PLACEHOLDER until the integrator cuts the v0.29.0 tag and records the real
+# 40-hex release commit SHA. Re-run the marketplace gates when the pin is filled in.
+name: hermes-swarm
+title: Hermes Swarm
+repo: https://github.com/MAHDI-AQ/hermes-swarm
+# 40-char commit SHA pin: 40-zero RELEASE-SHA-PLACEHOLDER (integrator replaces with the
+# real v0.29.0 release commit SHA at tagging time).
+sha: "0000000000000000000000000000000000000000"  # RELEASE-SHA-PLACEHOLDER
+subdir: packages/plugin
+maintainer: MAHDI-AQ
+tier: community
+category: automation
+version: "0.29.0"
+requires_hermes: ">=0.21.4"
+docs_url: https://github.com/MAHDI-AQ/hermes-swarm/tree/main/docs
+readme: true
+platforms: [linux, macos, windows]
+onboarding: false
+default: false
+description: >-
+  Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple
+  single-step chats and activates Vision-Only Primary + @coordinator teams over 9 static
+  hive_* tools, with primary-led topology dispatch, zero-token Python baton execution,
+  push-only Silent Craftsman workers, source-obligation verification and cohesion, per-seat
+  FinOps forensics, time-travel replay and counterfactual fork, flamegraph, pod steering,
+  Artifact Studio, Contract-Net affinity, and opt-in playbooks. Disclosure (Catalog Rule 13) —
+  local SQLite stores only under $HERMES_HOME/plugin-data/ (swarm-bus/ and hermes-swarm/) plus
+  .swarm/ in the project root; reads Hermes config and the host state.db read-only through
+  the documented plugin API (no direct state.db SQL, no .env/auth.json reads, no stored
+  credentials, no telemetry, no third-party network calls or model calls of its own — model
+  calls go through the host's configured route via ctx.llm / the agent loop); optional
+  dashboard routes (/api/plugins/hermes-swarm/state, /events SSE, /ws, /flamegraph, /say,
+  /artifact/inline-edit) run inside the host gateway on localhost; runs shell/git/terminal
+  commands and creates git worktrees for isolated workers, may run user-configured remote
+  devbox SSH commands, and registers optional idle/watchdog tasks via ctx.register_idle_task;
+  thirteen guarded try/except fallback imports across ten older host internals remain for
+  hosts without the newer public seam (listed under known_issues), with zero runtime rebinds
+  of Hermes core; the desktop cockpit is a separate half (packages/desktop/plugin.js)
+  installed by scripts/install.py and is not part of this subdir.
+capabilities:
+  provides_tools:
+    - hive_scope
+    - hive_spawn
+    - hive_post
+    - hive_inbox
+    - hive_submit
+    - hive_memory
+    - hive_artifact
+    - hive_task
+    - hive_review
+  provides_hooks:
+    - pre_tool_call
+    - post_tool_call
+    - transform_terminal_output
+    - subagent_start
+    - subagent_stop
+    - pre_verify
+    - pre_llm_call
+    - post_llm_call
+    - pre_api_request
+    - post_api_request
+    - api_request_error
+    - post_compaction
+    - on_session_end
+    - agent_loop_stopped
+    - on_interim_message
+    - on_session_reset
+    - on_session_delete
+    - on_session_finalize
+    - pre_approval_request
+    - post_approval_response
+    - gateway_platform_event
+    - kanban_task_claimed
+    - kanban_task_completed
+    - kanban_task_blocked
+    - on_kanban_worker_spawned
+    - on_kanban_worker_exited
+    - on_kanban_worker_stale_claim
+    - on_kanban_task_updated
+    - on_kanban_dispatch_tick
+  provides_middleware:
+    - tool_request
+  requires_env: []
+known_issues:
+  - The catalog install of subdir packages/plugin ships the agent half (9 hive_* tools, 29 hooks, commands, skills, dashboard routes); the optional desktop cockpit lives at packages/desktop/plugin.js and is installed separately by scripts/install.py.
+  - Guarded try/except fallback imports of older host internals exist for hosts without the current public seam (agent.subagents.*, agent.title_generator, agent.usage_pricing, agent.display, agent.daemon_pool, tools.calls, tools.env_var_tools, hermes_cli.profiles); they never run on a host that exposes the public plugin API.
+  - The installer script in this repository needs PyYAML; the plugin itself declares zero Python dependencies in pyproject.toml.
