@@ -721,8 +721,31 @@ def _restore_critical_modules(saved: dict[str, Any]) -> None:
             sys.modules[name] = module
 
 
+def _sweep_stray_lane_env() -> None:
+    """Clear lane-env bindings a background lane thread wrote after the previous teardown.
+
+    The per-test snapshot restores the registries on the pytest thread, but a warm-reassignment
+    or spawn worker running on its own thread can still finish a turn and register its lane env
+    after that restore. Sweeping before every test's snapshot keeps that late write from becoming
+    the next test's baseline and leaking into order-independence assertions.
+    """
+    seen: set[int] = set()
+    for name, mod in list(sys.modules.items()):
+        if mod is None or id(mod) in seen:
+            continue
+        if not (name == "_runner.proc_tree" or name.endswith("._runner.proc_tree")):
+            continue
+        seen.add(id(mod))
+        for attr in ("_LANE_ENV", "_LANE_ENV_BY_CONVERSATION", "_CONVERSATION_OF_SESSION"):
+            registry = getattr(mod, attr, None)
+            if isinstance(registry, dict):
+                with contextlib.suppress(Exception):
+                    registry.clear()
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
+    _sweep_stray_lane_env()
     _STATE_SNAPSHOTS[item.nodeid] = _snapshot_process()
 
 
