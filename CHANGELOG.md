@@ -3,6 +3,81 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## [0.29.0] — Proportional excellence: v29 Waves 29.0–29.6
+
+**Release date:** 2026-12-19. **Status:** release preparation — `0.29.0` lockstep and release
+docs on branch `release/0.29.0` (base `e0b8a36` on `v28-master`); Wave 29.6 benchmark results,
+the annotated tag `v0.29.0`, the tagged CI receipt, the GitHub Release and the pinned catalog
+SHA are pending integrator completion. The previous release is `v0.28.0` (annotated tag
+`v0.28.0` peeled to R1 `405e468`; GitHub Release published). Waves `29.0`–`29.5` are landed
+and each has its own pushed green 8/8 CI run recorded in
+[`docs/v29/IMPLEMENTATION-LOG.md`](docs/v29/IMPLEMENTATION-LOG.md). No benchmark arm results
+are claimed here.
+
+Release lockstep: `0.29.0` in `packages/plugin/plugin.yaml`,
+`packages/plugin/pyproject.toml`, `packages/desktop/.hermes-package.json`, both bundled skill
+frontmatters, the rebuilt `plugin.js` (`PLUGIN_VERSION_FALLBACK`, 32 modules, `node --check
+OK`), and every Python manifest-version fallback (`_policies/config.py`, `_bus/pool.py`,
+`_hooks/state.py`, `_board/room_auth.py`). `docs/ARCHITECTURE.md` §2 was regenerated with
+`python scripts/verify_doc_truth.py --write`. All changes stay plugin-only:
+`SCHEMA_VERSION` remains `12`, `LINEAGE_SCHEMA_VERSION` remains `2`, Board API remains
+`"v": 3`, and the public surface remains the nine `hive_*` tools.
+
+- **Wave 29.0 — Per-seat cost, token and latency forensics profiler** (`ee41d2b`, `41c0cda`,
+  `bb3eacb`; CI run `50202550332` at `bb3eacb`, 8/8 green): `_bus/finops_forensics.py` records
+  per-seat `tokens_in`/`tokens_out`/`cache_read`/`cache_write`/`reasoning_tokens`,
+  `wall_active_s` vs `resumption_idle_gap_s`, `domain_tool_calls` vs `protocol_tool_calls`
+  with `protocol_rejections_count`, and `orchestration_overhead_ratio`; `_hooks/telemetry_budget.py`
+  reports `CostResult`-based `estimated_api_equiv_usd` alongside `reported_cost_usd`;
+  `/swarm telemetry [scope_id]` and the Cockpit Seat & Protocol-Overhead HUD expose the
+  breakdown.
+- **Wave 29.1 — Deterministic Python baton engine and live-runner stall elimination**
+  (`f5fa05e`, `c02192f`; CI run `50217501502` at `c02192f`, 8/8 green): `_runner/outer_loop.py`
+  drives routine DAG transitions builder → downstream, verifier dispatch, verifier PASS
+  integrate/close/resume-Primary and verifier FAIL direct builder retry with zero intermediate
+  `@coordinator` LLM turns; `_runner/wake_steer.py` adds the event-driven resumption retry
+  queue (`0.5s/2s/5s/15s/30s` + re-attach flush); `_runner/child_turn.py` fixes persistent-resume
+  route re-resolution; `_tools/submit.py` resolves the full alias chain and active lease for
+  `stale_owner`; `_watchdog/nudges.py`/`service.py` bound vision/aux timeouts and warn once on
+  an auto-gateway `--idle-exit` launch.
+- **Wave 29.2 — Silent Craftsman workers** (`241a369`, `20c7b1d`, `d26b109`, `28b3d69`,
+  `6369f9c`; CI run `50241494262` at `6369f9c`, 8/8 green): leaf builders get push-only
+  context and schemas (no `hive_inbox`/`hive_task` polling), one-shot `hive_submit` with
+  auto-inferred `files`, checklist flip and in-submit evidence/oracle execution, and implicit
+  turn-end auto-harvest; integration fixes bind headless submit to the step project root,
+  preserve checklist-gate precedence and recognized-runner auto-flip.
+- **Wave 29.3 — Primary-led cognitive topology dispatch, verbatim source pinning and
+  promotion safety net** (`379102f`, merge `c633f95`, `ca1afed`, `68b8cb3`; CI run
+  `50269433147` at `68b8cb3`, 8/8 green): `/swarm <goal>` hands the goal plus a `<20 ms`
+  zero-LLM workspace-fact snapshot to `Primary` instead of a Python heuristic router;
+  `hive_scope(action='launch')` accepts `needs_coordinator`, `topology`, `pin_sources` and
+  `steps`; pinned sources mount verbatim in Radix Stratum 1; structural blockers
+  promote/replan mid-flight; the `swarm` skill carries the decision rubric and stays within
+  the progressive-disclosure budget.
+- **Wave 29.4 — Source-obligation adversarial verifier and cohesion finisher** (`debf66c`,
+  merge `a3838f3`, `49f9c48`; CI run `50275786784` at `49f9c48`, 8/8 green):
+  `_oracles/obligation_auditor.py` and `_bus/verification.py` falsify explicit source
+  edge-clauses (ordering, pragmas, escaping, concurrency, `SIGTERM`, prose math) as a close
+  blocker; `@verifier` receives a compact falsification matrix and multi-builder cohesion
+  checklist while holding the ≥90% cross-agent radix shared-prefix budget.
+- **Wave 29.5 — Deferred `v0.28` live hook wiring, documentation and marketplace row 30**
+  (`6410dee`, merge `07fb5b6`, `fd78f1f`, `3bd1258`; CI run `50286930485` at `3bd1258`, 8/8
+  green): `_hooks/live_wiring.py` fires launch `preflight_spend_shield` plus proportional
+  spawn/token envelopes, close-time `repo_janitor`, `.swarm/wiki/` updates, TDD tamper check,
+  SSH devbox report and async post-close `@steward` dispatch; the dashboard mounts
+  `POST /artifact/inline-edit` and resolves room-mode `project_root`; `ctx.register_locale`
+  catalogs and cold-chat discoverability hint are wired; `docs/architecture/01–06` are
+  refreshed for v29; `scripts/verify_doc_truth.py` adds wave-status and CHANGELOG-tagging
+  gates; the marketplace checklist closes row 30 at **35/36 PASS**.
+- **Wave 29.6 — Anti-overfitting four-archetype generalization benchmark and release
+  evidence (pending integrator):** protocol pre-registered in
+  [`docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md`](docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md)
+  (`dab682c`, merged `e0b8a36`); all five instruments are frozen and validated in Appendix A
+  (`LedgerLoop-123`, held-out `SPECPIPE-HO`, `DOSSIER20-HO`, `FUZZYAPP`, `STATEOPT`) and a
+  clearly labelled harness deviation note is recorded. Paired blind-judged arm results, the
+  results report, annotated tag `v0.29.0`, tagged CI receipt, GitHub Release and filled
+  catalog SHA remain pending integrator completion and are not claimed by this entry.
+
 ## [0.28.0] — All-worlds orchestration engine: v28 Waves 28.0–28.23
 
 **Release date:** 2026-12-17. **Status:** released — annotated tag `v0.28.0` (tag object

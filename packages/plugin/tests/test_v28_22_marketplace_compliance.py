@@ -44,7 +44,7 @@ MANIFEST_PATH = PLUGIN_DIR / "plugin.yaml"
 PYPROJECT_PATH = PLUGIN_DIR / "pyproject.toml"
 DESKTOP_DIR = REPO_ROOT / "packages" / "desktop"
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-CATALOG_DRAFT = REPO_ROOT / "docs" / "v28" / "plugin-catalog-entry.yaml"
+CATALOG_DRAFT = REPO_ROOT / "docs" / f"v{canonical_version().split('.')[1]}" / "plugin-catalog-entry.yaml"
 CHECKLIST = REPO_ROOT / "docs" / "MARKETPLACE-CHECKLIST.md"
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install.py"
 

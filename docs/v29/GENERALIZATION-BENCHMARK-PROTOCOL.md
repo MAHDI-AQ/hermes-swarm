@@ -129,6 +129,15 @@ Hermes CLI version, plugin commit/build, same frozen seed/project, byte-identica
 harness, no human steering after dispatch, fresh throwaway homes/projects/DBs. Uncontrollable
 provider latency, rate limits and stalls are recorded as events, not hidden.
 
+**Harness deviation note (clearly labelled; recorded before any scored result is written).** The
+frozen task bodies are neutral. Two harness conditions are added outside the task body: (a) **Arm A
+receives an external harness condition requiring ≥ 3 `delegate_task` subagents** so the normal
+route satisfies the pre-registered Arm A validity floor; (b) **Arm B receives the `/swarm ` prefix**
+before the identical body. Any early parallel attempt or prompt-contaminated attempt is **invalid
+and excluded** from scoring, and every excluded attempt with its reason is reported in the results
+record. These conditions change no hidden suite/checklist, no acceptance threshold and no task
+material; any other departure from this protocol is reported as a deviation under §11.
+
 ---
 
 ## 3. Four orthogonal archetypes
@@ -211,13 +220,19 @@ Location (scratch, outside repo): `C:/Users/mahdi/AppData/Local/hermes/cache/scr
   `EDGE-ALIGNMENT.md`; manifests: `suite-manifest.txt`, `reference-manifest.txt`.
 - **No arm has been run.** These are instrument-validation results only.
 
-### 4.4 Validation records required before dispatch (not yet run)
-- `SPECPIPE-HO` hidden suite: reference twice 100%, broken stub rejected, manifest hashes recorded
-  in an appendix/validation file before its first arm dispatch.
-- `DOSSIER20-HO`, `FUZZYAPP`, `STATEOPT`: hidden instrument + reference artifact validated
-  100% twice and stub/mutant rejected; frozen manifests recorded before their first arm dispatch.
+### 4.4 Validation records (completed before dispatch; Appendix A)
+- `SPECPIPE-HO` hidden suite: reference **92/92 twice** (7.36 s, 7.56 s), broken stub rejected
+  **1/92**; manifest hashes recorded in Appendix A and `v29-bench/archetype1-heldout/VALIDATION.md`.
+- `DOSSIER20-HO`: reference **90/90 twice**, broken stub **5/90** and seeded-defect mutant
+  **84/90** both rejected; manifest hashes in Appendix A and `v29-bench/archetype2/VALIDATION.md`.
+- `FUZZYAPP`: reference **59/59 twice**, broken stub **6/59** and seeded-defect mutant **52/59**
+  both rejected; manifest hashes in Appendix A and `v29-bench/archetype3/VALIDATION.md`.
+- `STATEOPT`: reference **91/91 twice**, seed baseline **39/91**, broken stub **7/91** and partial
+  mutant **78/91** all rejected; manifest hashes in Appendix A and
+  `v29-bench/archetype4/VALIDATION.md`.
 - If a suite cannot meet this gate, that archetype is not run and the gap is reported; no
-  unvalidated instrument may produce a scored arm result.
+  unvalidated instrument may produce a scored arm result. Instrument validation is not an arm
+  result: no arm outcome is recorded in this section.
 
 ---
 
@@ -462,15 +477,15 @@ collapsing. A single-archetype win does not establish generalization.
 
 ---
 
-## Appendix A — Frozen task registry (to be completed before dispatch)
+## Appendix A — Frozen task registry (all five instruments frozen and validated before dispatch)
 
 | Codename | Archetype | Status | Spec/prompt/seed SHA-256 | Hidden suite/reference manifest | Validation record |
 |---|---|---|---|---|---|
 | `LEDGERLOOP-123` | 1 (visible, v28) | frozen + validated | spec `dcdf7a7de3f84c66ad558bb027d935fefb3302f364a3319c832d87d737ab9906` | suite `30a6526362f387b86c8d8dacca983aafe86fe313efb6f67b86e81b88ee9e64cf`; ref `ef5a875a96cdf53382aee6169420a7150407d3db318060c6e450a0bdef68764c` | `v29-bench/archetype1/VALIDATION.md` (123/123 ×2; stub 2/123) |
-| `SPECPIPE-HO` | 1 (held-out) | pending freeze/validation | TBD before dispatch | TBD | pending |
-| `DOSSIER20-HO` | 2 (held-out) | pending freeze/validation | TBD before dispatch | TBD | pending |
-| `FUZZYAPP` | 3 | pending freeze/validation | TBD before dispatch | TBD | pending |
-| `STATEOPT` | 4 | pending freeze/validation | TBD before dispatch | TBD | pending |
+| `SPECPIPE-HO` | 1 (held-out) | frozen + validated | spec `a5659e6a6ecaa0b25fe5db1e6cb5fa96511160a40ec257540ec26097a176f940`; prompt `271775ae64fe494e267fd38f3216a0743d6fa7e7f127cb3c1a0b0206986ae36b`; seed `e4455be6968b53080d11ccc0b6329dd5902881b9562b4e9112e2dc1074a8fa50` | suite `715ef6a629362af0925c909e41461addb56654c259ec799c701558997257efc7`; ref `2bd1a8f11dfd834c61eb7790235b71d9957742b00e089ec05ab1a03ef3e52f53` | `v29-bench/archetype1-heldout/VALIDATION.md` (92/92 ×2; stub 1/92) |
+| `DOSSIER20-HO` | 2 (held-out) | frozen + validated | prompt `e5679c4264fa90a000f436dc47f2599129a0b1fe29d5ac432296b52f3256f18f`; seed commit `548d33eb795ed8de1a5013335f5ef63923c50521`; seed `5edf80e306b0c411a34feacdf7e600f36c31e85439ef6fcb718377c8b389f99d` | suite `24c751a588d6221d7a983b938a964188e6e1bf427beb604821fb56714295f083`; ref `9b68b4cceab39b08afdf992edf9964e3dec4af727da65528e98be25af3b71335` | `v29-bench/archetype2/VALIDATION.md` (90/90 ×2; stub 5/90; mutant 84/90) |
+| `FUZZYAPP` | 3 (ambiguous build) | frozen + validated | prompt `21bf879ac4f6a3f44a3bb0c76d5a486025fbcc60c947b7d685798211e0b5ca5a`; seed commit `6cddef347e6e8836a2beaa7303586640c5598633`; seed `ef5e4faa6e0b75c325002379d92797faf4e214a55fd2e5005252a5e445996478` | suite `5cfb0fdf93ff02381a1132187d33ad17383ad2bc11e4a0488fdcffd844973578`; ref `6299c764e525261e3a7024c02fbec654d9120fb7a0ec99a80cebc51a1a43b3f0` | `v29-bench/archetype3/VALIDATION.md` (59/59 ×2; stub 6/59; mutant 52/59) |
+| `STATEOPT` | 4 (long-horizon) | frozen + validated | prompt `e30c5e8918fa27d26f8c2de321a3092767fb43eca28f76a5dbc65d5b208f2d74`; seed commit `292e90f1dcd28935ffc577e47e1d2147eb97ea96`; seed `1948a2266fcc80d2e20e1bc32208e84ed6324c77c7968d6e679db7fca56ced6d` | suite `b34f7e46e27e7a15edf139c953c7c3b1e444580209ae6f364d039a69382b142e`; ref `746ee1f34189b1a2f1441485df8eb115122b28638d81a7c193da131d5816bfdf` | `v29-bench/archetype4/VALIDATION.md` (91/91 ×2; baseline 39/91; stub 7/91; mutant 78/91) |
 
 ## Appendix B — Harness and evidence locations
 
@@ -478,7 +493,11 @@ collapsing. A single-archetype win does not establish generalization.
   `verify_transcripts.py`, `teardown_arm.sh`, `README.md`).
 - Archetype 1 instrument: scratch `v29-bench/archetype1/` (`hidden_acceptance/`,
   `reference_solution/`, `broken_stub_solution/`, `LEDGERLOOP-SPEC.md`, `EDGE-ALIGNMENT.md`,
-  `VALIDATION.md`, manifests, dry-run reports).
+  `VALIDATION.md`, manifests, dry-run reports); held-out instrument: scratch
+  `v29-bench/archetype1-heldout/`.
+- Archetype 2–4 instruments: scratch `v29-bench/archetype2/`, `v29-bench/archetype3/`,
+  `v29-bench/archetype4/`, each with its `VALIDATION.md` and frozen manifests listed in
+  Appendix A.
 - Collected runs: scratch `v29-bench/runs/<run-id>/<archetype>/arm-<a|b>-a<attempt>/` with
   `pair-summary.json`, `pair-run.log`, deliverable/evidence copies and collection manifests.
 - No judge has been engaged and no arm has been dispatched at the time of this pre-registration.
