@@ -75,6 +75,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     can_write = bool(c.get("can_write", True))
     is_non_code = bool(c.get("is_non_code"))
+    push_only = bool(c.get("push_only"))
     scratch_dir = _s(c.get("scratch_dir"))
     acceptance_cmd = _s(c.get("acceptance_cmd"))
     requires_evidence = bool(c.get("requires_evidence_by_default"))
@@ -95,6 +96,11 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             lines.append(f"- Deliver only the outputs named in your assignment{where}.")
         else:
             lines.append(ro_shell_line.rstrip("\n"))
+        if push_only:
+            lines.append(
+                "- Push-only lane: steers, contract, upstream results and checks are already here; "
+                "do not poll the board or manage tasks — use hive_post only for a blocker/urgent ping."
+            )
         lines.append(
             "- Record verified findings with hive_memory(action='put', key=..., value=...), "
             "answer or ask questions with hive_post(to='@name', message=...), and finish in one call: "
@@ -107,11 +113,18 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     files_part = ", files=[...]"
     ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) else ""
     check_step = "run verification checks after your edits, " if (acceptance_cmd or requires_evidence) else ""
-    comm_tip = (
-        "- Prefer patch for targeted edits to existing files; post blockers via hive_post if anything stalls."
-        if can_write
-        else "- Post blockers via hive_post if anything stalls."
-    )
+    if push_only:
+        comm_tip = (
+            "- Push-only lane: steers, contract, upstream results and checks are already in this prompt; "
+            "do not poll the board or manage tasks — use hive_post only for a blocker/urgent ping, "
+            "and verified work auto-harvests on clean turn end."
+        )
+    else:
+        comm_tip = (
+            "- Prefer patch for targeted edits to existing files; post blockers via hive_post if anything stalls."
+            if can_write
+            else "- Post blockers via hive_post if anything stalls."
+        )
     lines = ["How to finish:"]
     lines.append(
         (
@@ -125,10 +138,11 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         f"- One-call finish: {one_call}."
     )
     lines.append(comm_tip)
-    lines.append(
-        "- Read shared commands/contracts with hive_memory(action='query'), message teammates with "
-        "hive_post(to='@name', message=...), or set decision=True if blocked."
-    )
+    if not push_only:
+        lines.append(
+            "- Read shared commands/contracts with hive_memory(action='query'), message teammates with "
+            "hive_post(to='@name', message=...), or set decision=True if blocked."
+        )
     lines.append("- Ending your turn pauses your session until someone addresses you.")
     return "\n".join(line for line in lines if line)
 

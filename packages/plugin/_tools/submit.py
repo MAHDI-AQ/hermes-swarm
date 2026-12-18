@@ -66,6 +66,399 @@ def _brain_shift_module():
     return None
 
 
+# ── Wave 29.2 — Silent Craftsman: frictionless 1-shot submit + turn-end auto-harvest ──
+def _shadow_git_module() -> Any:
+    """Resolve ``_runner.shadow_git`` lazily (works for package and bare-test loads)."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    names = [f"{pkg}._runner.shadow_git"] if pkg else []
+    names += ["hermes_swarm._runner.shadow_git", "plugin._runner.shadow_git", "_runner.shadow_git"]
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    for name in names:
+        if not name or name.startswith("."):
+            continue
+        with contextlib.suppress(Exception):
+            return importlib.import_module(name)
+    if not pkg:
+        return None
+    with contextlib.suppress(Exception):
+        return importlib.import_module(".._runner.shadow_git", package=pkg)
+    return None
+
+
+def _parse_git_status_paths(root: str) -> list[str]:
+    """Parse ``git status --porcelain=v1 -z`` into repo-relative changed paths (fail-safe)."""
+    if not root or not os.path.isdir(root):
+        return []
+    try:
+        res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", root, "status", "--porcelain=v1", "-z"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except Exception:
+        return []
+    if res.returncode != 0:
+        return []
+    out: list[str] = []
+    toks = [t for t in str(res.stdout or "").split("\x00") if t]
+    idx = 0
+    while idx < len(toks):
+        tok = toks[idx]
+        idx += 1
+        if len(tok) < 4:
+            continue
+        xy = tok[:2]
+        rel = tok[3:].replace("\\", "/").strip()
+        if ("R" in xy or "C" in xy) and idx < len(toks):
+            idx += 1
+        if not rel or rel.startswith(".swarm/"):
+            continue
+        out.append(rel)
+    return sorted(dict.fromkeys(out))
+
+
+def _infer_changed_files(
+    conn: Any,
+    scope_id: str,
+    step: Any,
+    step_pkt: Any,
+    canon_caller: str = "",
+    session_id: str = "",
+    ctx: Any = None,
+) -> list[str]:
+    """Wave 29.2: infer omitted ``files`` from git status / shadow_git modified paths."""
+    step_row = step if isinstance(step, dict) else {}
+    pkt = step_pkt if isinstance(step_pkt, dict) else {}
+    proj_root = str(pkt.get("project_root") or _t._scope_project_root(conn, scope_id) or "").strip()
+    roots: list[str] = []
+
+    def _add(p: Any) -> None:
+        s = str(p or "").strip()
+        if s and s not in roots:
+            roots.append(s)
+
+    member = None
+    if conn is not None and scope_id and (canon_caller or session_id):
+        with contextlib.suppress(Exception):
+            member = _t._bus.member_row(conn, scope_id, canon_caller or session_id) or None
+    if isinstance(member, dict):
+        _add(member.get("worktree_path"))
+    _add(pkt.get("worktree_path"))
+    _add(proj_root)
+    if ctx is not None and hasattr(ctx, "session_cwd"):
+        with contextlib.suppress(Exception):
+            _add(ctx.session_cwd())
+
+    for root in roots:
+        paths = _parse_git_status_paths(root)
+        if paths:
+            return paths[:200]
+
+    # Fallback: shadow_git registry for non-git workspaces.
+    sg = _shadow_git_module()
+    if sg is not None and proj_root:
+        bus_roots: list[str] = []
+        with contextlib.suppress(Exception):
+            br = _t._bus_root_for_conn(conn)
+            if br:
+                bus_roots.append(str(br))
+        with contextlib.suppress(Exception):
+            info = sg.find_shadow_repo(proj_root, bus_roots=bus_roots) or {}
+            git_dir = str(info.get("git_dir") or "").strip()
+            if git_dir:
+                res = sg.changed_paths(git_dir, proj_root) or {}
+                if res.get("ok"):
+                    paths = sorted(str(p) for p in (res.get("paths") or {}).keys() if str(p).strip())
+                    if paths:
+                        return paths[:200]
+    return []
+
+
+def _auto_flip_checklist(
+    conn: Any,
+    scope_id: str,
+    step_pkt: Any,
+    step_id: int,
+    step_role: str,
+    proof: str,
+) -> dict[str, Any]:
+    """Mark every unfinished lease ``CHECKLIST.json`` item done when an oracle exited 0."""
+    shift = _brain_shift_module()
+    if shift is None:
+        return {}
+    lease_dir = ""
+    with contextlib.suppress(Exception):
+        lease_dir = str(
+            shift.resolve_lease_dir(
+                step_pkt=step_pkt if isinstance(step_pkt, dict) else {},
+                scope_id=scope_id,
+                step_id=int(step_id or 0),
+                role=step_role or "worker",
+            )
+            or ""
+        ).strip()
+    if not lease_dir:
+        return {}
+    path = Path(lease_dir) / "CHECKLIST.json"
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    if isinstance(loaded, dict):
+        loaded = loaded.get("items") or loaded.get("checklist") or []
+    if not isinstance(loaded, list) or not loaded:
+        return {}
+    items: list[dict[str, Any]] = []
+    flipped: list[str] = []
+    proof_txt = str(proof or "auto: automated oracle exited 0").strip()[:400]
+    for row in loaded:
+        if isinstance(row, dict):
+            it = dict(row)
+            name = str(it.get("item") or it.get("title") or it.get("text") or "").strip()
+            it["item"] = name
+            if not bool(it.get("done")):
+                it["done"] = True
+                prev = str(it.get("proof") or "").strip()
+                it["proof"] = (f"{prev} · {proof_txt}" if prev else proof_txt)[:600]
+                if name:
+                    flipped.append(name)
+            items.append(it)
+        else:
+            name = str(row or "").strip()
+            if name:
+                items.append({"item": name, "done": True, "proof": proof_txt})
+                flipped.append(name)
+    if not flipped:
+        return {}
+    try:
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except Exception as exc:
+        _t.logger.debug("auto checklist flip failed (%s): %s", scope_id, exc)
+        return {}
+    return {"completed": flipped, "path": str(path), "auto": True}
+
+
+def _valid_evidence_on_tree(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    attempt: int,
+    tree_sha: str,
+    *,
+    required_cmd: str = "",
+) -> dict[str, Any] | None:
+    """Return the newest valid exit-0 evidence row bound to *tree_sha* (or ``None``)."""
+    try:
+        rows = conn.execute(
+            "SELECT id, git_tree_sha, meta_json FROM artifacts "
+            "WHERE scope_id=? AND step_id=? AND attempt=? AND type='evidence' ORDER BY id DESC",
+            (scope_id, int(step_id), max(1, int(attempt or 1))),
+        ).fetchall()
+    except Exception:
+        return None
+    need = str(required_cmd or "").strip()
+    for r in rows:
+        try:
+            meta = json.loads(r["meta_json"] or "{}") if isinstance(r["meta_json"], str) else (r["meta_json"] or {})
+        except Exception:
+            meta = {}
+        if not isinstance(meta, dict):
+            continue
+        if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
+            continue
+        ev_sha = str(r["git_tree_sha"] or "").strip()
+        if tree_sha and ev_sha and ev_sha != tree_sha:
+            continue
+        cmd = str(meta.get("command") or "").strip()
+        if need and not _t._cmd_satisfies_compat(need, cmd):
+            continue
+        return {"command": cmd, "tree_sha": ev_sha or tree_sha, "artifact_id": int(r["id"] or 0)}
+    return None
+
+
+def auto_harvest_turn_end(
+    conn: Any,
+    scope_id: str,
+    *,
+    session_id: str = "",
+    canon_sid: str = "",
+    summary: str = "",
+    ctx: Any = None,
+    cwd: str = "",
+) -> dict[str, Any]:
+    """Implicit turn-end harvest (Wave 29.2): commit a verified leaf's deliverables on clean turn end.
+
+    Fires only when a leaf maker modified workspace deliverables and has valid current-tree exit-0
+    evidence — or the step's evidence_cmd/built-in oracle passes on the current tree. Never marks
+    a step done without evidence, and never discards workspace deliverables on failure.
+    """
+    if conn is None or not scope_id:
+        return {"harvested": False, "reason": "no_scope"}
+    result: dict[str, Any] = {"harvested": False}
+    try:
+        scope_row = _t._bus.scope_get(conn, scope_id) or {}
+        if str(scope_row.get("state") or "").strip().lower() in ("closing", "closed") or scope_row.get("closed_ts"):
+            return {"harvested": False, "reason": "scope_closing"}
+        canon = canon_sid or (_t._canonical_session(conn, scope_id, session_id) if session_id else "")
+        lookup = canon or session_id
+        if not lookup:
+            return {"harvested": False, "reason": "no_session"}
+        step = _t._active_step_for_session(conn, scope_id, lookup)
+        if not step or str(step.get("status") or "").strip().lower() != "active":
+            return {"harvested": False, "reason": "no_active_step"}
+        step_id = int(step.get("step_id") or 0)
+        step_role = str(step.get("role_profile") or "").strip().lower()
+        member = None
+        with contextlib.suppress(Exception):
+            member = _t._bus.member_row(conn, scope_id, canon or lookup) or None
+        role_eval = step_role or str((member or {}).get("role_profile") or "").strip().lower() or "coder"
+        prof = _t._driver.resolve_role_profile(role_eval)
+        if bool(getattr(prof, "can_manage", False)) or bool(getattr(prof, "can_judge", False)):
+            return {"harvested": False, "reason": "not_leaf_maker"}
+        if str(scope_row.get("owner_session") or "") == (canon or lookup):
+            return {"harvested": False, "reason": "owner"}
+        step_pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
+        if not isinstance(step_pkt, dict):
+            step_pkt = {}
+        eff = _t._driver.resolve_effective_write_policy(
+            prof, allowed_paths=step_pkt.get("allowed_paths"), read_only=step_pkt.get("read_only")
+        )
+        if not bool(getattr(eff, "can_write", False)):
+            return {"harvested": False, "reason": "read_only"}
+        proj_root = str(step_pkt.get("project_root") or _t._scope_project_root(conn, scope_id) or "").strip()
+        wt_path = str((member or {}).get("worktree_path") or step_pkt.get("worktree_path") or "").strip()
+        root = wt_path or proj_root or str(cwd or "").strip()
+        files = _infer_changed_files(conn, scope_id, step, step_pkt, canon or lookup, session_id, ctx)
+        if not files:
+            return {"harvested": False, "reason": "no_deliverables"}
+        attempt = max(1, int(step.get("attempt") or 1))
+        tree_sha = _t._git_tree_sha(root)
+        need_cmd = str(step.get("evidence_cmd") or step_pkt.get("acceptance_cmd") or "").strip()
+        ev = _valid_evidence_on_tree(conn, scope_id, step_id, attempt, tree_sha, required_cmd=need_cmd)
+        ev_cmd = str((ev or {}).get("command") or need_cmd or "")
+        if ev is None:
+            run_fn = getattr(_t._bus, "run_step_evidence", None)
+            if not callable(run_fn):
+                return {"harvested": False, "reason": "no_evidence"}
+            auto_res = run_fn(
+                conn,
+                scope_id,
+                step,
+                cwd=root,
+                producer_session=canon or step.get("child_session") or lookup,
+                attempt=attempt,
+                tree_sha=tree_sha,
+                files_changed=files,
+                root=proj_root,
+            )
+            if not (isinstance(auto_res, dict) and auto_res.get("ok")):
+                return {
+                    "harvested": False,
+                    "reason": "oracle_failed" if isinstance(auto_res, dict) else "oracle_unavailable",
+                    "error_code": str((auto_res or {}).get("error_code") or "") if isinstance(auto_res, dict) else "",
+                    "returncode": (auto_res or {}).get("returncode") if isinstance(auto_res, dict) else None,
+                    "root": root,
+                    "command": (auto_res or {}).get("command") if isinstance(auto_res, dict) else "",
+                    "stderr": str((auto_res or {}).get("stderr_tail") or "")[:300] if isinstance(auto_res, dict) else "",
+                }
+            ev_cmd = str(auto_res.get("command") or need_cmd or auto_res.get("oracle_type") or "verification")
+            tree_sha = str(auto_res.get("tree_sha") or tree_sha)
+        proof = f"auto: {ev_cmd[:200]} exited 0 on current tree" if ev_cmd else "auto: oracle exited 0 on current tree"
+        _auto_flip_checklist(conn, scope_id, step_pkt, step_id, role_eval, proof)
+        try:
+            _land_worktree_commit(conn, scope_id, step, session_id=session_id or canon or lookup, canon_caller=canon or lookup)
+        except _WorktreeCommitError as exc:
+            return {
+                "harvested": False,
+                "reason": "worktree_commit_failed",
+                "error": str(exc)[:800],
+                "files": files,
+            }
+        harvest_summary = str(summary or "").strip()
+        if not harvest_summary or len(harvest_summary) < 8:
+            harvest_summary = (
+                f"Auto-harvested {len(files)} deliverable file(s) on clean turn end: "
+                f"{', '.join(files[:8])} (verified by {ev_cmd or 'oracle'} exit 0)."
+            )
+        harvest_summary = harvest_summary[:16000]
+        producer = canon or str(step.get("child_session") or "") or lookup
+        submit_kwargs: dict[str, Any] = {}
+        if _t._BUS_CAPS.has(_t._bus.step_submit, "attempt_override"):
+            submit_kwargs["attempt_override"] = attempt
+        sres = _t._bus.step_submit(
+            conn,
+            scope_id,
+            step_id,
+            producer,
+            "done",
+            harvest_summary,
+            files,
+            [ev_cmd] if ev_cmd else [],
+            tree_sha,
+            **submit_kwargs,
+        )
+        if not isinstance(sres, dict) or sres.get("ok") is False:
+            return {
+                "harvested": False,
+                "reason": "step_submit_failed",
+                "error": str((sres or {}).get("error") or "")[:400] if isinstance(sres, dict) else "",
+                "files": files,
+            }
+        # Same post-submit side effects as hive_submit(done).
+        with contextlib.suppress(Exception):
+            rel_member_fn = getattr(_t._bus, "claim_release_for_member", None)
+            if callable(rel_member_fn):
+                rel_member_fn(conn, scope_id, _t._caller_name(conn, scope_id, session_id or lookup), session_id=producer)
+                rel_member_fn(conn, scope_id, f"step:{step_id}", session_id=f"step:{step_id}")
+            elif hasattr(_t._bus, "claim_release_all"):
+                for sid_rel in {x for x in (canon, session_id, step.get("child_session"), f"step:{step_id}") if x}:
+                    _t._bus.claim_release_all(conn, scope_id, sid_rel)
+        with contextlib.suppress(Exception):
+            _fold_brain_lease(
+                conn,
+                scope_id,
+                step,
+                role_profile=role_eval,
+                reason="done",
+                outcome="done",
+                summary=harvest_summary,
+            )
+        with contextlib.suppress(Exception):
+            _wake_coordinator_on_leaf_submit(
+                conn,
+                scope_id,
+                scope_row,
+                canon or lookup,
+                str((member or {}).get("role_profile") or role_eval),
+                _t._caller_name(conn, scope_id, session_id or lookup),
+                step_id,
+                f"done: {harvest_summary}",
+                ctx,
+            )
+        with contextlib.suppress(Exception):
+            _t._driver.signal_board_event()
+        result = {
+            "harvested": True,
+            "step_id": step_id,
+            "status": "done",
+            "summary": harvest_summary,
+            "files": files,
+            "evidence_cmd": ev_cmd,
+            "tree_sha": tree_sha,
+            "auto_harvest": True,
+        }
+    except Exception as exc:  # fail-safe: hooks must never raise
+        _t.logger.debug("auto_harvest_turn_end skipped (%s): %s", scope_id, exc)
+        result = {"harvested": False, "reason": "error", "error": str(exc)[:300]}
+    return result
+
+
 def _checklist_early_victory_gate(
     conn: Any,
     scope_id: str,
@@ -1909,6 +2302,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     tree_sha = _t._git_tree_sha(cwd)
     submit_tree_sha = tree_sha
     step_pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
+    # Wave 29.2 (Silent Craftsman): auto-infer omitted files from git status / shadow_git.
+    if not files_changed and status_norm == "done":
+        with contextlib.suppress(Exception):
+            files_changed = _infer_changed_files(
+                conn, scope_id, step, step_pkt, canon_caller, session_id, ctx
+            )
     if status_norm == "done":
         contract_errs = _validate_contract_requirements(args, step_pkt, structured_payload=structured_bundle)
         if contract_errs:
@@ -1940,21 +2339,10 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         inline_checklist = _apply_checklist_completions(
             conn, scope_id, step_pkt, step_id, step_role, args.get("checklist_completed"), summary
         )
-    if (
-        status_norm == "done"
-        and not step_is_coord
-        and not is_judge_role
-        and not caller_is_coord
-        and not judge_without_own_step
-        and not raw_verdict
-    ):
-        checklist_block = _checklist_early_victory_gate(
-            conn, scope_id, step, step_pkt, step_id, step_role, summary, args
-        )
-        if checklist_block:
-            return checklist_block
     need_cmd = str(step.get("evidence_cmd") or "").strip()
     auto_verified: dict[str, Any] | None = None
+    evidence_ok = False
+    evidence_proof = ""
     if (
         status_norm == "done"
         and not step_is_coord
@@ -2000,6 +2388,8 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 if not cwd and ev_sha:
                     submit_tree_sha = ev_sha
                 has_valid_ev = True
+                evidence_ok = True
+                evidence_proof = f"auto: {str(meta.get('command') or need_cmd or 'verification')[:200]} exited 0 on current tree"
                 break
             if not has_valid_ev:
                 ev_problems: list[str] = []
@@ -2052,6 +2442,11 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         for k in ("oracle_type", "command", "returncode", "artifact_id", "elapsed_ms", "degraded", "already")
                         if auto_res.get(k) is not None
                     }
+                    evidence_ok = True
+                    evidence_proof = (
+                        f"auto: {str(auto_res.get('command') or need_cmd or auto_res.get('oracle_type') or 'verification')[:200]} "
+                        "exited 0 on current tree"
+                    )
                 elif isinstance(auto_res, dict) and auto_res.get("error_code") == "verification_failed":
                     rc_auto = auto_res.get("returncode")
                     detail = next((str(f) for f in (auto_res.get("failures") or []) if str(f).strip()), "")
@@ -2093,6 +2488,40 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         reason="; ".join(ev_problems)[:600],
                         next="Re-run the verification command now (exit 0), then call hive_submit again.",
                     )
+
+    # Wave 29.2 (Silent Craftsman): auto-flip unfinished CHECKLIST.json items when an automated
+    # oracle/evidence run exited 0 on the current tree — manual explanations are required only
+    # when no automated oracle exists.
+    checklist_auto: dict[str, Any] = {}
+    if (
+        status_norm == "done"
+        and evidence_ok
+        and not step_is_coord
+        and not is_judge_role
+        and not caller_is_coord
+        and not judge_without_own_step
+        and not raw_verdict
+    ):
+        _explicit_partial = bool(args.get("partial")) or bool(str(args.get("blocker") or "").strip())
+        if not _explicit_partial:
+            checklist_auto = _auto_flip_checklist(
+                conn, scope_id, step_pkt, step_id, step_role, evidence_proof
+            )
+            if checklist_auto.get("completed") and not (inline_checklist.get("completed") or []):
+                inline_checklist = checklist_auto
+    if (
+        status_norm == "done"
+        and not step_is_coord
+        and not is_judge_role
+        and not caller_is_coord
+        and not judge_without_own_step
+        and not raw_verdict
+    ):
+        checklist_block = _checklist_early_victory_gate(
+            conn, scope_id, step, step_pkt, step_id, step_role, summary, args
+        )
+        if checklist_block:
+            return checklist_block
 
     submit_kwargs: dict[str, Any] = {}
     if _t._BUS_CAPS.has(_t._bus.step_submit, "attempt_override"):
