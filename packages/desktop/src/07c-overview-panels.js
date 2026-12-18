@@ -1376,7 +1376,9 @@ const Overview = memo(function Overview({
             },
             'team'
           )
-        : null
+        : null,
+
+      jsx(SeatOverheadHud, { t, telemetry }, 'finops')
     ]
   })
 })

@@ -820,7 +820,7 @@ def price_usage_via_host(
         cr_tok = _coerce_nonneg_int(usage_dict.get("cache_read_tokens"), 0)
         cw_tok = _coerce_nonneg_int(usage_dict.get("cache_write_tokens"), 0)
         rs_tok = _coerce_nonneg_int(usage_dict.get("reasoning_tokens"), 0)
-        if in_tok or out_tok or cr_tok or cw_tok:
+        if in_tok or out_tok or cr_tok or cw_tok or rs_tok:
             cu = canonical_cls(
                 input_tokens=in_tok,
                 output_tokens=out_tok,
@@ -853,9 +853,86 @@ def price_usage_via_host(
             "source": str(getattr(result, "source", "") or ""),
             "label": str(getattr(result, "label", "") or ""),
             "pricing_key": bool(api_key),
+            "usage_priced": {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cache_read_tokens": cr_tok,
+                "cache_write_tokens": cw_tok,
+                "reasoning_tokens": rs_tok,
+            },
         }
     except Exception as exc:
         return {"ok": False, "cost_usd": None, "reason": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+def compute_cost_breakdown(
+    usage_dict: Mapping[str, Any],
+    *,
+    model: str = "",
+    response_model: str = "",
+    provider: str = "",
+    base_url: str = "",
+    api_mode: str = "",
+) -> dict[str, Any]:
+    """Wave 29.0: split provider-*reported* USD from deterministic API-equivalent USD.
+
+    ``reported_cost_usd`` is only what the provider/usage payload itself carried; when a custom or
+    subscription route omits it, ``estimated_api_equiv_usd`` is priced deterministically through
+    Hermes's public ``agent.usage_pricing`` (input, cache write, cache read, output and reasoning
+    tokens passed distinctly).  The two fields are never conflated; when pricing is unavailable
+    both stay ``None`` and ``cost_basis`` says ``unavailable`` (safe fallback, never raises).
+    """
+    u = usage_dict if isinstance(usage_dict, Mapping) else {}
+    reported: float | None = None
+    reported_key = ""
+    for key in ("reported_cost_usd", "estimated_cost_usd", "cost_usd", "cost"):
+        raw = u.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            reported = max(0.0, float(raw))
+            reported_key = key
+            break
+        except (TypeError, ValueError):
+            continue
+    priced = price_usage_via_host(
+        u, model=model, response_model=response_model, provider=provider,
+        base_url=base_url, api_mode=api_mode,
+    )
+    estimated: float | None = None
+    est_raw = priced.get("cost_usd") if isinstance(priced, Mapping) and priced.get("ok") else None
+    if est_raw is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            estimated = max(0.0, float(est_raw))
+    if reported is not None:
+        basis = "reported"
+    elif estimated is not None:
+        basis = "api_equiv_estimated"
+    else:
+        basis = "unavailable"
+    usage_priced = priced.get("usage_priced") if isinstance(priced, Mapping) else None
+    if not isinstance(usage_priced, Mapping):
+        usage_priced = {
+            "input_tokens": _coerce_nonneg_int(u.get("input_tokens"), 0),
+            "output_tokens": _coerce_nonneg_int(u.get("output_tokens"), 0),
+            "cache_read_tokens": _coerce_nonneg_int(u.get("cache_read_tokens"), 0),
+            "cache_write_tokens": _coerce_nonneg_int(u.get("cache_write_tokens"), 0),
+            "reasoning_tokens": _coerce_nonneg_int(u.get("reasoning_tokens"), 0),
+        }
+    return {
+        "ok": bool(reported is not None or estimated is not None),
+        "reported_cost_usd": round(reported, 6) if reported is not None else None,
+        "reported_cost_key": reported_key,
+        "estimated_api_equiv_usd": round(estimated, 6) if estimated is not None else None,
+        "cost_basis": basis,
+        "cost_source": str(priced.get("source") or "") if isinstance(priced, Mapping) else "",
+        "cost_status": str(priced.get("status") or "") if isinstance(priced, Mapping) else "",
+        "cost_label": str(priced.get("label") or "") if isinstance(priced, Mapping) else "",
+        "pricing_reason": (
+            str(priced.get("reason") or "") if isinstance(priced, Mapping) and priced.get("reason") else ""
+        ),
+        "usage_priced": dict(usage_priced),
+    }
 
 
 # ── Wave 28.14: pre-flight cost projection & confirm_above_usd spend shield ───
@@ -1715,6 +1792,14 @@ def _on_post_api_request(
         if not scope_id and not root_id:
             return
         u = usage if isinstance(usage, Mapping) else {}
+        cost_breakdown = compute_cost_breakdown(
+            u,
+            model=str(model or ""),
+            response_model=str(kwargs.get("response_model") or ""),
+            provider=str(provider or ""),
+            base_url=str(kwargs.get("base_url") or ""),
+            api_mode=str(kwargs.get("api_mode") or ""),
+        )
         cost_info = _rs._compute_api_request_cost_usd(
             u, model=str(model or ""), response_model=str(kwargs.get("response_model") or ""),
             provider=str(provider or ""), base_url=str(kwargs.get("base_url") or ""),
@@ -1749,6 +1834,8 @@ def _on_post_api_request(
             uncached_tok = max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok) + out_tok + cw_tok
 
         cost_delta = 0.0
+        rep_delta = cost_breakdown.get("reported_cost_usd")
+        est_delta = cost_breakdown.get("estimated_api_equiv_usd")
         with _rs.LIVE_TELEMETRY_LOCK:
             entry = _rs._telemetry_entry(root_id, scope_id, step_id, eff_sid, str(model or ""), str(provider or ""))
             prev_cost = float(entry.get("cost_usd") or 0.0)
@@ -1759,6 +1846,14 @@ def _on_post_api_request(
             entry["reasoning_tokens"] += rs_tok
             entry["api_calls"] += 1
             entry["calls"] = entry["api_calls"]
+            entry["reported_cost_usd"] = round(float(entry.get("reported_cost_usd") or 0.0) + float(rep_delta or 0.0), 6)
+            entry["estimated_api_equiv_usd"] = round(
+                float(entry.get("estimated_api_equiv_usd") or 0.0) + float(est_delta or 0.0), 6
+            )
+            if rep_delta is not None:
+                entry["cost_basis"] = "reported"
+            elif est_delta is not None:
+                entry["cost_basis"] = "api_equiv_estimated"
             if cost_info is not None:
                 c_kind, c_val = cost_info
                 if c_kind == "delta":
@@ -1783,12 +1878,17 @@ def _on_post_api_request(
             t0 = _rs._API_START_TS.pop(eff_sid, None)
             if t0 is None and sid_str != eff_sid:
                 t0 = _rs._API_START_TS.pop(sid_str, None)
+        wall_s = (time.monotonic() - t0) if t0 is not None else 0.0
+        if scope_id:
+            _record_finops_request_usage(
+                sid_str, eff_sid, scope_id, in_tok, out_tok, cr_tok, cw_tok, rs_tok, wall_s, cost_breakdown
+            )
         if t0 is not None or cost_delta > 0.0 or uncached_tok > 0:
             _check_budget_and_record_span(
                 eff_sid,
                 (root_id, scope_id),
                 hook_point="llm_execution",
-                elapsed_s=(time.monotonic() - t0) if t0 is not None else 0.0,
+                elapsed_s=wall_s,
                 had_err=False,
                 cost_usd=cost_delta,
                 uncached_tokens=uncached_tok,
@@ -1797,6 +1897,78 @@ def _on_post_api_request(
             _note_post_api_budget(eff_sid, canon_sid, root_id, scope_id, cost_delta, uncached_tok)
     except Exception as exc:
         _rs._log_hook_warning("hermes-swarm post_api_request telemetry failed: %s", exc)
+
+
+def _record_finops_request_usage(
+    sid_str: str,
+    eff_sid: str,
+    scope_id: str,
+    in_tok: int,
+    out_tok: int,
+    cr_tok: int,
+    cw_tok: int,
+    rs_tok: int,
+    wall_s: float,
+    breakdown: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Wave 29.0: attribute one API response's tokens/time/cost to the scope's FinOps profiler."""
+    finops = _plugin_module("_bus.finops_forensics")
+    if finops is None or not scope_id:
+        return {}
+    conn = None
+    must_close = False
+    try:
+        conn, must_close = _rs._open_hook_conn(sid_str)
+    except Exception:
+        conn = None
+    if conn is None:
+        return {}
+    try:
+        member = None
+        with contextlib.suppress(Exception):
+            member = _rs._roster_row(conn, scope_id, eff_sid)
+        if member is None and eff_sid != sid_str:
+            with contextlib.suppress(Exception):
+                member = _rs._roster_row(conn, scope_id, sid_str)
+        role = str((member or {}).get("role_name") or "")
+        profile = str((member or {}).get("role_profile") or "")
+        if not profile:
+            with contextlib.suppress(Exception):
+                profile = str(_rs._get_session_role_profile(eff_sid) or "")
+        scope: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            scope = dict(_rs._scope_get(conn, scope_id) or {})
+        owner = str(scope.get("owner_session") or "")
+        is_orch = bool(
+            finops.finops_is_orchestrator(role, profile)
+            or (owner and owner in (sid_str, eff_sid))
+        )
+        bd = breakdown if isinstance(breakdown, Mapping) else {}
+        return dict(
+            finops.finops_record_usage(
+                conn,
+                scope_id,
+                eff_sid,
+                tokens_in=in_tok,
+                tokens_out=out_tok,
+                cache_read=cr_tok,
+                cache_write=cw_tok,
+                reasoning_tokens=rs_tok,
+                wall_active_s=max(0.0, float(wall_s or 0.0)),
+                reported_cost_usd=bd.get("reported_cost_usd"),
+                estimated_api_equiv_usd=bd.get("estimated_api_equiv_usd"),
+                role=role,
+                role_profile=profile,
+                is_orchestrator=is_orch,
+            )
+            or {}
+        )
+    except Exception as exc:
+        logger.debug("hermes-swarm finops request attribution skipped: %s", exc)
+        return {}
+    finally:
+        with contextlib.suppress(Exception):
+            _rs._close_conn(conn, force_close=must_close)
 
 
 def _on_api_request_error(

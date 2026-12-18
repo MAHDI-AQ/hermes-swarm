@@ -1311,6 +1311,7 @@ def scope_metrics(conn: sqlite3.Connection, scope_id: str, *, derive: bool = Tru
     sid = str(scope_id or "").strip()
     out: dict[str, Any] = {k: 0 for k in SCOPE_METRIC_KEYS}
     out["source"] = "derived"
+    out["forensics"] = {}
     if not sid:
         return out
     try:
@@ -1326,6 +1327,9 @@ def scope_metrics(conn: sqlite3.Connection, scope_id: str, *, derive: bool = Tru
                     recorded = True
                 except (TypeError, ValueError):
                     pass
+        # Wave 29.0: per-seat FinOps forensics ride inside the same scope_metrics KV blob.
+        if isinstance(stored.get("forensics"), dict):
+            out["forensics"] = dict(stored["forensics"])
 
     def _count(sql: str, params: tuple[Any, ...]) -> int:
         try:

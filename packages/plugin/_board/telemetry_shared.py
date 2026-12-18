@@ -16,6 +16,7 @@ import importlib.util
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from .room_auth import (
     _plugin_modules,
     _state_db_path,
     _table_columns,
+    load_bus,
 )
 
 #: One stable ``sys.modules`` key for the SDK glue, shared with ``_runner.host_adapter``.
@@ -622,6 +624,53 @@ def collect_room_telemetry(
         "live_sessions": live_sessions,
         "tip_to_canonical": tip_map,
     }
+
+
+def collect_room_forensics(
+    bus_conn: Any,
+    scope_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+    root_id: str = "",
+) -> dict[str, Any]:
+    """Wave 29.0: aggregate per-scope FinOps forensics reports into one room payload.
+
+    Reads only the additive ``runtime_kv`` ``scope_metrics.forensics`` blob via the bus owner;
+    a missing/older store yields an empty-but-valid report and never raises.
+    """
+    bus_mod = load_bus()
+    report_fn = getattr(bus_mod, "finops_scope_report", None) if bus_mod is not None else None
+    merge_fn = getattr(bus_mod, "finops_merge_reports", None) if bus_mod is not None else None
+    ids = [str(s) for s in (scope_ids or ()) if s]
+    if not ids and bus_conn is not None and str(root_id or "").strip():
+        try:
+            ids = [
+                str(r[0])
+                for r in bus_conn.execute(
+                    "SELECT scope_id FROM scopes WHERE root_swarm_id=?", (str(root_id),)
+                ).fetchall()
+            ]
+        except Exception:
+            ids = []
+    reports: list[dict[str, Any]] = []
+    if callable(report_fn) and bus_conn is not None:
+        for sid in ids:
+            try:
+                rep = report_fn(bus_conn, sid)
+                if isinstance(rep, Mapping):
+                    reports.append(dict(rep))
+            except Exception:
+                continue
+    if callable(merge_fn):
+        try:
+            merged = dict(merge_fn(reports) or {})
+        except Exception:
+            merged = {}
+    else:
+        merged = {}
+    if not merged:
+        merged = {"totals": {}, "seats": [], "by_scope": {}, "by_role": {}, "protocol_tools": {}, "domain_tools": {}}
+    merged["ok"] = True
+    merged["by_scope_reports"] = {str(r.get("scope_id") or ""): r for r in reports}
+    return merged
 
 
 def _collect_session_telemetry(

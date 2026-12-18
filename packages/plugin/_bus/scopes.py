@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib, json, os, sqlite3, threading, time, uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -984,6 +985,15 @@ def _build_one_capsule(
     }
     members: list[dict[str, Any]] = []
     member_digest: dict[str, dict[str, Any]] = {}
+    # Wave 29.0: per-seat FinOps forensics already persisted in runtime_kv scope_metrics.
+    forensics: dict[str, Any] = {}
+    try:
+        fx_fn = getattr(_b, "finops_scope_report", None)
+        if callable(fx_fn):
+            forensics = dict(fx_fn(conn, sid) or {})
+    except Exception:
+        forensics = {}
+    fx_seats = forensics.get("by_session") if isinstance(forensics.get("by_session"), Mapping) else {}
     for r in roster_rows:
         cs = str(r["child_session"] or "").strip()
         tip = str(r["tip_session_id"] or "").strip()
@@ -1032,6 +1042,7 @@ def _build_one_capsule(
             "tool_calls": tool_calls,
             "turns": turns_total,
             "cost_usd": cost_usd,
+            "forensics": dict(fx_seats.get(cs) or {}) if isinstance(fx_seats, Mapping) else {},
             "source": "state_db" if u else "roster",
             "deliverables": [
                 {"name": d["name"], "type": d["type"], "step_id": d["step_id"], "sha256": d["sha256"]}
@@ -1050,6 +1061,15 @@ def _build_one_capsule(
         totals["turns"] += turns_total
         totals["cost_usd"] = round(float(totals["cost_usd"]) + cost_usd, 6)
     totals["members"] = len(members)
+    fx_tot: Mapping[str, Any] = forensics.get("totals") if isinstance(forensics.get("totals"), Mapping) else {}
+    totals["reported_cost_usd"] = round(float(fx_tot.get("reported_cost_usd") or 0.0), 6)
+    totals["estimated_api_equiv_usd"] = round(float(fx_tot.get("estimated_api_equiv_usd") or 0.0), 6)
+    totals["domain_tool_calls"] = int(fx_tot.get("domain_tool_calls") or 0)
+    totals["protocol_tool_calls"] = int(fx_tot.get("protocol_tool_calls") or 0)
+    totals["protocol_rejections_count"] = int(fx_tot.get("protocol_rejections_count") or 0)
+    totals["wall_active_s"] = round(float(fx_tot.get("wall_active_s") or 0.0), 3)
+    totals["resumption_idle_gap_s"] = round(float(fx_tot.get("resumption_idle_gap_s") or 0.0), 3)
+    totals["orchestration_overhead_ratio"] = round(float(fx_tot.get("orchestration_overhead_ratio") or 0.0), 6)
 
     step_counts: dict[str, int] = {}
     try:
@@ -1104,6 +1124,7 @@ def _build_one_capsule(
         "steps": step_counts,
         "verdicts": verdicts,
         "artifacts": artifact_count,
+        "forensics": forensics,
         "git": {
             "base_sha": git_base,
             "integrate_branch": f"swarm/{sid}/integrate",

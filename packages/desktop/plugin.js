@@ -7723,9 +7723,86 @@ const LiveActivityPill = memo(function LiveActivityPill({ activity, working }) {
   })
 })
 
-return { ActivityIcon, LiveElapsedTimer, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill }
+
+// ── Wave 29.0: Seat & Protocol-Overhead HUD (per-seat FinOps forensics) ────
+
+const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
+  const fx = telemetry && typeof telemetry === 'object' ? telemetry.forensics : null
+  if (!fx || typeof fx !== 'object' || Array.isArray(fx)) return null
+  const totals = fx.totals && typeof fx.totals === 'object' ? fx.totals : {}
+  const seats = Array.isArray(fx.seats) ? fx.seats.filter(s => s && typeof s === 'object') : []
+  const hasAny =
+    seats.length > 0 ||
+    ['total_tokens', 'domain_tool_calls', 'protocol_tool_calls', 'resumption_idle_gap_s', 'reported_cost_usd', 'estimated_api_equiv_usd'].some(
+      k => Number(totals[k]) > 0
+    )
+  if (!hasAny) return null
+  const ratioPct = Math.round(Math.max(0, Number(totals.orchestration_overhead_ratio) || 0) * 1000) / 10
+  const reported = Number(totals.reported_cost_usd) || 0
+  const estimated = Number(totals.estimated_api_equiv_usd) || 0
+  const active = Number(totals.wall_active_s) || 0
+  const idle = Number(totals.resumption_idle_gap_s) || 0
+  const meta = []
+  if (Number(totals.domain_tool_calls) > 0 || Number(totals.protocol_tool_calls) > 0) {
+    meta.push(`domain ${num(totals.domain_tool_calls)} · protocol ${num(totals.protocol_tool_calls)}`)
+  }
+  if (Number(totals.protocol_rejections_count) > 0) meta.push(`rejected ${num(totals.protocol_rejections_count)}`)
+  if (active > 0 || idle > 0) meta.push(`active ${formatElapsed(active)} · idle ${formatElapsed(idle)}`)
+  if (reported > 0) meta.push(`reported ${reported.toFixed(4)} USD`)
+  if (estimated > 0) meta.push(`api-equiv est ${estimated.toFixed(4)} USD`)
+  const title = 'Seat & Protocol-Overhead'
+  return jsxs('section', {
+    className: 'hsw-finops-hud',
+    'data-finops-hud': '1',
+    'data-overhead-pct': String(ratioPct),
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-finops-head',
+          children: [
+            jsx('span', { className: 'hsw-section-label-inline', children: title }, 'lbl'),
+            jsx('span', { className: 'hsw-chip hsw-mono', title: 'orchestration overhead ratio', children: `${ratioPct}% overhead` }, 'ratio'),
+            jsx('span', { className: 'hsw-mono hsw-dim', children: `${num(totals.total_tokens)} tok` }, 'toks')
+          ]
+        },
+        'head'
+      ),
+      meta.length ? jsx('div', { className: 'hsw-finops-meta hsw-mono', children: meta.join(' · ') }, 'meta') : null,
+      seats.length
+        ? jsx(
+            'div',
+            {
+              className: 'hsw-finops-seats',
+              children: seats.slice(0, 8).map((seat, idx) => {
+                const sid = String(seat.session_id || seat.role || idx)
+                const roleRaw = String(seat.role_profile || seat.role || 'seat')
+                const role = cleanUiText(String(seat.role || seat.role_profile || 'seat'))
+                return jsxs(
+                  'div',
+                  {
+                    className: 'hsw-finops-seat',
+                    'data-seat-role': roleRaw,
+                    children: [
+                      jsx('span', { className: 'hsw-finops-seat-role', children: `${seat.is_orchestrator ? '★ ' : ''}@${role}` }, 'role'),
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: `${num(seat.total_tokens)} tok` }, 'tok'),
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: `D ${num(seat.domain_tool_calls)} · P ${num(seat.protocol_tool_calls)}` }, 'tools'),
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: `idle ${formatElapsed(Number(seat.resumption_idle_gap_s) || 0)}` }, 'idle')
+                    ]
+                  },
+                  sid
+                )
+              })
+            },
+            'seats'
+          )
+        : null
+    ]
+  })
+})
+return { ActivityIcon, LiveElapsedTimer, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill, SeatOverheadHud }
 })()
-const { ActivityIcon, LiveElapsedTimer, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill } = __HSW_MODULE_09
+const { ActivityIcon, LiveElapsedTimer, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill, SeatOverheadHud } = __HSW_MODULE_09
 
 // ── module 05b-telemetry-absorb.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_10 = (() => {
@@ -13842,7 +13919,9 @@ const Overview = memo(function Overview({
             },
             'team'
           )
-        : null
+        : null,
+
+      jsx(SeatOverheadHud, { t, telemetry }, 'finops')
     ]
   })
 })
@@ -27522,6 +27601,13 @@ const CSS = `
   .hsw-rename-card,.hsw-binary-card{gap:6px}
   .hsw-drawer,.hsw-palette-dialog,.hsw-past-drawer{max-width:100vw;border-radius:0}
 }
+
+.hsw-finops-hud{display:flex;flex-direction:column;gap:4px;padding:8px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);min-width:0}
+.hsw-finops-head{display:flex;align-items:center;gap:8px;min-width:0}
+.hsw-finops-meta{font-size:.64rem;color:var(--ui-text-tertiary);overflow-wrap:anywhere}
+.hsw-finops-seats{display:flex;flex-direction:column;gap:2px;min-width:0}
+.hsw-finops-seat{display:flex;align-items:center;gap:8px;font-size:.66rem;min-width:0;overflow-wrap:anywhere}
+.hsw-finops-seat-role{font-weight:600;color:var(--ui-text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 `
 
