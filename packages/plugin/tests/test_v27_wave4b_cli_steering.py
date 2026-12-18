@@ -240,9 +240,13 @@ def test_no_desktop_dead_ends_remain_in_command_copy(env):
 
 
 class _LaunchCtx:
-    def __init__(self, payload: dict[str, Any]) -> None:
+    def __init__(self, payload: dict[str, Any], cwd: str = "") -> None:
         self.payload = payload
+        self.cwd = cwd
         self.injected: list[str] = []
+
+    def session_cwd(self) -> str:
+        return self.cwd
 
     def dispatch_tool(self, name: str, args: dict[str, Any], session_id: str = "", **_: Any) -> str:
         return json.dumps(self.payload)
@@ -252,7 +256,7 @@ class _LaunchCtx:
         return True
 
 
-def test_launch_prints_progressive_phase_lines():
+def test_launch_prints_progressive_phase_lines(tmp_path):
     payload = {
         "ok": True,
         "scope_id": "sw-live",
@@ -262,27 +266,25 @@ def test_launch_prints_progressive_phase_lines():
         "plan": {"planned": True, "created_step_ids": [1, 2, 3]},
         "dispatch": {"ok": True},
     }
-    ctx = _LaunchCtx(payload)
+    ctx = _LaunchCtx(payload, cwd=str(tmp_path))
     out = commands._launch_swarm(ctx, "add a settings page with tests", inject_key="k1", owner_id="s1")
     assert "launch queued" in out.lower(), out
     lines = out.splitlines()
-    assert lines[0] == "hermes-swarm: swarm launch queued", out
+    assert lines[0].startswith("hermes-swarm: swarm launch queued — Primary is deciding topology"), out
     joined = "\n".join(lines)
     for expected in (
         "✓ Goal understood",
-        "✓ Preflight",
-        "git repo",
-        "tests detected",
-        "✓ Team sized — P5 (5 seats)",
-        "lane(s)",
-        "✓ Plan — 3 task(s) queued",
-        "● First turn dispatched",
-        "@coder-1",
+        "✓ Workspace facts",
+        "files",
+        "● Delivered to Primary",
+        "hive_scope(action='launch'",
         "/swarm status",
     ):
         assert expected in joined, f"missing {expected!r}:\n{out}"
-    # The injected turn still steers the live team instead of re-opening it.
-    assert ctx.injected and "already launched" in ctx.injected[-1]
+    # Primary receives the goal + factual workspace snapshot and initiates the structured launch.
+    assert ctx.injected and "add a settings page with tests" in ctx.injected[-1]
+    assert "<workspace_facts>" in ctx.injected[-1] and "needs_coordinator" in ctx.injected[-1]
+    assert "already launched" not in ctx.injected[-1]
 
 
 # ── UX-06 / UX-05: reply resolves needs_you ─────────────────────────────────

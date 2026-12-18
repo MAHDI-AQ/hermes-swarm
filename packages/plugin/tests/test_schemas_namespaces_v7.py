@@ -69,8 +69,10 @@ def test_every_schema_has_matching_handler_and_valid_parameters():
 def test_public_schemas_hide_internal_db_plumbing():
     scope_props = schemas.HIVE_SCOPE["parameters"]["properties"]
     assert "force" in scope_props
-    for hidden in ("owner", "tier", "max_members", "steps"):
+    # Wave 29.3 intentionally adds the Primary structured launch contract `steps` to launch.
+    for hidden in ("owner", "tier", "max_members"):
         assert hidden not in scope_props, f"HIVE_SCOPE must not expose {hidden}"
+    assert "steps" in scope_props, "HIVE_SCOPE.launch requires the structured steps contract"
     spawn_props = schemas.HIVE_SPAWN["parameters"]["properties"]
     assert "step_id" in spawn_props
     for hidden in ("requires_verdict", "ephemeral", "durable"):
