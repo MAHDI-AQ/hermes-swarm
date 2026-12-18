@@ -473,8 +473,19 @@ def test_no_popen_monkeypatch_and_marker_attribution_survive_a_sibling_copy(w33_
 def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypatch):
     scope_id, coder = w33_env.scope_id, w33_env.coder
     conn = w33_env.conn
-    monkeypatch.setattr(cancel_steer, "_connect_for_scope", lambda _db: (conn, False))
     monkeypatch.setattr(cancel_steer, "_db_for_scope_or_conn", lambda **_kw: "fake-db")
+    # The detach timer runs on its own thread and, like production, opens its own connection.
+    # Sharing the test fixture's connection across the two threads made the test's reads and
+    # rollbacks race the detach path's write transaction (it could undo the park or raise
+    # sqlite3.InterfaceError), which is what made this case flaky on loaded runners.
+    detach_conns: list = []
+
+    def _detach_connect(_db: str):
+        fresh = bus.connect(w33_env.db_file, pooled=False)
+        detach_conns.append(fresh)
+        return fresh, True
+
+    monkeypatch.setattr(cancel_steer, "_connect_for_scope", _detach_connect)
 
     registered = threading.Event()
     release = threading.Event()
@@ -540,6 +551,9 @@ def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypat
     finally:
         release.set()
         th.join(10)
+        for dc in detach_conns:
+            with contextlib.suppress(Exception):
+                dc.close()
         cancel_steer.clear_abandoned_threads(scope_id)
 
 

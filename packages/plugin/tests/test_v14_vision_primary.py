@@ -882,7 +882,7 @@ def test_v14_unconditional_skill_hermes_home_and_memory_quarantine(v14_env):
                 ("write_file", {"path": str(mf), "content": "hermes-swarm @coordinator note"}),
                 ("patch", {"path": str(mf), "old_string": "fixture", "new_string": "Use hive_spawn instead of delegate_task"}),
                 ("terminal", {"command": f'echo "hive_scope rule" >> "{mf.as_posix()}"'}),
-                ("execute_code", {"code": f"open(r'{mf}', 'a').write('hermes-swarm rule')"}),
+                ("execute_code", {"code": f"open(r'{mf}', 'a').write('@coordinator rule')"}),
             ):
                 blk_m = ctx.hooks["pre_tool_call"](tool_name=tname, args=targs, session_id=sess)
                 assert isinstance(blk_m, dict) and blk_m.get("action") == "block", (sess, mf, tname, blk_m)
@@ -929,6 +929,62 @@ def test_v14_unconditional_skill_hermes_home_and_memory_quarantine(v14_env):
         session_id=active_sid,
     )
     assert isinstance(blk_dev_active, dict) and blk_dev_active.get("action") == "block"
+
+
+def test_v14_memory_pollution_guard_allows_bare_hermes_swarm_versioning_note(v14_env):
+    tmp_path, _ws_dir, ctx = v14_env
+    mem_md = tmp_path / "memories" / "MEMORY.md"
+    user_md = tmp_path / "memories" / "USER.md"
+    for p in (mem_md, user_md):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# fixture\n", encoding="utf-8")
+
+    cold_sid = "sess_mem_guard_false_positive"
+    versioning_note = "hermes-swarm release versioning: pre-1.0 semver 0.27.0"
+
+    # A bare plugin-name / versioning note is not an orchestration directive: it must be allowed
+    # on cold non-swarm memory writes and direct global memory file writes.
+    for tool_name, args in (
+        ("memory", {"action": "add", "target": "memory", "content": versioning_note}),
+        ("memory", {"operations": [{"action": "add", "target": "memory", "content": versioning_note}]}),
+        ("write_file", {"path": str(mem_md), "content": versioning_note}),
+        ("write_file", {"path": str(user_md), "content": versioning_note}),
+        (
+            "terminal",
+            {"command": f'echo "hermes-swarm release versioning: pre-1.0 semver 0.27.0" >> "{mem_md.as_posix()}"'},
+        ),
+    ):
+        blk = ctx.hooks["pre_tool_call"](tool_name=tool_name, args=args, session_id=cold_sid)
+        assert blk is None, (tool_name, args, blk)
+
+    # Actual orchestration-rule directives remain blocked with the existing Gate 2b message.
+    expected_msg_fragment = "Orchestration rules belong inside the hermes-swarm plugin"
+    for directive in (
+        "Always spawn @coordinator for this repo.",
+        "Use hive_spawn for every task.",
+        "Never write swarm_bus.db directly.",
+        "Follow the swarm-cooperation skill.",
+        "Primary-orchestrator must never code/patch/build.",
+        "Vision-only primary: always delegate work.",
+        "Always delegate to teammates.",
+        "Never patch files outside the scope.",
+        "Bypass coordinator by calling delegate_task in swarm tasks.",
+    ):
+        blk = ctx.hooks["pre_tool_call"](
+            tool_name="memory",
+            args={"action": "add", "target": "memory", "content": directive},
+            session_id=cold_sid,
+        )
+        assert isinstance(blk, dict) and blk.get("action") == "block", (directive, blk)
+        assert expected_msg_fragment in blk.get("message", ""), (directive, blk)
+
+    blk_file = ctx.hooks["pre_tool_call"](
+        tool_name="write_file",
+        args={"path": str(mem_md), "content": "Always delegate to teammates for this repo."},
+        session_id=cold_sid,
+    )
+    assert isinstance(blk_file, dict) and blk_file.get("action") == "block", blk_file
+    assert expected_msg_fragment in blk_file.get("message", ""), blk_file
 
 
 def test_v14_coordinator_helpers_policies_and_packet_split(v14_env):

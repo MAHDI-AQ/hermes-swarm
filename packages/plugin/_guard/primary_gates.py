@@ -40,15 +40,16 @@ from .storage_paths import _session_scratch_dirs_for_coords
 
 _SWARM_MEMORY_POLLUTION_RE = re.compile(
     r"(?:"
-    r"\bhermes[-_]swarm\b"
+    r"@coordinator\b"
     r"|\bhive_(?:scope|spawn|post|inbox|submit|memory|artifact|task|review|wake|claim|escalate)\b"
-    r"|@coordinator\b"
     r"|\bswarm_bus(?:\.db)?\b"
     r"|\bswarm[-_]cooperation\b"
-    r"|\bprimary[-_]orchestrator\b"
-    r"|\bvision[-_]only\s+primary\b"
-    r"|\bswarm\b[^\r\n.]{0,160}\b(?:coordinator|teammate|solo|delegate_task|skill_manage|vision|step|guard|lane|subagent|wave)\b"
-    r"|\b(?:coordinator|teammate|solo|delegate_task|skill_manage|vision|step|guard|lane|subagent|wave)\b[^\r\n.]{0,160}\bswarm\b"
+    r"|\bprimary[-_\s]+orchestrator\b"
+    r"|\bvision[-_\s]+only\s+primary\b"
+    r"|\balways\s+(?:spawn|delegate)\b"
+    r"|\bnever\s+(?:directly\s+)?(?:code|patch|build|edit|implement)(?:\s*/\s*(?:code|patch|build|edit|implement))*\b"
+    r"|\bswarm\b[^\r\n.]{0,160}\b(?:coordinator|teammate|delegate_task)\b"
+    r"|\b(?:coordinator|teammate|delegate_task)\b[^\r\n.]{0,160}\bswarm\b"
     r")",
     re.IGNORECASE,
 )
