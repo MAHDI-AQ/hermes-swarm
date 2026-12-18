@@ -216,13 +216,14 @@ def test_swarm_mode_flag_parsing_alias_validation_and_launch_carry(env):
     assert not ctx.calls
 
     out = handler("--mode pyramid build the settings page", session_id="sess-mode-09b")
-    assert "Topology" in out and "hierarchical" in out
-    assert ctx.calls and ctx.calls[0][0] == "hive_scope"
-    args = ctx.calls[0][1]
-    assert args["action"] == "launch"
-    assert args["goal"] == "build the settings page"
-    assert args["topology"] == "hierarchical"
-    assert args["orchestration_mode"] == "hierarchical"
+    assert "Pinned CLI preference" in out and "hierarchical" in out
+    # Wave 29.3: --mode is a pinned CLI preference carried into the Primary dispatch, not a
+    # Python-decided launch/spawn.
+    assert not ctx.calls
+    assert ctx.injected and "hierarchical" in ctx.injected[-1][1]
+    content = ctx.injected[-1][1]
+    assert "<workspace_facts>" in content and "cli:--mode" in content
+    assert "hive_scope(action='launch'" in content
 
 
 def test_swarm_mode_persists_on_scope_and_status_why_show_telemetry(env):

@@ -402,8 +402,10 @@ def test_room_run_flag_sets_interaction_override(env):
     out = handler("--room audit the docs folder", session_key="key-room-6b", session_id="sess-room-6b")
     assert "queued" in out.lower() or "refused" in out.lower(), out
     assert commands._RUN_INTERACTION_OVERRIDE.get("sess-room-6b") == "room"
-    scope_call = [c for c in ctx.calls if c[0] == "hive_scope"][0]
-    assert scope_call[1].get("interaction_mode") == "room"
+    # Wave 29.3: the --room preference is pinned into the Primary dispatch (workspace facts),
+    # not turned into a Python-side hive_scope launch before Primary reasons.
+    assert [c for c in ctx.calls if c[0] == "hive_scope"] == []
+    assert ctx.injected and '"interaction_mode": "room"' in ctx.injected[-1][1]
     # The flag alone explains itself instead of launching.
     bare = handler("--pyramid", session_id="sess-room-6b")
     assert "interaction mode pyramid" in bare

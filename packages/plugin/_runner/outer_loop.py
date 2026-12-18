@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import json
 import os
+import re
 import time
 from typing import Any
 
@@ -797,6 +798,333 @@ def _retry_or_freeze_coder(
     return _escalate_freeze(ctx, conn, scope, target_step_id, att, max_attempts, reason, retry_res)
 
 
+# ---------------------------------------------------------------------------
+# Wave 29.3 — mid-flight promotion safety net for needs_coordinator=False
+# ---------------------------------------------------------------------------
+_BLOCKER_DECOMPOSITION_RE = re.compile(
+    r"decompos|architect|repartition|cross[- ]slice|contract[- ]conflict|merge[- ]conflict|"
+    r"too large|split (?:into|the)|multi[- ]?(?:subsystem|service|workstream)|replan|re-?architecture",
+    re.I,
+)
+
+
+def _scope_loop_spec(scope: dict) -> dict[str, Any]:
+    lp = _json_loads((scope or {}).get("loop_spec_json"), {})
+    return lp if isinstance(lp, dict) else {}
+
+
+def _scope_is_primary_direct(scope: dict) -> bool:
+    """True when Primary launched this scope as a Lean Direct Graph (needs_coordinator=False)."""
+    lp = _scope_loop_spec(scope)
+    if lp.get("needs_coordinator") is False:
+        return True
+    return str(lp.get("launch_mode") or "").strip().lower() == "primary_direct" and lp.get("needs_coordinator") is not False
+
+
+def _promotion_already_done(conn: Any, scope: dict) -> bool:
+    lp = _scope_loop_spec(scope)
+    if isinstance(lp.get("promotion"), dict) and lp["promotion"].get("coordinator_step_id"):
+        return True
+    getter = getattr(_bus, "runtime_kv_get", None)
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            val = getter(conn, str(scope.get("scope_id") or ""), "promotion_to_coordinator", default=None)
+            if isinstance(val, dict) and val.get("coordinator_step_id"):
+                return True
+    return False
+
+
+def _write_promotion_notes(
+    scope: dict,
+    scope_id: str,
+    *,
+    trigger: str,
+    reason: str,
+    blocker_text: str = "",
+    step_id: int = 0,
+) -> str:
+    """Backward-compatible wrapper: writes NOTES.md without a bus connection (best effort)."""
+    project_root = str(_baton_project_root(scope) or "").strip()
+    if not project_root or not os.path.isdir(project_root):
+        return ""
+    path = os.path.join(project_root, ".swarm", "brain", "missions", scope_id, "coordinator", "NOTES.md")
+    with contextlib.suppress(Exception):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"# Promotion NOTES\n\nscope_id: {scope_id}\ntrigger: {trigger}\n"
+                f"step_id: {int(step_id or 0)}\n\n## Blocker state\n{blocker_text or reason}\n"
+            )
+        return path
+    return ""
+
+
+def _promotion_notes(
+    conn: Any,
+    scope: dict,
+    scope_id: str,
+    steps: list[dict[str, Any]],
+    *,
+    trigger: str,
+    reason: str,
+    blocker_text: str,
+    step_id: int,
+) -> str:
+    project_root = str(_baton_project_root(scope, steps) or "").strip()
+    goal = _scope_goal_text(scope)
+    step_lines: list[str] = []
+    for st in steps:
+        sid = int(st.get("step_id") or 0)
+        label = st.get("lane_key") or st.get("name") or f"step-{sid}"
+        step_lines.append(
+            f"- #{sid} {label} [{st.get('role_profile') or 'coder'}] status={st.get('status')} attempt={st.get('attempt')}"
+        )
+    notes = "\n".join(
+        [
+            "# Promotion NOTES — Primary direct graph escalated to @coordinator",
+            "",
+            f"scope_id: {scope_id}",
+            f"trigger: {trigger}",
+            f"step_id: {int(step_id or 0)}",
+            f"goal: {goal}",
+            "",
+            "## Blocker state",
+            (blocker_text or reason or "(blocker reason unavailable)").strip()[:4000],
+            "",
+            "## Reason",
+            str(reason or "").strip()[:2000],
+            "",
+            "## Current DAG",
+            *(step_lines or ["- (no steps)"]),
+            "",
+            "## Coordinator instructions",
+            "- Re-plan the remaining work, divide coupled slices into clear owned steps, and resolve the blocker.",
+            "- Preserve any already-verified builder work; spawn or reassign specialists as needed.",
+            "- The Python baton continues driving routine step handoffs once the DAG is stable.",
+            "",
+        ]
+    )
+    if not project_root or not os.path.isdir(project_root):
+        return ""
+    mission_path = os.path.join(
+        project_root, ".swarm", "brain", "missions", scope_id, "coordinator", "NOTES.md"
+    )
+    try:
+        os.makedirs(os.path.dirname(mission_path), exist_ok=True)
+        with open(mission_path, "w", encoding="utf-8") as fh:
+            fh.write(notes)
+    except Exception as exc:
+        logger.debug("promotion NOTES.md write failed (%s): %s", scope_id, exc)
+        return ""
+    with contextlib.suppress(Exception):
+        root_notes = os.path.join(project_root, ".swarm", "brain", "NOTES.md")
+        os.makedirs(os.path.dirname(root_notes), exist_ok=True)
+        with open(root_notes, "w", encoding="utf-8") as fh:
+            fh.write(notes)
+    with contextlib.suppress(Exception):
+        art_fn = getattr(_bus, "artifact_add", None)
+        if callable(art_fn):
+            art_fn(
+                conn,
+                scope_id,
+                "primary",
+                "promotion-notes.md",
+                "report",
+                notes[:20000],
+                meta={"kind": "promotion_notes", "trigger": trigger, "step_id": int(step_id or 0)},
+            )
+    return mission_path
+
+
+def promote_primary_led_scope(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    *,
+    trigger: str,
+    reason: str,
+    blocker_text: str = "",
+    step_id: int = 0,
+) -> dict[str, Any] | None:
+    """Promote a needs_coordinator=False scope mid-flight: spawn @coordinator with NOTES.md/state."""
+    scope_id = str((scope or {}).get("scope_id") or (scope or {}).get("root_swarm_id") or "").strip()
+    if not scope_id:
+        return None
+    scope = _bus.scope_get(conn, scope_id) or scope
+    if not _scope_is_primary_direct(scope):
+        return None
+    if _promotion_already_done(conn, scope):
+        return None
+    if _baton_has_live_coordinator(conn, scope_id):
+        return None
+    steps = _steps_in_scope(conn, scope_id)
+    notes_path = _promotion_notes(
+        conn,
+        scope,
+        scope_id,
+        steps,
+        trigger=trigger,
+        reason=reason,
+        blocker_text=blocker_text,
+        step_id=step_id,
+    )
+    coord_step_id = _create_step(
+        conn,
+        scope_id,
+        name="coordinator",
+        role_profile="coordinator",
+        objective=(
+            "Take over coordination after a structural blocker in the Primary direct graph. "
+            f"Trigger: {trigger}. Read NOTES.md at {notes_path or '.swarm/brain/NOTES.md'}, "
+            f"resolve the blocker ({_clip(reason, 600)}), re-plan remaining steps, and preserve verified work."
+        ),
+        lane_key="coordinator",
+        extra_packet={
+            "promotion": True,
+            "promotion_trigger": trigger,
+            "promotion_reason": _clip(reason, 1000),
+            "notes_path": notes_path,
+            "blocker_state": _clip(blocker_text or reason, 4000),
+            "from_step_id": int(step_id or 0),
+        },
+    )
+    lp = _scope_loop_spec(scope)
+    lp["needs_coordinator"] = True
+    lp["launch_mode"] = "promoted"
+    lp["promotion"] = {
+        "trigger": trigger,
+        "reason": _clip(reason, 1000),
+        "from_step_id": int(step_id or 0),
+        "coordinator_step_id": int(coord_step_id or 0),
+        "notes_path": notes_path,
+        "ts": time.time(),
+    }
+    with contextlib.suppress(Exception):
+        _db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                (json.dumps(lp, ensure_ascii=False), scope_id),
+            ),
+        )
+    setter = getattr(_bus, "runtime_kv_set", None)
+    if callable(setter):
+        with contextlib.suppress(Exception):
+            setter(conn, scope_id, "promotion_to_coordinator", dict(lp["promotion"]))
+    spawn_res: Any = None
+    try:
+        spawn_res = spawn_step(ctx, conn, scope_id, int(coord_step_id or 0))
+    except Exception as exc:
+        spawn_res = {"ok": False, "error": str(exc)}
+    spawned_ok = isinstance(spawn_res, dict) and spawn_res.get("ok") is not False
+    if not spawned_ok:
+        owner_sid = str(scope.get("owner_session") or "")
+        if owner_sid:
+            with contextlib.suppress(Exception):
+                notify_owner_or_wake(
+                    conn,
+                    str(scope.get("root_swarm_id") or scope_id),
+                    scope_id,
+                    owner_sid,
+                    f"[System note: swarm scope={scope_id} kind=replan]\n"
+                    f"Primary-direct graph hit a structural blocker ({trigger}): {_clip(reason, 800)}. "
+                    f"Promotion attempted; notes: {notes_path or '.swarm/brain/NOTES.md'}. "
+                    "Re-plan the DAG with hive_scope(action='launch', steps=[...]) or spawn @coordinator.",
+                    ctx=ctx,
+                    audience="primary",
+                    by_session="promotion",
+                    bypass_dedup=True,
+                )
+    signal_board_event()
+    return {
+        "ok": True,
+        "action": "promoted_to_coordinator" if spawned_ok else "promotion_replan_wake",
+        "scope_id": scope_id,
+        "trigger": trigger,
+        "reason": _clip(reason, 600),
+        "coordinator_step_id": int(coord_step_id or 0),
+        "notes_path": notes_path,
+        "spawn": spawn_res,
+        "promoted_from": "primary_direct",
+        "baton_engine": True,
+    }
+
+
+def _latest_blocker_text(conn: Any, scope_id: str) -> str:
+    try:
+        rows = conn.execute(
+            "SELECT body FROM messages WHERE scope_id=? AND kind='blocker' ORDER BY id DESC LIMIT 5",
+            (scope_id,),
+        ).fetchall()
+    except Exception:
+        return ""
+    texts = [str(r["body"] or "") for r in rows if (r["body"] or "").strip()]
+    return "\n".join(texts[:3])
+
+
+def _verifier_fail_count(conn: Any, scope_id: str, target_step_id: int) -> int:
+    try:
+        rows = conn.execute(
+            "SELECT meta_json, body FROM artifacts WHERE scope_id=? AND step_id=? AND type='verdict' ORDER BY id ASC",
+            (scope_id, int(target_step_id)),
+        ).fetchall()
+    except Exception:
+        return 0
+    count = 0
+    for r in rows:
+        meta = _json_loads(r["meta_json"], {})
+        verdict = str((meta or {}).get("verdict") or "")
+        body = str(r["body"] or "")
+        if "FAIL" in verdict.upper() or "FAIL" in body.upper()[:200]:
+            count += 1
+    return count
+
+
+def _maybe_promote_on_step_friction(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    step: dict,
+    *,
+    status: str,
+    packet: dict,
+) -> dict[str, Any] | None:
+    """Promote a Primary-direct scope when a structural blocker lands mid-flight."""
+    if not _scope_is_primary_direct(scope):
+        return None
+    scope_id = str(scope.get("scope_id") or scope.get("root_swarm_id") or "")
+    step_id = int(step.get("step_id") or 0)
+    blocker_txt = _latest_blocker_text(conn, scope_id)
+    if blocker_txt and _BLOCKER_DECOMPOSITION_RE.search(blocker_txt):
+        return promote_primary_led_scope(
+            ctx,
+            conn,
+            scope,
+            trigger="blocker_message",
+            reason=blocker_txt,
+            blocker_text=blocker_txt,
+            step_id=step_id,
+        )
+    if str(status or "").lower() == "blocked":
+        reason = str(
+            packet.get("blocker")
+            or packet.get("blocked_reason")
+            or packet.get("summary")
+            or blocker_txt
+            or "builder submitted outcome='blocked'"
+        ).strip()
+        return promote_primary_led_scope(
+            ctx,
+            conn,
+            scope,
+            trigger="blocked_step",
+            reason=reason,
+            blocker_text=blocker_txt or reason,
+            step_id=step_id,
+        )
+    return None
+
+
 def wake_fact_subscribers(
     ctx: Any,
     conn: Any,
@@ -1544,6 +1872,21 @@ def _baton_verified_close(
     )
     if integration.get("ok") is False:
         # Genuine merge/integration conflict is an exception-only coordinator/primary wake.
+        if _scope_is_primary_direct(scope):
+            conflict_txt = str(
+                integration.get("apply_error") or integration.get("error") or "cross-slice merge conflict"
+            )
+            promo_int = promote_primary_led_scope(
+                ctx,
+                conn,
+                scope,
+                trigger="cross_slice_merge_conflict",
+                reason=conflict_txt,
+                blocker_text=conflict_txt,
+                step_id=int(verified_step_id),
+            )
+            if promo_int is not None:
+                return promo_int
         target = str(scope.get("owner_session") or "")
         with contextlib.suppress(Exception):
             coord = conn.execute(
@@ -2039,6 +2382,12 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
         read_only=packet.get("read_only"),
     )
 
+    # Wave 29.3 mid-flight promotion safety net: structural blocker in a Primary-direct graph
+    # promotes the scope by spawning @coordinator with NOTES.md + blocker state.
+    promo = _maybe_promote_on_step_friction(ctx, conn, scope, step, status=status, packet=packet)
+    if promo is not None:
+        return _with_topology_result(promo, topo_state)
+
     # Harvest worktree deliverables across ALL outcomes (done, failed, blocked, waiting, skipped, cancelled)
     if status in ("done", "failed", "blocked", "waiting", "skipped", "cancelled"):
         wt_p = str(packet.get("worktree_path") or "").strip()
@@ -2232,6 +2581,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     #     the scope (turn 3, below). No coordinator turn sits between them.
     if (
         _is_p3_pocket(scope)
+        and not _scope_is_primary_direct(scope)
         and eff_step.can_write
         and not is_coordinator_role(role)
         and not step_prof.can_judge
@@ -2324,6 +2674,20 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 verdict_val = str(meta.get("verdict") or verdict_art.get("name") or "").upper()
                 reason = str(verdict_art.get("body") or "")
             if "FAIL" in verdict_val:
+                # Wave 29.3: a Primary-direct graph whose verifier fails the same step twice is
+                # structurally under-planned — promote by spawning @coordinator with blocker state.
+                if _scope_is_primary_direct(scope) and _verifier_fail_count(conn, scope_id, target_step_id) >= 2:
+                    promo_fail = promote_primary_led_scope(
+                        ctx,
+                        conn,
+                        scope,
+                        trigger="verifier_failed_twice",
+                        reason=reason or "verifier failed the same step twice",
+                        blocker_text=reason,
+                        step_id=int(target_step_id),
+                    )
+                    if promo_fail is not None:
+                        return promo_fail
                 retry_payload = _verdict_retry_payload(verdict_art, reason)
                 res = _retry_or_freeze_coder(
                     ctx,
@@ -2340,7 +2704,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     res.setdefault("owned_by_step_id", int(target_step_id))
                 return res
             if "PASS" in verdict_val and status == "done":
-                if _is_p3_pocket(scope):
+                if _is_p3_pocket(scope) and not _scope_is_primary_direct(scope):
                     # Turn 3 of the pocket: an independent PASS on the builder's own tree is the
                     # whole close condition, so finalize without waking the coordinator.
                     p3_closed = _p3_finalize_verified_close(
@@ -2523,6 +2887,22 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             chain = chain_fn(conn, scope_id, strict=strict, actor_session=str(scope.get("owner_session") or ""))
         ref_id = int(chain.get("refinery_step_id") or 0) if chain.get("created") else 0
         if ref_id:
+            if _scope_is_primary_direct(scope):
+                conflict_txt = (
+                    "cross-slice merge/contract conflict: "
+                    + ", ".join(str(f) for f in (chain.get("conflict_files") or [])[:8])
+                )
+                promo_conf = promote_primary_led_scope(
+                    ctx,
+                    conn,
+                    scope,
+                    trigger="cross_slice_merge_conflict",
+                    reason=conflict_txt,
+                    blocker_text=conflict_txt,
+                    step_id=int(step_id),
+                )
+                if promo_conf is not None:
+                    return promo_conf
             return {"ok": True, "action": "spawned_conflict_refinery", "scope_id": scope_id,
                     "from_step_id": int(step_id), "refinery_step_id": ref_id,
                     "verifier_step_id": int(chain.get("verifier_step_id") or 0),

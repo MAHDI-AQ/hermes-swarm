@@ -18,6 +18,7 @@ that were avoided.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping
 
 PACK_HEADING = "Shared Turn-0 Workspace Context Pack (Stratum 1 — identical for every teammate)"
+PINNED_SOURCES_HEADING = "## Pinned Sources (verbatim — authoritative, never paraphrase)"
 
 _IGNORED_DIRS = frozenset(
     {
@@ -234,6 +236,116 @@ def _file_signature(project_root: str, target_paths: Iterable[str]) -> tuple[Any
     return tuple(sig)
 
 
+def _pin_sources_from_scope(conn: Any, scope_id: str) -> dict[str, Any]:
+    """Read the scope's ``pin_sources`` / ``pin_budget_chars`` / goal from loop_spec + vision."""
+    out: dict[str, Any] = {"pin_sources": [], "pin_budget_chars": 0, "goal": "", "scope_id": str(scope_id or "")}
+    if conn is None or not scope_id:
+        return out
+    try:
+        row = conn.execute(
+            "SELECT loop_spec_json, vision_anchor_json FROM scopes WHERE scope_id=? LIMIT 1",
+            (str(scope_id),),
+        ).fetchone()
+    except Exception:
+        return out
+    if row is None:
+        return out
+    raw_lp = row["loop_spec_json"] if hasattr(row, "keys") else row[0]
+    raw_va = row["vision_anchor_json"] if hasattr(row, "keys") else row[1]
+    try:
+        lp = json.loads(raw_lp or "{}") if isinstance(raw_lp, str) else (raw_lp or {})
+    except Exception:
+        lp = {}
+    try:
+        va = json.loads(raw_va or "{}") if isinstance(raw_va, str) else (raw_va or {})
+    except Exception:
+        va = {}
+    if isinstance(va, dict):
+        out["goal"] = str(va.get("goal") or "")
+    elif isinstance(va, str):
+        out["goal"] = va
+    if isinstance(lp, dict):
+        raw_pins = lp.get("pin_sources")
+        if not raw_pins and isinstance(lp.get("launch_contract"), dict):
+            raw_pins = lp["launch_contract"].get("pin_sources")
+        if isinstance(raw_pins, str):
+            raw_pins = [p.strip() for p in re.split(r"[,\s]+", raw_pins) if p.strip()]
+        if isinstance(raw_pins, (list, tuple)):
+            out["pin_sources"] = [str(p).strip() for p in raw_pins if str(p or "").strip()]
+        try:
+            out["pin_budget_chars"] = max(0, int(lp.get("pin_budget_chars") or 0))
+        except Exception:
+            out["pin_budget_chars"] = 0
+    return out
+
+
+def _read_full_text(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read().replace("\r\n", "\n").replace("\r", "\n")
+    except Exception:
+        return ""
+
+
+def _resolve_pin_files(
+    root: str,
+    pin_sources: Iterable[str] | None,
+    *,
+    goal: str = "",
+    pin_budget_chars: int = 0,
+    auto_detect: bool = True,
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Read pinned + auto-detected referenced specs verbatim under an optional char budget."""
+    explicit: list[str] = []
+    for p in pin_sources or []:
+        rel = _canon_path(root, str(p or "").strip())
+        if rel and rel not in explicit:
+            explicit.append(rel)
+    auto: list[str] = []
+    if auto_detect and goal and root and os.path.isdir(root):
+        try:
+            from .._protocols import workspace_probe as _wp  # type: ignore[import-not-found]
+        except Exception:
+            try:
+                from _protocols import workspace_probe as _wp  # type: ignore[no-redef]
+            except Exception:
+                _wp = None
+        if _wp is not None:
+            try:
+                auto = _wp.auto_detect_referenced_specs(goal, root)
+            except Exception:
+                auto = []
+    budget = max(0, int(pin_budget_chars or 0))
+    used = 0
+    entries: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    seen: set[str] = set()
+    for rel, origin in [(p, "pinned") for p in explicit] + [(p, "auto_detected") for p in auto]:
+        if rel in seen:
+            continue
+        seen.add(rel)
+        fp = os.path.join(root, rel)
+        if not os.path.isfile(fp):
+            skipped.append(f"{rel} (missing)")
+            continue
+        text = _read_full_text(fp)
+        size = len(text.encode("utf-8"))
+        if budget and used + len(text) > budget:
+            skipped.append(f"{rel} (over pin budget)")
+            continue
+        used += len(text)
+        entries.append(
+            {
+                "path": rel,
+                "origin": origin,
+                "text": text,
+                "bytes": size,
+                "chars": len(text),
+            }
+        )
+    return entries, budget, skipped
+
+
 def build_shared_context_pack(
     scope_id: str,
     project_root: str,
@@ -246,6 +358,10 @@ def build_shared_context_pack(
     use_cache: bool = True,
     brain_dir: str = "",
     step_paths: Iterable[str] | None = None,
+    pin_sources: Iterable[str] | None = None,
+    pin_budget_chars: int = 0,
+    goal: str = "",
+    auto_detect_pins: bool = True,
 ) -> dict[str, Any]:
     """Build (or fetch from RAM cache) the Shared Turn-0 Workspace Context Pack for one scope."""
     root = str(project_root or "").strip()
@@ -274,8 +390,24 @@ def build_shared_context_pack(
             seen.append(rel)
     target_files = seen[:max_excerpt_files]
 
-    sig = (_file_signature(root, target_files), tuple(tree), budget, tuple(sorted(requested)))
-    key = f"{scope}|{root}|{budget}|{','.join(target_files)}"
+    pin_entries, pin_budget, pin_skipped = _resolve_pin_files(
+        root,
+        pin_sources,
+        goal=goal,
+        pin_budget_chars=pin_budget_chars,
+        auto_detect=auto_detect_pins,
+    )
+    pin_sig = tuple((e["path"], len(e["text"]), hashlib.sha256(e["text"].encode("utf-8")).hexdigest()[:12]) for e in pin_entries)
+    sig = (
+        _file_signature(root, target_files),
+        tuple(tree),
+        budget,
+        tuple(sorted(requested)),
+        pin_sig,
+        pin_budget,
+        str(goal or "")[:200],
+    )
+    key = f"{scope}|{root}|{budget}|{','.join(target_files)}|pin:{','.join(e['path'] for e in pin_entries)}"
     if use_cache:
         with _LOCK:
             cached = _PACK_CACHE.get(key)
@@ -332,7 +464,20 @@ def build_shared_context_pack(
     if len(raw_text) > budget:
         truncated = True
         raw_text = raw_text[: max(0, budget - 40)].rstrip() + "\n…[context pack truncated to budget]"
-    text = raw_text
+    pin_block = ""
+    if pin_entries:
+        p_lines: list[str] = [
+            PINNED_SOURCES_HEADING,
+            "Verbatim source files below are authoritative requirements. Do not paraphrase, "
+            "summarize away, or replace their clauses with a brief; implement and verify them exactly.",
+        ]
+        for entry in pin_entries:
+            p_lines.append(
+                f"### {entry['path']} (verbatim · {int(entry['bytes'])} bytes · source: {entry['origin']})"
+            )
+            p_lines.append(str(entry["text"]))
+        pin_block = "\n".join(p_lines).strip()
+    text = f"{raw_text}\n\n{pin_block}".strip() if pin_block else raw_text
 
     # Search index: lowercased tokens from excerpts + symbols -> files, for instant rg answers.
     search_index: dict[str, list[str]] = {}
@@ -357,6 +502,9 @@ def build_shared_context_pack(
         "toolchain": toolchain,
         "domain_briefs": briefs,
         "search_index": {k: sorted(v) for k, v in sorted(search_index.items())},
+        "pinned_sources": pin_entries,
+        "pin_budget_chars": pin_budget,
+        "pin_skipped": pin_skipped,
         "text": text,
         "pack_chars": len(text),
         "deterministic": True,
@@ -394,11 +542,15 @@ def packet_section(
 ) -> str:
     """Cached prompt section for compile_work_packet (never raises into the packet path)."""
     try:
+        scope_pins = _pin_sources_from_scope(conn, scope_id)
         pack = build_shared_context_pack(
             scope_id,
             project_root,
             target_paths,
             budget_chars=budget_chars,
+            pin_sources=scope_pins.get("pin_sources") or None,
+            pin_budget_chars=int(scope_pins.get("pin_budget_chars") or 0),
+            goal=str(scope_pins.get("goal") or ""),
         )
         return render_shared_context_pack(pack, heading=heading)
     except Exception:
@@ -444,7 +596,16 @@ def context_pack_for_step(
             paths.extend(str(p) for p in val if str(p or "").strip())
         elif isinstance(val, str) and val.strip():
             paths.append(val)
-    return build_shared_context_pack(scope_id, project_root, paths, budget_chars=budget_chars)
+    scope_pins = _pin_sources_from_scope(conn, scope_id)
+    return build_shared_context_pack(
+        scope_id,
+        project_root,
+        paths,
+        budget_chars=budget_chars,
+        pin_sources=scope_pins.get("pin_sources") or None,
+        pin_budget_chars=int(scope_pins.get("pin_budget_chars") or 0),
+        goal=str(scope_pins.get("goal") or ""),
+    )
 
 
 def scope_target_paths(conn: Any, scope_id: str, *, limit: int = 24) -> list[str]:
@@ -647,6 +808,7 @@ def context_stats(scope_id: str) -> dict[str, Any]:
 
 __all__ = [
     "PACK_HEADING",
+    "PINNED_SOURCES_HEADING",
     "ScoutReadCache",
     "build_shared_context_pack",
     "build_turn0_context_pack",
