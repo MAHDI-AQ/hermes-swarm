@@ -261,9 +261,11 @@ def test_attempt_2_pass_allows_clean_scope_close_and_digest(env):
         )
     )
     assert res_v2["ok"] is True
-    # Single-coder non-worktree Tier B scope skips refinery and emits ScopeDigest on completion (P1-3)
+    # Wave 29.1: verifier PASS + satisfied plan/ledger closes verified via Python baton.
     comp_res = loop_driver.on_step_completed(None, conn, sid, v2_step)
-    assert comp_res["action"] == "scope_digest_ready"
+    assert comp_res["action"] == "baton_verified_close"
+    assert comp_res["closed"] is True and comp_res["verified"] is True
+    assert bus.scope_get(conn, sid)["state"] == "closed"
 
     closed = bus.scope_close(conn, sid, "coord", summary="All green")
     assert closed["ok"] is True
@@ -705,7 +707,9 @@ def test_p1_3_refinery_skip_single_coder_clean_cmd_and_crash_recovery(env):
     bus.verdict_record(conn, "sc_single", s1, 1, "v1", "PASS", "ok")
     bus.step_mark_done(conn, "sc_single", vs1, status="done")
     res_single = loop_driver.on_step_completed(None, conn, "sc_single", vs1)
-    assert res_single["action"] == "scope_digest_ready"
+    # Wave 29.1: single-coder verifier PASS closes verified through the Python baton engine.
+    assert res_single["action"] == "baton_verified_close"
+    assert res_single["verified"] is True
 
     # 2. Multi-mutator overlapping-file scope triggers refinery with shell cmd (NOT prose vision_anchor.acceptance), and recovers if refinery crashes
     bus.scope_open(conn, root_swarm_id="sw_p1_3b", owner_session="coord", tier="B", vision_anchor=anchor, scope_id="sc_multi")

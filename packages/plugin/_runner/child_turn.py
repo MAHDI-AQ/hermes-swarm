@@ -193,6 +193,86 @@ def _resolve_turn_seat_binding(
     return binding if isinstance(binding, dict) else {"ok": True, "kind": "none", "driver": ""}, step, packet
 
 
+def _reconcile_persistent_resume_route(
+    seat_binding: Any,
+    m_now: dict[str, Any] | None,
+    *,
+    is_resume: bool,
+) -> dict[str, Any] | None:
+    """Wave 29.1: re-resolve an existing seat's route on persistent resume without erroring.
+
+    A warm verifier/teammate resumed after the parent switched routes used to resolve its
+    route to an empty provider/different endpoint, failing the worker and spawning a redundant
+    ``verify-builder-1`` step. On resume we keep the member's saved provider/model/endpoint
+    unless the newly resolved binding is compatible, and a missing route binding degrades to
+    the saved route instead of a hard error.
+    """
+    if not is_resume:
+        return None
+    b = dict(seat_binding) if isinstance(seat_binding, dict) else {}
+    saved_provider = str((m_now or {}).get("provider") or "").strip()
+    saved_model = str((m_now or {}).get("model") or "").strip()
+    saved_endpoint = _parse_endpoint_tuple((m_now or {}).get("endpoint"))
+    kind = str(b.get("kind") or "").strip()
+    requested = bool(b.get("route") or b.get("profile_route") or kind in ("route", "profile_route"))
+    out: dict[str, Any] = {
+        "provider": saved_provider,
+        "model": saved_model,
+        "endpoint": saved_endpoint,
+        "route_re_resolved": False,
+        "route_fallback": False,
+        "binding": b,
+    }
+    if b.get("ok") is False and requested and (saved_provider or saved_model):
+        out["binding"] = {
+            "ok": True,
+            "kind": "none",
+            "route": "",
+            "profile_route": "",
+            "driver": str(b.get("driver") or ""),
+            "source": "resume_saved_route_fallback",
+            "role_profile": str(b.get("role_profile") or ""),
+            "resume_fallback_error": str(b.get("error") or "")[:200],
+        }
+        out["route_fallback"] = True
+        out["route_re_resolved"] = True
+        return out
+    if b.get("ok"):
+        b_provider = str(b.get("provider") or "").strip()
+        b_model = str(b.get("model") or "").strip()
+        b_url = str(b.get("base_url") or "").strip()
+        if kind == "route":
+            if saved_provider and b_provider and b_provider != saved_provider:
+                # Keep saved provider/endpoint so the existing conversation continues on the
+                # same backend; the route still supplies request overrides.
+                out["provider"] = saved_provider
+                out["model"] = saved_model or b_model
+                out["endpoint"] = saved_endpoint or ((saved_provider, b_url) if b_url else None)
+            elif b_provider or b_model:
+                out["provider"] = b_provider or saved_provider
+                out["model"] = b_model or saved_model
+                if b_url and out["provider"]:
+                    out["endpoint"] = (str(out["provider"]), b_url)
+                else:
+                    out["endpoint"] = saved_endpoint
+            else:
+                out["provider"] = saved_provider
+                out["model"] = saved_model or b_model
+                out["endpoint"] = saved_endpoint
+            out["route_re_resolved"] = True
+        elif kind == "profile_route":
+            out["provider"] = b_provider or saved_provider
+            out["model"] = b_model or saved_model
+            out["endpoint"] = saved_endpoint
+            out["route_re_resolved"] = True
+        else:
+            out["route_re_resolved"] = bool(saved_provider or saved_model)
+    ep = out.get("endpoint")
+    if ep and out.get("provider") and str(ep[0] or "") and str(ep[0]) != out.get("provider"):
+        out["endpoint"] = None
+    return out
+
+
 def _apply_route_child_kwargs(kwargs: dict[str, Any], build_fn: Any, binding: Any) -> dict[str, Any]:
     """Add advanced-delegation route/profile kwargs the host child builder accepts."""
     if not isinstance(binding, dict) or not binding.get("ok"):
@@ -1188,6 +1268,18 @@ def _submit_persistent_child_turn(
             seat_binding, seat_step, seat_packet = _resolve_turn_seat_binding(
                 ctx, conn, scope_id, canon_sid, m_now, sc_now
             )
+            resume_route_plan = _reconcile_persistent_resume_route(
+                seat_binding,
+                m_now,
+                is_resume=bool(
+                    m_now.get("subagent_id")
+                    or m_now.get("tip_session_id")
+                    or m_now.get("endpoint")
+                    or int(m_now.get("wake_count") or 0) > 1
+                ),
+            )
+            if isinstance(resume_route_plan, dict) and isinstance(resume_route_plan.get("binding"), dict):
+                seat_binding = resume_route_plan["binding"]
             seat_driver = str(seat_binding.get("driver") or "").strip().lower()
             requested_binding = bool(seat_binding.get("route") or seat_binding.get("profile_route"))
             brain_turn_env = _bind_brain_turn_env(
@@ -1467,6 +1559,14 @@ def _submit_persistent_child_turn(
                         orig_endpoint = None
                         res_effort = None
                         res_svc_tier = None
+                if isinstance(resume_route_plan, dict):
+                    # Wave 29.1: keep the resumed conversation on the saved route/backend; never
+                    # pass a provider/endpoint mismatch that makes the host reject the resume.
+                    if resume_route_plan.get("model"):
+                        orig_model = str(resume_route_plan["model"])
+                    if resume_route_plan.get("provider"):
+                        orig_provider = str(resume_route_plan["provider"])
+                    orig_endpoint = resume_route_plan.get("endpoint")
                 p_enabled_res = getattr(p_agent, "enabled_toolsets", None)
                 disallowed_res = disallowed_parent_mcp_toolsets(p_enabled_res, orig_prof, explicit_toolsets=orig_toolsets)
                 run_subagent_id = f"sa-0-{uuid.uuid4().hex[:8]}"

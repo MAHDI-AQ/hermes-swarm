@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -408,6 +409,7 @@ def health() -> dict[str, Any]:
 
 def _watchdog_loop(local_stop: threading.Event) -> None:
     boot_reconcile_pending = True
+    idle_notice_pending = True
     prev_tick_mono = time.monotonic()
     while not local_stop.is_set() and not _state._STOP_EVENT.is_set():
         with _state._STATE_LOCK:
@@ -416,6 +418,10 @@ def _watchdog_loop(local_stop: threading.Event) -> None:
         # R-06: an unexpected exception (or BaseException) must never kill the daemon
         # silently. Record it, back off, and keep self-healing on the next tick.
         try:
+            if idle_notice_pending:
+                idle_notice_pending = False
+                with contextlib.suppress(Exception):
+                    emit_auto_gateway_idle_notice(_state._get_ctx())
             if boot_reconcile_pending:
                 boot_reconcile_pending = False
                 # Boot: a partition whose only work is a two-phase close that died between
@@ -678,22 +684,22 @@ def _scan_gateway_lease_scopes(db_paths: list[str]) -> list[dict[str, Any]]:
     return out
 
 
-def host_active_work_api(ctx: Any = None) -> dict[str, Any]:
-    """Probe the public plugin context for an active-work/keepalive surface (none exists today)."""
-    ctx_obj = ctx if ctx is not None else _state._get_ctx()
-    candidates = (
-        "register_active_work",
-        "acquire_gateway_lease",
-        "hold_gateway_activity",
-        "declare_active_work",
-        "gateway_keepalive",
-    )
-    found = [name for name in candidates if ctx_obj is not None and callable(getattr(ctx_obj, name, None))]
-    return {
-        "available": bool(found),
-        "method": found[0] if found else "",
-        "checked": list(candidates),
-    }
+from .nudges import (  # Wave 29.1 bounded aux/vision timeouts + auto-gateway idle notice
+    host_active_work_api,
+    _hold_public_keepalive,
+    AUX_CALL_TIMEOUT_S,
+    VISION_CALL_TIMEOUT_S,
+    vision_call_timeout_s,
+    aux_call_timeout_s,
+    bounded_aux_call,
+    bounded_tool_call,
+    IDLE_EXIT_FLAG,
+    PERSISTENT_GATEWAY_FLAG,
+    _scan_process_cmdlines,
+    detect_idle_exit_gateway,
+    emit_auto_gateway_idle_notice,
+    reset_idle_exit_notice_for_tests,
+)
 
 
 def _write_gateway_lease_file(path: Path, payload: dict[str, Any]) -> None:
@@ -756,6 +762,7 @@ def renew_gateway_activity_lease(
             "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall)),
             "pid": os.getpid(),
             "host_api": host_active_work_api(ctx),
+            "keepalive": _hold_public_keepalive(ctx, active=True, ttl_s=ttl) if active else {"held": False},
             "host_boundary": GATEWAY_LEASE_HOST_BOUNDARY,
         }
         with _LEASE_LOCK:
@@ -1079,6 +1086,7 @@ def reset_state_for_tests() -> None:
         _LEASE_STATE.clear()
         _LEASE_LAST_LOOP_RENEW_MONO = 0.0
         _LEASE_ACTIVE_LOGGED = False
+    reset_idle_exit_notice_for_tests()
     _state.reset_cross_process_cache()
     _state.reset_heartbeat_anchors()
     try:

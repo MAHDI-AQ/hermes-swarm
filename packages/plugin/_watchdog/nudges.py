@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import os
 import sqlite3
+import subprocess
+import threading
+import time
+from pathlib import Path
 from typing import Any
 
 from . import state as _state
@@ -426,3 +431,248 @@ def _dispatch_with_ladder(
         nxt_target, nxt_scope, nxt_tier = _next_escalated_target(conn, scope, root_scope, cur_target, cur_tier, visited=visited)
         cur_target, cur_scope, cur_tier = nxt_target, nxt_scope, nxt_tier
         was_escalated = True
+
+
+def host_active_work_api(ctx: Any = None) -> dict[str, Any]:
+    """Probe the public plugin context for an active-work/keepalive surface (none exists today)."""
+    ctx_obj = ctx if ctx is not None else _state._get_ctx()
+    candidates = (
+        "register_active_work",
+        "acquire_gateway_lease",
+        "hold_gateway_activity",
+        "declare_active_work",
+        "gateway_keepalive",
+        "plugin_keepalive",
+        "hold_activity",
+    )
+    found = [name for name in candidates if ctx_obj is not None and callable(getattr(ctx_obj, name, None))]
+    return {
+        "available": bool(found),
+        "method": found[0] if found else "",
+        "checked": list(candidates),
+    }
+
+
+def _hold_public_keepalive(ctx: Any = None, *, active: bool = True, ttl_s: float = 0.0) -> dict[str, Any]:
+    """Hold any available public PluginContext active-work/keepalive seam (no core edits)."""
+    ctx_obj = ctx if ctx is not None else _state._get_ctx()
+    api = host_active_work_api(ctx_obj)
+    if not api.get("available") or not api.get("method"):
+        return {"held": False, "method": "", "reason": "no_public_keepalive_api"}
+    fn = getattr(ctx_obj, str(api["method"]), None)
+    if not callable(fn):
+        return {"held": False, "method": str(api["method"]), "reason": "not_callable"}
+    attempts = (
+        {"active": bool(active), "ttl_s": float(ttl_s or 0.0)},
+        {"active": bool(active)},
+        {},
+    )
+    for kwargs_try in attempts:
+        try:
+            res = fn(**kwargs_try)
+            return {"held": True, "method": str(api["method"]), "result": res if isinstance(res, (str, int, float, bool, type(None))) else "ok"}
+        except TypeError:
+            continue
+        except Exception as exc:
+            return {"held": False, "method": str(api["method"]), "error": str(exc)[:200]}
+    return {"held": False, "method": str(api["method"]), "reason": "signature_unsupported"}
+
+
+# ── Wave 29.1: bounded vision/auxiliary timeouts ─────────────────────────────
+AUX_CALL_TIMEOUT_S = 20.0
+VISION_CALL_TIMEOUT_S = 20.0
+_AUX_TIMEOUT_LOCK = threading.Lock()
+
+
+def _env_timeout(name: str, default: float) -> float:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return default
+    return max(1.0, min(60.0, val))
+
+
+def vision_call_timeout_s() -> float:
+    """Bounded timeout for vision_analyze calls (configurable via env, clamped 1..60s)."""
+    return _env_timeout("HERMES_SWARM_VISION_TIMEOUT_S", VISION_CALL_TIMEOUT_S)
+
+
+def aux_call_timeout_s() -> float:
+    """Bounded timeout for auxiliary plugin calls (configurable via env, clamped 1..60s)."""
+    return _env_timeout("HERMES_SWARM_AUX_TIMEOUT_S", AUX_CALL_TIMEOUT_S)
+
+
+def bounded_aux_call(
+    fn: Any,
+    *args: Any,
+    timeout_s: float | None = None,
+    fallback: Any = None,
+    label: str = "",
+    tool_name: str = "",
+    **kwargs: Any,
+) -> Any:
+    """Run a slow vision/auxiliary call behind a bounded fallback timeout.
+
+    A slow vision endpoint must never stall a lane for 240+ seconds. The call runs on a
+    daemon thread; on timeout or exception the clean ``fallback`` value is returned and
+    the timeout is counted in watchdog stats.
+    """
+    if not callable(fn):
+        return fallback
+    tmo = timeout_s
+    if tmo is None:
+        tmo = vision_call_timeout_s() if "vision" in str(tool_name or label or "").lower() else aux_call_timeout_s()
+    try:
+        tmo = max(0.01, float(tmo))
+    except (TypeError, ValueError):
+        tmo = AUX_CALL_TIMEOUT_S
+    box: dict[str, Any] = {}
+    ev = threading.Event()
+
+    def _runner() -> None:
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - bounded fallback must never raise
+            box["error"] = str(exc)
+        finally:
+            ev.set()
+
+    th = threading.Thread(target=_runner, name=f"hermes-swarm-aux-{(label or tool_name or 'call')[:24]}", daemon=True)
+    th.start()
+    if not ev.wait(tmo):
+        with _AUX_TIMEOUT_LOCK:
+            with contextlib.suppress(Exception):
+                _state._STATS["aux_timeouts"] = int(_state._STATS.get("aux_timeouts") or 0) + 1
+        _state._log.warning(
+            "bounded auxiliary call timed out after %.1fs (%s); using fallback",
+            tmo,
+            label or tool_name or getattr(fn, "__name__", "call"),
+        )
+        return fallback
+    if "error" in box:
+        _state._log.debug("bounded auxiliary call failed (%s): %s", label or tool_name, box["error"])
+        return fallback
+    return box.get("result")
+
+
+def bounded_tool_call(tool_name: str, fn: Any, *args: Any, timeout_s: float | None = None, fallback: Any = None, **kwargs: Any) -> Any:
+    """Guard a host/tool call (e.g. vision_analyze) with the matching bounded timeout."""
+    return bounded_aux_call(
+        fn,
+        *args,
+        timeout_s=timeout_s,
+        fallback=fallback,
+        label=tool_name,
+        tool_name=tool_name,
+        **kwargs,
+    )
+
+
+# ── Wave 29.1: auto-started gateway --idle-exit detection & one-time notice ──
+IDLE_EXIT_FLAG = "--idle-exit"
+PERSISTENT_GATEWAY_FLAG = "hermes gateway run --listen 127.0.0.1:<port> --accept-hooks  # omit --idle-exit"
+_IDLE_EXIT_NOTICE_LOCK = threading.Lock()
+_IDLE_EXIT_NOTICE_EMITTED = False
+
+
+def _scan_process_cmdlines(*, timeout_s: float = 2.0) -> list[str]:
+    """Best-effort bounded process command-line scan (no network, never raises)."""
+    def _scan() -> list[str]:
+        cmds: list[str] = []
+        if os.path.isdir("/proc"):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    raw = Path(f"/proc/{entry}/cmdline").read_bytes()
+                except OSError:
+                    continue
+                txt = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+                if txt:
+                    cmds.append(txt)
+            return cmds
+        if os.name == "nt":
+            try:
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine"],
+                    capture_output=True, text=True, timeout=timeout_s, check=False,
+                )
+                return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            except Exception:
+                return []
+        try:
+            proc = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=timeout_s, check=False)
+            return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        except Exception:
+            return []
+
+    res = bounded_aux_call(_scan, timeout_s=timeout_s, fallback=[], label="process_scan")
+    return res if isinstance(res, list) else []
+
+
+def detect_idle_exit_gateway(*, cmdlines: list[str] | None = None, timeout_s: float = 2.0) -> dict[str, Any]:
+    """Detect an auto-started Hermes gateway running with ``--idle-exit``."""
+    lines = list(cmdlines) if cmdlines is not None else _scan_process_cmdlines(timeout_s=timeout_s)
+    matches: list[str] = []
+    for line in lines:
+        low = str(line or "").lower()
+        if "gateway" in low and "run" in low and IDLE_EXIT_FLAG in low:
+            if "negative" in low:  # ignore grep/meta invocations mentioning the flag
+                continue
+            matches.append(str(line).strip())
+    return {
+        "detected": bool(matches),
+        "matches": matches[:5],
+        "persistent_flag": PERSISTENT_GATEWAY_FLAG,
+    }
+
+
+def emit_auto_gateway_idle_notice(
+    ctx: Any = None,
+    *,
+    cmdlines: list[str] | None = None,
+) -> dict[str, Any]:
+    """Warn once at launch when an auto-started gateway uses ``--idle-exit``."""
+    global _IDLE_EXIT_NOTICE_EMITTED
+    det = detect_idle_exit_gateway(cmdlines=cmdlines)
+    with _IDLE_EXIT_NOTICE_LOCK:
+        if _IDLE_EXIT_NOTICE_EMITTED:
+            return {"detected": bool(det.get("detected")), "emitted": False, "already_emitted": True}
+        if not det.get("detected"):
+            return {"detected": False, "emitted": False}
+        _IDLE_EXIT_NOTICE_EMITTED = True
+    keepalive = _hold_public_keepalive(ctx, active=True)
+    _state._log.warning(
+        "auto-started Hermes gateway is running with %s; its idle timer cannot see plugin-side "
+        "swarm work. For long runs start a persistent gateway: %s",
+        IDLE_EXIT_FLAG,
+        PERSISTENT_GATEWAY_FLAG,
+    )
+    with _state._STATE_LOCK:
+        _state._STATS["idle_exit_notice"] = {
+            "ts": time.time(),
+            "detected": True,
+            "matches": int(len(det.get("matches") or [])),
+            "keepalive": keepalive,
+            "persistent_flag": PERSISTENT_GATEWAY_FLAG,
+        }
+    return {
+        "detected": True,
+        "emitted": True,
+        "matches": det.get("matches") or [],
+        "keepalive": keepalive,
+        "persistent_flag": PERSISTENT_GATEWAY_FLAG,
+    }
+
+
+def reset_idle_exit_notice_for_tests() -> None:
+    global _IDLE_EXIT_NOTICE_EMITTED
+    with _IDLE_EXIT_NOTICE_LOCK:
+        _IDLE_EXIT_NOTICE_EMITTED = False
+    with _state._STATE_LOCK:
+        _state._STATS.pop("idle_exit_notice", None)

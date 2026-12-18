@@ -1563,6 +1563,273 @@ def _queue_pending_wake_durably(
     return True
 
 
+# --------------------------------------------------------------------------- #
+# Wave 29.1 — event-driven resumption retry queue
+#
+# A single resumption wake (owner/coordinator) could be lost when the local
+# client briefly detached and inject_message refused. The durable queue retries
+# at 0.5, 2, 5, 15 and 30 seconds, and flushes immediately when the owner
+# re-attaches (pre_llm_call / explicit flush).
+# --------------------------------------------------------------------------- #
+RESUMPTION_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 2.0, 5.0, 15.0, 30.0)
+_RESUMPTION_LOCK = threading.RLock()
+_RESUMPTION_RETRIES: dict[str, dict[str, Any]] = {}
+_RESUMPTION_TIMERS: dict[str, threading.Timer] = {}
+
+
+def resumption_retry_delays_s() -> tuple[float, ...]:
+    return tuple(RESUMPTION_RETRY_DELAYS_S)
+
+
+def _resumption_key(scope_id: str, target: str, message: str) -> str:
+    return f"{scope_id}|{target}|{hash(str(message or '')[:500])}"
+
+
+def _resumption_entry_snapshot(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "key": str(entry.get("key") or ""),
+        "root_swarm_id": str(entry.get("root_id") or ""),
+        "scope_id": str(entry.get("scope_id") or ""),
+        "target": str(entry.get("target") or ""),
+        "attempt": int(entry.get("attempt") or 0),
+        "attempts": len(RESUMPTION_RETRY_DELAYS_S),
+        "delays_s": list(RESUMPTION_RETRY_DELAYS_S),
+        "exhausted": bool(entry.get("exhausted")),
+        "audience": str(entry.get("audience") or ""),
+        "ticket": int(entry.get("ticket") or 0),
+        "step_id": int(entry.get("step_id") or 0),
+        "created_mono": float(entry.get("created_mono") or 0.0),
+    }
+
+
+def resumption_retry_snapshot() -> list[dict[str, Any]]:
+    """Inspect the pending resumption retry queue (tests / status)."""
+    with _RESUMPTION_LOCK:
+        return [_resumption_entry_snapshot(e) for e in _RESUMPTION_RETRIES.values()]
+
+
+def _cancel_resumption_timer_locked(key: str) -> None:
+    timer = _RESUMPTION_TIMERS.pop(key, None)
+    if timer is not None:
+        with contextlib.suppress(Exception):
+            timer.cancel()
+
+
+def _schedule_resumption_retry_locked(key: str) -> None:
+    entry = _RESUMPTION_RETRIES.get(key)
+    if not entry or _SHUTTING_DOWN:
+        return
+    _cancel_resumption_timer_locked(key)
+    idx = int(entry.get("attempt") or 0)
+    if idx >= len(RESUMPTION_RETRY_DELAYS_S):
+        entry["exhausted"] = True
+        return
+    delay = float(RESUMPTION_RETRY_DELAYS_S[idx])
+    timer = threading.Timer(delay, _run_resumption_retry, args=(key,))
+    timer.daemon = True
+    _RESUMPTION_TIMERS[key] = timer
+    timer.start()
+
+
+def enqueue_resumption_retry(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    target_session: str,
+    message: str,
+    *,
+    ctx: Any = None,
+    audience: str = "",
+    ticket: int = 0,
+    board_seq: int = 0,
+    step_id: int = 0,
+    by_session: str = "",
+    allow_closed: bool = False,
+    bypass_dedup: bool = False,
+) -> dict[str, Any]:
+    """Queue a failed owner/coordinator resumption for timed retries + reattach flush."""
+    sc = str(scope_id or "").strip()
+    tgt = str(target_session or "").strip()
+    text = str(message or "").strip()
+    if not sc or not tgt or not text or _SHUTTING_DOWN:
+        return {"queued": False, "reason": "invalid_or_shutting_down"}
+    key = _resumption_key(sc, tgt, text)
+    db_path = ""
+    with contextlib.suppress(Exception):
+        db_path = _db_for_scope_or_conn(conn, scope_id=sc, root_swarm_id=str(root_swarm_id or ""), session_id=tgt)
+    with _RESUMPTION_LOCK:
+        existing = _RESUMPTION_RETRIES.get(key)
+        if existing is not None and not existing.get("exhausted"):
+            return {**_resumption_entry_snapshot(existing), "queued": True, "already_queued": True}
+        entry = {
+            "key": key,
+            "root_id": str(root_swarm_id or ""),
+            "scope_id": sc,
+            "target": tgt,
+            "message": text,
+            "ctx": ctx,
+            "audience": str(audience or ""),
+            "ticket": int(ticket or 0),
+            "board_seq": int(board_seq or 0),
+            "step_id": int(step_id or 0),
+            "by_session": str(by_session or ""),
+            "allow_closed": bool(allow_closed),
+            "bypass_dedup": bool(bypass_dedup),
+            "db_path": db_path,
+            "attempt": 0,
+            "exhausted": False,
+            "created_mono": time.monotonic(),
+        }
+        _RESUMPTION_RETRIES[key] = entry
+        _schedule_resumption_retry_locked(key)
+        snap = _resumption_entry_snapshot(entry)
+        snap["queued"] = True
+        snap["next_delay_s"] = float(RESUMPTION_RETRY_DELAYS_S[0])
+        return snap
+
+
+def _attempt_resumption_delivery(conn: Any, entry: dict[str, Any], *, ctx: Any = None) -> dict[str, Any]:
+    """Try one delivery for a queued resumption (member wake first, else owner inject)."""
+    root_id = str(entry.get("root_id") or "")
+    sc = str(entry.get("scope_id") or "")
+    target = str(entry.get("target") or "")
+    message = str(entry.get("message") or "")
+    ctx_use = ctx if ctx is not None else entry.get("ctx")
+    member = None
+    with contextlib.suppress(Exception):
+        member = (
+            _bus.roster_find_in_tree(conn, root_id or sc, target)
+            if target else None
+        )
+    if member is not None:
+        res = wake_teammate(
+            root_id or sc,
+            str(member.get("scope_id") or sc),
+            str(member.get("child_session") or target),
+            message,
+            ctx=ctx_use,
+            conn=conn,
+            by_session=str(entry.get("by_session") or ""),
+            reason=str(entry.get("audience") or "resumption_retry"),
+            ticket=int(entry.get("ticket") or 0),
+            step_id=int(entry.get("step_id") or 0),
+            bypass_breaker=True,
+            reassign_step=False,
+        )
+        ok = bool(isinstance(res, dict) and (res.get("woke") or res.get("steered") or res.get("queued")))
+        return {"delivered": ok, "mode": "wake_teammate", "wake": res}
+    # Owner/primary local session: inject directly when the client is attached.
+    if ctx_use is not None and hasattr(ctx_use, "inject_message"):
+        notice = message
+        if not notice.startswith(("[System note: swarm", "[swarm-notice ", "<!-- swarm ")):
+            notice = f"[System note: swarm scope={sc} kind=resumption_retry]\n{message}"
+        try:
+            res_inj = ctx_use.inject_message(notice, session_key=target)
+            injected = True if res_inj is None else bool(res_inj)
+        except Exception:
+            injected = False
+        return {"delivered": injected, "mode": "inject_message", "target": target}
+    return {"delivered": False, "mode": "no_transport", "target": target}
+
+
+def _run_resumption_retry(key: str) -> None:
+    with _RESUMPTION_LOCK:
+        _RESUMPTION_TIMERS.pop(key, None)
+        entry = dict(_RESUMPTION_RETRIES.get(key) or {})
+    if not entry or _SHUTTING_DOWN:
+        return
+    rc = None
+    rc_close = False
+    delivered = False
+    try:
+        rc, rc_close = _connect_for_scope(str(entry.get("db_path") or ""))
+        sc_row = _bus.scope_get(rc, str(entry.get("scope_id") or "")) or {}
+        if not entry.get("allow_closed") and (str(sc_row.get("state") or "") != "open" or sc_row.get("closed_ts")):
+            with _RESUMPTION_LOCK:
+                _RESUMPTION_RETRIES.pop(key, None)
+            return
+        attempt = _attempt_resumption_delivery(rc, entry)
+        delivered = bool(attempt.get("delivered"))
+    except Exception as exc:
+        logger.debug("resumption retry attempt failed (%s): %s", key, exc)
+    finally:
+        if rc_close and rc is not None:
+            with contextlib.suppress(Exception):
+                rc.close()
+    with _RESUMPTION_LOCK:
+        cur = _RESUMPTION_RETRIES.get(key)
+        if cur is None:
+            return
+        if delivered:
+            _cancel_resumption_timer_locked(key)
+            _RESUMPTION_RETRIES.pop(key, None)
+            return
+        cur["attempt"] = int(cur.get("attempt") or 0) + 1
+        if int(cur["attempt"]) >= len(RESUMPTION_RETRY_DELAYS_S):
+            cur["exhausted"] = True
+            _cancel_resumption_timer_locked(key)
+        else:
+            _schedule_resumption_retry_locked(key)
+
+
+def flush_resumption_retries(
+    conn: Any,
+    root_swarm_id: str = "",
+    *,
+    ctx: Any = None,
+    scope_id: str = "",
+) -> list[dict[str, Any]]:
+    """Immediately retry queued resumptions (called when the owner re-attaches)."""
+    if _SHUTTING_DOWN or conn is None:
+        return []
+    root = str(root_swarm_id or "").strip()
+    sc_filter = str(scope_id or "").strip()
+    with _RESUMPTION_LOCK:
+        keys = [
+            k for k, e in _RESUMPTION_RETRIES.items()
+            if (not root or str(e.get("root_id") or "") == root or str(e.get("scope_id") or "") == root)
+            and (not sc_filter or str(e.get("scope_id") or "") == sc_filter)
+        ]
+    results: list[dict[str, Any]] = []
+    for key in keys:
+        with _RESUMPTION_LOCK:
+            entry = dict(_RESUMPTION_RETRIES.get(key) or {})
+        if not entry:
+            continue
+        attempt = _attempt_resumption_delivery(conn, entry, ctx=ctx)
+        delivered = bool(attempt.get("delivered"))
+        with _RESUMPTION_LOCK:
+            cur = _RESUMPTION_RETRIES.get(key)
+            if cur is not None and delivered:
+                _cancel_resumption_timer_locked(key)
+                _RESUMPTION_RETRIES.pop(key, None)
+            elif cur is not None and not delivered:
+                # Flush failed (still detached): keep/advance the timed retry schedule.
+                cur["attempt"] = max(int(cur.get("attempt") or 0), 0)
+        results.append(
+            {
+                "key": key,
+                "scope_id": str(entry.get("scope_id") or ""),
+                "target": str(entry.get("target") or ""),
+                "delivered": delivered,
+                "mode": attempt.get("mode"),
+            }
+        )
+    if any(r["delivered"] for r in results):
+        signal_board_event()
+    return results
+
+
+def reset_resumption_retries_for_tests() -> int:
+    """Cancel timers and clear the resumption retry queue (test isolation)."""
+    with _RESUMPTION_LOCK:
+        for key in list(_RESUMPTION_TIMERS):
+            _cancel_resumption_timer_locked(key)
+        n = len(_RESUMPTION_RETRIES)
+        _RESUMPTION_RETRIES.clear()
+        return n
+
+
 _SEAT_RESUME_LOCK = threading.Lock()
 _RECENT_SEAT_RESUMES: dict[tuple[Any, ...], float] = {}
 SEAT_RESUME_COALESCE_S = 3.0
@@ -1674,6 +1941,30 @@ def resume_coordinator_after_seat(
                     res.update({"woke": True, "mode": "inject_message_fallback", "target": coord_cs})
             except Exception:
                 pass
+        if (
+            isinstance(res, dict)
+            and not (res.get("woke") or res.get("steered") or res.get("queued"))
+            and not res.get("paused")
+        ):
+            qres = enqueue_resumption_retry(
+                conn,
+                root_id,
+                sc,
+                coord_cs,
+                msg,
+                ctx=ctx,
+                audience="coordinator",
+                step_id=int(step_id or 0),
+                by_session=seat_sid,
+            )
+            if qres.get("queued"):
+                res.update(
+                    {
+                        "retry_queued": True,
+                        "retry_attempts": qres.get("attempts") or 5,
+                        "retry_next_delay_s": qres.get("next_delay_s"),
+                    }
+                )
         signal_board_event()
         return {**res, "coordinator": True, "target": coord_cs, "seat": seat_sid, "scope_id": sc}
 
@@ -1713,6 +2004,7 @@ def notify_owner_or_wake(
     allow_closed: bool = False,
     bypass_dedup: bool = False,
     one_turn: bool = False,
+    _skip_retry_queue: bool = False,
 ) -> dict[str, Any]:
     """Wake target across the root_swarm_id tree (never silently dropping child-coord inject_message)."""
     scope = (_bus.scope_get(conn, scope_id) or {}) if scope_id else {}
@@ -1846,6 +2138,29 @@ def notify_owner_or_wake(
             reassign_step=False,
             one_turn=bool(one_turn),
         )
+        if (
+            not _skip_retry_queue
+            and isinstance(res, dict)
+            and not (res.get("woke") or res.get("steered") or res.get("queued"))
+            and not res.get("paused")
+        ):
+            qres = enqueue_resumption_retry(
+                conn,
+                root_id,
+                scope_id,
+                resolved_target,
+                message,
+                ctx=ctx,
+                audience=audience or "notify",
+                ticket=ticket_int,
+                board_seq=bseq,
+                step_id=int(step_id or 0),
+                by_session=by_session,
+                allow_closed=allow_closed,
+                bypass_dedup=bypass_dedup,
+            )
+            if isinstance(res, dict) and qres.get("queued"):
+                res = {**res, "retry_queued": True, "retry_attempts": qres.get("attempts") or 5, "retry_next_delay_s": qres.get("next_delay_s")}
         _note_owner_notice(dedup_key, res)
         return res
 
@@ -1908,6 +2223,30 @@ def notify_owner_or_wake(
             logger.debug("finops owner idle gap skipped (%s): %s", scope_id, exc)
     signal_board_event()
     inj_res = {"ok": True, "woke": injected, "mode": "inject_message", "target": dest, "board_seq": bseq}
+    if not injected and dest and not _skip_retry_queue:
+        qres = enqueue_resumption_retry(
+            conn,
+            root_id,
+            scope_id,
+            resolved_target or dest,
+            message,
+            ctx=ctx,
+            audience=audience or "notify",
+            ticket=ticket_int,
+            board_seq=bseq,
+            step_id=int(step_id or 0),
+            by_session=by_session,
+            allow_closed=allow_closed,
+            bypass_dedup=bypass_dedup,
+        )
+        if qres.get("queued"):
+            inj_res.update(
+                {
+                    "retry_queued": True,
+                    "retry_attempts": qres.get("attempts") or 5,
+                    "retry_next_delay_s": qres.get("next_delay_s"),
+                }
+            )
     _note_owner_notice(dedup_key, inj_res)
     return inj_res
 
