@@ -1,9 +1,11 @@
 # Benchmark 2 — Hermes Swarm vs. normal delegation (`LedgerLoop`)
 
-**Status: protocol ready; not yet run.** No arm has been dispatched. This document is the
-pre-registered protocol for a paired comparison on the `LedgerLoop` task. The only executions so
-far are reference dry-runs of the hidden suite (recorded in Appendix D), which validate the
-instrument and are not arm results. The template tables in §10 are empty by design.
+**Status: paired run complete with deviations.** The pre-registered protocol below was executed
+once per arm; the results are in [`BENCHMARK-2-RESULTS.md`](BENCHMARK-2-RESULTS.md). The protocol
+text (§1–§14 and Appendices A–D) is preserved as pre-registered; the run disclosed one
+post-validation hidden-suite fix, one excluded Arm B early-stop attempt, and an Arm B clean rerun
+(attempt 3) that is the scored run. The §10 reporting table is filled in the results report, not
+here.
 
 **Question:** for a fixed, harder engineering task delivered on the same host, model route and
 clock, does **Hermes Swarm** (Arm B: `/swarm` → `@coordinator` with `hive_*` teammates) produce a
@@ -605,8 +607,13 @@ pair, use descriptive language only — no p-values, no "significant".
 
 ## 15. Status
 
-**Protocol ready; not yet run.** No arm has been dispatched and no arm result exists. Completed as
-instrument preparation only:
+**Paired run complete with deviations.** §1–§14 and Appendices A–D are the pre-registered protocol.
+One paired run has been executed and reported: Arm A (normal delegation, Y) and Arm B (Hermes
+Swarm, X; attempt 3, `20261218T000000Z`) were both valid and both accepted at 118/118, with a
+disclosed post-validation suite fix and an excluded Arm B attempt 1. Full results, raw telemetry,
+rubric, edge findings and `n = 1` limitations are in
+[`BENCHMARK-2-RESULTS.md`](BENCHMARK-2-RESULTS.md). Completed as instrument preparation before
+dispatch:
 
 - Frozen spec `LEDGERLOOP-SPEC.md` (SHA-256 above) embedded in Appendix B and stored in the
   harness directory; hidden suite of 118 checks (`v28-bench2/hidden_acceptance/`, suite manifest
