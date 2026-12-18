@@ -699,7 +699,7 @@ def test_v13_event_hub_ws_security_idle_isolation_instant_coalesce_and_watchdog(
         ready_inst = ws_inst.receive_json()
         assert ready_inst["type"] == "ready" and ready_inst["ok"] is False
 
-        monkeypatch.setattr(plugin_api, "WS_COALESCE_S", 1.5)
+        monkeypatch.setattr(plugin_api, "WS_COALESCE_S", 3.0)
         t0 = time.monotonic()
         assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-inst-a", "goal": "Instant Coalesce"}, session_id=owner_instant))["ok"] is True
         event_hub.EVENT_HUB.publish(
@@ -712,7 +712,9 @@ def test_v13_event_hub_ws_security_idle_isolation_instant_coalesce_and_watchdog(
         hello = ws_inst.receive_json()
         elapsed = time.monotonic() - t0
         assert hello["type"] == "hello" and hello["state"]["root_swarm"]["id"] == "sw-inst-a"
-        assert elapsed < 0.75
+        # Instant coalesce must beat the configured window by a wide margin; the 3s window keeps
+        # that distinction clear even on a loaded shared CI runner (a sleeping coalesce would cost >= 3s).
+        assert elapsed < 1.5
 
     # 5. Watchdog _sweep_once_from_disk sweeps partitioned open roots and ignores stale legacy root swarm_bus.db
     legacy_db = bus.db_path()
