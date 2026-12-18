@@ -90,6 +90,68 @@ def _register_lane_session_env(ctx: Any) -> dict[str, Any]:
     return out
 
 
+def _register_ssh_devbox_session_env(ctx: Any) -> dict[str, Any]:
+    """Wave 29.5: register ``SWARM_SSH_OPTS`` via ``_devops/ssh_devbox.install_session_env``."""
+    try:
+        lw = importlib.import_module(
+            f"{__package__}._hooks.live_wiring" if __package__ else "_hooks.live_wiring"
+        )
+    except Exception:
+        lw = None
+    fn = getattr(lw, "register_ssh_devbox_env", None) if lw is not None else None
+    if not callable(fn):
+        return {"registered": False, "reason": "live_wiring unavailable"}
+    root = ""
+    cwd_fn = getattr(_rs, "resolve_agent_cwd", None)
+    if callable(cwd_fn):
+        try:
+            root = str(cwd_fn(ctx) or "")
+        except Exception:
+            root = ""
+    try:
+        return dict(fn(ctx, project_root=root) or {})
+    except Exception as exc:
+        return {"registered": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def _register_plugin_locale_catalogs(ctx: Any) -> dict[str, Any]:
+    """Wave 29.5: register the plugin-owned Cockpit catalogs with ``ctx.register_locale``.
+
+    The manifest ``provides_locales`` declaration stays the source of truth for ``en``/``ar``
+    (endonyms + RTL metadata). The host's ``hermes plugins validate`` compares ``locales/*.yaml``
+    against the *host* English core catalog, so plugin-owned ``swarm.*`` UI keys previously
+    warned as unknown; the catalog now lives in ``i18n/<lang>.yaml`` and is registered here as
+    a proper plugin locale layer.
+    """
+    out: dict[str, Any] = {"registered": [], "reason": ""}
+    reg = getattr(ctx, "register_locale", None)
+    if not callable(reg):
+        out["reason"] = "host has no register_locale"
+        return out
+    root = Path(__file__).resolve().parent / "i18n"
+    if not root.is_dir():
+        out["reason"] = "no i18n catalog dir"
+        return out
+    declared: tuple[tuple[str, str, bool], ...] = (
+        ("en", "English", False),
+        ("ar", "العربية", True),
+    )
+    for lang_id, endonym, rtl in declared:
+        path = root / f"{lang_id}.yaml"
+        if not path.is_file():
+            continue
+        for surface in ("core", "desktop"):
+            try:
+                kw = _supported_kwargs(
+                    reg, {"endonym": endonym, "rtl": rtl, "surface": surface}
+                )
+                reg(lang_id, str(path), **kw)
+                out["registered"].append(f"{lang_id}.{surface}")
+            except Exception as exc:
+                out["reason"] = f"{lang_id}.{surface}: {type(exc).__name__}: {exc}"
+    return out
+
+
 def _register_tool_request_middleware(ctx: Any) -> dict[str, Any]:
     """Register the Wave 28.18B ``tool_request`` middleware (pre-guardrail rewrites)."""
     out: dict[str, Any] = {"registered": False, "reason": ""}
@@ -514,6 +576,21 @@ def register(ctx: Any) -> None:
             _rs.logger.debug("hermes-swarm lane session env not registered: %s", _session_env.get("reason"))
     except Exception as exc:
         _rs.logger.debug("hermes-swarm lane session env registration skipped: %s", exc)
+    # Wave 29.5: wire the deferred v0.28 live hooks — SSH devbox session env (28.12) and the
+    # plugin-owned Cockpit locale catalogs (28.21, registered via ctx.register_locale so the
+    # host locale validation no longer warns on plugin-owned keys).
+    try:
+        _ssh_env = _register_ssh_devbox_session_env(ctx)
+        if not _ssh_env.get("registered"):
+            _rs.logger.debug("hermes-swarm ssh devbox session env not registered: %s", _ssh_env.get("reason"))
+    except Exception as exc:
+        _rs.logger.debug("hermes-swarm ssh devbox session env registration skipped: %s", exc)
+    try:
+        _locale_cats = _register_plugin_locale_catalogs(ctx)
+        if not _locale_cats.get("registered"):
+            _rs.logger.debug("hermes-swarm locale catalogs not registered: %s", _locale_cats.get("reason"))
+    except Exception as exc:
+        _rs.logger.debug("hermes-swarm locale catalog registration skipped: %s", exc)
     boot_has_state = _cold_boot_has_bus_state()
     reconciled_n = _rs._reconcile_on_boot() if boot_has_state else 0
     try:

@@ -55,8 +55,19 @@ def _dashboard_policies_config() -> Any:
     return None
 
 
-def _interaction_mode(payload: Mapping[str, Any] | None = None) -> str:
-    """``pyramid`` (default) or ``room``: explicit body > env > plugin config > runtime config."""
+def _interaction_mode(
+    payload: Mapping[str, Any] | None = None,
+    *,
+    project_root: str = "",
+    conn: Any = None,
+    scope_id: str = "",
+) -> str:
+    """``pyramid`` (default) or ``room``: explicit body > env > plugin config > runtime config.
+
+    Wave 29.5 (28.6): resolve the room's ``project_root`` (payload, then scope loop_spec /
+    toolchain manifest via :func:`_room_project_root`) and pass it to the Wave 28.6A cascade
+    resolver, so a ``.swarm/project.yaml`` interaction override is honored in dashboard room mode.
+    """
     explicit = str((payload or {}).get("interaction_mode") or "").strip().lower()
     if explicit in ("pyramid", "room"):
         return explicit
@@ -67,7 +78,10 @@ def _interaction_mode(payload: Mapping[str, Any] | None = None) -> str:
     resolver = getattr(pcfg, "resolve_interaction_mode", None) if pcfg is not None else None
     if callable(resolver):
         try:
-            mode = str(resolver(None) or "").strip().lower()
+            root = str(project_root or (payload or {}).get("project_root") or (payload or {}).get("cwd") or "").strip()
+            if not root and conn is not None and scope_id:
+                root = _room_project_root(conn, scope_id)
+            mode = str(resolver(root or None) or "").strip().lower()
             if mode in ("pyramid", "room"):
                 return mode
         except Exception:
@@ -358,7 +372,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
 
         # Wave 28.6B: a Room-composer message carries ``direct: true``. Pyramid (the default) keeps
         # the human with Primary; direct room chat only opens when interaction_mode is ``room``.
-        interaction_mode = _interaction_mode(payload)
+        interaction_mode = _interaction_mode(payload, conn=conn, scope_id=target_scope or root_id)
         if payload.get("direct") is True and interaction_mode != "room" and action == "say":
             return _auth._refused_payload(
                 "forbidden",
@@ -1484,13 +1498,27 @@ async def swarms_pin(request: Request, response: Response = None) -> dict[str, A
 
 
 def _room_project_root(conn: Any, scope_id: str) -> str:
-    """Best-effort project root for a room/scope (loop_spec, root scope or work packets)."""
+    """Best-effort project root for a room/scope (loop_spec, toolchain manifest, work packets).
+
+    Wave 29.5 (28.6): walk the scope's ancestor chain (``parent_scope_id`` up to the root) and
+    also read the persisted toolchain manifest (``oracle_manifest_json.toolchain.project_root``),
+    so a room whose own row carries no loop_spec still resolves the project root.
+    """
     candidates = [str(scope_id or "").strip()]
-    with contextlib.suppress(Exception):
-        row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id=?", (candidates[0],)).fetchone()
-        if row is not None and str(row[0] or "").strip() and str(row[0]) not in candidates:
-            candidates.append(str(row[0]))
-    for sid in candidates:
+    seen: set[str] = set()
+    while candidates and len(seen) < 12:
+        sid = candidates.pop(0)
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        with contextlib.suppress(Exception):
+            row = conn.execute("SELECT root_swarm_id, parent_scope_id FROM scopes WHERE scope_id=?", (sid,)).fetchone()
+            if row is not None:
+                root_id, parent_id = str(row[0] or "").strip(), str(row[1] or "").strip()
+                for nxt in (parent_id, root_id):
+                    if nxt and nxt not in seen and nxt not in candidates:
+                        candidates.append(nxt)
+    for sid in [str(scope_id or "").strip(), *sorted(seen)]:
         if not sid:
             continue
         with contextlib.suppress(Exception):
@@ -1502,6 +1530,17 @@ def _room_project_root(conn: Any, scope_id: str) -> str:
                         val = str(spec.get(key) or "").strip()
                         if val:
                             return val
+        with contextlib.suppress(Exception):
+            mrow = conn.execute("SELECT oracle_manifest_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()
+            if mrow is not None:
+                manifest = _auth._parse_json_field(
+                    mrow[0] if not isinstance(mrow, dict) else mrow.get("oracle_manifest_json"), {}
+                )
+                tc = manifest.get("toolchain") if isinstance(manifest, dict) else None
+                if isinstance(tc, dict):
+                    val = str(tc.get("project_root") or "").strip()
+                    if val:
+                        return val
         with contextlib.suppress(Exception):
             for r in conn.execute(
                 "SELECT work_packet_json FROM steps WHERE scope_id=? ORDER BY step_id ASC LIMIT 8", (sid,)

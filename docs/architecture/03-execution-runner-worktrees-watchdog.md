@@ -1,6 +1,27 @@
 # Architecture Deep-Dive 03: Execution Runner, Worktrees, Watchdog & EventHub
 
 > **v24 post-decomposition addendum (2026-12-11):** `loop_driver.py` is now a 62 L facade over `_runner/*` (`state`, `spawn`, `wake_steer`, `wait_member`, `outer_loop`, `worktrees_*`, …). Line references below are **v23 baseline** pointers; see [`00-v24-decomposition-map.md`](00-v24-decomposition-map.md).
+>
+> **v0.29 refresh (Wave 29.5, 2026-12-18):** module maps and `file:line` pointers re-measured against the `v0.29` tree (canonical version `0.28.0`, base `0965588`); the v23 narrative below is retained as design rationale.
+
+## 0. v0.29 Module Map & Verified `file:line` Pointers
+
+| Module (`packages/plugin/`) | LOC | Verified pointers (`file:line`) |
+|---|---:|---|
+| `loop_driver.py` (facade) | 62 | re-exports `_runner/*` |
+| `_runner/outer_loop.py` | 2808 | `select_scope_topology()` :161 · `record_topology_telemetry()` :298 · `_baton_verified_close()` :1499 · `on_step_completed()` :1984 |
+| `_runner/child_turn.py` | 1862 | persistent-resume turns / auto-harvest |
+| `_runner/work_packet.py` | 2648 | work packets / checklist gates |
+| `_runner/spawn.py` | 2108 | lane spawn / wake |
+| `_runner/wake_steer.py` | 2588 | event-driven wake + resumption retry queue |
+| `_runner/wait_member.py` | 977 | member wait / scope-close watch |
+| `_runner/worktrees_git.py` | 1848 | worktree git operations |
+| `_watchdog/service.py` | 1098 | watchdog service / idle-exit notice |
+| `_tools/scope_lifecycle.py` | 4217 | `_scope_action_close()` :616 · `resume_paused_scope()` :3108 |
+| `_hooks/lifecycle.py` | 2536 | `_install_live_v295_scope_hooks()` :2452 (close-time hooks) |
+| `_protocols/topologies.py` | 1662 | 12 canonical topologies |
+
+Live wiring (Wave 29.5): `bus.scope_close` / `scope_cancel` (wrapped in `_hooks/lifecycle.py:2452`) run the close-time `repo_janitor` sweep, `.swarm/wiki` update, TDD tamper check, SSH devbox report and the async post-close `@steward` dispatch (`_hooks/live_wiring.py:673`, `ctx.register_idle_task`) off the critical path.
 
 **Repository:** `hermes-swarm-native` (`v23.0.0`, branch `v23-production-hardening`, HEAD `87df413`)  
 **Primary Modules Covered:**

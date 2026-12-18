@@ -50,7 +50,7 @@ supports it.
 | 27 | Issue/PR templates and code of conduct | **PASS** | `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, and `CODE_OF_CONDUCT.md` are present; YAML parses and links resolve. |
 | 28 | Support-bundle recipe (no secrets) | **PASS** | `scripts/support_bundle.py` builds a redacted zip (versions, bus counters, doctor, log tail); `docs/SUPPORT-BUNDLE.md` documents the command, contents, and omissions. `test_v25_ops_recovery.py::test_support_bundle_redacts_secrets_and_paths` plants a key/token/email/home path and asserts none survive. |
 | 29 | Dependency and supply-chain policy | **PASS** | `packages/plugin/pyproject.toml` declares `dependencies = []`, `requires-python = ">=3.11"`, no `[build-system]` and no optional/dependency groups; `hermes plugins validate packages/plugin --install-deps` prints `Validation passed.` and exits `0` on this host; the plugin runtime needs nothing beyond the standard library and the host Hermes runtime (PyYAML/FastAPI/Starlette/Uvicorn are host-provided; only the repo installer script and test suite import PyYAML). No vendored packages; desktop `plugin.js` is zero-dependency. |
-| 30 | Architecture dossiers regenerated for v25 | **UNVERIFIED** | `docs/architecture/01`–`06` are v23 behavioral dossiers with v24 addenda; `file:line` pointers were not regenerated against the v28 tree (v28 documentation lives in `docs/v28/`). |
+| 30 | Architecture dossiers regenerated for v25 | **PASS** | `docs/architecture/01`–`06` each carry a `v0.29` refresh section (Wave 29.5, 2026-12-18) with the current module map, LOC and verified `file:line` pointers measured against the `v0.29` tree (base `0965588`); schema claims were reconciled to `store_schema.py` (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables) and `verify_doc_truth.py` now checks them as live documents. |
 | 31 | No core files or bridge coupling | **PASS** | `git ls-files` has `0` files under `hermes-agent/` and `0` tracked `antigravity*` files; no static `import`/`from` of `antigravity*` exists under `packages/`. Host internals are accessed through the host API, not modified. |
 | 32 | Version frozen at `0.28.0` and tagged | **PASS** | All version-bearing files report `0.28.0`; the annotated tag `v0.28.0` names the release commit on `v28-master` (pushed to `origin`), and GitHub Release `v0.28.0` is published (non-draft). |
 | 33 | Marketplace listing | **UNVERIFIED** | The GitHub Release `v0.28.0` is published and the catalog entry `docs/v28/plugin-catalog-entry.yaml` carries version `0.28.0`, the release-commit SHA and the Rule 13 disclosure, but no catalog submission PR or marketplace listing exists yet. |
@@ -62,9 +62,11 @@ supports it.
 
 | Status | Count |
 |---|---:|
-| PASS | 34 |
-| UNVERIFIED | 2 |
+| PASS | 35 |
+| UNVERIFIED | 1 |
 | **Total** | **36** |
+
+Wave 29.5 closed row 30: `docs/architecture/01–06` now carry refreshed `v0.29` module maps and verified `file:line` pointers, and `scripts/verify_doc_truth.py` checks them live together with the wave-status / CHANGELOG-tagging assertions. The checklist is **35/36 PASS**; the only open row is **33** (external upstream catalog PR merge / marketplace listing — no catalog submission PR exists yet; the catalog entry `docs/v28/plugin-catalog-entry.yaml` carries `version: "0.28.0"`, the release-commit SHA and the Rule 13 disclosure).
 
 Wave 28.22 re-verified the marketplace-admission rows: rows 3 (clean-profile cold install, via
 `scripts/install.py --lifecycle` locally and in the 3-OS CI matrix + host-doctor CLI run) and 29
@@ -77,11 +79,9 @@ registration passed` (exit `0`) and `hermes plugins validate packages/plugin --i
 `Validation passed.` (exit `0`), with the manifest now declaring `provides_middleware: [tool_request]`
 so the "declared middleware" check matches registrations.
 
-Remaining UNVERIFIED rows (not claimed as PASS): **30** (v23/v24 architecture dossiers were not
-regenerated against v28 — v28 documentation lives in `docs/v28/`) and **33** (no catalog submission
-PR or marketplace listing is published yet; the catalog entry
-`docs/v28/plugin-catalog-entry.yaml` carries `version: "0.28.0"`, the release-commit SHA and the
-Rule 13 disclosure). The
+Remaining UNVERIFIED row (not claimed as PASS): **33** (no catalog submission PR or marketplace listing
+is published yet; the catalog entry `docs/v28/plugin-catalog-entry.yaml` carries `version: "0.28.0"`,
+the release-commit SHA and the Rule 13 disclosure). Row 30 was closed by Wave 29.5. The
 v25-gate narrative below is retained as historical context for the earlier rows:
 
 The repository was **release-ready on the v25 tested evidence, and `v25.0.0` is tagged at `d13d2d5`**:
