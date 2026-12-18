@@ -664,6 +664,23 @@ def _on_pre_llm_call(
                                                 replay_fn(rw_conn, root_id)
                                         finally:
                                             _rs._close_conn(rw_conn, force_close=rw_close)
+                        # Wave 29.1: flush timed resumption retries immediately on re-attach.
+                        snap_fn = getattr(ld, "resumption_retry_snapshot", None) if ld is not None else None
+                        flush_fn = getattr(ld, "flush_resumption_retries", None) if ld is not None else None
+                        if callable(snap_fn) and callable(flush_fn):
+                            pending_q = []
+                            with contextlib.suppress(Exception):
+                                pending_q = list(snap_fn() or [])
+                            if any(
+                                str(q.get("root_swarm_id") or "") in (root_id, "")
+                                or str(q.get("scope_id") or "") == root_id
+                                for q in pending_q
+                            ):
+                                rw_conn, rw_close = _rs._open_hook_conn(session_id)
+                                try:
+                                    flush_fn(rw_conn, root_id, ctx=_rs.get_plugin_ctx())
+                                finally:
+                                    _rs._close_conn(rw_conn, force_close=rw_close)
                 except Exception as exc:
                     logger.debug("pre_llm_call root owner rebind/replay skipped: %s", exc)
 

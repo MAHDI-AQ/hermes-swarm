@@ -488,7 +488,7 @@ def test_topo08_p3_verifier_pass_finalizes_a_verified_close(env, monkeypatch):
     assert scope["closed_by"] == "verifier"
 
 
-def test_topo08_non_pocket_scopes_do_not_autochain(env, monkeypatch):
+def test_topo08_non_pocket_scopes_now_use_python_baton_verifier(env, monkeypatch):
     conn = env["conn"]
     sid = "sw-topo08-c"
     _open_scope(conn, sid, tier="B")
@@ -496,8 +496,11 @@ def test_topo08_non_pocket_scopes_do_not_autochain(env, monkeypatch):
     monkeypatch.setattr(outer_loop, "spawn_step", lambda ctx, c, scope, step: spawned.append(step) or {"ok": True})
     builder_step = _builder_done(conn, sid)
     res = outer_loop.on_step_completed(None, conn, sid, builder_step)
-    assert res.get("action") != "p3_spawned_verifier"
-    assert spawned == []
+    # Wave 29.1: every B/C builder round dispatches a verifier via the Python baton
+    # (no longer P3-only); the P3 pocket keeps its own p3_spawned_verifier payload.
+    assert res.get("action") == "baton_spawned_verifier", res
+    assert res.get("baton_engine") is True
+    assert spawned == [int(res["verifier_step_id"])]
 
 
 # --------------------------------------------------------------------------- #

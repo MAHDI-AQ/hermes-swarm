@@ -715,6 +715,170 @@ class _StaleOwner(Exception):
         self.details: dict[str, Any] = dict(details)
 
 
+def _runtime_state_for_aliases() -> Any:
+    """Resolve runtime_state/session_maps for conversation-room alias resolution."""
+    pkg = (__package__ or "").rpartition(".")[0]
+    preferred: list[str] = []
+    if pkg:
+        preferred.append(f"{pkg}.runtime_state")
+    preferred.extend(["hermes_swarm.runtime_state", "swarm_bus_test_pkg.runtime_state", "plugin.runtime_state", "runtime_state"])
+    for name in preferred:
+        mod = sys.modules.get(name)
+        if mod is not None and callable(getattr(mod, "_room_key_for_session", None)):
+            return mod
+    # Any already-loaded module exposing the session-maps room API (first match).
+    for name, mod in list(sys.modules.items()):
+        if mod is not None and name.endswith(".runtime_state") and callable(getattr(mod, "_room_key_for_session", None)):
+            return mod
+    for name in preferred:
+        try:
+            mod = importlib.import_module(name)
+        except Exception:
+            continue
+        if callable(getattr(mod, "_room_key_for_session", None)):
+            return mod
+    for name in preferred:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    return None
+
+
+def _conversation_room_for(session_id: str) -> str:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    rs = _runtime_state_for_aliases()
+    if rs is None:
+        return ""
+    fn = getattr(rs, "_room_key_for_session", None)
+    room = ""
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            room = str(fn(sid) or "").strip()
+    if not room:
+        return ""
+    # An unbound session returns itself as the room; only a genuinely shared conversation
+    # binding is an alias (two distinct sessions in the same conversation).
+    bound = getattr(rs, "_SESSION_CONVERSATION", None)
+    if isinstance(bound, dict):
+        known = str(bound.get(sid) or "").strip()
+        if not known:
+            return "" if room == sid else room
+        return room
+    return "" if room == sid else room
+
+
+def _session_alias_chain(conn: Any, scope_id: str, session_id: str) -> set[str]:
+    """Full (child_session, tip_session_id, subagent_id, compaction-tip) alias closure."""
+    ids: set[str] = {str(session_id or "").strip()} - {""}
+    if not ids or conn is None or not scope_id:
+        return ids
+    with contextlib.suppress(Exception):
+        alias_fn = getattr(_t, "_tip_alias_for_session", None)
+        if callable(alias_fn):
+            alias = str(alias_fn(session_id) or "").strip()
+            if alias:
+                ids.add(alias)
+    for _ in range(5):
+        new_ids: set[str] = set()
+        for sid in list(ids):
+            try:
+                rows = conn.execute(
+                    "SELECT child_session, tip_session_id, subagent_id FROM roster WHERE scope_id = ? "
+                    "AND (child_session = ? OR (tip_session_id != '' AND tip_session_id = ?) OR COALESCE(subagent_id,'') = ?)",
+                    (scope_id, sid, sid, sid),
+                ).fetchall()
+            except Exception:
+                rows = []
+            for r in rows:
+                for val in (r["child_session"], r["tip_session_id"], r["subagent_id"]):
+                    v = str(val or "").strip()
+                    if v:
+                        new_ids.add(v)
+                with contextlib.suppress(Exception):
+                    alias_fn = getattr(_t, "_tip_alias_for_session", None)
+                    if callable(alias_fn):
+                        for key in (r["child_session"], r["tip_session_id"]):
+                            av = str(alias_fn(str(key or "")) or "").strip()
+                            if av:
+                                new_ids.add(av)
+        if new_ids <= ids:
+            break
+        ids |= new_ids
+    return ids
+
+
+def _submit_caller_owns(
+    conn: Any,
+    scope_id: str,
+    step: dict[str, Any],
+    canon_caller: str,
+    raw_session: str,
+    owner: str,
+) -> bool:
+    """True when caller is the owner directly or through the alias/conversation chain."""
+    clean_owner = str(owner or "").strip()
+    if not clean_owner:
+        return False
+    candidates = {str(canon_caller or "").strip(), str(raw_session or "").strip()} - {""}
+    if clean_owner in candidates:
+        return True
+    owner_aliases = _session_alias_chain(conn, scope_id, clean_owner)
+    step_sub_id = str(step.get("subagent_id") or "").strip()
+    if step_sub_id:
+        owner_aliases.add(step_sub_id)
+    for cand in candidates:
+        caller_aliases = _session_alias_chain(conn, scope_id, cand)
+        if caller_aliases & owner_aliases:
+            return True
+    # Conversation-root alias (semantic compaction rotates session id inside one chat).
+    owner_room = _conversation_room_for(clean_owner)
+    if owner_room:
+        for cand in candidates:
+            caller_room = _conversation_room_for(cand)
+            if caller_room and caller_room == owner_room:
+                return True
+        with contextlib.suppress(Exception):
+            pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
+            if isinstance(pkt, dict) and str(pkt.get("conversation_id") or "") == owner_room:
+                return True
+    return False
+
+
+def _active_step_lease_for_caller(
+    conn: Any,
+    scope_id: str,
+    step: dict[str, Any],
+    canon_caller: str,
+    raw_session: str,
+) -> bool:
+    """True when an unowned/reclaimed step still carries an active lease for this caller."""
+    if conn is None or not scope_id:
+        return False
+    sid = int(step.get("step_id") or 0)
+    if sid <= 0:
+        return False
+    aliases = _session_alias_chain(conn, scope_id, str(canon_caller or raw_session or ""))
+    for cand in (raw_session, canon_caller):
+        if cand:
+            aliases |= _session_alias_chain(conn, scope_id, str(cand))
+    holders = set(aliases) | {f"step:{sid}"}
+    now = time.time()
+    try:
+        rows = conn.execute(
+            "SELECT holder_session FROM claims WHERE scope_id = ? AND expires_ts > ?",
+            (scope_id, now),
+        ).fetchall()
+    except Exception:
+        return False
+    for r in rows:
+        holder = str(r["holder_session"] or "").strip()
+        if holder and holder in holders:
+            return True
+    return False
+
+
 def _step_generation(step: dict[str, Any]) -> tuple[int, int]:
     """``(run_token, owner_pid)`` stamped on a step by the run that owns it."""
     try:
@@ -740,12 +904,20 @@ def _assert_owner_generation(
     scope_id: str,
     canon_caller: str,
     judge_without_own_step: bool = False,
+    raw_session: str = "",
+    conn: Any = None,
 ) -> None:
     """Fail closed when the caller no longer owns the step's current run generation.
 
     A reclaim (watchdog restart-orphan requeue, retry, forced close) clears
     ``child_session``; before the fix any session could then submit ``done`` for the step,
     so a late runner overwrote the new owner's result and appended a duplicate message.
+
+    Wave 29.1: ownership is resolved across the full alias chain
+    (``child_session`` / ``tip_session_id`` / ``subagent_id`` / compaction tip /
+    conversation room) plus an active lease with matching run generation, so a
+    legitimate turn after a heartbeat or compaction is never bounced with a false
+    ``stale_owner`` while a genuinely reclaimed generation stays fenced out.
     """
     if judge_without_own_step:
         return
@@ -753,16 +925,22 @@ def _assert_owner_generation(
     owner = str(step.get("child_session") or "").strip()
     if not owner:
         if status in ("pending", "active"):
-            raise _StaleOwner(
-                "this step was reclaimed and is no longer assigned to you; "
-                "another teammate owns it now",
-                scope_id=scope_id,
-                step_id=int(step.get("step_id") or 0),
-                step_status=status,
-                reason="unowned_step",
-            )
-        return
-    if canon_caller and canon_caller != owner:
+            if _active_step_lease_for_caller(conn, scope_id, step, canon_caller, raw_session):
+                # Active lease still belongs to this caller's generation; fall through
+                # to the run-token fence below.
+                pass
+            else:
+                raise _StaleOwner(
+                    "this step was reclaimed and is no longer assigned to you; "
+                    "another teammate owns it now",
+                    scope_id=scope_id,
+                    step_id=int(step.get("step_id") or 0),
+                    step_status=status,
+                    reason="unowned_step",
+                )
+        else:
+            return
+    elif not _submit_caller_owns(conn, scope_id, step, canon_caller, raw_session, owner):
         raise _StaleOwner(
             "this step is owned by another teammate; your submission belongs to an "
             "earlier run generation",
@@ -1102,7 +1280,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     step_role = str(step.get("role_profile") or "").strip().lower()
     step_prof = _t._driver.resolve_role_profile(step_role)
     step_is_coord = _t._driver.is_coordinator_role(step_role)
-    if session_id and step_owner and canon_caller != step_owner and not judge_without_own_step:
+    if (
+        session_id
+        and step_owner
+        and not _submit_caller_owns(conn, scope_id, step, canon_caller, session_id, step_owner)
+        and not judge_without_own_step
+    ):
         is_owner_coord = caller_is_coord or canon_caller == str(scope_row.get("owner_session") or "")
         step_label = str(step.get("lane_key") or step.get("name") or step_role or step_owner)
         if is_owner_coord and not step_is_coord:
@@ -1128,7 +1311,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     # submit transaction below).
     try:
         _assert_owner_generation(
-            step, scope_id=scope_id, canon_caller=canon_caller, judge_without_own_step=judge_without_own_step
+            step,
+            scope_id=scope_id,
+            canon_caller=canon_caller,
+            judge_without_own_step=judge_without_own_step,
+            raw_session=session_id,
+            conn=conn,
         )
     except _StaleOwner as exc:
         _audit_stale_owner(conn, scope_id, step_id, canon_caller, exc)
@@ -1920,7 +2108,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         fresh = _t._driver._step_fetch(conn, scope_id, step_id) or step
         try:
             _assert_owner_generation(
-                fresh, scope_id=scope_id, canon_caller=canon_caller, judge_without_own_step=judge_without_own_step
+                fresh,
+                scope_id=scope_id,
+                canon_caller=canon_caller,
+                judge_without_own_step=judge_without_own_step,
+                raw_session=session_id,
+                conn=conn,
             )
         except _StaleOwner as exc:
             stale_owner_res.append({"error": str(exc), **exc.details})

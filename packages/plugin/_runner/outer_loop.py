@@ -16,6 +16,7 @@ from .state import (
     _json_loads,
     _mark_step_terminal,
     _read_config_value,
+    _runtime_cfg_flag,
     is_coordinator_role,
     logger,
     resolve_effective_write_policy,
@@ -695,6 +696,7 @@ def _retry_or_freeze_coder(
     failure_delta: str,
     attempt_hint: int = 1,
     allow_reshape: bool = True,
+    retry_brief: dict[str, Any] | None = None,
 ) -> dict:
     scope_id = str(scope["scope_id"])
     root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
@@ -725,7 +727,16 @@ def _retry_or_freeze_coder(
     )
     if not frozen:
         _release_holder_claims(conn, scope_id, f"step:{int(target_step_id)}")
-        _update_step_packet(conn, scope_id, int(target_step_id), {"failure_delta": failure_delta})
+        packet_patch: dict[str, Any] = {"failure_delta": failure_delta}
+        if isinstance(retry_brief, dict):
+            packet_patch.update(
+                {
+                    "retry_brief": retry_brief.get("retry_brief") or failure_delta,
+                    "failed_checks": retry_brief.get("failed_checks") or [],
+                    "falsifier": retry_brief.get("falsifier") or "",
+                }
+            )
+        _update_step_packet(conn, scope_id, int(target_step_id), packet_patch)
         # Prefer waking the SAME persistent teammate in-place with failure_delta when resumable
         is_resumable = bool(
             prev_member is not None
@@ -754,6 +765,7 @@ def _retry_or_freeze_coder(
                     "step_id": int(target_step_id),
                     "retry": retry_res,
                     "wake": wres,
+                    **({"retry_brief": retry_brief} if isinstance(retry_brief, dict) else {}),
                 }
         if prev_holder:
             _release_holder_claims(conn, scope_id, prev_holder)
@@ -778,6 +790,7 @@ def _retry_or_freeze_coder(
             "step_id": int(target_step_id),
             "retry": retry_res,
             "spawn": spawn_res,
+            **({"retry_brief": retry_brief} if isinstance(retry_brief, dict) else {}),
         }
     max_attempts = int(retry_res.get("max_attempts") or 2)
     att = int(retry_res.get("attempt") or attempt_hint)
@@ -991,6 +1004,673 @@ def _p3_finalize_verified_close(
         "closed_by": str(res.get("closed_by") or "verifier"),
         "turns_used": 3,
         "pocket_profile": "P3",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 29.1 — Deterministic Python Baton Engine
+#
+# Routine DAG transitions (downstream dispatch, builder->verifier, verifier
+# retry/close) execute in Python without waking an LLM @coordinator. Only
+# genuine structural exceptions (blocked/frozen lanes, merge conflicts, missing
+# plan/ledger obligations) route to a human/coordinator/primary wake.
+# ---------------------------------------------------------------------------
+BATON_HANDOFF_BUDGET_MS = 100.0
+
+
+def _baton_now_ms() -> float:
+    return time.monotonic() * 1000.0
+
+
+def _baton_ms_since(start_ms: float) -> float:
+    return round(max(0.0, _baton_now_ms() - start_ms), 2)
+
+
+def _baton_project_root(scope: dict, steps: list[dict] | None = None) -> str:
+    """Best-effort project root for integration/chore/ledger checks."""
+    spec = _json_loads((scope or {}).get("loop_spec_json"), {})
+    if isinstance(spec, dict):
+        root = str(spec.get("project_root") or spec.get("cwd") or "").strip()
+        if root:
+            return root
+    for st in steps or []:
+        pkt = _json_loads(st.get("work_packet_json"), {})
+        if not isinstance(pkt, dict):
+            continue
+        root = str(pkt.get("project_root") or pkt.get("cwd") or pkt.get("workspace_root") or "").strip()
+        if root:
+            return root
+    return ""
+
+
+def _baton_bus_root(conn: Any) -> str:
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            db_p = str(row[2] if len(row) > 2 else "").strip()
+            if db_p and db_p != ":memory:":
+                return os.path.dirname(os.path.abspath(db_p))
+    except Exception:
+        pass
+    return ""
+
+
+def _baton_step_is_builder(step: dict) -> bool:
+    role = str(step.get("role_profile") or "coder")
+    try:
+        prof = resolve_role_profile(role)
+        pkt = _json_loads(step.get("work_packet_json"), {})
+        eff = resolve_effective_write_policy(
+            prof,
+            allowed_paths=(pkt.get("allowed_paths") if isinstance(pkt, dict) else None),
+            read_only=(pkt.get("read_only") if isinstance(pkt, dict) else None),
+        )
+    except Exception:
+        return False
+    return bool(
+        eff.can_write
+        and not prof.can_judge
+        and not is_coordinator_role(prof.name)
+        and prof.name != "refinery"
+    )
+
+
+def _baton_has_live_coordinator(conn: Any, scope_id: str) -> bool:
+    """True when a coordinator/lead seat is present (managed coordination mode)."""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator','lead') "
+            "AND state != 'retired' LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _baton_builders(steps: list[dict]) -> list[dict]:
+    return [s for s in steps if _baton_step_is_builder(s)]
+
+
+def _baton_builders_all_done(builders: list[dict]) -> bool:
+    if not builders:
+        return False
+    return all(str(b.get("status") or "").lower() in ("done", "skipped") for b in builders)
+
+
+def _baton_builder_pairs(builders: list[dict]) -> list[list[int]]:
+    return [
+        [int(b.get("step_id") or 0), max(1, int(b.get("attempt") or 1))]
+        for b in builders
+        if int(b.get("step_id") or 0) > 0
+    ]
+
+
+def _baton_signature(pairs: list[list[int]]) -> str:
+    return json.dumps(sorted(pairs), separators=(",", ":"))
+
+
+def _baton_verifier_pairs(conn: Any, scope_id: str) -> set[tuple[int, int]]:
+    """Every (builder_step_id, attempt) already covered by a live/recorded verifier."""
+    pairs: set[tuple[int, int]] = set()
+    try:
+        rows = conn.execute(
+            "SELECT step_id, role_profile, status, work_packet_json FROM steps WHERE scope_id = ?",
+            (scope_id,),
+        ).fetchall()
+    except Exception:
+        return pairs
+    for r in rows:
+        prof = resolve_role_profile(str(r["role_profile"] or ""))
+        if not prof.can_judge:
+            continue
+        if str(r["status"] or "").lower() in ("skipped", "cancelled", "canceled", "failed"):
+            continue
+        pkt = _json_loads(r["work_packet_json"], {})
+        if not isinstance(pkt, dict):
+            continue
+        raw_all = pkt.get("baton_verify_pairs")
+        target = int(pkt.get("verify_of_step") or pkt.get("target_step_id") or 0)
+        att = max(1, int(pkt.get("verify_of_attempt") or 1))
+        if str(r["status"] or "").lower() == "done":
+            # A completed verifier round only covers its builder attempts when it PASSED.
+            # A FAIL verdict led to a retry round and must not suppress the next verifier.
+            passed = False
+            try:
+                if target > 0:
+                    vrow = conn.execute(
+                        "SELECT meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND attempt = ? "
+                        "AND type = 'verdict' ORDER BY id DESC LIMIT 1",
+                        (scope_id, target, att),
+                    ).fetchone()
+                    if vrow is not None:
+                        vmeta = _json_loads(vrow["meta_json"], {})
+                        passed = "PASS" in str((vmeta or {}).get("verdict") or "").upper()
+            except Exception:
+                passed = False
+            if not passed:
+                continue
+        if isinstance(raw_all, list) and raw_all:
+            for pair in raw_all:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    with contextlib.suppress(Exception):
+                        pairs.add((int(pair[0]), int(pair[1])))
+        if target > 0:
+            pairs.add((target, att))
+    return pairs
+
+
+def _baton_run_chore(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    scope_id: str,
+    steps: list[dict],
+) -> dict[str, Any] | None:
+    """Run the @chore auto-format sweep once before verifier dispatch (when enabled)."""
+    spec = _json_loads(scope.get("loop_spec_json"), {})
+    if isinstance(spec, dict) and spec.get("chore_sweep") is False:
+        return None
+    if not _runtime_cfg_flag(ctx, "chore_sweep", True):
+        return None
+    if not _runtime_cfg_flag(ctx, "auto_format", True):
+        return None
+    proj = _baton_project_root(scope, steps)
+    if not proj or not os.path.isdir(proj):
+        return None
+    # Idempotent: one sweep artifact per scope is enough for the verifier round.
+    with contextlib.suppress(Exception):
+        if conn.execute(
+            "SELECT 1 FROM artifacts WHERE scope_id = ? AND name = ? LIMIT 1",
+            (scope_id, f"chore_sweep:{scope_id}"),
+        ).fetchone() is not None:
+            return None
+    chore_mod = None
+    try:
+        from . import chore_crew as chore_mod  # type: ignore[import-not-found]
+    except Exception:
+        try:
+            from _runner import chore_crew as chore_mod  # type: ignore[no-redef]
+        except Exception:
+            chore_mod = None
+    if chore_mod is None:
+        return None
+    try:
+        sweep = chore_mod.run_chore_sweep(proj)
+    except Exception:
+        return None
+    summary = {
+        "ok": bool(sweep.get("ok")),
+        "summary": str(sweep.get("summary") or ""),
+        "ran": [r.get("tool") for r in (sweep.get("ran") or [])],
+        "debug_prints_removed": int((sweep.get("debug_cleanup") or {}).get("removed_count") or 0),
+        "parity_ok": bool((sweep.get("parity") or {}).get("ok")),
+    }
+    if summary["ran"] or summary["debug_prints_removed"] or not summary["parity_ok"]:
+        with contextlib.suppress(Exception):
+            art_ch = getattr(_bus, "artifact_add", None)
+            if callable(art_ch):
+                art_ch(
+                    conn,
+                    scope_id,
+                    "baton",
+                    f"chore_sweep:{scope_id}",
+                    "report",
+                    json.dumps({"summary": summary, "sweep": sweep}, ensure_ascii=False)[:20000],
+                    meta={"kind": "chore_sweep", **summary},
+                )
+    return summary
+
+
+def _baton_dispatch_verifier(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    scope_id: str,
+    steps: list[dict],
+    builders: list[dict],
+) -> dict[str, Any] | None:
+    """Create + spawn the independent verifier for the current builder round."""
+    pairs = _baton_builder_pairs(builders)
+    existing_pairs = _baton_verifier_pairs(conn, scope_id)
+    need = [(sid, att) for sid, att in pairs if (int(sid), int(att)) not in existing_pairs]
+    if not need:
+        return None
+    # Target the owning builder for the first uncovered attempt so FAIL retry_brief
+    # routes directly home; the packet also carries every pair in the round.
+    target_sid, target_att = need[0]
+    target = next((b for b in builders if int(b.get("step_id") or 0) == target_sid), builders[0])
+    lane = str(target.get("lane_key") or target.get("name") or f"step-{target_sid}")
+    coder_sid = str(target.get("child_session") or "")
+    acceptance_cmds = []
+    for b in builders:
+        bpkt = _json_loads(b.get("work_packet_json"), {})
+        b_acc = bpkt.get("acceptance_cmd") if isinstance(bpkt, dict) else ""
+        acceptance_cmds.append(str(b.get("evidence_cmd") or b_acc or "").strip())
+    acceptance = " && ".join(dict.fromkeys(c for c in acceptance_cmds if c))
+    # Reuse the existing persistent verifier seat when available so its warm
+    # context/route is resumed instead of spawning a duplicate verifier.
+    existing_v = None
+    with contextlib.suppress(Exception):
+        existing_v = conn.execute(
+            "SELECT role_name, child_session FROM roster WHERE scope_id = ? AND role_profile = 'verifier' "
+            "AND state != 'retired' ORDER BY (state IN ('waiting','standby','idle','sleeping','active')) DESC, started_ts ASC LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+    v_lane = str(existing_v["role_name"]) if existing_v is not None and existing_v["role_name"] else f"verify-{lane}"
+    sig = _baton_signature(pairs)
+    first_chore = _baton_run_chore(ctx, conn, scope, scope_id, steps)
+    v_step_id = _create_step(
+        conn,
+        scope_id,
+        name=v_lane,
+        role_profile="verifier",
+        objective=(
+            f"Independently verify the completed builder round ({', '.join(str(b.get('lane_key') or b.get('name') or b.get('step_id')) for b in builders)}) "
+            "for this scope. Run the acceptance checks and submit PASS or FAIL with verdict_data."
+        ),
+        acceptance_cmd=acceptance,
+        lane_key=v_lane,
+        extra_packet={
+            "verify_of_step": int(target_sid),
+            "target_step_id": int(target_sid),
+            "verify_of_attempt": int(target_att),
+            "coder_session": coder_sid,
+            "baton_engine": True,
+            "baton_signature": sig,
+            "baton_verify_pairs": pairs,
+            "verify_all_builders": [int(b.get("step_id") or 0) for b in builders],
+            "verify_all_attempts": {str(b.get("step_id") or 0): max(1, int(b.get("attempt") or 1)) for b in builders},
+        },
+    )
+    if int(v_step_id or 0) <= 0:
+        return None
+    spawn_res = spawn_step(ctx, conn, scope_id, int(v_step_id))
+    out: dict[str, Any] = {
+        "ok": True,
+        "action": "baton_spawned_verifier",
+        "scope_id": scope_id,
+        "verified_step_id": int(target_sid),
+        "verifier_step_id": int(v_step_id),
+        "verifier_pairs": pairs,
+        "baton_engine": True,
+        "turns_used": 2,
+        "spawn": spawn_res,
+    }
+    if first_chore:
+        out["chore"] = first_chore
+    return out
+
+
+def _verdict_retry_payload(verdict_art: dict | None, reason_text: str) -> dict[str, Any]:
+    """Structured retry_brief (failed_checks + falsifier) from a FAIL verdict artifact."""
+    meta = _json_loads((verdict_art or {}).get("meta_json"), {})
+    if not isinstance(meta, dict):
+        meta = {}
+    vd = meta.get("verdict_data") if isinstance(meta.get("verdict_data"), dict) else {}
+    failed_checks = vd.get("failed_checks") or meta.get("failed_checks") or []
+    falsifier = str(vd.get("falsifier") or meta.get("falsifier") or "").strip()
+    brief = ""
+    fmt = getattr(_bus, "format_retry_directives", None)
+    if callable(fmt):
+        with contextlib.suppress(Exception):
+            brief = str(
+                fmt(
+                    failed_checks=failed_checks,
+                    falsifier=falsifier,
+                    summary=str(reason_text or ""),
+                    feedback=str(reason_text or ""),
+                )
+                or ""
+            )
+    if not brief:
+        brief = str(reason_text or "").strip()
+    return {
+        "retry_brief": brief[:2400],
+        "failed_checks": list(failed_checks) if isinstance(failed_checks, list) else failed_checks,
+        "falsifier": falsifier[:800],
+        "verdict_source": str((verdict_art or {}).get("name") or "verdict"),
+    }
+
+
+def _baton_required_items_status(scope: dict, scope_id: str, steps: list[dict]) -> dict[str, Any]:
+    """Check required PLAN.json / ledger.json items for the scope (pass by default when absent)."""
+    pending: list[str] = []
+    checked: list[str] = []
+    proj = _baton_project_root(scope, steps)
+    if not proj or not os.path.isdir(proj):
+        return {"ok": True, "pending": pending, "checked": checked, "project_root": proj}
+    # Ledger: every declared item must have passes=true.
+    ledger_path = os.path.join(proj, ".swarm", "brain", "ledger.json")
+    if os.path.isfile(ledger_path):
+        with contextlib.suppress(Exception):
+            data = json.loads(open(ledger_path, encoding="utf-8", errors="replace").read())
+            items = data.get("items") if isinstance(data, dict) else data
+            if isinstance(items, list):
+                for raw in items:
+                    if not isinstance(raw, dict):
+                        continue
+                    lid = str(raw.get("id") or "").strip()
+                    if not lid:
+                        continue
+                    checked.append(f"ledger:{lid}")
+                    if not bool(raw.get("passes")):
+                        pending.append(f"ledger:{lid}")
+    # PLAN.json: required workstreams / items must be done/passed.
+    plan_candidates = (
+        os.path.join(proj, ".swarm", "brain", "missions", scope_id, "coordinator", "PLAN.json"),
+        os.path.join(proj, ".swarm", "brain", "coordinator", "PLAN.json"),
+        os.path.join(proj, ".swarm", "brain", "PLAN.json"),
+    )
+    done_words = {"done", "passed", "pass", "verified", "complete", "completed"}
+
+    def _item_done(entry: Any) -> bool:
+        if isinstance(entry, dict):
+            if "passes" in entry:
+                return bool(entry.get("passes"))
+            if "done" in entry:
+                return bool(entry.get("done"))
+            return str(entry.get("status") or "").lower() in done_words
+        return str(entry or "").lower() in done_words
+
+    for ppath in plan_candidates:
+        if not os.path.isfile(ppath):
+            continue
+        with contextlib.suppress(Exception):
+            plan = json.loads(open(ppath, encoding="utf-8", errors="replace").read())
+            if isinstance(plan, dict):
+                req = plan.get("required_items")
+                if isinstance(req, list):
+                    for idx, entry in enumerate(req):
+                        label = str((entry.get("id") or entry.get("name") if isinstance(entry, dict) else entry) or f"item-{idx}")
+                        checked.append(f"plan:{label}")
+                        if isinstance(entry, dict) and entry.get("required") is False:
+                            continue
+                        if not _item_done(entry):
+                            pending.append(f"plan:{label}")
+                items = plan.get("items")
+                if isinstance(items, list):
+                    for idx, entry in enumerate(items):
+                        if isinstance(entry, dict) and bool(entry.get("required")):
+                            label = str(entry.get("id") or entry.get("name") or f"item-{idx}")
+                            checked.append(f"plan:{label}")
+                            if not _item_done(entry):
+                                pending.append(f"plan:{label}")
+                wss = plan.get("workstreams")
+                if isinstance(wss, list):
+                    for idx, ws in enumerate(wss):
+                        if isinstance(ws, dict) and bool(ws.get("required")):
+                            label = str(ws.get("id") or ws.get("name") or f"ws-{idx}")
+                            checked.append(f"plan:{label}")
+                            if not _item_done(ws):
+                                pending.append(f"plan:{label}")
+        break
+    return {
+        "ok": not pending,
+        "pending": pending,
+        "checked": checked,
+        "project_root": proj,
+    }
+
+
+def _baton_integrate_scope_worktrees(
+    conn: Any,
+    scope_id: str,
+    *,
+    project_root: str,
+    bus_root: str,
+) -> dict[str, Any]:
+    """Call integrate_scope_worktrees (includes VER-02 combined-tree verification)."""
+    fn = None
+    try:
+        from . import worktrees_handback as _wh  # type: ignore[import-not-found]
+        fn = getattr(_wh, "integrate_scope_worktrees", None)
+    except Exception:
+        try:
+            from _runner import worktrees_handback as _wh  # type: ignore[no-redef]
+            fn = getattr(_wh, "integrate_scope_worktrees", None)
+        except Exception:
+            fn = None
+    if not callable(fn):
+        return {"ok": True, "skipped": "integrate_unavailable"}
+    try:
+        res = fn(conn, scope_id, bus_root=bus_root, project_root=project_root)
+        return res if isinstance(res, dict) else {"ok": True, "result": res}
+    except Exception as exc:
+        return {"ok": False, "error": f"integration failed: {exc}", "error_code": "integration_error"}
+
+
+def _baton_record_completion_receipt(
+    conn: Any,
+    scope: dict,
+    scope_id: str,
+    *,
+    project_root: str,
+    integration: dict[str, Any],
+    verdict_text: str = "",
+    closed_by: str = "verifier",
+) -> dict[str, Any]:
+    steps = _steps_in_scope(conn, scope_id)
+    receipt: dict[str, Any] = {
+        "v": 1,
+        "scope_id": scope_id,
+        "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+        "goal": _clip(_scope_goal_text(scope), 400),
+        "state": "closed",
+        "closed_by": closed_by,
+        "verified": True,
+        "summary": _clip(verdict_text or str(scope.get("summary") or ""), 1200),
+        "project_root": project_root,
+        "steps": [
+            {
+                "step_id": int(s.get("step_id") or 0),
+                "name": str(s.get("lane_key") or s.get("name") or ""),
+                "role": str(s.get("role_profile") or ""),
+                "status": str(s.get("status") or ""),
+                "attempt": int(s.get("attempt") or 1),
+            }
+            for s in steps
+        ],
+        "integration": integration,
+        "created_ts": time.time(),
+        "baton_engine": True,
+    }
+    art_id = 0
+    with contextlib.suppress(Exception):
+        art_fn = getattr(_bus, "artifact_add", None)
+        if callable(art_fn):
+            body = json.dumps(receipt, ensure_ascii=False)[:20000]
+            art = art_fn(
+                conn,
+                scope_id,
+                closed_by,
+                "completion-receipt.json",
+                "report",
+                body,
+                meta={"kind": "completion_receipt", "verified": True},
+            )
+            if isinstance(art, dict):
+                art_id = int(art.get("id") or 0)
+            elif isinstance(art, (list, tuple)) and art:
+                art_id = int(art[0] or 0)
+    receipt["receipt_artifact_id"] = art_id
+    return receipt
+
+
+def _baton_verified_close(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    *,
+    verified_step_id: int,
+    verdict_text: str = "",
+    verdict_art: dict | None = None,
+) -> dict[str, Any] | None:
+    """Zero-token verifier PASS completion: integrate, receipt, close verified, resume Primary once."""
+    scope_id = str(scope.get("scope_id") or "")
+    if not scope_id:
+        return None
+    scope = _bus.scope_get(conn, scope_id) or scope
+    if str(scope.get("state") or "") in ("closed", "closing") or scope.get("closed_ts"):
+        return None
+    if _scope_suspended(conn, scope, scope_id):
+        return None
+    tier = str(scope.get("tier") or "B").upper()
+    if tier not in ("B", "C"):
+        return None
+    if _scope_needs_refinery(conn, scope_id):
+        # Multi-mutator integration refinery must run first (existing path owns it).
+        return None
+    steps = _steps_in_scope(conn, scope_id)
+    builders = _baton_builders(steps)
+    if builders and not _baton_builders_all_done(builders):
+        return None
+    items = _baton_required_items_status(scope, scope_id, steps)
+    if not items.get("ok"):
+        return {
+            "ok": True,
+            "action": "baton_plan_items_pending",
+            "scope_id": scope_id,
+            "verified_step_id": int(verified_step_id),
+            "pending_items": items.get("pending") or [],
+            "checked_items": items.get("checked") or [],
+            "baton_engine": True,
+        }
+    proj = str(items.get("project_root") or _baton_project_root(scope, steps) or "")
+    integration = _baton_integrate_scope_worktrees(
+        conn,
+        scope_id,
+        project_root=proj,
+        bus_root=_baton_bus_root(conn),
+    )
+    if integration.get("ok") is False:
+        # Genuine merge/integration conflict is an exception-only coordinator/primary wake.
+        target = str(scope.get("owner_session") or "")
+        with contextlib.suppress(Exception):
+            coord = conn.execute(
+                "SELECT child_session FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator','lead') "
+                "AND state != 'retired' ORDER BY started_ts DESC LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            if coord is not None and coord["child_session"]:
+                target = str(coord["child_session"])
+        if target:
+            notify_owner_or_wake(
+                conn,
+                str(scope.get("root_swarm_id") or scope_id),
+                scope_id,
+                target,
+                f"[Baton] Integration blocked scope {scope_id}: "
+                f"{integration.get('apply_error') or integration.get('error') or 'merge conflict'}",
+                ctx=ctx,
+                audience="coordinator" if target != str(scope.get("owner_session") or "") else "primary",
+                by_session=f"step:{verified_step_id}",
+            )
+        return {
+            "ok": True,
+            "action": "baton_integration_blocked",
+            "scope_id": scope_id,
+            "integration": integration,
+            "baton_engine": True,
+        }
+    summary_txt = _clip(
+        f"Verified close: step #{int(verified_step_id)} passed independent verification"
+        + (f". {verdict_text}" if verdict_text else ""),
+        400,
+    ) or "Verified close by Python baton engine."
+    close_fn = getattr(_bus, "scope_close", None)
+    if not callable(close_fn):
+        return None
+    try:
+        res = close_fn(conn, scope_id, "verifier", summary=summary_txt)
+    except Exception as exc:
+        logger.debug("baton verified close failed (%s): %s", scope_id, exc)
+        return None
+    if not isinstance(res, dict) or not res.get("closed"):
+        return {
+            "ok": True,
+            "action": "baton_close_blocked",
+            "scope_id": scope_id,
+            "close": res if isinstance(res, dict) else {},
+            "baton_engine": True,
+        }
+    scope_after = _bus.scope_get(conn, scope_id) or scope
+    closed_by = str(res.get("closed_by") or "verifier")
+    verified = bool(res.get("verified", True))
+    # Persist the root scope digest (closed child scopes already write one into the parent).
+    with contextlib.suppress(Exception):
+        digest_txt = str(res.get("digest") or _compile_scope_digest(conn, scope_after, _steps_in_scope(conn, scope_id)))
+        if digest_txt and not scope_after.get("parent_scope_id"):
+            now_dig = time.time()
+            dig_producer = str(scope_after.get("owner_session") or closed_by)
+            conn.execute(
+                "UPDATE artifacts SET body=?, producer_session=?, created_ts=? "
+                "WHERE scope_id=? AND step_id=0 AND attempt=1 AND name=? AND type='scope_digest'",
+                (digest_txt, dig_producer, now_dig, scope_id, f"scope_digest:{scope_id}"),
+            )
+            exists = conn.execute(
+                "SELECT 1 FROM artifacts WHERE scope_id=? AND name=? AND type='scope_digest' LIMIT 1",
+                (scope_id, f"scope_digest:{scope_id}"),
+            ).fetchone()
+            if exists is None:
+                rw = getattr(_bus, "_run_immediate", None)
+                def _ins() -> None:
+                    conn.execute(
+                        "INSERT INTO artifacts (scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts) "
+                        "VALUES (?, 0, 1, ?, 'scope_digest', ?, '{}', '', ?, ?)",
+                        (scope_id, f"scope_digest:{scope_id}", digest_txt, dig_producer, now_dig),
+                    )
+                if callable(rw):
+                    rw(conn, _ins)
+                else:
+                    _db_write(conn, _ins)
+    receipt = _baton_record_completion_receipt(
+        conn,
+        scope_after,
+        scope_id,
+        project_root=proj,
+        integration=integration,
+        verdict_text=verdict_text,
+        closed_by=closed_by,
+    )
+    # Resume Primary exactly once with the final deliverable receipt.
+    owner_sid = str(scope_after.get("owner_session") or "")
+    root_id = str(scope_after.get("root_swarm_id") or scope_id)
+    primary_resumed = False
+    if owner_sid:
+        message = (
+            f"[System note: swarm scope={scope_id} final=1 kind=scope_closed]\n"
+            f"Swarm completed, verified, and closed by the Python baton engine.\n\n"
+            f"Summary:\n{summary_txt}\n\n"
+            f"Receipt: completion-receipt.json (artifact #{int(receipt.get('receipt_artifact_id') or 0)})"
+        )
+        wres = notify_owner_or_wake(
+            conn,
+            root_id,
+            scope_id,
+            owner_sid,
+            message,
+            ctx=ctx,
+            audience="primary",
+            by_session="baton",
+            allow_closed=True,
+            bypass_dedup=True,
+        )
+        primary_resumed = bool(isinstance(wres, dict) and (wres.get("woke") or wres.get("steered") or wres.get("queued")))
+        signal_board_event()
+    return {
+        "ok": True,
+        "action": "baton_verified_close",
+        "scope_id": scope_id,
+        "verified_step_id": int(verified_step_id),
+        "closed": True,
+        "verified": verified,
+        "closed_by": closed_by,
+        "integration": integration,
+        "completion_receipt": receipt,
+        "receipt_artifact_id": int(receipt.get("receipt_artifact_id") or 0),
+        "primary_resumed": primary_resumed,
+        "turns_used": 3,
+        "baton_engine": True,
     }
 
 
@@ -1641,23 +2321,41 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 verdict_val = str(meta.get("verdict") or verdict_art.get("name") or "").upper()
                 reason = str(verdict_art.get("body") or "")
             if "FAIL" in verdict_val:
-                return _retry_or_freeze_coder(
+                retry_payload = _verdict_retry_payload(verdict_art, reason)
+                res = _retry_or_freeze_coder(
                     ctx,
                     conn,
                     scope,
                     target_step_id,
                     reason or "verifier failed",
-                    failure_delta=reason or "Previous verifier attempt failed.",
+                    failure_delta=retry_payload["retry_brief"] or "Previous verifier attempt failed.",
                     attempt_hint=target_attempt,
+                    retry_brief=retry_payload,
                 )
-            if _is_p3_pocket(scope) and status == "done" and "PASS" in verdict_val:
-                # Turn 3 of the pocket: an independent PASS on the builder's own tree is the
-                # whole close condition, so finalize without waking the coordinator.
-                p3_closed = _p3_finalize_verified_close(
-                    ctx, conn, scope, verified_step_id=target_step_id, verdict_text=reason
-                )
-                if p3_closed is not None:
-                    return p3_closed
+                if isinstance(res, dict):
+                    res.setdefault("baton_engine", True)
+                    res.setdefault("owned_by_step_id", int(target_step_id))
+                return res
+            if "PASS" in verdict_val and status == "done":
+                if _is_p3_pocket(scope):
+                    # Turn 3 of the pocket: an independent PASS on the builder's own tree is the
+                    # whole close condition, so finalize without waking the coordinator.
+                    p3_closed = _p3_finalize_verified_close(
+                        ctx, conn, scope, verified_step_id=target_step_id, verdict_text=reason
+                    )
+                    if p3_closed is not None:
+                        return p3_closed
+                else:
+                    baton_closed = _baton_verified_close(
+                        ctx,
+                        conn,
+                        scope,
+                        verified_step_id=target_step_id,
+                        verdict_text=reason,
+                        verdict_art=verdict_art,
+                    )
+                    if baton_closed is not None:
+                        return baton_closed
 
     # 2a-race. Read-only race_group winner cancels sibling racers cleanly
     rg_name = str(step.get("race_group") or packet.get("race_group") or "").strip()
@@ -1720,12 +2418,16 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 if sib_id:
                     _mark_step_terminal(conn, scope_id, sib_id, "skipped")
 
-    # 2b. Unblock any pending queued steps whose dependencies are now satisfied (including on_fail),
-    # and cascade terminal failed/cancelled upstream dependencies so impossible pending steps never strand.
+    # 2b. Zero-token baton downstream dispatch: unblock any queued step whose dependencies are
+    # satisfied (including on_fail) and spawn/wake it immediately in Python. Cascade terminal
+    # failed/cancelled upstream dependencies so impossible pending steps never strand. An LLM
+    # coordinator is only notified if Python dispatch itself fails (exception-only wake).
     if status in ("done", "skipped", "failed", "blocked", "cancelled") and scope.get("state") == "open" and not scope.get("closed_ts"):
+        baton_start = _baton_now_ms()
         pending_steps = conn.execute(
-            "SELECT * FROM steps WHERE scope_id = ? AND status = 'pending' "
-            "AND (child_session IS NULL OR child_session = '') ORDER BY step_id ASC",
+            "SELECT * FROM steps WHERE scope_id = ? AND ("
+            "(status = 'pending' AND (child_session IS NULL OR child_session = '')) OR status = 'waiting'"
+            ") ORDER BY step_id ASC",
             (scope_id,),
         ).fetchall()
         if pending_steps:
@@ -1740,31 +2442,52 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             }
             failed_ids = {k for k, v in st_by_id.items() if v in ("failed", "cancelled")}
             ready_names: list[str] = []
+            dispatched: list[dict[str, Any]] = []
             for ps_row in pending_steps:
                 ps = dict(ps_row)
+                ps_id = int(ps["step_id"])
+                if ps_id == int(step_id):
+                    continue
                 ps_deps = _load_depends_on_expr(ps.get("depends_on_json"))
                 dep_ids = _dep_step_ids(ps_deps)
                 ps_pkt = _json_loads(ps.get("work_packet_json"), {})
-                if not dep_ids:
-                    if ps_pkt.get("auto_spawn_on_ready") and ctx is not None:
-                        sp_res = spawn_step(ctx, conn, scope_id, int(ps["step_id"]))
-                        if isinstance(sp_res, dict) and sp_res.get("launched"):
-                            continue
-                        ps_name = str(ps.get("lane_key") or ps.get("name") or ps["step_id"])
-                        ready_names.append(f"@{ps_name}")
+                if str(ps.get("status") or "").lower() == "waiting" and _has_open_escalation(ps):
+                    continue
+                if str(ps.get("status") or "").lower() == "waiting" and not str(ps.get("child_session") or "").strip():
                     continue
                 if failed_ids and (set(dep_ids) & failed_ids) and not _deps_satisfied_compat(ps, optimistic_nonfailed):
-                    _update_step_packet(conn, scope_id, int(ps["step_id"]), {"upstream_failed": int(step_id)})
-                    _mark_step_terminal(conn, scope_id, int(ps["step_id"]), "skipped")
+                    _update_step_packet(conn, scope_id, ps_id, {"upstream_failed": int(step_id)})
+                    _mark_step_terminal(conn, scope_id, ps_id, "skipped")
                     continue
-                if _deps_satisfied_compat(ps, st_by_id):
-                    if ps_pkt.get("auto_spawn_on_ready"):
-                        if ctx is not None:
-                            sp_res = spawn_step(ctx, conn, scope_id, int(ps["step_id"]))
-                            if isinstance(sp_res, dict) and sp_res.get("launched"):
-                                continue
-                        ps_name = str(ps.get("lane_key") or ps.get("name") or ps["step_id"])
-                        ready_names.append(f"@{ps_name}")
+                if dep_ids and not _deps_satisfied_compat(ps, st_by_id):
+                    continue
+                if ctx is not None:
+                    sp_res: Any = None
+                    try:
+                        sp_res = spawn_step(ctx, conn, scope_id, ps_id)
+                    except Exception as exc:
+                        logger.debug("baton downstream spawn failed (%s / #%s): %s", scope_id, ps_id, exc)
+                        sp_res = {"ok": False, "error": str(exc)}
+                    if isinstance(sp_res, dict) and sp_res.get("ok") is not False:
+                        dispatched.append({"step_id": ps_id, "spawn": sp_res})
+                        continue
+                ps_name = str(ps.get("lane_key") or ps.get("name") or ps_id)
+                ready_names.append(f"@{ps_name}")
+            if dispatched:
+                signal_board_event()
+                return _with_topology_result(
+                    {
+                        "ok": True,
+                        "action": "baton_dispatched_downstream",
+                        "scope_id": scope_id,
+                        "from_step_id": int(step_id),
+                        "dispatched_step_ids": [d["step_id"] for d in dispatched],
+                        "dispatches": dispatched,
+                        "baton_engine": True,
+                        "baton_ms": _baton_ms_since(baton_start),
+                    },
+                    topo_state,
+                )
             if ready_names:
                 coord_r = conn.execute(
                     "SELECT role_name, child_session FROM roster "
@@ -1802,6 +2525,26 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     "verifier_step_id": int(chain.get("verifier_step_id") or 0),
                     "conflict_files": list(chain.get("conflict_files") or []),
                     "spawn": spawn_step(ctx, conn, scope_id, ref_id)}
+
+    # 2d. Zero-token baton builder->verifier transition: when every builder lane is done,
+    # run the optional chore sweep (when enabled) and dispatch the independent verifier in Python.
+    if (
+        status == "done"
+        and not step_prof.can_judge
+        and scope.get("state") == "open"
+        and not scope.get("closed_ts")
+        and str(scope.get("tier") or "B").upper() in ("B", "C")
+        and not _baton_has_live_coordinator(conn, scope_id)
+    ):
+        baton_start = _baton_now_ms()
+        cur_steps = _steps_in_scope(conn, scope_id)
+        builders = _baton_builders(cur_steps)
+        if builders and _baton_builders_all_done(builders) and not _scope_needs_refinery(conn, scope_id):
+            ver_res = _baton_dispatch_verifier(ctx, conn, scope, scope_id, cur_steps, builders)
+            if ver_res is not None:
+                ver_res["baton_ms"] = _baton_ms_since(baton_start)
+                signal_board_event()
+                return _with_topology_result(ver_res, topo_state)
 
     # 3. Check if all steps in scope are terminal (done/skipped) using atomic CAS helpers
     steps = _steps_in_scope(conn, scope_id)
