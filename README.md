@@ -7,7 +7,7 @@ Hermes Desktop cockpit shows the same session as a live board, member grid, arti
 graph.
 
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
-it has no runtime dependency on `antigravity-hermes-bridge`.
+it is a standalone plugin with no bridge runtime dependency.
 
 > **Status:** `0.28.0` — the v28 release is integrated on `v28-master`; the annotated tag `v0.28.0`
 > names release commit R1 `405e468`, the GitHub Release `v0.28.0` is published (non-draft) and the
@@ -19,6 +19,7 @@ it has no runtime dependency on `antigravity-hermes-bridge`.
 > attached; scope closed `verified=true`). R1 also carries the explicit-only opt-in fix (`c4acfe0`:
 > arm only on explicit `/swarm` or the exact skill marker) and passed CI run `50055656162` 8/8.
 > See [docs/v28/IMPLEMENTATION-LOG.md](docs/v28/IMPLEMENTATION-LOG.md) for the authoritative status.
+> **v0.29 is in development** on top of the released v28 line; see [docs/ROADMAP.md](docs/ROADMAP.md).
 > The previous released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
 > before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
 > `d13d2d5`** on `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02,
@@ -311,6 +312,9 @@ this plugin's control. Full details, retention, and deletion steps are in [PRIVA
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR expectations.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — participation rules and how to report conduct issues.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map, storage, hooks, tools, and Board API.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — release roadmap and active work.
+- [docs/v28/README.md](docs/v28/README.md) — v28 wave ledger and evidence index.
+- [CHANGELOG.md](CHANGELOG.md) — versioned release notes.
 - [docs/v25/plan.md](docs/v25/plan.md) — the v25 production-readiness plan and current gaps.
 
 ## Layout
