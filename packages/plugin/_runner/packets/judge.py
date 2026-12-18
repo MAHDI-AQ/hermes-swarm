@@ -16,20 +16,19 @@ DEFAULT_RUBRIC: tuple[str, ...] = (
 
 #: Wave 29.4 — source clauses the verifier must falsify, not merely re-test.
 OBLIGATION_FALSIFICATION_CLASSES: tuple[str, ...] = (
-    "Precedence & Ordering Rules (check A before validating B)",
-    "Initialization, Runtime & Storage Invariants (DB pragmas, env defaults, signal/SIGTERM shutdown)",
-    "Negative Constraints & Security/Output Escaping (never emit substring X, raw interpolation)",
-    "Concurrency & Idempotency Under Contention (parallel writes, duplicate keys, lost updates)",
-    "Quantitative, Citation & Completeness Rules (prose/table math, required sections, CLI flags)",
+    "Precedence & Ordering Rules (check A before B)",
+    "Init, Runtime & Storage Invariants (pragmas, env, SIGTERM)",
+    "Negative Constraints & Output Escaping (never emit X)",
+    "Concurrency & Idempotency Under Contention (parallel writes, dup keys)",
+    "Quantitative, Citation & Completeness Rules (math, sections, CLI flags)",
 )
 
 #: Wave 29.4 — mandatory cohesion & operability gate for single- and multi-builder deliverables.
 COHESION_CHECKLIST: tuple[str, ...] = (
-    "Consistent architecture, module boundaries and naming across every builder's files.",
-    "Clean error envelopes (one shape for errors; no mixed print/logging/debug seams).",
-    "Zero dead helpers and zero duplicated helpers between contributed modules.",
-    "README / CLI operability commands verified by actual execution (run them, not just read them).",
-    "When >=2 builders contributed with style/doc seams, run the fast 1-turn Cohesion Finisher before PASS.",
+    "Consistent architecture, module boundaries and naming across files.",
+    "Clean error envelopes; zero dead or duplicated helpers between modules.",
+    "README / CLI operability commands verified by actual execution.",
+    ">=2 builders with seams: run the fast 1-turn Cohesion Finisher before PASS.",
 )
 
 _MAKER_PROSE_RE = re.compile(
@@ -147,18 +146,11 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     # Wave 29.4 — Source-Obligation Falsification Matrix.
     obligations = c.get("obligations") or c.get("source_obligations") or c.get("obligation_matrix")
     obligation_lines: list[str] = [
-        "Obligation Falsification Matrix (do not just re-run the builder's happy-path tests):"
+        "Obligation Falsification Matrix — falsify pinned clauses, not just happy paths:",
+        "Classes: " + "; ".join(OBLIGATION_FALSIFICATION_CLASSES) + ".",
+        "- Map every high-risk clause of the pinned verbatim source spec to a concrete adversarial probe; for shared state/DB/files include a real concurrent contention probe (parallel writers, duplicate keys, idempotency).",
+        "- On any violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}; never PASS without a direct falsifying check.",
     ]
-    for idx, cls in enumerate(OBLIGATION_FALSIFICATION_CLASSES, 1):
-        obligation_lines.append(f"{idx}. {cls}")
-    obligation_lines.extend(
-        [
-            "- Extract every high-risk clause from the pinned verbatim source spec/prompt and map it to a concrete probe.",
-            "- Audit the builder's tests for obligations with no direct assertion, then author and run an adversarial probe for each gap inside this candidate worktree.",
-            "- Whenever shared state / a DB / a file store exists, include a real concurrent contention probe (parallel writers, duplicate keys, idempotency under contention) — never simulate it with a comment.",
-            "- On any violated clause submit FAIL with verdict_data={failed_checks:[...], falsifier:'<file>:<line> — observed vs source clause', source_clause:'<exact clause>'}; never PASS while a clause lacks a direct falsifying check.",
-        ]
-    )
     if isinstance(obligations, (list, tuple)) and obligations:
         obligation_lines.append("Extracted source obligations:")
         for ob in obligations[:12]:
