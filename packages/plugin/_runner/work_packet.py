@@ -2343,11 +2343,21 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             rubric_src = packet.get("rubric") or packet.get("rubric_items")
             with contextlib.suppress(Exception):
                 _jsec = _packets.judge.review_sections(
-                    {"rubric": rubric_src, "is_blinded": is_blinded}
+                    {
+                        "rubric": rubric_src,
+                        "is_blinded": is_blinded,
+                        "obligations": packet.get("obligations"),
+                        "untested_obligations": packet.get("untested_obligations"),
+                        "obligation_findings": packet.get("obligation_findings"),
+                        "builders_in_round": packet.get("builders_in_round"),
+                        "cohesion_finisher": packet.get("cohesion_finisher"),
+                        "cohesion": packet.get("cohesion"),
+                    }
                 )
-                # Only the Rubric block here: the Review brief/diff was rendered above.
+                # Reviewer brief/diff was rendered above; add rubric + Wave 29.4
+                # obligation-falsification and cohesion/operability gates.
                 for _blk in _jsec:
-                    if str(_blk).startswith("Rubric:"):
+                    if str(_blk).startswith(("Rubric:", "Obligation Falsification", "Cohesion & Operability")):
                         lines.append(_blk)
     if failure_delta:
         lines.append(f"Prior feedback:\n{retry_brief or failure_delta}")

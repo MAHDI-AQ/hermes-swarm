@@ -1587,6 +1587,24 @@ def _baton_dispatch_verifier(
     v_lane = str(existing_v["role_name"]) if existing_v is not None and existing_v["role_name"] else f"verify-{lane}"
     sig = _baton_signature(pairs)
     first_chore = _baton_run_chore(ctx, conn, scope, scope_id, steps)
+    # Wave 29.4: hand the verifier the obligation-falsification matrix, the
+    # multi-builder cohesion checklist and (when seams exist) the fast 1-turn
+    # Cohesion Finisher directive.  Fail-safe: missing helper => empty dict.
+    verifier_meta: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        _meta_fn = getattr(_bus, "verifier_obligation_packet", None)
+        if callable(_meta_fn):
+            _builder_pkts = [_json_loads(b.get("work_packet_json"), {}) for b in builders]
+            _target_pkt = _json_loads(target.get("work_packet_json"), {})
+            _cand_dir, _ = _step_worktree(conn, scope_id, target, _target_pkt)
+            verifier_meta = _meta_fn(
+                conn,
+                scope_id,
+                _builder_pkts,
+                project_root=_baton_project_root(scope, steps),
+                candidate_dir=_cand_dir,
+                builders_in_round=len(builders),
+            ) or {}
     v_step_id = _create_step(
         conn,
         scope_id,
@@ -1594,7 +1612,7 @@ def _baton_dispatch_verifier(
         role_profile="verifier",
         objective=(
             f"Independently verify the completed builder round ({', '.join(str(b.get('lane_key') or b.get('name') or b.get('step_id')) for b in builders)}) "
-            "for this scope. Run the acceptance checks and submit PASS or FAIL with verdict_data."
+            "for this scope. Falsify every source-spec obligation with adversarial probes and submit PASS or FAIL with verdict_data."
         ),
         acceptance_cmd=acceptance,
         lane_key=v_lane,
@@ -1608,6 +1626,7 @@ def _baton_dispatch_verifier(
             "baton_verify_pairs": pairs,
             "verify_all_builders": [int(b.get("step_id") or 0) for b in builders],
             "verify_all_attempts": {str(b.get("step_id") or 0): max(1, int(b.get("attempt") or 1)) for b in builders},
+            **verifier_meta,
         },
     )
     if int(v_step_id or 0) <= 0:
