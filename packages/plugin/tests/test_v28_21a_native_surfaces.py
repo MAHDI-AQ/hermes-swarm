@@ -445,7 +445,9 @@ def test_locales_rtl_manifest_and_installer_parity(tmp_path):
 
     catalogs = {}
     for lid in ids:
-        path = PLUGIN_DIR / "locales" / f"{lid}.yaml"
+        # Wave 29.5: plugin-owned Cockpit strings live in i18n/<lid>.yaml (registered with
+        # ctx.register_locale); locales/<lid>.yaml stays the host-compatible manifest pack.
+        path = PLUGIN_DIR / "i18n" / f"{lid}.yaml"
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         flat = _flat(doc)
         assert all(isinstance(v, str) and v for v in flat.values()), lid

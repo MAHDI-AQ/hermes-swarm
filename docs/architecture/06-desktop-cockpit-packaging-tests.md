@@ -1,6 +1,25 @@
 # Architecture Deep-Dive 06: Desktop Cockpit, Packaging, Installer & Verification Pyramid
 
 > **v24 addendum (2026-12-11):** the cockpit is now `22` ES modules (`03a–03c`, `05a–05b`, `07a–07c`, `09a–09c`, `10a–10b`), `install.py` is the atomic stage-and-swap/SHA-256 installer, and the suite includes `live_gateway_e2e.py` / `live_e2e.mjs`. Line counts and `install.py` behavior below are **v23 baseline**; see `docs/ARCHITECTURE.md §2.1`.
+>
+> **v0.29 refresh (Wave 29.5, 2026-12-18):** module map and `file:line` pointers re-measured against the `v0.29` tree; the v23 narrative below is retained as design rationale.
+
+## 0. v0.29 Module Map & Verified `file:line` Pointers
+
+| Module | LOC / count | Verified pointers (`file:line`) |
+|---|---:|---|
+| `packages/desktop/src/*.js` | 32 modules | ordered ES slices bundled into `plugin.js` |
+| `packages/desktop/build.mjs` | 627 | bundler (`node packages/desktop/build.mjs`) |
+| `packages/desktop/plugin.js` | 30919 | built ESM bundle |
+| `packages/desktop/.hermes-package.json` | — | desktop package manifest (version lockstep) |
+| `packages/desktop/tests/surface.test.mjs` | 2798 | SSR contract checks |
+| `packages/desktop/tests/browser_verify.mjs` | 4866 | headless Chromium verification |
+| `scripts/install.py` | 2223 | installer + `_verify_locale_packs` (locales + `i18n/` parity) |
+| `scripts/uninstall.py` | 720 | uninstaller |
+| `scripts/check_tool_namespaces.py` | 109 | 9 `hive_*` + 7 `swarm_*`, 0 collisions |
+| `scripts/verify_doc_truth.py` | 644 | schema / tag / §2 inventory / wave-status / CHANGELOG-tagging checks |
+| `packages/plugin/tests/` | pytest modules + `conftest.py`, `_kit.py`, `live_gateway_e2e.py` | Python suite |
+| `packages/plugin/locales/{en,ar}.yaml` + `packages/plugin/i18n/{en,ar}.yaml` | 2 + 2 | host-compatible manifest packs; plugin-owned Cockpit catalogs registered with `ctx.register_locale` |
 
 **Repository:** `hermes-swarm-native` (`v23.0.0`, branch `v23-production-hardening`, HEAD `87df413`)  
 **Primary Modules Covered:**
@@ -232,7 +251,7 @@ The codebase enforces behavioral, contract, and visual invariants across **30 py
 | **Core Bus & Security (v7)** | `test_concurrency_v7.py` (`1`), `test_e2e_v7.py` (`4`), `test_gates_security_v7.py` (`15`), `test_opt_in_isolation.py` (`6`), `test_schema_migration_v7.py` (`4`), `test_schemas_namespaces_v7.py` (`5`), `test_scopes_loop_v7.py` (`24`) | SQLite WAL concurrency, cycle detection, verdict/close gates, viewer fencing, `hive_diff` path confinement, `args.get` <-> schema parity, opt-in isolation, v7 schema migrations |
 | **Persistent Teammates & Watchdog (v7.1–v9)** | `test_persistent_teammates_v71.py` (`26`), `test_v72_breakthrough.py` (`6`), `test_v722_zero_token_park.py` (`5`), `test_v80_hardening.py` (`5`), `test_v81_realtime_brownfield.py` (`5`), `test_v82_watchdog_antistall.py` (`10`), `test_v90_google_craft.py` (`9`), `test_board_ui.py` (`9`) | Warm resume, zero-token parking, anti-stall watchdog escalation/dismiss/cancel, steer/withdraw/tail-drain, Board API v3 payloads, EventHub deltas |
 | **ADE Cockpit, Isolation & Governance (v10–v21)** | `test_v10_next_level.py` (`6`), `test_v11_ade.py` (`5`), `test_v12_flagship_ade.py` (`9`), `test_v13_dynamic_session_isolation.py` (`16`), `test_v14_vision_primary.py` (`7`), `test_v15_reliability_and_telemetry.py` (`10`), `test_v16_north_star.py` (`5`), `test_v17_universal_mission_control.py` (`4`), `test_v18_loops_and_graphs.py` (`4`), `test_v19_worktrees_packs_oracles.py` (`3`), `test_v20_mission_control_ade.py` (`3`), `test_v21_speed_and_sandbox.py` (`2`) | Per-session DB/runtime isolation, Vision-Only human routing, badges & mission phase HUD, adaptive pods, campaigns/epochs, worktrees & domain packs, audit chain, replay/fork, flamegraph, sandbox |
-| **Wave 1 & Production Hardening (v22–v23)** | `test_v22_wave1.py` (`14` defs + 2 parametrized), `test_v23_production_hardening.py` (`10`) | Uncapped concurrency (`0 = unlimited`), `SCHEMA_VERSION = 8` migration, cold session isolation (`B1-SEC`), stale `tip_session_id` preservation (`A2-REG`), `ctx.inject_message` `E4` bypass fix, `G1-BYP` gate hardening, `B3`/`C4-REG` fixes, orphan liveness & recovery |
+| **Wave 1 & Production Hardening (v22–v23)** | `test_v22_wave1.py` (`14` defs + 2 parametrized), `test_v23_production_hardening.py` (`10`) | Uncapped concurrency (`0 = unlimited`), the schema-version migration path (now `SCHEMA_VERSION = 12`), cold session isolation (`B1-SEC`), stale `tip_session_id` preservation (`A2-REG`), `ctx.inject_message` `E4` bypass fix, `G1-BYP` gate hardening, `B3`/`C4-REG` fixes, orphan liveness & recovery |
 
 *(Note: `packages/plugin/tests/` also includes `integration_probe.py` for end-to-end `hermes_cli.plugins.PluginManager` registration/hook/dispatch verification in an isolated temp `HERMES_HOME`, and `live_ws_probe.py` for `/api/ws` JSON-RPC `slash.exec` testing against a live running `desktop-serve` backend.)*
 

@@ -1,31 +1,4 @@
-# hermes-swarm English (en) UI catalog. Text-only leaves (Hermes locale pack contract).
-swarm:
-  cockpit:
-    title: "Hermes Swarm Cockpit"
-    subtitle: "Agent Desktop Environment"
-    skip_to_cockpit: "Skip to cockpit"
-    loading: "Loading swarm state…"
-    offline: "Gateway unavailable"
-  nav:
-    board: "Board"
-    members: "Members"
-    review: "Review"
-    outbox: "Outbox"
-    settings: "Settings"
-  actions:
-    approve: "Approve"
-    option: "Choose option"
-    undo: "Undo"
-    pause: "Pause"
-    resume: "Resume"
-    stop: "Stop"
-    refresh: "Refresh"
-  attention:
-    red: "Needs your decision"
-    yellow: "Review the why"
-    green: "Verified boilerplate"
-  messages:
-    escalation_waiting: "Waiting for your decision"
-    approved: "Approved"
-    undone: "Undone"
-    card_updated: "Progress card updated"
+# hermes-swarm host locale pack (en): host-compatible partial catalog.
+# Plugin-owned Cockpit strings live in i18n/en.yaml and are registered with ctx.register_locale
+# at plugin load; keeping host-unknown keys out of locales/ resolves the host locale-key warning.
+{}

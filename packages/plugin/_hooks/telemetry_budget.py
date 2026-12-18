@@ -1732,7 +1732,22 @@ def _check_budget_and_record_span(
     return None
 
 
-def _on_pre_api_request(*, session_id: str = "", **_: Any) -> None:
+def _on_pre_api_request(*, session_id: str = "", model: str = "", provider: str = "", base_url: str = "", api_mode: str = "", **kwargs: Any) -> None:
+    try:
+        # Wave 29.5: cache the host's observed route so the launch spend shield prices against
+        # the user's actual model/provider instead of guessing or hardcoding one.
+        if model or provider or kwargs.get("response_model"):
+            from . import live_wiring as _live_wiring
+
+            _live_wiring.note_observed_route(
+                model=model,
+                provider=provider,
+                base_url=base_url,
+                api_mode=api_mode,
+                response_model=kwargs.get("response_model", ""),
+            )
+    except Exception:
+        pass
     try:
         sid = str(session_id or "").strip()
         if not sid:
@@ -1780,6 +1795,19 @@ def _on_post_api_request(
     usage: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> None:
+    try:
+        if model or provider or kwargs.get("response_model"):
+            from . import live_wiring as _live_wiring
+
+            _live_wiring.note_observed_route(
+                model=model,
+                provider=provider,
+                base_url=kwargs.get("base_url", ""),
+                api_mode=kwargs.get("api_mode", ""),
+                response_model=kwargs.get("response_model", ""),
+            )
+    except Exception:
+        pass
     try:
         if not session_id:
             return

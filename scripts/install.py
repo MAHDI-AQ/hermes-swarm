@@ -1671,6 +1671,46 @@ def _verify_locale_packs(plugin_dst: Path, manifest: dict[str, Any], issues: lis
                 issues.append(f"locale parity: {lid}.yaml missing keys present in en.yaml: {', '.join(missing[:5])}")
             if extra:
                 issues.append(f"locale parity: {lid}.yaml has keys not in en.yaml: {', '.join(extra[:5])}")
+    # Wave 29.5: plugin-owned Cockpit catalogs live in ``i18n/<lid>.yaml`` (registered through
+    # the public ``ctx.register_locale`` seam) so the host validation of ``locales/`` against the
+    # host English core catalog never warns on plugin-owned ``swarm.*`` keys. Same parity rule.
+    i18n_dir = plugin_dst / "i18n"
+    if i18n_dir.is_dir():
+        i18n_catalogs: dict[str, set[str]] = {}
+        for item in entries:
+            lid = str((item.get("id") if isinstance(item, Mapping) else item) or "").strip().lower()
+            if not lid:
+                continue
+            path = i18n_dir / f"{lid}.yaml"
+            if not path.is_file():
+                issues.append(f"locale parity: i18n/{lid}.yaml is missing")
+                continue
+            try:
+                doc = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+            except Exception as exc:  # noqa: BLE001
+                issues.append(f"locale parity: i18n/{path.name} failed to parse ({exc})")
+                continue
+            if doc is None:
+                doc = {}
+            if not isinstance(doc, dict):
+                issues.append(f"locale parity: i18n/{path.name} must be a mapping, got {type(doc).__name__}")
+                continue
+            flat = _flatten_locale(doc)
+            bad = sorted(k for k, v in flat.items() if not isinstance(v, str))
+            if bad:
+                issues.append(f"locale parity: i18n/{path.name} has non-text value(s): {', '.join(bad[:5])}")
+                continue
+            i18n_catalogs[lid] = set(flat)
+        if "en" in i18n_catalogs:
+            for lid, keys in i18n_catalogs.items():
+                if lid == "en":
+                    continue
+                missing = sorted(i18n_catalogs["en"] - keys)
+                extra = sorted(keys - i18n_catalogs["en"])
+                if missing:
+                    issues.append(f"locale parity: i18n/{lid}.yaml missing keys present in i18n/en.yaml: {', '.join(missing[:5])}")
+                if extra:
+                    issues.append(f"locale parity: i18n/{lid}.yaml has keys not in i18n/en.yaml: {', '.join(extra[:5])}")
     return verified
 
 

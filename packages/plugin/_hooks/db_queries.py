@@ -456,6 +456,31 @@ def _session_has_open_explicit_scope(conn: Any, sid: str) -> bool:
     )
 
 
+def _launch_spend_gate(session_id: str, payload: Mapping[str, Any]) -> tuple[bool, str]:
+    """Wave 29.5: live pre-flight spend shield + proportional envelopes for ``launch``.
+
+    Runs at the same opt-in gate ``hive_scope(action='launch')`` already passes through, so a
+    refusal (cancel/pending confirmation above ``confirm_above_usd``) blocks the real launch.
+    """
+    if str(payload.get("action") or "").strip().lower() != "launch":
+        return True, ""
+    try:
+        from . import live_wiring as _live_wiring
+    except Exception:
+        return True, ""
+    try:
+        res = _live_wiring.launch_spend_shield(session_id, payload)
+    except Exception:
+        return True, ""
+    if isinstance(res, Mapping) and res.get("allowed") is False:
+        return False, str(res.get("message") or "Launch paused by the pre-flight spend shield.")
+    return True, ""
+
+
+def _gate_allow(session_id: str, payload: Mapping[str, Any]) -> tuple[bool, str]:
+    return _launch_spend_gate(session_id, payload)
+
+
 def is_swarm_opt_in_allowed(
     session_id: str,
     args: Mapping[str, Any] | None = None,
@@ -476,7 +501,7 @@ def is_swarm_opt_in_allowed(
         if conn is not None:
             try:
                 if _is_session_authorized_for_scope(conn, parent_sc, sid):
-                    return True, ""
+                    return _gate_allow(sid, payload)
             finally:
                 _db_conn._close_conn(conn, force_close=must_close)
         return False, "Not authorized to access the requested scope."
@@ -485,17 +510,17 @@ def is_swarm_opt_in_allowed(
     if mode == "off":
         return False, _OPT_IN_BLOCK_MSG
     if mode == "dynamic":
-        return True, ""
+        return _gate_allow(sid, payload)
     if mode == "slash_only" and _is_slash_or_skill_opted_in(sid):
-        return True, ""
+        return _gate_allow(sid, payload)
     if mode == "explicit" and _is_opted_in_ram(sid):
-        return True, ""
+        return _gate_allow(sid, payload)
 
     conn, must_close = _db_conn._open_hook_conn(sid)
     if conn is not None:
         try:
             if _session_has_open_explicit_scope(conn, sid):
-                return True, ""
+                return _gate_allow(sid, payload)
         finally:
             _db_conn._close_conn(conn, force_close=must_close)
     return False, _OPT_IN_BLOCK_MSG
