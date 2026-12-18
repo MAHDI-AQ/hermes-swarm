@@ -71,6 +71,14 @@ _ORCHESTRATOR_ROLE_HINTS: frozenset[str] = frozenset(
 _FINOPS_TURN_LOCK = threading.Lock()
 _FINOPS_TURN_TOOLS: dict[tuple[str, str], dict[str, int]] = {}
 
+# Wave 29.0: hook-side per-scope pending attribution ops. Tool/API hooks enqueue here so
+# read-only turns never open a BEGIN IMMEDIATE transaction; the coalesced budget flusher
+# drains and applies them inside its single batched transaction. Reports overlay pending
+# ops so readers see a consistent view before the flush lands.
+_FINOPS_PENDING_LOCK = threading.Lock()
+_FINOPS_PENDING_OPS: dict[str, list[dict[str, Any]]] = {}
+_FINOPS_PENDING_MAX = 4096
+
 
 def _ff_tokens_total(counters: Mapping[str, Any]) -> int:
     return (
@@ -325,8 +333,12 @@ def finops_scope_report(conn: Any, scope_id: str) -> dict[str, Any]:
     try:
         kv = _b.runtime_kv_get(conn, sid, FINOPS_SCOPE_METRICS_KV, default={}) or {}
         fx = kv.get(FINOPS_FIELD) if isinstance(kv, Mapping) else None
-        if isinstance(fx, Mapping):
-            report = _ff_report_from_store(sid, fx)
+        pending = _ff_peek_pending(sid)
+        if isinstance(fx, Mapping) or pending:
+            store = _ff_ensure_store(fx if isinstance(fx, Mapping) else None)
+            _ff_apply_ops(store, pending)
+            _ff_finalize_store(store)
+            report = _ff_report_from_store(sid, store)
             report["ok"] = True
             return report
     except Exception:
@@ -430,6 +442,180 @@ def _ff_mutate(conn: Any, scope_id: str, mutate: Any) -> dict[str, Any]:
         return {"ok": False, "error": f"forensics_write_failed: {type(exc).__name__}"}
 
 
+def _ff_apply_op(store: dict[str, Any], op: Mapping[str, Any]) -> None:
+    """Apply one queued/direct FinOps mutation to ``store`` (no DB access)."""
+    kind = str(op.get("kind") or "")
+    if kind == "tool":
+        name = str(op.get("name") or "")
+        seat_id = str(op.get("seat_id") or "unknown")
+        protocol = bool(op.get("protocol"))
+        rejected = bool(op.get("rejected"))
+        orch = bool(op.get("orch"))
+        role = str(op.get("role") or "")
+        role_profile = str(op.get("role_profile") or "")
+        totals = store["totals"]
+        _ff_bump(totals, "protocol_tool_calls" if protocol else "domain_tool_calls", 1)
+        if protocol and rejected:
+            _ff_bump(totals, "protocol_rejections_count", 1)
+        tool_map = store["protocol_tools"] if protocol else store["domain_tools"]
+        tool_map[name] = int(tool_map.get(name) or 0) + 1
+        seat = _ff_seat(store, seat_id, role=role, role_profile=role_profile, is_orchestrator=orch)
+        _ff_bump(seat["counters"], "protocol_tool_calls" if protocol else "domain_tool_calls", 1)
+        if protocol and rejected:
+            _ff_bump(seat["counters"], "protocol_rejections_count", 1)
+        smap = seat["protocol_tools"] if protocol else seat["domain_tools"]
+        smap[name] = int(smap.get(name) or 0) + 1
+        rrec = _ff_role(store, role, role_profile)
+        _ff_bump(rrec["counters"], "protocol_tool_calls" if protocol else "domain_tool_calls", 1)
+        if protocol and rejected:
+            _ff_bump(rrec["counters"], "protocol_rejections_count", 1)
+        rmap = rrec["protocol_tools"] if protocol else rrec["domain_tools"]
+        rmap[name] = int(rmap.get(name) or 0) + 1
+    elif kind == "usage":
+        seat_id = str(op.get("seat_id") or "unknown")
+        orch = bool(op.get("orch"))
+        proto_only = bool(op.get("proto_only"))
+        role = str(op.get("role") or "")
+        role_profile = str(op.get("role_profile") or "")
+        tokens_in = op.get("tokens_in") or 0
+        tokens_out = op.get("tokens_out") or 0
+        cache_read = op.get("cache_read") or 0
+        cache_write = op.get("cache_write") or 0
+        reported = op.get("reported_cost_usd")
+        estimated = op.get("estimated_api_equiv_usd")
+        seat_tokens = (
+            max(0, int(tokens_in))
+            + max(0, int(tokens_out))
+            + max(0, int(cache_read))
+            + max(0, int(cache_write))
+        )
+
+        def _apply(counters: dict[str, Any]) -> None:
+            _ff_bump(counters, "tokens_in", tokens_in)
+            _ff_bump(counters, "tokens_out", tokens_out)
+            _ff_bump(counters, "cache_read", cache_read)
+            _ff_bump(counters, "cache_write", cache_write)
+            _ff_bump(counters, "reasoning_tokens", op.get("reasoning_tokens") or 0)
+            _ff_bump(counters, "wall_active_s", op.get("wall_active_s") or 0.0)
+            if reported is not None:
+                _ff_bump(counters, "reported_cost_usd", reported)
+            if estimated is not None:
+                _ff_bump(counters, "estimated_api_equiv_usd", estimated)
+            if orch:
+                _ff_bump(counters, "orchestrator_seat_tokens", seat_tokens)
+            elif proto_only:
+                _ff_bump(counters, "protocol_turn_tokens", seat_tokens)
+
+        _apply(store["totals"])
+        seat = _ff_seat(store, seat_id, role=role, role_profile=role_profile, is_orchestrator=orch)
+        _apply(seat["counters"])
+        rrec = _ff_role(store, role, role_profile)
+        _apply(rrec["counters"])
+
+
+def _ff_apply_ops(store: dict[str, Any], ops: Iterable[Mapping[str, Any]]) -> None:
+    for op in ops or ():
+        if isinstance(op, Mapping):
+            _ff_apply_op(store, op)
+
+
+def _ff_peek_pending(scope_id: str) -> list[dict[str, Any]]:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return []
+    with _FINOPS_PENDING_LOCK:
+        return list(_FINOPS_PENDING_OPS.get(sid) or ())
+
+
+def _ff_queue_pending(scope_id: str, op: dict[str, Any]) -> None:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    with _FINOPS_PENDING_LOCK:
+        q = _FINOPS_PENDING_OPS.setdefault(sid, [])
+        if len(q) < _FINOPS_PENDING_MAX:
+            q.append(op)
+        while len(_FINOPS_PENDING_OPS) > 2048:
+            _FINOPS_PENDING_OPS.pop(next(iter(_FINOPS_PENDING_OPS)))
+
+
+def finops_drain_pending(scope_id: str) -> list[dict[str, Any]]:
+    """Pop all queued attribution ops for ``scope_id`` (called by the coalesced flusher)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return []
+    with _FINOPS_PENDING_LOCK:
+        return list(_FINOPS_PENDING_OPS.pop(sid, []))
+
+
+def finops_restore_pending(scope_id: str, ops: Iterable[Mapping[str, Any]]) -> None:
+    """Restore drained ops if a flush failed, preserving their original order."""
+    sid = str(scope_id or "").strip()
+    restored = [dict(op) for op in ops or () if isinstance(op, Mapping)]
+    if not sid or not restored:
+        return
+    with _FINOPS_PENDING_LOCK:
+        existing = list(_FINOPS_PENDING_OPS.get(sid) or ())
+        _FINOPS_PENDING_OPS[sid] = (restored + existing)[:_FINOPS_PENDING_MAX]
+
+
+def finops_apply_ops_in_tx(conn: Any, scope_id: str, ops: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Apply drained ops on ``conn`` inside an already-open write transaction (no new BEGIN)."""
+    sid = str(scope_id or "").strip()
+    pending = [op for op in ops or () if isinstance(op, Mapping)]
+    if conn is None or not sid or not pending:
+        return {"ok": True, "scope_id": sid, "applied": 0}
+    kv_raw = _b.runtime_kv_get(conn, sid, FINOPS_SCOPE_METRICS_KV, default={}) or {}
+    kv: dict[str, Any] = dict(kv_raw) if isinstance(kv_raw, Mapping) else {}
+    store = _ff_ensure_store(kv.get(FINOPS_FIELD))
+    _ff_apply_ops(store, pending)
+    now = _b._now()
+    store["updated_ts"] = float(now)
+    _ff_finalize_store(store)
+    new_kv = dict(kv)
+    new_kv[FINOPS_FIELD] = store
+    new_kv["updated_ts"] = float(now)
+    _b.runtime_kv_set(conn, sid, FINOPS_SCOPE_METRICS_KV, new_kv)
+    return {"ok": True, "scope_id": sid, "applied": len(pending), "report": _ff_report_from_store(sid, store)}
+
+
+def finops_queue_tool_call(
+    scope_id: str,
+    session_id: str,
+    tool_name: str,
+    *,
+    role: str = "",
+    role_profile: str = "",
+    rejected: bool = False,
+    is_orchestrator: bool | None = None,
+) -> dict[str, Any]:
+    """Queue one tool-call attribution in RAM; persisted on the next coalesced flush."""
+    name = str(tool_name or "").strip()
+    if not name:
+        return {"ok": False, "error": "tool_name_required"}
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "scope_id_required"}
+    seat_id = str(session_id or "").strip() or "unknown"
+    protocol = finops_is_protocol_tool(name)
+    orch = bool(is_orchestrator) if is_orchestrator is not None else finops_is_orchestrator(role, role_profile)
+    _ff_queue_pending(
+        sid,
+        {
+            "kind": "tool",
+            "seat_id": seat_id,
+            "name": name,
+            "protocol": protocol,
+            "rejected": bool(rejected),
+            "orch": orch,
+            "role": str(role or ""),
+            "role_profile": str(role_profile or ""),
+        },
+    )
+    finops_note_turn_tool(sid, seat_id, name)
+    return {"ok": True, "scope_id": sid, "queued": True}
+
+
 def finops_record_tool_call(
     conn: Any,
     scope_id: str,
@@ -449,31 +635,72 @@ def finops_record_tool_call(
     seat_id = str(session_id or "").strip() or "unknown"
     protocol = finops_is_protocol_tool(name)
     orch = bool(is_orchestrator) if is_orchestrator is not None else finops_is_orchestrator(role, role_profile)
+    op = {
+        "kind": "tool",
+        "seat_id": seat_id,
+        "name": name,
+        "protocol": protocol,
+        "rejected": bool(rejected),
+        "orch": orch,
+        "role": str(role or ""),
+        "role_profile": str(role_profile or ""),
+    }
 
     def _mutate(store: dict[str, Any]) -> None:
-        totals = store["totals"]
-        _ff_bump(totals, "protocol_tool_calls" if protocol else "domain_tool_calls", 1)
-        if protocol and rejected:
-            _ff_bump(totals, "protocol_rejections_count", 1)
-        tool_map = store["protocol_tools"] if protocol else store["domain_tools"]
-        tool_map[name] = int(tool_map.get(name) or 0) + 1
-        seat = _ff_seat(store, seat_id, role=role, role_profile=role_profile, is_orchestrator=orch)
-        _ff_bump(seat["counters"], "protocol_tool_calls" if protocol else "domain_tool_calls", 1)
-        if protocol and rejected:
-            _ff_bump(seat["counters"], "protocol_rejections_count", 1)
-        smap = seat["protocol_tools"] if protocol else seat["domain_tools"]
-        smap[name] = int(smap.get(name) or 0) + 1
-        rrec = _ff_role(store, role, role_profile)
-        _ff_bump(rrec["counters"], "protocol_tool_calls" if protocol else "domain_tool_calls", 1)
-        if protocol and rejected:
-            _ff_bump(rrec["counters"], "protocol_rejections_count", 1)
-        rmap = rrec["protocol_tools"] if protocol else rrec["domain_tools"]
-        rmap[name] = int(rmap.get(name) or 0) + 1
+        _ff_apply_op(store, op)
 
     res = _ff_mutate(conn, sid, _mutate)
     if res.get("ok"):
         finops_note_turn_tool(sid, seat_id, name)
     return res
+
+
+def _ff_usage_op(
+    scope_id: str,
+    session_id: str,
+    *,
+    tokens_in: Any = 0,
+    tokens_out: Any = 0,
+    cache_read: Any = 0,
+    cache_write: Any = 0,
+    reasoning_tokens: Any = 0,
+    wall_active_s: Any = 0.0,
+    reported_cost_usd: Any = None,
+    estimated_api_equiv_usd: Any = None,
+    role: str = "",
+    role_profile: str = "",
+    is_orchestrator: bool | None = None,
+    protocol_only_turn: bool | None = None,
+    consume_turn: bool = True,
+) -> dict[str, Any]:
+    sid = str(scope_id or "").strip()
+    seat_id = str(session_id or "").strip() or "unknown"
+    orch = bool(is_orchestrator) if is_orchestrator is not None else finops_is_orchestrator(role, role_profile)
+    if protocol_only_turn is None:
+        kind = finops_consume_turn_kind(sid, seat_id) if consume_turn else ""
+        proto_only = kind == "protocol_only"
+    else:
+        proto_only = bool(protocol_only_turn)
+        if consume_turn:
+            finops_clear_turn_tools(sid, seat_id)
+    reported = None if reported_cost_usd is None else max(0.0, float(reported_cost_usd))
+    estimated = None if estimated_api_equiv_usd is None else max(0.0, float(estimated_api_equiv_usd))
+    return {
+        "kind": "usage",
+        "seat_id": seat_id,
+        "orch": orch,
+        "proto_only": proto_only,
+        "role": str(role or ""),
+        "role_profile": str(role_profile or ""),
+        "tokens_in": max(0, int(tokens_in or 0)),
+        "tokens_out": max(0, int(tokens_out or 0)),
+        "cache_read": max(0, int(cache_read or 0)),
+        "cache_write": max(0, int(cache_write or 0)),
+        "reasoning_tokens": max(0, int(reasoning_tokens or 0)),
+        "wall_active_s": max(0.0, float(wall_active_s or 0.0)),
+        "reported_cost_usd": reported,
+        "estimated_api_equiv_usd": estimated,
+    }
 
 
 def finops_record_usage(
@@ -497,51 +724,74 @@ def finops_record_usage(
 ) -> dict[str, Any]:
     """Attribute one API response's token/time/cost deltas to a seat and role."""
     sid = str(scope_id or "").strip()
-    seat_id = str(session_id or "").strip() or "unknown"
-    orch = bool(is_orchestrator) if is_orchestrator is not None else finops_is_orchestrator(role, role_profile)
-    if protocol_only_turn is None:
-        kind = finops_consume_turn_kind(sid, seat_id) if consume_turn else ""
-        proto_only = kind == "protocol_only"
-    else:
-        proto_only = bool(protocol_only_turn)
-        if consume_turn:
-            finops_clear_turn_tools(sid, seat_id)
-    seat_tokens = (
-        max(0, int(tokens_in or 0))
-        + max(0, int(tokens_out or 0))
-        + max(0, int(cache_read or 0))
-        + max(0, int(cache_write or 0))
+    op = _ff_usage_op(
+        sid,
+        session_id,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        reasoning_tokens=reasoning_tokens,
+        wall_active_s=wall_active_s,
+        reported_cost_usd=reported_cost_usd,
+        estimated_api_equiv_usd=estimated_api_equiv_usd,
+        role=role,
+        role_profile=role_profile,
+        is_orchestrator=is_orchestrator,
+        protocol_only_turn=protocol_only_turn,
+        consume_turn=consume_turn,
     )
-    reported = None if reported_cost_usd is None else max(0.0, float(reported_cost_usd))
-    estimated = None if estimated_api_equiv_usd is None else max(0.0, float(estimated_api_equiv_usd))
-
-    def _apply(counters: dict[str, Any]) -> None:
-        _ff_bump(counters, "tokens_in", tokens_in)
-        _ff_bump(counters, "tokens_out", tokens_out)
-        _ff_bump(counters, "cache_read", cache_read)
-        _ff_bump(counters, "cache_write", cache_write)
-        _ff_bump(counters, "reasoning_tokens", reasoning_tokens)
-        _ff_bump(counters, "wall_active_s", wall_active_s)
-        if reported is not None:
-            _ff_bump(counters, "reported_cost_usd", reported)
-        if estimated is not None:
-            _ff_bump(counters, "estimated_api_equiv_usd", estimated)
-        if orch:
-            _ff_bump(counters, "orchestrator_seat_tokens", seat_tokens)
-        elif proto_only:
-            _ff_bump(counters, "protocol_turn_tokens", seat_tokens)
 
     def _mutate(store: dict[str, Any]) -> None:
-        _apply(store["totals"])
-        seat = _ff_seat(store, seat_id, role=role, role_profile=role_profile, is_orchestrator=orch)
-        _apply(seat["counters"])
-        rrec = _ff_role(store, role, role_profile)
-        _apply(rrec["counters"])
+        _ff_apply_op(store, op)
 
     try:
         return _ff_mutate(conn, sid, _mutate)
     except Exception as exc:
         return {"ok": False, "error": f"forensics_usage_failed: {type(exc).__name__}"}
+
+
+def finops_queue_usage(
+    scope_id: str,
+    session_id: str,
+    *,
+    tokens_in: Any = 0,
+    tokens_out: Any = 0,
+    cache_read: Any = 0,
+    cache_write: Any = 0,
+    reasoning_tokens: Any = 0,
+    wall_active_s: Any = 0.0,
+    reported_cost_usd: Any = None,
+    estimated_api_equiv_usd: Any = None,
+    role: str = "",
+    role_profile: str = "",
+    is_orchestrator: bool | None = None,
+    protocol_only_turn: bool | None = None,
+    consume_turn: bool = True,
+) -> dict[str, Any]:
+    """Queue one API response's attribution in RAM; persisted on the next coalesced flush."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "scope_id_required"}
+    op = _ff_usage_op(
+        sid,
+        session_id,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        reasoning_tokens=reasoning_tokens,
+        wall_active_s=wall_active_s,
+        reported_cost_usd=reported_cost_usd,
+        estimated_api_equiv_usd=estimated_api_equiv_usd,
+        role=role,
+        role_profile=role_profile,
+        is_orchestrator=is_orchestrator,
+        protocol_only_turn=protocol_only_turn,
+        consume_turn=consume_turn,
+    )
+    _ff_queue_pending(sid, op)
+    return {"ok": True, "scope_id": sid, "queued": True}
 
 
 def finops_compute_resumption_idle_gap(conn: Any, scope_id: str, *, now: Any = None, exclude_session: str = "") -> float:
@@ -677,3 +927,5 @@ def reset_finops_state_for_tests() -> None:
     """Clear the in-RAM per-turn tool tracker (tests only)."""
     with _FINOPS_TURN_LOCK:
         _FINOPS_TURN_TOOLS.clear()
+    with _FINOPS_PENDING_LOCK:
+        _FINOPS_PENDING_OPS.clear()

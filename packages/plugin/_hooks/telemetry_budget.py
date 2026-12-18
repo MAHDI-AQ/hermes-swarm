@@ -1945,8 +1945,7 @@ def _record_finops_request_usage(
         )
         bd = breakdown if isinstance(breakdown, Mapping) else {}
         return dict(
-            finops.finops_record_usage(
-                conn,
+            finops.finops_queue_usage(
                 scope_id,
                 eff_sid,
                 tokens_in=in_tok,
