@@ -9,17 +9,20 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it is a standalone plugin with no bridge runtime dependency.
 
-> **Status:** `0.29.0` — release preparation on branch `release/0.29.0` (base `e0b8a36` on
-> `v28-master`); the version is in lockstep across `plugin.yaml`, `pyproject.toml`, both
-> bundled skills, the desktop package manifest, the rebuilt `plugin.js` (32 modules) and every
-> Python manifest-version fallback. Waves `29.0`–`29.5` are landed with their own pushed green
-> 8/8 CI runs (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`,
-> `50286930485`); the Wave 29.6 benchmark is running with its protocol pre-registered and all
-> five instruments frozen and validated. The annotated tag `v0.29.0`, Wave 29.6 results, tagged
-> CI receipt, GitHub Release and catalog SHA are pending integrator sign-off. The latest tagged
-> release remains `v0.28.0` (release commit R1 `405e468`, GitHub Release `v0.28.0` published);
-> the marketplace listing is not published and the checklist is **35/36 PASS**. See
-> [docs/v29/IMPLEMENTATION-LOG.md](docs/v29/IMPLEMENTATION-LOG.md) and
+> **Status:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1 on
+> `v28-master` (the merge of `release/0.29.0` `17d2173`), with a published non-draft GitHub
+> Release; the version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled
+> skills, the desktop package manifest, the rebuilt `plugin.js` (32 modules) and every Python
+> manifest-version fallback. Waves `29.0`–`29.5` are landed with their own pushed green 8/8 CI
+> runs (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`,
+> `50286930485`). **Wave 29.6's generalization benchmark is WAIVED (not passed):** all five
+> instruments were frozen and validated and attempts were executed, but no valid paired Arm A /
+> Arm B evidence exists, no judge was engaged and H1–H4 are not confirmed
+> ([docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md](docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md)).
+> The marketplace listing is not published and the checklist is **35/36 PASS** (row 33 open);
+> the catalog draft is pinned to R1 at R2. See
+> [docs/v29/IMPLEMENTATION-LOG.md](docs/v29/IMPLEMENTATION-LOG.md),
+> [docs/v29/COMPLETION-REPORT.md](docs/v29/COMPLETION-REPORT.md) and
 > [docs/v29/README.md](docs/v29/README.md) for the authoritative status.
 > The previous released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
 > before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
@@ -112,7 +115,7 @@ installed. Run them from the repository root.
 ```bash
 git clone https://github.com/MAHDI-AQ/hermes-swarm.git
 cd hermes-swarm
-git checkout v0.28.0            # latest released tag (v28); v0.27.1 is the previous release
+git checkout v0.29.0            # latest released tag (v29); v0.28.0 is the previous release
 ```
 
 **Windows (PowerShell or cmd):**
@@ -236,15 +239,20 @@ pretend otherwise.
 
 ## Known limitations
 
-- **`0.29.0` is release-prepped on `release/0.29.0`; `0.28.0` remains the latest tagged
-  release.** The annotated tag `v0.29.0`, Wave 29.6 benchmark results, tagged CI receipt and
-  GitHub Release are pending integrator sign-off. `v0.28.0` names release commit R1 `405e468`
-  on `v28-master` and its GitHub Release is published; the marketplace catalog submission is
-  not yet made (`docs/v29/plugin-catalog-entry.yaml` carries version `0.29.0` with the 40-zero
-  `RELEASE-SHA-PLACEHOLDER` and Rule 13 disclosure for submission). SwarmBench v28 at the
-  `v0.28.0` tag is `46/46` PASS and the real-model WSL live lab is **PASS**:
-  `docs/v28/live-lab-report.md` records the persistent-gateway + attached-client run (scope
-  closed `verified=true`, deliverable hash-matched). The previous released tag before v0.28.0 is
+- **`0.29.0` is released (`v0.29.0`); the Wave 29.6 generalization benchmark is WAIVED (not
+  passed).** Waves `29.0`–`29.5` landed with pushed green CI runs and `v0.29.0` is tagged on
+  release commit R1 on `v28-master` with a published non-draft GitHub Release. The benchmark
+  attempted the pre-registered four-archetype paired runs with five frozen/validated
+  instruments, but produced **no valid complete Arm A / Arm B pair**: early runs hit prompt
+  contamination and parallel-lab/port failures, corrected reruns were incomplete/invalid and
+  were stopped with labs removed, and harness/validator bugs are documented
+  (`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`). No judge was engaged, H1–H4 are not
+  confirmed, and this release makes **no benchmark-result claim**. The marketplace catalog
+  submission is not yet made (row 33 open, **35/36 PASS**); `docs/v29/plugin-catalog-entry.yaml`
+  carries version `0.29.0`, the Rule 13 disclosure and (at R2) the R1 40-hex SHA pin. The
+  previous release is `v0.28.0` (R1 `405e468`; GitHub Release published), whose SwarmBench v28 is
+  `46/46` PASS and whose real-model WSL live lab is **PASS**
+  (`docs/v28/live-lab-report.md`). The previous released tag before v0.28.0 is
   `v0.27.1` (and `v0.27.0` before it); install from a released tag or a checkout. The v27 tag
   message's "Additive persistence 9 → 10" line was stale for the tagged v27.0.0 tree: the schema
   stayed at v9 with no v27 migration; Wave 28.7 later bumped the current schema to v10, Wave 28.8 to

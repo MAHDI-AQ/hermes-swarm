@@ -1,16 +1,17 @@
-# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.29.0 release preparation).
+# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.29.0 release).
 #
 # Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
 # This file is a DRAFT kept in this repository so the packaging stays reviewable before
 # submission. No catalog PR has been opened yet. `version` is in lockstep with
-# packages/plugin/plugin.yaml at the pinned commit; `sha` is intentionally the 40-zero
-# RELEASE-SHA-PLACEHOLDER until the integrator cuts the v0.29.0 tag and records the real
-# 40-hex release commit SHA. Re-run the marketplace gates when the pin is filled in.
+# packages/plugin/plugin.yaml at the pinned commit. Wave 29.6's benchmark is WAIVED (not
+# passed) and this entry makes no benchmark claim. At R1 `sha` is the labelled 40-zero
+# RELEASE-SHA-PLACEHOLDER; the post-tag R2 commit replaces it with the real 40-hex v0.29.0
+# release commit R1 SHA. Re-run the marketplace gates when the pin changes.
 name: hermes-swarm
 title: Hermes Swarm
 repo: https://github.com/MAHDI-AQ/hermes-swarm
-# 40-char commit SHA pin: 40-zero RELEASE-SHA-PLACEHOLDER (integrator replaces with the
-# real v0.29.0 release commit SHA at tagging time).
+# 40-char commit SHA pin: 40-zero RELEASE-SHA-PLACEHOLDER at R1; R2 replaces it with the
+# real 40-hex v0.29.0 release commit R1 SHA.
 sha: "0000000000000000000000000000000000000000"  # RELEASE-SHA-PLACEHOLDER
 subdir: packages/plugin
 maintainer: MAHDI-AQ

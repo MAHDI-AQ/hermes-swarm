@@ -5,14 +5,18 @@ reader can tell a refactor from a semantic break.
 
 ## [0.29.0] — Proportional excellence: v29 Waves 29.0–29.6
 
-**Release date:** 2026-12-19. **Status:** release preparation — `0.29.0` lockstep and release
-docs on branch `release/0.29.0` (base `e0b8a36` on `v28-master`); Wave 29.6 benchmark results,
-the annotated tag `v0.29.0`, the tagged CI receipt, the GitHub Release and the pinned catalog
-SHA are pending integrator completion. The previous release is `v0.28.0` (annotated tag
-`v0.28.0` peeled to R1 `405e468`; GitHub Release published). Waves `29.0`–`29.5` are landed
-and each has its own pushed green 8/8 CI run recorded in
-[`docs/v29/IMPLEMENTATION-LOG.md`](docs/v29/IMPLEMENTATION-LOG.md). No benchmark arm results
-are claimed here.
+**Release date:** 2026-12-19. **Status:** released — annotated tag `v0.29.0` on release commit
+R1 on `v28-master` (the merge of `release/0.29.0` `17d2173` into `v28-master`), with a
+published non-draft GitHub Release. R2 is the post-tag catalog-SHA and receipt commit; the
+exact tag object, R1 commit SHA, green 8/8 CI run and release URL are recorded in
+[`docs/v29/COMPLETION-REPORT.md`](docs/v29/COMPLETION-REPORT.md) §11 and at R2. The previous
+release is `v0.28.0` (annotated tag `v0.28.0` peeled to R1 `405e468`; GitHub Release published).
+Waves `29.0`–`29.5` are landed and each has its own pushed green 8/8 CI run recorded in
+[`docs/v29/IMPLEMENTATION-LOG.md`](docs/v29/IMPLEMENTATION-LOG.md). **Wave 29.6's
+generalization benchmark is WAIVED (not passed):** instruments were frozen and validated and
+attempts were executed, but no valid paired Arm A / Arm B evidence exists, no judge was engaged
+and H1–H4 are not confirmed ([`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`](docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md)).
+No benchmark-result claim is made here or anywhere in this release.
 
 Release lockstep: `0.29.0` in `packages/plugin/plugin.yaml`,
 `packages/plugin/pyproject.toml`, `packages/desktop/.hermes-package.json`, both bundled skill
@@ -69,14 +73,21 @@ OK`), and every Python manifest-version fallback (`_policies/config.py`, `_bus/p
   catalogs and cold-chat discoverability hint are wired; `docs/architecture/01–06` are
   refreshed for v29; `scripts/verify_doc_truth.py` adds wave-status and CHANGELOG-tagging
   gates; the marketplace checklist closes row 30 at **35/36 PASS**.
-- **Wave 29.6 — Anti-overfitting four-archetype generalization benchmark and release
-  evidence (pending integrator):** protocol pre-registered in
+- **Wave 29.6 — Anti-overfitting four-archetype generalization benchmark and `0.29.0`
+  release — benchmark WAIVED (not passed):** protocol pre-registered in
   [`docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md`](docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md)
   (`dab682c`, merged `e0b8a36`); all five instruments are frozen and validated in Appendix A
-  (`LedgerLoop-123`, held-out `SPECPIPE-HO`, `DOSSIER20-HO`, `FUZZYAPP`, `STATEOPT`) and a
-  clearly labelled harness deviation note is recorded. Paired blind-judged arm results, the
-  results report, annotated tag `v0.29.0`, tagged CI receipt, GitHub Release and filled
-  catalog SHA remain pending integrator completion and are not claimed by this entry.
+  (`LedgerLoop-123` 123/123 ×2 stub 2/123; held-out `SPECPIPE-HO` 92/92 ×2 stub 1/92;
+  `DOSSIER20-HO` 90/90 ×2 stub 5/90 mutant 84/90; `FUZZYAPP` 59/59 ×2 stub 6/59 mutant 52/59;
+  `STATEOPT` 91/91 ×2 seed 39/91 mutant 78/91) and a clearly labelled harness deviation note is
+  recorded. Executed benchmark attempts (early contaminated/parallel-lab-failed runs and stopped
+  corrected reruns) produced **no valid complete Arm A / Arm B pair**; no judge was engaged and
+  **H1–H4 are not confirmed**. All attempts, invalidity reasons, harness/validator bugs and
+  limits are in [`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`](docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md);
+  the plan's sign-off item 7 is explicitly waived. The `0.29.0` release commits the version
+  lockstep, annotated tag `v0.29.0`, published GitHub Release and (at R2) the catalog draft
+  pinned to R1's 40-hex release SHA. **This entry claims no benchmark pass, win, parity or
+  loss.** Marketplace checklist remains **35/36 PASS** (row 33 catalog submission open).
 
 ## [0.28.0] — All-worlds orchestration engine: v28 Waves 28.0–28.23
 

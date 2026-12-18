@@ -1,10 +1,13 @@
 # Architecture — `hermes-swarm`
 
-> **Current tree:** `0.29.0` — release preparation on branch `release/0.29.0` (base `e0b8a36`);
-> the annotated tag `v0.29.0`, Wave 29.6 benchmark results, tagged CI receipt, GitHub Release
-> and catalog SHA are pending integrator sign-off. The latest tagged release remains `v0.28.0`
-> at release commit R1 `405e468` (GitHub Release `v0.28.0` published); the previous released
-> tag before that is `v0.27.1` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`). The public
+> **Current tree:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1 on
+> `v28-master` (merge of `release/0.29.0` `17d2173`), with a published non-draft GitHub
+> Release; R2 pins `docs/v29/plugin-catalog-entry.yaml` to R1 and records the receipt.
+> **Wave 29.6's generalization benchmark is WAIVED (not passed)** — attempts produced no valid
+> paired evidence (`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`); no benchmark claim is made.
+> The previous released tag is `v0.28.0` at release commit R1 `405e468` (GitHub Release
+> `v0.28.0` published), before that `v0.27.1` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`).
+> The public
 > surface is `9` `hive_*` tools, `29` host hooks, `6` commands, `2` skills,
 > `1` middleware (`tool_request`), `Board API "v": 3`, `SCHEMA_VERSION = 12` (Wave 28.7 Board 2.0
 > bumped it from 9 to 10; Wave 28.8 added `workstreams` at 11; Wave 28.10 added `reviews` columns

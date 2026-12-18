@@ -1,14 +1,15 @@
 # Marketplace Readiness Checklist
 
-Candidate: `hermes-swarm` `0.29.0` — the v29 release prepared on branch `release/0.29.0` (base
-`e0b8a36` on `v28-master`), with Waves `29.0`–`29.5` landed and the Wave 29.6 benchmark/release
-evidence pending integrator (latest tagged release remains `v0.28.0` at R1). Rows 1–36 were first
-verified at the v25 gate (`v25.0.0` at `d13d2d5`, CI run `48961535052`); Wave 28.22 and Wave 29.5
-re-verified the rows they own for Hermes Marketplace admission and refreshed their evidence. The
-marketplace listing itself is not published yet (no catalog submission PR), so row 33 stays
-`UNVERIFIED`; the catalog entry `docs/v29/plugin-catalog-entry.yaml` carries version `0.29.0`, the
-40-zero `RELEASE-SHA-PLACEHOLDER` and its Rule 13 disclosure for the integrator to pin at tagging
-time.
+Candidate: `hermes-swarm` `0.29.0` — the released v29 (annotated tag `v0.29.0` on release
+commit R1 on `v28-master`, the merge of `release/0.29.0` `17d2173`; published non-draft GitHub
+Release), with Waves `29.0`–`29.5` landed and **Wave 29.6's benchmark WAIVED (not passed)** — no
+valid paired evidence, no judge, H1–H4 not confirmed (`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`).
+Rows 1–36 were first verified at the v25 gate (`v25.0.0` at `d13d2d5`, CI run `48961535052`);
+Wave 28.22 and Wave 29.5 re-verified the rows they own for Hermes Marketplace admission and
+refreshed their evidence. The marketplace listing itself is not published yet (no catalog
+submission PR), so row 33 stays `UNVERIFIED`; the catalog entry
+`docs/v29/plugin-catalog-entry.yaml` carries version `0.29.0`, its Rule 13 disclosure and (at
+R2) the R1 full 40-hex commit SHA pin.
 
 Legend:
 
@@ -44,7 +45,7 @@ supports it.
 | 19 | Support matrix | **PASS** | Document exists: `docs/SUPPORT-MATRIX.md` separates Tested, Best effort, Unverified, and Unsupported, with explicit `UNVERIFIED` OS/Python/Hermes/feature rows. |
 | 20 | Contribution guide | **PASS** | `CONTRIBUTING.md` documents the `uv` setup, test/build/install commands, architecture links, and PR rules including the no-core-edit invariant. |
 | 21 | Version lockstep in the repository | **PASS** | `plugin.yaml`, `packages/plugin/pyproject.toml`, `packages/desktop/.hermes-package.json`, both `SKILL.md` files, `packages/desktop/plugin.js` and the Python manifest-version fallbacks all report `0.29.0`; `test_v28_01a_sdk_foundation.py`, `test_v28_22_marketplace_compliance.py` and `test_versions.py` enforce the lockstep. |
-| 22 | Changelog | **PASS** | `CHANGELOG.md` has the `0.29.0` entry dated 2026-12-19 covering Waves 29.0–29.5 and marking Wave 29.6 benchmark/release evidence pending integrator; the v28 release entry follows it. |
+| 22 | Changelog | **PASS** | `CHANGELOG.md` has the released `0.29.0` entry dated 2026-12-19 covering Waves 29.0–29.5, the released `v0.29.0` artifact and **Wave 29.6 benchmark WAIVED (not passed)** with no benchmark claim; the v28 release entry follows it. |
 | 23 | Secret scan (credentials) | **PASS** | `git grep` for AWS/GitHub/OpenAI/Slack/Google/private-key shapes found no live credential. The matches are obvious fake fixtures: `sk-sec...1234` in `test_v20_mission_control_ade.py:119`, and `AKIAIO...MPLE`, `ghp_AB...2345`, `xoxb-1...ghij` in the concurrent `test_v25_security_redteam.py`. |
 | 24 | PII / personal-path scan | **PASS** | Docs, packaging and installed files contain no personal home path (fixtures use `C:/Users/user/...`). The only remaining `C:\Users\<name>` strings are guard-test inputs in `test_v24_guard_hardening.py` / `test_v25_api_residuals.py` that assert redaction and measurement-path classification; they do not ship. |
 | 25 | Docs links resolve | **PASS** | A relative-link scan over `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `docs/SUPPORT-MATRIX.md`, and this checklist reported no missing targets. |
@@ -54,8 +55,8 @@ supports it.
 | 29 | Dependency and supply-chain policy | **PASS** | `packages/plugin/pyproject.toml` declares `dependencies = []`, `requires-python = ">=3.11"`, no `[build-system]` and no optional/dependency groups; `hermes plugins validate packages/plugin --install-deps` prints `Validation passed.` and exits `0` on this host; the plugin runtime needs nothing beyond the standard library and the host Hermes runtime (PyYAML/FastAPI/Starlette/Uvicorn are host-provided; only the repo installer script and test suite import PyYAML). No vendored packages; desktop `plugin.js` is zero-dependency. |
 | 30 | Architecture dossiers regenerated for v25 | **PASS** | `docs/architecture/01`–`06` each carry a `v0.29` refresh section (Wave 29.5, 2026-12-18) with the current module map, LOC and verified `file:line` pointers measured against the `v0.29` tree (base `0965588`); schema claims were reconciled to `store_schema.py` (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables) and `verify_doc_truth.py` now checks them as live documents. |
 | 31 | No core files or bridge coupling | **PASS** | `git ls-files` has `0` files under `hermes-agent/` and `0` tracked `antigravity*` files; no static `import`/`from` of `antigravity*` exists under `packages/`. Host internals are accessed through the host API, not modified. |
-| 32 | Version frozen at `0.29.0`; release tag pending integrator | **PASS (version frozen; tag pending integrator)** | All version-bearing files report `0.29.0` on `release/0.29.0`. The annotated tag `v0.29.0`, tagged CI receipt and GitHub Release are pending integrator sign-off; the latest tagged release remains `v0.28.0` at R1 `405e468` (GitHub Release published). |
-| 33 | Marketplace listing | **UNVERIFIED** | The catalog entry `docs/v29/plugin-catalog-entry.yaml` carries version `0.29.0`, the 40-zero `RELEASE-SHA-PLACEHOLDER` and the Rule 13 disclosure, but no catalog submission PR or marketplace listing exists yet; the integrator pins the real 40-char release SHA at tagging. |
+| 32 | Version frozen at `0.29.0` and released | **PASS** | All version-bearing files report `0.29.0`. Annotated tag `v0.29.0` is on release commit R1 on `v28-master` (merge of `release/0.29.0` `17d2173`), with a green 8/8 CI run and a published non-draft GitHub Release; the post-tag R2 receipt and catalog pin are recorded in `docs/v29/COMPLETION-REPORT.md` §11. Previous release: `v0.28.0` at R1 `405e468`. |
+| 33 | Marketplace listing | **UNVERIFIED** | The catalog entry `docs/v29/plugin-catalog-entry.yaml` carries version `0.29.0`, the Rule 13 disclosure and (at R2) the R1 40-hex release SHA pin, but no catalog submission PR or marketplace listing exists yet. |
 | 34 | V25.3 platform/install matrix | **PASS (CI + live lab)** | Windows real-handle lock/upgrade/uninstall passes; CI installs, verifies and runs the suite on macOS/Linux; the isolated WSL2 lab installs, verifies and runs a model-backed swarm. A non-admin clean-profile run is still unverified. |
 | 35 | V25.4 security red team | **PASS** | `test_v25_security_redteam.py` covers SEC-01..08 with negative controls; fixed Tier-3 PowerShell/execute_code bypasses, metadata SSRF, and dashboard error redaction. Residual: `Origin: null` is accepted for Desktop compatibility (defense-in-depth, documented). |
 | 36 | V25.5 scenario E2E | **PASS (one live software scenario)** | Isolated WSL2 `/swarm` run built and verified a self-contained Snake game: 18,229-byte `index.html`, real coder/documenter/verifier team, QA 18/19, Chromium loop/score/pause/restart/game-over checks. Knowledge task, crash/restart, 50-member scale and 24→25 upgrade remain unverified; four P1 usability defects are recorded in `docs/v25/live-lab-report.md`. |
@@ -68,7 +69,7 @@ supports it.
 | UNVERIFIED | 1 |
 | **Total** | **36** |
 
-Wave 29.5 closed row 30: `docs/architecture/01–06` now carry refreshed `v0.29` module maps and verified `file:line` pointers, and `scripts/verify_doc_truth.py` checks them live together with the wave-status / CHANGELOG-tagging assertions. The checklist is **35/36 PASS**; the only open row is **33** (external upstream catalog PR merge / marketplace listing — no catalog submission PR exists yet; the catalog entry `docs/v29/plugin-catalog-entry.yaml` carries `version: "0.29.0"`, the 40-zero `RELEASE-SHA-PLACEHOLDER` and the Rule 13 disclosure). Row 32's PASS covers the frozen `0.29.0` version carriers only; the integrator updates it with the tag, tagged CI run and GitHub Release at release time.
+Wave 29.5 closed row 30: `docs/architecture/01–06` carry refreshed `v0.29` module maps and verified `file:line` pointers, and `scripts/verify_doc_truth.py` checks them live together with the wave-status / CHANGELOG-tagging assertions. Row 32 was closed at the `v0.29.0` release (tag on R1, green 8/8 CI, published non-draft GitHub Release). The checklist is **35/36 PASS**; the only open row is **33** (external upstream catalog PR merge / marketplace listing — no catalog submission PR exists yet; the catalog entry `docs/v29/plugin-catalog-entry.yaml` carries `version: "0.29.0"`, the Rule 13 disclosure and the R1 SHA pin at R2).
 
 Wave 28.22 re-verified the marketplace-admission rows: rows 3 (clean-profile cold install, via
 `scripts/install.py --lifecycle` locally and in the 3-OS CI matrix + host-doctor CLI run) and 29
@@ -83,7 +84,7 @@ so the "declared middleware" check matches registrations.
 
 Remaining UNVERIFIED row (not claimed as PASS): **33** (no catalog submission PR or marketplace listing
 is published yet; the catalog entry `docs/v29/plugin-catalog-entry.yaml` carries `version: "0.29.0"`,
-the 40-zero `RELEASE-SHA-PLACEHOLDER` and the Rule 13 disclosure). Row 30 was closed by Wave 29.5. The
+the Rule 13 disclosure and the R1 SHA pin at R2). Row 30 was closed by Wave 29.5. The
 v25-gate narrative below is retained as historical context for the earlier rows:
 
 The repository was **release-ready on the v25 tested evidence, and `v25.0.0` is tagged at `d13d2d5`**:

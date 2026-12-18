@@ -1,24 +1,28 @@
 # Support Matrix
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
-current tree is the `0.29.0` release preparation on branch `release/0.29.0` (base `e0b8a36` on
-`v28-master`); the annotated tag `v0.29.0`, Wave 29.6 benchmark results, tagged CI receipt and
-GitHub Release are pending integrator sign-off. The latest tagged release is
-[`v0.28.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.28.0) at release commit R1
-`405e468cd3509f5258143f0c9029425f37a91de8`, with GitHub Release `v0.28.0` published and no
-marketplace listing yet. Waves `29.0`–`29.5` are landed with their own pushed green CI runs, all
-five benchmark instruments are frozen and validated (protocol Appendix A), and the marketplace
+current tree is the released `0.29.0` — annotated tag `v0.29.0` on release commit R1 on
+`v28-master` (merge of `release/0.29.0` `17d2173` into `v28-master`), with a published
+non-draft GitHub Release; R2 records the tagged receipt and pins the catalog draft to R1. The
+previous tagged release is [`v0.28.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.28.0) at
+release commit R1 `405e468cd3509f5258143f0c9029425f37a91de8` (GitHub Release published); no
+marketplace listing exists yet. Waves `29.0`–`29.5` are landed with their own pushed green CI
+runs, all five benchmark instruments are frozen and validated (protocol Appendix A), and
+**Wave 29.6's generalization benchmark is WAIVED (not passed)** — attempts produced no valid
+paired Arm A / Arm B evidence, no judge was engaged and H1–H4 are not confirmed. The marketplace
 checklist is **35/36 PASS** (row 33 open). Install from a released tag (for example
-`git checkout v0.28.0`) or from a checkout. Version carriers in this tree read `0.29.0`;
+`git checkout v0.29.0`) or from a checkout. Version carriers in this tree read `0.29.0`;
 `SCHEMA_VERSION` stays `12`, `LINEAGE_SCHEMA_VERSION` stays `2`, and Board API stays `"v": 3`.
 
-Evidence for the `0.29.0` release preparation: pushed CI runs `50202550332` (Wave 29.0 at
+Evidence for the released `0.29.0`: pushed CI runs `50202550332` (Wave 29.0 at
 `bb3eacb`), `50217501502` (Wave 29.1 at `c02192f`), `50241494262` (Wave 29.2 at `6369f9c`),
 `50269433147` (Wave 29.3 at `68b8cb3`), `50275786784` (Wave 29.4 at `49f9c48`) and
 `50286930485` (Wave 29.5 at `3bd1258`), each 8/8 jobs green; the wave tests and commands in
-`docs/v29/IMPLEMENTATION-LOG.md`; and the instrument validation records in
-`docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md` Appendix A. No tagged `v0.29.0` CI run exists
-yet; the integrator records it at tagging time.
+`docs/v29/IMPLEMENTATION-LOG.md`; the instrument validation records in
+`docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md` Appendix A; and the benchmark attempt record
+(`INCONCLUSIVE / NOT PASSED`, no valid pair) in `docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`.
+The R1 push CI run, annotated tag object, release URL and R2 receipt are recorded in
+`docs/v29/COMPLETION-REPORT.md` §11.
 
 Evidence for the latest tagged `0.28.0` release: SwarmBench v28 `46/46` PASS (tagged receipt
 `docs/v28/receipts/swarmbench-v0.28.0-405e468.json`), the recorded wave tests and desktop checks in
@@ -76,7 +80,7 @@ passed, 19 skipped`) and its local Windows pass was `1057 passed, 11 skipped` (`
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `0.29.0` release preparation on `release/0.29.0` (base `e0b8a36`), tag/CI receipt/GitHub Release pending integrator; latest tagged release `v0.28.0` at 405e468 with GitHub Release published and no marketplace listing yet; waves 29.0–29.5 landed with pushed green 8/8 CI runs, all five benchmark instruments frozen and validated, marketplace checklist 35/36. Previous released tag: `v0.27.1` on `master` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`, CI-green on all six jobs, SwarmBench `15/15`). Before that: `v0.26.0` and `v0.25.0` at `d13d2d5` |
+| Hermes Swarm | `0.29.0` released — annotated tag `v0.29.0` on release commit R1 on `v28-master` (merge of `release/0.29.0` `17d2173`), GitHub Release published non-draft; waves 29.0–29.5 landed with pushed green 8/8 CI runs, all five benchmark instruments frozen and validated, Wave 29.6 benchmark **WAIVED (not passed, no valid paired evidence)**, marketplace checklist 35/36 (row 33 open), catalog draft pinned to R1 at R2; previous release `v0.28.0` at 405e468 with GitHub Release published. Previous released tag: `v0.27.1` on `master` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`, CI-green on all six jobs, SwarmBench `15/15`). Before that: `v0.26.0` and `v0.25.0` at `d13d2d5` |
 
 ## Support tiers
 
@@ -135,9 +139,9 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 
 | Component | Status | Evidence |
 |---|---|---|
-| Python plugin test suite | **Tested (CI)** | Tagged tree CI run `50055656162` at `405e468` (`v0.28.0`): Windows `2231 passed, 25 skipped` (`2256 collected`), macOS `2224 passed, 32 skipped`, Ubuntu 3.11/3.13/3.14 `2223 passed, 33 skipped`. The `0.29.0` release-prep waves are measured by their own pushed runs (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`, `50286930485`); the tagged `v0.29.0` run is pending integrator. Previous: tagged `v27.0.0` CI run 49189565557 at `5aad76d`: Windows `1676 passed, 21 skipped` (`1697 collected`), macOS `1669 passed, 28 skipped`, Linux `1668 passed, 29 skipped`. |
+| Python plugin test suite | **Tested (CI)** | Tagged tree CI run `50055656162` at `405e468` (`v0.28.0`): Windows `2231 passed, 25 skipped` (`2256 collected`), macOS `2224 passed, 32 skipped`, Ubuntu 3.11/3.13/3.14 `2223 passed, 33 skipped`. The `0.29.0` waves are measured by their own pushed runs (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`, `50286930485`) and the R1 release commit by its own green 8/8 run (recorded in `docs/v29/COMPLETION-REPORT.md` §11). Previous: tagged `v27.0.0` CI run 49189565557 at `5aad76d`: Windows `1676 passed, 21 skipped` (`1697 collected`), macOS `1669 passed, 28 skipped`, Linux `1668 passed, 29 skipped`. |
 | Python plugin test suite on macOS / Linux | **Tested (CI)** | Tagged tree CI run `50055656162` at `405e468` (`v0.28.0`): `2224 passed, 32 skipped` on macOS, `2223 passed, 33 skipped` on each of Ubuntu 3.11/3.13/3.14. Previous: tagged `v27.0.0` run 49189565557 at `5aad76d`: `1669 passed, 28 skipped` on macOS, `1668 passed, 29 skipped` on Linux. |
-| Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (`139` checks on this `0.29.0` release-prep tree) locally (Node 26.4.0); CI at R1 measured `138` checks at `0.28.0` (Node 20). |
+| Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (`139` checks on this `0.29.0` release tree) locally (Node 26.4.0); CI at the v0.28.0 release commit measured `138` checks (Node 20). |
 | Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at R1 (run `50055656162`); earlier at `d13d2d5` (run 48961535052). |
 | Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v0.29.0`, `32` modules, `node --check OK`, `PLUGIN_VERSION_FALLBACK = '0.29.0'` (rebuilt for the `0.29.0` lockstep; the `0.28.0` lockstep also built 32 modules). |
 | Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (`135` checks at R1, CI run `50055656162`), including the capacity/profile strip and windowed member grid. Now a CI gate (`desktop-browser` job, ubuntu-latest) as well as a local run. A real Hermes Desktop app mount remains unverified. |
@@ -165,7 +169,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Verified** | `test_v25_install_matrix.py` holds a real open handle and asserts exit 3 (`PARTIAL_LOCKED`) with siblings preserved; part of the suite at `d13d2d5`. |
 | macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `d13d2d5`. |
-| CI matrix (Windows/macOS/Linux) | **Verified** | All eight jobs green on the tagged `0.28.0` tree (run **50055656162** at `405e468`), and on each landed v29 wave run (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`, `50286930485`); a tagged `v0.29.0` run is pending integrator. Earlier all six green on the tagged `27.0.0` tree (run **49189565557** at `5aad76d`) and all five green on run **48961535052** at `d13d2d5`. |
+| CI matrix (Windows/macOS/Linux) | **Verified** | All eight jobs green on the tagged `0.28.0` tree (run **50055656162** at `405e468`), each landed v29 wave run (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`, `50286930485`), and the R1 `v0.29.0` release commit run (recorded in `docs/v29/COMPLETION-REPORT.md` §11). Earlier all six green on the tagged `27.0.0` tree (run **49189565557** at `5aad76d`) and all five green on run **48961535052** at `d13d2d5`. |
 
 ## How to reproduce the tested rows
 
