@@ -1645,9 +1645,26 @@ def load_workflow(name: str, *, project_root: str = "", bus_root: str = "") -> d
     """Resolve a workflow by name: ``.swarm/workflows/<name>.yaml`` first, built-ins second.
 
     A repository file overrides a built-in of the same name, so a team can specialize ``tdd``
-    without renaming it. ``None`` means "unknown workflow" and the caller must refuse the launch.
+    without renaming it. An explicit path (``--workflow path/to/file.yaml``) is also accepted.
+    ``None`` means "unknown workflow" and the caller must refuse the launch.
     """
-    key = str(name or "").strip().lower()
+    raw_name = str(name or "").strip()
+    if raw_name:
+        low_raw = raw_name.lower()
+        if low_raw.endswith((".yaml", ".yml", ".json")):
+            candidates = [raw_name]
+            if not os.path.isabs(raw_name):
+                if project_root:
+                    candidates.insert(0, os.path.join(str(project_root), raw_name))
+                if bus_root:
+                    candidates.insert(0, os.path.join(str(bus_root), raw_name))
+            for cand in candidates:
+                if os.path.isfile(cand):
+                    raw = _read_workflow_file(cand)
+                    stem = os.path.splitext(os.path.basename(cand))[0].strip().lower() or "workflow"
+                    tpl = _normalize_workflow(raw, name=stem, source=os.path.abspath(cand).replace("\\", "/"))
+                    return tpl
+    key = raw_name.lower()
     if not key:
         return None
     safe = "".join(ch for ch in key if ch.isalnum() or ch in "-_.")

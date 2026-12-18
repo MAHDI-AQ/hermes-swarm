@@ -2205,6 +2205,11 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             )
             if _pack_text:
                 _shared_pack_text = str(_pack_text)
+    if _shared_pack_text and "## Pinned Sources (verbatim — authoritative, never paraphrase)" in _shared_pack_text:
+        lines.append(
+            "- Pinned sources are mounted verbatim in Stratum 1 and are authoritative: quote, implement and "
+            "verify their exact clauses; never paraphrase them into a brief or replace them with a summary."
+        )
     if eff.can_write:
         lines.append(f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}")
     else:
