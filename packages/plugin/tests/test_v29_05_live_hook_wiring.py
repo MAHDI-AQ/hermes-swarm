@@ -212,11 +212,24 @@ def _scopes(owner: str = SID) -> list[dict]:
         bus.close_pooled(dbp)
 
 
+def _write_workflow(ws: Path) -> str:
+    """Explicit deterministic workflow: Wave 29.3 keeps this path on the fused launch."""
+    wf_dir = ws / ".swarm" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / "w295.yaml").write_text(
+        "name: w295\ntitle: Wave 29.5 wiring\ntopology: sequential\nsteps:\n"
+        "  - name: build\n    role: coder\n    objective: Build and verify the deliverable\n",
+        encoding="utf-8",
+    )
+    return "--workflow w295.yaml "
+
+
 # ── 1. launch spend shield + proportional envelope ────────────────────────────
 
 
 def test_swarm_launch_preflight_spend_shield_and_proportional_envelope(env):
     ctx, lw = env["ctx"], env["lw"]
+    wf = _write_workflow(env["ws"])
     handler = commands._make_swarm_launch_handler(ctx)
     with _fake_pricing():
         # The user's actual route is learned from the API hook, never hardcoded.
@@ -224,7 +237,7 @@ def test_swarm_launch_preflight_spend_shield_and_proportional_envelope(env):
 
         # 1) Cancel at the shield blocks the real /swarm launch (no scope row created).
         ctx.answer = "cancel"
-        handler(GOAL, session_key="key-w295a", session_id=SID)
+        handler(wf + GOAL, session_key="key-w295a", session_id=SID)
         assert ctx.asks, "preflight_spend_shield must prompt once above confirm_above_usd"
         assert "confirm_above_usd" in ctx.asks[0][0]
         assert _scopes() == [], "cancelled spend shield must not open a scope"
@@ -235,7 +248,7 @@ def test_swarm_launch_preflight_spend_shield_and_proportional_envelope(env):
         lw.reset_launch_envelopes_for_tests()
         tb.reset_preflight_state_for_tests()
         ctx.answer = {"value": "auto_route_fast_local"}
-        out = handler(GOAL, session_key="key-w295a", session_id=SID)
+        out = handler(wf + GOAL, session_key="key-w295a", session_id=SID)
         assert "launch" in out.lower(), out
         scopes = _scopes()
         assert len(scopes) == 1, (scopes, out, ctx.tool_calls[-1][1])
@@ -255,11 +268,12 @@ def test_swarm_launch_preflight_spend_shield_and_proportional_envelope(env):
 
 def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     ctx, ws = env["ctx"], env["ws"]
+    wf = _write_workflow(ws)
     handler = commands._make_swarm_launch_handler(ctx)
     env["lw"].reset_observed_route_for_tests()
     with _fake_pricing():
         ctx.answer = {"value": "auto_route_fast_local"}
-        handler(GOAL, session_key="key-w295b", session_id=SID)
+        handler(wf + GOAL, session_key="key-w295b", session_id=SID)
     scopes = _scopes()
     assert len(scopes) == 1, scopes
     scope_id = scopes[0]["scope_id"]
