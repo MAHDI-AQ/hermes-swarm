@@ -1820,6 +1820,31 @@ def flush_resumption_retries(
     return results
 
 
+def cancel_resumption_retries(scope_id: str = "", root_swarm_id: str = "") -> int:
+    """Drop pending resumption retries for a scope/root that closed or reopened.
+
+    A resumption queued before a close must never fire after the scope reopens: the
+    delivery would wake a seat for work that no longer exists in that lifecycle.
+    """
+    sc = str(scope_id or "").strip()
+    root = str(root_swarm_id or "").strip()
+    if not sc and not root:
+        return 0
+    with _RESUMPTION_LOCK:
+        keys = [
+            k
+            for k, e in _RESUMPTION_RETRIES.items()
+            if (sc and str(e.get("scope_id") or "") == sc)
+            or (sc and str(e.get("root_id") or "") == sc)
+            or (root and str(e.get("root_id") or "") == root)
+            or (root and str(e.get("scope_id") or "") == root)
+        ]
+        for key in keys:
+            _cancel_resumption_timer_locked(key)
+            _RESUMPTION_RETRIES.pop(key, None)
+        return len(keys)
+
+
 def reset_resumption_retries_for_tests() -> int:
     """Cancel timers and clear the resumption retry queue (test isolation)."""
     with _RESUMPTION_LOCK:

@@ -680,10 +680,24 @@ def _snapshot_process() -> dict[str, Any]:
     }
 
 
+def _reset_runner_timer_state() -> None:
+    """Cancel deferred runner timers (Wave 29.1 resumption queue, idle-exit notice)."""
+    for pkg in _PLUGIN_PKGS:
+        ws = sys.modules.get(f"{pkg}._runner.wake_steer")
+        reset_fn = getattr(ws, "reset_resumption_retries_for_tests", None) if ws is not None else None
+        if callable(reset_fn):
+            reset_fn()
+        nudges = sys.modules.get(f"{pkg}._watchdog.nudges")
+        notice_fn = getattr(nudges, "reset_idle_exit_notice_for_tests", None) if nudges is not None else None
+        if callable(notice_fn):
+            notice_fn()
+
+
 def _restore_process(snap: dict[str, Any]) -> None:
     """Restore after every fixture (including ``monkeypatch``) has torn down."""
     # Fail-safe: a restoration problem must never turn a passing test red.
     for restore in (
+        lambda: _reset_runner_timer_state(),
         lambda: _restore_environ(snap["env"]),
         lambda: os.chdir(snap["cwd"]),
         lambda: _restore_critical_modules(snap.get("critical_modules", {})),

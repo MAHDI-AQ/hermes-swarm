@@ -670,6 +670,17 @@ def emit_auto_gateway_idle_notice(
     }
 
 
+def schedule_auto_gateway_idle_notice(ctx: Any = None) -> None:
+    """Run the one-time idle-exit gateway notice off the caller's thread (never blocks)."""
+    with contextlib.suppress(Exception):
+        threading.Thread(
+            target=emit_auto_gateway_idle_notice,
+            args=(ctx,),
+            name="hermes-swarm-idle-notice",
+            daemon=True,
+        ).start()
+
+
 def reset_idle_exit_notice_for_tests() -> None:
     global _IDLE_EXIT_NOTICE_EMITTED
     with _IDLE_EXIT_NOTICE_LOCK:
