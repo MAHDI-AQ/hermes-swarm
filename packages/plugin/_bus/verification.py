@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib, hashlib, json, os, re, sqlite3
+from pathlib import Path
 from typing import Any
 
 from ._ref import bus_ref as _b
@@ -569,6 +570,13 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
         att = max(1, int(attempt or step["attempt"] or 1))
         eff_body = str(body or word)
         fail_brief = ""
+        if word == "PASS" and vdata:
+            _ob_gate = obligation_falsification_gate(vdata)
+            if not _ob_gate.get("ok", True):
+                raise ValueError(
+                    "PASS cannot stand with unresolved obligation falsifiers: "
+                    + str(_ob_gate.get("reason") or "; ".join(str(x) for x in (_ob_gate.get("falsifiers") or [])[:3]))
+                )
         if word == "FAIL":
             fail_brief = format_retry_directives(
                 failed_checks=vdata.get("failed_checks") or _checks_marked_failed(vdata.get("checks")),
@@ -1916,6 +1924,26 @@ def scope_qa_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendant
                     "reasons": [str(rgate.get("reason") or "a review is still open")],
                 }
             )
+    # Wave 29.4: a recorded Source-Obligation Adversarial audit that returned FAIL
+    # (exact source clause + file:line falsifiers) blocks close until re-verified.
+    try:
+        ob_gate = scope_obligation_gate(conn, scope_id, include_descendants=include_descendants)
+        out["obligation_gate"] = ob_gate
+        for blocker in ob_gate.get("blockers") or []:
+            out["blocking_steps"].append(
+                {
+                    "scope_id": str(blocker.get("scope_id") or scope_id),
+                    "step_id": int(blocker.get("step_id") or 0),
+                    "name": str(blocker.get("name") or "obligation-audit"),
+                    "attempt": max(1, int(blocker.get("attempt") or 1)),
+                    "evidence_ok": False,
+                    "verdict_ok": False,
+                    "skipped_writer": False,
+                    "reasons": list(blocker.get("reasons") or []),
+                }
+            )
+    except Exception:
+        out.setdefault("obligation_gate", {"ok": True, "blockers": []})
     out["ok"] = not out["blocking_steps"]
     return out
 
@@ -2465,3 +2493,398 @@ def build_attention_zone_receipt(
     out = attention_zone_receipt(base, scope_id=scope_id, verified=verified, parked_followups=gate.get("parked_followups") or None)
     out["gold_plating"] = gate
     return out
+
+
+# ---------------------------------------------------------------------------
+# Wave 29.4 — Source-Obligation Adversarial Verifier & Cohesion Finisher
+# ---------------------------------------------------------------------------
+
+_OBLIGATION_MOD_CACHE: Any = None
+_OBLIGATION_MOD_LOADED = False
+
+
+def _obligation_auditor_mod() -> Any:
+    """Lazy-load ``_oracles/obligation_auditor.py`` without failing the bus import."""
+    global _OBLIGATION_MOD_CACHE, _OBLIGATION_MOD_LOADED
+    if _OBLIGATION_MOD_LOADED:
+        return _OBLIGATION_MOD_CACHE
+    _OBLIGATION_MOD_LOADED = True
+    _OBLIGATION_MOD_CACHE = None
+    try:
+        import importlib
+
+        parent = (__package__ or "").rpartition(".")[0]
+        if parent:
+            try:
+                _OBLIGATION_MOD_CACHE = importlib.import_module(f"{parent}._oracles.obligation_auditor")
+                return _OBLIGATION_MOD_CACHE
+            except Exception:
+                pass
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parent.parent / "_oracles" / "obligation_auditor.py"
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("swarm_oracles_obligation_auditor", path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["swarm_oracles_obligation_auditor"] = mod
+                spec.loader.exec_module(mod)
+                _OBLIGATION_MOD_CACHE = mod
+    except Exception:
+        _OBLIGATION_MOD_CACHE = None
+    return _OBLIGATION_MOD_CACHE
+
+
+def obligation_audit(candidate_dir: str, source_text: Any = "", **kwargs: Any) -> dict[str, Any]:
+    """Run the Wave 29.4 Source-Obligation Adversarial audit over *candidate_dir*.
+
+    Returns the auditor report (``verdict`` PASS/FAIL, ``findings``, ``falsifiers``,
+    ``untested_obligations``, ``probes``, ``cohesion``).  Never raises.
+    """
+    mod = _obligation_auditor_mod()
+    if mod is None:
+        return {"ok": False, "verdict": "FAIL", "findings": [], "probes": [], "error": "obligation auditor unavailable"}
+    try:
+        return dict(mod.audit(candidate_dir, source_text, **kwargs) or {})
+    except Exception as exc:
+        return {"ok": False, "verdict": "FAIL", "findings": [], "error": f"{type(exc).__name__}: {exc}"}
+
+
+def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
+    """Extract obligation falsifiers from a judge's ``verdict_data`` and decide if it can PASS."""
+    out: dict[str, Any] = {"ok": True, "findings": [], "falsifiers": [], "reason": ""}
+    if not isinstance(verdict_data, dict):
+        return out
+    raw = verdict_data.get("obligation_findings") or verdict_data.get("obligation_audit") or verdict_data.get("obligation_probe_failures")
+    findings: list[Any] = []
+    if isinstance(raw, dict):
+        findings.extend(list(raw.get("findings") or []))
+        if str(raw.get("verdict") or "").strip().upper() == "FAIL" and not findings:
+            findings.append({"detail": "obligation audit returned FAIL"})
+    elif isinstance(raw, (list, tuple)):
+        findings.extend(list(raw))
+    elif raw:
+        findings.append(raw)
+    falsifiers: list[str] = []
+    for item in findings:
+        if isinstance(item, dict):
+            fals = str(item.get("falsifier") or "")
+            if not fals:
+                loc = f"{item.get('file') or '?'}:{item.get('line') or '?'}"
+                detail = str(item.get("detail") or item.get("reason") or item.get("message") or "")
+                clause = str(item.get("source_clause") or "")
+                fals = f"{loc} — {detail}" + (f" [source: {clause}]" if clause else "")
+            falsifiers.append(fals.strip())
+        else:
+            falsifiers.append(str(item).strip())
+    explicit_fals = verdict_data.get("obligation_falsifiers") or verdict_data.get("falsifiers")
+    if isinstance(explicit_fals, (list, tuple)):
+        for item in explicit_fals:
+            text = str(item).strip()
+            if text and text not in falsifiers:
+                falsifiers.append(text)
+    elif isinstance(explicit_fals, str) and explicit_fals.strip():
+        if explicit_fals.strip() not in falsifiers:
+            falsifiers.append(explicit_fals.strip())
+    falsifiers = [f for f in falsifiers if f]
+    out["findings"] = findings
+    out["falsifiers"] = falsifiers
+    if falsifiers or findings:
+        out["ok"] = False
+        out["reason"] = f"{len(falsifiers) or len(findings)} unresolved obligation falsifier(s)"
+    return out
+
+
+def record_obligation_audit(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    report: dict[str, Any],
+    *,
+    producer_session: str = "",
+    attempt: int = 1,
+) -> dict[str, Any]:
+    """Persist an obligation audit report as a step report artifact (idempotent per attempt)."""
+    try:
+        if not isinstance(report, dict):
+            return {"ok": False, "error": "report must be a dict"}
+        sid_i = int(step_id or 0)
+        att = max(1, int(attempt or 1))
+        producer = str(producer_session or "obligation_auditor").strip()
+        name = f"obligation_audit:{sid_i}"
+        verdict = str(report.get("verdict") or ("PASS" if report.get("ok") else "FAIL")).upper()
+        findings = list(report.get("findings") or [])
+        meta = {
+            "kind": "obligation_audit",
+            "verdict": verdict,
+            "ok": verdict == "PASS",
+            "findings": findings[:24],
+            "falsifiers": list(report.get("falsifiers") or [])[:24],
+            "untested_obligation_ids": list(report.get("targeted_untested_ids") or [])[:24],
+            "cohesion_finisher": report.get("cohesion_finisher") or {},
+            "probes": [
+                {"name": p.get("name"), "ok": p.get("ok"), "executed": p.get("executed")}
+                for p in (report.get("probes") or [])
+                if isinstance(p, dict)
+            ],
+        }
+        art = _b.artifact_add(
+            conn,
+            scope_id,
+            producer,
+            name,
+            type_value="report",
+            body=json.dumps({"verdict": verdict, "falsifiers": meta["falsifiers"], "findings": findings[:8]}, ensure_ascii=False)[:_b.MAX_ARTIFACT_BODY],
+            meta=meta,
+            step_id=sid_i,
+            attempt=att,
+        )
+        return {"ok": True, "artifact_id": int(art.get("id") or 0), "name": name, "verdict": verdict, "attempt": att}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def scope_obligation_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendants: bool = True) -> dict[str, Any]:
+    """Block close when the newest recorded obligation audit for any step is FAIL."""
+    out: dict[str, Any] = {"ok": True, "blockers": [], "audits": 0}
+    try:
+        if not scope_id:
+            return out
+        scopes = _collect_verification_tree_scopes(conn, scope_id) if include_descendants else [{}]
+        scope_ids = list(dict.fromkeys(str(s.get("scope_id") or scope_id) for s in scopes)) or [scope_id]
+        ph = ",".join("?" * len(scope_ids))
+        rows = conn.execute(
+            f"SELECT id, scope_id, step_id, attempt, name, meta_json FROM artifacts "
+            f"WHERE scope_id IN ({ph}) AND type='report' AND name LIKE 'obligation_audit:%' "
+            f"ORDER BY id DESC",
+            tuple(scope_ids),
+        ).fetchall()
+        latest: dict[tuple[str, int], sqlite3.Row] = {}
+        for r in rows:
+            key = (str(r["scope_id"] or scope_id), int(r["step_id"] or 0))
+            if key not in latest:
+                latest[key] = r
+        out["audits"] = len(latest)
+        for (sc_sid, step_id), r in latest.items():
+            meta = _b._parse_meta(r["meta_json"])
+            verdict = str(meta.get("verdict") or "").strip().upper()
+            if verdict != "FAIL":
+                continue
+            reasons = list(meta.get("falsifiers") or [])
+            if not reasons:
+                _fnd = meta.get("findings") or []
+                _first = _fnd[0] if isinstance(_fnd, list) and _fnd and isinstance(_fnd[0], dict) else {}
+                reasons = [str(_first.get("detail") or "obligation audit failed")]
+            out["blockers"].append(
+                {
+                    "scope_id": sc_sid,
+                    "step_id": step_id,
+                    "attempt": max(1, int(r["attempt"] or 1)),
+                    "name": "obligation-audit",
+                    "artifact_id": int(r["id"]),
+                    "reasons": [f"obligation falsifier: {str(x)[:400]}" for x in reasons[:4]],
+                }
+            )
+        out["ok"] = not out["blockers"]
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def cohesion_audit(candidate_dir: str, **kwargs: Any) -> dict[str, Any]:
+    """Wave 29.4 Cohesion/operability audit wrapper; never raises."""
+    mod = _obligation_auditor_mod()
+    if mod is None:
+        return {"ok": False, "issues": [], "error": "obligation auditor unavailable"}
+    try:
+        return dict(mod.cohesion_audit(candidate_dir, **kwargs) or {})
+    except Exception as exc:
+        return {"ok": False, "issues": [], "error": f"{type(exc).__name__}: {exc}"}
+
+
+def verify_readme_operability(candidate_dir: str, **kwargs: Any) -> dict[str, Any]:
+    """Execute README commands and check CLI ``--help`` flags (Wave 29.4 gate); never raises."""
+    mod = _obligation_auditor_mod()
+    if mod is None:
+        return {"ok": False, "error": "obligation auditor unavailable"}
+    try:
+        readme = dict(mod.verify_readme_commands(candidate_dir, **kwargs) or {})
+        cli = dict(mod.verify_cli_commands(candidate_dir, **{k: v for k, v in kwargs.items() if k in ("required_flags", "timeout_s")}) or {})
+        readme["cli"] = cli
+        readme["ok"] = bool(readme.get("ok", True)) and bool(cli.get("ok", True))
+        return readme
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def cohesion_finisher_needed(report: Any, builders_count: int = 0) -> bool:
+    """True when >=2 builders contributed and style/doc/dead/duplicated seams exist."""
+    mod = _obligation_auditor_mod()
+    if mod is not None and callable(getattr(mod, "cohesion_finisher_needed", None)):
+        try:
+            return bool(mod.cohesion_finisher_needed(report, builders_count))
+        except Exception:
+            pass
+    if int(builders_count or 0) < 2 or not isinstance(report, dict):
+        return False
+    return bool(report.get("issues"))
+
+
+def cohesion_finisher_directive(
+    *,
+    builders_count: int = 0,
+    report: Any = None,
+    candidate_dir: str = "",
+    requirement_text: str = "",
+    run_commands: bool = False,
+) -> dict[str, Any]:
+    """Build the fast 1-turn Cohesion Finisher directive for a multi-builder round."""
+    out: dict[str, Any] = {"needed": False, "brief": "", "turns": 1, "builders_count": int(builders_count or 0)}
+    try:
+        mod = _obligation_auditor_mod()
+        if mod is None:
+            return out
+        if int(builders_count or 0) < 2:
+            return out
+        rep = report
+        if not isinstance(rep, dict) and candidate_dir and os.path.isdir(candidate_dir):
+            rep = dict(
+                mod.cohesion_audit(
+                    candidate_dir,
+                    requirement_text=requirement_text,
+                    run_commands=run_commands,
+                    builders_count=int(builders_count or 0),
+                )
+                or {}
+            )
+        if not isinstance(rep, dict):
+            return out
+        needed = bool(mod.cohesion_finisher_needed(rep, int(builders_count or 0)))
+        out["needed"] = needed
+        if needed:
+            out["brief"] = str(mod.cohesion_finisher_brief(rep, builders_count=int(builders_count or 0)) or "")[:1400]
+            out["issues"] = [
+                {"file": i.get("file"), "line": i.get("line"), "detail": i.get("detail"), "type": i.get("type")}
+                for i in (rep.get("issues") or [])[:8]
+                if isinstance(i, dict)
+            ]
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def verifier_obligation_packet(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    builder_packets: Any = None,
+    *,
+    project_root: str = "",
+    candidate_dir: str = "",
+    builders_in_round: int = 0,
+    source_text: str = "",
+) -> dict[str, Any]:
+    """Build the obligation-falsification + cohesion packet fields for a @verifier step.
+
+    Extracts obligations from pinned spec text + builder objectives, adds the
+    multi-builder Cohesion Finisher directive, and returns keys merged into the
+    verifier work packet.  Fast and fail-safe; no builder tests are executed here.
+    """
+    out: dict[str, Any] = {
+        "obligation_falsification": True,
+        "cohesion_checklist": True,
+        "builders_in_round": int(builders_in_round or 0),
+        "cohesion_finisher": {"needed": False, "brief": "", "turns": 1},
+    }
+    try:
+        parts: list[str] = []
+        if str(source_text or "").strip():
+            parts.append(str(source_text))
+        scope = _b.scope_get(conn, scope_id) or {}
+        spec = _b._parse_meta(scope.get("loop_spec_json"))
+        if isinstance(spec, dict):
+            for key in ("goal", "objective", "vision", "constraints"):
+                val = spec.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val)
+            pin = spec.get("pin_sources")
+            if isinstance(pin, (list, tuple)):
+                for raw in pin[:12]:
+                    p = str(raw or "").strip()
+                    if not p:
+                        continue
+                    fp = Path(p) if os.path.isabs(p) else (Path(project_root) / p)
+                    if fp.is_file():
+                        try:
+                            parts.append(fp.read_text(encoding="utf-8", errors="replace")[:40_000])
+                        except OSError:
+                            continue
+        pkts = builder_packets if isinstance(builder_packets, (list, tuple)) else []
+        for pkt in pkts[:12]:
+            if not isinstance(pkt, dict):
+                continue
+            for key in ("objective", "constraints", "spec_sections", "source_clauses"):
+                val = pkt.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val)
+                elif isinstance(val, (list, tuple)):
+                    parts.extend(str(x) for x in val[:8] if str(x or "").strip())
+        combined = "\n".join(parts).strip()
+        mod = _obligation_auditor_mod()
+        if mod is not None and combined:
+            obligations = list(mod.extract_obligations(combined, source_name="pinned-source") or [])
+            out["obligations"] = obligations[:12]
+            if candidate_dir and os.path.isdir(candidate_dir):
+                try:
+                    _tf, tests_text = _test_text_for_packet(mod, candidate_dir)
+                    gaps = list(mod.find_untested_obligations(obligations, tests_text) or [])
+                    out["untested_obligations"] = gaps[:8]
+                except Exception:
+                    pass
+        finisher = cohesion_finisher_directive(
+            builders_count=int(builders_in_round or 0),
+            candidate_dir=str(candidate_dir or ""),
+            requirement_text=combined[:20_000],
+            run_commands=False,
+        )
+        out["cohesion_finisher"] = finisher
+        if finisher.get("needed"):
+            out["cohesion_finisher_needed"] = True
+        if candidate_dir and os.path.isdir(candidate_dir) and mod is not None:
+            with contextlib.suppress(Exception):
+                rep = dict(mod.cohesion_audit(candidate_dir, requirement_text=combined[:20_000], run_commands=False, builders_count=int(builders_in_round or 0)) or {})
+                if rep.get("issues"):
+                    out["cohesion"] = {"issues": rep.get("issues")[:8], "ok": bool(rep.get("ok")), "readme_commands": rep.get("readme_commands") or {}}
+    except Exception as exc:
+        out["packet_error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _test_text_for_packet(mod: Any, candidate_dir: str) -> tuple[list[str], str]:
+    """Read only builder test files for the packet's untested-obligation hint."""
+    root = Path(candidate_dir)
+    files: list[str] = []
+    chunks: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".venv", "venv", "__pycache__")]
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            p = Path(dirpath) / fn
+            try:
+                rel = p.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if not (rel.lower().startswith("test") or "/tests/" in rel.lower() or "/test_" in rel.lower() or fn.startswith("test_")):
+                continue
+            try:
+                chunks.append(p.read_text(encoding="utf-8", errors="replace")[:30_000])
+                files.append(str(p))
+            except OSError:
+                continue
+            if len(files) >= 12:
+                break
+        if len(files) >= 12:
+            break
+    return files, "\n".join(chunks)

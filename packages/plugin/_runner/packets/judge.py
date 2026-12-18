@@ -14,6 +14,24 @@ DEFAULT_RUBRIC: tuple[str, ...] = (
     "Edge cases and failure paths named by the spec were exercised independently.",
 )
 
+#: Wave 29.4 — source clauses the verifier must falsify, not merely re-test.
+OBLIGATION_FALSIFICATION_CLASSES: tuple[str, ...] = (
+    "Precedence & Ordering Rules (check A before validating B)",
+    "Initialization, Runtime & Storage Invariants (DB pragmas, env defaults, signal/SIGTERM shutdown)",
+    "Negative Constraints & Security/Output Escaping (never emit substring X, raw interpolation)",
+    "Concurrency & Idempotency Under Contention (parallel writes, duplicate keys, lost updates)",
+    "Quantitative, Citation & Completeness Rules (prose/table math, required sections, CLI flags)",
+)
+
+#: Wave 29.4 — mandatory cohesion & operability gate for single- and multi-builder deliverables.
+COHESION_CHECKLIST: tuple[str, ...] = (
+    "Consistent architecture, module boundaries and naming across every builder's files.",
+    "Clean error envelopes (one shape for errors; no mixed print/logging/debug seams).",
+    "Zero dead helpers and zero duplicated helpers between contributed modules.",
+    "README / CLI operability commands verified by actual execution (run them, not just read them).",
+    "When >=2 builders contributed with style/doc seams, run the fast 1-turn Cohesion Finisher before PASS.",
+)
+
 _MAKER_PROSE_RE = re.compile(
     r"^\s*(?:maker summary|builder claims|author rationale|why it works|rationale|note to reviewer)\s*:",
     re.IGNORECASE,
@@ -126,6 +144,89 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
         "Rubric:\n" + "\n".join(f"{i + 1}. {item}" for i, item in enumerate(rubric[:8]))
     )
 
+    # Wave 29.4 — Source-Obligation Falsification Matrix.
+    obligations = c.get("obligations") or c.get("source_obligations") or c.get("obligation_matrix")
+    obligation_lines: list[str] = [
+        "Obligation Falsification Matrix (do not just re-run the builder's happy-path tests):"
+    ]
+    for idx, cls in enumerate(OBLIGATION_FALSIFICATION_CLASSES, 1):
+        obligation_lines.append(f"{idx}. {cls}")
+    obligation_lines.extend(
+        [
+            "- Extract every high-risk clause from the pinned verbatim source spec/prompt and map it to a concrete probe.",
+            "- Audit the builder's tests for obligations with no direct assertion, then author and run an adversarial probe for each gap inside this candidate worktree.",
+            "- Whenever shared state / a DB / a file store exists, include a real concurrent contention probe (parallel writers, duplicate keys, idempotency under contention) — never simulate it with a comment.",
+            "- On any violated clause submit FAIL with verdict_data={failed_checks:[...], falsifier:'<file>:<line> — observed vs source clause', source_clause:'<exact clause>'}; never PASS while a clause lacks a direct falsifying check.",
+        ]
+    )
+    if isinstance(obligations, (list, tuple)) and obligations:
+        obligation_lines.append("Extracted source obligations:")
+        for ob in obligations[:12]:
+            if isinstance(ob, dict):
+                loc = f"{ob.get('source') or 'spec'}:{ob.get('line') or '?'}"
+                obligation_lines.append(
+                    f"- [{ob.get('id') or 'OB'}] ({ob.get('class') or 'obligation'}) {ob.get('clause') or ''} ({loc})".strip()
+                )
+            elif str(ob or "").strip():
+                obligation_lines.append(f"- {str(ob).strip()[:400]}")
+    gaps = c.get("untested_obligations") or c.get("obligation_gaps")
+    if isinstance(gaps, (list, tuple)) and gaps:
+        obligation_lines.append("Obligations with no direct assertion in builder tests (probe these first):")
+        for gap in gaps[:8]:
+            if isinstance(gap, dict):
+                obligation_lines.append(
+                    f"- [{gap.get('id') or 'OB'}] {gap.get('clause') or str(gap)[:240]}"
+                )
+            else:
+                obligation_lines.append(f"- {str(gap)[:240]}")
+    findings = c.get("obligation_findings") or c.get("falsifiers") or c.get("obligation_falsifiers")
+    if isinstance(findings, (list, tuple)) and findings:
+        obligation_lines.append("Existing falsifiers / failed obligations (do not ignore):")
+        for item in findings[:8]:
+            if isinstance(item, dict):
+                obligation_lines.append(
+                    f"- {item.get('file') or '?'}:{item.get('line') or '?'} — {item.get('detail') or item.get('falsifier') or item}"
+                )
+            else:
+                obligation_lines.append(f"- {str(item)[:400]}")
+    sections.append("\n".join(obligation_lines))
+
+    # Wave 29.4 — Cohesion & Operability Checklist.
+    cohesion_lines: list[str] = ["Cohesion & Operability Checklist:"]
+    cohesion_lines.extend(f"- {item}" for item in COHESION_CHECKLIST)
+    builders_n = int(c.get("builders_in_round") or c.get("builders_count") or c.get("builder_count") or 0)
+    if builders_n >= 2:
+        cohesion_lines.append(
+            f"- Multi-builder deliverable: {builders_n} builders contributed this round — inspect cross-module seams before PASS."
+        )
+    finisher = c.get("cohesion_finisher")
+    if isinstance(finisher, dict) and finisher.get("needed"):
+        brief = str(finisher.get("brief") or "Fix only the identified style/doc/dead/duplicated seams in one fast turn.")[:1200]
+        cohesion_lines.append("Fast 1-turn Cohesion Finisher (required before PASS):\n" + brief)
+    elif bool(c.get("cohesion_finisher_needed")):
+        cohesion_lines.append(
+            "Fast 1-turn Cohesion Finisher (required before PASS): fix the reported seams, then re-verify with no behavior change."
+        )
+    cohesion_report = c.get("cohesion")
+    if isinstance(cohesion_report, dict):
+        issues = cohesion_report.get("issues") or []
+        if issues:
+            cohesion_lines.append("Cohesion / operability findings:")
+            for item in issues[:8]:
+                if isinstance(item, dict):
+                    cohesion_lines.append(
+                        f"- {item.get('file') or '?'}:{item.get('line') or '?'} — {item.get('detail') or item.get('type')}"
+                    )
+                else:
+                    cohesion_lines.append(f"- {str(item)[:300]}")
+        readme_cmds = cohesion_report.get("readme_commands")
+        if isinstance(readme_cmds, dict) and readme_cmds.get("failed"):
+            cohesion_lines.append("README commands that failed execution:")
+            for rec in (readme_cmds.get("failed") or [])[:4]:
+                if isinstance(rec, dict):
+                    cohesion_lines.append(f"- `{rec.get('command')}` (exit {rec.get('returncode')})")
+    sections.append("\n".join(cohesion_lines))
+
     oracle = _listify(c.get("oracle") or c.get("oracle_cmd") or c.get("acceptance_cmd"))
     if oracle:
         sections.append("Oracle:\n" + "\n".join(f"- {item}" for item in oracle[:6]))
@@ -165,6 +266,8 @@ def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
 __all__ = [
     "SEAT",
     "DEFAULT_RUBRIC",
+    "OBLIGATION_FALSIFICATION_CLASSES",
+    "COHESION_CHECKLIST",
     "blind_maker_rationale",
     "compose",
     "guidance",
