@@ -93,8 +93,22 @@ def _parse_git_status_paths(root: str) -> list[str]:
     if not root or not os.path.isdir(root):
         return []
     try:
+        base = ["git", "--no-optional-locks", "-C", root]
+        top = subprocess.run(
+            [*base, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if top.returncode != 0:
+            return []
+        top_dir = str(top.stdout or "").strip()
+        if not top_dir or os.path.normcase(os.path.realpath(top_dir)) != os.path.normcase(
+            os.path.realpath(root)
+        ):
+            # The root is a subdirectory of some enclosing repository: porcelain paths are
+            # relative to that outer worktree, not to this project, so they are not deliverables.
+            return []
         res = subprocess.run(
-            ["git", "--no-optional-locks", "-C", root, "status", "--porcelain=v1", "-z"],
+            [*base, "status", "--porcelain=v1", "-z"],
             capture_output=True, text=True, timeout=5, check=False,
         )
     except Exception:
@@ -2299,9 +2313,19 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             cwd = str(ctx.session_cwd() or "")
         except Exception:
             cwd = ""
+    step_pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
+    if not isinstance(step_pkt, dict):
+        step_pkt = {}
+    # Wave 29.2: when the session has no live cwd (headless caller), the step's project
+    # root is the tree the evidence command actually runs in; never fingerprint the daemon's
+    # own launch directory instead.
+    if not (cwd and os.path.isdir(cwd)):
+        with contextlib.suppress(Exception):
+            cwd = str(
+                step_pkt.get("project_root") or _t._scope_project_root(conn, scope_id) or ""
+            ).strip()
     tree_sha = _t._git_tree_sha(cwd)
     submit_tree_sha = tree_sha
-    step_pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
     # Wave 29.2 (Silent Craftsman): auto-infer omitted files from git status / shadow_git.
     if not files_changed and status_norm == "done":
         with contextlib.suppress(Exception):
