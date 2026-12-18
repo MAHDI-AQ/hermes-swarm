@@ -193,6 +193,29 @@ def _resolve_turn_seat_binding(
     return binding if isinstance(binding, dict) else {"ok": True, "kind": "none", "driver": ""}, step, packet
 
 
+def _leaf_push_only_for_turn(conn: Any, scope_id: str, canon_sid: str, sc_now: Any, m_now: Any, profile: Any) -> bool:
+    """Wave 29.2: True when this lane is a leaf maker in a structured (push-only) mode."""
+    try:
+        sch = _load_plugin_submodule("schemas")
+        pkt: dict[str, Any] = {}
+        if conn is not None and scope_id and canon_sid:
+            st = _lane_step_row(conn, scope_id, canon_sid)
+            pkt = _json_loads((st or {}).get("work_packet_json"), {}) or {}
+        if not pkt and isinstance(m_now, dict):
+            pkt = _json_loads(m_now.get("work_packet_json"), {}) or {}
+        return bool(
+            sch.is_leaf_push_only(
+                sc_now,
+                pkt if isinstance(pkt, dict) else {},
+                getattr(profile, "name", "") or "",
+                can_manage=bool(getattr(profile, "can_manage", False)),
+                can_judge=bool(getattr(profile, "can_judge", False)),
+            )
+        )
+    except Exception:
+        return False
+
+
 def _reconcile_persistent_resume_route(
     seat_binding: Any,
     m_now: dict[str, Any] | None,
@@ -1592,6 +1615,9 @@ def _submit_persistent_child_turn(
                         active_child,
                         role_profile=orig_prof.name,
                         allowed_toolsets=list(orig_toolsets) if orig_toolsets else None,
+                        push_only=_leaf_push_only_for_turn(
+                            conn, scope_id, canon_sid, sc_now, m_now, orig_prof
+                        ),
                     )
                     if not cold_relaunch:
                         active_child._delegate_continue_history = history
@@ -1660,6 +1686,18 @@ def _submit_persistent_child_turn(
                 _release_parked_child_ram(active_child)
                 iso_parent = None
                 note_request_success(ctx, conn=conn)
+                # Wave 29.2 (Silent Craftsman): implicit turn-end harvest for a leaf maker that
+                # finished verified deliverables without an extra hive_submit/nag turn.
+                with contextlib.suppress(Exception):
+                    _submit_mod = _load_plugin_submodule("_tools.submit")
+                    _ah_fn = getattr(_submit_mod, "auto_harvest_turn_end", None) if _submit_mod is not None else None
+                    if callable(_ah_fn):
+                        _ah = _ah_fn(conn, scope_id, session_id=canon_sid, canon_sid=canon_sid, ctx=ctx)
+                        if isinstance(_ah, dict) and _ah.get("harvested"):
+                            _ld = _load_plugin_submodule("loop_driver")
+                            _on_done = getattr(_ld, "on_step_completed", None) if _ld is not None else None
+                            if callable(_on_done):
+                                _on_done(ctx, conn, scope_id, int(_ah.get("step_id") or 0))
             else:
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if callable(rollback_fn):
