@@ -793,6 +793,28 @@ def _on_subagent_stop(
 
         if step is not None and not scope_closing_or_closed:
             step_id = int(step["step_id"])
+            # Wave 29.2 (Silent Craftsman): before failing an unsubmitted active step, try an
+            # implicit turn-end harvest when the leaf modified deliverables with valid current-tree
+            # evidence (or a passing auto-oracle) — never burn an extra nag turn, never lose work.
+            if step_st == "active" and clean_depart and not cancel_kind and not is_coord_or_lead_hint:
+                try:
+                    submit_mod = _import_plugin_module(__package__, "_tools.submit")
+                    ah_fn = getattr(submit_mod, "auto_harvest_turn_end", None)
+                    if callable(ah_fn):
+                        ah = ah_fn(
+                            conn,
+                            scope_id,
+                            session_id=child_sid,
+                            canon_sid=canon_sid,
+                            summary=summary,
+                            ctx=_rs.get_plugin_ctx(),
+                        )
+                        if isinstance(ah, dict) and ah.get("harvested"):
+                            step = _rs._step_for_session(conn, scope_id, canon_sid) or step
+                            step_st = str(step.get("status") or "") if step is not None else ""
+                            crashed = False
+                except Exception as exc:
+                    logger.debug("auto-harvest on subagent_stop skipped (%s): %s", scope_id, exc)
             if cancel_kind in ("cancel", "retire"):
                 if step_st in ("pending", "active", "waiting"):
                     _rs._run_write(

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .state import (
@@ -82,6 +83,27 @@ _HELPER_ROLE_NAMES = frozenset(
 )
 _BRAIN_SUBMODULES = ("", "layout", "lease_desk", "fold_up", "ledger")
 _BRAIN_MODS_CACHE: dict[str, tuple[tuple[str, ...], list[Any]]] = {}
+
+
+def _leaf_push_only(scope: Any, step: Any, profile: Any, packet: Any = None) -> bool:
+    """Wave 29.2: True when this leaf maker should get push-only tools/prompt context."""
+    try:
+        pkg = str(__package__ or "").rpartition("._runner")[0]
+        sch = _path_utils.load_sibling_module(
+            pkg, "schemas", Path(__file__).resolve().parent.parent / "schemas.py"
+        )
+        pkt = packet if isinstance(packet, dict) else _json_loads((step or {}).get("work_packet_json"), {}) if isinstance(step, dict) else {}
+        return bool(
+            sch.is_leaf_push_only(
+                scope,
+                pkt if isinstance(pkt, dict) else {},
+                getattr(profile, "name", "") or "",
+                can_manage=bool(getattr(profile, "can_manage", False)),
+                can_judge=bool(getattr(profile, "can_judge", False)),
+            )
+        )
+    except Exception:
+        return False
 
 
 def _brain_reset_cache() -> None:
@@ -1714,6 +1736,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         child,
                         role_profile=profile.name,
                         allowed_toolsets=list(toolsets),
+                        push_only=_leaf_push_only(scope, step, profile, packet),
                     )
                     if multimodal_images:
                         # TOOL-05: a host that builds image content reads this hook; a host that
