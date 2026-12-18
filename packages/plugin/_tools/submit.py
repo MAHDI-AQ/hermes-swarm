@@ -2363,9 +2363,20 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         inline_checklist = _apply_checklist_completions(
             conn, scope_id, step_pkt, step_id, step_role, args.get("checklist_completed"), summary
         )
+    def _pre_evidence_checklist_ok() -> bool:
+        return bool(
+            status_norm == "done"
+            and not step_is_coord
+            and not is_judge_role
+            and not caller_is_coord
+            and not judge_without_own_step
+            and not raw_verdict
+        )
+
     need_cmd = str(step.get("evidence_cmd") or "").strip()
     auto_verified: dict[str, Any] | None = None
     evidence_ok = False
+    evidence_recognized = False
     evidence_proof = ""
     if (
         status_norm == "done"
@@ -2413,6 +2424,18 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     submit_tree_sha = ev_sha
                 has_valid_ev = True
                 evidence_ok = True
+                _cmd_check = getattr(_t._bus, "is_verification_evidence_cmd", None)
+                if (
+                    not need_cmd
+                    and bool(getattr(step_prof, "allow_write_by_default", False))
+                    and not bool(getattr(step_prof, "can_judge", False))
+                    and callable(_cmd_check)
+                ):
+                    evidence_recognized = bool(meta.get("auto_run")) or bool(
+                        _cmd_check(str(meta.get("command") or ""))
+                    )
+                else:
+                    evidence_recognized = True
                 evidence_proof = f"auto: {str(meta.get('command') or need_cmd or 'verification')[:200]} exited 0 on current tree"
                 break
             if not has_valid_ev:
@@ -2467,6 +2490,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         if auto_res.get(k) is not None
                     }
                     evidence_ok = True
+                    evidence_recognized = True
                     evidence_proof = (
                         f"auto: {str(auto_res.get('command') or need_cmd or auto_res.get('oracle_type') or 'verification')[:200]} "
                         "exited 0 on current tree"
@@ -2479,6 +2503,15 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     else:
                         headline = "Automatic verification failed"
                     msg = f"{headline} (exit {rc_auto})" + (f": {detail}" if detail else "")
+                    # Preserve the pre-29.2 precedence: an unfinished CHECKLIST.json stays the
+                    # first thing reported for a premature done submit, even when the evidence
+                    # gate would also reject it.
+                    if _pre_evidence_checklist_ok():
+                        premature_block = _checklist_early_victory_gate(
+                            conn, scope_id, step, step_pkt, step_id, step_role, summary, args
+                        )
+                        if premature_block:
+                            return premature_block
                     _note_evidence_rejection(conn, scope_id, step, canon_caller or session_id, attempt_cur)
                     return _t._fail(
                         msg[:1600],
@@ -2505,6 +2538,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         ),
                     )
                 else:
+                    if _pre_evidence_checklist_ok():
+                        premature_block = _checklist_early_victory_gate(
+                            conn, scope_id, step, step_pkt, step_id, step_role, summary, args
+                        )
+                        if premature_block:
+                            return premature_block
                     _note_evidence_rejection(conn, scope_id, step, canon_caller or session_id, attempt_cur)
                     return _t._fail(
                         f"Run verification checks ({step.get('evidence_cmd') or 'tests/checks'}) after your latest edits "
@@ -2520,6 +2559,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     if (
         status_norm == "done"
         and evidence_ok
+        and evidence_recognized
         and not step_is_coord
         and not is_judge_role
         and not caller_is_coord

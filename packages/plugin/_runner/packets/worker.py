@@ -114,8 +114,10 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) else ""
     check_step = "run verification checks after your edits, " if (acceptance_cmd or requires_evidence) else ""
     if push_only:
+        patch_tip = "- Prefer patch for targeted edits to existing files. " if can_write else ""
         comm_tip = (
-            "- Push-only lane: steers, contract, upstream results and checks are already in this prompt; "
+            patch_tip
+            + "- Push-only lane: steers, contract, upstream results and checks are already in this prompt; "
             "do not poll the board or manage tasks — use hive_post only for a blocker/urgent ping, "
             "and verified work auto-harvests on clean turn end."
         )
