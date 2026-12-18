@@ -1240,6 +1240,224 @@ def _scope_lanes(conn: Any, scope_id: str) -> list[dict[str, Any]]:
     return lanes
 
 
+def _workspace_probe_mod() -> Any:
+    """Lazy ``_protocols.workspace_probe`` (Wave 29.3) in package or bare load mode."""
+    try:
+        return importlib.import_module(
+            "._protocols.workspace_probe",
+            package=(__package__ or "").rpartition(".")[0],
+        )
+    except Exception:
+        pass
+    try:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module("_protocols.workspace_probe")
+    except Exception:
+        return None
+
+
+def _topologies_mod() -> Any:
+    try:
+        return importlib.import_module(
+            "._protocols.topologies",
+            package=(__package__ or "").rpartition(".")[0],
+        )
+    except Exception:
+        pass
+    try:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module("_protocols.topologies")
+    except Exception:
+        return None
+
+
+def _spawn_runner_mod() -> Any:
+    try:
+        return importlib.import_module("._runner.spawn", package=(__package__ or "").rpartition(".")[0])
+    except Exception:
+        pass
+    try:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module("_runner.spawn")
+    except Exception:
+        return None
+
+
+def _norm_contract_topology(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text or text.lower() == "auto":
+        return ""
+    topo = _topologies_mod()
+    if topo is not None:
+        fn = getattr(topo, "is_topology", None)
+        if callable(fn) and fn(text):
+            with contextlib.suppress(Exception):
+                return str(topo.normalize_topology(text, strict=False) or text)
+    try:
+        schemas_mod = importlib.import_module(
+            "..schemas", package=(__package__ or "").rpartition(".")[0]
+        )
+        fn = getattr(schemas_mod, "normalize_leaf_mode", None)
+        if callable(fn):
+            norm = str(fn(text) or "").strip()
+            if norm:
+                return norm
+    except Exception:
+        pass
+    return text.lower().replace(" ", "_")
+
+
+def _resolve_launch_contract(
+    args: dict[str, Any],
+    project_root: str,
+    *,
+    existing_loop_spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge Primary's structured launch args with hard ``.swarm/project.yaml`` pins."""
+    probe = _workspace_probe_mod()
+    prefs: dict[str, Any] = {}
+    pref_sources: list[str] = []
+    if probe is not None and callable(getattr(probe, "read_project_prefs", None)):
+        with contextlib.suppress(Exception):
+            info = probe.read_project_prefs(project_root) or {}
+            prefs = dict(info.get("prefs") or {})
+            pref_sources = list(info.get("sources") or [])
+    origins: list[str] = []
+
+    explicit_nc = "needs_coordinator" in args and args.get("needs_coordinator") is not None
+    if "needs_coordinator" in prefs:
+        # Hard project.yaml pin overrides Primary's semantic choice.
+        nc = bool(_t._parse_bool(prefs.get("needs_coordinator"), True))
+        origins.extend(pref_sources or [".swarm/project.yaml"])
+    elif explicit_nc:
+        nc = bool(_t._parse_bool(args.get("needs_coordinator"), True))
+        origins.append("cli:needs_coordinator")
+    elif isinstance(existing_loop_spec, dict) and existing_loop_spec.get("needs_coordinator") is not None:
+        nc = bool(existing_loop_spec.get("needs_coordinator"))
+        origins.append("scope:existing")
+    else:
+        nc = True
+        origins.append("default")
+
+    raw_topo = ""
+    if args.get("topology") not in (None, ""):
+        raw_topo = str(args.get("topology") or "")
+    elif args.get("orchestration_mode") not in (None, ""):
+        raw_topo = str(args.get("orchestration_mode") or "")
+    topo_origin = "primary" if raw_topo else ""
+    # A hard project.yaml orchestration_mode/topology pin overrides Primary's semantic choice.
+    pref_topo = str(prefs.get("topology") or prefs.get("orchestration_mode") or "").strip()
+    if pref_topo and pref_topo.lower() != "auto":
+        raw_topo = pref_topo
+        topo_origin = (pref_sources[0] if pref_sources else ".swarm/project.yaml")
+    topology = _norm_contract_topology(raw_topo)
+    if topology:
+        origins.append(topo_origin)
+
+    pin_sources: list[str] = []
+    raw_pref_pins = prefs.get("pin_sources")
+    if isinstance(raw_pref_pins, str):
+        raw_pref_pins = [p.strip() for p in re.split(r"[,\s]+", raw_pref_pins) if p.strip()]
+    if isinstance(raw_pref_pins, (list, tuple)):
+        for p in raw_pref_pins:
+            rel = str(p or "").strip().replace("\\", "/").lstrip("./")
+            if rel and rel not in pin_sources:
+                pin_sources.append(rel)
+        if raw_pref_pins:
+            origins.append("pin_sources:.swarm/project.yaml")
+    for p in _t._str_list(args.get("pin_sources")):
+        rel = str(p or "").strip().replace("\\", "/").lstrip("./")
+        if rel and rel not in pin_sources:
+            pin_sources.append(rel)
+    if args.get("pin_sources"):
+        origins.append("pin_sources:primary")
+
+    pin_budget = 0
+    if args.get("pin_budget_chars") not in (None, ""):
+        pin_budget = max(0, _t._int(args.get("pin_budget_chars"), 0, low=0))
+    elif prefs.get("pin_budget_chars") not in (None, ""):
+        pin_budget = max(0, int(prefs.get("pin_budget_chars") or 0))
+    raw_steps = args.get("steps") if isinstance(args.get("steps"), list) else []
+    return {
+        "needs_coordinator": nc,
+        "explicit_needs_coordinator": explicit_nc or ("needs_coordinator" in prefs),
+        "topology": topology,
+        "pin_sources": pin_sources,
+        "pin_budget_chars": pin_budget,
+        "steps": raw_steps,
+        "workflow": str(args.get("workflow") or prefs.get("workflow") or "").strip().lower(),
+        "profile_pref": str(prefs.get("profile") or "").strip(),
+        "interaction_pref": str(prefs.get("interaction_mode") or "").strip(),
+        "origins": list(dict.fromkeys(origins)),
+        "project_pref_sources": pref_sources,
+    }
+
+
+def _primary_steps_subtasks(
+    raw_steps: list[Any],
+    *,
+    goal: str,
+    paths: list[str],
+) -> list[dict[str, Any]]:
+    """Compile Primary's structured ``steps`` into ``bus.plan_steps`` subtasks."""
+    out: list[dict[str, Any]] = []
+    used_names: set[str] = set()
+    for idx, raw in enumerate(raw_steps or []):
+        if not isinstance(raw, dict):
+            continue
+        role = str(raw.get("role") or raw.get("role_profile") or "coder").strip() or "coder"
+        base_name = str(raw.get("name") or raw.get("lane_key") or f"{role}-{idx + 1}").strip() or f"step-{idx + 1}"
+        name = base_name
+        suffix = 2
+        while name.lower() in used_names:
+            name = f"{base_name}-{suffix}"
+            suffix += 1
+        used_names.add(name.lower())
+        objective = str(raw.get("objective") or raw.get("brief") or goal or "").strip()
+        step_paths = _t._str_list(raw.get("paths") if raw.get("paths") is not None else raw.get("allowed_paths"))
+        if not step_paths and paths and role != "verifier":
+            step_paths = list(paths)
+        sub: dict[str, Any] = {
+            "name": name,
+            "role": role,
+            "kind": "lane",
+            "lane_key": name,
+            "objective": objective,
+        }
+        if step_paths:
+            sub["allowed_paths"] = step_paths
+        if isinstance(raw.get("depends_on_indices"), list):
+            sub["depends_on_indices"] = [i for i in raw.get("depends_on_indices") or [] if isinstance(i, int) and not isinstance(i, bool)]
+        evidence_cmd = str(raw.get("evidence_cmd") or raw.get("acceptance_cmd") or "").strip()
+        if evidence_cmd:
+            sub["evidence_cmd"] = evidence_cmd
+        pkt: dict[str, Any] = {}
+        if objective:
+            pkt["objective"] = objective
+        if raw.get("persona"):
+            pkt["persona"] = str(raw.get("persona"))
+            sub["persona"] = str(raw.get("persona"))
+        if raw.get("spec_sections"):
+            pkt["spec_sections"] = _t._str_list(raw.get("spec_sections"))
+            sub["spec_sections"] = pkt["spec_sections"]
+        if evidence_cmd:
+            pkt["acceptance_cmd"] = evidence_cmd
+        if raw.get("workstream"):
+            pkt["workstream"] = str(raw.get("workstream"))
+        if raw.get("read_only") is not None:
+            pkt["read_only"] = bool(_t._parse_bool(raw.get("read_only"), False))
+        if pkt:
+            sub["work_packet"] = pkt
+        out.append(sub)
+    return out
+
+
 def _scope_action_launch(
     tctx: Any,
     *,
@@ -1252,6 +1470,11 @@ def _scope_action_launch(
     One tool call: open the scope, run the 200 ms preflight (already inside ``open``), size
     the team (``profile: auto`` when unset), plan the initial DAG from the preset, and
     dispatch turn 1 of the coordinator (or the flat pocket builder lane).
+
+    Wave 29.3 structured contract: ``needs_coordinator`` (False = lean direct step graph,
+    Python baton drives it with zero coordinator turns; True = spawn ``@coordinator``),
+    ``topology`` (one of the 12 canonical topologies), ``pin_sources`` (verbatim files
+    mounted in Radix Stratum 1) and ``steps`` (Primary's explicit DAG when False).
     """
     args, conn = tctx.args, tctx.conn
     ctx = kwargs.get("ctx") or _t.get_ctx()
@@ -1288,8 +1511,56 @@ def _scope_action_launch(
         (conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=?", (scope_id,)).fetchone() or [0])[0] or 0
     )
 
-    # 2. Size the team (auto unless a preset is named).
-    choice = _launch_profile_choice(args, ctx, goal=goal, paths=paths, project_root=project_root)
+    # Wave 29.3 structured launch contract (Primary semantic choice + hard project.yaml pins).
+    existing_lp = _t._driver._json_loads((scope or {}).get("loop_spec_json"), {})
+    contract = _resolve_launch_contract(args, project_root, existing_loop_spec=existing_lp if isinstance(existing_lp, dict) else {})
+    needs_coordinator = bool(contract.get("needs_coordinator"))
+    topology_contract = str(contract.get("topology") or "")
+    pin_sources = list(contract.get("pin_sources") or [])
+    pin_budget_chars = int(contract.get("pin_budget_chars") or 0)
+    # Persist the contract on the scope row before any packet compiles.
+    if isinstance(existing_lp, dict):
+        lp_contract = dict(existing_lp)
+    else:
+        lp_contract = {}
+    lp_contract["needs_coordinator"] = needs_coordinator
+    lp_contract["launch_mode"] = "primary_direct" if not needs_coordinator else "coordinator"
+    if topology_contract:
+        for _tk in ("topology", "selected_topology", "orchestration_mode", "topology_requested"):
+            lp_contract[_tk] = topology_contract
+    if pin_sources:
+        lp_contract["pin_sources"] = pin_sources
+    lp_contract["pin_budget_chars"] = pin_budget_chars
+    lp_contract["launch_contract"] = {
+        "needs_coordinator": needs_coordinator,
+        "topology": topology_contract,
+        "pin_sources": pin_sources,
+        "pin_budget_chars": pin_budget_chars,
+        "origins": list(contract.get("origins") or []),
+        "steps": len(contract.get("steps") or []),
+    }
+    with contextlib.suppress(Exception):
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                (json.dumps(lp_contract, ensure_ascii=False), scope_id),
+            ),
+        )
+
+    # 2. Size the team. For a Primary Lean Direct Graph (needs_coordinator=False) do NOT run
+    #    Python estimate_profile guessing: Primary sized the DAG explicitly; use a lean default.
+    if not needs_coordinator:
+        explicit_prof = _t._text(args.get("profile"), "profile", limit=32).strip() or str(contract.get("profile_pref") or "").strip()
+        prof_name = explicit_prof.upper() if explicit_prof.upper().startswith("P") else (explicit_prof or "P3")
+        choice = {
+            "profile": prof_name,
+            "source": "explicit" if explicit_prof else "primary_direct",
+            "estimate": None,
+            "requested": explicit_prof or "primary_direct",
+        }
+    else:
+        choice = _launch_profile_choice(args, ctx, goal=goal, paths=paths, project_root=project_root)
     profile_record = _record_scope_profile(
         conn,
         scope_id,
@@ -1304,7 +1575,7 @@ def _scope_action_launch(
     mod = _profiles_mod()
     team: dict[str, Any] = {}
     plan: dict[str, Any] = {"planned": False, "created_step_ids": []}
-    workflow_name = _t._text(args.get("workflow"), "workflow", limit=64).strip().lower()
+    workflow_name = _t._text(args.get("workflow"), "workflow", limit=512).strip()
     if not workflow_name:
         # TOPO-10: a workflow recorded at `open`/`reopen` is the scope's declared DAG shape. An
         # explicit launch argument wins, otherwise plan from what the scope already declares — the
@@ -1312,6 +1583,8 @@ def _scope_action_launch(
         _lp_launch = _t._driver._json_loads((_t._bus.scope_get(conn, scope_id) or {}).get("loop_spec_json"), {})
         if isinstance(_lp_launch, dict):
             workflow_name = str(_lp_launch.get("workflow") or "").strip().lower()
+    if not workflow_name and contract.get("workflow"):
+        workflow_name = str(contract.get("workflow") or "").strip().lower()
     workflow_record: dict[str, Any] = {}
     if workflow_name:
         # TOPO-10: an explicit workflow replaces the preset's generic lane fan-out — the
@@ -1344,10 +1617,68 @@ def _scope_action_launch(
         team = dict(wf_plan.get("team") or {})
         plan = dict(wf_plan.get("plan") or plan)
         workflow_record = dict(wf_plan.get("workflow") or {})
+    elif not needs_coordinator and not workflow_name:
+        # Wave 29.3 Lean Direct Graph: Primary supplied the DAG steps; no @coordinator, no
+        # Python profile guessing. The Python baton advances every downstream step.
+        raw_steps = list(contract.get("steps") or [])
+        team = {
+            "profile": choice.get("profile"),
+            "topology": topology_contract or "sequential",
+            "seats": len(raw_steps),
+            "lanes": [],
+            "judges": [],
+            "first_turn": {},
+        }
+        if auto_team and steps_before == 0:
+            subtasks = _primary_steps_subtasks(raw_steps, goal=goal, paths=paths)
+            if not subtasks:
+                return _t._fail(
+                    "steps are required when needs_coordinator=False",
+                    error_code="missing_steps",
+                    scope_id=scope_id,
+                    next="Pass steps=[{role, persona, objective, paths, spec_sections, depends_on_indices, evidence_cmd}] or set needs_coordinator=True.",
+                )
+            plan_fn = getattr(_t._bus, "plan_steps", None)
+            if callable(plan_fn):
+                with contextlib.suppress(Exception):
+                    res = plan_fn(
+                        conn,
+                        scope_id,
+                        subtasks,
+                        actor_session=str(session_id or ""),
+                        default_role="coder",
+                        kind="lane",
+                        wave_num=1,
+                    )
+                    plan = {
+                        "planned": bool(res.get("ok")),
+                        "created_step_ids": list(res.get("created_step_ids") or []),
+                        "error": str(res.get("error") or "") if not res.get("ok") else "",
+                    }
+            if not plan.get("planned"):
+                return _t._fail(
+                    f"steps could not be planned: {plan.get('error') or 'plan_steps refused'}",
+                    error_code="plan_failed",
+                    scope_id=scope_id,
+                )
+            lanes: list[dict[str, Any]] = []
+            judges: list[dict[str, Any]] = []
+            for sid_created in plan.get("created_step_ids") or []:
+                row = _t._bus.step_get(conn, scope_id, int(sid_created)) or {}
+                role_name = str(row.get("role_profile") or "coder")
+                row_name = str(row.get("lane_key") or row.get("name") or f"step-{sid_created}")
+                is_judge = False
+                with contextlib.suppress(Exception):
+                    is_judge = bool(_t._driver.resolve_role_profile(role_name).can_judge)
+                (judges if is_judge else lanes).append({"name": row_name, "role": role_name})
+            team["lanes"] = lanes
+            team["judges"] = judges
+            if lanes:
+                team["first_turn"] = {"name": lanes[0]["name"], "role": lanes[0]["role"]}
     elif mod is not None:
         with contextlib.suppress(Exception):
             team = dict(mod.auto_team_plan(str(choice.get("profile") or mod.DEFAULT_PROFILE)) or {})
-    if auto_team and team and steps_before == 0 and not workflow_name:
+    if auto_team and team and steps_before == 0 and not workflow_name and needs_coordinator:
         lanes = [dict(lane) for lane in team.get("lanes") or []]
         judges = [dict(judge) for judge in team.get("judges") or []]
         subtasks: list[dict[str, Any]] = []
@@ -1398,7 +1729,84 @@ def _scope_action_launch(
     live_lanes = [lane for lane in _scope_lanes(conn, scope_id) if lane.get("state") != "retired"]
     dispatch: dict[str, Any] = {"attempted": False, "ok": False, "mode": "none"}
     first = dict((team or {}).get("first_turn") or {})
-    if auto_team and first and (steps_before == 0 or not live_lanes):
+    explicit_contract_nc = bool(contract.get("explicit_needs_coordinator"))
+    if explicit_contract_nc and needs_coordinator and not workflow_name:
+        # Primary explicitly asked for managed coordination: always spawn @coordinator.
+        first = {"name": "coordinator", "role": "coordinator"}
+    if auto_team and not needs_coordinator and not workflow_name:
+        # Primary Lean Direct Graph: dispatch every ready root step in Python (no coordinator).
+        ready_rows: list[dict[str, Any]] = []
+        rows_st = conn.execute(
+            "SELECT * FROM steps WHERE scope_id=? AND status='pending' AND (child_session IS NULL OR child_session='') ORDER BY step_id ASC",
+            (scope_id,),
+        ).fetchall()
+        all_status = {
+            int(r["step_id"]): str(r["status"] or "").lower()
+            for r in conn.execute("SELECT step_id, status FROM steps WHERE scope_id=?", (scope_id,)).fetchall()
+        }
+        for r in rows_st:
+            row = dict(r)
+            deps = _t._driver._json_loads(row.get("depends_on_json"), [])
+            dep_ids: list[int] = []
+            if isinstance(deps, list):
+                dep_ids = [int(d) for d in deps if str(d).isdigit()]
+            elif isinstance(deps, dict):
+                raw_all = deps.get("all") or deps.get("deps") or []
+                if isinstance(raw_all, list):
+                    dep_ids = [int(d) for d in raw_all if str(d).isdigit()]
+            if dep_ids and not all(all_status.get(d) in ("done", "skipped") for d in dep_ids):
+                continue
+            ready_rows.append(row)
+        if ready_rows and (steps_before == 0 or not live_lanes):
+            dispatch["attempted"] = True
+            spawn_mod = _spawn_runner_mod()
+            spawn_fn2 = getattr(spawn_mod, "spawn_step", None) if spawn_mod is not None else None
+            spawned: list[dict[str, Any]] = []
+            first_res: dict[str, Any] = {}
+            if callable(spawn_fn2):
+                for row in ready_rows[:8]:
+                    step_i = int(row["step_id"])
+                    try:
+                        res_sp = spawn_fn2(ctx, conn, scope_id, step_i)
+                    except Exception as exc:  # noqa: BLE001
+                        res_sp = {"ok": False, "error": str(exc)}
+                    if isinstance(res_sp, dict) and res_sp.get("ok") is not False:
+                        spawned.append({"step_id": step_i, "spawn": res_sp})
+                        if not first_res:
+                            first_res = {"row": row, "res": res_sp}
+                    elif not first_res:
+                        first_res = {"row": row, "res": res_sp if isinstance(res_sp, dict) else {"ok": False}}
+            if spawned and first_res:
+                row0 = first_res["row"]
+                dispatch.update(
+                    {
+                        "ok": bool(first_res["res"].get("launched", True)),
+                        "launched": bool(first_res["res"].get("launched", True)),
+                        "mode": "direct_spawn",
+                        "role": str(row0.get("role_profile") or "coder"),
+                        "name": str(row0.get("lane_key") or row0.get("name") or "step"),
+                        "step_id": int(row0.get("step_id") or 0),
+                        "dispatched_step_ids": [int(s["step_id"]) for s in spawned],
+                    }
+                )
+            else:
+                err_res = first_res.get("res") if isinstance(first_res, dict) else {}
+                dispatch.update(
+                    {
+                        "ok": False,
+                        "launched": False,
+                        "mode": "direct_spawn",
+                        "blocked_by": str((err_res or {}).get("error_code") or "spawn_unavailable"),
+                        "error": str((err_res or {}).get("error") or "spawn unavailable")[:400],
+                        "next": "The DAG steps are planned; retry the launch or spawn the ready step directly.",
+                    }
+                )
+        elif steps_before:
+            dispatch.update({
+                "mode": "already_running",
+                "reason": "this scope already has planned steps and a live lane",
+            })
+    elif auto_team and first and (steps_before == 0 or not live_lanes):
         dispatch["attempted"] = True
         dispatch["role"] = str(first.get("role") or "coder")
         dispatch["name"] = str(first.get("name") or "coordinator")
@@ -1496,7 +1904,18 @@ def _scope_action_launch(
         plan=plan,
         dispatch=dispatch,
         auto_team=bool(auto_team),
-        **({"workflow": workflow_record} if workflow_record else {}),
+        needs_coordinator=needs_coordinator,
+        topology=topology_contract or (team or {}).get("topology") or "",
+        pin_sources=pin_sources,
+        pin_budget_chars=pin_budget_chars,
+        launch_contract={
+            "needs_coordinator": needs_coordinator,
+            "topology": topology_contract or (team or {}).get("topology") or "",
+            "pin_sources": pin_sources,
+            "pin_budget_chars": pin_budget_chars,
+            "origins": list(contract.get("origins") or []),
+        },
+        **( {"workflow": workflow_record} if workflow_record else {}),
         **( {"reused_existing": True} if reused else {}),
         **repo_info,
         next=(

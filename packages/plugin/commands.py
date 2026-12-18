@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import inspect
 import json
@@ -302,8 +303,20 @@ _SWARM_LAUNCH_PLANNED = (
 )
 
 
-def _fused_launch(ctx: Any, goal: str, session: str, *, run_mode: str = "", topology: str = "") -> dict[str, Any]:
-    """One-call launch: ``hive_scope(action='launch', goal=..., auto_team=True)`` (fail-safe)."""
+def _fused_launch(
+    ctx: Any,
+    goal: str,
+    session: str,
+    *,
+    run_mode: str = "",
+    topology: str = "",
+    workflow: str = "",
+) -> dict[str, Any]:
+    """Deterministic one-call launch for explicit ``--workflow`` paths only (fail-safe).
+
+    Normal ``/swarm <goal>`` no longer calls this: ``Primary`` reasons from the
+    workspace facts and initiates through ``hive_scope(action='launch', ...)``.
+    """
     dispatch_tool = getattr(ctx, "dispatch_tool", None)
     if not callable(dispatch_tool):
         return {}
@@ -313,6 +326,8 @@ def _fused_launch(ctx: Any, goal: str, session: str, *, run_mode: str = "", topo
     if topology:
         args["topology"] = topology
         args["orchestration_mode"] = topology
+    if workflow:
+        args["workflow"] = workflow
     try:
         out = dispatch_tool(
             "hive_scope",
@@ -324,6 +339,68 @@ def _fused_launch(ctx: Any, goal: str, session: str, *, run_mode: str = "", topo
         _rs.logger.warning("hermes-swarm fused launch failed: %s", exc)
         return {}
     return data if isinstance(data, dict) and data.get("ok") else {}
+
+
+def _workspace_probe_mod() -> Any:
+    """Lazy ``_protocols.workspace_probe`` in package or bare load mode."""
+    root_pkg = (__package__ or "").strip()
+    if root_pkg:
+        with contextlib.suppress(Exception):
+            return importlib.import_module(f"{root_pkg}._protocols.workspace_probe")
+    with contextlib.suppress(Exception):
+        root = str(Path(__file__).resolve().parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module("_protocols.workspace_probe")
+    return None
+
+
+def _strip_workflow_flag(raw: str) -> tuple[str, str]:
+    """Strip ``--workflow <file.yaml>`` / ``--workflow=<file.yaml>`` from arguments."""
+    workflow = ""
+    words = (raw or "").split()
+    rest: list[str] = []
+    idx = 0
+    while idx < len(words):
+        word = words[idx]
+        low = word.lower()
+        if low == "--workflow":
+            if idx + 1 < len(words):
+                workflow = words[idx + 1].strip()
+            idx += 1
+        elif low.startswith("--workflow="):
+            workflow = word.split("=", 1)[1].strip()
+        else:
+            rest.append(word)
+        idx += 1
+    return workflow, " ".join(rest).strip()
+
+
+def _primary_dispatch_content(goal: str, facts_text: str, *, topology: str = "", run_mode: str = "") -> str:
+    """The Primary turn delivered by ``/swarm <goal>``: goal + factual workspace snapshot."""
+    prefs: list[str] = []
+    if topology:
+        prefs.append(f"pinned topology preference from --mode: {topology}")
+    if run_mode in ("room", "pyramid"):
+        prefs.append(f"pinned interaction preference: {run_mode}")
+    pref_line = ("Pinned run preferences: " + "; ".join(prefs) + "\n") if prefs else ""
+    return (
+        "[System note: /swarm armed — Primary cognitive dispatch]\n"
+        f"Goal:\n{goal}\n\n"
+        f"{facts_text}\n\n"
+        f"{pref_line}"
+        "You are Primary. Decide topology and whether @coordinator is needed from the goal + "
+        "workspace facts using the swarm skill rubric, then initiate on Turn 1 with ONE call:\n"
+        "hive_scope(action='launch', goal=<goal>, needs_coordinator=<bool>, topology=<canonical>, "
+        "pin_sources=[<exact spec/schema/contract files>], steps=[{role, persona, objective, paths, "
+        "spec_sections, depends_on_indices, evidence_cmd}])\n"
+        "Use needs_coordinator=False with explicit steps for a cohesive single-service build, focused "
+        "feature/bugfix, Builder->Verifier pair, map-reduce shards, council, or iterative refinement. "
+        "Use needs_coordinator=True for multi-workstream or open-ended discovery. "
+        "Honor pinned prefs from .swarm/project.yaml and CLI flags above. "
+        "Never paraphrase pinned source files — list them in pin_sources so Python mounts them verbatim "
+        "in Stratum 1. Do not ask the human to re-run /swarm."
+    )
 
 
 def _launch_progress_lines(
@@ -365,7 +442,16 @@ def _launch_progress_lines(
     return "\n".join(lines)
 
 
-def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "", run_mode: str = "", topology: str = "") -> str:
+def _launch_swarm(
+    ctx: Any,
+    goal: str,
+    *,
+    inject_key: str = "",
+    owner_id: str = "",
+    run_mode: str = "",
+    topology: str = "",
+    workflow: str = "",
+) -> str:
     route_key = (inject_key or "").strip() or _rs._session_env_key()
     if not route_key:
         return (
@@ -391,85 +477,160 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
     session = (owner_id or "").strip() or _rs._session_env_session()
     target = f'the goal "{goal}"' if goal else "this session's current work"
 
-    # v26.0 Wave 3.1: one fused call opens the scope, runs the preflight, sizes the team,
-    # plans the initial DAG and dispatches turn 1. The injected turn then only steers.
-    fused = _fused_launch(ctx, goal, session, run_mode=run_mode, topology=topology) if goal else {}
-    if fused:
-        profile = fused.get("profile") or {}
-        team = fused.get("team") or {}
-        dispatch = fused.get("dispatch") or {}
-        plan = fused.get("plan") if isinstance(fused.get("plan"), Mapping) else {}
-        lanes = ", ".join(f"@{name}" for name in (team.get("lanes") or [])[:6]) or "none yet"
-        bits = {
-            "target": target,
-            "profile": str(profile.get("profile") or "P5"),
-            "seats": _count(profile.get("seats")),
-            "surface": str(profile.get("ui_surface") or "cockpit"),
-            "lanes": lanes,
-        }
-        if dispatch.get("ok"):
-            content = _SWARM_LAUNCH_STEER.format(**bits)
-            head = _launch_progress_lines(
-                goal=goal,
-                bits=bits,
-                lanes=list(team.get("lanes") or []),
-                plan=plan if isinstance(plan, Mapping) else {},
-                preflight=fused.get("preflight") if isinstance(fused.get("preflight"), Mapping) else {},
-                judges=list(team.get("judges") or []),
+    # Wave 29.3: `/swarm <goal>` routes through Primary with a <20 ms Workspace Fact Snapshot.
+    # Primary reasons about topology/coordinator and calls hive_scope(action='launch', ...)
+    # itself; Python never guesses a profile or spawns @coordinator before Primary decides.
+    # Only an explicit deterministic `--workflow <file.yaml>` keeps the zero-planning fused path.
+    if workflow:
+        fused = (
+            _fused_launch(
+                ctx,
+                goal or f"Run workflow {workflow}",
+                session,
+                run_mode=run_mode,
+                topology=topology,
+                workflow=workflow,
             )
-            if run_mode in ("room", "pyramid"):
-                head = head.replace(
-                    "  ✓ Plan —",
-                    f"  ✓ Mode — interaction {run_mode} (this run)\n  ✓ Plan —",
-                    1,
+            if goal or workflow
+            else {}
+        )
+        if fused:
+            profile = fused.get("profile") or {}
+            team = fused.get("team") or {}
+            dispatch = fused.get("dispatch") or {}
+            plan = fused.get("plan") if isinstance(fused.get("plan"), Mapping) else {}
+            lanes = ", ".join(f"@{name}" for name in (team.get("lanes") or [])[:6]) or "none yet"
+            bits = {
+                "target": target,
+                "profile": str(profile.get("profile") or "P5"),
+                "seats": _count(profile.get("seats")),
+                "surface": str(profile.get("ui_surface") or "cockpit"),
+                "lanes": lanes,
+            }
+            if dispatch.get("ok"):
+                content = _SWARM_LAUNCH_STEER.format(**bits)
+                head = _launch_progress_lines(
+                    goal=goal,
+                    bits=bits,
+                    lanes=list(team.get("lanes") or []),
+                    plan=plan if isinstance(plan, Mapping) else {},
+                    preflight=fused.get("preflight") if isinstance(fused.get("preflight"), Mapping) else {},
+                    judges=list(team.get("judges") or []),
                 )
-            if topology:
-                head = head.replace(
-                    "  ✓ Plan —",
-                    f"  ✓ Topology — {topology} (this run)\n  ✓ Plan —",
-                    1,
-                )
-                if "  ✓ Topology —" not in head:
+                head = f"  ✓ Workflow — {workflow} (explicit deterministic path)\n" + head
+                if run_mode in ("room", "pyramid"):
                     head = head.replace(
-                        "\n  Next:",
-                        f"\n  ✓ Topology — {topology} (this run)\n  Next:",
+                        "  ✓ Plan —",
+                        f"  ✓ Mode — interaction {run_mode} (this run)\n  ✓ Plan —",
                         1,
                     )
-                try:
-                    _persist_scope_topology(session, str(fused.get("scope_id") or ""), topology)
-                except Exception:
-                    pass
-        else:
-            reason = str(dispatch.get("blocked_by") or dispatch.get("reason") or "host refused")
-            content = _SWARM_LAUNCH_PLANNED.format(reason=reason, **bits)
-            head = (
-                f"hermes-swarm: swarm launch queued — {bits['profile']} ({bits['seats']} seats), "
-                f"{len(team.get('lanes') or [])} lane(s) planned; first turn needs one more call "
-                f"({reason}).\n  /swarm status shows the board."
-            )
-            if topology:
-                head += f"\n  Topology — {topology} (this run)"
-                try:
-                    _persist_scope_topology(session, str(fused.get("scope_id") or ""), topology)
-                except Exception:
-                    pass
+                if topology:
+                    head = head.replace(
+                        "  ✓ Plan —",
+                        f"  ✓ Topology — {topology} (this run)\n  ✓ Plan —",
+                        1,
+                    )
+                    with contextlib.suppress(Exception):
+                        _persist_scope_topology(session, str(fused.get("scope_id") or ""), topology)
+            else:
+                reason = str(dispatch.get("blocked_by") or dispatch.get("reason") or "host refused")
+                content = _SWARM_LAUNCH_PLANNED.format(reason=reason, **bits)
+                head = (
+                    f"hermes-swarm: swarm launch queued — workflow {workflow} · {bits['profile']} "
+                    f"({bits['seats']} seats), {len(team.get('lanes') or [])} lane(s) planned; "
+                    f"first turn needs one more call ({reason}).\n  /swarm status shows the board."
+                )
+            try:
+                if _deliver(content):
+                    return head
+            except Exception as exc:  # noqa: BLE001
+                _rs.logger.warning("hermes-swarm launch delivery failed: %s", exc)
+        content = _SWARM_LAUNCH_TEXT.format(target=target)
         try:
-            if _deliver(content):
-                return head
+            accepted = _deliver(content)
         except Exception as exc:  # noqa: BLE001
             _rs.logger.warning("hermes-swarm launch delivery failed: %s", exc)
-
-    content = _SWARM_LAUNCH_TEXT.format(target=target)
-    try:
-        accepted = _deliver(content)
-    except Exception as exc:
-        _rs.logger.warning("hermes-swarm launch delivery failed: %s", exc)
-        accepted = False
-    if accepted:
+            accepted = False
+        if accepted:
+            return (
+                "hermes-swarm: swarm launch queued — the workflow path is starting now.\n"
+                "  /swarm status shows progress; you can close this chat and come back later."
+            )
         return (
-            "hermes-swarm: swarm launch queued — the agent is briefing the team now.\n"
-            "  /swarm status shows progress; you can close this chat and come back later."
+            "hermes-swarm: launch refused — this host does not let the plugin start a turn.\n"
+            "  enable in config.yaml:\n"
+            "    plugins.entries.hermes-swarm.allow_gateway_injection: true\n"
+            "  or send the goal as a normal chat message."
         )
+
+    if session:
+        with contextlib.suppress(Exception):
+            mark = getattr(_rs, "mark_swarm_opt_in", None)
+            if callable(mark):
+                mark(session, slash_or_skill=True, user_armed=True)
+
+    probe_mod = _workspace_probe_mod()
+    project_root = ""
+    with contextlib.suppress(Exception):
+        project_root = str(_command_cwd(ctx) or "")
+    snapshot: dict[str, Any] = {}
+    if probe_mod is not None and callable(getattr(probe_mod, "probe_workspace", None)):
+        with contextlib.suppress(Exception):
+            snapshot = probe_mod.probe_workspace(
+                project_root,
+                goal,
+                cli_mode=topology,
+                cli_prefs=({"interaction_mode": run_mode} if run_mode in ("room", "pyramid") else None),
+            )
+    if snapshot and probe_mod is not None and callable(getattr(probe_mod, "render_workspace_facts", None)):
+        facts_text = probe_mod.render_workspace_facts(snapshot)
+    else:
+        facts_text = (
+            "<workspace_facts>\n"
+            f"workspace: 0 files · 0 dirs\n"
+            f"pinned prefs: {{}}\n"
+            "</workspace_facts>"
+        )
+    content = _primary_dispatch_content(goal, facts_text, topology=topology, run_mode=run_mode)
+    delivered = False
+    try:
+        delivered = _deliver(content)
+    except Exception as exc:  # noqa: BLE001
+        _rs.logger.warning("hermes-swarm Primary dispatch delivery failed: %s", exc)
+    if delivered:
+        git = snapshot.get("git") if isinstance(snapshot.get("git"), Mapping) else {}
+        git_txt = "none"
+        if git.get("present"):
+            state = "dirty" if git.get("dirty") else ("clean" if git.get("dirty") is False else "unknown")
+            git_txt = f"{git.get('branch') or 'detached'} · {state}"
+        prefs = snapshot.get("pinned_prefs") if isinstance(snapshot.get("pinned_prefs"), Mapping) else {}
+        pref_bits = []
+        if prefs:
+            pref_bits.append("prefs " + json.dumps(dict(prefs), sort_keys=True, ensure_ascii=False))
+        if snapshot.get("pref_sources"):
+            pref_bits.append("sources " + ", ".join(snapshot.get("pref_sources") or []))
+        goal_text = _rs._flat(goal, 90).strip() or "this session's current work"
+        elapsed_ms = snapshot.get("elapsed_ms", 0)
+        lines = [
+            "hermes-swarm: swarm launch queued — Primary is deciding topology from workspace facts",
+            f"  ✓ Goal understood — {goal_text}",
+            (
+                f"  ✓ Workspace facts — {snapshot.get('file_count', 0)} files · "
+                f"{snapshot.get('dir_count', 0)} dirs · "
+                f"{len(snapshot.get('top_level_subpackages') or [])} subpackage(s) · "
+                f"git {git_txt} · {len(snapshot.get('candidates') or [])} candidate(s) · "
+                f"{elapsed_ms} ms"
+            ),
+            "  ✓ Preferences — " + (" · ".join(pref_bits) if pref_bits else "none pinned"),
+            "  ● Delivered to Primary — it initiates via hive_scope(action='launch', "
+            "needs_coordinator=..., topology=..., pin_sources=[...], steps=[...])",
+            "  Next: /swarm status shows progress · /swarm-goal <new goal> re-aims it mid-flight",
+        ]
+        if topology:
+            lines.insert(3, f"  ✓ Pinned CLI preference — topology {topology} (this run)")
+        if run_mode in ("room", "pyramid"):
+            lines.insert(3, f"  ✓ Pinned interaction preference — {run_mode} (this run)")
+        return "\n".join(lines)
     return (
         "hermes-swarm: launch refused — this host does not let the plugin start a turn.\n"
         "  enable in config.yaml:\n"
@@ -5413,7 +5574,15 @@ def _make_swarm_launch_handler(ctx: Any):
     """`/swarm <goal|status|pause|resume|stop|help>` — one verb per intention."""
     _ensure_v28_services(ctx)
 
-    def _dispatch(session: str, session_key: str, raw: str, *, run_mode: str = "", topology: str = "") -> str:
+    def _dispatch(
+        session: str,
+        session_key: str,
+        raw: str,
+        *,
+        run_mode: str = "",
+        topology: str = "",
+        workflow: str = "",
+    ) -> str:
         low = raw.lower()
         if not raw or low in {"help", "?"}:
             return _help_text("") if low in {"help", "?"} else _swarm_usage()
@@ -5458,19 +5627,28 @@ def _make_swarm_launch_handler(ctx: Any):
                 _rs._role_hint_put(session, _rs._SWARM_ARMED_HINT)
         if run_mode in ("room", "pyramid") and session:
             _RUN_INTERACTION_OVERRIDE[session] = run_mode
-        return _launch_swarm(ctx, raw, inject_key=session_key or session, owner_id=session, run_mode=run_mode, topology=topology)
+        return _launch_swarm(
+            ctx,
+            raw,
+            inject_key=session_key or session,
+            owner_id=session,
+            run_mode=run_mode,
+            topology=topology,
+            workflow=workflow,
+        )
 
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
         raw = (raw_args or "").strip()
         session = (session_id or "").strip() or _rs._session_env_session()
         run_mode, raw = _strip_interaction_flags(raw)
         raw_topology, raw = _strip_topology_flags(raw)
+        workflow, raw = _strip_workflow_flag(raw)
         topology = ""
         if raw_topology:
             topology, topo_err = _normalize_topology_arg(raw_topology)
             if topo_err:
                 return topo_err
-        if not raw and (run_mode or topology):
+        if not raw and (run_mode or topology) and not workflow:
             bits = []
             if run_mode:
                 bits.append(f"interaction mode {run_mode}")
@@ -5485,14 +5663,30 @@ def _make_swarm_launch_handler(ctx: Any):
                 f"hermes-swarm: {' · '.join(bits)} for the next /swarm run.\n"
                 f"  add a goal: /swarm {flag}<goal>"
             )
+        if workflow and not raw:
+            raw = f"Run workflow {Path(workflow).name}"
         repair = _repair_command_head(raw)
         if repair is not None:
             fixed, orig_head, fixed_head = repair
             return (
                 f"hermes-swarm: auto-corrected `{orig_head}` to `{fixed_head}`\n"
-                + _dispatch(session, session_key, fixed, run_mode=run_mode, topology=topology)
+                + _dispatch(
+                    session,
+                    session_key,
+                    fixed,
+                    run_mode=run_mode,
+                    topology=topology,
+                    workflow=workflow,
+                )
             )
-        return _dispatch(session, session_key, raw, run_mode=run_mode, topology=topology)
+        return _dispatch(
+            session,
+            session_key,
+            raw,
+            run_mode=run_mode,
+            topology=topology,
+            workflow=workflow,
+        )
 
     handler.busy_policy = QOL_BUSY_POLICY  # type: ignore[attr-defined]
     return handler

@@ -242,7 +242,16 @@ def stratum1_block(
         lines.append("## Shared Scope Vision\n" + _scrub_volatile(scope_vision))
     if include_workspace_pack and shared_pack:
         # shared_context already renders a deterministic, cache-stable pack heading/text.
-        lines.append(_scrub_volatile(shared_pack))
+        # Wave 29.3: pinned sources are mounted verbatim; scrub volatile tokens only in the
+        # context pack prefix, never inside the pinned-source block.
+        raw_pack = str(shared_pack)
+        pin_marker = "## Pinned Sources (verbatim — authoritative, never paraphrase)"
+        if pin_marker in raw_pack:
+            before, sep, pinned_tail = raw_pack.partition(pin_marker)
+            raw_pack = _scrub_volatile(before) + sep + pinned_tail
+        else:
+            raw_pack = _scrub_volatile(raw_pack)
+        lines.append(raw_pack)
     elif not include_workspace_pack:
         lines.append("(Shared workspace context pack withheld for blinded review.)")
     return "\n\n".join(part for part in lines if str(part).strip())

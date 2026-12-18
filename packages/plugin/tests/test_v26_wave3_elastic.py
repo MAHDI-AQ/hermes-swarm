@@ -555,18 +555,20 @@ def test_resize_is_owner_or_coordinator_only(env):
 # --------------------------------------------------------------------------- #
 
 
-def test_swarm_command_uses_the_fused_launch_and_injects_a_steer(env):
+def test_swarm_command_hands_goal_and_workspace_facts_to_primary(env):
     handler = init._commands._make_swarm_launch_handler(env)
     out = handler("add a settings page with tests", session_key="key-w31", session_id="sess-w31")
     assert "launch queued" in out.lower(), out
-    # The team is already running: one scope, planned lanes, profile named in the reply.
+    assert "Primary" in out and "Workspace facts" in out, out
+    # Wave 29.3: Python no longer guesses a profile or spawns @coordinator before Primary reasons.
     scopes = _query("SELECT scope_id FROM scopes WHERE owner_session=?", ("sess-w31",), owner="sess-w31")
-    assert len(scopes) == 1, scopes
-    scope_id = scopes[0]["scope_id"]
-    assert _steps(scope_id, owner="sess-w31"), "the fused launch must have planned the DAG"
-    assert "P" in out and "lane" in out.lower(), out
-    assert env.injected and "already launched" in env.injected[-1][1]
-    assert "hive_spawn again" in env.injected[-1][1]
+    assert scopes == [], scopes
+    assert env.injected, "Primary turn was not delivered"
+    content = env.injected[-1][1]
+    assert "add a settings page with tests" in content
+    assert "<workspace_facts>" in content and "</workspace_facts>" in content
+    assert "hive_scope(action='launch'" in content and "needs_coordinator" in content
+    assert "already launched" not in content
 
 
 def test_swarm_help_stays_one_word_per_intention():
