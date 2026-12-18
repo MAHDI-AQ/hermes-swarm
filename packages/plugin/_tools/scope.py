@@ -835,6 +835,22 @@ def _scope_sync_catalog_verified(conn: Any, res_raw: Any) -> None:
             )
 
 
+def _cancel_scope_resumption_retries(res_raw: Any, scope_id: str) -> None:
+    """Wave 29.1: a close/reopen supersedes any resumption queued for the old lifecycle."""
+    with contextlib.suppress(Exception):
+        parsed = res_raw
+        if not isinstance(parsed, dict):
+            loads = getattr(_t._driver, "_json_loads", None)
+            parsed = loads(res_raw, {}) if callable(loads) else {}
+        if not isinstance(parsed, dict) or parsed.get("ok") is False:
+            return
+        if parsed.get("closed") is False or parsed.get("reopened") is False:
+            return
+        cancel_fn = getattr(_t._driver, "cancel_resumption_retries", None)
+        if callable(cancel_fn):
+            cancel_fn(scope_id=str(parsed.get("scope_id") or scope_id or ""))
+
+
 def _scope_sync_catalog_reopen(conn: Any, res_raw: Any, *, session_id: str = "") -> None:
     """A reopened swarm is live again: reopen its catalog row and re-take the repository lock."""
     with contextlib.suppress(Exception):
@@ -2688,11 +2704,13 @@ def _hive_scope_body(
             )
         res_raw = _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
         _scope_sync_catalog_verified(conn, res_raw)
+        _cancel_scope_resumption_retries(res_raw, scope_id)
         return res_raw
 
     if action == "reopen":
         res_raw = _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
         _scope_sync_catalog_reopen(conn, res_raw, session_id=session_id)
+        _cancel_scope_resumption_retries(res_raw, scope_id)
         return res_raw
 
     return _t._fail(

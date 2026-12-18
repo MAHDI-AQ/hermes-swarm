@@ -419,9 +419,9 @@ def _watchdog_loop(local_stop: threading.Event) -> None:
         # silently. Record it, back off, and keep self-healing on the next tick.
         try:
             if idle_notice_pending:
+                # Wave 29.1: off-loop so the cmdline scan never delays stop()/first sweep.
                 idle_notice_pending = False
-                with contextlib.suppress(Exception):
-                    emit_auto_gateway_idle_notice(_state._get_ctx())
+                schedule_auto_gateway_idle_notice(_state._get_ctx())
             if boot_reconcile_pending:
                 boot_reconcile_pending = False
                 # Boot: a partition whose only work is a two-phase close that died between
@@ -698,6 +698,7 @@ from .nudges import (  # Wave 29.1 bounded aux/vision timeouts + auto-gateway id
     _scan_process_cmdlines,
     detect_idle_exit_gateway,
     emit_auto_gateway_idle_notice,
+    schedule_auto_gateway_idle_notice,
     reset_idle_exit_notice_for_tests,
 )
 

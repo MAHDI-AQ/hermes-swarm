@@ -36,7 +36,7 @@ from .work_packet import (
 )
 from .worktrees_handback import collect_worktree_handback_files
 from .spawn import spawn_step
-from .wake_steer import notify_owner_or_wake, wake_teammate
+from .wake_steer import cancel_resumption_retries, notify_owner_or_wake, wake_teammate
 from .wait_member import wake_member
 
 
@@ -1594,6 +1594,9 @@ def _baton_verified_close(
             "baton_engine": True,
         }
     scope_after = _bus.scope_get(conn, scope_id) or scope
+    # Drop any resumption queued before this close so it cannot fire after a later reopen.
+    with contextlib.suppress(Exception):
+        cancel_resumption_retries(scope_id=scope_id, root_swarm_id=str(scope_after.get("root_swarm_id") or ""))
     closed_by = str(res.get("closed_by") or "verifier")
     verified = bool(res.get("verified", True))
     # Persist the root scope digest (closed child scopes already write one into the parent).
