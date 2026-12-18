@@ -1413,14 +1413,24 @@ def _load_hive_schemas_map() -> dict[str, dict[str, Any]]:
 def _permitted_direct_hive_names(
     role_profile: str,
     allowed_toolsets: list[str] | tuple[str, ...] | None = None,
+    *,
+    push_only: bool = False,
 ) -> list[str]:
-    """Return ordered list of permitted hive_* tool names for a swarmed teammate."""
+    """Return ordered list of permitted hive_* tool names for a swarmed teammate.
+
+    Wave 29.2 (Silent Craftsman): a leaf maker in a structured execution mode receives
+    *push-only* context, so ``hive_inbox``/``hive_task`` are not promoted onto it.
+    """
     prof = resolve_role_profile(role_profile or "coder")
     schemas_map = _load_hive_schemas_map()
     if prof.can_manage:
         base_names = list(schemas_map.keys())
     else:
         base_names = [n for n in _DIRECT_WORKER_HIVE_TOOLS if n in schemas_map]
+        if push_only:
+            sch_mod = _load_schemas_mod()
+            excluded = tuple(getattr(sch_mod, "PUSH_ONLY_EXCLUDED_TOOLS", ("hive_inbox", "hive_task")))
+            base_names = [n for n in base_names if n not in excluded]
 
     if allowed_toolsets is not None:
         ts_set = {str(t).strip() for t in allowed_toolsets if str(t or "").strip()}
@@ -1513,6 +1523,7 @@ def _promote_direct_hive_tools(
     *,
     role_profile: str,
     allowed_toolsets: list[str] | tuple[str, ...] | None = None,
+    push_only: bool = False,
 ) -> list[str]:
     """Promote permitted hive_* schemas directly onto a swarmed teammate AIAgent and freeze its tool snapshot.
 
@@ -1523,7 +1534,7 @@ def _promote_direct_hive_tools(
     if child is None:
         return []
     schemas_map = _load_hive_schemas_map()
-    permitted = _permitted_direct_hive_names(role_profile, allowed_toolsets=allowed_toolsets)
+    permitted = _permitted_direct_hive_names(role_profile, allowed_toolsets=allowed_toolsets, push_only=push_only)
     permitted_set = set(permitted)
     all_hive_names = set(schemas_map.keys()) | permitted_set
 

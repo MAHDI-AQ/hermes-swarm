@@ -553,18 +553,122 @@ def micro_schema(name: str) -> dict:
     return dict(MICRO_SCHEMAS.get(str(name or "").strip(), {}))
 
 
-def micro_schemas_for_seat(seat: str) -> tuple[dict, ...]:
+# ── Wave 29.2 — Silent Craftsman push-only leaf schemas ─────────────────────
+#: Management/polling tools omitted from leaf-builder schemas in structured execution modes.
+PUSH_ONLY_EXCLUDED_TOOLS: tuple[str, ...] = ("hive_inbox", "hive_task")
+
+#: Modes where leaf makers get pushed context instead of polling the board/task graph.
+STRUCTURED_PUSH_ONLY_MODES: tuple[str, ...] = (
+    "solo", "sequential", "parallel", "pyramid", "hierarchical", "p4_ring",
+    "generator_critic", "iterative_refinement", "router", "magentic", "hitl",
+)
+#: Decentralized peer topologies that keep hive_inbox/hive_task for peers.
+DECENTRALIZED_PEER_MODES: tuple[str, ...] = ("group_chat", "handoff", "blackboard")
+
+_MANAGER_ROLE_NAMES = frozenset({"coordinator", "lead"})
+_JUDGE_ROLE_NAMES = frozenset({"verifier", "critic", "auditor", "breaker"})
+
+_MODE_ALIASES = {
+    "p4-ring": "p4_ring", "p4ring": "p4_ring", "p4": "p4_ring",
+    "pyramid_ring": "p4_ring", "tree": "pyramid", "multi_tier": "pyramid",
+    "org_chart": "pyramid", "generatorcritic": "generator_critic",
+    "maker_critic": "generator_critic", "iterative": "iterative_refinement",
+    "refinement": "iterative_refinement", "groupchat": "group_chat",
+    "hand_off": "handoff", "baton": "handoff", "baton_pass": "handoff",
+    "room": "group_chat", "stigmergy": "blackboard", "reactive": "blackboard",
+    "event_driven": "blackboard", "adaptive": "magentic", "dual_ledger": "magentic",
+    "human_in_the_loop": "hitl", "human": "hitl",
+}
+
+
+def normalize_leaf_mode(value: object) -> str:
+    """Normalize a topology/mode name (``P4-Ring``, ``baton``, ``hierarchical`` …)."""
+    raw = str(value or "").strip().lower()
+    if not raw or raw == "auto":
+        return ""
+    norm = raw.replace(" ", "_")
+    return _MODE_ALIASES.get(norm, _MODE_ALIASES.get(raw, norm))
+
+
+def is_push_only_leaf_mode(mode: object) -> bool:
+    """True when a leaf maker in *mode* should receive pushed context instead of polling.
+
+    Decentralized peer topologies (``group_chat``/``handoff``/``blackboard``) keep
+    ``hive_inbox``/``hive_task``; every structured mode (``solo``/``sequential``/``parallel``/
+    ``pyramid``/``p4_ring``/``generator_critic``/``iterative_refinement`` …) is push-only. An
+    unset/``auto`` topology defaults to structured (``solo``) — the historical default.
+    """
+    norm = normalize_leaf_mode(mode)
+    if not norm:
+        return True
+    if norm in DECENTRALIZED_PEER_MODES:
+        return False
+    return True
+
+
+def topology_mode_from(scope: object = None, step_pkt: object = None) -> str:
+    """Best-effort topology/mode name from a scope row and/or a step work packet."""
+    candidates: list[object] = []
+    if isinstance(scope, dict):
+        raw_ls = scope.get("loop_spec_json")
+        if isinstance(raw_ls, str) and raw_ls.strip():
+            try:
+                parsed = json.loads(raw_ls)
+            except Exception:
+                parsed = {}
+        elif isinstance(raw_ls, dict):
+            parsed = raw_ls
+        else:
+            parsed = {}
+        if isinstance(parsed, dict):
+            for key in ("topology", "selected_topology", "orchestration_mode", "topology_requested"):
+                candidates.append(parsed.get(key))
+        for key in ("topology", "selected_topology", "orchestration_mode"):
+            candidates.append(scope.get(key))
+    if isinstance(step_pkt, dict):
+        for key in ("topology", "orchestration_mode", "mode"):
+            candidates.append(step_pkt.get(key))
+    for cand in candidates:
+        if str(cand or "").strip() and str(cand).strip().lower() != "auto":
+            return normalize_leaf_mode(cand)
+    return ""
+
+
+def is_leaf_push_only(
+    scope: object = None,
+    step_pkt: object = None,
+    role_profile: object = "",
+    *,
+    can_manage: bool = False,
+    can_judge: bool = False,
+) -> bool:
+    """True when this seat is a leaf maker in a structured (push-only) execution mode."""
+    role = str(role_profile or "").strip().lower()
+    if can_manage or can_judge or role in _MANAGER_ROLE_NAMES or role in _JUDGE_ROLE_NAMES:
+        return False
+    return is_push_only_leaf_mode(topology_mode_from(scope, step_pkt))
+
+
+def push_only_schema_names(seat: str = "worker") -> tuple[str, ...]:
+    key = str(seat or "").strip().lower()
+    names = SEAT_MICRO_SCHEMAS.get(key) or SEAT_MICRO_SCHEMAS["worker"]
+    return tuple(name for name in names if name not in PUSH_ONLY_EXCLUDED_TOOLS)
+
+
+def micro_schemas_for_seat(seat: str, *, push_only: bool = False) -> tuple[dict, ...]:
     """Return the seat-scoped micro-schemas (< 800 tokens total) for *seat*."""
     key = str(seat or "").strip().lower()
     names = SEAT_MICRO_SCHEMAS.get(key) or SEAT_MICRO_SCHEMAS["worker"]
+    if push_only:
+        names = push_only_schema_names(key)
     return tuple(MICRO_SCHEMAS[name] for name in names if name in MICRO_SCHEMAS)
 
 
-def seat_schemas(seat: str, *, radix_shared_prefix: bool = True) -> tuple[dict, ...]:
+def seat_schemas(seat: str, *, radix_shared_prefix: bool = True, push_only: bool = False) -> tuple[dict, ...]:
     """Full Radix-identical schemas by default; seat micro-schemas only when prefix sharing is off."""
     if radix_shared_prefix:
         return PUBLIC_SCHEMAS
-    return micro_schemas_for_seat(seat)
+    return micro_schemas_for_seat(seat, push_only=push_only)
 
 
 # ── Wave 28.19 — canonical Radix Stratum-0 tool schema ─────────────────────────

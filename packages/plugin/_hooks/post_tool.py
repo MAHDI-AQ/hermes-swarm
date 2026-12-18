@@ -1419,6 +1419,33 @@ def _on_pre_verify(
         if not missing:
             return None
 
+        # Wave 29.2 (Silent Craftsman): implicit turn-end harvest. Instead of spending an extra
+        # nag turn, harvest a leaf maker's verified deliverables in Python right now when the
+        # current tree has exit-0 evidence or its evidence_cmd/built-in oracle passes.
+        if step_active and step is not None and not profile.can_judge and not profile.can_manage:
+            try:
+                submit_mod = _import_plugin_module(__package__, "_tools.submit")
+                ah_fn = getattr(submit_mod, "auto_harvest_turn_end", None)
+                if callable(ah_fn):
+                    ah = ah_fn(
+                        conn,
+                        scope_id,
+                        session_id=session_id,
+                        canon_sid=canon_sid,
+                        summary=final_response,
+                        ctx=_rs.get_plugin_ctx(),
+                        cwd=cwd,
+                    )
+                    if isinstance(ah, dict) and ah.get("harvested"):
+                        with contextlib.suppress(Exception):
+                            ld = _rs._loop_driver()
+                            on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
+                            if callable(on_done):
+                                on_done(_rs.get_plugin_ctx(), conn, scope_id, int(step["step_id"]))
+                        return None
+            except Exception as exc:
+                _rs._log_hook_warning("hermes-swarm auto-harvest in pre_verify skipped: %s", exc)
+
         # Per-turn LRU: max 1 nudge per turn without killing verification on retries.
         # FRIC-04: if `hive_submit` already rejected this turn for missing evidence, the worker
         # has been told — consume the one-shot flag and stay quiet rather than appending a second

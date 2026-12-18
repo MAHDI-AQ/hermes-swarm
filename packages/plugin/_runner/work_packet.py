@@ -51,6 +51,87 @@ else:  # pragma: no cover
     ACTIVE_SEAT_CAPSULE_MAX_TOKENS = 250
 
 
+# ── Wave 29.2 — push-only leaf context helpers ────────────────────────────────
+_SCHEMAS_MOD_CACHE: list[Any] = []
+
+
+def _schemas_module() -> Any:
+    if _SCHEMAS_MOD_CACHE:
+        return _SCHEMAS_MOD_CACHE[0]
+    try:
+        pkg = str(__package__ or "").rpartition("._runner")[0]
+        mod = _path_utils.load_sibling_module(
+            pkg, "schemas", Path(__file__).resolve().parent.parent / "schemas.py"
+        )
+    except Exception:
+        mod = None
+    _SCHEMAS_MOD_CACHE.append(mod)
+    return mod
+
+
+def _pushed_steer_lines(conn: Any, scope_id: str, step_dict: dict, lane_key: str) -> list[str]:
+    """Render unread directives/steers for a leaf builder so no inbox poll is needed."""
+    out: list[str] = []
+    sess = str((step_dict or {}).get("child_session") or "").strip()
+    rows: list[dict[str, Any]] = []
+    try:
+        fn = getattr(_bus, "unread_mentions_for", None)
+        if callable(fn) and sess:
+            rows = [m for m in (fn(conn, scope_id, sess, include_broadcast=False) or []) if isinstance(m, dict)]
+    except Exception:
+        rows = []
+    if not rows:
+        try:
+            like_lane = f"%@{str(lane_key or '').strip().lower()}%"
+            raw = conn.execute(
+                "SELECT id, kind, sender_name, sender_session, body, to_session FROM messages "
+                "WHERE scope_id=? AND COALESCE(wake_exempt,0)=0 "
+                "AND (kind IN ('steer','need_decision','contract') "
+                "OR to_session=? OR LOWER(body) LIKE ?) "
+                "ORDER BY id DESC LIMIT 6",
+                (scope_id, sess, like_lane),
+            ).fetchall()
+            rows = [dict(r) for r in reversed(raw)]
+        except Exception:
+            rows = []
+    for m in rows[:6]:
+        kind = str(m.get("kind") or "steer").strip().lower() or "steer"
+        sender = str(m.get("sender_name") or m.get("sender_session") or "coordinator").lstrip("@").strip()
+        body = _clip(str(m.get("body") or ""), 1200)
+        if body:
+            out.append(f"- [{kind}] @{sender}: {body}")
+    return out
+
+
+def _pushed_contract_lines(packet: dict, step_dict: dict) -> list[str]:
+    """Render the step's declarative contract so the builder never hunts for it."""
+    out: list[str] = []
+    schema = packet.get("contract_schema") if isinstance(packet.get("contract_schema"), dict) else None
+    if schema is None and isinstance(step_dict.get("contract_schema"), dict):
+        schema = step_dict.get("contract_schema")
+    required: list[str] = []
+    for src in (packet.get("required_fields"), step_dict.get("required_fields")):
+        if isinstance(src, (list, tuple)):
+            for f in src:
+                fs = str(f or "").strip()
+                if fs and fs not in required:
+                    required.append(fs)
+    props: list[str] = []
+    if isinstance(schema, dict):
+        if isinstance(schema.get("required"), (list, tuple)):
+            for f in schema["required"]:
+                fs = str(f or "").strip()
+                if fs and fs not in required:
+                    required.append(fs)
+        if isinstance(schema.get("properties"), dict):
+            props = [str(k) for k in schema["properties"].keys() if str(k or "").strip()][:16]
+    if required:
+        out.append("Contract required fields: " + ", ".join(required[:16]))
+    if props:
+        out.append("Contract schema fields: " + ", ".join(props))
+    return out
+
+
 def _step_fetch(conn: Any, scope_id: str, step_id: int) -> dict | None:
     row = conn.execute(
         "SELECT * FROM steps WHERE scope_id = ? AND step_id = ?",
@@ -2037,6 +2118,23 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         or str(packet.get("project_root") or "").strip()
     )
     jargon_free_scope = bool(is_non_code or not has_folder)
+    # Wave 29.2 (Silent Craftsman): leaf makers in structured modes receive push-only context —
+    # steers, contract and upstream digests are mounted in the prompt and hive_inbox/hive_task are omitted.
+    push_only_leaf = False
+    _sch_mod = _schemas_module()
+    try:
+        if seat == "worker" and _sch_mod is not None:
+            push_only_leaf = bool(
+                _sch_mod.is_leaf_push_only(
+                    scope,
+                    packet if isinstance(packet, dict) else {},
+                    profile.name,
+                    can_manage=bool(getattr(profile, "can_manage", False)),
+                    can_judge=bool(getattr(profile, "can_judge", False)),
+                )
+            )
+    except Exception:
+        push_only_leaf = False
     seat_ctx: dict[str, Any] = {
         "seat": seat,
         "lane_key": lane_key,
@@ -2049,6 +2147,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         "allowed_paths": allowed_paths,
         "review_paths": review_paths,
         "can_write": bool(eff.can_write),
+        "push_only": push_only_leaf,
         "is_non_code": is_non_code,
         "folderless": not has_folder,
         "is_child_lead": is_child_lead,
@@ -2182,6 +2281,15 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         upstream_lines = upstream_predecessor_digest(conn, scope_id, step_dict, blinded=is_blinded)
         if upstream_lines:
             lines.append("\n".join(upstream_lines))
+    # Wave 29.2 (Silent Craftsman): push contract + unread steers straight into the leaf prompt.
+    if push_only_leaf:
+        with contextlib.suppress(Exception):
+            for _cl in _pushed_contract_lines(packet, step_dict):
+                lines.append(_cl)
+        with contextlib.suppress(Exception):
+            _steer_lines = _pushed_steer_lines(conn, scope_id, step_dict, lane_key)
+            if _steer_lines:
+                lines.append("Pushed steers (already delivered — do not poll):\n" + "\n".join(_steer_lines))
     # Wave 3.4A (TOPO-02): a race judge reviews anonymized Candidate A/B/C briefs instead of the
     # lane it happened to be spawned next to.
     with contextlib.suppress(Exception):
