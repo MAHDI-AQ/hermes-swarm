@@ -36,6 +36,8 @@ _TELEMETRY_INT_KEYS = (
 def _empty_telemetry_bucket() -> dict[str, Any]:
     bucket: dict[str, Any] = {k: 0 for k in _TELEMETRY_INT_KEYS}
     bucket["cost_usd"] = 0.0
+    bucket["reported_cost_usd"] = 0.0
+    bucket["estimated_api_equiv_usd"] = 0.0
     bucket["tools_by_kind"] = {}
     return bucket
 
@@ -119,6 +121,9 @@ def _telemetry_entry(
             "rate_limit_errors": 0,
             "api_errors": 0,
             "cost_usd": 0.0,
+            "reported_cost_usd": 0.0,
+            "estimated_api_equiv_usd": 0.0,
+            "cost_basis": "",
             "last_error": "",
             "last_updated_ts": time.time(),
         }
@@ -344,6 +349,14 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
             for tk, tv in row_kinds.items():
                 sess_bucket["tools_by_kind"][tk] = int(sess_bucket["tools_by_kind"].get(tk) or 0) + int(tv or 0)
             sess_bucket["cost_usd"] += cost
+            sess_bucket["reported_cost_usd"] = round(
+                float(sess_bucket.get("reported_cost_usd") or 0.0) + float(row.get("reported_cost_usd") or 0.0), 6
+            )
+            sess_bucket["estimated_api_equiv_usd"] = round(
+                float(sess_bucket.get("estimated_api_equiv_usd") or 0.0)
+                + float(row.get("estimated_api_equiv_usd") or 0.0),
+                6,
+            )
         scope_bucket = by_scope.get(scid)
         if scope_bucket is None:
             scope_bucket = {**_empty_telemetry_bucket(), "scope_id": scid}
@@ -358,6 +371,10 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
             scope_bucket["tools_by_kind"][tk] = int(scope_bucket["tools_by_kind"].get(tk) or 0) + tv_i
         totals["cost_usd"] += cost
         scope_bucket["cost_usd"] += cost
+        for ck in ("reported_cost_usd", "estimated_api_equiv_usd"):
+            cv = float(row.get(ck) or 0.0)
+            totals[ck] = round(float(totals.get(ck) or 0.0) + cv, 6)
+            scope_bucket[ck] = round(float(scope_bucket.get(ck) or 0.0) + cv, 6)
 
     return {
         "root_swarm_id": root_swarm_id,

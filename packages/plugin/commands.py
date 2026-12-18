@@ -45,6 +45,7 @@ _SWARM_USAGE = (
     "  /swarm pause     give me my tools back · /swarm resume carries on\n"
     "  /swarm stop      end the swarm here (and show what changed)\n"
     "  /swarm history   past swarms here (--all, --inspect <id>)\n"
+    "  /swarm telemetry per-seat tokens, tools, idle gaps, overhead and USD forensics\n"
     "  /swarm undo      revert only this swarm's landed commits (--keep, --all)\n"
     "  /swarm harvest   land verified lanes now · /swarm land --workstream <slug> · /swarm export writes a proof capsule\n"
     "  /swarm import    rebuild a swarm from a snapshot · /swarm chore <mode> · /swarm help is this message\n"
@@ -3356,19 +3357,19 @@ def _closest_word(word: str, vocab: tuple[str, ...] | list[str]) -> str:
     return best if best and best_d <= limit else ""
 
 
-_QOL_HEADS = ("help", "suggest", "dry-run", "dryrun", "why", "say")
+_QOL_HEADS = ("help", "suggest", "dry-run", "dryrun", "why", "say", "telemetry")
 _REPAIR_VOCAB: tuple[str, ...] = tuple(
     dict.fromkeys(
         (
             *_CANONICAL_VERBS, *_UX_VERBS, "suggest", "dry-run", "why", "say", "init", "space",
-            "pack", "land", "chore", *_SURFACE_VERBS,
+            "pack", "land", "chore", "telemetry", *_SURFACE_VERBS,
         )
     )
 )
 _KNOWN_HEADS: frozenset[str] = frozenset(
     {
         *_VERB_ALIASES.keys(), *_UX_VERBS, *_QOL_HEADS, "init", "space", "pack", "routes",
-        "delegation", "land", "chore", *_SURFACE_VERBS,
+        "delegation", "land", "chore", "telemetry", *_SURFACE_VERBS,
     }
 )
 _REPAIR_FOLLOWERS: frozenset[str] = frozenset(
@@ -5219,6 +5220,111 @@ def _surface_dispatch(ctx: Any, session: str, raw: str) -> str | None:
         return f"hermes-swarm: /swarm {head} could not run ({_rs._flat(str(exc), 120)})."
 
 
+def _telemetry_rest(raw: str) -> str | None:
+    """Arguments after ``/swarm telemetry [scope_id]``, else ``None`` when *raw* is a goal."""
+    words = (raw or "").split()
+    if not words or words[0].lower() != "telemetry":
+        return None
+    rest = " ".join(words[1:]).strip()
+    if not rest:
+        return ""
+    if rest.startswith(("#", "-")):
+        return rest
+    if len(words) > 2:
+        return None
+    first = words[1]
+    if _SWARM_ID_ARG_RE.match(first) or re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{1,63}$", first):
+        return rest
+    return None
+
+
+def _finops_report_lines(report: Mapping[str, Any]) -> list[str]:
+    """Human-readable per-seat FinOps lines for ``/swarm telemetry``."""
+    sid = str(report.get("scope_id") or "")
+    totals = report.get("totals") if isinstance(report.get("totals"), Mapping) else {}
+    lines = [f"hermes-swarm · FinOps forensics · scope {sid or '(current)'}"]
+    if not report.get("found"):
+        lines.append("  no telemetry recorded for this scope yet.")
+        return lines
+    lines.append(
+        "  tokens    "
+        f"in {int(totals.get('tokens_in') or 0)} · out {int(totals.get('tokens_out') or 0)} · "
+        f"cache R {int(totals.get('cache_read') or 0)} · cache W {int(totals.get('cache_write') or 0)} · "
+        f"reasoning {int(totals.get('reasoning_tokens') or 0)} · total {int(totals.get('total_tokens') or 0)}"
+    )
+    lines.append(
+        "  tools     "
+        f"domain {int(totals.get('domain_tool_calls') or 0)} · protocol {int(totals.get('protocol_tool_calls') or 0)}"
+        f" · protocol rejections {int(totals.get('protocol_rejections_count') or 0)}"
+    )
+    protocol_tools = report.get("protocol_tools") if isinstance(report.get("protocol_tools"), Mapping) else {}
+    if protocol_tools:
+        items = sorted(protocol_tools.items(), key=lambda kv: (-int(kv[1] or 0), str(kv[0])))
+        lines.append("  protocol  " + " · ".join(f"{name} {int(cnt or 0)}" for name, cnt in items[:10]))
+    lines.append(
+        "  time      "
+        f"active {float(totals.get('wall_active_s') or 0.0):.2f}s · "
+        f"resumption idle {float(totals.get('resumption_idle_gap_s') or 0.0):.2f}s"
+    )
+    total_tok = max(1, int(totals.get("total_tokens") or 0))
+    ratio = float(totals.get("orchestration_overhead_ratio") or 0.0)
+    lines.append(
+        "  overhead  "
+        f"{ratio * 100.0:.1f}% ({int(totals.get('orchestrator_seat_tokens') or 0)} orchestrator + "
+        f"{int(totals.get('protocol_turn_tokens') or 0)} protocol-turn of {total_tok} tokens)"
+    )
+    lines.append(
+        "  cost      "
+        f"reported ${float(totals.get('reported_cost_usd') or 0.0):.4f} · "
+        f"api-equiv estimate ${float(totals.get('estimated_api_equiv_usd') or 0.0):.4f}"
+    )
+    seats = report.get("seats") if isinstance(report.get("seats"), list) else []
+    if seats:
+        lines.append("  seats")
+        for seat in seats[:12]:
+            if not isinstance(seat, Mapping):
+                continue
+            label = str(seat.get("role") or seat.get("role_profile") or "seat")[:28]
+            profile = str(seat.get("role_profile") or "")
+            suffix = f" [{profile}]" if profile and profile != label else ""
+            lines.append(
+                f"    @{label}{suffix} · tok {int(seat.get('total_tokens') or 0)} · "
+                f"domain {int(seat.get('domain_tool_calls') or 0)} · protocol {int(seat.get('protocol_tool_calls') or 0)}"
+                f" · idle {float(seat.get('resumption_idle_gap_s') or 0.0):.2f}s"
+            )
+    return lines
+
+
+def _telemetry_text(ctx: Any, session: str, rest: str) -> str:
+    """``/swarm telemetry [scope_id] [--json]`` — per-seat FinOps forensics for this scope."""
+    words = (rest or "").split()
+    json_mode = any(w.lower() in ("--json", "-j") for w in words)
+    ref = " ".join(w for w in words if w.lower() not in ("--json", "-j")).strip().lstrip("#")
+    conn = None
+    must_close = False
+    try:
+        conn, must_close, scope_id, err = _reversibility_conn(session, ref)
+    except Exception as exc:  # noqa: BLE001
+        return f"hermes-swarm: telemetry unavailable ({_rs._flat(str(exc), 120)})."
+    if conn is None:
+        return f"hermes-swarm: telemetry unavailable ({_rs._flat(str(err or 'no swarm scope found'), 120)})."
+    try:
+        bus_m = _rs._bus_mod()
+        report_fn = getattr(bus_m, "finops_scope_report", None) if bus_m is not None else None
+        report: Mapping[str, Any] = {}
+        if callable(report_fn):
+            raw_rep = report_fn(conn, scope_id)
+            if isinstance(raw_rep, Mapping):
+                report = raw_rep
+        if json_mode:
+            return json.dumps(report, ensure_ascii=False, default=str)
+        return "\n".join(_finops_report_lines(report))
+    except Exception as exc:  # noqa: BLE001
+        return f"hermes-swarm: telemetry failed ({_rs._flat(str(exc), 120)})."
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
 def _qol_dispatch(ctx: Any, session: str, raw: str) -> str | None:
     """Dispatch the Wave 28.6B/28.7 QoL verbs; ``None`` when *raw* is not one of them."""
     words = (raw or "").split()
@@ -5233,6 +5339,11 @@ def _qol_dispatch(ctx: Any, session: str, raw: str) -> str | None:
         return _suggest_text(ctx, session)
     if head in ("dry-run", "dryrun"):
         return _dry_run_text(ctx, session, " ".join(words[1:]).strip())
+    if head == "telemetry":
+        trest = _telemetry_rest(raw)
+        if trest is not None:
+            return _telemetry_text(ctx, session, trest)
+        return None
     if head == "why":
         rest = " ".join(words[1:]).strip()
         if not rest or rest.startswith("#") or _SWARM_ID_ARG_RE.match(rest.split()[0]) or rest.isdigit():

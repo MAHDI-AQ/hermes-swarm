@@ -501,6 +501,13 @@ def _telemetry_for_conn(
     if primary and target_root == root_id and not any(m["session"] == eff_viewer for m in members):
         _add_totals(swarm_totals, primary)
 
+    forensics: dict[str, Any] = {}
+    fx_fn = getattr(board, "collect_room_forensics", None)
+    if callable(fx_fn):
+        try:
+            forensics = dict(fx_fn(bus, subtree, root_id) or {})
+        except Exception:
+            forensics = {}
     return {
         "ok": True,
         "swarm_id": root_id,
@@ -509,6 +516,7 @@ def _telemetry_for_conn(
         "scopes": recursive_by_scope,
         "primary": primary,
         "members": members,
+        "forensics": forensics,
         "capsule_fallback": capsule_fallback,
         "capsule_members": len(capsule_entries),
         "note": "context usage is not reported: Hermes stores no per-call context size",

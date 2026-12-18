@@ -24,6 +24,7 @@ from . import (
     campaigns_audit as _campaigns_audit_mod,
     governance as _governance_mod,
     workstreams as _workstreams_mod,
+    finops_forensics as _finops_forensics_mod,
 )
 
 SUBMODULES: tuple[types.ModuleType, ...] = (
@@ -45,6 +46,7 @@ SUBMODULES: tuple[types.ModuleType, ...] = (
     _campaigns_audit_mod,
     _governance_mod,
     _workstreams_mod,
+    _finops_forensics_mod,
 )
 
 LIVE_SCALARS: frozenset[str] = frozenset({

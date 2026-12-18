@@ -583,6 +583,71 @@ def _middleware_module() -> Any:
     return None
 
 
+def _finops_module() -> Any:
+    """Lazy, fail-safe loader for the Wave 29.0 per-seat FinOps profiler."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, "_bus.finops_forensics")
+    return None
+
+
+def _record_finops_after_tool(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    entry_meta: list[dict[str, Any]],
+    result: Any,
+    status: str,
+) -> None:
+    """Wave 29.0: attribute every tool call (domain vs. hive_* protocol) to its seat/role."""
+    finops = _finops_module()
+    if finops is None or not coords or not session_id or not entry_meta:
+        return
+    conn, must_close = _rs._open_hook_conn(session_id)
+    if conn is None:
+        return
+    try:
+        scope_id = str(coords[1] or coords[0] or "").strip()
+        if not scope_id:
+            return
+        member = None
+        with contextlib.suppress(Exception):
+            member = _rs._roster_row(conn, scope_id, session_id)
+        canon = str((member or {}).get("child_session") or session_id)
+        role = str((member or {}).get("role_name") or "")
+        profile = str((member or {}).get("role_profile") or "")
+        if not profile:
+            with contextlib.suppress(Exception):
+                profile = str(_rs._get_session_role_profile(session_id) or "")
+        scope: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            scope = dict(_rs._scope_get(conn, scope_id) or {})
+        owner = str(scope.get("owner_session") or "")
+        is_orch = bool(
+            finops.finops_is_orchestrator(role, profile)
+            or (owner and owner in (session_id, canon))
+        )
+        for em in entry_meta:
+            name = str(em.get("name") or "").strip()
+            if not name:
+                continue
+            failed = _result_is_error(name, result, status, em.get("term_rc"))
+            rejected = bool(failed and finops.finops_is_protocol_tool(name))
+            finops.finops_record_tool_call(
+                conn,
+                scope_id,
+                canon,
+                name,
+                role=role,
+                role_profile=profile,
+                rejected=rejected,
+                is_orchestrator=is_orch,
+            )
+    except Exception as exc:
+        logger.debug("hermes-swarm finops tool attribution skipped: %s", exc)
+    finally:
+        with contextlib.suppress(Exception):
+            _rs._close_conn(conn, force_close=must_close)
+
+
 def _result_text_size(result: Any) -> int:
     if result is None:
         return 0
@@ -832,6 +897,10 @@ def _on_post_tool_call(
                     _rs._record_scope_browser_urls(coords[1], em["args"], result)
             canon_hint = _rs._tip_alias_get(session_id) or session_id
             failed = any(_result_is_error(em["name"], result, status, em["term_rc"]) for em in entry_meta)
+            try:
+                _record_finops_after_tool(session_id, coords, entry_meta, result, status)
+            except Exception as exc:
+                logger.debug("hermes-swarm finops tool attribution skipped: %s", exc)
             try:
                 _observe_focus_after_tool(
                     session_id, coords, entry_meta, result, status, tcid, str(task_id or "")

@@ -159,6 +159,7 @@ _OWNING_EXPORTS: tuple[tuple[Any, tuple[str, ...]], ...] = (
         "_add_tele_totals",
         "_merge_live_entry_into",
         "collect_room_telemetry",
+        "collect_room_forensics",
         "_collect_session_telemetry",
         "_session_telemetry_map",
         "_build_cache_efficiency_summary",
