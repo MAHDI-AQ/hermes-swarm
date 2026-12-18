@@ -1,6 +1,25 @@
-# Architecture Dossier 02 — Storage, Bus, DAG, Claims & Playbooks (`v23.0.0`)
+# Architecture Dossier 02 — Storage, Bus, DAG, Claims & Playbooks (`v0.29 refresh`)
 
 > **v24 post-decomposition addendum (2026-12-11):** `bus.py` is now a 20 L facade over `_bus/*` (`pool`, `lineage`, `scopes`, `steps`, `roster`, `messaging`, `claims`, `memory_artifacts`, `campaigns_audit`, `governance`, …). Line references below are **v23 baseline** pointers; see [`00-v24-decomposition-map.md`](00-v24-decomposition-map.md).
+>
+> **v0.29 refresh (Wave 29.5, 2026-12-18):** module map and `file:line` pointers re-measured against the `v0.29` tree; the schema claims below were reconciled to `store_schema.py` (`SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables).
+
+## 0. v0.29 Module Map & Verified `file:line` Pointers
+
+| Module (`packages/plugin/`) | LOC | Verified pointers (`file:line`) |
+|---|---:|---|
+| `store_schema.py` | 1051 | `SCHEMA_VERSION = 12` :14 · `LINEAGE_SCHEMA_VERSION = 2` :20 · `ALL_TABLES` (25) :260 |
+| `_bus/scopes.py` | 1499 | `scope_open()` :55 · `scope_get_or_open_root()` :124 · `scope_close()` :1194 |
+| `_bus/profiles.py` | 1867 | `estimate_profile()` :1464 · `auto_team_plan()` :1598 |
+| `_bus/memory_artifacts.py` | 903 | `artifact_add()` :273 (`ARTIFACT_TYPES` in `_bus/pool.py:100`) |
+| `_bus/claims.py` | 1895 | claim leases / waiters |
+| `_bus/steps_dag.py` | 1801 | DAG planning / step edges |
+| `_bus/verification.py` | 2467 | verdicts / anti-gold-plating |
+| `_bus/finops_forensics.py` | 931 | per-seat FinOps attribution |
+| `_tools/scope.py` | 2719 | `_open_scope_impl()` :276 · `_scope_action_launch()` :1243 |
+| `_tools/scope_lifecycle.py` | 4217 | `_scope_action_close()` :616 · `resume_paused_scope()` :3108 |
+
+Live close-time persistence: `bus.scope_close` / `scope_cancel` are wrapped in `_hooks/lifecycle.py` (`_install_live_v295_scope_hooks`) and record a `close_hooks/<scope_id>.json` report artifact (`type=report`) beside the completion receipt.
 
 - **Repository:** `hermes-swarm-native` (`v23-production-hardening`, `HEAD 87df413`, `plugin.yaml` `23.0.0`)
 - **Primary Sources Audited:** `packages/plugin/store_schema.py` (776 LOC), `packages/plugin/legacy_v6_migrate.py` (378 LOC), `packages/plugin/bus.py` (8,687 LOC), `packages/plugin/playbooks.py` (273 LOC), plus call-site verification in `policies.py`, `runtime_state.py`, `tools.py`, `loop_driver.py`, `hooks.py`, `commands.py`, and `dashboard/plugin_api.py`.
@@ -14,14 +33,14 @@ All persistent state lives under `<HERMES_HOME>/plugin-data/swarm-bus/` (resolve
 
 ```text
 <HERMES_HOME>/plugin-data/swarm-bus/
-├── swarm_bus.db                        # Fallback/central SQLite bus (SCHEMA_VERSION = 8)
-├── session_lineage.db                  # Zero-payload global routing DB (LINEAGE_SCHEMA_VERSION = 1)
+├── swarm_bus.db                        # Fallback/central SQLite bus (SCHEMA_VERSION = 12)
+├── session_lineage.db                  # Zero-payload global routing DB (LINEAGE_SCHEMA_VERSION = 2)
 ├── playbooks.db                        # Isolated opt-in Reflexion rule store (never touches MEMORY.md)
 ├── audit.log                           # Append-only JSONL human/Dashboard action log (dashboard/plugin_api.py)
 ├── blobs/<safe_root>/<sha256><ext>     # Legacy/ownerless CAS vault (also used by post_msg auto-spill)
 ├── cache/scratch/<safe_scope>/...      # Ownerless scratch fallback
 └── sessions/<owner_key>/               # Confined per-root-owner partition (<slug_20>_<sha256_12>)
-    ├── swarm.db                        # Partitioned SQLite bus (SCHEMA_VERSION = 8)
+    ├── swarm.db                        # Partitioned SQLite bus (SCHEMA_VERSION = 12)
     ├── blobs/<safe_root>/<sha256><ext> # Owner-partitioned CAS vault (25 MiB cap/blob)
     └── scratch/<safe_scope>[/<lane>]/  # Confined ephemeral worker scratch directory
 ```
@@ -30,8 +49,8 @@ All persistent state lives under `<HERMES_HOME>/plugin-data/swarm-bus/` (resolve
 
 | Store | Schema / Format | Key Responsibility & Isolation Guarantees |
 |---|---|---|
-| **`swarm_bus.db` / `sessions/<owner_key>/swarm.db`** | SQLite WAL (`SCHEMA_VERSION = 8`) | Stores all 19 swarm tables + `facts_fts` FTS5 virtual table (`0` views, `0` triggers). Per-root-owner partitioning (`db_path_for_owner`) isolates unrelated root sessions on disk using Windows `MAX_PATH`-safe `owner_partition_key` (`<slug[:20]>_<sha256[:12]>`). |
-| **`session_lineage.db`** | SQLite WAL (`LINEAGE_SCHEMA_VERSION = 1`) | Zero-payload routing index (`session_routes`, `active_roots`, `scope_routes`) mapping `session_id`, compacted `tip_session_id`, `subagent_id`, and `scope_id` to `db_relpath` (confined via `is_relative_to(bus_root)`). `lineage_resolve()` is strictly `?mode=ro` (`PRAGMA query_only=ON`) and never creates DB files on cold queries. |
+| **`swarm_bus.db` / `sessions/<owner_key>/swarm.db`** | SQLite WAL (`SCHEMA_VERSION = 12`) | Stores all 25 swarm tables + `facts_fts` FTS5 virtual table (`0` views, `0` triggers). Per-root-owner partitioning (`db_path_for_owner`) isolates unrelated root sessions on disk using Windows `MAX_PATH`-safe `owner_partition_key` (`<slug[:20]>_<sha256[:12]>`). |
+| **`session_lineage.db`** | SQLite WAL (`LINEAGE_SCHEMA_VERSION = 2`) | Zero-payload routing index (`session_routes`, `active_roots`, `scope_routes`) mapping `session_id`, compacted `tip_session_id`, `subagent_id`, and `scope_id` to `db_relpath` (confined via `is_relative_to(bus_root)`). `lineage_resolve()` is strictly `?mode=ro` (`PRAGMA query_only=ON`) and never creates DB files on cold queries. |
 | **`playbooks.db`** | SQLite (`playbook_rules`) | Physically isolated from `swarm_bus.db` and `MEMORY.md`. Only touched when `playbooks_opt_in = True` (default `False`). |
 | **CAS Blob Vault (`blobs/`)** | Content-addressed regular files | `blob_vault_dir()` confines paths to `<partition>/blobs/<_safe_blob_root>` (or `<bus_root>/blobs/<_safe_blob_root>` when `owner_session` is empty). Max `25 MiB` (`_BLOB_MAX_BYTES`), symlink-rejecting (`blob_store_file`, `blob_resolve`), magic-byte verified (`_detect_blob_mime_ext`), atomic write via `.tmp-<uuid>` + `os.replace`, addressed as `swarm-blob://<safe_root>/<sha256>`. |
 | **Session Scratch (`scratch/`)** | Confined directory tree | `scratch_root_for_owner()` creates `<partition>/scratch/<safe_scope_id>[/<safe_lane_key>]` (or `<bus_root>/cache/scratch/...`) with `is_relative_to` traversal confinement. |
@@ -53,9 +72,9 @@ All persistent state lives under `<HERMES_HOME>/plugin-data/swarm-bus/` (resolve
 |---|---|---|---|
 | `playbook_rules` | `rule_id` PK (`AUTOINCREMENT`) | `domain`, `stack_tags_json`, `trigger_pattern`, `guidance`, `status` (`'quarantined' \| 'active' \| 'demoted'`), `confidence`, `success_runs`, `uses`, `regressions`, `created_ts`, `updated_ts` | `idx_pb_status_domain(status, domain)` |
 
-#### C. `swarm_bus.db` / `swarm.db` (19 Base Tables + `facts_fts` Virtual Table, `0` Views, `0` Triggers, `user_version = 8`)
+#### C. `swarm_bus.db` / `swarm.db` (25 Base Tables + `facts_fts` Virtual Table, `0` Views, `0` Triggers, `user_version = 12`)
 
-`store_schema.ALL_TABLES` groups the 19 tables into five historical eras (`V7_TABLES` + `V12_TABLES` + `V18_TABLES` + `V19_TABLES` + `V8_TABLES`):
+`store_schema.ALL_TABLES` groups the 25 tables into their additive eras (`V7_TABLES` + `V12_TABLES` + `V18_TABLES` + `V19_TABLES` + `V8_TABLES` plus the later additive tables):
 
 | Era | Table | PK / Unique | Key Columns & Invariants | Indexes |
 |---|---|---|---|---|
@@ -80,7 +99,7 @@ All persistent state lives under `<HERMES_HOME>/plugin-data/swarm-bus/` (resolve
 | **V8 (2)** | `claim_history` | `id` PK (`AUTOINCREMENT`) | `scope_id`, `item`, `holder_session`, `holder_name`, `action`, `actor_session`, `lease_gen`, `ts`, `expires_ts`, `meta_json` | `idx_claim_history_scope(scope_id, id DESC)`, `idx_claim_history_item(scope_id, item, id DESC)` |
 | **V8** | `worktrees` | `id` PK (`AUTOINCREMENT`) | `scope_id`, `step_id`, `lane_key`, `wt_path`, `branch_name`, `base_sha`, `status`, `created_ts`, `cleaned_ts` | `idx_worktrees_scope(scope_id, status, step_id)` |
 
-> **Schema Note:** Although `store_schema.py` carries `SCHEMA_VERSION = 8` (`PRAGMA user_version = 8`) for backward compatibility with v7/v8 upgrades, additive tables and columns from v10 (`_V10_COLUMNS`), v11 (`_V11_COLUMNS`), v12 (`ensure_v12_schema`), v18 (`ensure_v18_schema`), v19 (`ensure_v19_schema`), and v20 (`ensure_v20_schema`) are all idempotently created inside `_ensure_all_v8()`.
+> **Schema Note:** `store_schema.py` carries `SCHEMA_VERSION = 12` (`PRAGMA user_version = 12`); additive tables and columns from the earlier v10 (`_V10_COLUMNS`), v11 (`_V11_COLUMNS`), v12 (`ensure_v12_schema`), v18 (`ensure_v18_schema`), v19 (`ensure_v19_schema`), and v20 (`ensure_v20_schema`) eras are all idempotently created inside `_ensure_all_v8()`.
 
 ### 1.3 Lazy `legacy_v6_migrate.py` Upgrade Path
 
@@ -319,7 +338,7 @@ Thread enters _run_immediate(conn, fn)
 ### 5.2 Single-DB SQLite Write Serialization at >50 Concurrent Workers
 
 Per-root-owner partitioning (`sessions/<owner_key>/swarm.db`) isolates *different* swarms, **but inside a single 50+ worker Tier C swarm or overnight campaign**, all workers, the coordinator, watchdog, and Dashboard hit one `swarm.db` (and all sessions share one `session_lineage.db`):
-- **Global Single-Writer Bottleneck:** Every `_run_immediate` acquires `BEGIN IMMEDIATE`, serializing all writes across all 19 tables in that swarm DB. With `busy_timeout=15000` and 16 jittered backoff retries, sustained concurrent `roster_touch` heartbeats, `evidence_record`, `post_msg`, `audit_append`, and `claim_upsert` bursts risk thundering-herd retries and tail-latency spikes.
+- **Global Single-Writer Bottleneck:** Every `_run_immediate` acquires `BEGIN IMMEDIATE`, serializing all writes across all 25 tables in that swarm DB. With `busy_timeout=15000` and 16 jittered backoff retries, sustained concurrent `roster_touch` heartbeats, `evidence_record`, `post_msg`, `audit_append`, and `claim_upsert` bursts risk thundering-herd retries and tail-latency spikes.
 - **Hot Write Transactions Doing O(N) Python Work:**
   - `post_msg()` runs `SELECT COALESCE(MAX(m.board_seq), 0) ... FROM messages m LEFT JOIN scopes s ...` (full scope-tree scan when `board_seq` is unindexed across `root_swarm_id`) *plus* optional synchronous CAS file writes (`blob_store_bytes`) *plus* N `artifact_add` calls **inside** `_run_immediate`.
   - `claim_upsert()` and `claim_transfer()` fetch all active claims in `scope_id` and run O(N²) `_paths_overlap` DP in Python while holding the `BEGIN IMMEDIATE` write lock.

@@ -1,0 +1,841 @@
+"""Wave 29.5 — live runtime wiring for the deferred v0.28 engine cores.
+
+Every function here is a live hook call-site, not a library re-export: the opt-in gate calls
+the Wave 28.14 ``preflight_spend_shield`` on every ``hive_scope(action='launch')`` and derives
+a proportional spawn/token envelope; ``bus.scope_open`` applies that envelope to the scope's
+budget limits; ``bus.scope_close``/``scope_cancel`` run the close-time hooks (Wave 28.15
+``repo_janitor`` sweep, Wave 28.13 ``.swarm/wiki`` update, Wave 28.12 TDD tamper check, SSH
+devbox remote-claim report) and an off-critical-path post-close ``@steward`` dispatch
+(Wave 28.16) through ``ctx.register_idle_task`` when the host offers it.
+
+All hooks are fail-safe: a missing module, a host without the optional seam, or any raised
+exception degrades to a no-op and never blocks launch or close.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import threading
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from . import telemetry_budget as _tb
+from .facade import import_plugin_module as _import_plugin_module
+
+_rs = _import_plugin_module(__package__, "runtime_state")
+
+# ── Wave 29.5 / 28.14: proportional launch envelopes ─────────────────────────
+LAUNCH_TOKENS_PER_SEAT = 120_000
+LAUNCH_MIN_TOKEN_ENVELOPE = 50_000
+LAUNCH_SEAT_CEILING = 32
+LAUNCH_CALLS_PER_SHARD = 2
+_PENDING_LAUNCH_ENVELOPES: dict[str, dict[str, Any]] = {}
+_PENDING_LOCK = threading.Lock()
+
+
+def _mod(dotted: str) -> Any:
+    try:
+        return _import_plugin_module(__package__, dotted)
+    except Exception:
+        return None
+
+
+def _runtime_cfg() -> dict[str, Any]:
+    fn = getattr(_rs, "get_runtime_config", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            cfg = fn()
+            if isinstance(cfg, Mapping):
+                return dict(cfg)
+    return {}
+
+
+def _ctx_config(ctx: Any, key: str, default: Any = None) -> Any:
+    fn = getattr(ctx, "get_config", None) if ctx is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return fn(key, default)
+    return default
+
+
+def _int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return int(default)
+    try:
+        return max(0, int(float(value)))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+# ── Observed host route (model/provider) cache for pricing projections ───────
+_OBSERVED_ROUTE: dict[str, str] = {}
+_OBSERVED_LOCK = threading.Lock()
+
+
+def note_observed_route(
+    *,
+    model: Any = "",
+    provider: Any = "",
+    base_url: Any = "",
+    api_mode: Any = "",
+    response_model: Any = "",
+) -> dict[str, str]:
+    """Remember the host's active model/provider seen on API hooks (no config-key peeking)."""
+    rec = {
+        "model": str(response_model or model or "").strip(),
+        "provider": str(provider or "").strip(),
+        "base_url": str(base_url or "").strip(),
+        "api_mode": str(api_mode or "").strip(),
+    }
+    if rec["model"]:
+        with _OBSERVED_LOCK:
+            _OBSERVED_ROUTE.update({k: v for k, v in rec.items() if k == "model" or v or k not in _OBSERVED_ROUTE})
+    return rec
+
+
+def observed_route() -> dict[str, str]:
+    with _OBSERVED_LOCK:
+        return dict(_OBSERVED_ROUTE)
+
+
+def reset_observed_route_for_tests() -> None:
+    with _OBSERVED_LOCK:
+        _OBSERVED_ROUTE.clear()
+
+
+def _resolve_launch_route(
+    payload: Mapping[str, Any], rc: Mapping[str, Any], ctx: Any
+) -> tuple[str, str, str, str]:
+    """(model, provider, base_url, api_mode) for the launch projection.
+
+    Order: explicit launch payload > plugin runtime config > observed API-route cache (the
+    user's actual configured route) > ``HERMES_SWARM_MODEL`` env. Never a hardcoded model id.
+    """
+    obs = observed_route()
+
+    def _first(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    model = _first(
+        payload.get("model"),
+        rc.get("model"),
+        rc.get("default_model"),
+        _ctx_config(ctx, "model", ""),
+        rc.get("swarm_model"),
+        obs.get("model"),
+        os.environ.get("HERMES_SWARM_MODEL"),
+    )
+    provider = _first(payload.get("provider"), rc.get("provider"), obs.get("provider"))
+    base_url = _first(payload.get("base_url"), rc.get("base_url"), obs.get("base_url"))
+    api_mode = _first(payload.get("api_mode"), rc.get("api_mode"), obs.get("api_mode"))
+    return model, provider, base_url, api_mode
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return [value]
+
+
+# ── Launch: pre-flight spend shield + proportional spawn/token envelopes ────
+
+
+def estimate_launch_envelope(
+    payload: Mapping[str, Any] | None = None, *, ctx: Any = None, runtime_cfg: Any = None
+) -> dict[str, Any]:
+    """Proportional launch envelope: seats (spawn cap) + token ceiling + spend projection.
+
+    Seat count comes from the same deterministic blast-radius estimator the launcher uses
+    (``_bus.profiles.estimate_profile`` / an explicit preset), so a one-file goal gets a
+    single-seat envelope and a multi-surface goal gets a wider one. ``shards`` is an explicit
+    decomposition hint only (never inferred from task keywords). ``token_envelope`` is
+    ``seats * shards * LAUNCH_TOKENS_PER_SEAT`` floored at ``LAUNCH_MIN_TOKEN_ENVELOPE``.
+    """
+    p = payload if isinstance(payload, Mapping) else {}
+    rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else _runtime_cfg()
+    goal = str(p.get("goal") or p.get("brief") or p.get("objective") or "").strip()
+    constraints = str(p.get("constraints") or "").strip()
+    acceptance = str(p.get("acceptance") or "").strip()
+    paths = _as_list(p.get("paths") if p.get("paths") is not None else p.get("allowed_paths"))
+    requested = str(p.get("profile") or p.get("profile_preset") or "").strip()
+    seats = 0
+    profile_name = requested
+    profiles = _mod("_bus.profiles")
+    if profiles is not None:
+        with contextlib.suppress(Exception):
+            if requested and not profiles.is_auto_profile(requested):
+                name = profiles.normalise_profile(requested) or profiles.DEFAULT_PROFILE
+                preset = profiles.PROFILES.get(name)
+                seats = _int(getattr(preset, "seats", 0), 0)
+                profile_name = name
+            else:
+                est = profiles.estimate_profile(
+                    goal,
+                    constraints=constraints,
+                    acceptance=acceptance,
+                    paths=paths,
+                    project_root=str(p.get("project_root") or ""),
+                )
+                seats = _int(est.get("seats"), 0)
+                profile_name = str(est.get("profile") or "")
+    seats = max(1, min(LAUNCH_SEAT_CEILING, seats or 1))
+    raw_shards = p.get("shards") if p.get("shards") is not None else p.get("workstreams")
+    if isinstance(raw_shards, (list, tuple, set)):
+        shards = _int(len(raw_shards), 1)
+    else:
+        shards = _int(raw_shards, 1) or 1
+    shards = max(1, min(LAUNCH_SEAT_CEILING, shards))
+    calls = LAUNCH_CALLS_PER_SHARD
+    input_tokens = max(400, min(4000, (len(goal) + len(constraints) + len(acceptance)) // 4 + 400))
+    output_tokens = max(300, min(2000, len(goal) // 8 + 300))
+    model, provider, base_url, api_mode = _resolve_launch_route(p, rc, ctx)
+    spawn_envelope = max(1, min(LAUNCH_SEAT_CEILING, seats * shards))
+    token_envelope = max(LAUNCH_MIN_TOKEN_ENVELOPE, spawn_envelope * LAUNCH_TOKENS_PER_SEAT)
+    session = str(p.get("owner_session") or p.get("session_id") or "").strip()
+    fingerprint = hashlib.sha1(f"{session}|{goal}|{profile_name}".encode("utf-8", "replace")).hexdigest()[:16]
+    projection = _tb.estimate_preflight_spend(
+        shards=shards,
+        calls_per_shard=calls,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model=model,
+        provider=provider,
+        base_url=base_url,
+        api_mode=api_mode,
+        runtime_cfg=rc,
+        ctx=ctx,
+    )
+    return {
+        "ok": True,
+        "shards": shards,
+        "calls_per_shard": calls,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "model": model,
+        "provider": provider,
+        "profile": profile_name,
+        "seats": seats,
+        "spawn_envelope": int(spawn_envelope),
+        "token_envelope": int(token_envelope),
+        "estimated_usd": projection.get("estimated_usd"),
+        "confirm_above_usd": projection.get("confirm_above_usd"),
+        "workflow_id": f"launch:{fingerprint}",
+        "projection": projection,
+    }
+
+
+def _with_session(payload: Mapping[str, Any] | None, session_id: str) -> dict[str, Any]:
+    p = dict(payload or {})
+    p.setdefault("owner_session", str(session_id or ""))
+    return p
+
+
+def launch_spend_shield(session_id: str, payload: Mapping[str, Any] | None = None, *, ctx: Any = None) -> dict[str, Any]:
+    """Run Wave 28.14 ``preflight_spend_shield`` for a live launch + apply the envelope.
+
+    Above ``confirm_above_usd`` the shield prompts once via ``ctx.ask_choice`` (or returns
+    ``pending_confirmation``). A refusal blocks the launch with a typed message; an allow
+    sets the proportional ``max_members`` spawn envelope on the launch args (when the caller
+    did not set one) and arms the token envelope for the scope-open hook.
+    """
+    rc = _runtime_cfg()
+    p = _with_session(payload, session_id)
+    ctx_eff = ctx if ctx is not None else getattr(_rs, "get_plugin_ctx", lambda: None)()
+    env = estimate_launch_envelope(p, ctx=ctx_eff, runtime_cfg=rc)
+    try:
+        shield = _tb.preflight_spend_shield(
+            shards=env["shards"],
+            calls_per_shard=env["calls_per_shard"],
+            input_tokens=env["input_tokens"],
+            output_tokens=env["output_tokens"],
+            model=env["model"],
+            runtime_cfg=rc,
+            ctx=ctx_eff,
+            workflow_id=env["workflow_id"],
+            prompt_once_key=env["workflow_id"],
+        )
+    except Exception as exc:  # pragma: no cover - shield must never block launch on a bug
+        return {"ok": True, "allowed": True, "reason": f"shield_error:{type(exc).__name__}", "envelope": env, "shield": {}}
+    if not isinstance(shield, Mapping):
+        shield = {}
+    if not shield.get("allowed", True):
+        reason = str(shield.get("reason") or "confirmation_required")
+        est = shield.get("estimated_usd")
+        threshold = shield.get("confirm_above_usd")
+        question = str(shield.get("question") or "").strip()
+        est_txt = f"${float(est):.2f}" if isinstance(est, (int, float)) else "the projected spend"
+        threshold_txt = f"${float(threshold):.2f}" if isinstance(threshold, (int, float)) else "confirm_above_usd"
+        if reason == "user_cancelled":
+            message = (
+                f"[hermes-swarm] Launch cancelled at the pre-flight spend shield: estimated {est_txt} "
+                f"exceeds confirm_above_usd {threshold_txt}."
+            )
+        elif reason == "confirmation_required":
+            message = (
+                f"[hermes-swarm] Launch paused at the pre-flight spend shield: estimated {est_txt} exceeds "
+                f"confirm_above_usd {threshold_txt}. Confirm the spend in the cockpit card, or set "
+                "confirm_above_usd=0 (0 = off) to disable the shield."
+            )
+        else:
+            message = (
+                f"[hermes-swarm] Launch paused at the pre-flight spend shield ({reason}): estimated {est_txt} "
+                f"vs confirm_above_usd {threshold_txt}. {question}"
+            ).strip()
+        return {
+            "ok": False,
+            "allowed": False,
+            "reason": reason,
+            "message": message,
+            "question": question,
+            "estimated_usd": est,
+            "confirm_above_usd": threshold,
+            "envelope": env,
+            "shield": dict(shield),
+        }
+    # Allowed: apply the proportional spawn envelope to the launch args (mutable dict) when
+    # the caller did not request an explicit cap, and remember the token envelope for open.
+    if isinstance(payload, dict) and not payload.get("max_members") and env["spawn_envelope"] > 0:
+        payload["max_members"] = int(env["spawn_envelope"])
+    env_out = dict(env)
+    env_out.update(
+        {
+            "route": str(shield.get("route") or "default"),
+            "action": str(shield.get("action") or "allow"),
+            "confirmed": bool(shield.get("confirmed")),
+            "estimated_usd": shield.get("estimated_usd", env.get("estimated_usd")),
+        }
+    )
+    key = str(session_id or p.get("owner_session") or "").strip()
+    if key:
+        with _PENDING_LOCK:
+            if len(_PENDING_LAUNCH_ENVELOPES) > 256:
+                _PENDING_LAUNCH_ENVELOPES.clear()
+            _PENDING_LAUNCH_ENVELOPES[key] = env_out
+    return {
+        "ok": True,
+        "allowed": True,
+        "reason": str(shield.get("reason") or "allowed"),
+        "route": env_out["route"],
+        "action": env_out["action"],
+        "estimated_usd": env_out["estimated_usd"],
+        "envelope": env_out,
+        "shield": dict(shield),
+    }
+
+
+def pending_launch_envelope(owner_session: Any) -> dict[str, Any] | None:
+    key = str(owner_session or "").strip()
+    if not key:
+        return None
+    with _PENDING_LOCK:
+        env = _PENDING_LAUNCH_ENVELOPES.get(key)
+        return dict(env) if isinstance(env, dict) else None
+
+
+def consume_launch_envelope(owner_session: Any) -> dict[str, Any] | None:
+    key = str(owner_session or "").strip()
+    if not key:
+        return None
+    with _PENDING_LOCK:
+        env = _PENDING_LAUNCH_ENVELOPES.pop(key, None)
+    return dict(env) if isinstance(env, dict) else None
+
+
+def reset_launch_envelopes_for_tests() -> None:
+    with _PENDING_LOCK:
+        _PENDING_LAUNCH_ENVELOPES.clear()
+
+
+def apply_launch_envelope_to_scope(conn: Any, scope: Any) -> dict[str, Any]:
+    """Consume the pending launch envelope and persist its token ceiling on the scope row.
+
+    Called from the ``bus.scope_open`` live hook. Existing scope limits always win; the
+    envelope fills ``budget_json.limits.max_tokens`` / ``max_uncached_tokens`` only when
+    neither is set, so the Wave 28.2A reserve bands and budget guards enforce it.
+    """
+    if conn is None or not isinstance(scope, Mapping):
+        return {"applied": False, "reason": "no_scope"}
+    sid = str(scope.get("scope_id") or "").strip()
+    owner = str(scope.get("owner_session") or "").strip()
+    env = consume_launch_envelope(owner)
+    if not sid or not isinstance(env, dict):
+        return {"applied": False, "reason": "no_pending_envelope"}
+    token_envelope = _int(env.get("token_envelope"), 0)
+    if token_envelope <= 0:
+        return {"applied": False, "reason": "no_token_envelope"}
+    try:
+        row = conn.execute("SELECT budget_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()
+        raw = None
+        if row is not None:
+            raw = row["budget_json"] if hasattr(row, "keys") else row[0]
+        try:
+            bud = json.loads(raw) if isinstance(raw, str) and raw.strip() else (dict(raw) if isinstance(raw, Mapping) else {})
+        except Exception:
+            bud = {}
+        if not isinstance(bud, dict):
+            bud = {}
+        limits = dict(bud.get("limits") or {}) if isinstance(bud.get("limits"), Mapping) else {}
+        applied = False
+        if not limits.get("max_tokens") and not limits.get("max_uncached_tokens"):
+            limits["max_tokens"] = int(token_envelope)
+            limits["max_uncached_tokens"] = int(token_envelope)
+            applied = True
+        bud["limits"] = limits
+        bud["launch_envelope"] = {
+            "scope_id": sid,
+            "profile": env.get("profile"),
+            "spawn_envelope": env.get("spawn_envelope"),
+            "token_envelope": int(token_envelope),
+            "estimated_usd": env.get("estimated_usd"),
+            "route": env.get("route"),
+            "action": env.get("action"),
+            "workflow_id": env.get("workflow_id"),
+            "applied_at": time.time(),
+        }
+        conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (json.dumps(bud, ensure_ascii=False), sid))
+        with contextlib.suppress(Exception):
+            conn.commit()
+        return {"applied": applied, "scope_id": sid, "token_envelope": int(token_envelope), "spawn_envelope": env.get("spawn_envelope")}
+    except Exception as exc:
+        return {"applied": False, "reason": f"error:{type(exc).__name__}"}
+
+
+# ── Close-time live hooks ────────────────────────────────────────────────────
+
+
+def _scope_row(conn: Any, scope_id: str) -> dict[str, Any]:
+    with contextlib.suppress(Exception):
+        fn = getattr(_rs, "_scope_get", None)
+        row = fn(conn, scope_id) if callable(fn) else None
+        if isinstance(row, Mapping):
+            return dict(row)
+    with contextlib.suppress(Exception):
+        row = conn.execute("SELECT * FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
+        if row is not None:
+            return dict(row)
+    return {}
+
+
+def _scope_project_root(scope: Mapping[str, Any]) -> str:
+    if not isinstance(scope, Mapping):
+        return ""
+    raw = scope.get("loop_spec_json")
+    try:
+        spec = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw if isinstance(raw, Mapping) else {})
+    except Exception:
+        spec = {}
+    if isinstance(spec, Mapping):
+        for key in ("project_root", "cwd", "root", "project_dir", "workspace"):
+            val = str(spec.get(key) or "").strip()
+            if val:
+                return val
+    mraw = scope.get("oracle_manifest_json")
+    try:
+        manifest = json.loads(mraw) if isinstance(mraw, str) and mraw.strip() else (mraw if isinstance(mraw, Mapping) else {})
+    except Exception:
+        manifest = {}
+    tc = manifest.get("toolchain") if isinstance(manifest, Mapping) else None
+    if isinstance(tc, Mapping):
+        val = str(tc.get("project_root") or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _conn_db_file(conn: Any) -> str:
+    """SQLite file path behind *conn* (empty when unavailable/in-memory)."""
+    if conn is None:
+        return ""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        return ""
+    for row in rows or []:
+        try:
+            val = str(row[2] or "").strip()
+        except Exception:
+            val = ""
+        if val:
+            return val
+    return ""
+
+
+def _fresh_bus_conn(conn: Any) -> tuple[Any, str]:
+    """Open a fresh bus connection on the same SQLite file (for deferred/threaded hooks)."""
+    return _open_bus_conn(_conn_db_file(conn))
+
+
+def _open_bus_conn(db_file: str) -> tuple[Any, str]:
+    if not db_file:
+        return None, ""
+    bus_mod = getattr(_rs, "_bus_mod", lambda: None)()
+    connect = getattr(bus_mod, "connect", None) if bus_mod is not None else None
+    if not callable(connect):
+        return None, db_file
+    try:
+        return connect(db_file), db_file
+    except Exception:
+        return None, db_file
+
+
+def _close_fresh_conn(fresh: Any, db_file: str) -> None:
+    bus_mod = getattr(_rs, "_bus_mod", lambda: None)()
+    close_pooled = getattr(bus_mod, "close_pooled", None) if bus_mod is not None else None
+    try:
+        if callable(close_pooled) and db_file:
+            close_pooled(db_file)
+            return
+    except Exception:
+        pass
+    try:
+        fresh.close()
+    except Exception:
+        pass
+
+
+def repo_janitor_close_sweep(conn: Any, scope_id: str, project_root: str, *, owner: str = "") -> dict[str, Any]:
+    """Wave 28.15 close-time repo litter sweep (moves scratch into archived_scratch/<scope>)."""
+    if not project_root or not os.path.isdir(project_root):
+        return {"ok": False, "skipped": "no_project_root", "swept_count": 0, "moved": []}
+    janitor = _mod("_hygiene.repo_janitor")
+    if janitor is None:
+        return {"ok": False, "skipped": "module_unavailable", "swept_count": 0, "moved": []}
+    try:
+        report = janitor.sweep_scratch(project_root, owner=owner or "primary", scope_id=scope_id)
+        return dict(report or {})
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "swept_count": 0, "moved": []}
+
+
+def wiki_close_update(
+    scope_id: str,
+    project_root: str,
+    *,
+    verified: bool = False,
+    cancelled: bool = False,
+    summary: str = "",
+    closed_by: str = "",
+) -> dict[str, Any]:
+    """Wave 28.13 close update: ensure the locked ``.swarm/wiki`` pages and append an INDEX line."""
+    if not project_root or not os.path.isdir(project_root):
+        return {"ok": False, "skipped": "no_project_root"}
+    wiki = _mod("_spaces.wiki")
+    if wiki is None:
+        return {"ok": False, "skipped": "module_unavailable"}
+    try:
+        swarm_dir = wiki.resolve_swarm_dir(project_root=project_root)
+        ensured = wiki.ensure_wiki(swarm_dir)
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
+        outcome = "verified close" if verified else ("cancelled" if cancelled else "closed")
+        who = f" by {closed_by}" if closed_by else ""
+        tail = f": {summary.strip()[:200]}" if str(summary or "").strip() else ""
+        line = f"- `{stamp}Z` — scope `{scope_id}` {outcome}{who}{tail}\n"
+        written = wiki.write_wiki_page(
+            swarm_dir,
+            "INDEX",
+            line,
+            append=True,
+            trust_origin="verified_local_tool",
+            source="scope_close",
+        )
+        return {
+            "ok": bool(ensured.get("ok")) and bool(written.get("ok")),
+            "swarm_dir": str(swarm_dir),
+            "wiki_dir": ensured.get("dir"),
+            "page": written.get("page"),
+            "path": written.get("path"),
+            "created": ensured.get("created"),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def tdd_gate_close_check(scope_id: str, project_root: str) -> dict[str, Any]:
+    """Wave 28.12 close update: test-tamper lock against ``.swarm/tdd_snapshot.json``."""
+    if not project_root or not os.path.isdir(project_root):
+        return {"ok": True, "skipped": "no_project_root", "checked": 0, "violations": []}
+    gate = _mod("_se.tdd_gate")
+    if gate is None:
+        return {"ok": True, "skipped": "module_unavailable", "checked": 0, "violations": []}
+    try:
+        snapshot = gate.load_snapshot(project_root)
+        if not snapshot:
+            return {"ok": True, "skipped": "no_snapshot", "checked": 0, "violations": []}
+        res = gate.check_test_tamper(snapshot, project_root)
+        out = dict(res or {})
+        out["scope_id"] = scope_id
+        return out
+    except Exception as exc:
+        return {"ok": True, "skipped": f"error:{type(exc).__name__}", "checked": 0, "violations": []}
+
+
+def ssh_devbox_close_report(conn: Any, scope_id: str, project_root: str) -> dict[str, Any]:
+    """Wave 28.12 close update: remote SSH devbox config + open remote-claim report."""
+    ssh = _mod("_devops.ssh_devbox")
+    if ssh is None:
+        return {"ok": False, "skipped": "module_unavailable"}
+    out: dict[str, Any] = {"ok": True, "configured": False, "remote_claims": 0}
+    try:
+        cfg = ssh.load_remote_ssh_config(project_root or "")
+        out["configured"] = bool(cfg.get("configured") and cfg.get("host"))
+        if out["configured"]:
+            out["host"] = str(cfg.get("host") or "")
+        bus_mod = getattr(_rs, "_bus_mod", lambda: None)()
+        if bus_mod is not None and conn is not None:
+            claims = ssh.list_remote_claims(bus_mod, conn, scope_id)
+            out["remote_claims"] = len(claims or [])
+    except Exception as exc:
+        out["ok"] = False
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def register_ssh_devbox_env(ctx: Any, *, project_root: str = "") -> dict[str, Any]:
+    """Register ``SWARM_SSH_OPTS`` through the public ``ssh_devbox.install_session_env`` seam."""
+    ssh = _mod("_devops.ssh_devbox")
+    if ssh is None:
+        return {"registered": False, "reason": "module_unavailable"}
+
+    def _resolve(session_id: str = "") -> dict[str, str]:
+        try:
+            cfg = ssh.load_remote_ssh_config(project_root or "")
+            if not (cfg.get("configured") and cfg.get("host")):
+                return {}
+            return dict(ssh.remote_session_env(cfg))
+        except Exception:
+            return {}
+
+    try:
+        res = ssh.install_session_env(ctx, _resolve)
+        out = dict(res or {})
+        out["resolver"] = _resolve
+        return out
+    except Exception as exc:
+        return {"registered": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def _steward_event(
+    conn: Any,
+    scope: Mapping[str, Any],
+    scope_id: str,
+    project_root: str,
+    *,
+    verified: bool = False,
+    cancelled: bool = False,
+    steps: list[dict[str, Any]] | None = None,
+    closed_runs: int = 0,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for step in steps or []:
+        if isinstance(step, Mapping):
+            rows.append(
+                {
+                    "name": str(step.get("name") or step.get("lane_key") or ""),
+                    "role": str(step.get("role_profile") or ""),
+                    "status": str(step.get("status") or "").strip().lower(),
+                    "attempt": _int(step.get("attempt"), 1),
+                }
+            )
+    retries = sum(max(0, _int(r.get("attempt"), 1) - 1) for r in rows)
+    failed = sum(1 for r in rows if r.get("status") in ("failed", "error", "blocked", "stalled", "regressed"))
+    ev: dict[str, Any] = {
+        "scope_id": scope_id,
+        "project_root": project_root,
+        "steps": rows,
+        "retries": retries,
+        "failed_steps": failed,
+        "verified": bool(verified),
+        "cancelled": bool(cancelled),
+    }
+    if closed_runs:
+        ev["closed_runs"] = int(closed_runs)
+    with contextlib.suppress(Exception):
+        raw = scope.get("metrics_json")
+        metrics = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+        if isinstance(metrics, Mapping):
+            wasted = _int(metrics.get("wasted_turns"), 0)
+            if wasted:
+                ev["wasted_turns"] = wasted
+    return ev
+
+
+def steward_post_close_dispatch(
+    conn: Any,
+    scope: Mapping[str, Any],
+    scope_id: str,
+    project_root: str,
+    *,
+    ctx: Any = None,
+    verified: bool = False,
+    cancelled: bool = False,
+) -> dict[str, Any]:
+    """Wave 28.16 post-close @steward dispatch, always off the critical path.
+
+    With ``ctx.register_idle_task`` the dispatch is registered as an idle task (``defer=True``);
+    without it the dispatch runs on a daemon thread so scope close never waits on Stewards.
+    """
+    disp = _mod("_stewards.dispatcher")
+    if disp is None or not project_root:
+        return {"ok": False, "skipped": "unavailable_or_no_project_root", "scheduled": "", "critical_path_wait_ms": 0}
+    steps: list[dict[str, Any]] = []
+    closed_runs = 0
+    with contextlib.suppress(Exception):
+        steps = [dict(r) for r in conn.execute("SELECT * FROM steps WHERE scope_id=?", (scope_id,)).fetchall()]
+    with contextlib.suppress(Exception):
+        owner = str(scope.get("owner_session") or "")
+        row = conn.execute(
+            "SELECT COUNT(*) FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL AND owner_session=?",
+            (owner,),
+        ).fetchone()
+        closed_runs = _int(row[0] if row is not None else 0, 0)
+    event = _steward_event(
+        conn,
+        scope,
+        scope_id,
+        project_root,
+        verified=verified,
+        cancelled=cancelled,
+        steps=steps,
+        closed_runs=closed_runs,
+    )
+    ctx_eff = ctx if ctx is not None else getattr(_rs, "get_plugin_ctx", lambda: None)()
+    cfg = _runtime_cfg()
+    db_file = _conn_db_file(conn)
+
+    def _run_dispatch_fresh() -> Any:
+        """Run the dispatch on its own bus connection (the close-time conn is already closed)."""
+        fresh, path = _open_bus_conn(db_file)
+        try:
+            return disp.dispatch(
+                ctx_eff, event, project_root=project_root, conn=fresh if fresh is not None else conn, config=cfg, defer=False
+            )
+        finally:
+            if fresh is not None:
+                _close_fresh_conn(fresh, path)
+
+    if ctx_eff is not None and callable(getattr(ctx_eff, "register_idle_task", None)):
+        try:
+            ctx_eff.register_idle_task("hermes-swarm-stewards", _run_dispatch_fresh)
+            return {
+                "ok": True,
+                "scope_id": scope_id,
+                "scheduled": "idle_task",
+                "idle_task_name": "hermes-swarm-stewards",
+                "triggers": disp.evaluate_triggers(event),
+                "tokens": 0,
+                "llm_calls": 0,
+                "critical_path_wait_ms": 0,
+            }
+        except Exception as exc:
+            return {"ok": False, "scheduled": "idle_task_failed", "error": f"{type(exc).__name__}: {exc}", "critical_path_wait_ms": 0}
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["report"] = _run_dispatch_fresh()
+        except Exception as exc:  # pragma: no cover - background thread fail-safe
+            box["error"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        thread = threading.Thread(target=_run, name=f"steward-close-{scope_id}"[:48], daemon=True)
+        thread.start()
+        return {
+            "ok": True,
+            "scheduled": "thread",
+            "thread": thread,
+            "event": {"steps": len(event.get("steps") or []), "closed_runs": closed_runs},
+            "critical_path_wait_ms": 0,
+        }
+    except Exception as exc:
+        return {"ok": False, "scheduled": "", "error": f"{type(exc).__name__}: {exc}", "critical_path_wait_ms": 0}
+
+
+def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancelled: bool = False) -> dict[str, Any]:
+    """Run every deferred v0.28 close-time hook for one closing scope (fail-safe per hook)."""
+    out: dict[str, Any] = {
+        "scope_id": scope_id,
+        "cancelled": bool(cancelled),
+        "repo_janitor": {},
+        "wiki": {},
+        "tdd_gate": {},
+        "ssh_devbox": {},
+        "stewards": {},
+    }
+    try:
+        scope = _scope_row(conn, scope_id)
+        if not scope:
+            out["skipped"] = "scope_not_found"
+            return out
+        project_root = _scope_project_root(scope)
+        owner = str(scope.get("owner_session") or "")
+        res_d = result if isinstance(result, Mapping) else {}
+        verified = bool(res_d.get("verified"))
+        summary = str(res_d.get("summary") or "")
+        closed_by = str(res_d.get("closed_by") or "")
+        out["project_root"] = project_root
+        out["repo_janitor"] = repo_janitor_close_sweep(conn, scope_id, project_root, owner=owner)
+        out["wiki"] = wiki_close_update(
+            scope_id,
+            project_root,
+            verified=verified,
+            cancelled=cancelled,
+            summary=summary,
+            closed_by=closed_by,
+        )
+        out["tdd_gate"] = tdd_gate_close_check(scope_id, project_root)
+        out["ssh_devbox"] = ssh_devbox_close_report(conn, scope_id, project_root)
+        out["stewards"] = steward_post_close_dispatch(
+            conn, scope, scope_id, project_root, verified=verified, cancelled=cancelled
+        )
+        # Persist the close-hook report under the project's `.swarm/close_hooks/` (a plain
+        # report file, never a board artifact, so board/artifact lists are unchanged).
+        try:
+            if project_root and os.path.isdir(project_root):
+                report_dir = Path(project_root) / ".swarm" / "close_hooks"
+                report_dir.mkdir(parents=True, exist_ok=True)
+                report_path = report_dir / f"{scope_id}.json"
+                safe = {k: v for k, v in out.items() if k not in ("thread", "repo_janitor")}
+                safe["repo_janitor"] = {
+                    k: v for k, v in (out.get("repo_janitor") or {}).items() if k in ("ok", "swept_count", "archived_dir", "manifest_path")
+                }
+                report_path.write_text(json.dumps(safe, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+                out["report_path"] = str(report_path)
+        except Exception as exc:
+            out["report_path_error"] = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+__all__ = [
+    "LAUNCH_CALLS_PER_SHARD",
+    "LAUNCH_SEAT_CEILING",
+    "LAUNCH_TOKENS_PER_SEAT",
+    "apply_launch_envelope_to_scope",
+    "consume_launch_envelope",
+    "estimate_launch_envelope",
+    "launch_spend_shield",
+    "note_observed_route",
+    "observed_route",
+    "pending_launch_envelope",
+    "register_ssh_devbox_env",
+    "repo_janitor_close_sweep",
+    "reset_launch_envelopes_for_tests",
+    "reset_observed_route_for_tests",
+    "run_close_time_hooks",
+    "ssh_devbox_close_report",
+    "steward_post_close_dispatch",
+    "tdd_gate_close_check",
+    "wiki_close_update",
+]

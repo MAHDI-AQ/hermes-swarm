@@ -223,7 +223,7 @@ def test_pyproject_is_zero_dependency_and_python311_floor():
 PRIVATE_BASELINE = sorted(
     [
         "_guard/paths.py:398 tools.env_var_tools.get_current_working_directory",
-        "_hooks/db_queries.py:658 agent.subagents.registry",
+        "_hooks/db_queries.py:683 agent.subagents.registry",
         "_hooks/lifecycle.py:633 tools.calls.suppress_post_tool_call_hook",
         "_hooks/lifecycle.py:658 agent.subagents.sessions.stored_child_session",
         "_hooks/opt_in.py:245 agent.title_generator",

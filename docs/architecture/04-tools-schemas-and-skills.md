@@ -1,6 +1,25 @@
 # 04 — Tools, Deferred Schemas, Configuration & Bundled Skills
 
 > **v24 post-decomposition addendum (2026-12-11):** `tools.py` is now a 70 L facade over `_tools/*`; handlers live in `common`, `confinement`, `scope*`, `spawn*`, `messaging`, `tasks`, `submit`, `collab`. Line references below are **v23 baseline** pointers; see [`00-v24-decomposition-map.md`](00-v24-decomposition-map.md).
+>
+> **v0.29 refresh (Wave 29.5, 2026-12-18):** module map and `file:line` pointers re-measured against the `v0.29` tree; the v23 narrative below is retained as design rationale.
+
+## 0. v0.29 Module Map & Verified `file:line` Pointers
+
+| Module (`packages/plugin/`) | LOC | Verified pointers (`file:line`) |
+|---|---:|---|
+| `tools.py` (facade) | 70 | 9 `hive_*` handlers re-exported from `_tools/*` |
+| `schemas.py` | 695 | `ALL_SCHEMAS` / `TOOLSET_SCHEMAS` (9 public `hive_*` tools) |
+| `__init__.py` | 794 | `register()` :545 · tool/hook/command registration |
+| `_tools/scope.py` | 2719 | `_open_scope_impl()` :276 · `_scope_action_launch()` :1243 · `_hive_scope_body()` :1969 |
+| `_tools/scope_lifecycle.py` | 4217 | `_scope_action_close()` :616 · `resume_paused_scope()` :3108 |
+| `_hooks/db_queries.py` | 1014 | `_launch_spend_gate()` :459 · `is_swarm_opt_in_allowed()` :484 |
+| `_hooks/live_wiring.py` | 845 | launch spend shield + proportional envelopes + close-time hooks |
+| `_policies/config.py` | 706 | `interaction_overrides()` :287 · `resolve_interaction_mode()` :539 |
+| `plugin.yaml` | — | `version: "0.28.0"` (canonical), `provides_tools`, `provides_locales` (`en`/`ar`), `config_schema` |
+| `skills/swarm/SKILL.md` + `skills/swarm-cooperation/SKILL.md` | — | bundled read-only namespaced skills |
+| `i18n/{en,ar}.yaml` | — | plugin-owned Cockpit catalogs registered with `ctx.register_locale` (`locales/*.yaml` stays host-compatible) |
+| `scripts/check_tool_namespaces.py` | 109 | 9 `hive_*` + 7 `swarm_*`, 0 collisions |
 
 > **Target:** `hermes-swarm` v23.0.0 (`v23-production-hardening`, `HEAD 87df413`)  
 > **Primary sources:** `packages/plugin/schemas.py` (`383` lines), `packages/plugin/tools.py` (`9,103` lines), `packages/plugin/plugin.yaml` (`202` lines), `packages/plugin/policies.py` (`1,431` lines), `packages/plugin/runtime_state.py` (`3,321` lines), `packages/plugin/hooks.py` (`4,629` lines), `packages/plugin/__init__.py` (`769` lines), `scripts/check_tool_namespaces.py` (`80` lines), `packages/plugin/skills/swarm/**`, `packages/plugin/skills/swarm-cooperation/**`.

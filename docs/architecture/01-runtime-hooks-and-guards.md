@@ -1,6 +1,24 @@
-# 01 — Runtime, Hooks, Guardrails & Policy Architecture (`hermes-swarm` v23.0.0)
+# 01 — Runtime, Hooks, Guardrails & Policy Architecture (`hermes-swarm` v0.29 refresh)
 
 > **v24 post-decomposition addendum (2026-12-11):** code paths moved into `_hooks/*` and `_guard/*`; every `hooks.py` / `intent_guard.py` / `runtime_state.py` line reference below is a **v23 baseline** pointer. Resolve paths through [`00-v24-decomposition-map.md`](00-v24-decomposition-map.md).
+>
+> **v0.29 refresh (Wave 29.5, 2026-12-18):** module map and `file:line` pointers re-measured against the `v0.29` tree (canonical version `0.28.0`, base `0965588`); the v23 narrative below is retained as design rationale.
+
+## 0. v0.29 Module Map & Verified `file:line` Pointers
+
+| Module (`packages/plugin/`) | LOC | Verified pointers (`file:line`) |
+|---|---:|---|
+| `__init__.py` | 794 | `register()` :545 · `_register_lane_session_env()` :55 · `_register_ssh_devbox_session_env()` :93 · `_register_plugin_locale_catalogs()` :117 · `_rpc_surfaces()` :218 |
+| `_hooks/live_wiring.py` | 845 | `estimate_launch_envelope()` :154 · `launch_spend_shield()` :244 · `apply_launch_envelope_to_scope()` :360 · `repo_janitor_close_sweep()` :507 · `wiki_close_update()` :521 · `tdd_gate_close_check()` :564 · `register_ssh_devbox_env()` :604 · `steward_post_close_dispatch()` :673 · `run_close_time_hooks()` :764 |
+| `_hooks/db_queries.py` | 1014 | `_launch_spend_gate()` :459 · `is_swarm_opt_in_allowed()` :484 |
+| `_hooks/pre_llm.py` | 1542 | `_cold_chat_team_hint()` :62 · `_on_pre_llm_call()` :478 |
+| `_hooks/pre_tool.py` | 4378 | `_on_pre_tool_call()` :3333 |
+| `_hooks/lifecycle.py` | 2536 | `brain_on_scope_close()` :2179 · `_install_brain_scope_lifecycle_hooks()` :2305 · `_install_live_v295_scope_hooks()` :2452 |
+| `_hooks/telemetry_budget.py` | 2069 | `resolve_confirm_above_usd()` :945 · `preflight_spend_shield()` :1110 · `_on_pre_api_request()` :1735 · `_on_post_api_request()` :1790 |
+| `_policies/config.py` | 706 | `interaction_overrides()` :287 · `resolve_interaction_mode()` :539 |
+| `commands.py` | 5787 | `_launch_swarm()` :368 · `_stop_swarm()` :1601 · `_make_swarm_launch_handler()` :5412 |
+
+Live wiring (Wave 29.5): `/swarm` launch (`commands.py:368`) → `hive_scope(action='launch')` → `_open_scope_impl` opt-in gate → `is_swarm_opt_in_allowed` → `_launch_spend_gate` → `preflight_spend_shield`; the proportional envelope is applied on `bus.scope_open` / `scope_get_or_open_root` by `_install_live_v295_scope_hooks`; close-time hooks run from `bus.scope_close` / `scope_cancel`; SSH devbox env and the plugin-owned locale catalogs register in `register()`.
 
 > **Scope & Baseline:** Repository `hermes-swarm-native` (branch `v23-production-hardening`, `HEAD 87df413`, manifest `version: "23.0.0"`).  
 > **Covered Modules (`packages/plugin/`):** `__init__.py` (769 L), `runtime_state.py` (3,321 L), `hooks.py` (4,629 L), `intent_guard.py` (3,632 L), `commands.py` (327 L), `policies.py` (1,431 L), `path_utils.py` (388 L) — **14,497 LOC total**.
