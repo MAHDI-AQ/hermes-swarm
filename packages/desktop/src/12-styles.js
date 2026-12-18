@@ -1333,6 +1333,13 @@ const CSS = `
   .hsw-drawer,.hsw-palette-dialog,.hsw-past-drawer{max-width:100vw;border-radius:0}
 }
 
+.hsw-finops-hud{display:flex;flex-direction:column;gap:4px;padding:8px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--ui-bg-tertiary);min-width:0}
+.hsw-finops-head{display:flex;align-items:center;gap:8px;min-width:0}
+.hsw-finops-meta{font-size:.64rem;color:var(--ui-text-tertiary);overflow-wrap:anywhere}
+.hsw-finops-seats{display:flex;flex-direction:column;gap:2px;min-width:0}
+.hsw-finops-seat{display:flex;align-items:center;gap:8px;font-size:.66rem;min-width:0;overflow-wrap:anywhere}
+.hsw-finops-seat-role{font-weight:600;color:var(--ui-text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
 `
 
 const STYLE_ID = 'hermes-swarm-surface'

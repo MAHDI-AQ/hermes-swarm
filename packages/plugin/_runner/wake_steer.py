@@ -1027,6 +1027,21 @@ def wake_teammate(
         target_state="active",
         min_cooldown_s=use_cooldown,
     )
+    if claimed is not None:
+        # Wave 29.0: attribute the dead time between the last seat finish and this wake.
+        try:
+            _rec_gap = getattr(_bus, "finops_record_wake_idle_gap", None)
+            if callable(_rec_gap):
+                _rec_gap(
+                    c,
+                    m_scope_id,
+                    canon_sid,
+                    role=role_name,
+                    role_profile=str(claimed.get("role_profile") or ""),
+                    now=time.time(),
+                )
+        except Exception as exc:
+            logger.debug("finops resumption idle gap skipped (%s / %s): %s", m_scope_id, canon_sid, exc)
     if claimed is None:
         refreshed = _bus.member_row(c, m_scope_id, canon_sid)
         if refreshed and str(refreshed.get("state") or "") in ("waiting", "standby", "idle", "sleeping", "dormant", "error") and use_cooldown > 0:
@@ -1875,6 +1890,22 @@ def notify_owner_or_wake(
         with contextlib.suppress(Exception):
             res_inj = ctx.inject_message(notice_body, session_key=dest)
             injected = True if res_inj is None else bool(res_inj)
+    if injected and dest:
+        # Wave 29.0: owner/coordinator wake resumption idle gap (only when wake_teammate did not).
+        try:
+            _rec_gap = getattr(_bus, "finops_record_wake_idle_gap", None)
+            if callable(_rec_gap):
+                _aud = str(audience or "").strip().lower()
+                _rec_gap(
+                    conn,
+                    scope_id,
+                    dest,
+                    role=("coordinator" if _aud in ("coordinator", "primary", "") else _aud),
+                    role_profile=("coordinator" if _aud in ("coordinator", "primary", "") else ""),
+                    now=time.time(),
+                )
+        except Exception as exc:
+            logger.debug("finops owner idle gap skipped (%s): %s", scope_id, exc)
     signal_board_event()
     inj_res = {"ok": True, "woke": injected, "mode": "inject_message", "target": dest, "board_seq": bseq}
     _note_owner_notice(dedup_key, inj_res)

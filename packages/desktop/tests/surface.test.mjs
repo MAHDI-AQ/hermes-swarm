@@ -680,7 +680,28 @@ const telemetryFixture = {
     'local-abc': { pure: 1000, cached: 1500, out: 500, proc: 3000, calls: 8, cost: 1.25, cacheHitRate: 0.6 },
     'scope-auth': { pure: 400, cached: 600, out: 200, proc: 1200, calls: 3, cost: 0.45, cacheHitRate: 0.6 }
   },
-  members: []
+  members: [],
+  forensics: {
+    ok: true,
+    found: true,
+    totals: {
+      total_tokens: 5880,
+      domain_tool_calls: 3,
+      protocol_tool_calls: 5,
+      protocol_rejections_count: 1,
+      wall_active_s: 7.5,
+      resumption_idle_gap_s: 7.5,
+      orchestration_overhead_ratio: 0.326531,
+      orchestrator_seat_tokens: 1800,
+      protocol_turn_tokens: 120,
+      reported_cost_usd: 0.12,
+      estimated_api_equiv_usd: 0.51
+    },
+    seats: [
+      { session_id: 's1', role: 'coordinator', role_profile: 'coordinator', is_orchestrator: true, total_tokens: 1800, domain_tool_calls: 0, protocol_tool_calls: 2, resumption_idle_gap_s: 1.5 },
+      { session_id: 's2', role: 'coder-1', role_profile: 'coder', is_orchestrator: false, total_tokens: 3720, domain_tool_calls: 2, protocol_tool_calls: 2, resumption_idle_gap_s: 7.5 }
+    ]
+  }
 }
 
 let stateOpts = {}
@@ -719,6 +740,14 @@ globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: {
 const expandedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check('auto-selects scope_id=all when no single scope chosen', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=all')), recordedRestCalls.join(', '))
 check('expanded draws the panel', expandedOverview.includes('hsw-panel'))
+check(
+  'v29.0 Seat & Protocol-Overhead HUD renders per-seat forensics, overhead ratio & split USD',
+  expandedOverview.includes('data-finops-hud="1"') &&
+    expandedOverview.includes('32.7% overhead') &&
+    expandedOverview.includes('reported 0.1200 USD') &&
+    expandedOverview.includes('api-equiv est 0.5100 USD') &&
+    expandedOverview.includes('@coder-1')
+)
 check('panel has ALL 6 cockpit tabs (5 Antigravity views + Past)', ['Overview', 'Board', 'Members', 'Files', 'Graph', 'Past'].every(x => expandedOverview.includes(x)))
 const capField = field => {
   const m = expandedOverview.match(
