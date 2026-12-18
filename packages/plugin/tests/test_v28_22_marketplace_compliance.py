@@ -234,7 +234,7 @@ PRIVATE_BASELINE = sorted(
         "_host/delegation_compat.py:369 hermes_cli.profiles",
         "_policies/capability.py:363 agent.subagents.toolsets._expand_parent_toolsets",
         "_runner/hermes_bridge.py:85 agent.daemon_pool.DaemonThreadPoolExecutor",
-        "_runner/spawn.py:702 agent.subagents.sessions.stored_child_session",
+        "_runner/spawn.py:724 agent.subagents.sessions.stored_child_session",
         "_runner/stream_callbacks.py:79 agent.display.get_tool_emoji",
     ]
 )
