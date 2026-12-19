@@ -11,6 +11,13 @@
 > [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md)). The release
 > ships with that disclosed gap and makes **no benchmark-result claim**. The previous release
 > is `v0.28.0` (R1 `405e468`, GitHub Release published).
+>
+> **Post-release benchmark update (2026-12-19):** the repaired v1.1 harness produced **two
+> valid paired runs** (`FUZZYAPP` and held-out `SPECPIPE-HO`); the remaining instruments were
+> time-stopped after two pairs. Wave 29.6 therefore remains **INCOMPLETE / NOT PASSED (not
+> waived)**. Details: [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md)
+> and [`docs/consultation/11-v29-benchmark-execution.md`](../consultation/11-v29-benchmark-execution.md).
+> The `v0.29.0` release itself is unchanged; no new tag or release was created.
 
 **Source plan:** [`V29-PROPORTIONAL-EXCELLENCE-PLAN.md`](V29-PROPORTIONAL-EXCELLENCE-PLAN.md) —
 Primary-led proportional orchestration, zero-ceremony execution, obligation-falsifying
