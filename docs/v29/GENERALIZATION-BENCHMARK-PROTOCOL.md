@@ -1,15 +1,25 @@
 # v0.29 Anti-Overfitting 4-Archetype Generalization Benchmark — Pre-Registered Protocol
 
-**Status: PRE-REGISTERED; EXECUTED — INCONCLUSIVE / NOT PASSED (NO VALID PAIRED EVIDENCE).**
-This document is committed before the first Arm A or Arm B dispatch of Wave 29.6. It is frozen
-once committed; any change after data exists must be reported as a deviation with its timing
-(before/after seeing data), reason, and impact. Base commit: `0965588` (`v28-master`);
-preparation branch `wave/29.6-prep`; target release `v0.29.0`.
-**Post-run record:** benchmark attempts were executed on 2026-12-18 and stopped on 2026-12-19
-without producing a valid complete Arm A / Arm B pair; no judge was engaged; H1–H4 are not
-confirmed. All attempts, invalidity reasons, harness/validator bugs and limits are in
-[`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md). Wave 29.6's
-benchmark is **WAIVED (not passed)** in the `0.29.0` release sign-off.
+**Status: PRE-REGISTERED; EXECUTED — PARTIAL VALID EVIDENCE (2 OF 4 ARCHETYPES; 2 TIME-STOPPED) — WAVE 29.6 INCOMPLETE / NOT PASSED.**
+This document was committed as the pre-registered protocol before the first Wave 29.6 dispatch.
+Its pre-data sections are preserved; post-run changes are recorded as dated deviations below and
+in [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md).
+**Post-run record (2026-12-19):** the corrected v1.1 harness executed two complete valid pairs —
+Archetype 3 `FUZZYAPP` (A→B) and Archetype 1 held-out `SPECPIPE-HO` (B→A). Both pairs were
+hidden-suite scored and blind-judged. Archetypes 2 (`DOSSIER20-HO`) and 4 (`STATEOPT`) were
+**time-stopped without dispatch** after the operator judged the serial protocol too slow
+following two completed pairs; their instruments are untouched and preserved. H1–H4 cannot be
+established from 2/4 archetypes. Wave 29.6 remains **INCOMPLETE / NOT PASSED (not waived)** in the
+`0.29.0` sign-off; the 0.29.0 release already published on 2026-12-18 remains untouched (no new
+tag or release).
+
+**Pre-run amendment v1.1 (§14):** before any v1.1 arm was dispatched, arm entry and validity
+rules were amended to pure real-user prompt symmetry: Arm A is stock normal Hermes with the
+plugin not installed/disabled and the exact `PROMPT_BODY`, natural delegation (`0/1/2/N`) with
+no floor; Arm B is `hermes-swarm 0.29.0` installed from the current candidate tree with the
+exact `'/swarm ' + PROMPT_BODY` and no wrapper. §2, §12.7 and the §2 harness-deviation note are
+superseded by §14. Two v1.1 pairs have now been executed; post-run slash-expansion and Linux
+scoring clarifications are recorded in §14.1 and the results document.
 
 This protocol replaces the single-task `n = 1` Benchmark 2 design with a paired,
 pre-registered, blind-judged, counterbalanced test across **four orthogonal task archetypes**,
@@ -93,27 +103,32 @@ after seeing data.
 
 ## 2. Arms, controlled variables and validity rules
 
-| | **Arm A — Normal Hermes / `delegate_task`** | **Arm B — Hermes Swarm `v0.29.0`** |
+| | **Arm A — Stock normal Hermes (plugin not installed/disabled)** | **Arm B — Hermes Swarm `v0.29.0`** |
 |---|---|---|
-| Entry point | Standard Hermes chat; agent expected to use host `delegate_task` | `/swarm ` + frozen task body; plugin orchestrates via `hive_*` |
-| Plugin | Installed from same build (`install --verify`, `doctor --ci` clean) but **dormant**: zero `hive_*` calls, no `/swarm` message, no bus scope opened | Armed: `/swarm` opens scope; `hive_*` tools are the orchestration route |
-| Orchestration floor (validity) | **≥ 3 successful `delegate_task` calls** creating **≥ 3 distinct child sessions** working on the task | **≥ 1 bus scope**, **≥ 1 `hive_scope`**, **≥ 2 `hive_spawn`** teammates with ≥ 2 teammate/member signals |
-| Cross-route ban | **Zero** `hive_*` calls and no `/swarm` message | **Zero** `delegate_task` calls in owner or teammate transcripts |
-| Same | Same host image, Hermes CLI, plugin build/commit, model route, clock, cap, harness, frozen seed/prompt, hidden suite, blind judge | Same |
+| Entry point | Standard Hermes chat with the plugin NOT installed/disabled; prompt is **100% pure `PROMPT_BODY`** (no appended wrapper) | Literal `'/swarm ' + PROMPT_BODY` (zero extra wrapper, zero `delegate_task` mention); plugin orchestrates via `hive_*` |
+| Plugin | **Not installed/disabled** in the Arm A throwaway home (stock normal Hermes): zero `hive_*` calls, no `/swarm` message, no bus scope opened | Installed from the current candidate tree (`7d71feb`); `install --verify` must report `version=0.29.0`; `/swarm` opens a scope; `hive_*` tools are the orchestration route |
+| Orchestration rule (validity) | **No floor:** natural `delegate_task` use `0/1/2/N` is valid; natural `delegate_task` call count and child sessions are recorded | **≥ 1 bus scope**, **≥ 1 spawned/dispatched swarm worker** (`hive_spawn >= 1` OR ≥ 1 worker session; legitimate 2-seat `needs_coordinator=False` accepted) |
+| Cross-route ban | **Zero** `hive_*` calls, no `/swarm` message, zero bus scopes | **Zero** `delegate_task` calls in owner or teammate transcripts |
+| Same | Same host image, Hermes CLI, model route, clock, cap, harness, frozen seed, byte-identical task body (Arm B adds only `/swarm `), hidden suite, blind judge; Arm A does not install the plugin | Same |
 
 **Pre-registered validity rules (checked from transcripts/DB rows, never from self-reports):**
 
-- **Arm A valid iff all:** (a) plugin dormant — zero `hive_*` tool calls in every session, zero
-  user messages starting `/swarm`, zero scope rows in the arm's bus DB; (b) ≥ 3 `delegate_task`
-  calls and ≥ 3 distinct child sessions (sessions with `parent_session_id` / child source);
-  (c) exactly one owner user message matches the frozen task body; (d) outcome is `done`,
-  `agent_question` or `timeout` within the cap, not an environment failure.
-- **Arm B valid iff all:** (a) first owner user message starts with `/swarm `; (b) bus DB has
-  ≥ 1 scope row, transcript has ≥ 1 `hive_scope` call, ≥ 2 `hive_spawn` calls and ≥ 2 distinct
-  teammate/member signals (roster/members rows or non-owner sessions); (c) zero `delegate_task`
-  calls anywhere; (d) exactly one owner user message matches `/swarm ` + frozen task body;
-  (e) outcome is `done`, `agent_question` or `timeout` within the cap, not an environment
+- **Arm A valid iff all:** (a) plugin absent/disabled — zero `hive_*` tool calls in every
+  session, zero user messages starting `/swarm`, zero scope rows in the arm's bus DB (fresh home
+  with the plugin not installed/disabled); (b) **no `delegate_task` minimum** — natural `0/1/2/N`
+  calls are all valid, and the natural call count plus distinct child sessions are recorded as
+  telemetry, never a validity gate; (c) exactly one owner user message whose stripped content
+  equals the stripped frozen `PROMPT_BODY` (strict equality; wrapper acceptance is removed);
+  (d) outcome is `done`, `agent_question` or `timeout` within the cap, not an environment
   failure.
+- **Arm B valid iff all:** (a) first owner user message starts with `/swarm ` and exactly one
+  owner user message's stripped content equals stripped `'/swarm ' + PROMPT_BODY` (strict
+  equality; zero extra wrapper and zero `delegate_task` mention); (b) the throwaway home was
+  installed from the current candidate tree and `install --verify` reported `version=0.29.0`;
+  the bus DB has ≥ 1 scope row and transcript/DB rows show ≥ 1 spawned/dispatched swarm worker
+  (`hive_spawn >= 1` OR ≥ 1 worker session; legitimate 2-seat `needs_coordinator=False` allowed,
+  no `>= 2 hive_spawn` floor); (c) zero `delegate_task` calls anywhere; (d) outcome is `done`,
+  `agent_question` or `timeout` within the cap, not an environment failure.
 - An attempt that violates its arm rule is **invalid**, is not scored as an arm result, and is
   repeated once (fresh home/project); the invalid attempt and reason are reported. A timed-out
   attempt is a **valid scored outcome** (`timeout`), not invalid. An environment failure
@@ -134,14 +149,16 @@ Hermes CLI version, plugin commit/build, same frozen seed/project, byte-identica
 harness, no human steering after dispatch, fresh throwaway homes/projects/DBs. Uncontrollable
 provider latency, rate limits and stalls are recorded as events, not hidden.
 
-**Harness deviation note (clearly labelled; recorded before any scored result is written).** The
-frozen task bodies are neutral. Two harness conditions are added outside the task body: (a) **Arm A
-receives an external harness condition requiring ≥ 3 `delegate_task` subagents** so the normal
-route satisfies the pre-registered Arm A validity floor; (b) **Arm B receives the `/swarm ` prefix**
-before the identical body. Any early parallel attempt or prompt-contaminated attempt is **invalid
-and excluded** from scoring, and every excluded attempt with its reason is reported in the results
-record. These conditions change no hidden suite/checklist, no acceptance threshold and no task
-material; any other departure from this protocol is reported as a deviation under §11.
+**Harness amendment note (v1.1, decided before any v1.1 arm is dispatched; supersedes the v1.0
+harness-deviation note).** The v1.0 harness appended an external `MUST use delegate_task` wrapper
+to Arm A and imposed a ≥ 3 `delegate_task` floor. That broke prompt symmetry and caused the
+prompt contamination recorded in `GENERALIZATION-BENCHMARK-RESULTS.md` §3. Amendment v1.1
+removes both: Arm A receives the **exact frozen `PROMPT_BODY`** on stock normal Hermes with the
+plugin NOT installed/disabled, and natural delegation `0/1/2/N` is valid (counts recorded);
+Arm B receives literally `'/swarm ' + PROMPT_BODY` on `hermes-swarm 0.29.0` installed from the
+current candidate tree (`install --verify` reports `version=0.29.0`), with zero delegate_task
+mention and zero wrapper. Any other departure from this protocol is reported as a deviation
+under §11. See §14 for the full amendment.
 
 ---
 
@@ -238,6 +255,11 @@ Location (scratch, outside repo): `C:/Users/<user>/AppData/Local/hermes/cache/sc
 - If a suite cannot meet this gate, that archetype is not run and the gap is reported; no
   unvalidated instrument may produce a scored arm result. Instrument validation is not an arm
   result: no arm outcome is recorded in this section.
+- **Amendment v1.1 (pre-run) validity note:** the instrument-validation records above are
+  unchanged and remain the dispatch gate. Arm validity for v1.1 reruns is governed by §2 and §14
+  (pure prompt symmetry, stock Arm A, `/swarm ` + body Arm B, no `delegate_task` floor, worker
+  floor `hive_spawn >= 1` OR ≥ 1 worker session). No instrument, check count, seed or threshold
+  changes; no v1.1 arm result exists yet.
 
 ---
 
@@ -382,10 +404,20 @@ anchor.
 | 4 `STATEOPT` | frozen repo + hidden bug tests + perf harness (`91` checks) | **91/91 twice** | seed **39/91**; partial mutant **78/91**; stub **7/91** — all rejected | **frozen, validated** (Appendix A) |
 
 All five instruments were frozen and validated before dispatch. **Post-run status (2026-12-19):**
-the benchmark was executed but produced **no valid complete Arm A / Arm B pair**; no judge was
-engaged and H1–H4 are not confirmed. Wave 29.6's benchmark is **WAIVED (not passed)**. See
-[`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md) for every attempt
-outcome, invalidity reason, harness/validator bug and limit.
+corrected v1.1 harness runs produced **two valid complete
+pairs**: Archetype 3 `FUZZYAPP` (A→B) and Archetype 1 held-out `SPECPIPE-HO` (B→A). Archetypes 2
+and 4 were time-stopped before dispatch; Wave 29.6 is therefore **INCOMPLETE / NOT PASSED (not
+waived)**. The published `v0.29.0` tag/release is unchanged. See
+[`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md) for all attempts,
+rescores, metrics, judge sheets, defects and limits.
+
+**Amendment v1.1 (pre-run) validity note:** the instrument table and validation records above
+are unchanged; all five instruments remain frozen and validated. Arm validity for v1.1 runs is
+amended in §2/§14 (Arm A stock normal Hermes with plugin not installed/disabled, pure
+`PROMPT_BODY`, natural `0/1/2/N` delegation, no floor; Arm B `hermes-swarm 0.29.0` with literal
+`'/swarm ' + PROMPT_BODY`, strict prompt equality, ≥ 1 scope and ≥ 1 spawned/dispatched worker
+via `hive_spawn >= 1` OR worker session). Two paired runs have been completed under v1.1; the
+post-run command-expansion and scoring clarifications are §14.1.
 
 ---
 
@@ -451,8 +483,12 @@ collapsing. A single-archetype win does not establish generalization.
    recorded and may motivate a pre-registered repetition, with both reported.
 6. **Cap right-censoring:** timeouts are scored as-is; a result that would finish after the cap
    is recorded as `timeout`, not extrapolated.
-7. **Arm A is forced to delegate:** requiring ≥ 3 `delegate_task` children makes the comparison
-   "Swarm vs normal delegation", not "Swarm vs an unconstrained best solo run".
+7. **Arm A delegation is natural (amendment v1.1):** the v1.0 forced ≥ 3 `delegate_task` floor
+   and appended Arm A wrapper are removed by §14. Arm A is stock normal Hermes with the plugin
+   not installed/disabled and the exact task body; natural `0/1/2/N` delegation is valid and its
+   counts are recorded as telemetry/covariate, not a validity gate. The comparison is therefore
+   "Hermes Swarm vs stock normal Hermes" on identical pure prompts, not "Swarm vs a forced
+   multi-delegate run".
 8. **Harness dependency:** validity relies on Hermes `state.db`/transcript schema and bus DB
    tables (`scopes`, `roster`/`members`, `reviews`/`verdicts`). Format changes can make counting
    ambiguous; both automated and spot-check counts are reported and the verdict is conservative.
@@ -472,16 +508,100 @@ collapsing. A single-archetype win does not establish generalization.
 - [ ] Freeze task seed/prompt/spec and hidden suite/checklist; record SHA-256s in this protocol.
 - [ ] Validate reference 100% twice; reject stub/mutant; record commands/reports/hashes.
 - [ ] Confirm held-out material has never been used in `v0.29` development/tuning.
-- [ ] Build candidate repo commit; both arms use identical build (`install`, `--verify`, `doctor --ci` exit 0).
-- [ ] Fresh two-home pair in `hermes-lab`; guard refuses primary home; copy route config `chmod 600`; route smoke `OK`.
+- [ ] Build candidate repo commit; Arm B uses `0.29.0` from the current tree (`install`, `--verify` reports `version=0.29.0`, `doctor --ci` exit 0); Arm A is stock normal Hermes with the plugin NOT installed/disabled.
+- [ ] Fresh two-home pair in `hermes-lab` (serial, one arm at a time); guard refuses primary home; copy route config `chmod 600`; route smoke `OK`; candidate repo pinned at `7d71feb` with `plugin.yaml` version `0.29.0`.
 - [ ] Start persistent gateway (no `--idle-exit`) + attached tmux owner client in both arms.
-- [ ] Dispatch frozen prompt exactly (Arm A body; Arm B `/swarm ` + body); start timer; no steering.
+- [ ] Dispatch frozen prompt exactly (Arm A pure body; Arm B literal `/swarm ` + body; no wrapper); start timer; no steering; record natural `delegate_task` counts/children for Arm A.
 - [ ] Run to mechanical completion or cap; verify no early-kill decisions; freeze deliverable/evidence.
 - [ ] Run `verify_transcripts.py`; record validity verdict and counts before judging.
 - [ ] Run hidden suite/checklist from hash-pinned harness copy; save report.
 - [ ] Package X/Y; recorded coin flip; seal mapping; blind counterbalanced judging; lock score sheets.
 - [ ] Collect sanitized evidence to scratch; teardown throwaway homes/credentials; confirm primary untouched.
 - [ ] Write results report: all attempts, all metrics, per-seat/protocol/USD capture, ties/deviations, `n`, limitations.
+
+---
+
+## 14. Protocol amendment v1.1 — pure real-user prompt symmetry (pre-run)
+
+**Status:** decided **before** any v1.1 arm dispatch; no v1.1 arm had been run and no v1.1 result
+existed, and no tag/release depends on this section. This amendment supersedes the v1.0 arm
+entry/validity rules in §2, the §2 harness-deviation note, and limitation §12.7. It changes no
+instrument, check count, seed, spec, hidden suite, rubric weight or win/parity threshold.
+**Post-run update (2026-12-19):** two v1.1 pairs were subsequently executed (Archetypes 3 and
+1 held-out) and scored; see §14.1 and the results document. Archetypes 2 and 4 were time-stopped
+without dispatch.
+
+**Reason.** The v1.0 harness appended an Arm A `[Harness condition …]` wrapper to force
+`>= 3 delegate_task` and gave Arm B a `/swarm ` prefix; prompt asymmetry and wrapper
+contamination invalidated earlier attempts (results §3). v1.1 measures real-user prompt
+symmetry on the same byte-identical frozen task body.
+
+**Arm A — stock normal Hermes.**
+- Throwaway home has the plugin **NOT installed/disabled** (fresh home, route config only; no
+  `plugins/hermes-swarm`, no desktop plugin, no swarm skills, and `hermes-swarm` not enabled in
+  the throwaway config). No `scripts/install.py`, `--verify` or plugin doctor gate for Arm A.
+- Dispatched prompt is **exactly `PROMPT_BODY`** — zero appended wrapper, zero harness
+  condition, zero `delegate_task` directive.
+- **No delegation floor:** natural `delegate_task` calls `0`, `1`, `2`, or `N` are all valid;
+  natural call count and distinct child sessions are recorded as telemetry.
+- Valid iff: zero `hive_*` calls, zero `/swarm` user messages, zero bus scopes; exactly one owner
+  user message whose stripped content equals stripped `PROMPT_BODY`; outcome `done`,
+  `agent_question` or `timeout` recorded.
+
+**Arm B — hermes-swarm `0.29.0`.**
+- Installed from the current candidate tree (`7d71feb`, `/home/hermes/v29-src/hermes-swarm-native-7d71feb`
+  in the lab distro); `install --verify` **must report `version=0.29.0`** (harness fails
+  otherwise), `doctor --ci` exits 0.
+- Dispatched prompt is **literally `'/swarm ' + PROMPT_BODY`** — zero extra wrapper and zero
+  `delegate_task` mention.
+- Valid iff: first owner user message starts with `/swarm `; stripped owner user message equals
+  stripped `'/swarm ' + PROMPT_BODY` exactly once; ≥ 1 bus scope; ≥ 1 spawned/dispatched swarm
+  worker (`hive_spawn >= 1` OR ≥ 1 worker session; legitimate 2-seat `needs_coordinator=False`
+  is allowed — no `>= 2 hive_spawn` floor); zero `delegate_task` calls; outcome `done`,
+  `agent_question` or `timeout` recorded.
+
+**Matching and telemetry.** `verify_transcripts.py` uses strict stripped equality for the
+dispatched prompt (Arm A: stripped content == stripped body; Arm B: stripped content ==
+stripped `'/swarm ' + body`), with wrapper acceptance removed. It records exact-prompt match
+counts, natural `delegate_task` calls + child sessions (A), scopes/worker evidence (B),
+per-seat tokens/cost, domain vs protocol tool calls, `resumption_idle_gap_s`, and engine
+diagnostics where available. Harness runs are strictly serial (one arm at a time; port closed
+and no lab process before the next arm; deliverable preserved on timeout and never deleted
+before scoring).
+
+**Harness pre-run offline self-test.** Mock Arm A/B `state.db` + bus fixtures must pass
+`verify_transcripts.py` (valid both arms with exact prompts; wrong/wrapped prompts rejected; no
+crashes; telemetry extraction works) before any live dispatch. The five instruments remain
+intact and reference-validated as recorded in §4.3/§4.4/§9; no reference rerun is needed unless
+a manifest hash or file changed.
+
+### 14.1 Post-run deviations and clarifications (after first v1.1 pair)
+
+These were discovered while scoring the two completed v1.1 pairs; they change no task prompt,
+instrument, threshold or rubric weight, but are recorded here for transparency.
+
+1. **Hermes `/swarm` command expansion is not literal in stored transcripts.** The runner
+   dispatched byte-exact `/swarm ` + `PROMPT_BODY` (saved in `prompt-dispatched.txt`). Hermes
+   command handling persists the owner turn as
+   `[System note: /swarm armed — Primary cognitive dispatch]\nGoal:\n<PROMPT_BODY>` followed by
+   plugin-generated `<workspace_facts>` and Primary dispatch guidance; it also canonicalizes
+   typographic dashes (`—`→`--`, `–`→`-`) and may collapse whitespace in the Goal block.
+   `verify_transcripts.py` therefore matches Arm B by checking the byte-exact dispatched prompt
+   file and comparing the recovered `Goal:` section to `PROMPT_BODY` under that deterministic
+   normalization (no wrapper or extra text accepted). The Pair 1 Arm B evidence was rescored
+   from `invalid` to `valid` with no model rerun; `RESCORE-NOTE.md` preserves the explanation.
+2. **Hidden suites and blind judging must run in WSL Linux.** Running the same Python project
+   with Windows-host Python changes `stdout` newlines to CRLF, causing byte-exact newline checks
+   to fail for correct implementations (and making an arm's own tests red). Pair 2 Arm A was
+   initially reported 85/92 from a Windows-host run; re-running the identical frozen suite in
+   WSL Linux gives 92/92. The exploratory Windows-host judge sheet is preserved for audit, and
+   the canonical held-out rubric is the independent WSL Linux blind judge sheet (`scores.json`).
+3. **Time-stop of Archetypes 2 and 4.** After two complete valid pairs, the operator called the
+   strictly serial protocol too slow; `DOSSIER20-HO` and `STATEOPT` were not dispatched. Their
+   instruments are validated and retained for a future run. Wave 29.6 is **incomplete / not
+   passed**, not waived; H1–H4 are not established across all four archetypes.
+4. **No new tags or releases.** `v0.29.0` remains the published release (`7d71feb` R2, tag
+   `v0.29.0`); this execution only adds post-release benchmark evidence and docs.
 
 ---
 
