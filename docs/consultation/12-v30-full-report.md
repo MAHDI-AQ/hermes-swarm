@@ -129,5 +129,6 @@ therefore a best-case point, not a median. Next architectural work (not prompt t
   before the tag was cut.
 - GitHub Release: <https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0> (published,
   non-draft).
-- R2: pins `docs/v30/plugin-catalog-entry.yaml` to R1 and records the receipt; CI run id for R2
-  is recorded in the implementation log/status.
+- R2: pins `docs/v30/plugin-catalog-entry.yaml` to R1 (`fe4d297208b08ffed982555bac6a54f8172870f2`);
+  R2 push CI run `50496010000` is 8/8 green after one failed desktop-browser first attempt
+  (`.hsw-files` visibility timeout; rerun green).
