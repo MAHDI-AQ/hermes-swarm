@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "v*-master", "v25-production-readiness"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
