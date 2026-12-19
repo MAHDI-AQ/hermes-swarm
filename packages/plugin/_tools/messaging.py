@@ -1,7 +1,7 @@
 """Swarm tools submodule: messaging."""
 from __future__ import annotations
 
-import contextlib, json, os, re, time
+import contextlib, importlib, json, os, re, sys, time
 from typing import Any
 
 from ._ref import tools_ref as _t
@@ -1502,6 +1502,30 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             return _t._fail(f"internal error: {exc}")
 
 
+def _notify_sync_wrap(scope_id: str) -> None:
+    """Wake an in-flight ``hive_scope(wait=True)`` waiter so ``/swarm wrap`` parks it (<2s)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    mod = None
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._runner.sync_baton"] if root else []) + ["_runner.sync_baton"]:
+        try:
+            mod = importlib.import_module(dotted)
+            break
+        except Exception:
+            mod = None
+    if mod is None:
+        for name, loaded in list(sys.modules.items()):
+            if name.endswith("._runner.sync_baton") and loaded is not None:
+                mod = loaded
+                break
+    fn = getattr(mod, "notify_scope_park", None) if mod is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(sid, "wrap")
+
+
 def swarm_wrap_helper(
     conn: Any,
     scope_id: str,
@@ -1523,6 +1547,7 @@ def swarm_wrap_helper(
             res = fn(conn, scope_id, session_id, pin=True)
         else:
             res = fn(conn, scope_id, limit=limit)
+        _notify_sync_wrap(scope_id)
         return json.dumps(res) if isinstance(res, dict) else str(res)
     except Exception as exc:
         _t.logger.warning("swarm_wrap_helper failed: %s", exc)

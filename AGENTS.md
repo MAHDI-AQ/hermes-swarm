@@ -17,6 +17,16 @@ python scripts/install.py [--dry-run] [--verify]           # Install into $HERME
 python scripts/uninstall.py [--dry-run]                    # Remove installed halves and disable
 ```
 
+## Worktrees & cleanup (standing rule)
+
+- **Never create worktrees beside the repo** (no siblings in `C:/Users/<user>/Projects/**`). Put every
+  parallel worktree under `C:/Users/<user>/AppData/Local/hermes/worktrees/<repo>/<wave>` — outside the
+  user's Projects tree, which must stay free of sprint leftovers.
+- **Remove worktrees as part of landing, not later.** For each wave, immediately after its branch is
+  merged and its tests/CI evidence is captured: `git worktree remove --force <path>`,
+  `git branch -d wave/<id>`, then confirm `git worktree list` shows only the primary checkout and
+  `git branch` shows no leftover wave branches. Never report a wave done with worktrees still on disk.
+
 ## Layout
 
 | path | what |

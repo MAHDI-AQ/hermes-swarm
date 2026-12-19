@@ -194,19 +194,19 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     target_part = f", target='@{target_hint}'" if target_hint else ""
     scratch_dir = _s(c.get("scratch_dir"))
     ro_shell_line = (
-        "- Read-only assignment: do NOT write or modify files, redirect shell output, or launch background '&' commands.\n"
+        "- Read-only: do not modify files or redirect/background shell output.\n"
         if not can_write
         else ""
     )
     blind_note = (
-        "- Blinded review: rely strictly on the specification, deliverables/diff, and live checks (run adversarial edge cases yourself without trusting peer summaries).\n"
+        "- Blinded review: rely strictly on the specification, diff and live checks only; probe adversarial edges yourself.\n"
         if is_blinded
-        else "- Inspect the deliverables independently without editing owned work files and run relevant verification checks.\n"
+        else "- Independently inspect deliverables (read-only) and run verification checks.\n"
     )
     scratch_line = (
         ro_shell_line
         if not can_write
-        else f"- Use {scratch_dir} for any temporary scripts or screenshots, "
+        else f"- Use {scratch_dir} for temporary scripts or screenshots, "
     )
     return (
         "How to finish:\n"
@@ -214,8 +214,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         + scratch_line
         + ("submit your findings via " if not can_write else "and submit your findings via ")
         + f"hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...], attachments=[...]).\n"
-        "- If you hit a blocker or need missing context, ask via hive_post(to='coordinator', decision=True, message=...).\n"
-        "- Ending your turn waits for updates until someone addresses you."
+        "- Blocked? hive_post(to='coordinator', decision=True, message=...).\n"
+        "- Ending your turn waits."
     )
 
 
@@ -259,7 +259,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     obligation_lines: list[str] = [
         "Obligation Falsification Matrix — falsify pinned clauses, not just happy paths:",
         "Classes: " + "; ".join(OBLIGATION_FALSIFICATION_CLASSES) + ".",
-        "- Map every high-risk clause of the pinned verbatim source spec to a concrete adversarial probe; for shared state/DB/files include a real concurrent contention probe (parallel writers, duplicate keys, idempotency).",
+        "- Map every high-risk pinned clause to a concrete adversarial probe; for shared state/DB/files include a real concurrent contention probe (parallel writers, dup keys, idempotency).",
         "- On any violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}; never PASS without a direct falsifying check.",
     ]
     if isinstance(obligations, (list, tuple)) and obligations:

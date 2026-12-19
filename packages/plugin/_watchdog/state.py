@@ -596,3 +596,24 @@ def _budget_save(conn: sqlite3.Connection, scope_id: str, epoch: Any, target: st
         wd_set(conn, scope_id, st)
     except Exception as exc:
         _log.debug("watchdog state persist skipped (%s): %s", scope_id, exc)
+
+
+def merge_sync_wait_lease(scopes: list[dict[str, Any]], active: bool, reason: str) -> tuple[bool, list[str], str]:
+    """Wave 30.1A: a synchronous ``hive_scope(wait=True)`` launch also holds the advisory lease active."""
+    mod = next(
+        (
+            m
+            for m in list(sys.modules.values())
+            if str(getattr(m, "__name__", "")).endswith("_runner.sync_baton")
+        ),
+        None,
+    )
+    fn = getattr(mod, "active_sync_waits", None) if mod is not None else None
+    waits: list[str] = []
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            waits = [str(x) for x in (fn() or [])]
+    if waits:
+        active = True
+        reason = (reason + "; " if reason else "") + f"sync wait=True in flight ({len(waits)})"
+    return active, waits, reason

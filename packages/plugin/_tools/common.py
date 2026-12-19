@@ -1005,9 +1005,10 @@ def _str_list(value: Any, *, field: str = "paths") -> list[str]:
                     "",
                 )
                 if not picked:
-                    # Wave 30.1C: never bounce a whole lease/claim list because one entry is an
-                    # unrelated object; skip it instead of accepting junk as a path.
-                    continue
+                    raise ValueError(
+                        f"{field} entries must be strings or objects with a 'path' key "
+                        f"(got keys {sorted(item)[:6]}); pass {field}=['src/a.py']"
+                    )
                 text = picked
             else:
                 raise ValueError(

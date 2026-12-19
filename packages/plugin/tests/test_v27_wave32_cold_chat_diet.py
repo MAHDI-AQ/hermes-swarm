@@ -39,7 +39,7 @@ EXPECTED_PROP_COUNTS = {
     "hive_artifact": 18,
     "hive_task": 23,
     "hive_review": 20,
-    "hive_scope": 50,
+    "hive_scope": 53,  # Wave 30.1: + wait, detach, timeout_s (synchronous launch contract; 0 = unlimited)
     "hive_spawn": 19,
 }
 
@@ -126,7 +126,9 @@ def test_cold_chat_schema_budget_preserves_every_action_and_property():
     # hive_scope (needs_coordinator, topology, orchestration_mode, pin_sources,
     # pin_budget_chars, steps) plus the step-level persona/spec_sections/depends_on_indices/
     # evidence_cmd fields; token ceilings remain unchanged.
-    assert all_chars <= 13_600, f"ALL_SCHEMAS diet regressed: {all_chars} chars"
+    # Ceiling raised by 400 chars in Wave 30.1 for the synchronous launch contract on hive_scope
+    # (wait, detach, timeout_s — 0 = unlimited); token ceilings remain unchanged.
+    assert all_chars <= 14_000, f"ALL_SCHEMAS diet regressed: {all_chars} chars"
     assert all_chars / 4.0 <= 4600, f"ALL_SCHEMAS exceeds 4,600 tok: {all_chars / 4.0:.1f}"
     assert leaf_chars / 4.0 <= 500, f"swarm-leaf exceeds 500 tok: {leaf_chars / 4.0:.1f}"
 
