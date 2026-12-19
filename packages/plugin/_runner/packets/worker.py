@@ -89,6 +89,12 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "hive_submit(outcome='done'|'fail'|'blocked', summary=..., artifacts=[...], facts=[...], "
         "checklist_completed=[...], handoff={'to': '@coordinator', 'summary': ...})"
     )
+    craft_line = (
+        "- Proportional craft: batch coherent edits cleanly (create a complete module in 1 write rather than "
+        "10 micro-patches). Write a focused, high-signal test suite covering every spec requirement, error code "
+        "and boundary edge case (25-45 tests for small CLIs — not 100+ redundant micro-tests), and run pytest in "
+        "consolidated passes rather than after every trivial edit."
+    )
     if non_code_scope:
         lines = ["How to finish:"]
         if can_write:
@@ -98,15 +104,19 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             lines.append(ro_shell_line.rstrip("\n"))
         if push_only:
             lines.append(
-                "- Push-only lane: steers, contract, upstream results and checks are already here; "
-                "do not poll the board or manage tasks — use hive_post only for a blocker/urgent ping."
+                "- Push-only lane: steers, contract, upstream results and checks are already here. "
+                "Among hive_* tools you only need hive_submit; do NOT poll the board or manage tasks. "
+                "hive_post is strictly for a real blocker when stuck — never routine hive_post(kind='info') progress narration."
             )
-        lines.append(
-            "- Record verified findings with hive_memory(action='put', key=..., value=...), "
-            "answer or ask questions with hive_post(to='@name', message=...), and finish in one call: "
-            f"{one_call}."
-        )
-        lines.append("- One-call finish: attach artifacts, record facts, tick checklist items and hand off in that same call.")
+            lines.append(f"- One-call finish: {one_call}.")
+        else:
+            lines.append(
+                "- Record verified findings with hive_memory(action='put', key=..., value=...), "
+                "answer or ask questions with hive_post(to='@name', message=...), and finish in one call: "
+                f"{one_call}."
+            )
+            lines.append("- One-call finish: attach artifacts, record facts, tick checklist items and hand off in that same call.")
+        lines.append(craft_line)
         lines.append("- Ending your turn pauses your session until someone addresses you.")
         return "\n".join(line for line in lines if line)
 
@@ -118,7 +128,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         comm_tip = (
             patch_tip
             + "- Push-only lane: steers, contract, upstream results and checks are already in this prompt; "
-            "do not poll the board or manage tasks — use hive_post only for a blocker/urgent ping, "
+            "do not poll the board or manage tasks. Your only required hive_* call is hive_submit; "
+            "hive_post is strictly for a real blocker when stuck — never routine hive_post(kind='info') progress narration, "
             "and verified work auto-harvests on clean turn end."
         )
     else:
@@ -140,6 +151,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         f"- One-call finish: {one_call}."
     )
     lines.append(comm_tip)
+    lines.append(craft_line)
     if not push_only:
         lines.append(
             "- Read shared commands/contracts with hive_memory(action='query'), message teammates with "

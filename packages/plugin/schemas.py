@@ -365,6 +365,21 @@ HIVE_SCOPE = {
             "max_cost_usd": {"type": "number"},
             "target_metric": _o(),
             "backlog_items": _arr(),
+            "wait": {
+                "type": "boolean",
+                "default": True,
+                "description": "launch: run the DAG synchronously in-tool and return the final verified receipt (default true).",
+            },
+            "detach": {
+                "type": "boolean",
+                "default": False,
+                "description": "launch: return queued immediately instead of waiting (default false).",
+            },
+            "timeout_s": {
+                "type": "number",
+                "default": 0,
+                "description": "launch: wait timeout in seconds; 0 = unlimited.",
+            },
         },
         "required": ["action"],
     },
@@ -573,9 +588,20 @@ def micro_schema(name: str) -> dict:
     return dict(MICRO_SCHEMAS.get(str(name or "").strip(), {}))
 
 
-# ── Wave 29.2 — Silent Craftsman push-only leaf schemas ─────────────────────
-#: Management/polling tools omitted from leaf-builder schemas in structured execution modes.
-PUSH_ONLY_EXCLUDED_TOOLS: tuple[str, ...] = ("hive_inbox", "hive_task")
+# ── Wave 29.2 / Wave 30.1C — Silent Craftsman push-only leaf schemas ────────
+#: Management/polling/scratchpad tools omitted from leaf-builder schemas in structured modes.
+#: Wave 30.1C: the leaf protocol diet is hive_submit (+ hive_post strictly for a real blocker).
+PUSH_ONLY_EXCLUDED_TOOLS: tuple[str, ...] = (
+    "hive_inbox",
+    "hive_task",
+    "hive_memory",
+    "hive_artifact",
+    "hive_review",
+)
+
+#: Judge projection: a verifier sees only ``hive_submit`` — ``hive_submit(verdict=...)``
+#: already posts the verdict card automatically, so no inbox/post narration is needed.
+JUDGE_PROJECTED_TOOLS: tuple[str, ...] = ("hive_submit",)
 
 #: Modes where leaf makers get pushed context instead of polling the board/task graph.
 STRUCTURED_PUSH_ONLY_MODES: tuple[str, ...] = (
@@ -675,12 +701,39 @@ def push_only_schema_names(seat: str = "worker") -> tuple[str, ...]:
     return tuple(name for name in names if name not in PUSH_ONLY_EXCLUDED_TOOLS)
 
 
-def micro_schemas_for_seat(seat: str, *, push_only: bool = False) -> tuple[dict, ...]:
-    """Return the seat-scoped micro-schemas (< 800 tokens total) for *seat*."""
+def judge_projected_schema_names() -> tuple[str, ...]:
+    """Ordered ``hive_*`` names a judge (verifier/critic/breaker/auditor) should see."""
+    return tuple(n for n in JUDGE_PROJECTED_TOOLS if n in MICRO_SCHEMAS)
+
+
+def judge_projected_schemas() -> tuple[dict, ...]:
+    """Judge-projected micro-schemas (``hive_submit`` only; no inbox/post narration)."""
+    return tuple(MICRO_SCHEMAS[n] for n in judge_projected_schema_names())
+
+
+def projected_schema_names(seat: str, *, push_only: bool = False, judge_projected: bool = False) -> tuple[str, ...]:
+    """Role-projected ``hive_*`` names: judge -> submit only; push-only leaf -> submit+blocker post."""
     key = str(seat or "").strip().lower()
-    names = SEAT_MICRO_SCHEMAS.get(key) or SEAT_MICRO_SCHEMAS["worker"]
+    if judge_projected or key == "judge":
+        return judge_projected_schema_names()
     if push_only:
-        names = push_only_schema_names(key)
+        return push_only_schema_names(key)
+    return tuple(SEAT_MICRO_SCHEMAS.get(key) or SEAT_MICRO_SCHEMAS["worker"])
+
+
+def micro_schemas_for_seat(seat: str, *, push_only: bool = False, judge_projected: bool = False) -> tuple[dict, ...]:
+    """Return the seat-scoped micro-schemas (< 800 tokens total) for *seat*.
+
+    ``judge_projected=True`` opts a verifier into the lean judge projection (``hive_submit``
+    only); the default seat mapping keeps its historical tools for peer/decentralized modes.
+    """
+    key = str(seat or "").strip().lower()
+    if judge_projected:
+        names = judge_projected_schema_names()
+    else:
+        names = SEAT_MICRO_SCHEMAS.get(key) or SEAT_MICRO_SCHEMAS["worker"]
+        if push_only:
+            names = push_only_schema_names(key)
     return tuple(MICRO_SCHEMAS[name] for name in names if name in MICRO_SCHEMAS)
 
 

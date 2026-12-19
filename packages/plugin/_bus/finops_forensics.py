@@ -22,6 +22,7 @@ Attribution model (all fields additive, fail-safe):
 from __future__ import annotations
 
 import contextlib
+import re
 import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -87,6 +88,127 @@ def _ff_tokens_total(counters: Mapping[str, Any]) -> int:
         + int(counters.get("cache_read") or 0)
         + int(counters.get("cache_write") or 0)
     )
+
+
+# ── Wave 30.1C — exact interval-union gap math + seat token reconciliation ──
+_TOKEN_ROLE_BUCKET_KEYS: tuple[str, ...] = (
+    "primary_session_tokens",
+    "coordinator_seat_tokens",
+    "worker_seat_tokens",
+    "judge_seat_tokens",
+)
+_JUDGE_TOKEN_HINTS: frozenset[str] = frozenset(
+    {"verifier", "critic", "breaker", "auditor", "judge", "reviewer", "security", "perf"}
+)
+_PRIMARY_TOKEN_HINTS: frozenset[str] = frozenset({"primary", "owner", "primary_session"})
+_COORD_TOKEN_HINTS: frozenset[str] = frozenset(
+    {"coordinator", "orchestrator", "lead", "manager", "parent", "sub-coordinator"}
+)
+
+
+def finops_merge_active_intervals(intervals: Any) -> list[tuple[float, float]]:
+    """Merge overlapping ``[start_ts, end_ts]`` active intervals into a disjoint union."""
+    parsed: list[tuple[float, float]] = []
+    for iv in intervals or ():
+        s: Any = None
+        e: Any = None
+        if isinstance(iv, Mapping):
+            s = iv.get("start_ts", iv.get("start"))
+            e = iv.get("end_ts", iv.get("end"))
+        elif isinstance(iv, (list, tuple)) and len(iv) >= 2:
+            s, e = iv[0], iv[1]
+        try:
+            start = float(s)
+            end = float(e)
+        except (TypeError, ValueError):
+            continue
+        if end < start:
+            start, end = end, start
+        if end <= start:
+            continue
+        parsed.append((start, end))
+    if not parsed:
+        return []
+    parsed.sort(key=lambda p: (p[0], p[1]))
+    merged: list[list[float]] = [list(parsed[0])]
+    for start, end in parsed[1:]:
+        if start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return [(float(a), float(b)) for a, b in merged]
+
+
+def finops_union_active_seconds(intervals: Any) -> float:
+    """Total seconds of the disjoint union of overlapping active seat intervals."""
+    merged = finops_merge_active_intervals(intervals)
+    return round(sum(max(0.0, b - a) for a, b in merged), 6)
+
+
+def finops_bounded_idle_gap(intervals: Any, scope_wall_s: Any) -> dict[str, Any]:
+    """Exact ``resumption_idle_gap_s`` bounded by the scope wall clock.
+
+    Merges overlapping parallel seat intervals first, then
+    ``gap = max(0.0, scope_wall_s - union_active_s)`` so ``0 <= gap <= wall`` always.
+    """
+    try:
+        wall = max(0.0, float(scope_wall_s or 0.0))
+    except (TypeError, ValueError):
+        wall = 0.0
+    merged = finops_merge_active_intervals(intervals)
+    union_active = round(sum(max(0.0, b - a) for a, b in merged), 6)
+    gap = round(max(0.0, wall - union_active), 6)
+    if gap > wall:
+        gap = wall
+    return {
+        "scope_wall_s": round(wall, 6),
+        "active_union_s": union_active,
+        "resumption_idle_gap_s": gap,
+        "merged_intervals": [{"start_ts": a, "end_ts": b} for a, b in merged],
+    }
+
+
+def _ff_bucket_for_seat(seat: Mapping[str, Any]) -> str:
+    role = str(seat.get("role") or "").strip().lower().lstrip("@")
+    profile = str(seat.get("role_profile") or "").strip().lower().lstrip("@")
+    blob = f"{role} {profile}".strip()
+    tokens = sorted({t for t in re.split(r"[^a-z0-9_-]+", blob) if t}) if blob else []
+    tokenset = set(tokens)
+    if tokenset & _PRIMARY_TOKEN_HINTS or ("primary" in blob):
+        return "primary_session_tokens"
+    if tokenset & _JUDGE_TOKEN_HINTS:
+        return "judge_seat_tokens"
+    if tokenset & _COORD_TOKEN_HINTS or "coordinator" in blob or "orchestrator" in blob:
+        return "coordinator_seat_tokens"
+    if seat.get("is_orchestrator"):
+        return "coordinator_seat_tokens"
+    return "worker_seat_tokens"
+
+
+def finops_token_role_sums(seats: Any, total_tokens: Any = None) -> dict[str, int]:
+    """Split seat tokens into primary/coordinator/worker/judge buckets summing to total tokens."""
+    buckets = {k: 0 for k in _TOKEN_ROLE_BUCKET_KEYS}
+    for seat in seats or ():
+        if not isinstance(seat, Mapping):
+            continue
+        tok = seat.get("total_tokens")
+        if tok is None:
+            tok = _ff_tokens_total(seat)
+        try:
+            t = max(0, int(tok or 0))
+        except (TypeError, ValueError):
+            t = 0
+        buckets[_ff_bucket_for_seat(seat)] += t
+    if total_tokens is not None:
+        try:
+            total = max(0, int(total_tokens or 0))
+        except (TypeError, ValueError):
+            total = 0
+        diff = total - sum(buckets.values())
+        if diff:
+            buckets["worker_seat_tokens"] = max(0, buckets["worker_seat_tokens"] + diff)
+    return buckets
 
 
 def _ff_overhead_ratio(totals: Mapping[str, Any]) -> float:
@@ -256,6 +378,12 @@ def _ff_ensure_store(raw: Any) -> dict[str, Any]:
 def _ff_report_from_store(scope_id: str, raw: Any) -> dict[str, Any]:
     store = _ff_ensure_store(raw)
     totals = dict(store["totals"])
+    if isinstance(store.get("span"), dict):
+        span_d = store["span"]
+        totals["resumption_idle_gap_s"] = round(
+            max(0.0, min(float(span_d.get("resumption_idle_gap_s") or 0.0), float(span_d.get("scope_wall_s") or 0.0))),
+            6,
+        )
     seats: list[dict[str, Any]] = []
     by_session: dict[str, Any] = {}
     for sid, seat in (store.get("by_session") or {}).items():
@@ -291,19 +419,30 @@ def _ff_report_from_store(scope_id: str, raw: Any) -> dict[str, Any]:
             "domain_tools": dict(rec.get("domain_tools") or {}),
         }
     out = finops_empty_report(scope_id)
+    span_diag = store.get("span") if isinstance(store.get("span"), dict) else None
+    if span_diag:
+        totals["resumption_idle_gap_s"] = round(
+            max(0.0, min(float(span_diag.get("resumption_idle_gap_s") or 0.0), float(span_diag.get("scope_wall_s") or 0.0))),
+            6,
+        )
+    bucket_sums = finops_token_role_sums(seats, totals.get("total_tokens"))
+    totals_with_buckets = {**totals, **bucket_sums}
     out.update(
         {
             "found": True,
             "version": int(store.get("v") or FINOPS_VERSION),
             "updated_ts": float(store.get("updated_ts") or 0.0),
-            "totals": totals,
+            "totals": totals_with_buckets,
             "by_session": by_session,
             "by_role": by_role,
             "seats": seats,
             "protocol_tools": dict(store.get("protocol_tools") or {}),
             "domain_tools": dict(store.get("domain_tools") or {}),
+            **bucket_sums,
         }
     )
+    if span_diag:
+        out["span_diagnostics"] = dict(span_diag)
     return out
 
 
@@ -315,12 +454,16 @@ def finops_empty_report(scope_id: str = "") -> dict[str, Any]:
         "found": False,
         "version": FINOPS_VERSION,
         "updated_ts": 0.0,
-        "totals": finops_empty_counters(),
+        "totals": {**finops_empty_counters(), **{k: 0 for k in _TOKEN_ROLE_BUCKET_KEYS}},
         "by_session": {},
         "by_role": {},
         "seats": [],
         "protocol_tools": {},
         "domain_tools": {},
+        "primary_session_tokens": 0,
+        "coordinator_seat_tokens": 0,
+        "worker_seat_tokens": 0,
+        "judge_seat_tokens": 0,
     }
 
 
@@ -397,6 +540,8 @@ def finops_merge_reports(reports: Iterable[Mapping[str, Any]]) -> dict[str, Any]
             seats.append(row)
     totals["total_tokens"] = _ff_tokens_total(totals)
     totals["orchestration_overhead_ratio"] = _ff_overhead_ratio(totals)
+    bucket_sums = finops_token_role_sums(seats, totals["total_tokens"])
+    totals.update(bucket_sums)
     for rec in by_role.values():
         rec["total_tokens"] = _ff_tokens_total(rec)
         rec["orchestration_overhead_ratio"] = _ff_overhead_ratio(rec)
@@ -410,6 +555,7 @@ def finops_merge_reports(reports: Iterable[Mapping[str, Any]]) -> dict[str, Any]
             "seats": seats,
             "protocol_tools": protocol_tools,
             "domain_tools": domain_tools,
+            **bucket_sums,
         }
     )
     return merged
@@ -846,15 +992,108 @@ def finops_record_resumption_idle_gap(
     seat_id = str(session_id or "").strip()
 
     def _mutate(store: dict[str, Any]) -> None:
-        _ff_bump(store["totals"], "resumption_idle_gap_s", gap)
+        span = store.get("span") if isinstance(store.get("span"), dict) else None
+        eff_gap = gap
+        if span:
+            allowed = max(0.0, float(span.get("resumption_idle_gap_s") or 0.0))
+            cur = float(store["totals"].get("resumption_idle_gap_s") or 0.0)
+            eff_gap = round(max(0.0, min(gap, allowed - cur)), 6)
+        _ff_bump(store["totals"], "resumption_idle_gap_s", eff_gap)
         if role or role_profile:
             rrec = _ff_role(store, role, role_profile)
-            _ff_bump(rrec["counters"], "resumption_idle_gap_s", gap)
+            _ff_bump(rrec["counters"], "resumption_idle_gap_s", eff_gap)
         if seat_id:
             seat = _ff_seat(store, seat_id, role=role, role_profile=role_profile)
-            _ff_bump(seat["counters"], "resumption_idle_gap_s", gap)
+            _ff_bump(seat["counters"], "resumption_idle_gap_s", eff_gap)
 
     return _ff_mutate(conn, sid, _mutate)
+
+
+def finops_compute_bounded_idle_gap(
+    conn: Any,
+    scope_id: str,
+    *,
+    intervals: Any = None,
+    wall_s: Any = None,
+    now: Any = None,
+) -> dict[str, Any]:
+    """Compute ``resumption_idle_gap_s`` from overlapping seat intervals, bounded by wall.
+
+    Without explicit *intervals*, active spans come from roster rows
+    ``[started_ts, COALESCE(last_turn_end_ts, stopped_ts, now)]``. *wall_s* defaults to the
+    scope's ``created_ts .. COALESCE(closed_ts, now)`` span. Returns
+    ``{scope_wall_s, active_union_s, resumption_idle_gap_s, merged_intervals, intervals}`` with
+    the invariant ``0 <= resumption_idle_gap_s <= scope_wall_s``.
+    """
+    sid = str(scope_id or "").strip()
+    now_ts = float(now) if now is not None else float(_b._now())
+    spans: list[Any] = list(intervals) if intervals is not None else []
+    scope_wall = 0.0
+    scope_created = 0.0
+    scope_closed = 0.0
+    if conn is not None and sid:
+        with contextlib.suppress(Exception):
+            row = conn.execute("SELECT created_ts, closed_ts FROM scopes WHERE scope_id = ?", (sid,)).fetchone()
+            if row is not None:
+                scope_created = float((row["created_ts"] if hasattr(row, "keys") else row[0]) or 0.0)
+                scope_closed = float((row["closed_ts"] if hasattr(row, "keys") else row[1]) or 0.0)
+        if intervals is None:
+            with contextlib.suppress(Exception):
+                rows = conn.execute(
+                    "SELECT started_ts, COALESCE(last_turn_end_ts, 0.0) AS turn_end, COALESCE(stopped_ts, 0.0) AS stop_ts"
+                    " FROM roster WHERE scope_id = ?",
+                    (sid,),
+                ).fetchall()
+                for r in rows or []:
+                    try:
+                        st = float((r["started_ts"] if hasattr(r, "keys") else r[0]) or 0.0)
+                        if st <= 0.0:
+                            continue
+                        te = float((r["turn_end"] if hasattr(r, "keys") else r[1]) or 0.0)
+                        ts = float((r["stop_ts"] if hasattr(r, "keys") else r[2]) or 0.0)
+                        end = max(te, ts) or now_ts
+                        if end > st:
+                            spans.append({"start_ts": st, "end_ts": min(end, max(now_ts, end))})
+                    except (TypeError, ValueError):
+                        continue
+    if wall_s is not None:
+        with contextlib.suppress(Exception):
+            scope_wall = max(0.0, float(wall_s or 0.0))
+    if scope_wall <= 0.0 and scope_created > 0.0:
+        end_ts = scope_closed if scope_closed > scope_created else max(now_ts, scope_created)
+        scope_wall = max(0.0, end_ts - scope_created)
+    metrics = finops_bounded_idle_gap(spans, scope_wall)
+    metrics["intervals"] = spans
+    return metrics
+
+
+def finops_record_active_spans(
+    conn: Any,
+    scope_id: str,
+    intervals: Any = None,
+    *,
+    scope_wall_s: Any = None,
+    now: Any = None,
+) -> dict[str, Any]:
+    """Record exact span-union active time and the bounded idle gap on the scope report."""
+    sid = str(scope_id or "").strip()
+    metrics = finops_compute_bounded_idle_gap(
+        conn, sid, intervals=intervals, wall_s=scope_wall_s, now=now
+    )
+
+    def _mutate(store: dict[str, Any]) -> None:
+        store["span"] = {
+            "scope_wall_s": metrics["scope_wall_s"],
+            "active_union_s": metrics["active_union_s"],
+            "resumption_idle_gap_s": metrics["resumption_idle_gap_s"],
+            "merged_intervals": metrics["merged_intervals"],
+        }
+        store["totals"]["resumption_idle_gap_s"] = metrics["resumption_idle_gap_s"]
+
+    res = _ff_mutate(conn, sid, _mutate)
+    if isinstance(res, dict):
+        res["span_diagnostics"] = dict(metrics)
+    return res
 
 
 def finops_record_wake_idle_gap(
