@@ -734,6 +734,77 @@ def _has_progress_path(
     return False
 
 
+def _prepare_planned_verifier_bundle(
+    ctx: Any,
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    st: dict[str, Any],
+    steps: list[dict[str, Any]],
+) -> None:
+    """Wave 30.1B/30.1C seam: attach a deterministic PrecomputedVerifyBundle to a planned verifier.
+
+    A verifier step authored by Primary's explicit ``steps=[...]`` carries no
+    ``verify_of_step`` metadata and no bundle; without this, its judge packet is blind and
+    forces a long discovery loop. Fail-safe: never raises and never blocks dispatch.
+    """
+    role = str(st.get("role_profile") or "").strip().lower()
+    if role not in ("verifier", "auditor", "breaker", "critic"):
+        return
+    sid_i = int(st.get("step_id") or 0)
+    if sid_i <= 0:
+        return
+    pkt = _json_loads(st.get("work_packet_json"), {})
+    if not isinstance(pkt, dict) or pkt.get("precomputed_verify_bundle"):
+        return
+    pv = _parallel_verify_module()
+    if pv is None:
+        return
+    deps = _step_dep_ids(st)
+    target_id = int(pkt.get("verify_of_step") or pkt.get("target_step_id") or 0)
+    if target_id <= 0:
+        by_id = {int(s.get("step_id") or 0): s for s in steps}
+        writers = [
+            d for d in deps
+            if str((by_id.get(d) or {}).get("role_profile") or "").strip().lower()
+            not in ("verifier", "critic", "breaker", "auditor", "coordinator", "lead")
+        ]
+        target_id = int(writers[0]) if writers else (int(deps[0]) if len(deps) == 1 else 0)
+    if target_id <= 0:
+        return
+    target = next((s for s in steps if int(s.get("step_id") or 0) == target_id), None)
+    if not target:
+        return
+    fn = getattr(pv, "precompute_verify_bundle", None)
+    to_fields = getattr(pv, "bundle_to_packet_fields", None)
+    if not callable(fn) or not callable(to_fields):
+        return
+    try:
+        bundle = fn(conn, scope, scope_id, target)
+        fields = to_fields(bundle)
+    except Exception:
+        return
+    if not isinstance(fields, dict) or not fields:
+        return
+    packet = _json_loads(target.get("work_packet_json"), {})
+    if not isinstance(packet, dict):
+        packet = {}
+    patch = {
+        "verify_of_step": int(target_id),
+        "target_step_id": int(target_id),
+        "verify_of_attempt": max(1, int(target.get("attempt") or 1)),
+        "coder_session": str(target.get("child_session") or ""),
+        "precomputed_verify_bundle": fields,
+    }
+    outer = _outer_module()
+    upd = getattr(outer, "_update_step_packet", None) if outer is not None else None
+    if callable(upd):
+        try:
+            upd(conn, scope_id, sid_i, patch)
+        except Exception:
+            pass
+
+
 def _drive_ready_pending(
     ctx: Any,
     conn: Any,
@@ -763,6 +834,7 @@ def _drive_ready_pending(
         sid_i = int(st.get("step_id") or 0)
         if sid_i <= 0:
             continue
+        _prepare_planned_verifier_bundle(ctx, conn, scope, scope_id, st, steps)
         try:
             res = spawn_fn(ctx, conn, scope_id, sid_i)
         except Exception:

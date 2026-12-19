@@ -1240,6 +1240,38 @@ def _scope_has_visual_artifacts(conn: Any, scope_id: str, *, stored_atts: list[d
     except Exception:
         return False
 
+def _lenient_str_list(value: Any) -> list[str]:
+    """Wave 30.1C zero-bounce: coerce file/evidence/artifact list args without raising.
+
+    Plain ``paths``-style validation still raises in ``_str_list``; inside ``hive_submit`` a
+    model may legitimately pass check records (``{cmd, exit_code, output}``) in ``evidence``
+    or ``checks``. Extract a usable string per entry instead of bouncing the whole submit.
+    """
+    try:
+        return _t._str_list(value)
+    except Exception:
+        pass
+    if value is None or value == "":
+        return []
+    items = list(value) if isinstance(value, (list, tuple, set)) else [value]
+    out: list[str] = []
+    for item in items:
+        text = ""
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            for key in ("path", "file", "file_path", "name", "cmd", "command", "id", "key"):
+                val = item.get(key)
+                if isinstance(val, (str, int, float)) and str(val).strip():
+                    text = str(val).strip()
+                    break
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            text = str(item)
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
 def _validate_contract_requirements(
     args: dict[str, Any],
     packet: dict[str, Any] | None = None,
@@ -1796,6 +1828,11 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
         if tctx.error:
             return tctx.error
         args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
+        _tel_clear = _hooks_telemetry()
+        _clear_fn = getattr(_tel_clear, "clear_submit_success_turn", None) if _tel_clear is not None else None
+        if callable(_clear_fn):
+            with contextlib.suppress(Exception):
+                _clear_fn(session_id)
         try:
             return _hive_submit_body(tctx, session_id=session_id, task_id=task_id, **kwargs)
         except ValueError as exc:
@@ -1819,7 +1856,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             s_rt = str(raw_target).strip()
             if s_rt:
                 target_refs.extend(part.strip() for part in s_rt.split(",") if part.strip())
-    for extra_t in _t._str_list(args.get("targets")):
+    for extra_t in _lenient_str_list(args.get("targets")):
         for part in extra_t.split(","):
             p_clean = part.strip()
             if p_clean and p_clean not in target_refs:
@@ -1925,11 +1962,11 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
 
     files_raw = args.get("files") if args.get("files") is not None else args.get("files_changed")
     evidence_raw = args.get("evidence") if args.get("evidence") is not None else args.get("evidence_refs")
-    files_changed = _t._str_list(files_raw)
-    evidence_refs = _t._str_list(evidence_raw)
+    files_changed = _lenient_str_list(files_raw)
+    evidence_refs = _lenient_str_list(evidence_raw)
     verdict_data = _safe_dict_arg(args.get("verdict_data"), field="verdict_data")
     checks_list = _safe_list_arg(args.get("checks"), field="checks")
-    artifacts_produced = _t._str_list(args.get("artifacts_produced"))
+    artifacts_produced = _lenient_str_list(args.get("artifacts_produced"))
     structured_output = _safe_dict_arg(args.get("structured_output"), field="structured_output")
     summary = _t._text(
         args.get("summary")
@@ -2105,6 +2142,26 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 )
         if explicit_target <= 0:
             explicit_target = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
+        if explicit_target <= 0 and is_judge_role:
+            # Wave 30.1C: a planner-created verifier step (Primary steps=[...] with
+            # depends_on_indices) carries no verify_of_step metadata. Resolve its target from
+            # its dependency step(s) so a PASS verdict verifies the builder instead of itself.
+            dep_ids: list[int] = []
+            with contextlib.suppress(Exception):
+                raw_deps = _t._driver._json_loads(step.get("depends_on_json"), [])
+                if isinstance(raw_deps, dict):
+                    raw_deps = raw_deps.get("all") or raw_deps.get("deps") or []
+                dep_ids = [int(d) for d in (raw_deps or []) if str(d).isdigit() and int(d) != int(step_id)]
+            writer_deps: list[int] = []
+            for dep_id in dep_ids:
+                dep_row = _t._driver._step_fetch(conn, scope_id, dep_id) or {}
+                dep_role = str(dep_row.get("role_profile") or "").strip().lower()
+                if dep_role not in ("verifier", "critic", "breaker", "auditor", "coordinator", "lead"):
+                    writer_deps.append(dep_id)
+            if len(writer_deps) == 1:
+                explicit_target = int(writer_deps[0])
+            elif len(dep_ids) == 1:
+                explicit_target = int(dep_ids[0])
         if explicit_target > 0:
             target_step_id = explicit_target
             standalone = False
@@ -2997,6 +3054,17 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             )
 
     _t._driver.signal_board_event()
+    # Wave 30.1C: a successful submit in this turn already satisfies the pre_verify turn-end
+    # gate; mark the session so the hook does not nag the worker into duplicate submits.
+    _tel_succ = _hooks_telemetry()
+    _mark_succ = getattr(_tel_succ, "note_submit_success_this_turn", None) if _tel_succ is not None else None
+    if callable(_mark_succ):
+        with contextlib.suppress(Exception):
+            _mark_succ(
+                str(step.get("child_session") or "").strip(),
+                str(canon_caller or "").strip(),
+                str(session_id or "").strip(),
+            )
     # VER-09: if this builder is resubmitting work a judge asked a question about, hand the
     # answer straight back to that judge and wake it — the loop closes here, not on the board.
     needs_info_reply: dict[str, Any] = {}
