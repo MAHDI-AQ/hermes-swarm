@@ -9,20 +9,24 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it is a standalone plugin with no bridge runtime dependency.
 
-> **Status:** `0.30.0` **release candidate** — the speed-wave release ships the synchronous
-> in-tool baton (`hive_scope(launch, wait=True)` with bounded resumable wait slices),
-> deterministic pre-computed judge bundles, RAM-first lean craft and a parallel benchmark
-> harness. The Stage 3 generalization matrix on `6604fb4` is complete and honest: hidden
-> acceptance parity (`92/92`, `89/90` vs `88/90`, `59/59`, `91/91`) and blind rubric B ≥ A on
-> all four archetypes (`+0.40`, `0.00`, `+0.35`, `+0.30`), but wall-clock/tool/token targets
-> were missed on all four (`1.53x–6.32x` wall) — see
+> **Status:** `0.30.0` **released** — annotated tag `v0.30.0` (tag object
+> `88b90acedf09028d7fa4aa578cbdfc98e2e37182`) on release commit R1
+> `a9cfbd28560eec240a40f3ab4dce369d8732c421`, CI run `50490364638` 8/8 green, GitHub Release
+> published non-draft (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0>); R2
+> pins the catalog draft to R1. The speed-wave release ships the synchronous in-tool baton
+> (`hive_scope(launch, wait=True)` with bounded resumable wait slices), deterministic
+> pre-computed judge bundles, RAM-first lean craft and a parallel benchmark harness. The Stage 3
+> generalization matrix on `6604fb4` is complete and honest: hidden acceptance parity (`92/92`,
+> `89/90` vs `88/90`, `59/59`, `91/91`) and blind rubric B ≥ A on all four archetypes
+> (`+0.40`, `0.00`, `+0.35`, `+0.30`), but wall-clock/tool/token speed targets were missed on all
+> four (`1.53x–6.32x` wall) — see
 > [docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md](docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md),
 > [docs/consultation/12-v30-full-report.md](docs/consultation/12-v30-full-report.md) and
 > [docs/v30/IMPLEMENTATION-LOG.md](docs/v30/IMPLEMENTATION-LOG.md) for the authoritative status.
-> The previous release `v0.29.0` remains the latest tagged release until this release's tag is
-> cut after its green CI run; waves 29.0–29.6 were recorded against it. No release horizon is
-> `in development` for the v28 line (landed) and the next work is tracked in
-> [docs/ROADMAP.md](docs/ROADMAP.md).
+> The previous release is `v0.29.0` (tag object `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`,
+> release commit `6cb41cf2f1356a521be162d6aea03ab3675157d8`, waves 29.0–29.6 recorded against
+> it). No release horizon is `in development` for the v28 line (landed) and the next work is
+> tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
 > The previous released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
 > before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
 > `d13d2d5`** on `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02,
