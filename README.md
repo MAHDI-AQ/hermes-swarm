@@ -24,6 +24,8 @@ it is a standalone plugin with no bridge runtime dependency.
 > [docs/v29/IMPLEMENTATION-LOG.md](docs/v29/IMPLEMENTATION-LOG.md),
 > [docs/v29/COMPLETION-REPORT.md](docs/v29/COMPLETION-REPORT.md) and
 > [docs/v29/README.md](docs/v29/README.md) for the authoritative status.
+> **Release status:** `v0.29.0` is released and no release horizon is `in development`; the next
+> work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
 > The previous released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
 > before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
 > `d13d2d5`** on `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02,
