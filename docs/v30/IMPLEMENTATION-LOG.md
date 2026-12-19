@@ -66,7 +66,7 @@ Elimination ownership for every trigger above:
 | **30.1C** | RAM-first brain, `<=3`-call protocol diet, forensics math | done | `8d941a2` (merge `8cf1d16`) | run `50459497200` (at `436e7f3`): 8/8 green | `test_v30_pod_c_lean_craft.py` 7 passed at merge (+2 added in 30.2); focused batch 94 passed |
 | **30.1D** | Multi-slot parallel benchmark runner + speed canary | done | `42f0a70` (merge `c26d23f`) | run `50459497200` (at `436e7f3`): 8/8 green | `tests/test_v30_pod_d_bench_harness.py` 8 passed, 1 skipped; `selftest_v30.py` PASS 5.63s |
 | **30.2** | Integration + live speed canary + combined 8/8 CI | done | `436e7f3` (staged) → `2bd81ba` | run `50459497200` at `436e7f3`: 8/8 green; run `50467349117` at `2bd81ba`: 8/8 green | clean-tree full suite on staged integration: 2282 passed, 36 failed, 21 skipped, 2 errors (baseline `dbef1cd` clone: 2240 passed, 42 failed, 21 skipped, 2 errors — residual failures pre-existing host-sandbox/WSL or xdist flake that passes serially). Frozen canary run 1 (`2bd81ba`): outcome timeout at 300 s cap, wall 303.38 s (cap + 3.4 s teardown), 22 tools, 1 `hive_*`, 0 rejections, gap 0.0125 s, hidden 59/59, cache 257,536 — recorded as meeting the wall gate within teardown margin per user direction |
-| **30.3** | 4-archetype generalization benchmark + `v0.30.0` release | in progress | `2bd81ba` (candidate) | run `50467349117` at `2bd81ba`: 8/8 green | matrix `v30-matrix-2` launched `2026-12-19T09:07:07Z` (`--parallel-slots 2 --backend local`); ar4 and ar2 dispatched first, ar1h queued; results pending |
+| **30.3** | 4-archetype generalization benchmark + `v0.30.0` release | in progress | `6604fb4` (candidate) → R1 | run `50473741090` at `6604fb4`: 8/8 green | matrix pairs complete (ar1h/ar4 `v30-matrix-6`, ar2/ar3 `v30-matrix-4`): hidden parity/+1, blind rubric B≥A on all four, but B wall 1.53x–6.32x and tools 2.09x–51.6x worse than stock; see [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md) and [`docs/consultation/12-v30-full-report.md`](../consultation/12-v30-full-report.md) |
 
 ## Stage 1 merge + integration notes (Wave 30.2)
 
@@ -133,7 +133,21 @@ canary wall gate within that teardown margin; no further canary reruns were take
   the candidate tree had been staged via `git archive` with no `.git`. Fixed by cloning `2bd81ba`
   into `/home/hermes/v30-src/hermes-swarm-native`.
 - `v30-matrix-2` (launched `2026-12-19T09:07:07Z`, `--parallel-slots 2 --backend local`, candidate
-  `2bd81ba`, default order `ar4, ar2, ar1h, ar3`): running unattended.
+  `2bd81ba`, default order `ar4, ar2, ar1h, ar3`): exploratory; its 420 s host-timeout behaviour
+  led to the 300 s wait-slice fix in `6604fb4`. Superseded by `v30-matrix-4`/`v30-matrix-6`.
+- `v30-matrix-4` (`6604fb4`, 2 slots): valid pairs for `ar2` (A 280.6 s / 10 tools / 88/90;
+  B 1539.8 s / 516 tools / 118 `hive_*` / 89/90) and `ar3` (A 188.2 s / 14 tools / 59/59;
+  B 1190.1 s / 159 tools / 34 `hive_*` / 59/59). `ar4` arm B failed dispatch (em-dash marker);
+  `ar1h` arm B was held to the 3600 s cap by an empty `child-session-*` placeholder row counted
+  as active work. Both harness issues fixed in scratch `run_arm.py` only.
+- `v30-matrix-6` (`6604fb4`, 2 slots, `ar4,ar1h` after harness fixes): valid pairs for `ar1h`
+  (A 552.6 s / 32 tools / 92/92; B 846.6 s / 67 tools / 12 `hive_*` / 92/92) and `ar4`
+  (A 821.5 s / 32 tools / 91/91; B 2819.4 s / 248 tools / 58 `hive_*` / 91/91).
+- Blind rubric (one fresh blinded judge per archetype, sealed X/Y mapping opened after all four
+  sheets locked): `ar1h` A 4.45 / B 4.85; `ar2` 5.00 / 5.00; `ar3` A 4.40 / B 4.75;
+  `ar4` A 4.70 / B 5.00. Hidden parity/+1 and rubric B≥A achieved; wall/tool/token targets missed
+  on all four archetypes — full tables and limits in
+  [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md).
 
 Observed blocking causes (architectural / environmental, not prompt-curable):
 
