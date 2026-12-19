@@ -9,9 +9,10 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it is a standalone plugin with no bridge runtime dependency.
 
-> **Status:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1 on
-> `v28-master` (the merge of `release/0.29.0` `17d2173`), with a published non-draft GitHub
-> Release; the version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled
+> **Status:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1
+> `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (the merge of `release/0.29.0`
+> `17d2173`), CI run `50415780589` 8/8 green, with a published non-draft GitHub Release
+> (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>); the version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled
 > skills, the desktop package manifest, the rebuilt `plugin.js` (32 modules) and every Python
 > manifest-version fallback. Waves `29.0`–`29.5` are landed with their own pushed green 8/8 CI
 > runs (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`,
