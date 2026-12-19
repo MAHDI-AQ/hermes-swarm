@@ -723,33 +723,6 @@ def _clear_gateway_lease_file() -> None:
             path.unlink()
 
 
-def _sync_wait_scope_ids() -> list[str]:
-    """Scope ids with a Wave 30.1A synchronous ``hive_scope(..., wait=True)`` in flight."""
-    try:
-        from .._runner import sync_baton as _sb  # type: ignore[import-not-found]
-    except Exception:
-        try:
-            root = (__package__ or "").rpartition(".")[0]
-            mod = None
-            if root:
-                import importlib
-
-                with contextlib.suppress(Exception):
-                    mod = importlib.import_module(f"{root}._runner.sync_baton")
-            if mod is None:
-                import importlib
-
-                mod = importlib.import_module("_runner.sync_baton")
-            _sb = mod
-        except Exception:
-            return []
-    fn = getattr(_sb, "active_sync_waits", None)
-    if callable(fn):
-        with contextlib.suppress(Exception):
-            return [str(x) for x in (fn() or [])]
-    return []
-
-
 def renew_gateway_activity_lease(
     *,
     db_paths: list[str] | None = None,
@@ -770,24 +743,15 @@ def renew_gateway_activity_lease(
         paths = list(db_paths) if db_paths is not None else _gateway_lease_db_paths()
         existing = _existing_unique_paths(paths)
         scopes = _scan_gateway_lease_scopes(existing)
-        sync_scopes = _sync_wait_scope_ids()
-        sync_active = bool(sync_scopes)
-        active = bool(scopes) or sync_active
         unfinished = sum(int(s.get("steps_unfinished") or 0) for s in scopes)
         live_members = sum(int(s.get("live_members") or 0) for s in scopes)
-        reason = (
-            f"{len(scopes)} open scope(s), {unfinished} unfinished step(s), {live_members} live member(s)"
-            if scopes
-            else ""
-        )
-        if sync_active:
-            reason = (reason + "; " if reason else "") + f"sync wait=True in flight ({len(sync_scopes)})"
+        reason = f"{len(scopes)} open scope(s), {unfinished} unfinished step(s), {live_members} live member(s)" if scopes else ""
+        active, sync_scopes, reason = _state.merge_sync_wait_lease(scopes, bool(scopes), reason)
         snapshot: dict[str, Any] = {
             "schema_version": 1,
             "advisory": True,
             "active": active,
-            "sync_wait_active": sync_active,
-            "sync_wait_scopes": sync_scopes,
+            "sync_wait_active": bool(sync_scopes), "sync_wait_scopes": sync_scopes,
             "reason": reason,
             "scopes": scopes,
             "scope_count": len(scopes),

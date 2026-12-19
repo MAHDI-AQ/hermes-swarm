@@ -1621,7 +1621,10 @@ def _baton_dispatch_verifier(
             bt_rc = int(getattr(bundle_obj, "builder_test_rc", 0))
         except Exception:
             bt_rc = 0
-        if bt_cmd and bt_rc != 0:
+        # Only a command that actually RAN and failed (rc > 0) short-circuits to a retry.
+        # rc=-1 means precompute could not execute it (no candidate dir / no command): the
+        # deterministic failure is unproven, so let the verifier judge with the bundle.
+        if bt_cmd and bt_rc > 0:
             fail_txt = (
                 f"Builder's declared tests failed (rc={bt_rc}): {bt_cmd}\n"
                 f"{str(getattr(bundle_obj, 'builder_test_output', '') or '')[:1600]}"

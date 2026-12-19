@@ -203,7 +203,6 @@ def test_v90_five_tool_24_param_contract_and_calm_schemas(v9_env):
         "requires_verdict",
         "ephemeral",
         "durable",
-        "wait",
     }
     for s in schemas.ALL_SCHEMAS:
         desc = s["description"]

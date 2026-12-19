@@ -1765,9 +1765,9 @@ def cleanup_race_loser_branches(root: str, plan: dict[str, Any], *, delete: bool
 #: The same tier names reach a coordinator and a judge, so "Tier 2" always means the identical
 #: independent integrated review instead of two slightly different ladders.
 _QA_TIERS: tuple[str, ...] = (
-    "Tier 1 — author check: the writing lane runs this step's own acceptance/evidence command on its worktree before hive_submit.",
-    "Tier 2 — independent integrated review: a separate verifier/critic/breaker runs checks on the integrated candidate tree and records a PASS verdict (the author's own summary is never the gate).",
-    "Tier 3 — human/decision: an unresolved product trade-off or ambiguous requirement escalates to Primary via hive_post(to='primary', decision=True).",
+    "Tier 1 — author check: the writing lane runs the step's own acceptance/evidence command on its worktree before hive_submit.",
+    "Tier 2 — independent integrated review: a separate verifier/critic/breaker runs checks on the candidate tree and records a PASS verdict (the author's own summary is never the gate).",
+    "Tier 3 — human/decision: unresolved trade-off or ambiguous requirement escalates to Primary via hive_post(to='primary', decision=True).",
 )
 
 
@@ -2489,8 +2489,8 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append("Workspace files:\n" + ", ".join(tree_entries))
     if not (seat == "worker" and jargon_free_scope):
         lines.append(
-            "Tool hygiene: Use patch on existing files unless read in full, "
-            "and stop background processes with process_manage(action='kill')."
+            "Tool hygiene: patch existing files unless read in full; "
+            "kill background processes via process_manage."
         )
     # Wave 28.19: Stratum 2 agent-specific tail names the COMPASS anchor when a lease exists.
     _lease_dir_pkt = str(
@@ -2498,9 +2498,8 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     ).strip()
     if brain_mode == "ram_ephemeral":
         lines.append(
-            "Brain (RAM-first): objective, checklist and Ruled-Out Dead Ends are injected live from memory — "
-            "no $SWARM_LEASE_DIR/COMPASS.md, CHECKLIST.json, or NOTES.md scratchpad files exist; do not spend "
-            "tool calls reading or writing scratchpad files."
+            "Brain (RAM-first): objective, checklist and dead-ends are in memory — "
+            "no $SWARM_LEASE_DIR/COMPASS.md, CHECKLIST.json or NOTES.md; skip scratchpad files."
         )
         _ram_cl = ram_brain_view.get("checklist") if isinstance(ram_brain_view, dict) else None
         if isinstance(_ram_cl, list) and _ram_cl:
@@ -2516,7 +2515,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     elif _lease_dir_pkt:
         lines.append(f"COMPASS: {_lease_dir_pkt.rstrip('/')}/COMPASS.md · CHECKLIST.json")
     elif project_root_pkt:
-        lines.append("COMPASS: objective, owned paths and checklist live in $SWARM_LEASE_DIR/COMPASS.md")
+        lines.append("COMPASS (objective, paths, checklist): $SWARM_LEASE_DIR/COMPASS.md")
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
@@ -2533,8 +2532,8 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     elif profile.can_judge or profile.name in ("verifier", "critic", "breaker", "auditor"):
         lines.append(
             "Verification & inspection discipline:\n"
-            "- Cross-implementation & non-preset checks: test fresh user-constructed edge cases and cross-module parity directly instead of trusting preset fixtures alone.\n"
-            "- Whenever screenshot or image artifacts exist (type='screenshot' or image/*), inspect them with vision_analyze before judging; never submit a blind PASS without visual inspection."
+            "- Test fresh user-constructed edge cases and cross-module parity directly; do not trust preset fixtures alone.\n"
+            "- Inspect screenshot/image artifacts with vision_analyze before judging; no blind PASS without it."
         )
     if is_coordinator_role(profile.name) or profile.can_judge:
         lines.append(

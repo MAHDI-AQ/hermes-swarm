@@ -32,10 +32,9 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     impl_noun = "work files" if c.get("is_non_code") else "application implementation files"
     lean_line = (
-        "- Lean protocol: in a structured/Primary-direct scope (ram_ephemeral brain) skip routine "
-        "hive_inbox/status polling and hive_post(kind='info') narration; launch the wave in ONE "
-        "hive_spawn(workers=[...]) call and let hive_submit/verdicts wake you. Never spawn extra lanes "
-        "into a full P3 pocket — use hive_post for capacity questions."
+        "- Lean protocol: in structured scopes skip hive_inbox/status polling and hive_post(kind='info') narration; "
+        "launch in ONE hive_spawn(workers=[...]) and let hive_submit/verdicts wake you. Never spawn into a full "
+        "P3 pocket — use hive_post instead."
     )
     if c.get("is_child_lead"):
         return (

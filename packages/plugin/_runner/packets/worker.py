@@ -86,14 +86,13 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         else ""
     )
     one_call = (
-        "hive_submit(outcome='done'|'fail'|'blocked', summary=..., artifacts=[...], facts=[...], "
-        "checklist_completed=[...], handoff={'to': '@coordinator', 'summary': ...})"
+        "hive_submit(outcome='done'|'fail'|'blocked', summary=..., artifacts=[...], "
+        "facts=[...], checklist_completed=[...], handoff=...)"
     )
     craft_line = (
-        "- Proportional craft: batch coherent edits cleanly (create a complete module in 1 write rather than "
-        "10 micro-patches). Write a focused, high-signal test suite covering every spec requirement, error code "
-        "and boundary edge case (25-45 tests for small CLIs — not 100+ redundant micro-tests), and run pytest in "
-        "consolidated passes rather than after every trivial edit."
+        "- Proportional craft: batch coherent edits (complete modules per write, not micro-patches); "
+        "focused high-signal tests per requirement, error code and edge (25-45 tests for small CLIs, "
+        "not 100+); consolidated pytest passes."
     )
     if non_code_scope:
         lines = ["How to finish:"]
@@ -104,9 +103,9 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             lines.append(ro_shell_line.rstrip("\n"))
         if push_only:
             lines.append(
-                "- Push-only lane: steers, contract, upstream results and checks are already here. "
-                "Among hive_* tools you only need hive_submit; do NOT poll the board or manage tasks. "
-                "hive_post is strictly for a real blocker when stuck — never routine hive_post(kind='info') progress narration."
+                "- Push-only lane: context and checks are already here; only hive_submit is needed. "
+                "do not poll the board or manage tasks. hive_post is strictly for a real blocker — "
+                "never routine hive_post(kind='info') narration; verified work auto-harvests on clean turn end."
             )
             lines.append(f"- One-call finish: {one_call}.")
         else:
@@ -117,7 +116,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             )
             lines.append("- One-call finish: attach artifacts, record facts, tick checklist items and hand off in that same call.")
         lines.append(craft_line)
-        lines.append("- Ending your turn pauses your session until someone addresses you.")
+        lines.append("- Ending your turn pauses your session.")
         return "\n".join(line for line in lines if line)
 
     files_part = ", files=[...]"
@@ -127,10 +126,9 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         patch_tip = "- Prefer patch for targeted edits to existing files. " if can_write else ""
         comm_tip = (
             patch_tip
-            + "- Push-only lane: steers, contract, upstream results and checks are already in this prompt; "
-            "do not poll the board or manage tasks. Your only required hive_* call is hive_submit; "
-            "hive_post is strictly for a real blocker when stuck — never routine hive_post(kind='info') progress narration, "
-            "and verified work auto-harvests on clean turn end."
+            + "- Push-only lane: context and checks are already here; do not poll the board or manage "
+            "tasks. Only hive_submit is required; hive_post is strictly for a real blocker — never "
+            "routine hive_post(kind='info') narration. Verified work auto-harvests on turn end."
         )
     else:
         comm_tip = (
@@ -141,11 +139,11 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     lines = ["How to finish:"]
     lines.append(
         (
-            f"- Stay inside your owned paths (use {scratch_dir} for any temporary {_temp_noun(c)}), "
+            f"- Stay inside your owned paths; scratch {scratch_dir} holds temporary {_temp_noun(c)}. "
             if can_write
             else ro_shell_line.rstrip("\n")
         )
-        + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=...{files_part}{ev_part})."
+        + f"{check_step}submit via hive_submit(outcome='done'|'fail'|'blocked', summary=...{files_part}{ev_part})."
     )
     lines.append(
         f"- One-call finish: {one_call}."
@@ -157,7 +155,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             "- Read shared commands/contracts with hive_memory(action='query'), message teammates with "
             "hive_post(to='@name', message=...), or set decision=True if blocked."
         )
-    lines.append("- Ending your turn pauses your session until someone addresses you.")
+    lines.append("- Ending your turn pauses your session.")
     return "\n".join(line for line in lines if line)
 
 
