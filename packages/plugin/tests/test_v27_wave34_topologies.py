@@ -597,7 +597,7 @@ def test_topo10_launch_plans_the_workflow_and_refuses_unknown_names(tool_env):
     conn = tool_env["conn"]
     ok = json.loads(
         tools.hive_scope(
-            {"action": "launch", "goal": "Fix the 500 on login", "workflow": "bugfix-fast", "profile": "P3"},
+            {"action": "launch", "goal": "Fix the 500 on login", "workflow": "bugfix-fast", "profile": "P3", "wait": False},
             session_id="w34_pri",
         )
     )
@@ -610,7 +610,7 @@ def test_topo10_launch_plans_the_workflow_and_refuses_unknown_names(tool_env):
     spec = json.loads((bus.scope_get(conn, scope_id) or {}).get("loop_spec_json") or "{}")
     assert spec["workflow"] == "bugfix-fast"
 
-    bad = json.loads(tools.hive_scope({"action": "launch", "goal": "x", "workflow": "no-such-flow"}, session_id="w34_pri"))
+    bad = json.loads(tools.hive_scope({"action": "launch", "goal": "x", "workflow": "no-such-flow", "wait": False}, session_id="w34_pri"))
     assert bad["ok"] is False and bad["error_code"] == "unknown_workflow"
     assert "tdd" in bad["known_workflows"] and "bugfix-fast" in bad["known_workflows"]
 
@@ -632,7 +632,7 @@ def test_topo10_a_workflow_declared_at_open_is_what_the_launch_plans(tool_env):
     assert opened["ok"] is True, opened
     scope_id = opened["scope_id"]
 
-    launched = json.loads(tools.hive_scope({"action": "launch", "goal": "Add a settings page with tests"}, session_id="w34_pri"))
+    launched = json.loads(tools.hive_scope({"action": "launch", "goal": "Add a settings page with tests", "wait": False}, session_id="w34_pri"))
     assert launched["ok"] is True, launched
     assert launched["workflow"]["name"] == "tdd"
     assert launched["workflow"]["steps"][:1] == ["red"]
@@ -643,7 +643,7 @@ def test_topo10_a_workflow_declared_at_open_is_what_the_launch_plans(tool_env):
     other = json.loads(tools.hive_scope({"action": "open", "goal": "Ship a fix", "workflow": "tdd"}, session_id="w34_coord"))
     assert other["ok"] is True, other
     overridden = json.loads(
-        tools.hive_scope({"action": "launch", "goal": "Ship a fix", "workflow": "bugfix-fast"}, session_id="w34_coord")
+        tools.hive_scope({"action": "launch", "goal": "Ship a fix", "workflow": "bugfix-fast", "wait": False}, session_id="w34_coord")
     )
     assert overridden["ok"] is True and overridden["workflow"]["name"] == "bugfix-fast"
 

@@ -71,6 +71,21 @@ from .runtime_kv import _persist_pending_wake_payload
 from .hermes_bridge import _get_pool_cls
 
 
+def _notify_sync_wait(scope_id: str = "", *, reason: str = "cancel") -> None:
+    """Wake any synchronous wait=True launch waiter blocked on *scope_id* (fail-safe)."""
+    try:
+        from . import sync_baton as _sb  # type: ignore[attr-defined]
+    except Exception:
+        try:
+            from _runner import sync_baton as _sb  # type: ignore[no-redef]
+        except Exception:
+            return
+    fn = getattr(_sb, "notify_scope_state_changed", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(str(scope_id or ""), reason=str(reason or ""))
+
+
 def _host_seams() -> Any:
     """TOOL-10: the host adapter's interfaces (never a direct host import)."""
     return _host_adapter.host_adapter()
@@ -910,6 +925,7 @@ def cancel_active_runner(
             _schedule_stuck_thread_detach(
                 scope_id, child_session, run_token=tok, delay_s=float(detach_stuck_s)
             )
+    _notify_sync_wait(str(scope_id or ""), reason="cancel")
     return signalled
 
 
@@ -1038,6 +1054,7 @@ def cancel_scope_runners(
             if rc_close and rc_conn is not None:
                 with contextlib.suppress(Exception):
                     rc_conn.close()
+    _notify_sync_wait(str(scope_id or ""), reason="cancel")
     return count
 
 
