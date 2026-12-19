@@ -57,6 +57,10 @@ __all__ = [
 #: outside this plugin's owned files changes state without signalling. It is not a poll
 #: loop: the loop sleeps in ``Condition.wait`` and does not touch SQLite unless it wakes.
 _SAFETY_WAKE_S = 5.0
+# Wave 30.2: Hermes aborts an in-flight tool call at its host tool timeout (420 s observed in the
+# lab TUI). Wait in bounded slices so we never get killed mid-baton; the timeout payload tells
+# Primary to re-enter with hive_scope(action='resume', wait=True) instead of polling status.
+_SYNC_WAIT_SLICE_S = 300.0
 
 _PARK_REASONS = frozenset({"pause", "wrap", "park", "stop", "interrupt", "ctrl_c", "detach"})
 _TERMINAL_STEP = frozenset({"done", "skipped", "cancelled", "canceled", "archived"})
@@ -1032,7 +1036,10 @@ def _timeout_payload(scope_id: str, options: Any, state: dict[str, Any], elapsed
         "elapsed_s": round(max(0.0, elapsed), 3),
         "resumption_idle_gap_s": 0.0,
         "sync_wait": _sync_meta(state, elapsed),
-        "next": "The swarm is still running; call hive_scope(action='resume', wait=True) to wait again.",
+        "next": (
+            "The swarm is still running (wait slice). Call hive_scope(action='resume', wait=True) "
+            "to keep waiting — do not poll status."
+        ),
     }
 
 
@@ -1279,7 +1286,8 @@ def run_scope_until_settled_or_blocked(
         return _error_payload(sid, "sync wait requires a scope_id and bus connection", state)
     if timeout_s < 0.0:
         timeout_s = 0.0
-    deadline = (started + timeout_s) if timeout_s > 0.0 else 0.0
+    wait_slice_s = min(timeout_s, _SYNC_WAIT_SLICE_S) if timeout_s > 0.0 else _SYNC_WAIT_SLICE_S
+    deadline = started + wait_slice_s
     sig = _signal_for(sid)
     with _REG_LOCK:
         _ACTIVE_WAITS[sid] = int(_ACTIVE_WAITS.get(sid, 0) or 0) + 1
