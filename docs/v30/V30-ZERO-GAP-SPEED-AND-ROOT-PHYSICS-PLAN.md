@@ -170,7 +170,7 @@ STAGE 3 (~45 min): Multi-Slot Parallel 4-Archetype Generalization Benchmark + `v
 
 * **Owner:** `@chore_integrator` + `@blinded_wave_verifier`.
 * **Execution Steps (Do NOT skip the Live Speed Canary before Stage 3!):**
-  1. Merge `Pod A`, `Pod B`, `Pod C`, and `Pod D` branches onto `v30-master`.
+  1. Merge `Pod A`, `Pod B`, `Pod C`, and `Pod D` branches onto `main`.
   2. Rebuild `packages/desktop/plugin.js` (`node packages/desktop/build.mjs`), run `pytest packages/plugin/tests -n auto -q`, `surface.test.mjs`, `browser_verify.mjs`, and `scripts/verify_doc_truth.py`.
   3. **RUN THE 10-MINUTE FAIL-FAST LIVE SPEED CANARY (`FUZZYAPP` Arm B in `hermes-lab`):**
      * Compare directly against `v0.29.0` Pair 1 Arm B (`1,129.62 s`, `144` tool calls, `47` `hive_*` calls, `338,349` in+out tokens, `6.66M` cache reads):
