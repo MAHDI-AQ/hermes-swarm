@@ -66,6 +66,7 @@ substitute. Follow the full runbook and report template in
 
 **hermes-swarm uses pre-1.0 semver `0.<minor>.<patch>` permanently.** It never uses a major version `>= 1` and never uses legacy `27.0.0` / `28.0.0`-style numbers.
 
+- **Single trunk `main`**: all work lands on `main`; release cuts are tags, not branches. Never create version-named trunk branches (`v28-master`, `v30-master`, …) or long-lived `release/x.y.z` branches.
 - **Patch octet for fixes**: `0.28.0 -> 0.28.1` for fixes; do not bump the middle number on every change.
 - **Release tags**: `v0.<minor>.<patch>` (for example `v0.28.0`).
 - **Legacy tags** are mapped in [`docs/VERSION-MAP.md`](docs/VERSION-MAP.md); old tags (`v27.0.0`, `v28.0.0`, …) are aliases/replacements, not separate releases.

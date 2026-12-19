@@ -34,6 +34,7 @@ and automation.
 
 ## Rules
 
+- **Trunk is `main`.** Versions are tags, never branches: no version-named trunk branches (`v28-master`, …) or long-lived `release/x.y.z` branches. Branch names in receipts before v0.30 are historical.
 - Release tags are `v0.<minor>.<patch>`.
 - Use the patch octet for fixes (`0.29.0 -> 0.29.1`); do not bump the middle number on every change.
 - Never use a major version `>= 1` and never use legacy `27.0.0` / `28.0.0`-style numbers.
