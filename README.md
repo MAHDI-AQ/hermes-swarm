@@ -9,24 +9,20 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it is a standalone plugin with no bridge runtime dependency.
 
-> **Status:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1
-> `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (the merge of `release/0.29.0`
-> `17d2173`), CI run `50415780589` 8/8 green, with a published non-draft GitHub Release
-> (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>); the version is in lockstep across `plugin.yaml`, `pyproject.toml`, both bundled
-> skills, the desktop package manifest, the rebuilt `plugin.js` (32 modules) and every Python
-> manifest-version fallback. Waves `29.0`–`29.5` are landed with their own pushed green 8/8 CI
-> runs (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`,
-> `50286930485`). **Wave 29.6's generalization benchmark is WAIVED (not passed):** all five
-> instruments were frozen and validated and attempts were executed, but no valid paired Arm A /
-> Arm B evidence exists, no judge was engaged and H1–H4 are not confirmed
-> ([docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md](docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md)).
-> The marketplace listing is not published and the checklist is **35/36 PASS** (row 33 open);
-> the catalog draft is pinned to R1 at R2. See
-> [docs/v29/IMPLEMENTATION-LOG.md](docs/v29/IMPLEMENTATION-LOG.md),
-> [docs/v29/COMPLETION-REPORT.md](docs/v29/COMPLETION-REPORT.md) and
-> [docs/v29/README.md](docs/v29/README.md) for the authoritative status.
-> **Release status:** `v0.29.0` is released and no release horizon is `in development`; the next
-> work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** `0.30.0` **release candidate** — the speed-wave release ships the synchronous
+> in-tool baton (`hive_scope(launch, wait=True)` with bounded resumable wait slices),
+> deterministic pre-computed judge bundles, RAM-first lean craft and a parallel benchmark
+> harness. The Stage 3 generalization matrix on `6604fb4` is complete and honest: hidden
+> acceptance parity (`92/92`, `89/90` vs `88/90`, `59/59`, `91/91`) and blind rubric B ≥ A on
+> all four archetypes (`+0.40`, `0.00`, `+0.35`, `+0.30`), but wall-clock/tool/token targets
+> were missed on all four (`1.53x–6.32x` wall) — see
+> [docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md](docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md),
+> [docs/consultation/12-v30-full-report.md](docs/consultation/12-v30-full-report.md) and
+> [docs/v30/IMPLEMENTATION-LOG.md](docs/v30/IMPLEMENTATION-LOG.md) for the authoritative status.
+> The previous release `v0.29.0` remains the latest tagged release until this release's tag is
+> cut after its green CI run; waves 29.0–29.6 were recorded against it. No release horizon is
+> `in development` for the v28 line (landed) and the next work is tracked in
+> [docs/ROADMAP.md](docs/ROADMAP.md).
 > The previous released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
 > before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
 > `d13d2d5`** on `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02,
