@@ -17,6 +17,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 try:
+    import contextlib
+except ImportError:  # pragma: no cover
+    contextlib = None  # type: ignore
+
+try:
     from . import layout, lease_desk, ledger
 except ImportError:  # pragma: no cover - flat fallback
     import layout  # type: ignore
@@ -129,6 +134,45 @@ def distill_lease(
 ) -> dict[str, Any]:
     """Compact distillation (findings, evidence, Ruled-Out Dead Ends) of one lease."""
     ld = Path(lease_dir)
+    if not ld.is_dir():
+        # Wave 30.1C RAM-first brain: a ram_ephemeral lease has no on-disk folder; distill
+        # from the in-memory brain state instead (zero IO).
+        scope_guess = ld.parent.parent.name if ld.parent.name == layout.LEASES_DIRNAME else ""
+        lid_guess = ld.name
+        ram_view: dict[str, Any] = {}
+        if scope_guess:
+            with contextlib.suppress(Exception):
+                ram_view = layout.ram_brain_view(scope_guess, lane_key=lid_guess)
+        if ram_view:
+            items = lease_desk.normalize_checklist(checklist) if checklist is not None else layout._norm_checklist_items(ram_view.get("checklist") or [])
+            notes = str(notes_text) if notes_text is not None else "\n".join(f"- {n}" for n in (ram_view.get("notes") or []))
+            done = [it for it in items if it.get("done")]
+            open_items = [it for it in items if not it.get("done")]
+            finding_lines = _as_lines(findings)
+            for it in done:
+                text = str(it.get("item") or "").strip()
+                proof = str(it.get("proof") or "").strip()
+                if text:
+                    finding_lines.append(f"{text}" + (f" — proof: {proof}" if proof else ""))
+            finding_lines += _as_lines(ram_view.get("findings"))
+            evidence_lines = _as_lines(evidence) + _as_lines(ram_view.get("evidence"))
+            for it in done:
+                proof = str(it.get("proof") or "").strip()
+                if proof:
+                    text = str(it.get("item") or "").strip()
+                    evidence_lines.append(f"{text}: {proof}" if text else proof)
+            dead_lines = _as_lines(dead_ends) + _as_lines(ram_view.get("dead_ends")) + _as_lines(ram_view.get("scope_dead_ends"))
+            return {
+                "lease_dir": str(ld),
+                "checklist": items,
+                "done": done,
+                "open": open_items,
+                "findings": _dedupe(finding_lines),
+                "evidence": _dedupe(evidence_lines),
+                "dead_ends": _dedupe(dead_lines),
+                "notes": notes,
+                "ram_ephemeral": True,
+            }
     items = (
         lease_desk.normalize_checklist(checklist)
         if checklist is not None
@@ -234,6 +278,27 @@ def fold_up_lease(
         return {"ok": False, "error": str(exc), "step_id": str(step_id), "role": str(role)}
     if ldir is None:
         return {"ok": True, "stateless": True, "helper": True, "role": str(role), "deleted": False}
+    with contextlib.suppress(Exception):
+        if layout.resolve_scope_storage_mode(scope_id, bus_root) == "ram_ephemeral":
+            distilled = distill_lease(ldir, dead_ends=dead_ends, findings=findings, evidence=evidence)
+            ram_res = layout.ram_brain_record_fold(
+                scope_id,
+                step_id,
+                role,
+                outcome=str(outcome),
+                dead_ends=distilled.get("dead_ends"),
+                findings=distilled.get("findings"),
+                evidence=distilled.get("evidence"),
+                attempt=attempt,
+            )
+            ram_res.update(
+                {
+                    "step_id": str(step_id),
+                    "role": str(role),
+                    "ws_slug": layout.ws_slug_of(ws_slug or "general"),
+                }
+            )
+            return ram_res
     if not ldir.is_dir():
         return {
             "ok": False,
@@ -658,10 +723,14 @@ def close_scope_fold(
     was_open = mission.is_dir()
     ws_summaries = _workstream_summaries(mission)
     all_ws = [s["ws_slug"] for s in ws_summaries]
-    all_findings = _dedupe([x for s in ws_summaries for x in s["findings"]])
-    all_evidence = _dedupe([x for s in ws_summaries for x in s["evidence"]])
+    ram_findings = layout.ram_brain_findings(scope_id)
+    ram_dead = layout.ram_brain_dead_ends(scope_id)
+    all_findings = _dedupe([x for s in ws_summaries for x in s["findings"]] + ram_findings)
+    all_evidence = _dedupe([x for s in ws_summaries for x in s["evidence"]] + layout.ram_brain_evidence(scope_id))
     explicit_dead = _as_lines(dead_ends)
-    all_dead = _dedupe([x for s in ws_summaries for x in s["dead_ends"]] + explicit_dead)
+    all_dead = _dedupe([x for s in ws_summaries for x in s["dead_ends"]] + explicit_dead + ram_dead)
+    with contextlib.suppress(Exception):
+        layout.flush_ram_brain_to_disk(scope_id, bus_root=bus_root, reason="scope_close")
 
     flips = _collect_verified(
         verified_items, verified, verified_ids, passed, ledger_updates, default_by=verified_by or "scope_close"
@@ -801,6 +870,7 @@ def close_scope_fold(
     if not mission.exists():
         leases_remaining = 0
     mission_gone = not mission.exists()
+    layout.clear_ram_brain(scope_id)
     return {
         "ok": bool(mission_gone or not remove_mission),
         "already_closed": False,

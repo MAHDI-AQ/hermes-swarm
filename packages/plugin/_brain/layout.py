@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -685,9 +686,17 @@ def lease_id(step_id: Any, role: Any) -> str:
 
 
 def lease_dir(bus_root: str | os.PathLike[str] | None, scope_id: Any, step_id: Any, role: Any) -> Path | None:
-    """Lease directory for a Worker/Judge seat; ``None`` for stateless Helpers."""
+    """Lease directory for a Worker/Judge seat; ``None`` for stateless Helpers.
+
+    Wave 30.1C: a ``ram_ephemeral`` scope has no on-disk lease folder at all, so ``None`` is
+    returned and the caller keeps COMPASS/CHECKLIST/NOTES in the in-memory brain state until
+    the scope auto-promotes to ``disk_durable``.
+    """
     if is_helper_role(role):
         return None
+    with contextlib.suppress(Exception):
+        if resolve_scope_storage_mode(scope_id, bus_root) == "ram_ephemeral":
+            return None
     return leases_root(bus_root, scope_id) / lease_id(step_id, role)
 
 
@@ -791,3 +800,740 @@ def ownership_report(paths: Iterable[str | os.PathLike[str]]) -> dict[str, list[
         owner = owner_for(p) or "unowned"
         report.setdefault(owner, []).append(str(p))
     return report
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Wave 30.1C — RAM-First Ephemeral Brain + seamless disk promotion
+# ═══════════════════════════════════════════════════════════════════════════
+# Short single-wave scopes keep COMPASS / CHECKLIST / Ruled-Out Dead Ends 100%
+# in memory (zero lease scratchpad files, zero COMPASS/NOTES read+write turns).
+# Long-horizon scopes (coordinator, multi-workstream, iterative_refinement,
+# magentic, multi-round campaigns, post_compaction, retry/replacement) are
+# classified ``disk_durable`` and get the full 3-tier physical durability.
+
+_RAM_LOCK = threading.RLock()
+_RAM_BRAIN: dict[str, dict[str, Any]] = {}
+_SCOPE_MODE_OVERRIDES: dict[str, str] = {}
+_COMPACTED_SCOPES: set[str] = set()
+_PROMOTED_SCOPES: set[str] = set()
+
+_PROMOTING_TOPOLOGIES = frozenset({"iterative_refinement", "magentic"})
+_RETRY_STATUSES = frozenset({"failed", "replaced", "retry", "retried", "blocked"})
+_WAVE_MARKER_KEYS = ("wave", "wave_index", "round", "round_index", "epoch", "epoch_index")
+
+
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return {}
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on", "y", "t")
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _step_workstream(step: dict[str, Any]) -> str:
+    pkt = _parse_json_obj(step.get("work_packet_json") or step.get("work_packet"))
+    return str(step.get("workstream") or pkt.get("workstream") or "").strip().lower()
+
+
+def _step_is_retry(step: dict[str, Any]) -> bool:
+    if not isinstance(step, dict):
+        return False
+    if _int_or_zero(step.get("attempt") or 1) > 1:
+        return True
+    if _int_or_zero(step.get("previous_attempt")) > 0 or _int_or_zero(step.get("retry_count")) > 0:
+        return True
+    status = str(step.get("status") or "").strip().lower()
+    if status in _RETRY_STATUSES:
+        return True
+    pkt = _parse_json_obj(step.get("work_packet_json") or step.get("work_packet"))
+    if any(_as_bool(pkt.get(k)) for k in ("retry", "replaced", "is_retry", "promote_to_disk")):
+        return True
+    return _int_or_zero(pkt.get("attempt") or 1) > 1
+
+
+def _scope_has_campaign_markers(scope: dict[str, Any], lp: dict[str, Any]) -> bool:
+    merged = {**lp, **{k: scope.get(k) for k in scope if k not in ("loop_spec_json", "vision_anchor_json")}}
+    if _int_or_zero(merged.get("max_epochs")) > 1 or _int_or_zero(merged.get("epoch")) > 1 or _int_or_zero(merged.get("round")) > 1:
+        return True
+    if str(merged.get("mode") or "").strip().lower() in ("metric", "overnight", "campaign"):
+        return True
+    for key in ("campaign_id", "campaign", "campaign_rounds", "rounds", "waves", "wave_count", "multi_round", "multi_wave"):
+        val = merged.get(key)
+        if key in ("multi_round", "multi_wave"):
+            if _as_bool(val):
+                return True
+        elif isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 1:
+            return True
+        elif isinstance(val, (list, tuple)) and len(val) > 1:
+            return True
+        elif str(val or "").strip() and key in ("campaign_id", "campaign"):
+            return True
+    return False
+
+
+def brain_storage_mode(scope: Any, steps: Any = None, *, force_disk: bool = False) -> str:
+    """Classify a scope as ``"ram_ephemeral"`` or ``"disk_durable"`` (frozen v30 contract).
+
+    Default is ``ram_ephemeral`` for a single-wave DAG with ``needs_coordinator=False``. It
+    auto-promotes to ``disk_durable`` on ``post_compaction``, any step retry/replacement,
+    ``needs_coordinator=True``, multiple workstreams, ``iterative_refinement``/``magentic``
+    topologies, and multi-round campaigns.
+    """
+    if force_disk:
+        return "disk_durable"
+    scope_d = scope if isinstance(scope, dict) else {}
+    lp = _parse_json_obj(scope_d.get("loop_spec_json")) or _parse_json_obj(scope_d.get("loop_spec"))
+    merged = dict(lp)
+    for key in ("needs_coordinator", "topology", "selected_topology", "orchestration_mode", "mode", "campaign_id", "max_epochs"):
+        if key in scope_d and scope_d.get(key) is not None:
+            merged.setdefault(key, scope_d[key])
+    sid = str(scope_d.get("scope_id") or "").strip()
+    if sid and (sid in _COMPACTED_SCOPES or sid in _PROMOTED_SCOPES):
+        return "disk_durable"
+    with _RAM_LOCK:
+        override = _SCOPE_MODE_OVERRIDES.get(sid) if sid else None
+    if override == "disk_durable":
+        return "disk_durable"
+    if override == "ram_ephemeral":
+        return "ram_ephemeral"
+    if _as_bool(merged.get("needs_coordinator")):
+        return "disk_durable"
+    if str(merged.get("launch_mode") or "").strip().lower() == "coordinator":
+        return "disk_durable"
+    topo = str(
+        merged.get("topology") or merged.get("selected_topology") or merged.get("orchestration_mode") or ""
+    ).strip().lower().replace("-", "_").replace(" ", "_")
+    if topo in _PROMOTING_TOPOLOGIES:
+        return "disk_durable"
+    if _scope_has_campaign_markers(scope_d, lp):
+        return "disk_durable"
+    # Multi-workstream scopes always get physical durability.
+    workstreams: set[str] = set()
+    ws_raw = scope_d.get("workstreams")
+    if isinstance(ws_raw, (list, tuple, set)):
+        workstreams.update(str(w or "").strip().lower() for w in ws_raw if str(w or "").strip())
+    plan = _parse_json_obj(scope_d.get("plan_json"))
+    if isinstance(plan.get("workstreams"), (list, tuple)):
+        workstreams.update(str(w or "").strip().lower() for w in plan.get("workstreams") or [] if str(w or "").strip())
+    if len(workstreams) > 1:
+        return "disk_durable"
+    steps_list = [s for s in (steps or []) if isinstance(s, dict)] if isinstance(steps, (list, tuple, set)) else []
+    for step in steps_list:
+        if _step_is_retry(step):
+            return "disk_durable"
+        ws = _step_workstream(step)
+        if ws:
+            workstreams.add(ws)
+        for key in _WAVE_MARKER_KEYS:
+            if _int_or_zero(step.get(key)) > 1:
+                return "disk_durable"
+        pkt = _parse_json_obj(step.get("work_packet_json") or step.get("work_packet"))
+        for key in _WAVE_MARKER_KEYS:
+            if _int_or_zero(pkt.get(key)) > 1:
+                return "disk_durable"
+    if len(workstreams) > 1:
+        return "disk_durable"
+    return "ram_ephemeral"
+
+
+def register_scope_storage_mode(scope_id: Any, mode: str | None = None) -> str:
+    """Pin/reset a scope's storage mode (``None`` clears the override)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return ""
+    with _RAM_LOCK:
+        if mode is None:
+            _SCOPE_MODE_OVERRIDES.pop(sid, None)
+        else:
+            norm = str(mode).strip().lower()
+            if norm in ("ram_ephemeral", "disk_durable"):
+                _SCOPE_MODE_OVERRIDES[sid] = norm
+                if norm == "disk_durable":
+                    _PROMOTED_SCOPES.add(sid)
+                return norm
+    return str(mode or "").strip().lower()
+
+
+def note_scope_compaction(scope_id: Any, *, bus_root: Any = None) -> str:
+    """Promote a scope to ``disk_durable`` after context compaction (flushes RAM state)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return ""
+    with _RAM_LOCK:
+        _COMPACTED_SCOPES.add(sid)
+        _PROMOTED_SCOPES.add(sid)
+        _SCOPE_MODE_OVERRIDES[sid] = "disk_durable"
+    flush_ram_brain_to_disk(sid, bus_root=bus_root, reason="post_compaction")
+    return "disk_durable"
+
+
+def _scope_row_and_steps_from_db(
+    scope_id: str,
+    bus_root: Any = None,
+    *,
+    conn: Any = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read-only lookup of one scope row + its steps (fail-safe; never writes)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}, []
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT * FROM scopes WHERE scope_id = ?", (sid,)).fetchone()
+            if row is not None:
+                scope = dict(row)
+                steps = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM steps WHERE scope_id = ? ORDER BY step_id ASC", (sid,)
+                    ).fetchall()
+                ]
+                return scope, steps
+        except Exception:
+            pass
+        return {}, []
+    roots: list[Path] = []
+    if str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip():
+        db_env = Path(str(os.environ["HERMES_SWARM_DB_PATH"])).expanduser()
+        if db_env.is_file():
+            roots.append(db_env)
+    base = Path(bus_root).expanduser() if bus_root is not None else default_bus_root()
+    roots.append(base / "swarm_bus.db" if base.is_dir() or base.suffix.lower() != ".db" else base)
+    for db_path in roots:
+        if not db_path.is_file():
+            continue
+        try:
+            uri = "file:" + db_path.as_posix().replace("?", "%3F") + "?mode=ro"
+            c = sqlite3.connect(uri, uri=True, timeout=0.25)
+            c.row_factory = sqlite3.Row
+            try:
+                row = c.execute("SELECT * FROM scopes WHERE scope_id = ?", (sid,)).fetchone()
+                if row is None:
+                    continue
+                scope = dict(row)
+                steps = [
+                    dict(r)
+                    for r in c.execute(
+                        "SELECT * FROM steps WHERE scope_id = ? ORDER BY step_id ASC", (sid,)
+                    ).fetchall()
+                ]
+                return scope, steps
+            finally:
+                c.close()
+        except Exception:
+            continue
+    return {}, []
+
+
+def _explicit_single_wave(scope: dict[str, Any]) -> bool:
+    """True when the scope row explicitly declares the lean Primary-direct contract."""
+    if not isinstance(scope, dict) or not scope:
+        return False
+    lp = _parse_json_obj(scope.get("loop_spec_json")) or _parse_json_obj(scope.get("loop_spec"))
+    if lp.get("needs_coordinator") is False or scope.get("needs_coordinator") is False:
+        return True
+    if str(lp.get("launch_mode") or "").strip().lower() == "primary_direct":
+        return True
+    if str(scope.get("launch_mode") or "").strip().lower() == "primary_direct":
+        return True
+    return False
+
+
+def resolve_scope_storage_mode(
+    scope_id: Any,
+    bus_root: Any = None,
+    *,
+    steps: Any = None,
+    force_disk: bool = False,
+    conn: Any = None,
+) -> str:
+    """Resolve the live storage mode for *scope_id* (auto-promotes + flushes RAM state).
+
+    Legacy/low-level callers without a scope row in the bus DB stay ``disk_durable`` so the
+    direct durable-path APIs keep their historical behaviour.
+    """
+    sid = str(scope_id or "").strip()
+    if not sid or force_disk:
+        return "disk_durable"
+    with _RAM_LOCK:
+        if sid in _COMPACTED_SCOPES or sid in _PROMOTED_SCOPES:
+            return "disk_durable"
+        override = _SCOPE_MODE_OVERRIDES.get(sid)
+    if override == "ram_ephemeral":
+        return "ram_ephemeral"
+    if override == "disk_durable":
+        return "disk_durable"
+    scope, db_steps = _scope_row_and_steps_from_db(sid, bus_root, conn=conn)
+    if not scope:
+        return "disk_durable"
+    use_steps = steps if steps is not None else db_steps
+    # A scope that never declared the lean contract (legacy rows / tests) keeps disk brains.
+    if not _explicit_single_wave(scope):
+        mode = brain_storage_mode(scope, use_steps)
+        if mode == "ram_ephemeral":
+            return "disk_durable"
+    mode = brain_storage_mode(scope, use_steps)
+    if mode == "disk_durable":
+        with _RAM_LOCK:
+            was_ram = sid in _RAM_BRAIN
+            _PROMOTED_SCOPES.add(sid)
+        if was_ram:
+            flush_ram_brain_to_disk(sid, bus_root=bus_root, scope=scope, reason="promotion")
+    return mode
+
+
+# ── in-memory brain state ───────────────────────────────────────────────────
+def _norm_checklist_items(items: Any, *, objective: str = "") -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if isinstance(items, (str, dict)):
+        items = [items]
+    for raw in items or []:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text:
+                out.append({"item": text, "done": False, "proof": ""})
+        elif isinstance(raw, dict):
+            text = str(raw.get("item") or raw.get("title") or raw.get("text") or "").strip()
+            if text:
+                out.append(
+                    {
+                        "item": text,
+                        "done": bool(raw.get("done")),
+                        "proof": str(raw.get("proof") or raw.get("evidence") or ""),
+                    }
+                )
+    if not out and str(objective or "").strip():
+        out.append({"item": str(objective).strip(), "done": False, "proof": ""})
+    return out
+
+
+def _dedupe_strs(values: Any) -> list[str]:
+    out: list[str] = []
+    items = values if isinstance(values, (list, tuple, set)) else ([values] if values else [])
+    for raw in items:
+        for line in str(raw or "").splitlines():
+            text = line.strip().lstrip("-*+ ").strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
+def ram_brain_state(scope_id: Any, *, create: bool = False) -> dict[str, Any]:
+    """Return the in-memory brain state for *scope_id* (optionally creating it)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}
+    with _RAM_LOCK:
+        st = _RAM_BRAIN.get(sid)
+        if st is None and create:
+            st = {
+                "scope_id": sid,
+                "project_root": "",
+                "objective": "",
+                "goal": "",
+                "leases": {},
+                "steps": {},
+                "dead_ends": [],
+                "findings": [],
+                "evidence": [],
+                "carry": {},
+                "created_ts": utc_ts(),
+            }
+            _RAM_BRAIN[sid] = st
+        return dict(st) if st is not None else {}
+
+
+def ram_brain_init(scope_id: Any, *, project_root: str = "", goal: str = "", scope: Any = None) -> dict[str, Any]:
+    """Initialise/merge the RAM brain for a single-wave scope."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}
+    with _RAM_LOCK:
+        st = _RAM_BRAIN.setdefault(
+            sid,
+            {
+                "scope_id": sid,
+                "project_root": "",
+                "objective": "",
+                "goal": "",
+                "leases": {},
+                "steps": {},
+                "dead_ends": [],
+                "findings": [],
+                "evidence": [],
+                "carry": {},
+                "created_ts": utc_ts(),
+            },
+        )
+        root = str(project_root or "").strip()
+        if not root and isinstance(scope, dict):
+            lp = _parse_json_obj(scope.get("loop_spec_json")) or _parse_json_obj(scope.get("loop_spec"))
+            root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
+        if root and not st.get("project_root"):
+            st["project_root"] = root
+        g = str(goal or "").strip()
+        if not g and isinstance(scope, dict):
+            va = _parse_json_obj(scope.get("vision_anchor_json")) or _parse_json_obj(scope.get("vision_anchor"))
+            g = str(va.get("goal") or va.get("objective") or va or "").strip() if isinstance(va, dict) else str(va or "").strip()
+        if g and not st.get("goal"):
+            st["goal"] = g
+        return dict(st)
+
+
+def ram_brain_register_step(
+    scope_id: Any,
+    step_id: Any,
+    *,
+    role: str = "",
+    lane_key: str = "",
+    objective: str = "",
+    allowed_paths: Any = None,
+    reporting_line: str = "",
+    dead_ends: Any = None,
+    checklist: Any = None,
+    project_root: str = "",
+    goal: str = "",
+) -> dict[str, Any]:
+    """Upsert one seat's COMPASS/CHECKLIST/Ruled-Out Dead Ends in RAM (zero disk writes)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {}
+    ram_brain_init(sid, project_root=project_root, goal=goal)
+    role_s = str(role or lane_key or "worker").strip()
+    try:
+        lid = lease_id(step_id, role_s)
+    except ValueError:
+        lid = f"{step_slug(step_id)}_{role_slug(role_s)}"
+    with _RAM_LOCK:
+        st = _RAM_BRAIN[sid]
+        leases = st.setdefault("leases", {})
+        rec = leases.get(lid)
+        if not isinstance(rec, dict):
+            rec = {
+                "lease_id": lid,
+                "step_id": str(step_id),
+                "role": role_s,
+                "lane_key": str(lane_key or "").strip(),
+                "objective": "",
+                "allowed_paths": [],
+                "reporting_line": reporting_line or "@coordinator",
+                "checklist": [],
+                "notes": [],
+                "dead_ends": [],
+                "findings": [],
+                "evidence": [],
+                "folded": [],
+            }
+            leases[lid] = rec
+        if objective:
+            rec["objective"] = str(objective).strip()
+        if lane_key:
+            rec["lane_key"] = str(lane_key).strip()
+        if allowed_paths:
+            rec["allowed_paths"] = [str(p) for p in allowed_paths if str(p or "").strip()]
+        if reporting_line:
+            rec["reporting_line"] = str(reporting_line)
+        inherited = _dedupe_strs(st.get("dead_ends"))
+        for d in _dedupe_strs(dead_ends):
+            if d not in rec["dead_ends"]:
+                rec["dead_ends"].append(d)
+            if d not in st.setdefault("dead_ends", []):
+                st["dead_ends"].append(d)
+        for d in inherited:
+            if d not in rec["dead_ends"]:
+                rec["dead_ends"].append(d)
+        if checklist is not None:
+            rec["checklist"] = _norm_checklist_items(checklist, objective=str(rec.get("objective") or objective))
+        elif not rec.get("checklist") and objective:
+            rec["checklist"] = _norm_checklist_items(None, objective=objective)
+        st.setdefault("steps", {})[f"{step_id}"] = lid
+        return dict(rec)
+
+
+def ram_brain_list_seats(scope_id: Any) -> list[dict[str, Any]]:
+    st = ram_brain_state(scope_id)
+    leases = st.get("leases") if isinstance(st.get("leases"), dict) else {}
+    return [dict(v) for v in leases.values() if isinstance(v, dict)]
+
+
+def ram_brain_view(scope_id: Any, *, step_id: Any = None, role: str = "", lane_key: str = "") -> dict[str, Any]:
+    """Return the seat view used by pulses/packets (objective, allowed, checklist, dead ends)."""
+    st = ram_brain_state(scope_id)
+    if not st:
+        return {}
+    leases = st.get("leases") if isinstance(st.get("leases"), dict) else {}
+    rec: dict[str, Any] | None = None
+    if step_id is not None and str(step_id).strip():
+        for cand in leases.values():
+            if isinstance(cand, dict) and str(cand.get("step_id")) == str(step_id):
+                rec = cand
+                break
+    if rec is None and (lane_key or role):
+        want_lane = str(lane_key or "").strip().lower().lstrip("@")
+        want_role = str(role or "").strip().lower()
+        for cand in leases.values():
+            if not isinstance(cand, dict):
+                continue
+            if want_lane and str(cand.get("lane_key") or "").strip().lower() == want_lane:
+                rec = cand
+                break
+            if want_role and str(cand.get("role") or "").strip().lower() == want_role:
+                rec = cand
+                break
+    if rec is None and len(leases) == 1:
+        rec = next(iter(leases.values()))
+    if rec is None:
+        return {}
+    out = dict(rec)
+    out.setdefault("dead_ends", [])
+    out.setdefault("checklist", [])
+    out["scope_dead_ends"] = list(st.get("dead_ends") or [])
+    return out
+
+
+def ram_brain_record_fold(
+    scope_id: Any,
+    step_id: Any,
+    role: str,
+    *,
+    outcome: str = "done",
+    dead_ends: Any = None,
+    findings: Any = None,
+    evidence: Any = None,
+    attempt: int | None = None,
+) -> dict[str, Any]:
+    """Fold one seat's RAM lease into RAM scope state (mirrors disk fold-up with zero IO)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "scope_id required"}
+    st = ram_brain_init(sid)
+    with _RAM_LOCK:
+        st = _RAM_BRAIN[sid]
+        leases = st.setdefault("leases", {})
+        try:
+            lid = lease_id(step_id, role)
+        except ValueError:
+            lid = ""
+        rec = leases.get(lid) if lid else None
+        if not isinstance(rec, dict):
+            # match by step_id as fallback
+            for cand in leases.values():
+                if isinstance(cand, dict) and str(cand.get("step_id")) == str(step_id):
+                    rec = cand
+                    lid = str(cand.get("lease_id") or lid)
+                    break
+        if not isinstance(rec, dict):
+            rec = {"lease_id": lid, "step_id": str(step_id), "role": str(role), "checklist": [], "notes": [], "dead_ends": [], "findings": [], "evidence": [], "folded": []}
+            if lid:
+                leases[lid] = rec
+        check_done = [it for it in (rec.get("checklist") or []) if isinstance(it, dict) and it.get("done")]
+        f_lines = _dedupe_strs(findings) + [
+            f"{str(it.get('item') or '').strip()}" + (f" — proof: {str(it.get('proof') or '').strip()}" if str(it.get('proof') or '').strip() else "")
+            for it in check_done
+            if str(it.get("item") or "").strip()
+        ]
+        e_lines = _dedupe_strs(evidence) + [
+            f"{str(it.get('item') or '').strip()}: {str(it.get('proof') or '').strip()}"
+            for it in check_done
+            if str(it.get("proof") or "").strip()
+        ]
+        d_lines = _dedupe_strs(dead_ends) + _dedupe_strs(rec.get("dead_ends"))
+        for d in d_lines:
+            if d not in st["dead_ends"]:
+                st["dead_ends"].append(d)
+        for f in f_lines:
+            if f and f not in st["findings"]:
+                st["findings"].append(f)
+        for e in e_lines:
+            if e and e not in st["evidence"]:
+                st["evidence"].append(e)
+        att = int(attempt) if attempt is not None else max(1, int(rec.get("last_attempt") or 1))
+        rec.setdefault("folded", []).append({"attempt": att, "outcome": str(outcome), "folded_ts": utc_ts(), "lease_id": lid})
+        rec["last_attempt"] = max(int(rec.get("last_attempt") or 0), att)
+        carry = st.setdefault("carry", {})
+        if lid:
+            carry[lid] = {"dead_ends": list(st["dead_ends"]), "last_attempt": att, "ws_slug": rec.get("ws_slug") or "general"}
+        return {
+            "ok": True,
+            "ram_ephemeral": True,
+            "lease_id": lid,
+            "lease_dir": "",
+            "attempt": att,
+            "outcome": str(outcome),
+            "findings": _dedupe_strs(f_lines),
+            "evidence_lines": _dedupe_strs(e_lines),
+            "dead_ends": _dedupe_strs(d_lines),
+            "carried_dead_ends": list(st["dead_ends"]),
+            "deleted": False,
+            "deleted_lease_dir": False,
+        }
+
+
+def ram_brain_dead_ends(scope_id: Any) -> list[str]:
+    st = ram_brain_state(scope_id)
+    return _dedupe_strs(st.get("dead_ends")) if st else []
+
+
+def ram_brain_findings(scope_id: Any) -> list[str]:
+    st = ram_brain_state(scope_id)
+    return _dedupe_strs(st.get("findings")) if st else []
+
+
+def ram_brain_evidence(scope_id: Any) -> list[str]:
+    st = ram_brain_state(scope_id)
+    return _dedupe_strs(st.get("evidence")) if st else []
+
+
+def clear_ram_brain(scope_id: Any) -> None:
+    with _RAM_LOCK:
+        _RAM_BRAIN.pop(str(scope_id or "").strip(), None)
+
+
+def reset_ram_brain_for_tests() -> None:
+    with _RAM_LOCK:
+        _RAM_BRAIN.clear()
+        _SCOPE_MODE_OVERRIDES.clear()
+        _COMPACTED_SCOPES.clear()
+        _PROMOTED_SCOPES.clear()
+
+
+def _render_ram_compass(rec: dict[str, Any], scope_id: str) -> str:
+    dead = _dedupe_strs(rec.get("dead_ends"))
+    return (
+        f"# Compass — {rec.get('step_id') or ''} · {rec.get('role') or 'worker'}\n\n"
+        f"<!-- hermes-swarm:brain:ram-first scope={scope_id} -->\n"
+        f"## 2. My Exact Deliverable Objective\n{str(rec.get('objective') or '').strip()}\n\n"
+        f"## 3. My Allowed Paths / Remote SSH Target\n"
+        f"- Allowed paths: {', '.join(rec.get('allowed_paths') or []) or '(workspace defaults)'}\n\n"
+        f"## 5. My Reporting Line (@lead / @coordinator)\n- Report to: {rec.get('reporting_line') or '@coordinator'}\n\n"
+        f"## Ruled-Out Dead Ends\n" + ("\n".join(f"- {d}" for d in dead) if dead else "- (none recorded)") + "\n"
+    )
+
+
+def flush_ram_brain_to_disk(
+    scope_id: Any,
+    *,
+    bus_root: Any = None,
+    project_root: str = "",
+    scope: Any = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Materialise RAM brain state to ``.swarm/brain/*`` + lease files (promotion/close)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "scope_id required"}
+    with _RAM_LOCK:
+        st = dict(_RAM_BRAIN.get(sid) or {})
+    if not st:
+        return {"ok": True, "scope_id": sid, "flushed": False, "reason": "empty"}
+    root = str(project_root or st.get("project_root") or "").strip()
+    if not root and isinstance(scope, dict):
+        lp = _parse_json_obj(scope.get("loop_spec_json")) or _parse_json_obj(scope.get("loop_spec"))
+        root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
+    written: list[str] = []
+    if root and Path(root).is_dir():
+        info = ensure_project_brain(root)
+        if info.get("ok"):
+            written.extend(info.get("created") or [])
+        bd = Path(info.get("brain_dir") or (Path(root) / SWARM_DIRNAME / BRAIN_DIRNAME))
+        goal_txt = str(st.get("goal") or st.get("objective") or "").strip()
+        dead = _dedupe_strs(st.get("dead_ends"))
+        findings = _dedupe_strs(st.get("findings"))
+        if goal_txt or dead or findings:
+            iso = now_iso()
+            lines = [f"## Handover — {iso} — scope {sid} (RAM flush: {reason or 'promotion'})", "", "### Summary"]
+            lines.append(goal_txt or "(RAM-first single-wave scope flushed on promotion)")
+            lines.append("")
+            lines.append("### Completed & Verified")
+            if findings:
+                lines.extend(f"- {f}" for f in findings[:16])
+            else:
+                lines.append("- (none recorded)")
+            lines.append("")
+            lines.append("### Ruled-Out Dead Ends")
+            if dead:
+                lines.extend(f"- {d}" for d in dead[:16])
+            else:
+                lines.append("- (none recorded)")
+            block = "\n".join(lines).strip() + "\n"
+            handover_path = bd / HANDOVER_FILENAME
+            existing = read_text(handover_path, "")
+            if not existing.strip():
+                existing = build_handover_header().rstrip() + "\n\n"
+            if block not in existing:
+                if atomic_write_text(handover_path, existing.rstrip() + "\n\n" + block):
+                    written.append(str(handover_path))
+    leases = st.get("leases") if isinstance(st.get("leases"), dict) else {}
+    for rec in leases.values():
+        if not isinstance(rec, dict):
+            continue
+        lid = str(rec.get("lease_id") or "").strip()
+        if not lid:
+            continue
+        ldir = leases_root(bus_root, sid) / lid
+        try:
+            ldir.mkdir(parents=True, exist_ok=True)
+            (ldir / RAW_LOGS_DIRNAME).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        compass_path = ldir / COMPASS_FILENAME
+        if not compass_path.exists() and atomic_write_text(compass_path, _render_ram_compass(rec, sid)):
+            written.append(str(compass_path))
+        checklist_path = ldir / CHECKLIST_FILENAME
+        if not checklist_path.exists() and atomic_write_json(checklist_path, rec.get("checklist") or []):
+            written.append(str(checklist_path))
+        notes_path = ldir / NOTES_FILENAME
+        if not notes_path.exists():
+            notes_lines = ["# Notes — RAM-first brain (promoted to disk)", "", "## Observations"]
+            notes_lines.extend(f"- {n}" for n in (rec.get("notes") or []))
+            notes_lines += ["", "## Ruled-Out Dead Ends"]
+            notes_lines.extend(f"- {d}" for d in _dedupe_strs(rec.get("dead_ends")))
+            if atomic_write_text(notes_path, "\n".join(notes_lines).rstrip() + "\n"):
+                written.append(str(notes_path))
+    with _RAM_LOCK:
+        if sid in _RAM_BRAIN:
+            _RAM_BRAIN[sid]["flushed"] = True
+            _RAM_BRAIN[sid]["flushed_ts"] = utc_ts()
+    return {"ok": True, "scope_id": sid, "flushed": True, "reason": reason, "written": written}
+
+
+def promote_scope_to_disk(
+    scope_id: Any,
+    *,
+    reason: str = "",
+    bus_root: Any = None,
+    project_root: str = "",
+    scope: Any = None,
+    steps: Any = None,
+) -> dict[str, Any]:
+    """Explicitly promote a RAM scope to ``disk_durable`` and flush its brain state."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "scope_id required"}
+    with _RAM_LOCK:
+        _PROMOTED_SCOPES.add(sid)
+        _SCOPE_MODE_OVERRIDES[sid] = "disk_durable"
+    res = flush_ram_brain_to_disk(sid, bus_root=bus_root, project_root=project_root, scope=scope, reason=reason)
+    res["mode"] = "disk_durable"
+    return res
+
