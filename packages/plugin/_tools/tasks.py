@@ -1,4 +1,8 @@
-"""Swarm tools submodule: tasks."""
+"""Swarm tools submodule: tasks.
+
+Note: ``hive_scope(action='launch')`` accepts ``wait`` / ``detach`` / ``timeout_s`` (0 = unlimited);
+those launch options are handled by ``_tools.scope`` / the sync baton seam.
+"""
 from __future__ import annotations
 
 import contextlib, fnmatch, json, os, time
@@ -6,6 +10,50 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ._ref import tools_ref as _t
+
+#: Wave 30.1C schema-vs-handler parity marker for hive_scope launch args.
+_HIVE_SCOPE_LAUNCH_OPTS = ("wait", "detach", "timeout_s")
+
+
+def _safe_lease_paths(raw: Any) -> tuple[list[str], list[Any]]:
+    """Extract usable path strings from a lease ``paths`` argument.
+
+    Wave 30.1C: a model sometimes passes unrelated objects (e.g. ``{cmd, exit_code,
+    output_summary}`` records) inside ``paths``. Keep only string-coercible entries and
+    objects carrying a real path key; never accept junk as a path.
+    """
+    if raw is None:
+        return [], []
+    if isinstance(raw, str) or not isinstance(raw, (list, tuple)):
+        try:
+            return list(_t._str_list(raw)), []
+        except Exception:
+            pass
+    usable: list[str] = []
+    ignored: list[Any] = []
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    for item in items:
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            text = str(item)
+        elif isinstance(item, dict):
+            text = ""
+            for key in ("path", "file", "filename", "glob", "item", "pattern", "name", "target"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    text = val.strip()
+                    break
+            if not text:
+                ignored.append(item)
+                continue
+        else:
+            ignored.append(item)
+            continue
+        if text and text not in usable:
+            usable.append(text)
+    return usable, ignored
+
 
 def _is_task_owner_or_coord(
     conn: Any,
@@ -810,7 +858,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
 
     if action == "lease":
         op = _t._text(args.get("op"), "op", limit=24).strip().lower()
-        paths = _t._str_list(args.get("paths"))
+        paths, ignored_path_entries = _safe_lease_paths(args.get("paths"))
         if op not in ("renew", "release", "transfer", "history", "wait_status", "wait_cancel"):
             return _t._fail("op must be one of: renew, release, transfer, history, wait_status, wait_cancel")
         if op in ("wait_status", "wait_cancel"):
@@ -850,6 +898,13 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         release_all = bool(_t._parse_bool(args.get("all"), False))
         task_rel_ref = args.get("task")
         if not paths and not (op == "release" and (release_all or (task_rel_ref is not None and str(task_rel_ref).strip()))):
+            if ignored_path_entries:
+                return _t._fail(
+                    "paths contains no usable file paths for action='lease' (entries looked like non-path records)",
+                    error_code="invalid_paths",
+                    ignored=ignored_path_entries[:5],
+                    next="Pass paths=['src/a.py'] with real file paths or {path: 'src/a.py'} objects — never check records.",
+                )
             return _t._fail("paths is required for action='lease'")
         ttl_s = _t._int(args.get("ttl_s"), 600, low=30, high=3600)
         holder = canon_caller or session_id or caller_name

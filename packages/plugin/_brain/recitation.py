@@ -294,10 +294,18 @@ def note_compaction(session_id: str) -> None:
     sid = str(session_id or "").strip()
     if not sid:
         return
+    scope_id = ""
     with _STATE_LOCK:
         st = _state_for(sid)
         st["force"] = True
         st["compaction"] = True
+        scope_id = str(st.get("scope_id") or "").strip()
+    if scope_id:
+        # Wave 30.1C: compaction is a disk-durable promotion point; flush the RAM brain.
+        try:
+            layout.note_scope_compaction(scope_id)
+        except Exception:
+            pass
 
 
 def note_spill(session_id: str) -> None:
@@ -560,7 +568,7 @@ def _lead_pulse(workstream_dir: str, *, lane_statuses: str = "") -> list[str]:
     return lines
 
 
-def _worker_pulse(lease_dir: str, *, is_helper: bool = False) -> list[str]:
+def _worker_pulse(lease_dir: str, *, is_helper: bool = False, ram_view: dict[str, Any] | None = None, ram_mode: bool = False) -> list[str]:
     lease = Path(lease_dir) if lease_dir else None
     objective = ""
     allowed = ""
@@ -568,7 +576,18 @@ def _worker_pulse(lease_dir: str, *, is_helper: bool = False) -> list[str]:
     dead: list[str] = []
     done_n = total = 0
     remaining: list[str] = []
-    if lease is not None:
+    if ram_view:
+        ram_mode = True
+        objective = _flat(str(ram_view.get("objective") or ""), 120)
+        allowed = _flat("; ".join(str(p) for p in (ram_view.get("allowed_paths") or []) if str(p or "").strip()), 110)
+        report_to = _flat(str(ram_view.get("reporting_line") or ""), 70)
+        dead = list(dict.fromkeys(str(d) for d in (ram_view.get("dead_ends") or []) if str(d or "").strip()))
+        items = [it for it in (ram_view.get("checklist") or []) if isinstance(it, dict)]
+        if items:
+            total = len(items)
+            done_n = sum(1 for it in items if it.get("done"))
+            remaining = [str(it.get("item") or "").strip() for it in items if not it.get("done") and str(it.get("item") or "").strip()]
+    elif lease is not None:
         compass = _read_text(lease / layout.COMPASS_FILENAME)
         objective = _first_section_line(
             compass, ("my exact deliverable objective", "deliverable objective"), limit=120
@@ -606,7 +625,12 @@ def _worker_pulse(lease_dir: str, *, is_helper: bool = False) -> list[str]:
     if dead:
         lines.append("Ruled-Out Dead Ends: " + " | ".join(_flat(d, 70) for d in dead[:2]))
     if not objective and not total and not dead:
-        lines.append("Read COMPASS.md and CHECKLIST.json before continuing; log dead ends in NOTES.md.")
+        if ram_mode:
+            lines.append("Brain is RAM-first: objective and checklist are injected automatically; no COMPASS/CHECKLIST/NOTES scratchpad files exist.")
+        else:
+            lines.append("Read COMPASS.md and CHECKLIST.json before continuing; log dead ends in NOTES.md.")
+    elif ram_mode:
+        lines.append("Brain (RAM-first): state is injected live — do not read/write COMPASS.md, CHECKLIST.json, or NOTES.md files.")
     return lines
 
 
@@ -625,6 +649,32 @@ def build_pulse(
 ) -> str:
     """Render a compact ``<= 160`` token ``[COMPASS & FOCUS PULSE]`` for the seat."""
     kind = str(role_kind or "worker").strip().lower()
+    ram_view: dict[str, Any] = {}
+    ram_mode = False
+    if kind in ("worker", "helper"):
+        scope_id = ""
+        step_id: Any = None
+        lane_key = ""
+        role_hint = ""
+        if isinstance(scope, dict):
+            scope_id = str(scope.get("scope_id") or "").strip()
+        if isinstance(step, dict):
+            step_id = step.get("step_id")
+            lane_key = str(step.get("lane_key") or step.get("name") or "").strip()
+            role_hint = str(step.get("role_profile") or "").strip()
+            if not scope_id:
+                scope_id = str(step.get("scope_id") or "").strip()
+        if isinstance(member, dict) and not scope_id:
+            scope_id = str(member.get("scope_id") or "").strip()
+        if isinstance(member, dict) and not lane_key:
+            lane_key = str(member.get("role_name") or "").strip()
+        lease_ok = bool(lease_dir) and Path(lease_dir).is_dir()
+        if scope_id:
+            with contextlib.suppress(Exception):
+                ram_mode = layout.resolve_scope_storage_mode(scope_id) == "ram_ephemeral"
+            if ram_mode or not lease_ok:
+                with contextlib.suppress(Exception):
+                    ram_view = layout.ram_brain_view(scope_id, step_id=step_id, role=role_hint, lane_key=lane_key)
     if kind == "primary":
         lines = _primary_pulse(project_root)
     elif kind == "coordinator":
@@ -632,9 +682,9 @@ def build_pulse(
     elif kind == "lead":
         lines = _lead_pulse(workstream_dir, lane_statuses=lane_statuses)
     elif kind == "helper":
-        lines = _worker_pulse(lease_dir, is_helper=True)
+        lines = _worker_pulse(lease_dir, is_helper=True, ram_view=ram_view or None, ram_mode=ram_mode)
     else:
-        lines = _worker_pulse(lease_dir, is_helper=is_helper)
+        lines = _worker_pulse(lease_dir, is_helper=is_helper, ram_view=ram_view or None, ram_mode=ram_mode)
     return cap_tokens("\n".join(line for line in lines if str(line or "").strip()), MAX_PULSE_TOKENS)
 
 

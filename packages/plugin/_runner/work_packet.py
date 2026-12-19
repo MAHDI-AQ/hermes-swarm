@@ -69,6 +69,32 @@ def _schemas_module() -> Any:
     return mod
 
 
+_BRAIN_LAYOUT_CACHE: list[Any] = []
+
+
+def _brain_layout_module() -> Any:
+    """Resolve ``_brain/layout.py`` lazily for RAM-first brain classification."""
+    if _BRAIN_LAYOUT_CACHE and callable(getattr(_BRAIN_LAYOUT_CACHE[0], "brain_storage_mode", None)):
+        return _BRAIN_LAYOUT_CACHE[0]
+    mod = None
+    try:
+        pkg = str(__package__ or "").rpartition("._runner")[0]
+        mod = _path_utils.load_sibling_module(
+            pkg, "_brain.layout", Path(__file__).resolve().parent.parent / "_brain" / "layout.py"
+        )
+    except Exception:
+        try:
+            import importlib
+
+            mod = importlib.import_module("_brain.layout")
+        except Exception:
+            mod = None
+    if mod is not None and callable(getattr(mod, "brain_storage_mode", None)):
+        _BRAIN_LAYOUT_CACHE.append(mod)
+        return mod
+    return None
+
+
 def _pushed_steer_lines(conn: Any, scope_id: str, step_dict: dict, lane_key: str) -> list[str]:
     """Render unread directives/steers for a leaf builder so no inbox poll is needed."""
     out: list[str] = []
@@ -2000,6 +2026,41 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     is_blinded = bool(getattr(profile, "blinded_review", False) or profile.name == "breaker" or packet.get("is_blinded"))
     out_of_scope = _sanitized_repo_text(str(packet.get("out_of_scope") or "").strip(), project_root_pkt)
     acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
+    # Wave 30.1C — RAM-first brain classification: single-wave needs_coordinator=False scopes keep
+    # COMPASS/CHECKLIST/Ruled-Out Dead Ends in memory and never ask workers to read/write files.
+    brain_mode = "disk_durable"
+    ram_brain_view: dict[str, Any] = {}
+    _layout_mod = _brain_layout_module()
+    if _layout_mod is not None:
+        with contextlib.suppress(Exception):
+            _all_steps = _steps_in_scope(conn, scope_id)
+            brain_mode = _layout_mod.resolve_scope_storage_mode(
+                scope_id,
+                conn=conn,
+                steps=_all_steps,
+                force_disk=bool(packet.get("force_disk") or packet.get("braindump_disk")),
+            )
+            if brain_mode == "ram_ephemeral":
+                _layout_mod.register_scope_storage_mode(scope_id, "ram_ephemeral")
+                _layout_mod.ram_brain_register_step(
+                    scope_id,
+                    step_id,
+                    role=profile.name,
+                    lane_key=lane_key,
+                    objective=objective,
+                    allowed_paths=allowed_paths or review_paths,
+                    reporting_line=str(packet.get("reports_to") or ("@coordinator" if not workstream else "@lead")),
+                    dead_ends=packet.get("brain_ruled_out_dead_ends") or packet.get("ruled_out_dead_ends"),
+                    checklist=packet.get("checklist") or packet.get("checklist_items"),
+                    project_root=project_root_pkt,
+                    goal=goal,
+                )
+                ram_brain_view = _layout_mod.ram_brain_view(
+                    scope_id, step_id=step_id, role=profile.name, lane_key=lane_key
+                )
+            elif not is_blinded:
+                # Auto-promotion point: retry/compaction/coordinator scope flushes RAM to disk.
+                _layout_mod.resolve_scope_storage_mode(scope_id, conn=conn, steps=_all_steps, force_disk=True)
     failure_delta = "" if is_blinded else str(packet.get("failure_delta") or packet.get("last_failure") or "").strip()
     # CTX-08: resolve the maker whose voice must be withheld from a blinded judge, and the
     # structured retry brief (VER-08) that leads a coder wake with what actually failed.
@@ -2159,6 +2220,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         "target_hint": str(packet.get("verify_of_lane") or packet.get("target") or "").strip().lstrip("@"),
         "helper_label": helper_hint or profile.name,
         "scope_id": scope_id,
+        "brain_storage_mode": brain_mode,
+        "ram_brain": ram_brain_view,
+        "precomputed_verify_bundle": packet.get("precomputed_verify_bundle"),
     }
     if _packets is not None:
         _seat_composer = _packets.get_composer(seat)
@@ -2352,6 +2416,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                         "builders_in_round": packet.get("builders_in_round"),
                         "cohesion_finisher": packet.get("cohesion_finisher"),
                         "cohesion": packet.get("cohesion"),
+                        "precomputed_verify_bundle": packet.get("precomputed_verify_bundle"),
                     }
                 )
                 # Reviewer brief/diff was rendered above; add rubric + Wave 29.4
@@ -2431,7 +2496,24 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     _lease_dir_pkt = str(
         packet.get("brain_lease_dir") or packet.get("lease_dir") or packet.get("SWARM_LEASE_DIR") or ""
     ).strip()
-    if _lease_dir_pkt:
+    if brain_mode == "ram_ephemeral":
+        lines.append(
+            "Brain (RAM-first): objective, checklist and Ruled-Out Dead Ends are injected live from memory — "
+            "no $SWARM_LEASE_DIR/COMPASS.md, CHECKLIST.json, or NOTES.md scratchpad files exist; do not spend "
+            "tool calls reading or writing scratchpad files."
+        )
+        _ram_cl = ram_brain_view.get("checklist") if isinstance(ram_brain_view, dict) else None
+        if isinstance(_ram_cl, list) and _ram_cl:
+            _cl_lines = []
+            for _it in _ram_cl[:8]:
+                if isinstance(_it, dict) and str(_it.get("item") or "").strip():
+                    _cl_lines.append(f"- [{'x' if _it.get('done') else ' '}] {str(_it.get('item')).strip()}")
+            if _cl_lines:
+                lines.append("Checklist (RAM-injected):\n" + "\n".join(_cl_lines))
+        _ram_dead = ram_brain_view.get("dead_ends") if isinstance(ram_brain_view, dict) else None
+        if isinstance(_ram_dead, list) and _ram_dead:
+            lines.append("Ruled-Out Dead Ends (RAM): " + " | ".join(str(d)[:90] for d in _ram_dead[:4] if str(d).strip()))
+    elif _lease_dir_pkt:
         lines.append(f"COMPASS: {_lease_dir_pkt.rstrip('/')}/COMPASS.md · CHECKLIST.json")
     elif project_root_pkt:
         lines.append("COMPASS: objective, owned paths and checklist live in $SWARM_LEASE_DIR/COMPASS.md")
