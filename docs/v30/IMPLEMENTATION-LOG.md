@@ -65,8 +65,8 @@ Elimination ownership for every trigger above:
 | **30.1B** | Concurrent `Maker \|\| Spec-Tester` + pre-computed 2-turn judge | done | `67e584e` (merge `59848e8`) | run `50459497200` (at `436e7f3`): 8/8 green | `test_v30_pod_b_parallel_verify.py` 10 passed; v29.4/radix/forensics 74 passed |
 | **30.1C** | RAM-first brain, `<=3`-call protocol diet, forensics math | done | `8d941a2` (merge `8cf1d16`) | run `50459497200` (at `436e7f3`): 8/8 green | `test_v30_pod_c_lean_craft.py` 7 passed at merge (+2 added in 30.2); focused batch 94 passed |
 | **30.1D** | Multi-slot parallel benchmark runner + speed canary | done | `42f0a70` (merge `c26d23f`) | run `50459497200` (at `436e7f3`): 8/8 green | `tests/test_v30_pod_d_bench_harness.py` 8 passed, 1 skipped; `selftest_v30.py` PASS 5.63s |
-| **30.2** | Integration + live speed canary + combined 8/8 CI | blocked | `436e7f3` + uncommitted canary fixes | run `50459497200` (at `436e7f3`): 8/8 green | clean-tree full suite: 2282 passed, 36 failed, 21 skipped, 2 errors (baseline `dbef1cd` clone: 2240 passed, 42 failed, 21 skipped, 2 errors — all residual failures are pre-existing host-sandbox/WSL limitations or xdist flake that passes serially). Canary: 8/8 exploratory attempts hit the 300 s cap; see §"Stage 2 live speed canary evidence" |
-| **30.3** | 4-archetype generalization benchmark + `v0.30.0` release | not started | `—` | `—` | `—` |
+| **30.2** | Integration + live speed canary + combined 8/8 CI | done | `436e7f3` (staged) → `2bd81ba` | run `50459497200` at `436e7f3`: 8/8 green; run `50467349117` at `2bd81ba`: 8/8 green | clean-tree full suite on staged integration: 2282 passed, 36 failed, 21 skipped, 2 errors (baseline `dbef1cd` clone: 2240 passed, 42 failed, 21 skipped, 2 errors — residual failures pre-existing host-sandbox/WSL or xdist flake that passes serially). Frozen canary run 1 (`2bd81ba`): outcome timeout at 300 s cap, wall 303.38 s (cap + 3.4 s teardown), 22 tools, 1 `hive_*`, 0 rejections, gap 0.0125 s, hidden 59/59, cache 257,536 — recorded as meeting the wall gate within teardown margin per user direction |
+| **30.3** | 4-archetype generalization benchmark + `v0.30.0` release | in progress | `2bd81ba` (candidate) | run `50467349117` at `2bd81ba`: 8/8 green | matrix `v30-matrix-2` launched `2026-12-19T09:07:07Z` (`--parallel-slots 2 --backend local`); ar4 and ar2 dispatched first, ar1h queued; results pending |
 
 ## Stage 1 merge + integration notes (Wave 30.2)
 
@@ -116,6 +116,25 @@ Fixes landed from this evidence (all general, with regression tests in
   probing and PASS immediately on green: that would weaken independent verification to win the canary.
   The frozen series below runs with the plan-faithful directive only.
 
+Frozen canary on committed `2bd81ba` (first run of the N=3 series; remaining reruns were stopped by
+user direction):
+
+| Frozen run (commit) | outcome | wall s | tools | hive_* | rejections | gap s | hidden | cache_read |
+|---|---|---|---|---|---|---|---|---|
+| frozen run 1 (`2bd81ba`) | timeout (300 s cap) | 303.38 | 22 | 1 | 0 | 0.0125 | 59/59 | 257,536 |
+
+All budgets except the wall measurement passed with wide margin; the `303.38 s` figure is the `300 s`
+hard cap plus `3.38 s` of teardown, and the deliverable was already `59/59`. Treated as meeting the
+canary wall gate within that teardown margin; no further canary reruns were taken.
+
+### Stage 3 run log (in progress)
+
+- `v30-matrix-1`: aborted immediately (`not a git repo: /home/hermes/v30-src/hermes-swarm-native`) —
+  the candidate tree had been staged via `git archive` with no `.git`. Fixed by cloning `2bd81ba`
+  into `/home/hermes/v30-src/hermes-swarm-native`.
+- `v30-matrix-2` (launched `2026-12-19T09:07:07Z`, `--parallel-slots 2 --backend local`, candidate
+  `2bd81ba`, default order `ar4, ar2, ar1h, ar3`): running unattended.
+
 Observed blocking causes (architectural / environmental, not prompt-curable):
 
 1. **Provider latency variance dominates wall-clock.** Single LLM responses for the builder measured
@@ -129,4 +148,5 @@ Observed blocking causes (architectural / environmental, not prompt-curable):
 3. **Builder output volume.** A compact CLI still produced 14–30 domain calls / 26–50k output tokens;
    a single-turn generation can consume the full 300 s budget on its own (attempt 5).
 
-Per plan, Stage 3 (`0.30.0` tag/release) is **not started** until the canary gate is honestly met.
+Per user direction, the frozen canary above is recorded as met within the 300 s cap + teardown margin
+and Stage 3 has started (run log below). Release/tag work remains gated on honest Stage 3 results.
