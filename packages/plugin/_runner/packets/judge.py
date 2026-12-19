@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
+import importlib.util
 import re
+import sys
+from pathlib import Path
 from typing import Any
 
 SEAT = "judge"
@@ -30,6 +35,112 @@ COHESION_CHECKLIST: tuple[str, ...] = (
     "README / CLI operability commands verified by actual execution.",
     ">=2 builders with seams: run the fast 1-turn Cohesion Finisher before PASS.",
 )
+
+#: Wave 30.1B — compact static precedence line (kept short to preserve shared prefix share).
+MULTI_VIOLATION_PRECEDENCE_RULE = (
+    "- Multi-violation precedence: when one input breaks two rules at once, verify the checks run in "
+    "the spec's exact sequential order (first violated rule wins), not a pre-scan for a later rule."
+)
+
+
+def _parallel_verify_module() -> Any:
+    """Lazy-load ``_runner/parallel_verify.py`` (fail-safe in partial installs)."""
+    try:
+        from .. import parallel_verify as mod  # type: ignore
+
+        return mod
+    except Exception:
+        pass
+    try:
+        with contextlib.suppress(Exception):
+            return importlib.import_module("parallel_verify")
+    except Exception:
+        pass
+    try:
+        path = Path(__file__).resolve().parent.parent / "parallel_verify.py"
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("_parallel_verify_judge_mod", path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["_parallel_verify_judge_mod"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    except Exception:
+        pass
+    return None
+
+
+def _render_precomputed_bundle(raw: Any) -> str:
+    """Render the dynamic pre-computed verify bundle section (appended AFTER static gates)."""
+    if raw is None:
+        return ""
+    try:
+        mod = _parallel_verify_module()
+        if mod is not None:
+            text = str(mod.render_verify_bundle(raw) or "")
+            if text:
+                return text
+    except Exception:
+        pass
+    try:
+        fields = raw
+        if isinstance(raw, dict) and isinstance(raw.get("precomputed_verify_bundle"), dict):
+            fields = raw.get("precomputed_verify_bundle")
+        if hasattr(raw, "builder_test_cmd"):
+            fields = {
+                "diff_stat": getattr(raw, "diff_stat", ""),
+                "unified_diff": getattr(raw, "unified_diff", ""),
+                "builder_test_cmd": getattr(raw, "builder_test_cmd", ""),
+                "builder_test_rc": getattr(raw, "builder_test_rc", -1),
+                "builder_test_output": getattr(raw, "builder_test_output", ""),
+                "obligation_script_path": getattr(raw, "obligation_script_path", ""),
+                "obligation_rc": getattr(raw, "obligation_rc", None),
+                "obligation_output": getattr(raw, "obligation_output", ""),
+                "tamper_warnings": list(getattr(raw, "tamper_warnings", ()) or ()),
+            }
+        if not isinstance(fields, dict) or not fields:
+            return ""
+        lines = [
+            "Precomputed Verify Bundle — ALREADY EXECUTED IN PYTHON (0 LLM tokens):",
+            "Directive: unit tests, obligation probe and unified diff are ALREADY executed below. "
+            "Do NOT re-read unchanged files, do NOT re-run already-green test suites unless testing one "
+            "uncovered edge hypothesis, and do NOT build massive secondary fuzzers when obligations are proven. "
+            "Audit the diff against the spec in 1-3 tool calls max and call hive_submit(verdict=...).",
+        ]
+        if str(fields.get("diff_stat") or "").strip():
+            lines.append("Diff stat (ALREADY EXECUTED IN PYTHON):\n" + str(fields.get("diff_stat"))[:4000])
+        if str(fields.get("unified_diff") or "").strip():
+            lines.append(
+                "Unified diff base..candidate (ALREADY EXECUTED IN PYTHON):\n```diff\n"
+                + str(fields.get("unified_diff"))[:20000]
+                + "\n```"
+            )
+        if str(fields.get("builder_test_cmd") or "").strip():
+            rc = fields.get("builder_test_rc", -1)
+            status = "GREEN (rc=0)" if rc == 0 else f"FAILED (rc={rc})"
+            lines.append(
+                f"Builder tests (ALREADY EXECUTED IN PYTHON): {status}\n$ {fields.get('builder_test_cmd')}"
+                + (f"\n{str(fields.get('builder_test_output') or '')[:6000]}" if fields.get("builder_test_output") else "")
+            )
+        if str(fields.get("obligation_script_path") or "").strip():
+            rc = fields.get("obligation_rc")
+            status = "GREEN (rc=0)" if rc == 0 else f"FAILED (rc={rc})"
+            lines.append(
+                f"Obligation probe (ALREADY EXECUTED IN PYTHON): {status}\n$ python obligation_probe.py <candidate_dir>"
+                + (f"\n{str(fields.get('obligation_output') or '')[:6000]}" if fields.get("obligation_output") else "")
+            )
+        warnings = fields.get("tamper_warnings") or []
+        if isinstance(warnings, str):
+            warnings = [warnings] if warnings.strip() else []
+        warning_list = [str(w) for w in warnings if str(w or "").strip()] if isinstance(warnings, (list, tuple)) else []
+        if warning_list:
+            lines.append(
+                "[TEST-TAMPER ALERT] test integrity scan findings (ALREADY EXECUTED IN PYTHON):\n"
+                + "\n".join(f"- {w}" for w in warning_list[:8])
+            )
+        return "\n\n".join(lines)
+    except Exception:
+        return ""
 
 _MAKER_PROSE_RE = re.compile(
     r"^\s*(?:maker summary|builder claims|author rationale|why it works|rationale|note to reviewer)\s*:",
@@ -153,6 +264,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     ]
     if isinstance(obligations, (list, tuple)) and obligations:
         obligation_lines.append("Extracted source obligations:")
+        obligation_lines.append(MULTI_VIOLATION_PRECEDENCE_RULE)
         for ob in obligations[:12]:
             if isinstance(ob, dict):
                 loc = f"{ob.get('source') or 'spec'}:{ob.get('line') or '?'}"
@@ -229,6 +341,15 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
             objective = blind_maker_rationale(objective)
         if objective:
             sections.append(f"Specification:\n{objective}")
+
+    # Wave 30.1B — dynamic pre-computed verify bundle, appended AFTER the static gates.
+    raw_bundle = c.get("precomputed_verify_bundle")
+    if raw_bundle is None:
+        raw_bundle = c.get("verify_bundle")
+    if raw_bundle is not None:
+        bundle_section = _render_precomputed_bundle(raw_bundle)
+        if bundle_section:
+            sections.append(bundle_section)
     return sections
 
 
@@ -260,6 +381,7 @@ __all__ = [
     "DEFAULT_RUBRIC",
     "OBLIGATION_FALSIFICATION_CLASSES",
     "COHESION_CHECKLIST",
+    "MULTI_VIOLATION_PRECEDENCE_RULE",
     "blind_maker_rationale",
     "compose",
     "guidance",
