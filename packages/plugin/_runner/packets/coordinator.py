@@ -31,6 +31,12 @@ def header(ctx: dict[str, Any] | None = None, **_: Any) -> str:
 def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     impl_noun = "work files" if c.get("is_non_code") else "application implementation files"
+    lean_line = (
+        "- Lean protocol: in a structured/Primary-direct scope (ram_ephemeral brain) skip routine "
+        "hive_inbox/status polling and hive_post(kind='info') narration; launch the wave in ONE "
+        "hive_spawn(workers=[...]) call and let hive_submit/verdicts wake you. Never spawn extra lanes "
+        "into a full P3 pocket — use hive_post for capacity questions."
+    )
     if c.get("is_child_lead"):
         return (
             "How your sub-swarm works:\n"
@@ -46,7 +52,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
             "- Shut down any temporary background servers or browsers, retire finished specialists via hive_scope(action='retire', target='@name'), "
             "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
-            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...)."
+            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...).\n"
+            + lean_line
         )
     return (
         "How your team works:\n"
@@ -67,7 +74,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
         "- Shut down any temporary background servers or browsers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
         "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
-        "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
+        "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...).\n"
+        + lean_line
     )
 
 

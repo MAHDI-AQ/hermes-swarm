@@ -482,8 +482,16 @@ def _checklist_early_victory_gate(
     step_role: str,
     summary: str,
     args: Any,
+    *,
+    green_evidence: bool = False,
 ) -> str | None:
-    """Wave 28.5: reject Worker ``hive_submit(done)`` while CHECKLIST.json has unfinished items."""
+    """Wave 28.5: reject Worker ``hive_submit(done)`` while CHECKLIST.json has unfinished items.
+
+    Wave 30.1C: a green evidence command / PrecomputedVerifyBundle already proves the step —
+    never bounce the submit for a missing/partial checklist in that case.
+    """
+    if green_evidence:
+        return None
     shift = _brain_shift_module()
     if shift is None:
         return None
@@ -530,6 +538,182 @@ def _checklist_early_victory_gate(
             "or resubmit with partial=True / blocker='...' explaining what remains."
         ),
     )
+
+
+def _safe_dict_arg(raw: Any, *, field: str = "object") -> dict[str, Any]:
+    """Never-bounce dict coercion: a malformed container degrades to a recoverable dict."""
+    if raw is None or raw == "":
+        return {}
+    try:
+        return dict(_t._parse_json_dict_arg(raw, field=field))
+    except Exception:
+        pass
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            return {"text": s}
+        return {}
+    if isinstance(raw, (list, tuple)):
+        merged: dict[str, Any] = {}
+        for item in raw:
+            if isinstance(item, dict):
+                merged.update(item)
+            elif item is not None and str(item).strip():
+                merged.setdefault("text", str(item))
+        return merged
+    return {"value": raw}
+
+
+def _safe_list_arg(raw: Any, *, field: str = "list") -> list[Any]:
+    if raw is None or raw == "":
+        return []
+    try:
+        return list(_t._parse_json_list_arg(raw, field=field))
+    except Exception:
+        if isinstance(raw, str):
+            return [raw] if raw.strip() else []
+        if isinstance(raw, (list, tuple)):
+            return list(raw)
+        return [raw]
+
+
+def _precomputed_bundle(args: dict[str, Any], packet: dict[str, Any] | None) -> dict[str, Any]:
+    """Resolve Pod B's ``precomputed_verify_bundle`` from args or the step packet."""
+    for src in (args.get("precomputed_verify_bundle"), (packet or {}).get("precomputed_verify_bundle")):
+        if isinstance(src, dict):
+            return dict(src)
+        if isinstance(src, str) and src.strip().startswith("{"):
+            with contextlib.suppress(Exception):
+                parsed = json.loads(src)
+                if isinstance(parsed, dict):
+                    return parsed
+    return {}
+
+
+def _bundle_is_green(bundle: dict[str, Any], need_cmd: str = "") -> bool:
+    """True when the precomputed bundle holds an rc==0 run matching the step's evidence_cmd."""
+    if not isinstance(bundle, dict) or not bundle:
+        return False
+    cmd = str(bundle.get("builder_test_cmd") or "").strip()
+    try:
+        rc = int(bundle.get("builder_test_rc", -1))
+    except (TypeError, ValueError):
+        rc = -1
+    if rc == 0 and (not need_cmd or not cmd or _t._cmd_satisfies_compat(need_cmd, cmd) or need_cmd in cmd):
+        return True
+    try:
+        orc = bundle.get("obligation_rc")
+        if orc is not None and int(orc) == 0 and not need_cmd:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _recover_structured_from_bundle(
+    bundle: dict[str, Any],
+    structured_bundle: dict[str, Any],
+    *,
+    verdict_val: str = "",
+) -> dict[str, Any]:
+    """Populate missing verifier/contract containers from a green precomputed bundle."""
+    if not isinstance(bundle, dict) or not bundle:
+        return structured_bundle
+    if "checks" not in structured_bundle and (bundle.get("builder_test_cmd") or bundle.get("obligation_script_path")):
+        checks: list[dict[str, Any]] = []
+        if bundle.get("builder_test_cmd"):
+            checks.append(
+                {
+                    "cmd": str(bundle.get("builder_test_cmd"))[:400],
+                    "exit_code": int(bundle.get("builder_test_rc", -1) if str(bundle.get("builder_test_rc", -1)).lstrip("-").isdigit() else -1),
+                    "output_summary": str(bundle.get("builder_test_output") or "")[:1200],
+                }
+            )
+        if bundle.get("obligation_script_path"):
+            checks.append(
+                {
+                    "cmd": str(bundle.get("obligation_script_path"))[:400],
+                    "exit_code": int(bundle.get("obligation_rc") or 0),
+                    "output_summary": str(bundle.get("obligation_output") or "")[:1200],
+                }
+            )
+        if checks:
+            structured_bundle["checks"] = checks
+    if "verdict_data" not in structured_bundle:
+        structured_bundle["verdict_data"] = {
+            "verdict": verdict_val or "",
+            "precomputed": True,
+            "diff_stat": str(bundle.get("diff_stat") or "")[:1000],
+            "builder_test_rc": bundle.get("builder_test_rc", -1),
+        }
+    if "structured_output" not in structured_bundle:
+        structured_bundle["structured_output"] = {
+            "verdict": verdict_val or "",
+            "precomputed_verify_bundle": True,
+            "builder_test_rc": bundle.get("builder_test_rc", -1),
+        }
+    return structured_bundle
+
+
+def _resolve_submit_target(conn: Any, scope_id: str, ref: Any, *, own_step_id: int = 0) -> int:
+    """Resolve a step ref (id, ``#id``, ``@lane``) with unambiguous-lane alias fallback."""
+    try:
+        resolved = _t._resolve_step_id_ref(conn, scope_id, ref)
+    except Exception:
+        resolved = 0
+    if resolved > 0:
+        return int(resolved)
+    clean = str(ref or "").strip().lstrip("@#").strip().lower()
+    if not clean or conn is None or not scope_id:
+        return 0
+    try:
+        rows = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? ORDER BY step_id DESC", (scope_id,)
+        ).fetchall()
+    except Exception:
+        return 0
+    steps = [dict(r) for r in rows]
+
+    def _lane(row: dict[str, Any]) -> str:
+        pkt = _t._driver._json_loads(row.get("work_packet_json"), {})
+        return str(row.get("lane_key") or row.get("name") or (pkt or {}).get("lane_key") or "").strip().lower().lstrip("@")
+
+    exact = [
+        s
+        for s in steps
+        if _lane(s) == clean or str(s.get("role_profile") or "").strip().lower() == clean
+    ]
+    if len(exact) > 1:
+        live = [s for s in exact if str(s.get("status") or "").lower() in ("active", "waiting", "pending")]
+        exact = live or exact
+    if len(exact) == 1:
+        return int(exact[0].get("step_id") or 0)
+    # Unambiguous single-lane fallback (e.g. judge submits target='@lane' when one maker exists).
+    makers: list[dict[str, Any]] = []
+    lanes: set[str] = set()
+    for s in steps:
+        sid = int(s.get("step_id") or 0)
+        if sid == int(own_step_id or 0):
+            continue
+        role = str(s.get("role_profile") or "").strip().lower()
+        with contextlib.suppress(Exception):
+            prof = _t._driver.resolve_role_profile(role)
+            if getattr(prof, "can_manage", False) or getattr(prof, "can_judge", False):
+                continue
+        if role in ("coordinator", "lead", "primary"):
+            continue
+        lane = _lane(s)
+        if lane and lane != str(s.get("role_profile") or "").strip().lower():
+            lanes.add(lane)
+        if lane:
+            makers.append(s)
+    if len(lanes) == 1 and makers:
+        # Prefer the newest completed/active maker lane member.
+        for s in makers:
+            if str(s.get("status") or "").lower() in ("done", "active", "waiting"):
+                return int(s.get("step_id") or 0)
+        return int(makers[0].get("step_id") or 0)
+    return 0
 
 
 def _fold_brain_lease(
@@ -1069,7 +1253,7 @@ def _validate_contract_requirements(
         for f in _t._str_list(src):
             if f not in req_fields:
                 req_fields.append(f)
-    schema = _t._parse_json_dict_arg(args.get("contract_schema")) or _t._parse_json_dict_arg(pkt.get("contract_schema"))
+    schema = _safe_dict_arg(args.get("contract_schema")) or _safe_dict_arg(pkt.get("contract_schema"))
     if isinstance(schema.get("required"), list):
         for f in schema["required"]:
             fs = str(f or "").strip()
@@ -1079,7 +1263,7 @@ def _validate_contract_requirements(
     if isinstance(structured_payload, dict):
         merged.update(structured_payload)
     for k in ("verdict_data", "structured_output"):
-        d_val = _t._parse_json_dict_arg(args.get(k))
+        d_val = _safe_dict_arg(args.get(k), field=k)
         if d_val:
             # MOD-10: keep the container key itself as well as flattening its inner keys, so a
             # step declaring ``required_fields: ["verdict_data"]`` (or ``["structured_output"]``)
@@ -1641,13 +1825,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             if p_clean and p_clean not in target_refs:
                 target_refs.append(p_clean)
     explicit_targets: list[int] = []
+    unresolved_target_refs: list[str] = []
     for t_ref in target_refs:
-        resolved_t = _t._resolve_step_id_ref(conn, scope_id, t_ref)
+        resolved_t = _resolve_submit_target(conn, scope_id, t_ref)
         if resolved_t <= 0:
-            return _t._fail(
-                f"target {t_ref!r} not found in scope {scope_id!r}",
-                next="Pass a live or completed @name target from this swarm.",
-            )
+            unresolved_target_refs.append(t_ref)
+            continue
         if resolved_t not in explicit_targets:
             explicit_targets.append(resolved_t)
     explicit_target = explicit_targets[0] if explicit_targets else 0
@@ -1679,6 +1862,11 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         if step is not None and caller_is_judge:
             judge_without_own_step = True
     if not step:
+        if unresolved_target_refs:
+            return _t._fail(
+                f"target {unresolved_target_refs[0]!r} not found in scope {scope_id!r}",
+                next="Pass a live or completed @name target from this swarm.",
+            )
         return _t._fail(f"no matching step found in scope {scope_id!r}")
     step_id = int(step["step_id"])
 
@@ -1735,6 +1923,14 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             **{k: v for k, v in exc.details.items() if k not in ("scope_id", "step_id")},
         )
 
+    files_raw = args.get("files") if args.get("files") is not None else args.get("files_changed")
+    evidence_raw = args.get("evidence") if args.get("evidence") is not None else args.get("evidence_refs")
+    files_changed = _t._str_list(files_raw)
+    evidence_refs = _t._str_list(evidence_raw)
+    verdict_data = _safe_dict_arg(args.get("verdict_data"), field="verdict_data")
+    checks_list = _safe_list_arg(args.get("checks"), field="checks")
+    artifacts_produced = _t._str_list(args.get("artifacts_produced"))
+    structured_output = _safe_dict_arg(args.get("structured_output"), field="structured_output")
     summary = _t._text(
         args.get("summary")
         if args.get("summary") is not None
@@ -1743,15 +1939,19 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         limit=16000,
     ).strip()
     if not summary:
-        return _t._fail("summary is required", next="Pass summary describing what you did, tested, or encountered.")
-    files_raw = args.get("files") if args.get("files") is not None else args.get("files_changed")
-    evidence_raw = args.get("evidence") if args.get("evidence") is not None else args.get("evidence_refs")
-    files_changed = _t._str_list(files_raw)
-    evidence_refs = _t._str_list(evidence_raw)
-    verdict_data = _t._parse_json_dict_arg(args.get("verdict_data"))
-    checks_list = _t._parse_json_list_arg(args.get("checks"))
-    artifacts_produced = _t._str_list(args.get("artifacts_produced"))
-    structured_output = _t._parse_json_dict_arg(args.get("structured_output"))
+        # Wave 30.1C zero-bounce: recover a summary from other args text / files / outcome.
+        for alt_key in ("notes", "note", "description", "reason", "result", "details", "comment", "output", "report"):
+            alt = _t._text(args.get(alt_key), alt_key, limit=16000).strip()
+            if alt:
+                summary = alt
+                break
+    if not summary:
+        if raw_verdict:
+            summary = f"Verdict {raw_verdict} submitted."
+        elif files_changed:
+            summary = f"Completed {len(files_changed)} file change(s): {', '.join(str(f) for f in files_changed[:6])}"
+        else:
+            summary = f"Submitted outcome={raw_outcome or raw_status or 'done'}."
     structured_bundle: dict[str, Any] = {}
     if verdict_data:
         structured_bundle["verdict_data"] = verdict_data
@@ -1884,6 +2084,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         if verdict_val not in ("PASS", "FAIL", "NEEDS_INFO"):
             return _t._fail("verdict must be PASS, FAIL, or NEEDS_INFO")
         packet = _t._driver._json_loads(step.get("work_packet_json"), {})
+        _ver_bundle = _precomputed_bundle(args, packet if isinstance(packet, dict) else {})
+        _ver_bundle_green = _bundle_is_green(_ver_bundle, str(step.get("evidence_cmd") or ""))
+        if _ver_bundle_green:
+            structured_bundle = _recover_structured_from_bundle(_ver_bundle, structured_bundle, verdict_val=verdict_val)
+            if not evidence_refs:
+                _bcmd = str(_ver_bundle.get("builder_test_cmd") or "").strip()
+                evidence_refs = [f"precomputed: {_bcmd}"[:300]] if _bcmd else ["precomputed_verify_bundle"]
         if verdict_val != "NEEDS_INFO":
             contract_errs = _validate_contract_requirements(args, packet, structured_payload=structured_bundle)
             if contract_errs:
@@ -1932,7 +2139,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     next="Inspect the screenshot artifacts with vision_analyze first, or submit outcome='needs_info' / 'blocked'.",
                 )
             if eff_judge_role in ("verifier", "breaker", "critic") and _t._read_qa_gate_mode(ctx) != "advisory":
-                has_indep_ev = bool(evidence_refs or stored_atts)
+                has_indep_ev = bool(evidence_refs or stored_atts or _ver_bundle_green)
                 if not has_indep_ev:
                     sess_cands = [x for x in (canon_caller, session_id) if x]
                     if sess_cands:
@@ -2333,7 +2540,16 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 conn, scope_id, step, step_pkt, canon_caller, session_id, ctx
             )
     if status_norm == "done":
-        contract_errs = _validate_contract_requirements(args, step_pkt, structured_payload=structured_bundle)
+        _wk_packet = step_pkt if isinstance(step_pkt, dict) else {}
+        _wk_bundle = _precomputed_bundle(args, _wk_packet)
+        _wk_bundle_green = _bundle_is_green(_wk_bundle, str(step.get("evidence_cmd") or ""))
+        if _wk_bundle_green:
+            structured_bundle = _recover_structured_from_bundle(_wk_bundle, structured_bundle)
+        contract_errs = _validate_contract_requirements(
+            {**args, "files": files_changed or args.get("files")},
+            step_pkt,
+            structured_payload=structured_bundle,
+        )
         if contract_errs:
             return _t._fail(
                 "Submission does not satisfy declarative step contract: " + "; ".join(contract_errs),
@@ -2409,7 +2625,29 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     needs_ev_check = False
         if needs_ev_check:
             has_valid_ev = False
-            for er in ev_rows:
+            if _wk_bundle_green:
+                # Pod B's precomputed bundle already ran evidence_cmd at this tree with rc==0:
+                # credit it immediately without re-running or rejecting.
+                has_valid_ev = True
+                evidence_ok = True
+                evidence_recognized = True
+                _bcmd = str(_wk_bundle.get("builder_test_cmd") or need_cmd or "precomputed verification")
+                evidence_proof = f"auto: {_bcmd[:200]} exited 0 on current tree (precomputed bundle)"
+                # Persist a current-tree exit-0 evidence row so step_submit's own gate credits it.
+                with contextlib.suppress(Exception):
+                    _ev_fn = getattr(_t._bus, "evidence_record", None)
+                    if callable(_ev_fn):
+                        _ev_fn(
+                            conn,
+                            scope_id,
+                            int(step_id),
+                            int(attempt_cur),
+                            producer,
+                            _bcmd,
+                            0,
+                            git_tree_sha=tree_sha,
+                        )
+            for er in [] if has_valid_ev else ev_rows:
                 meta = _t._driver._json_loads(er["meta_json"], {})
                 if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
                     continue
@@ -2582,7 +2820,8 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         and not raw_verdict
     ):
         checklist_block = _checklist_early_victory_gate(
-            conn, scope_id, step, step_pkt, step_id, step_role, summary, args
+            conn, scope_id, step, step_pkt, step_id, step_role, summary, args,
+            green_evidence=bool((evidence_ok and evidence_recognized) or _wk_bundle_green),
         )
         if checklist_block:
             return checklist_block

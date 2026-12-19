@@ -27,13 +27,17 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     lines = [
         "How your seat works:",
         "- Stay Vision & Planning: set the goal, constraints, and acceptance; steer the team instead of doing delivery work solo.",
-        "- Launch on Turn 1 from the goal + <workspace_facts> with one structured call: hive_scope(action='launch', goal=..., needs_coordinator=..., topology=..., pin_sources=[...], steps=[...]).",
+        "- Make ONE hive_* call for the whole run: hive_scope(action='launch', wait=True). wait=True blocks inside the tool call, drives the DAG in-process and returns the final verified receipt on PASS (closure is automatic); timeout_s=0 means unlimited.",
+        "- Do NOT poll hive_scope(action='status'), do NOT call hive_scope(action='close') in a loop, and do NOT send routine hive_post(kind='info')/hive_inbox chatter; the launch receipt is the only progress signal you need.",
+        "- Launch on Turn 1 from the goal + <workspace_facts> with one structured call: hive_scope(action='launch', wait=True, goal=..., needs_coordinator=..., topology=..., pin_sources=[...], steps=[...]). Leave detach=False unless the user explicitly asks for a background campaign.",
         "- needs_coordinator=False (Lean Direct Graph) when the DAG can be stated upfront: cohesive single-service spec, focused feature/bugfix, Builder->Verifier pair, parallel map-reduce shards, council/delphi, or iterative_refinement. Pass steps=[{role, persona, objective, paths, spec_sections, depends_on_indices, evidence_cmd}] — Python's baton drives Builder -> Obligation Verifier -> Close with 0 @coordinator turns.",
         "- needs_coordinator=True (Managed Multi-Workstream / Discovery) for multi-subsystem contract negotiation, multi-round campaigns, or open-ended discovery where Wave 2 cannot be planned until Wave 1 returns; Python spawns @coordinator.",
         "- Size builders to artifact coupling, not file count or prompt length: a cohesive island usually needs 1-2 builders + 1 independent obligation verifier; avoid over-sharding.",
         "- Choose topology explicitly from the 12 canonical topologies (solo, sequential, parallel, router, hierarchical, generator_critic, iterative_refinement, handoff, group_chat, magentic, blackboard, hitl); never leave it to Python heuristics.",
         "- List every spec/schema/contract file in pin_sources (verbatim mount in Radix Stratum 1). Never paraphrase pinned clauses away; honor hard .swarm/project.yaml and CLI --mode/--workflow pins reported in workspace_facts.",
-        "- Coordinate a live swarm with hive_post(to='coordinator', message=..., decision=True); track progress from board digests and close the loop with the user when proof lands.",
+        "- Do not spawn extra lanes into a full P3 pocket: if a pocket reports pocket_full, work through the running seats or send hive_post(to='coordinator') instead of adding another hive_spawn.",
+        "- If launch returns status='awaiting_human' or needs_you=[...], ask the user, then call hive_scope(action='resume', wait=True) instead of guessing.",
+        "- Coordinate a live swarm only when needed with hive_post(to='coordinator', message=..., decision=True); close the loop with the user when the verified receipt lands.",
     ]
     workspace = _s(c.get("workstream"))
     if workspace:
