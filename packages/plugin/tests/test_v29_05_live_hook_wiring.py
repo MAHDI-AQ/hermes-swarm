@@ -159,6 +159,10 @@ class _Ctx:
 
     def dispatch_tool(self, name, args=None, *, session_id=""):
         payload = dict(args or {})
+        # Wave 30.1A: hive_scope(launch) defaults to wait=True; these command-wiring tests
+        # simulate the host's async dispatch path, so pin the old non-blocking behaviour.
+        if name == "hive_scope" and payload.get("action") == "launch":
+            payload.setdefault("wait", False)
         self.tool_calls.append((name, dict(payload), session_id))
         if name in tools.TOOL_HANDLERS:
             return tools.TOOL_HANDLERS[name](payload, session_id=session_id)

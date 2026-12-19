@@ -446,6 +446,7 @@ class Room:
             "cwd": str(self.project),
             "paths": list(paths or []),
             "auto_team": True,
+            "wait": False,
         }
         if profile:
             args["profile"] = profile

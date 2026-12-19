@@ -269,7 +269,7 @@ def test_auto_team_plan_materialises_the_preset_composition():
 def test_fused_launch_opens_preflights_plans_and_dispatches_in_one_call(env):
     out = _tool(
         tools.hive_scope,
-        {"action": "launch", "goal": "add a settings page with tests"},
+        {"action": "launch", "goal": "add a settings page with tests", "wait": False},
         PRIMARY,
     )
     assert out["ok"] is True, out
@@ -305,7 +305,7 @@ def test_fused_launch_opens_preflights_plans_and_dispatches_in_one_call(env):
 
 
 def test_fused_launch_pocket_sizes_p3_and_dispatches_the_builder(env):
-    out = _tool(tools.hive_scope, {"action": "launch", "goal": "fix a typo in README.md"}, PRIMARY)
+    out = _tool(tools.hive_scope, {"action": "launch", "goal": "fix a typo in README.md", "wait": False}, PRIMARY)
     assert out["ok"] is True, out
     assert out["profile"]["profile"] == "P3"
     assert out["profile"]["ui_surface"] == "status"
@@ -358,7 +358,7 @@ def test_pocket_refuses_lanes_past_its_specialist_seats(env):
 def test_coordinator_presets_keep_the_vision_only_guard(env):
     launch = _tool(
         tools.hive_scope,
-        {"action": "launch", "goal": "add a settings page", "profile": "P5", "auto_team": False},
+        {"action": "launch", "goal": "add a settings page", "profile": "P5", "auto_team": False, "wait": False},
         PRIMARY,
     )
     scope_id = launch["scope_id"]
@@ -376,7 +376,7 @@ def test_coordinator_presets_keep_the_vision_only_guard(env):
 def test_fused_launch_honours_an_explicit_profile_and_auto_team_false(env):
     out = _tool(
         tools.hive_scope,
-        {"action": "launch", "goal": "add a settings page", "profile": "P7", "auto_team": False},
+        {"action": "launch", "goal": "add a settings page", "profile": "P7", "auto_team": False, "wait": False},
         PRIMARY,
     )
     assert out["ok"] is True, out
@@ -388,9 +388,9 @@ def test_fused_launch_honours_an_explicit_profile_and_auto_team_false(env):
 
 
 def test_fused_launch_reuses_a_live_scope_without_replanning(env):
-    first = _tool(tools.hive_scope, {"action": "launch", "goal": "add a settings page"}, PRIMARY)
+    first = _tool(tools.hive_scope, {"action": "launch", "goal": "add a settings page", "wait": False}, PRIMARY)
     before = _steps(first["scope_id"])
-    second = _tool(tools.hive_scope, {"action": "launch", "goal": "add a settings page"}, PRIMARY)
+    second = _tool(tools.hive_scope, {"action": "launch", "goal": "add a settings page", "wait": False}, PRIMARY)
     assert second["ok"] is True
     assert second["scope_id"] == first["scope_id"]
     assert second.get("reused_existing") is True
@@ -460,7 +460,7 @@ def test_elastic_resize_is_composable_and_idempotent_for_the_same_inputs():
 
 
 def _launch_pocket(env, goal: str = "fix a typo in README.md", **extra) -> dict:
-    return _tool(tools.hive_scope, {"action": "launch", "goal": goal, **extra}, PRIMARY)
+    return _tool(tools.hive_scope, {"action": "launch", "goal": goal, "wait": False, **extra}, PRIMARY)
 
 
 def _seed_lane(scope_id: str, name: str, role: str, state: str = "idle", owner: str = PRIMARY) -> None:

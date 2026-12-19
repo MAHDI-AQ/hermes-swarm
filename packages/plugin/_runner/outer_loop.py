@@ -1605,6 +1605,43 @@ def _baton_dispatch_verifier(
                 candidate_dir=_cand_dir,
                 builders_in_round=len(builders),
             ) or {}
+    # Wave 30.1A / Pod B seam: deterministically precompute the verification bundle
+    # (builder tests + obligation probe + diff) in Python BEFORE waking the verifier.
+    # Fail-safe when _runner/parallel_verify.py is absent. A deterministic failure of
+    # the builder's own declared tests routes straight back to @coder instead of
+    # spending a judge turn.
+    bundle_info = _precompute_verifier_bundle(ctx, conn, scope, scope_id, target, builders)
+    bundle_fields: dict[str, Any] = (
+        dict(bundle_info.get("fields") or {}) if isinstance(bundle_info, dict) else {}
+    )
+    bundle_obj = bundle_info.get("bundle") if isinstance(bundle_info, dict) else None
+    if bundle_obj is not None:
+        bt_cmd = str(getattr(bundle_obj, "builder_test_cmd", "") or "").strip()
+        try:
+            bt_rc = int(getattr(bundle_obj, "builder_test_rc", 0))
+        except Exception:
+            bt_rc = 0
+        if bt_cmd and bt_rc != 0:
+            fail_txt = (
+                f"Builder's declared tests failed (rc={bt_rc}): {bt_cmd}\n"
+                f"{str(getattr(bundle_obj, 'builder_test_output', '') or '')[:1600]}"
+            )
+            with contextlib.suppress(Exception):
+                retry_res = _retry_or_freeze_coder(
+                    ctx,
+                    conn,
+                    scope,
+                    int(target_sid),
+                    "builder_tests_failed",
+                    failure_delta=fail_txt,
+                    attempt_hint=int(target_att),
+                    allow_reshape=False,
+                )
+                if isinstance(retry_res, dict):
+                    retry_res.setdefault("baton_engine", True)
+                    retry_res.setdefault("owned_by_step_id", int(target_sid))
+                    retry_res["precomputed_verify"] = {"builder_test_rc": bt_rc}
+                    return retry_res
     v_step_id = _create_step(
         conn,
         scope_id,
@@ -1626,6 +1663,7 @@ def _baton_dispatch_verifier(
             "baton_verify_pairs": pairs,
             "verify_all_builders": [int(b.get("step_id") or 0) for b in builders],
             "verify_all_attempts": {str(b.get("step_id") or 0): max(1, int(b.get("attempt") or 1)) for b in builders},
+            **({"precomputed_verify_bundle": bundle_fields} if bundle_info else {}),
             **verifier_meta,
         },
     )
@@ -1997,11 +2035,13 @@ def _baton_verified_close(
         verdict_text=verdict_text,
         closed_by=closed_by,
     )
-    # Resume Primary exactly once with the final deliverable receipt.
+    # Resume Primary exactly once with the final deliverable receipt. When a synchronous
+    # wait=True launch is blocked inside hive_scope, that tool return IS the Primary's
+    # one wake-up — injecting a second turn would spend a duplicate Primary call.
     owner_sid = str(scope_after.get("owner_session") or "")
     root_id = str(scope_after.get("root_swarm_id") or scope_id)
     primary_resumed = False
-    if owner_sid:
+    if owner_sid and not _sync_wait_active(scope_id):
         message = (
             f"[System note: swarm scope={scope_id} final=1 kind=scope_closed]\n"
             f"Swarm completed, verified, and closed by the Python baton engine.\n\n"
@@ -2021,6 +2061,8 @@ def _baton_verified_close(
             bypass_dedup=True,
         )
         primary_resumed = bool(isinstance(wres, dict) and (wres.get("woke") or wres.get("steered") or wres.get("queued")))
+        signal_board_event()
+    elif owner_sid:
         signal_board_event()
     return {
         "ok": True,
@@ -2343,7 +2385,99 @@ def _campaign_round_complete(
     }
 
 
-def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
+def _sync_baton_module() -> Any:
+    """Lazy ``_runner.sync_baton`` (sync in-tool baton) in package or bare load mode."""
+    try:
+        from . import sync_baton as _sb  # type: ignore[attr-defined]
+
+        return _sb
+    except Exception:
+        pass
+    try:
+        from _runner import sync_baton as _sb  # type: ignore[no-redef]
+
+        return _sb
+    except Exception:
+        return None
+
+
+def _notify_sync_wait(scope_id: str = "", *, reason: str = "") -> None:
+    sb = _sync_baton_module()
+    fn = getattr(sb, "notify_scope_state_changed", None) if sb is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(str(scope_id or ""), reason=str(reason or ""))
+
+
+def _sync_wait_active(scope_id: str = "") -> bool:
+    sb = _sync_baton_module()
+    fn = getattr(sb, "sync_wait_active", None) if sb is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return bool(fn(str(scope_id or "")))
+    return False
+
+
+def _precompute_verifier_bundle(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    scope_id: str,
+    target: dict,
+    builders: list[dict],
+) -> dict[str, Any]:
+    """Pod B seam: deterministic Python pre-execution bundle before waking @verifier.
+
+    Fail-safe: returns ``{}`` when ``_runner/parallel_verify.py`` is absent or any step
+    fails. When present the returned dict carries ``bundle`` and JSON-safe ``fields``.
+    """
+    try:
+        pv = None
+        pkg = __package__ or ""
+        if pkg:
+            import importlib
+
+            with contextlib.suppress(Exception):
+                pv = importlib.import_module(".parallel_verify", pkg)
+        if pv is None:
+            import importlib
+
+            with contextlib.suppress(Exception):
+                pv = importlib.import_module("_runner.parallel_verify")
+        if pv is None:
+            return {}
+        fn = getattr(pv, "precompute_verify_bundle", None)
+        if not callable(fn):
+            return {}
+        spec_step = None
+        spec_id = 0
+        sb = _sync_baton_module()
+        resolve = getattr(sb, "parallel_verify_spec_step_id", None) if sb is not None else None
+        if callable(resolve):
+            with contextlib.suppress(Exception):
+                spec_id = int(resolve(conn, scope_id) or 0)
+        if spec_id > 0:
+            spec_step = _step_fetch(conn, scope_id, spec_id)
+        try:
+            bundle = fn(conn, scope, scope_id, target, builders=builders, spec_step=spec_step)
+        except TypeError:
+            bundle = fn(conn, scope, scope_id, target, builders=builders)
+        if bundle is None:
+            return {}
+        fields: dict[str, Any] = {}
+        to_fields = getattr(pv, "bundle_to_packet_fields", None)
+        if callable(to_fields):
+            with contextlib.suppress(Exception):
+                raw_fields = to_fields(bundle)
+                if isinstance(raw_fields, dict):
+                    fields = raw_fields
+        return {"bundle": bundle, "fields": fields}
+    except Exception as exc:  # noqa: BLE001 - seam must never break verifier dispatch
+        logger.debug("parallel_verify precompute seam skipped (%s): %s", scope_id, exc)
+        return {}
+
+
+def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     """Deterministic Python outer loop driven by subagent_stop / hive_submit."""
     scope = _bus.scope_get(conn, scope_id)
     if not scope:
@@ -3205,3 +3339,21 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
         "step_id": int(step_id),
         "ready_step_ids": [int(s["step_id"]) for s in ready if isinstance(s, dict) and "step_id" in s],
     }, topo_state)
+
+
+def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
+    """Wave 30.1A wrapper: run the outer loop, then wake any synchronous wait=True waiter."""
+    sid = str(scope_id or "")
+    sb = _sync_baton_module()
+    begin = getattr(sb, "begin_outer_step", None) if sb is not None else None
+    end = getattr(sb, "end_outer_step", None) if sb is not None else None
+    if callable(begin):
+        with contextlib.suppress(Exception):
+            begin(sid)
+    try:
+        return _on_step_completed_impl(ctx, conn, scope_id, step_id)
+    finally:
+        if callable(end):
+            with contextlib.suppress(Exception):
+                end(sid)
+        _notify_sync_wait(sid, reason="step_completed")
