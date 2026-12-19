@@ -44,6 +44,7 @@ from . import (
     wake_steer as _wake_steer_mod,
     wait_member as _wait_member_mod,
     outer_loop as _outer_loop_mod,
+    v30_contracts as _v30_contracts_mod,
 )
 
 _SUBMODULES: tuple[types.ModuleType, ...] = (
@@ -62,6 +63,7 @@ _SUBMODULES: tuple[types.ModuleType, ...] = (
     _wake_steer_mod,
     _wait_member_mod,
     _outer_loop_mod,
+    _v30_contracts_mod,
 )
 
 _state_mod.register_submodules(_SUBMODULES)
