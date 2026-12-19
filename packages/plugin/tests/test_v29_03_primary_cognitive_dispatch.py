@@ -300,6 +300,7 @@ def test_primary_launch_needs_coordinator_false_runs_direct_baton_and_verbatim_p
         {
             "action": "launch",
             "goal": "Build the cohesive service exactly to SERVICE-SPEC.md",
+            "wait": False,
             "project_root": str(proj),
             "needs_coordinator": False,
             "topology": "sequential",
@@ -436,6 +437,7 @@ def test_primary_launch_needs_coordinator_true_spawns_coordinator(env):
         {
             "action": "launch",
             "goal": "Multi-workstream platform migration across coupled subsystems",
+            "wait": False,
             "project_root": str(env.project),
             "needs_coordinator": True,
             "topology": "parallel",
@@ -464,6 +466,7 @@ def test_primary_launch_honors_hard_project_yaml_override(env):
         {
             "action": "launch",
             "goal": "Primary asks for direct but project.yaml pins managed hierarchical",
+            "wait": False,
             "project_root": str(env.project),
             "needs_coordinator": False,
             "topology": "sequential",

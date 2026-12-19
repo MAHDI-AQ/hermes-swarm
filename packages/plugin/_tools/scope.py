@@ -61,6 +61,79 @@ def _renew_gateway_activity_lease(conn: Any, ctx: Any) -> None:
         pass
 
 
+def _sync_baton_module() -> Any:
+    """Lazy ``_runner.sync_baton`` (Wave 30.1A sync in-tool baton), fail-safe."""
+    mod = None
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._runner.sync_baton"] if root else []) + ["_runner.sync_baton"]:
+        try:
+            mod = importlib.import_module(dotted)
+            break
+        except Exception:
+            mod = None
+    if mod is not None:
+        return mod
+    for name, loaded in list(sys.modules.items()):
+        if name.endswith("._runner.sync_baton") and loaded is not None:
+            return loaded
+    return None
+
+
+def _notify_sync_state(scope_id: str = "", *, reason: str = "") -> None:
+    """Wake any blocked ``hive_scope(launch/resume, wait=True)`` waiter (fail-safe)."""
+    mod = _sync_baton_module()
+    fn = getattr(mod, "notify_scope_state_changed", None) if mod is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(str(scope_id or ""), reason=str(reason or ""))
+
+
+def _parse_sync_wait_args(args: dict[str, Any], *, default_wait: bool) -> tuple[bool, float, bool]:
+    """``(wait, timeout_s, detach)`` for launch/resume. 0 timeout = unlimited."""
+    detach = any(
+        bool(_t._parse_bool(args.get(_k), False))
+        for _k in ("detach", "background", "background_campaign", "campaign")
+    )
+    wait_raw = args.get("wait")
+    if detach:
+        wait = False
+    elif wait_raw is None:
+        wait = bool(default_wait)
+    else:
+        wait = bool(_t._parse_bool(wait_raw, default_wait))
+    timeout_s = 0.0
+    raw_to = args.get("timeout_s")
+    if raw_to not in (None, ""):
+        with contextlib.suppress(Exception):
+            timeout_s = max(0.0, float(raw_to))
+    return wait, timeout_s, detach
+
+
+def _run_sync_wait(
+    ctx: Any,
+    conn: Any,
+    scope_id: str,
+    *,
+    timeout_s: float = 0.0,
+) -> dict[str, Any] | None:
+    """Call the v0.30 sync baton; ``None`` when the module/contract is unavailable."""
+    mod = _sync_baton_module()
+    fn = getattr(mod, "run_scope_until_settled_or_blocked", None) if mod is not None else None
+    if not callable(fn):
+        return None
+    opts_cls = getattr(mod, "SyncLaunchOptions", None)
+    opts = None
+    if callable(opts_cls):
+        with contextlib.suppress(Exception):
+            opts = opts_cls(wait=True, timeout_s=float(timeout_s or 0.0))
+    try:
+        res = fn(ctx, conn, scope_id, options=opts)
+    except Exception as exc:  # noqa: BLE001 - tool handler must never raise
+        _t.logger.warning("sync baton wait failed for %s: %s", scope_id, exc)
+        return None
+    return res if isinstance(res, dict) else None
+
+
 def _scope_interaction_settings(
     scope: Any = None,
     *,
@@ -1480,6 +1553,7 @@ def _scope_action_launch(
     ctx = kwargs.get("ctx") or _t.get_ctx()
     if conn is None:
         return _t._fail("bus unavailable for this session", error_code="no_store")
+    wait_flag, timeout_s, _detach_flag = _parse_sync_wait_args(args, default_wait=True)
     goal = _t._text(
         args.get("goal") if args.get("goal") is not None else (args.get("brief") or args.get("objective")),
         "goal",
@@ -1880,35 +1954,43 @@ def _scope_action_launch(
     va = _t._driver._json_loads((scope or {}).get("vision_anchor_json"), {})
     lp = _t._driver._json_loads((scope or {}).get("loop_spec_json"), {})
     iv_launch = _scope_interaction_settings(scope, args=args)
-    return _t._ok(
-        action="launch",
-        scope_id=scope_id,
-        state=(scope or {}).get("state") or "open",
-        goal=str((va or {}).get("goal") or goal),
-        domain=(scope or {}).get("domain_profile") or (lp or {}).get("domain_profile") or "auto",
-        profile=profile_record,
-        requested_profile=choice.get("requested"),
-        estimate=choice.get("estimate"),
-        preflight=preflight,
-        interaction_mode=iv_launch.get("interaction_mode", "pyramid"),
-        proactive_suggestions=iv_launch.get("proactive_suggestions", "smart"),
-        interaction_mode_contract=iv_launch.get("interaction_mode_contract") or {},
-        proactive_suggestions_contract=iv_launch.get("proactive_suggestions_contract") or {},
-        team={
+    if wait_flag and dispatch.get("ok"):
+        next_txt = "Team is running in-tool; wait for the settled/blocked payload."
+    elif wait_flag:
+        next_txt = "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
+    elif dispatch.get("ok"):
+        next_txt = "Turn 1 is dispatched; end your turn cleanly and let the team work (hive_scope(action='status') to watch)."
+    else:
+        next_txt = "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
+    launch_payload: dict[str, Any] = {
+        "action": "launch",
+        "scope_id": scope_id,
+        "state": (scope or {}).get("state") or "open",
+        "goal": str((va or {}).get("goal") or goal),
+        "domain": (scope or {}).get("domain_profile") or (lp or {}).get("domain_profile") or "auto",
+        "profile": profile_record,
+        "requested_profile": choice.get("requested"),
+        "estimate": choice.get("estimate"),
+        "preflight": preflight,
+        "interaction_mode": iv_launch.get("interaction_mode", "pyramid"),
+        "proactive_suggestions": iv_launch.get("proactive_suggestions", "smart"),
+        "interaction_mode_contract": iv_launch.get("interaction_mode_contract") or {},
+        "proactive_suggestions_contract": iv_launch.get("proactive_suggestions_contract") or {},
+        "team": {
             "profile": (team or {}).get("profile"),
             "topology": (team or {}).get("topology"),
             "seats": (team or {}).get("seats"),
             "lanes": [lane.get("name") for lane in (team or {}).get("lanes") or []],
             "judges": [judge.get("name") for judge in (team or {}).get("judges") or []],
         },
-        plan=plan,
-        dispatch=dispatch,
-        auto_team=bool(auto_team),
-        needs_coordinator=needs_coordinator,
-        topology=topology_contract or (team or {}).get("topology") or "",
-        pin_sources=pin_sources,
-        pin_budget_chars=pin_budget_chars,
-        launch_contract={
+        "plan": plan,
+        "dispatch": dispatch,
+        "auto_team": bool(auto_team),
+        "needs_coordinator": needs_coordinator,
+        "topology": topology_contract or (team or {}).get("topology") or "",
+        "pin_sources": pin_sources,
+        "pin_budget_chars": pin_budget_chars,
+        "launch_contract": {
             "needs_coordinator": needs_coordinator,
             "topology": topology_contract or (team or {}).get("topology") or "",
             "pin_sources": pin_sources,
@@ -1918,12 +2000,21 @@ def _scope_action_launch(
         **( {"workflow": workflow_record} if workflow_record else {}),
         **( {"reused_existing": True} if reused else {}),
         **repo_info,
-        next=(
-            "Turn 1 is dispatched; end your turn cleanly and let the team work (hive_scope(action='status') to watch)."
-            if dispatch.get("ok")
-            else "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
-        ),
-    )
+        "wait": bool(wait_flag),
+        "timeout_s": float(timeout_s or 0.0),
+        "next": next_txt,
+    }
+    # Wave 30.1A: default interactive launch blocks inside this tool call, driving the DAG
+    # to settled/blocked and returning the completion receipt directly (0 polling turns).
+    if wait_flag:
+        sync_res = _run_sync_wait(ctx, conn, scope_id, timeout_s=timeout_s)
+        if sync_res is not None:
+            merged = dict(launch_payload)
+            merged.update(sync_res)
+            merged.setdefault("action", "launch")
+            merged.setdefault("scope_id", scope_id)
+            return json.dumps(merged, ensure_ascii=False)
+    return _t._ok(**launch_payload)
 
 
 
@@ -2636,16 +2727,28 @@ def _hive_scope_body(
             with contextlib.suppress(Exception):
                 susp_hook(scope_id, is_susp)
         _t._driver.signal_board_event()
-        return _t._ok(
-            scope_id=scope_id,
-            action=action,
-            suspended=is_susp,
-            primary_unlocked=is_susp,
-            state=st_cur,
-            paused_step_ids=paused_steps,
-            resumed_steps=resumed_steps,
-            **({"worktree_rebase": worktree_rebase} if worktree_rebase else {}),
-        )
+        _notify_sync_state(scope_id, reason=("pause" if is_susp else "resume"))
+        resp_fields: dict[str, Any] = {
+            "scope_id": scope_id,
+            "action": action,
+            "suspended": is_susp,
+            "primary_unlocked": is_susp,
+            "state": st_cur,
+            "paused_step_ids": paused_steps,
+            "resumed_steps": resumed_steps,
+            **( {"worktree_rebase": worktree_rebase} if worktree_rebase else {}),
+        }
+        # Wave 30.1A: hive_scope(action='resume', wait=True) re-enters the in-tool baton
+        # (explicit wait=True only; default resume stays immediate for existing callers).
+        if action == "resume":
+            resume_wait, resume_timeout_s, _resume_detach = _parse_sync_wait_args(args, default_wait=False)
+            if resume_wait:
+                sync_res = _run_sync_wait(ctx, conn, scope_id, timeout_s=resume_timeout_s)
+                if sync_res is not None:
+                    merged = {"ok": True, **resp_fields}
+                    merged.update(sync_res)
+                    return json.dumps(merged, ensure_ascii=False)
+        return _t._ok(**resp_fields)
 
     if action == "audit_verify":
         av_fn = getattr(_t._bus, "audit_verify", None)
@@ -2767,6 +2870,7 @@ def _hive_scope_body(
                 scope_id=scope_id,
             )
         _t._driver.signal_board_event()
+        _notify_sync_state(scope_id, reason="resume")
         r_d = {k: v for k, v in r_res.items() if k not in ("action", "scope_id", "approval_id")} if isinstance(r_res, dict) else {"result": r_res}
         return _t._ok(action="approval_resolve", scope_id=scope_id, approval_id=approval_id, **r_d)
 
@@ -2842,7 +2946,9 @@ def _hive_scope_body(
         return _t._ok(action="integrate", scope_id=scope_id, **int_d)
 
     if action in ("retire", "cancel"):
-        return _t._scope_action_retire_cancel(tctx, action, scope_id, session_id=session_id, **kwargs)
+        res_rc = _t._scope_action_retire_cancel(tctx, action, scope_id, session_id=session_id, **kwargs)
+        _notify_sync_state(scope_id, reason=("cancel" if action == "cancel" else "retire"))
+        return res_rc
 
     if action == "status":
         scope = _t._bus.scope_get(conn, scope_id)
@@ -3124,12 +3230,14 @@ def _hive_scope_body(
         res_raw = _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
         _scope_sync_catalog_verified(conn, res_raw)
         _cancel_scope_resumption_retries(res_raw, scope_id)
+        _notify_sync_state(scope_id, reason="closed")
         return res_raw
 
     if action == "reopen":
         res_raw = _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
         _scope_sync_catalog_reopen(conn, res_raw, session_id=session_id)
         _cancel_scope_resumption_retries(res_raw, scope_id)
+        _notify_sync_state(scope_id, reason="resume")
         return res_raw
 
     return _t._fail(

@@ -50,6 +50,21 @@ from .runtime_kv import (
 from . import proc_tree as _proc_tree
 
 
+def _notify_sync_wait(scope_id: str = "", *, reason: str = "") -> None:
+    """Wake any synchronous wait=True launch waiter blocked on *scope_id* (fail-safe)."""
+    try:
+        from . import sync_baton as _sb  # type: ignore[attr-defined]
+    except Exception:
+        try:
+            from _runner import sync_baton as _sb  # type: ignore[no-redef]
+        except Exception:
+            return
+    fn = getattr(_sb, "notify_scope_state_changed", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(str(scope_id or ""), reason=str(reason or ""))
+
+
 def _bind_wake_brain_env(
     c: Any,
     scope_id: str,
@@ -681,7 +696,7 @@ def render_wake_inbox(
     }
 
 
-def wake_teammate(
+def _wake_teammate_impl(
     root_swarm_id: str,
     scope_id: str,
     target_session: str,
@@ -1411,8 +1426,21 @@ def wake_teammate(
         "scope_id": m_scope_id,
         "child_session": canon_sid,
         "wake_count": int(claimed.get("wake_count") or 1),
-        **({"one_turn": True} if is_one_turn else {}),
+        **( {"one_turn": True} if is_one_turn else {}),
     }
+
+
+def wake_teammate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Wave 30.1A wrapper: dispatch the wake, then signal any sync wait waiter."""
+    scope_id = ""
+    if len(args) > 1:
+        scope_id = str(args[1] or "")
+    elif "scope_id" in kwargs:
+        scope_id = str(kwargs.get("scope_id") or "")
+    try:
+        return _wake_teammate_impl(*args, **kwargs)
+    finally:
+        _notify_sync_wait(scope_id, reason="wake")
 
 
 def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> list[dict[str, Any]]:
@@ -2013,7 +2041,7 @@ def resume_coordinator_after_seat(
     return {"ok": True, "woke": False, "skipped": "no_target", "scope_id": sc}
 
 
-def notify_owner_or_wake(
+def _notify_owner_or_wake_impl(
     conn: Any,
     root_swarm_id: str,
     scope_id: str,
@@ -2274,6 +2302,19 @@ def notify_owner_or_wake(
             )
     _note_owner_notice(dedup_key, inj_res)
     return inj_res
+
+
+def notify_owner_or_wake(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Wave 30.1A wrapper: notify/wake a target, then signal any sync wait waiter."""
+    scope_id = ""
+    if len(args) > 2:
+        scope_id = str(args[2] or "")
+    elif "scope_id" in kwargs:
+        scope_id = str(kwargs.get("scope_id") or "")
+    try:
+        return _notify_owner_or_wake_impl(*args, **kwargs)
+    finally:
+        _notify_sync_wait(scope_id, reason="notify")
 
 
 # --------------------------------------------------------------------------- #
