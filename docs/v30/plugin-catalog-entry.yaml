@@ -7,12 +7,13 @@
 # COMPLETE and honest: hidden acceptance parity (+1 on DOSSIER20-HO), blind rubric B >= A on
 # all four archetypes, wall/tool/token targets missed on all four (see
 # docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md); this entry makes no speed-win claim.
-# `sha` is pinned to the real v0.30.0 release commit R1 SHA on origin at R2.
+# `sha` is the real 40-hex v0.30.0 release commit R1 SHA on origin (the annotated tag v0.30.0
+# peels to this commit), pinned by R2. Re-run the marketplace gates if the pin is ever changed.
 name: hermes-swarm
 title: Hermes Swarm
 repo: https://github.com/MAHDI-AQ/hermes-swarm
-# 40-char commit SHA pin: pinned to the v0.30.0 release commit R1 at R2.
-sha: "0000000000000000000000000000000000000000"  # v0.30.0 R1 pin placeholder, updated at R2
+# 40-char commit SHA pin: real v0.30.0 release commit R1 SHA on origin (not a placeholder).
+sha: "a9cfbd28560eec240a40f3ab4dce369d8732c421"  # v0.30.0 release commit R1
 subdir: packages/plugin
 maintainer: MAHDI-AQ
 tier: community

@@ -5,9 +5,16 @@ reader can tell a refactor from a semantic break.
 
 ## [0.30.0] — Zero-gap speed wave (honest trade-off release)
 
-**Release date:** 2026-12-19. **Status:** release candidate R1 — annotated tag `v0.30.0` is cut
-only after this release commit's CI run is 8/8 green, and the tag object, release URL, R1 SHA and
-R2 catalog pin are recorded in the R2 receipt.
+**Release date:** 2026-12-19. **Status:** released — annotated tag `v0.30.0` (tag object
+`88b90acedf09028d7fa4aa578cbdfc98e2e37182`) peeled to release commit R1
+`a9cfbd28560eec240a40f3ab4dce369d8732c421`, with a published non-draft GitHub Release
+(<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0>). The R1 push CI run
+[`50490364638`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/50490364638) is 8/8 jobs
+green after one failed Windows first attempt (SwarmBench scenario 33 cold-start timing `11.23 s`
+against the `10 s` P3 cap; rerun green). R2 pins `docs/v30/plugin-catalog-entry.yaml` to R1 and
+records the receipt. The earlier R1 push `50488807059` failed docs consistency/marketplace gates
+because the `docs/v30` catalog DRAFT and `0.30.0` status lines were missing; fixed in R1
+`a9cfbd2`.
 
 ### Changed
 

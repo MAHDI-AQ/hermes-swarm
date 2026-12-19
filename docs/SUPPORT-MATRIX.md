@@ -1,13 +1,15 @@
 # Support Matrix
 
-**Current tree: `0.30.0` release candidate** (speed wave — see
-[docs/v30/IMPLEMENTATION-LOG.md](v30/IMPLEMENTATION-LOG.md) and
-[docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md](v30/GENERALIZATION-BENCHMARK-RESULTS.md)).
-The `0.29.0` support record below is the previous release baseline; `v0.30.0` release-tag
-claims are filled in after its tag is cut. Local clean-tree suite on the staging tree:
-2282 passed / 36 failed / 21 skipped / 2 errors vs baseline `dbef1cd` 2240 / 42 / 21 / 2; the
-previous release CI evidence line below retains `2256` tests collected as the last full-suite
-collected count recorded in this matrix.
+**Current tree: `0.30.0` released** — annotated tag `v0.30.0` (tag object
+`88b90acedf09028d7fa4aa578cbdfc98e2e37182`) peeled to release commit R1
+`a9cfbd28560eec240a40f3ab4dce369d8732c421`, R1 push CI run `50490364638` 8/8 green, published
+non-draft GitHub Release (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0>); R2
+pins the catalog draft to R1. The speed-wave generalization matrix (`6604fb4`) reached hidden
+parity and blind rubric B≥A on all four archetypes but missed wall/tool/token targets on all
+four — see [docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md](v30/GENERALIZATION-BENCHMARK-RESULTS.md).
+Local clean-tree suite on the staging tree: 2282 passed / 36 failed / 21 skipped / 2 errors vs
+baseline `dbef1cd` 2240 / 42 / 21 / 2. The `0.29.0` support record below is the previous
+release baseline.
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
 prior tree is the released `0.29.0` — annotated tag `v0.29.0` (tag object
@@ -92,7 +94,7 @@ passed, 19 skipped`) and its local Windows pass was `1057 passed, 11 skipped` (`
 | Git | `2.56.1.windows.1` |
 | uv | `0.12.17` |
 | Hermes Agent | `v1.0.0 (2026.9.24)`, stable, local build `2e0157dd9307` |
-| Hermes Swarm | `0.29.0` released — annotated tag `v0.29.0` on release commit R1 on `v28-master` (merge of `release/0.29.0` `17d2173`), GitHub Release published non-draft; waves 29.0–29.5 landed with pushed green 8/8 CI runs, all five benchmark instruments frozen and validated, Wave 29.6 benchmark **WAIVED (not passed, no valid paired evidence)**, marketplace checklist 35/36 (row 33 open), catalog draft pinned to R1 at R2; previous release `v0.28.0` at 405e468 with GitHub Release published. Previous released tag: `v0.27.1` on `master` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`, CI-green on all six jobs, SwarmBench `15/15`). Before that: `v0.26.0` and `v0.25.0` at `d13d2d5` |
+| Hermes Swarm | `0.30.0` released — annotated tag `v0.30.0` (tag object `88b90acedf09028d7fa4aa578cbdfc98e2e37182`) on release commit R1 `a9cfbd28560eec240a40f3ab4dce369d8732c421`, CI run `50490364638` 8/8 green, GitHub Release published non-draft; Stage 3 matrix complete honest (hidden parity/+1, blind rubric B≥A, speed/tool/token targets missed 1.53x–6.32x wall), catalog draft pinned to R1 at R2. Previous release: `0.29.0` tag object `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701` on R1 `6cb41cf2f1356a521be162d6aea03ab3675157d8` (Wave 29.6 benchmark WAIVED), GitHub Release published non-draft; `0.28.0` at `405e468`; `0.27.1`/`v0.27.0` on `master`; `v0.26.0`/`v0.25.0` at `d13d2d5` |
 
 ## Support tiers
 

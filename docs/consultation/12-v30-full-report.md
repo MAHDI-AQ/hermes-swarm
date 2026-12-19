@@ -120,5 +120,14 @@ therefore a best-case point, not a median. Next architectural work (not prompt t
 
 ## 7. Release receipt
 
-Filled after the tag/release cut; see `docs/v30/IMPLEMENTATION-LOG.md` for CI run ids. Release
-status of `v0.30.0` is recorded in `CHANGELOG.md` and `README.md` at R2.
+- Release commit R1: `a9cfbd28560eec240a40f3ab4dce369d8732c421` (v0.30.0 lockstep bump, matrix
+  results, blind judge sheets, consultation report, catalog DRAFT).
+- Annotated tag: `v0.30.0` (tag object `88b90acedf09028d7fa4aa578cbdfc98e2e37182`), peeled to R1.
+- R1 CI: run `50490364638` — 8/8 green (one Windows rerun after a SwarmBench scenario 33
+  cold-start timing flake `11.23 s > 10 s`; rerun green). Earlier R1 push `50488807059` failed
+  docs consistency/marketplace gates for missing `docs/v30` catalog/status lines and was fixed
+  before the tag was cut.
+- GitHub Release: <https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0> (published,
+  non-draft).
+- R2: pins `docs/v30/plugin-catalog-entry.yaml` to R1 and records the receipt; CI run id for R2
+  is recorded in the implementation log/status.
