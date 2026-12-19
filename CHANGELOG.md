@@ -3,6 +3,53 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## [0.30.0] — Zero-gap speed wave (honest trade-off release)
+
+**Release date:** 2026-12-19. **Status:** release candidate R1 — annotated tag `v0.30.0` is cut
+only after this release commit's CI run is 8/8 green, and the tag object, release URL, R1 SHA and
+R2 catalog pin are recorded in the R2 receipt.
+
+### Changed
+
+- **Synchronous zero-gap baton.** `hive_scope(action='launch')` defaults `wait=True` and executes
+  the planned DAG in-tool (`_runner/sync_baton.py`) with an event-driven condition, returning
+  closed / awaiting-human / paused / timeout payloads and `gap ≈ 0.01 s`; `/swarm wrap` notifies
+  parked scopes. Wave 30.2 (`6604fb4`) bounds each wait to 300 s resumable slices below Hermes's
+  observed 420 s host tool-call timeout (`next: hive_scope(action='resume', wait=True)`).
+- **Deterministic parallel verification.** `_runner/parallel_verify.py` adds
+  `plan_parallel_verify` / `maybe_dispatch_spec_tester` / `precompute_verify_bundle` /
+  `PrecomputedVerifyBundle` packet seams; planner-created verifier steps reuse the pending
+  verifier, verdict targets resolve from `depends_on`, and `hive_submit` coerces check-record
+  dicts instead of rejecting `invalid_param`.
+- **Lean craft + RAM-first brain.** `BrainStorageMode` defaults to ephemeral RAM with disk
+  promotion on compaction/retry/coordinator/multi-wave scopes; role-projected tools (leaf gets
+  `hive_submit` + blocker-only `hive_post`, judge only `hive_submit`); `hive_scope` gains
+  `wait`/`detach`/`timeout_s`; finops adds union-interval `resumption_idle_gap_s` with 4-way
+  token reconciliation; post-submit turn-end near is suppressed.
+- **v30 benchmark harness.** Multi-slot `v30-bench` runner (`slot k` port `19200+k*20`, isolated
+  WSL lab roots/TMPDIR, per-slot lock), WSL Linux hidden scoring, pure-threshold canary script.
+- **Version lockstep `0.30.0`** across `plugin.yaml`, `pyproject.toml`, both skills, desktop
+  `.hermes-package.json`, rebuilt `plugin.js`, and every Python manifest fallback; docs inventory
+  regenerated.
+
+### Verified evidence (honest)
+
+- CI: staging runs `50459497200` (`436e7f3`), `50467349117` (`2bd81ba`), `50473741090` (`6604fb4`)
+  all 8/8 green; clean-tree full suite 2282 passed vs baseline 2240 (same residual failure set).
+- Stage 2 canary frozen run 1 (`2bd81ba`, FUZZYAPP Arm B): 59/59 hidden, 22 tools, 1 `hive_*`,
+  0 rejections, gap 0.0125 s, cache 257,536, wall 303.38 s (300 s cap + 3.38 s teardown).
+- Stage 3 matrix (`6604fb4`, valid pairs for all 4 archetypes, 1 blinded judge each):
+  - SPECPIPE-HO: A 552.6 s/32 tools/92/92, B 846.6 s/67 tools/92/92 (1.53x wall), rubric 4.45→4.85.
+  - DOSSIER20-HO: A 280.6 s/10 tools/88/90, B 1539.8 s/516 tools/89/90 (5.49x wall), rubric 5.00→5.00.
+  - FUZZYAPP: A 188.2 s/14 tools/59/59, B 1190.1 s/159 tools/59/59 (6.32x wall), rubric 4.40→4.75.
+  - STATEOPT: A 821.5 s/32 tools/91/91, B 2819.4 s/248 tools/91/91 (3.43x wall), rubric 4.70→5.00.
+  - Hidden acceptance parity/+1 and blind rubric B≥A on all four; **wall/tool/token speed targets
+    missed on all four.** Details, protocol deviations and the architectural next steps are in
+    `docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md` and `docs/consultation/12-v30-full-report.md`.
+- Isolated install smoke (`pytest-of-user/iso-hermes-home`): `install.py --verify` OK
+  (`version=0.30.0, files=307`), `hermes plugins doctor hermes-swarm --ci` exit 0 (9 tools, 29
+  hooks), `hermes plugins validate packages/plugin --install-deps` exit 0.
+
 ## [0.29.0] — Proportional excellence: v29 Waves 29.0–29.6
 
 **Release date:** 2026-12-19. **Status:** released — annotated tag `v0.29.0` (tag object

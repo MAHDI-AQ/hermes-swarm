@@ -1,7 +1,16 @@
 # Support Matrix
 
+**Current tree: `0.30.0` release candidate** (speed wave — see
+[docs/v30/IMPLEMENTATION-LOG.md](v30/IMPLEMENTATION-LOG.md) and
+[docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md](v30/GENERALIZATION-BENCHMARK-RESULTS.md)).
+The `0.29.0` support record below is the previous release baseline; `v0.30.0` release-tag
+claims are filled in after its tag is cut. Local clean-tree suite on the staging tree:
+2282 passed / 36 failed / 21 skipped / 2 errors vs baseline `dbef1cd` 2240 / 42 / 21 / 2; the
+previous release CI evidence line below retains `2256` tests collected as the last full-suite
+collected count recorded in this matrix.
+
 This matrix records what was actually executed against this tree, not what is intended to work. The
-current tree is the released `0.29.0` — annotated tag `v0.29.0` (tag object
+prior tree is the released `0.29.0` — annotated tag `v0.29.0` (tag object
 `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`) peeled to release commit R1
 `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (merge of `release/0.29.0` `17d2173`
 into `v28-master`), R1 push CI run `50415780589` 8/8 green, with a published non-draft GitHub
