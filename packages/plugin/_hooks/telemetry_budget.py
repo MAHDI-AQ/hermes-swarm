@@ -430,6 +430,58 @@ def reset_submit_evidence_nudges_for_tests() -> None:
         _SUBMIT_NUDGED.clear()
 
 
+# ── Wave 30.1C: successful submit ends this turn's pre_verify nag ─────────────
+# A worker that just submitted successfully must not be nagged by the turn-end verify gate into
+# duplicate submits/verification loops. The marker is cleared by any later tool call so a new
+# turn's edits are still guarded.
+_SUBMIT_OK_LOCK = threading.Lock()
+_SUBMIT_OK_TTL_S = 300.0
+_SUBMIT_OK: dict[str, float] = {}
+
+
+def note_submit_success_this_turn(*session_ids: Any) -> None:
+    now = time.monotonic()
+    ids = [str(s).strip() for s in session_ids if str(s or "").strip()]
+    if not ids:
+        return
+    with _SUBMIT_OK_LOCK:
+        if len(_SUBMIT_OK) > 2048:
+            horizon = now - _SUBMIT_OK_TTL_S
+            for stale in [k for k, v in _SUBMIT_OK.items() if float(v) < horizon]:
+                _SUBMIT_OK.pop(stale, None)
+        for sid in ids:
+            _SUBMIT_OK[sid] = now
+
+
+def clear_submit_success_turn(*session_ids: Any) -> None:
+    ids = [str(s).strip() for s in session_ids if str(s or "").strip()]
+    if not ids:
+        return
+    with _SUBMIT_OK_LOCK:
+        for sid in ids:
+            _SUBMIT_OK.pop(sid, None)
+
+
+def submit_success_this_turn(session_id: Any) -> bool:
+    """Consume the marker: True when this session submitted successfully in this turn."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _SUBMIT_OK_LOCK:
+        ts = _SUBMIT_OK.pop(sid, None)
+    if ts is None:
+        return False
+    return (time.monotonic() - float(ts or 0.0)) < _SUBMIT_OK_TTL_S
+
+
+def note_tool_after_submit(session_id: Any, tool_name: Any) -> None:
+    """Any tool call other than hive_submit ends the post-submit quiet window."""
+    name = str(tool_name or "").strip().lower()
+    if name in ("hive_submit", "tool_call"):
+        return
+    clear_submit_success_turn(session_id)
+
+
 def record_scope_metric(conn: Any, scope_id: str, key: str, *, inc: float = 1.0, value: float | None = None) -> dict[str, Any]:
     """OBS-09: bump/set one per-scope metric through the bus owner; never raises."""
     fn = getattr(_rs._bus_mod(), "record_scope_metric", None)

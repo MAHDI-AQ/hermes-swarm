@@ -90,9 +90,9 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "facts=[...], checklist_completed=[...], handoff=...)"
     )
     craft_line = (
-        "- Proportional craft: batch coherent edits (complete modules per write, not micro-patches); "
-        "focused high-signal tests per requirement, error code and edge (25-45 tests for small CLIs, "
-        "not 100+); consolidated pytest passes."
+        "- Proportional craft: batch coherent edits in as few turns as possible (create complete modules in 1 write "
+        "rather than micro-patches); run pytest in consolidated passes; 25-45 tests focused on requirements, errors and "
+        "edges for small CLIs, not 100+."
     )
     if non_code_scope:
         lines = ["How to finish:"]

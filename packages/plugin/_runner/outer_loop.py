@@ -413,6 +413,12 @@ def _has_verifier_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> b
         pkt = _json_loads(r["work_packet_json"], {})
         if int(pkt.get("verify_of_step") or 0) == int(step_id) and int(pkt.get("verify_of_attempt") or 0) == int(attempt):
             return True
+        # Wave 30.1C: a planner-created verifier step depends on the builder step; count it as
+        # the round's verifier even before spawn-time metadata (verify_of_step) is attached.
+        if not pkt.get("verify_of_step"):
+            deps = _load_depends_on_expr(r["depends_on_json"]) if "depends_on_json" in r.keys() else None
+            if int(step_id) in [int(d) for d in _dep_step_ids(deps) if str(d).isdigit()]:
+                return True
     return False
 
 
@@ -2986,6 +2992,13 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                     continue
                 if ctx is not None:
                     sp_res: Any = None
+                    # Wave 30.1B/C: a planned verifier step dispatched here gets the deterministic
+                    # pre-computed bundle + verify_of target before spawn (fail-safe seam).
+                    sb_prep = _sync_baton_module()
+                    prep_fn = getattr(sb_prep, "_prepare_planned_verifier_bundle", None) if sb_prep is not None else None
+                    if callable(prep_fn):
+                        with contextlib.suppress(Exception):
+                            prep_fn(ctx, conn, scope, scope_id, ps, _steps_in_scope(conn, scope_id))
                     try:
                         sp_res = spawn_step(ctx, conn, scope_id, ps_id)
                     except Exception as exc:

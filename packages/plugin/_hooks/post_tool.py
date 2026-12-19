@@ -26,7 +26,7 @@ from .telemetry_budget import (
     _args_hash, _check_budget_and_record_span, _consec_err_clear_session, _consec_err_update,
     _extract_error_text, _extract_lockout_path, _failure_streak_update, _is_stale_write_lockout_result,
     _note_workspace_write_success, record_scope_metric, record_wasted_turn_ratio,
-    submit_evidence_nudge_armed,
+    submit_evidence_nudge_armed, submit_success_this_turn, note_tool_after_submit,
 )
 
 
@@ -848,6 +848,7 @@ def _on_post_tool_call(
         entry_meta: list[dict[str, Any]] = []
         for en, ea in raw_entries:
             e_name = en or tool_name
+            note_tool_after_submit(session_id, e_name)
             e_args = ea if (tool_name == "tool_call" and e_name != "tool_call") else (ea if ea is not None else args)
             e_term = e_name == "terminal"
             # TOOL-03: one policy predicate decides "write" for host, MCP and plugin tools alike,
@@ -1348,6 +1349,9 @@ def _on_pre_verify(
             return None
         step = _rs._step_for_session(conn, scope_id, canon_sid)
         if step is None and member is None:
+            return None
+        # Wave 30.1C: a successful submit earlier in this turn satisfies the turn-end gate.
+        if submit_success_this_turn(canon_sid) or (canon_sid != session_id and submit_success_this_turn(session_id)):
             return None
 
         # C4-REG: check SQLite bus state (waiting/blocked/open escalation/need_decision) instead of prose substrings

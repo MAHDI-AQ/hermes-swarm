@@ -474,3 +474,64 @@ def test_lease_paths_with_unrelated_records_do_not_bounce_invalid_param(env):
     )
     assert mixed.get("ok") is True, mixed
     assert mixed.get("renewed") == ["src/app.py"]
+
+
+# ── 6. planner verifier step resolves its verdict target from depends_on ─────
+def test_judge_submit_resolves_target_from_dependency_step(env):
+    conn, project = env.conn, env.project
+    sid = "sw-judge-dep"
+    _open_lean_scope(conn, sid, project)
+    maker_step = _seed_lane(
+        conn, sid, "builder-dep", "coder", "w-dep",
+        packet={"objective": "Write app.py", "project_root": str(project), "workstream": "core"},
+    )
+    bus.step_mark_done(conn, sid, maker_step, status="done")
+    bus.roster_upsert(conn, sid, "v-dep", role_name="verifier-dep", role_profile="verifier", parent_session=f"primary-{sid}", state="active")
+    vstep = bus.step_create(
+        conn, sid, name="verifier-dep", role_profile="verifier", lane_key="verifier-dep",
+        depends_on=[maker_step],
+        work_packet={"objective": "Verify app.py", "project_root": str(project), "workstream": "core"},
+    )
+    bus.step_claim_cas(conn, sid, "v-dep", role_name="verifier-dep", lane_key="verifier-dep", step_id=vstep)
+    res = json.loads(
+        tools.hive_submit(
+            {
+                "scope_id": sid,
+                "step_id": vstep,
+                "outcome": "pass",
+                "summary": "Independently verified.",
+                "evidence": ["python -m unittest -> OK (exit 0)"],
+                "checks": [{"cmd": "python -m unittest", "exit_code": 0, "output_summary": "OK"}],
+            },
+            session_id="v-dep",
+        )
+    )
+    assert res.get("ok") is True, res
+    assert res.get("verdict") == "PASS"
+    assert int(res.get("target_step_id") or res.get("step_id") or 0) == int(maker_step), res
+
+
+# ── 7. check-record evidence dicts never bounce hive_submit as invalid_param ──
+def test_submit_evidence_check_record_dicts_do_not_raise_invalid_param(env):
+    conn, project = env.conn, env.project
+    sid = "sw-ev-dict"
+    _open_lean_scope(conn, sid, project)
+    step = _seed_lane(
+        conn, sid, "builder-ev", "coder", "w-ev",
+        packet={"objective": "Write app.py", "project_root": str(project), "workstream": "core"},
+    )
+    res = json.loads(
+        tools.hive_submit(
+            {
+                "scope_id": sid,
+                "step_id": step,
+                "outcome": "done",
+                "summary": "Implemented app.py and tests.",
+                "files": ["app.py"],
+                "evidence": [{"cmd": "python -m unittest", "exit_code": 0, "output_summary": "OK"}],
+                "checks": [{"cmd": "python -m unittest", "exit_code": 0, "output_summary": "OK"}],
+            },
+            session_id="w-ev",
+        )
+    )
+    assert res.get("error_code") != "invalid_param", res
