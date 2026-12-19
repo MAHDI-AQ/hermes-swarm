@@ -45,6 +45,37 @@ OBLIGATION_CLASSES: dict[str, str] = {
 #: Backwards-friendly label tuple used by packets/tests.
 OBLIGATION_CLASS_LABELS: tuple[str, ...] = tuple(OBLIGATION_CLASSES.values())
 
+#: Wave 30.1B — generic multi-violation error-precedence rule for the obligation checklist.
+#: No task/benchmark-specific keywords: it describes any spec that fixes an error order.
+MULTI_VIOLATION_PRECEDENCE_GUIDANCE = (
+    "Multi-Violation Error Precedence: when an input violates two rules at once "
+    "(for example an aggregate/record limit is exceeded AND an earlier record is malformed), "
+    "verify the implementation checks conditions in the exact sequential/precedence order stated "
+    "by the spec rather than pre-scanning a later condition out of order; the error for the first "
+    "violated rule in input order must win."
+)
+
+#: The complete obligation checklist (one entry per falsification class plus precedence guidance).
+OBLIGATION_CHECKLIST: tuple[str, ...] = (
+    "Precedence & Ordering Rules: verify every required check executes in the exact order stated by the spec.",
+    "Initialization, Runtime & Storage Invariants: verify pragmas, startup, signal shutdown and storage defaults.",
+    "Negative Constraints & Security/Output Escaping: verify forbidden outputs are never emitted and escaping is real.",
+    "Concurrency & Idempotency Under Contention: verify atomic, idempotent behavior with real concurrent writers.",
+    "Quantitative, Citation & Completeness Rules: verify totals, required sections and runnable CLI/README commands.",
+    MULTI_VIOLATION_PRECEDENCE_GUIDANCE,
+)
+
+#: Clause cue for obligations that fix an error precedence across simultaneous violations.
+_MULTI_VIOLATION_CLAUSE_RE = re.compile(
+    r"\b(?:violat(?:es?|ing|ions?)\s+(?:two|both|multiple|more\s+than\s+one)\b|"
+    r"(?:two|both|multiple)\s+(?:rules|conditions|errors|violations?)\s+(?:at\s+once|together)|"
+    r"two\s+rules\s+at\s+once|multiple\s+violations?|more\s+than\s+one\s+rule|"
+    r"earliest\s+(?:violation|error|failure)|first\s+violation|"
+    r"sequential(?:ly)?\s+(?:order|scan)|input\s+order|pre-?scan(?:ning)?|"
+    r"precedence\s+order|exact\s+(?:sequential|precedence)\s+order)\b",
+    re.I,
+)
+
 _SKIP_DIRS = frozenset(
     {
         ".git",
@@ -121,6 +152,9 @@ _CLASS_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
         re.compile(r"\bprecedence\b|\bprecede[sd]?\b", re.I),
         re.compile(r"\bfirst\b.*\b(?:then|next|after)\b", re.I),
         re.compile(r"\b(?:must|should|shall|always)\s+be\s+(?:checked|validated|verified|evaluated|run|performed)\s+before\b", re.I),
+        re.compile(r"\b(?:violates?|breaks?)\s+(?:two|both|multiple)\b|\b(?:two|both)\s+(?:rules|conditions|errors)\s+at\s+once\b", re.I),
+        re.compile(r"\b(?:earliest|first)\s+(?:violation|error|failure)\b|\bpre-?scan(?:ning)?\b", re.I),
+        re.compile(r"\b(?:sequential(?:ly)?|input)\s+order\b|\bexact\s+(?:sequential|precedence)\s+order\b", re.I),
     ),
     "init_runtime_storage": (
         re.compile(r"\bPRAGMA\b|\bforeign_keys?\b|\bjournal_mode\b|\bWAL\b", re.I),
@@ -575,6 +609,190 @@ def _probe_ordering(candidate_dir: Path, obligations: list[dict[str, Any]]) -> t
                 evidence={"expected_first": left_txt, "observed_second": right_txt},
             )
         )
+    info["ok"] = not findings
+    return findings, info
+
+
+# ---------------------------------------------------------------------------
+# multi-violation error precedence probe (Wave 30.1B)
+# ---------------------------------------------------------------------------
+
+
+def _ast_text(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return ast.dump(node)
+
+
+def _return_is_error(val: ast.AST | None) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, ast.Constant):
+        return isinstance(val.value, str)
+    if isinstance(val, (ast.Call, ast.Dict, ast.Tuple, ast.List)):
+        return True
+    if isinstance(val, ast.Name):
+        return bool(re.search(r"err|fail|reject|invalid|limit|malformed", val.id, re.I))
+    return False
+
+
+def _if_is_error_check(node: ast.If) -> bool:
+    if not isinstance(node.test, (ast.Compare, ast.BoolOp, ast.UnaryOp, ast.Call)):
+        return False
+    for st in list(node.body) + list(node.orelse):
+        for sub in ast.walk(st):
+            if isinstance(sub, ast.Raise):
+                return True
+        if isinstance(st, ast.Return) and _return_is_error(st.value):
+            return True
+        if isinstance(st, ast.If) and _if_is_error_check(st):
+            return True
+    return False
+
+
+def _has_limit_comparison(test: ast.AST | None) -> bool:
+    for node in ast.walk(test) if test is not None else ():
+        if isinstance(node, ast.Compare) and any(isinstance(op, (ast.Gt, ast.GtE)) for op in node.ops):
+            txt = _ast_text(node).lower()
+            if re.search(r"\blen\s*\(|\b(?:count|total|size|num|records|lines|rows|items)\b", txt) and re.search(
+                r"\blimit\b|\bmax\b|\bcap\b|\bthreshold\b|\bquota\b|\d", txt
+            ):
+                return True
+    return False
+
+
+def _loop_is_validation_loop(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.If) and _if_is_error_check(sub):
+            return True
+    return False
+
+
+def _probe_multi_violation_precedence(
+    candidate_dir: Path, obligations: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Flag an aggregate/limit pre-scan that runs before sequential per-record validation.
+
+    Triggered only for ordering obligations whose clause fixes an error precedence
+    across simultaneous violations.  A generic ``if len(x) > limit: raise/return``
+    (or a pre-scan loop) appearing *before* the per-record validation loop in the
+    same function violates sequential precedence: an input that breaks both rules
+    reports the later aggregate condition instead of the earliest record error.
+    """
+    findings: list[dict[str, Any]] = []
+    relevant = [
+        o
+        for o in obligations
+        if o.get("class") == "ordering" and _MULTI_VIOLATION_CLAUSE_RE.search(str(o.get("clause") or ""))
+    ]
+    info: dict[str, Any] = {
+        "name": "multi_violation_precedence",
+        "executed": bool(relevant),
+        "ok": True,
+        "checks": 0,
+    }
+    if not relevant:
+        return findings, info
+    files = _iter_files(candidate_dir, exts=_CODE_EXTS)
+    for path in files:
+        text = _read(path)
+        suf = path.suffix.lower()
+        rel = _rel(candidate_dir, path)
+        if suf == ".py":
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                continue
+            for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+                body = list(getattr(fn, "body", []) or [])
+                loop_idx = -1
+                loop_line = 0
+                for idx, st in enumerate(body):
+                    if isinstance(st, (ast.For, ast.AsyncFor)) and _loop_is_validation_loop(st):
+                        loop_idx = idx
+                        loop_line = int(getattr(st, "lineno", 0) or 0)
+                        break
+                if loop_idx < 0:
+                    continue
+                info["checks"] += 1
+                offending: tuple[int, str] | None = None
+                for st in body[:loop_idx]:
+                    if isinstance(st, ast.If) and _has_limit_comparison(st.test) and _if_is_error_check(st):
+                        offending = (
+                            int(getattr(st, "lineno", 1) or 1),
+                            "aggregate/limit check pre-scanned before sequential per-record validation",
+                        )
+                        break
+                if offending is None:
+                    for st in body[:loop_idx]:
+                        if isinstance(st, (ast.For, ast.AsyncFor)):
+                            for sub in ast.walk(st):
+                                if isinstance(sub, ast.If) and _has_limit_comparison(sub.test) and _if_is_error_check(sub):
+                                    offending = (
+                                        int(getattr(sub, "lineno", 1) or 1),
+                                        "pre-scan loop enforces a later aggregate limit before sequential per-record validation",
+                                    )
+                                    break
+                            if offending:
+                                break
+                if offending is not None:
+                    line, detail = offending
+                    findings.append(
+                        _finding(
+                            "ordering",
+                            relevant[0],
+                            rel,
+                            line,
+                            detail + "; an input violating both rules reports the later condition first instead of the earliest rule violation",
+                            probe="multi_violation_precedence",
+                            evidence={
+                                "function": str(getattr(fn, "name", "")),
+                                "validation_loop_line": loop_line,
+                                "pre_scan_line": line,
+                            },
+                        )
+                    )
+                    break
+        elif suf in (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx"):
+            lines = text.splitlines()
+            limit_re = re.compile(
+                r"if\s*\([^)]*(?:\.length|\blen\b|\bcount\b|\btotal\b|\bsize\b|\bnum\b|\brecords?\b)[^)]*(?:>=|>)",
+                re.I,
+            )
+            loop_re = re.compile(r"\b(?:for\s*\(|\.forEach\s*\(|\bfor\s+\w+\s+of\b)", re.I)
+            err_re = re.compile(r"\b(?:throw|return)\b", re.I)
+            loop_i = -1
+            for i, ln in enumerate(lines):
+                if loop_re.search(ln):
+                    window = "\n".join(lines[i : i + 12])
+                    if err_re.search(window):
+                        loop_i = i
+                        break
+            if loop_i < 0:
+                continue
+            info["checks"] += 1
+            for i, ln in enumerate(lines[:loop_i]):
+                if limit_re.search(ln):
+                    window = "\n".join(lines[i : i + 4])
+                    if re.search(r"\b(?:throw|return)\b", window):
+                        findings.append(
+                            _finding(
+                                "ordering",
+                                relevant[0],
+                                rel,
+                                i + 1,
+                                "aggregate/limit check pre-scanned before sequential per-record validation; "
+                                "an input violating both rules reports the later condition first instead of the earliest rule violation",
+                                probe="multi_violation_precedence",
+                                evidence={"validation_loop_line": loop_i + 1, "pre_scan_line": i + 1},
+                            )
+                        )
+                        break
+        if findings:
+            break
     info["ok"] = not findings
     return findings, info
 
@@ -1978,6 +2196,7 @@ def audit(
         "probes": [],
         "cohesion": {},
         "cohesion_finisher": {"needed": False, "brief": "", "turns": 1},
+        "obligation_checklist": list(OBLIGATION_CHECKLIST),
     }
     try:
         root = Path(candidate_dir)
@@ -1996,6 +2215,7 @@ def audit(
             for fn, kwargs in (
                 (_probe_db_init, {}),
                 (_probe_ordering, {}),
+                (_probe_multi_violation_precedence, {}),
                 (_probe_negative_output, {}),
                 (_probe_sigterm, {}),
                 (_probe_concurrency, {"timeout_s": timeout_s}),
@@ -2074,6 +2294,8 @@ def verify_obligations(candidate_dir: str | Path, source_text: Any = "", **kwarg
 
 
 __all__ = [
+    "MULTI_VIOLATION_PRECEDENCE_GUIDANCE",
+    "OBLIGATION_CHECKLIST",
     "OBLIGATION_CLASSES",
     "OBLIGATION_CLASS_LABELS",
     "audit",

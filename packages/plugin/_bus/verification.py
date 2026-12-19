@@ -2501,6 +2501,42 @@ def build_attention_zone_receipt(
 
 _OBLIGATION_MOD_CACHE: Any = None
 _OBLIGATION_MOD_LOADED = False
+_PARALLEL_VERIFY_MOD_CACHE: Any = None
+_PARALLEL_VERIFY_MOD_LOADED = False
+
+
+def _parallel_verify_mod() -> Any:
+    """Lazy-load ``_runner/parallel_verify.py`` without failing the bus import."""
+    global _PARALLEL_VERIFY_MOD_CACHE, _PARALLEL_VERIFY_MOD_LOADED
+    if _PARALLEL_VERIFY_MOD_LOADED:
+        return _PARALLEL_VERIFY_MOD_CACHE
+    _PARALLEL_VERIFY_MOD_LOADED = True
+    _PARALLEL_VERIFY_MOD_CACHE = None
+    try:
+        import importlib
+
+        parent = (__package__ or "").rpartition(".")[0]
+        if parent:
+            try:
+                _PARALLEL_VERIFY_MOD_CACHE = importlib.import_module(f"{parent}._runner.parallel_verify")
+                return _PARALLEL_VERIFY_MOD_CACHE
+            except Exception:
+                pass
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parent.parent / "_runner" / "parallel_verify.py"
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("swarm_runner_parallel_verify", path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["swarm_runner_parallel_verify"] = mod
+                spec.loader.exec_module(mod)
+                _PARALLEL_VERIFY_MOD_CACHE = mod
+    except Exception:
+        _PARALLEL_VERIFY_MOD_CACHE = None
+    return _PARALLEL_VERIFY_MOD_CACHE
 
 
 def _obligation_auditor_mod() -> Any:
@@ -2784,12 +2820,20 @@ def verifier_obligation_packet(
     candidate_dir: str = "",
     builders_in_round: int = 0,
     source_text: str = "",
+    precomputed_bundle: Any = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Build the obligation-falsification + cohesion packet fields for a @verifier step.
 
     Extracts obligations from pinned spec text + builder objectives, adds the
     multi-builder Cohesion Finisher directive, and returns keys merged into the
     verifier work packet.  Fast and fail-safe; no builder tests are executed here.
+
+    Wave 30.1B: when *precomputed_bundle* (a :class:`PrecomputedVerifyBundle` or its
+    JSON packet fields) is supplied, its metadata is attached under
+    ``precomputed_verify_bundle`` + ``precomputed_summary`` and any deterministic
+    failure is surfaced as an ``obligation_findings`` falsifier so a PASS verdict
+    cannot silently ignore a failed pre-executed check.
     """
     out: dict[str, Any] = {
         "obligation_falsification": True,
@@ -2856,6 +2900,49 @@ def verifier_obligation_packet(
                 rep = dict(mod.cohesion_audit(candidate_dir, requirement_text=combined[:20_000], run_commands=False, builders_count=int(builders_in_round or 0)) or {})
                 if rep.get("issues"):
                     out["cohesion"] = {"issues": rep.get("issues")[:8], "ok": bool(rep.get("ok")), "readme_commands": rep.get("readme_commands") or {}}
+        if precomputed_bundle is None:
+            precomputed_bundle = (
+                kwargs.get("precomputed_verify_bundle")
+                if kwargs.get("precomputed_verify_bundle") is not None
+                else kwargs.get("verify_bundle")
+                if kwargs.get("verify_bundle") is not None
+                else kwargs.get("bundle")
+            )
+        if precomputed_bundle is not None:
+            with contextlib.suppress(Exception):
+                pv = _parallel_verify_mod()
+                if pv is not None:
+                    fields = pv.bundle_to_packet_fields(precomputed_bundle)
+                    bundle = pv.bundle_from_packet_fields(fields)
+                    out["precomputed_verify_bundle"] = fields
+                    failures = list(bundle.failures())
+                    out["precomputed_summary"] = {
+                        "has_builder_tests": bool(bundle.builder_test_cmd),
+                        "builder_tests_green": bool(bundle.builder_tests_green) if bundle.builder_test_cmd else None,
+                        "has_obligation": bool(bundle.has_obligation),
+                        "obligation_green": bool(bundle.obligation_green) if bundle.has_obligation else None,
+                        "failures": failures,
+                    }
+                    if bundle.tamper_warnings:
+                        out["test_tamper"] = list(bundle.tamper_warnings)
+                    if failures:
+                        existing = list(out.get("obligation_findings") or [])
+                        for text in failures:
+                            msg = str(text)
+                            if any(str(e.get("detail") if isinstance(e, dict) else e) == msg for e in existing):
+                                continue
+                            existing.append(
+                                {
+                                    "class": "precomputed_verify",
+                                    "file": "precomputed_verify_bundle",
+                                    "line": 1,
+                                    "detail": msg,
+                                    "falsifier": msg,
+                                    "source_clause": "Precomputed deterministic verification bundle (already executed in Python)",
+                                    "probe": "precomputed_verify_bundle",
+                                }
+                            )
+                        out["obligation_findings"] = existing
     except Exception as exc:
         out["packet_error"] = f"{type(exc).__name__}: {exc}"
     return out
