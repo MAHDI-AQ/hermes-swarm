@@ -3,10 +3,14 @@
 **Subject:** `hermes-swarm` `0.29.0` "proportional excellence" — the seven-wave delivery
 (`Waves 29.0–29.6`) against
 [`docs/v29/V29-PROPORTIONAL-EXCELLENCE-PLAN.md`](../v29/V29-PROPORTIONAL-EXCELLENCE-PLAN.md).
-**Release artifact:** `0.29.0` released at release commit **R1** on `v28-master` (the merge of
-`release/0.29.0` `17d2173` into `v28-master`, which also carries the CI Node.js 22 upgrade
-`c93182a` over base `e0b8a36`), tagged annotated `v0.29.0`; the exact tag object, R1 commit SHA,
-green 8/8 CI run and published GitHub Release URL are recorded in §11 at R2.
+**Release artifact:** `0.29.0` released at release commit **R1**
+`6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (the merge of `release/0.29.0`
+`17d2173` into `v28-master`, which also carries the CI Node.js 22 upgrade `c93182a` over base
+`e0b8a36` and the CI-failure fix commit after the first release-doc commit), tagged annotated
+**`v0.29.0`** (tag object `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`), with a published
+non-draft GitHub Release at <https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>.
+**R1 push CI:** run [`50415780589`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/50415780589)
+— 8/8 jobs green.
 **Post-tag commit:** **R2** — catalog-SHA pin, release evidence and this report's final receipt.
 **Repository:** <https://github.com/MAHDI-AQ/hermes-swarm> (`origin`).
 **Prepared / released:** 2026-12-19.
@@ -79,11 +83,11 @@ Two release facts are kept separate:
 | Release-prep branch commit | `release/0.29.0` at `17d2173` (`release(v0.29.0): version lockstep and release docs (Wave 29.6 prep)`) |
 | Extra base commit carried into R1 | `c93182a` (`security(ci): upgrade GitHub Actions Node.js from EOL 20 to LTS 22`) |
 | Merge | `release/0.29.0` merged into `v28-master` (R1 release commit) |
-| Release commit (R1) | recorded with its full SHA and CI run in §11 |
-| Annotated tag | `v0.29.0` on R1; tag object recorded in §11 |
+| Release commit (R1) | `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` |
+| Annotated tag | `v0.29.0` on R1; tag object `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701` |
 | Post-tag commit (R2) | catalog SHA pin to R1, release evidence/CHANGELOG/log/report updates; hash recorded in §11 |
 | Version | `0.29.0` in every lockstep carrier |
-| Catalog pin | `docs/v29/plugin-catalog-entry.yaml` pinned to the R1 40-hex SHA at R2 (R1 carries the labelled placeholder) |
+| Catalog pin | `docs/v29/plugin-catalog-entry.yaml` `sha` pinned to R1 `6cb41cf2f1356a521be162d6aea03ab3675157d8` at R2 (no placeholder) |
 | Previous release | `v0.28.0` at R1 `405e468` (annotated tag, published GitHub Release) |
 
 R1 contains the release-prep docs/version lockstep merged with the v28-master CI Node.js 22
@@ -198,7 +202,13 @@ Windows 3.11, desktop browser, host doctor and docs consistency.
 
 ### 5.2 Release commit R1 CI
 
-Recorded in §11 at R2: the R1 push run URL, job count and conclusion (8/8 green required).
+R1 push CI run [`50415780589`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/50415780589)
+at `6cb41cf2f1356a521be162d6aea03ab3675157d8` is **8/8 jobs green**: Ubuntu 3.11/3.13/3.14,
+macOS 3.11, Windows 3.11, desktop browser, host doctor (blocking `doctor --ci` and
+`validate --install-deps`) and docs consistency. The first release-doc push (`8ebeb45`) failed
+CI on two real integration defects — SwarmBench scenario 46 still read the `v28` catalog after
+the `0.29.0` version bump, and README had lost the literal in-development horizon phrase — both
+fixed in R1 before tagging. Read-back evidence: §11.
 
 ### 5.3 Local targeted verification on the release tree (R1)
 
@@ -266,10 +276,10 @@ Summary:
 
 - Checklist: **35 PASS / 1 UNVERIFIED / 36 total**. The only open row is **33** (upstream plugin
   catalog submission PR / published marketplace listing); no catalog PR has been opened.
-- `docs/v29/plugin-catalog-entry.yaml` carries `version: "0.29.0"`, the capabilities mirror and
-  the Catalog Rule 13 disclosure. R1 carries the labelled `RELEASE-SHA-PLACEHOLDER`; R2 replaces
-  it with the full 40-hex R1 release commit SHA and updates the header comments.
-- Row 32 records the released `0.29.0` version/tag/release evidence in R2; row 22 reflects this
+- `docs/v29/plugin-catalog-entry.yaml` carries `version: "0.29.0"`, the capabilities mirror, the
+  Catalog Rule 13 disclosure and (pinned at R2) the full 40-hex R1 release commit SHA
+  `6cb41cf2f1356a521be162d6aea03ab3675157d8` (no placeholder remains).
+- Row 32 records the released `0.29.0` version/tag/CI/release evidence; row 22 reflects this
   released CHANGELOG entry.
 - Local host admission gates (`hermes plugins doctor`, `validate --install-deps`) pass in CI's
   host-doctor job; the local developer-host failure noted in §5.3 is `hermes pm repair`
@@ -322,14 +332,27 @@ The plan's eight-item checklist is marked in
 
 ---
 
-## 11. Post-tag release receipt (filled at R2)
+## 11. Post-tag release receipt (R2)
 
-This section is completed by the post-tag R2 commit with read-back evidence:
+Read back from `origin` and the GitHub API after R1 CI went green and the tag/release were cut:
 
-- **R1 commit (full SHA):** _recorded in R2_
-- **Annotated tag object / peeled commit:** _recorded in R2_
-- **R1 push CI run (8/8 green):** _recorded in R2_
-- **GitHub Release `v0.29.0` URL / `isDraft`:** _recorded in R2_
-- **Catalog pin (`docs/v29/plugin-catalog-entry.yaml` `sha`):** _recorded in R2_
-- **SwarmBench receipt (`--tag v0.29.0`):** _recorded in R2 if run_
-- **R2 commit hash:** _recorded in R2_
+- **R1 commit (full SHA):** `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master`.
+- **Annotated tag `v0.29.0`:** tag object `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`; peeled
+  commit `6cb41cf2f1356a521be162d6aea03ab3675157d8`; pushed to `origin`.
+- **R1 push CI run (8/8 green):** [`50415780589`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/50415780589)
+  — all eight jobs completed `success` (Ubuntu 3.11/3.13/3.14, macOS 3.11, Windows 3.11,
+  desktop browser, host doctor, docs consistency).
+- **GitHub Release `v0.29.0`:** <https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>
+  — published, `isDraft: false`, `isPrerelease: false`, `publishedAt: 2026-12-19T00:38:01Z`,
+  target `6cb41cf2f1356a521be162d6aea03ab3675157d8`.
+- **Catalog pin (`docs/v29/plugin-catalog-entry.yaml` `sha`):**
+  `6cb41cf2f1356a521be162d6aea03ab3675157d8` (R1 full 40-hex; placeholder removed; no catalog
+  PR opened, marketplace row 33 remains `UNVERIFIED`, checklist 35/36).
+- **SwarmBench receipt (`--tag v0.29.0`):** not generated at R2 — the local developer-host
+  `hermes` CLI is in `hermes pm repair` state, which fails the live host-doctor checks inside
+  scenario 46; no fabricated or partial receipt is committed. The R1 CI run's `SwarmBench records`
+  step and the `host doctor` job both passed at R1 (`50415780589`). CI continues to run and upload
+  SwarmBench records on every push; the v28 receipts under `docs/v28/receipts/` remain untouched.
+- **R2 commit hash:** the post-tag commit carrying this receipt on `v28-master` (catalog pin +
+  report/CHANGELOG/log updates); `master` is fast-forwarded to the same commit. No runtime code,
+  version, or schema changes are in R2.

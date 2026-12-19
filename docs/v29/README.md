@@ -80,11 +80,18 @@ item 8 met for the release artifact with the external catalog PR tracked as mark
 
 ## Release evidence
 
-- R1 commit, annotated tag `v0.29.0` object, green 8/8 push CI run and the published GitHub
-  Release URL are recorded in the post-tag receipt section of
-  [`COMPLETION-REPORT.md`](COMPLETION-REPORT.md) and in the CHANGELOG [0.29.0] entry at R2.
-- Catalog pin: `docs/v29/plugin-catalog-entry.yaml` `sha` is R1's full 40-hex commit SHA at R2.
-- No benchmark result is claimed for Wave 29.6; see
+- **Release commit R1:** `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master`.
+- **Annotated tag `v0.29.0`:** tag object `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`, peeled
+  commit `6cb41cf2f1356a521be162d6aea03ab3675157d8`.
+- **R1 push CI:** run [`50415780589`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/50415780589)
+  — 8/8 jobs green (Ubuntu 3.11/3.13/3.14, macOS 3.11, Windows 3.11, desktop browser, host
+  doctor, docs consistency).
+- **GitHub Release `v0.29.0`:** <https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>
+  — published, `isDraft: false`, `isPrerelease: false`.
+- **Catalog pin (R2):** `docs/v29/plugin-catalog-entry.yaml` `sha` =
+  `6cb41cf2f1356a521be162d6aea03ab3675157d8` (R1 full 40-hex, placeholder removed).
+- Full receipt: [`COMPLETION-REPORT.md`](COMPLETION-REPORT.md) §11 and the CHANGELOG [0.29.0]
+  entry. No benchmark result is claimed for Wave 29.6; see
   [`GENERALIZATION-BENCHMARK-RESULTS.md`](GENERALIZATION-BENCHMARK-RESULTS.md).
 
 ## Read order

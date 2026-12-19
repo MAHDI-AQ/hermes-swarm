@@ -5,11 +5,14 @@ reader can tell a refactor from a semantic break.
 
 ## [0.29.0] — Proportional excellence: v29 Waves 29.0–29.6
 
-**Release date:** 2026-12-19. **Status:** released — annotated tag `v0.29.0` on release commit
-R1 on `v28-master` (the merge of `release/0.29.0` `17d2173` into `v28-master`), with a
-published non-draft GitHub Release. R2 is the post-tag catalog-SHA and receipt commit; the
-exact tag object, R1 commit SHA, green 8/8 CI run and release URL are recorded in
-[`docs/v29/COMPLETION-REPORT.md`](docs/v29/COMPLETION-REPORT.md) §11 and at R2. The previous
+**Release date:** 2026-12-19. **Status:** released — annotated tag `v0.29.0` (tag object
+`8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`) peeled to release commit R1
+`6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (the merge of `release/0.29.0`
+`17d2173` into `v28-master`), with a published non-draft GitHub Release
+(<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>). The R1 push CI run
+[`50415780589`](https://github.com/MAHDI-AQ/hermes-swarm/actions/runs/50415780589) is 8/8 jobs
+green. R2 is the post-tag catalog-SHA and receipt commit (`docs/v29/plugin-catalog-entry.yaml`
+pinned to R1). Full receipt: [`docs/v29/COMPLETION-REPORT.md`](docs/v29/COMPLETION-REPORT.md) §11. The previous
 release is `v0.28.0` (annotated tag `v0.28.0` peeled to R1 `405e468`; GitHub Release published).
 Waves `29.0`–`29.5` are landed and each has its own pushed green 8/8 CI run recorded in
 [`docs/v29/IMPLEMENTATION-LOG.md`](docs/v29/IMPLEMENTATION-LOG.md). **Wave 29.6's

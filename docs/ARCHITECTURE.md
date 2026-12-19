@@ -1,8 +1,10 @@
 # Architecture — `hermes-swarm`
 
-> **Current tree:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1 on
-> `v28-master` (merge of `release/0.29.0` `17d2173`), with a published non-draft GitHub
-> Release; R2 pins `docs/v29/plugin-catalog-entry.yaml` to R1 and records the receipt.
+> **Current tree:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1
+> `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (merge of `release/0.29.0`
+> `17d2173`), CI run `50415780589` 8/8 green, with a published non-draft GitHub Release
+> (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>); R2 pins
+> `docs/v29/plugin-catalog-entry.yaml` to R1 and records the receipt.
 > **Wave 29.6's generalization benchmark is WAIVED (not passed)** — attempts produced no valid
 > paired evidence (`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`); no benchmark claim is made.
 > The previous released tag is `v0.28.0` at release commit R1 `405e468` (GitHub Release

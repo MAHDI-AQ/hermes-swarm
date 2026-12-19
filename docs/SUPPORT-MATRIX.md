@@ -1,9 +1,12 @@
 # Support Matrix
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
-current tree is the released `0.29.0` — annotated tag `v0.29.0` on release commit R1 on
-`v28-master` (merge of `release/0.29.0` `17d2173` into `v28-master`), with a published
-non-draft GitHub Release; R2 records the tagged receipt and pins the catalog draft to R1. The
+current tree is the released `0.29.0` — annotated tag `v0.29.0` (tag object
+`8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`) peeled to release commit R1
+`6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (merge of `release/0.29.0` `17d2173`
+into `v28-master`), R1 push CI run `50415780589` 8/8 green, with a published non-draft GitHub
+Release (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>); R2 pins the catalog
+draft to R1. The
 previous tagged release is [`v0.28.0`](https://github.com/MAHDI-AQ/hermes-swarm/tree/v0.28.0) at
 release commit R1 `405e468cd3509f5258143f0c9029425f37a91de8` (GitHub Release published); no
 marketplace listing exists yet. Waves `29.0`–`29.5` are landed with their own pushed green CI
@@ -21,7 +24,7 @@ Evidence for the released `0.29.0`: pushed CI runs `50202550332` (Wave 29.0 at
 `docs/v29/IMPLEMENTATION-LOG.md`; the instrument validation records in
 `docs/v29/GENERALIZATION-BENCHMARK-PROTOCOL.md` Appendix A; and the benchmark attempt record
 (`INCONCLUSIVE / NOT PASSED`, no valid pair) in `docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`.
-The R1 push CI run, annotated tag object, release URL and R2 receipt are recorded in
+The R1 push CI run (`50415780589`, 8/8 green), annotated tag object, release URL and R2 receipt are recorded in
 `docs/v29/COMPLETION-REPORT.md` §11.
 
 Evidence for the latest tagged `0.28.0` release: SwarmBench v28 `46/46` PASS (tagged receipt
@@ -169,7 +172,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Upgrade 24 → 25 with an open scope | **Unverified** | Not executed. |
 | Windows locked-file upgrade | **Verified** | `test_v25_install_matrix.py` holds a real open handle and asserts exit 3 (`PARTIAL_LOCKED`) with siblings preserved; part of the suite at `d13d2d5`. |
 | macOS/Linux install | **Verified (CI)** | Installer, desktop build/SSR and suite all passed on both hosted runners at `d13d2d5`. |
-| CI matrix (Windows/macOS/Linux) | **Verified** | All eight jobs green on the tagged `0.28.0` tree (run **50055656162** at `405e468`), each landed v29 wave run (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`, `50286930485`), and the R1 `v0.29.0` release commit run (recorded in `docs/v29/COMPLETION-REPORT.md` §11). Earlier all six green on the tagged `27.0.0` tree (run **49189565557** at `5aad76d`) and all five green on run **48961535052** at `d13d2d5`. |
+| CI matrix (Windows/macOS/Linux) | **Verified** | All eight jobs green on the tagged `0.28.0` tree (run **50055656162** at `405e468`), each landed v29 wave run (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`, `50286930485`), and the R1 `v0.29.0` release commit run (`50415780589`, 8/8 green). Earlier all six green on the tagged `27.0.0` tree (run **49189565557** at `5aad76d`) and all five green on run **48961535052** at `d13d2d5`. |
 
 ## How to reproduce the tested rows
 
