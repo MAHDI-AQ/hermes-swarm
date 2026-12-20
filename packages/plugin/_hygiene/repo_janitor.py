@@ -84,6 +84,27 @@ def archive_root(
     return root
 
 
+def _is_git_worktree(root: Path) -> bool:
+    """Return True when *root* is inside a git worktree (``.git`` present or ``git rev-parse``)."""
+    try:
+        if (root / ".git").exists():
+            return True
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.decode("utf-8", errors="replace").strip().lower() == "true":
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _git_tracked(root: Path) -> set[str]:
     """Return repo-relative POSIX paths tracked by git, or empty on failure."""
     try:
@@ -209,10 +230,52 @@ def sweep_scratch(
     max_depth: int = 2,
     respect_git: bool = True,
     include_dirs: bool = True,
+    allow_non_git: bool = False,
     now: Any = None,
 ) -> dict[str, Any]:
-    """Move stray scratch into the archive directory and write a manifest."""
+    """Move stray scratch into the archive directory and write a manifest.
+
+    Safety guard: when *project_root* is NOT inside a git worktree and
+    *allow_non_git* is False (the default), refuses to sweep/move user files
+    (returns ``non_git_skipped=True`` with an empty ``moved`` list) because
+    there is no git index to distinguish tracked user files such as
+    ``notes.md`` or ``debug_*.py`` from throwaway scratch.
+    """
     root = Path(project_root).expanduser()
+    if not root.exists() or not root.is_dir():
+        archive_dir = archive_root(owner, scope_id, data_dir=data_dir, create=False)
+        return {
+            "ok": False,
+            "error": "project root missing",
+            "project_root": str(root),
+            "archived_dir": str(archive_dir),
+            "moved": [],
+            "swept_count": 0,
+            "non_git_skipped": False,
+        }
+    if not allow_non_git and not _is_git_worktree(root):
+        archive_dir = archive_root(owner, scope_id, data_dir=data_dir, create=False)
+        try:
+            root_resolved = root.resolve()
+        except OSError:
+            root_resolved = root
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "non_git_skipped": True,
+            "skipped": "not_a_git_worktree",
+            "project_root": str(root_resolved),
+            "owner": str(owner),
+            "scope_id": str(scope_id),
+            "swept_at": _common.utc_iso(now),
+            "archived_dir": str(archive_dir),
+            "items": [],
+            "moved": [],
+            "skipped_tracked": [],
+            "errors": [],
+            "swept_count": 0,
+            "manifest_path": "",
+        }
     archive_dir = archive_root(owner, scope_id, data_dir=data_dir, create=not dry_run)
     scan = find_litter(root, max_depth=max_depth, respect_git=respect_git, include_dirs=include_dirs)
     if not scan.get("ok"):

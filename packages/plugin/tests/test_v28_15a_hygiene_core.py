@@ -404,7 +404,8 @@ def test_repo_janitor_sweep_archive_manifest_and_restore(env, monkeypatch):
     (project / "src" / "debug_nested.txt").write_text("nested\n", encoding="utf-8")
     (project / ".swarm" / "notes.md").write_text("protected\n", encoding="utf-8")
 
-    # Simulate a git-tracked notes.md: tracked files are never moved.
+    # Simulate a git worktree with git-tracked notes.md: tracked files are never moved.
+    (project / ".git").mkdir(exist_ok=True)
     monkeypatch.setattr(janitor, "_git_tracked", lambda _root: {"notes.md"})
     dry = janitor.sweep_scratch(
         project, owner="owner-1", scope_id="scope-9", data_dir=data, dry_run=True
@@ -451,6 +452,7 @@ def test_repo_janitor_sweep_archive_manifest_and_restore(env, monkeypatch):
 def test_hygiene_doctor_grade_backup_fix_and_restore(env):
     home: Path = env["home"]
     project: Path = env["project"]
+    (project / ".git").mkdir(exist_ok=True)
     memory = home / "MEMORY.md"
     memory.write_text("# Host memory\ndo not touch\n", encoding="utf-8")
     agents = project / "AGENTS.md"

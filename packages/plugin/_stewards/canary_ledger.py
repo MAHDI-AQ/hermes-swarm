@@ -198,11 +198,46 @@ def _safe_rel(target_path: Any) -> str:
     return "/".join(parts)
 
 
+def _resolve_swarm_dir(root: Path) -> Path:
+    """Resolve the swarm state dir for *root* via ``_brain.layout.resolve_swarm_dir``.
+
+    Preserves ``<root>/.swarm`` when it already exists; on clean repos routes
+    to external state under ``$HERMES_HOME/plugins/hermes-swarm/state/...`` so
+    Steward canary writes never pollute the user's repository.
+    """
+    try:
+        from .._brain import layout as _layout  # type: ignore
+    except Exception:
+        try:
+            from _brain import layout as _layout  # type: ignore
+        except Exception:
+            _layout = None  # type: ignore[assignment]
+    if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
+        return Path(_layout.resolve_swarm_dir(root)).expanduser().resolve()
+    if (root / ".swarm").exists():
+        return (root / ".swarm").resolve()
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
+    h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(root))).encode("utf-8", "replace")).hexdigest()[:12]
+    return (home / "plugins" / "hermes-swarm" / "state" / "projects" / h12).resolve()
+
+
 def _target_file(project_root: Any, rel: Any) -> Path | None:
     rel_s = _safe_rel(rel)
     if not rel_s or not project_root:
         return None
     root = Path(os.fspath(project_root)).expanduser().resolve()
+    if rel_s == ".swarm" or rel_s.startswith(".swarm/"):
+        suffix = rel_s[len(".swarm/") :] if rel_s.startswith(".swarm/") else ""
+        if not suffix:
+            return None
+        base = _resolve_swarm_dir(root)
+        target = (base / suffix).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            return None
+        return target
     target = (root / rel_s).resolve()
     try:
         target.relative_to(root)

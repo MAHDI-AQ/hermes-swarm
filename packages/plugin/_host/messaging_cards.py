@@ -336,7 +336,98 @@ def handle_callback(
     }
 
 
-async def handle_slack_action(ack: Any, body: Any, action: Any, *, ctx: Any = None, allowed_actors: Any = None) -> dict[str, Any]:
+def _resolve_bus_db_path(
+    *,
+    ctx: Any = None,
+    payload: Any = None,
+    scope_id: str = "",
+    actor_id: str = "",
+) -> str:
+    """Resolve the ``swarm_bus.db`` path for interactive escalation callbacks."""
+    if isinstance(payload, Mapping):
+        explicit = str(payload.get("db_path") or "").strip()
+        if explicit:
+            return explicit
+    for env_key in ("HERMES_SWARM_DB_PATH", "HERMES_SWARM_DB", "HERMES_SWARM_BUS_DB"):
+        env_val = str(os.environ.get(env_key) or "").strip()
+        if env_val:
+            return env_val
+    if ctx is not None:
+        for attr in ("plugin_db_path", "db_path"):
+            fn = getattr(ctx, attr, None)
+            if callable(fn):
+                try:
+                    val = fn()
+                    if val:
+                        return str(val)
+                except Exception:
+                    pass
+    bus_mod = _bus_module()
+    if bus_mod is not None:
+        for candidate_id in (str(scope_id or "").strip(), str(actor_id or "").strip()):
+            if not candidate_id:
+                continue
+            fn = getattr(bus_mod, "db_path_for_session", None)
+            if callable(fn):
+                try:
+                    resolved = fn(candidate_id, create_for_owner=False)
+                    if resolved and os.path.isfile(str(resolved)):
+                        return str(resolved)
+                except Exception:
+                    pass
+        for fn_name in ("default_db_path", "db_path"):
+            fn = getattr(bus_mod, fn_name, None)
+            if callable(fn):
+                try:
+                    val = fn()
+                    if val:
+                        return str(val)
+                except Exception:
+                    pass
+    return ""
+
+
+def _open_bus_conn(
+    *,
+    conn: Any = None,
+    ctx: Any = None,
+    payload: Any = None,
+    scope_id: str = "",
+    actor_id: str = "",
+) -> tuple[Any, bool]:
+    """Open a non-pooled bus connection when an existing bus DB is reachable; never raises."""
+    if conn is not None:
+        return conn, False
+    if isinstance(payload, Mapping) and payload.get("conn") is not None:
+        return payload.get("conn"), False
+    bus_mod = _bus_module()
+    if bus_mod is None:
+        return None, False
+    connect = getattr(bus_mod, "connect", None)
+    if not callable(connect):
+        return None, False
+    db_file = _resolve_bus_db_path(ctx=ctx, payload=payload, scope_id=scope_id, actor_id=actor_id)
+    if not db_file or not os.path.isfile(db_file):
+        return None, False
+    try:
+        try:
+            opened = connect(db_file, pooled=False)
+        except TypeError:
+            opened = connect(db_file)
+        return opened, True
+    except Exception:
+        return None, False
+
+
+async def handle_slack_action(
+    ack: Any,
+    body: Any,
+    action: Any,
+    *,
+    ctx: Any = None,
+    conn: Any = None,
+    allowed_actors: Any = None,
+) -> dict[str, Any]:
     """``slack_bolt`` action callback: acknowledges only our own ``swarm:`` actions."""
     action_id = ""
     if isinstance(action, Mapping):
@@ -356,15 +447,26 @@ async def handle_slack_action(ack: Any, body: Any, action: Any, *, ctx: Any = No
     actor = _actor_id_from(payload) or str(payload.get("user_id") or payload.get("user") or "")
     if isinstance(payload.get("user"), Mapping):
         actor = actor or str(payload["user"].get("id") or "")
-    return handle_callback(
-        "slack",
-        action_id,
-        actor_id=actor,
-        payload=payload,
-        scope_id=str(payload.get("scope_id") or ""),
-        step_id=payload.get("step_id") or 0,
-        allowed_actors=allowed_actors,
-    )
+    scope = str(payload.get("scope_id") or _payload_value(payload, "scope_id", "scope", default="") or "")
+    bus_conn, should_close = _open_bus_conn(conn=conn, ctx=ctx, payload=payload, scope_id=scope, actor_id=actor)
+    try:
+        return handle_callback(
+            "slack",
+            action_id,
+            actor_id=actor,
+            payload=payload,
+            conn=bus_conn,
+            scope_id=scope,
+            step_id=payload.get("step_id") or 0,
+            msg_id=payload.get("msg_id") or payload.get("message_id") or 0,
+            allowed_actors=allowed_actors,
+        )
+    finally:
+        if should_close and bus_conn is not None:
+            try:
+                bus_conn.close()
+            except Exception:
+                pass
 
 
 def handle_platform_event(event: Mapping[str, Any] | None = None, **kwargs: Any) -> Any:
@@ -391,7 +493,22 @@ def handle_platform_event(event: Mapping[str, Any] | None = None, **kwargs: Any)
     if not is_scoped_action(data):
         return None
     actor = str(ev.get("actor_id") or _actor_id_from(ev.get("source")) or _actor_id_from(ev.get("user")) or "")
-    result = handle_callback(platform, data, actor_id=actor, payload=ev)
+    scope = str(_payload_value(ev, "scope_id", "scope", default="") or "")
+    bus_conn, should_close = _open_bus_conn(
+        conn=ev.get("conn"),
+        ctx=ev.get("ctx"),
+        payload=ev,
+        scope_id=scope,
+        actor_id=actor,
+    )
+    try:
+        result = handle_callback(platform, data, actor_id=actor, payload=ev, conn=bus_conn)
+    finally:
+        if should_close and bus_conn is not None:
+            try:
+                bus_conn.close()
+            except Exception:
+                pass
     if not result.get("handled"):
         return None
     return result
@@ -401,20 +518,36 @@ def _make_platform_factory(platform: str, pattern: str, allowed_actors: Any = No
     """Build ``factory(native, adapter)``; duck-typed, never raises on an unknown native."""
 
     def factory(native: Any, adapter: Any = None) -> dict[str, Any]:
-        descriptor = {
-            "platform": platform,
-            "pattern": pattern,
-            "handles": lambda data, actor_id="", payload=None: (
-                handle_callback(
+        def _handles(data: Any, actor_id: str = "", payload: Any = None, *, conn: Any = None) -> dict[str, Any]:
+            if not is_scoped_action(data, pattern):
+                return {"ok": True, "handled": False, "reason": "out_of_scope"}
+            scope = str(_payload_value(payload, "scope_id", "scope", default="") or "")
+            bus_conn, should_close = _open_bus_conn(
+                conn=conn,
+                payload=payload,
+                scope_id=scope,
+                actor_id=actor_id,
+            )
+            try:
+                return handle_callback(
                     platform,
                     str(data),
                     actor_id=actor_id,
                     payload=payload,
+                    conn=bus_conn,
                     allowed_actors=allowed_actors,
                 )
-                if is_scoped_action(data, pattern)
-                else {"ok": True, "handled": False, "reason": "out_of_scope"}
-            ),
+            finally:
+                if should_close and bus_conn is not None:
+                    try:
+                        bus_conn.close()
+                    except Exception:
+                        pass
+
+        descriptor = {
+            "platform": platform,
+            "pattern": pattern,
+            "handles": _handles,
         }
         # Recorded so adapter-level rewire/tests can observe the wired factory without
         # depending on a specific SDK object shape.

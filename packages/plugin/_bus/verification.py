@@ -513,7 +513,8 @@ def format_retry_directives(
 
 def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
                    judge_session: str, verdict: str, body: str = "", evidence_refs: list[str] | None = None, *,
-                   standalone: bool = False, verdict_data: dict[str, Any] | None = None) -> dict[str, Any]:
+                   standalone: bool = False, verdict_data: dict[str, Any] | None = None,
+                   post_message: bool = True, coalesced_targets: list[int] | None = None) -> dict[str, Any]:
     """Record PASS/FAIL verdict; allows dynamic can_judge roles while enforcing anti-self-judge and surfacing model-family parity.
 
     A FAIL that carries structured ``verdict_data`` (``failed_checks`` / ``falsifier``) is
@@ -596,6 +597,8 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
         }
         if vdata:
             art_meta["verdict_data"] = vdata
+        if coalesced_targets:
+            art_meta["coalesced_targets"] = [int(t) for t in coalesced_targets]
         fail_checks = vdata.get("failed_checks")
         if isinstance(fail_checks, list) and fail_checks:
             art_meta["failed_checks"] = [_retry_check_text(x) for x in fail_checks[:12]]
@@ -603,8 +606,11 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             art_meta["falsifier"] = " ".join(str(vdata["falsifier"]).split())[:800]
         art = _b.artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=eff_body[:_b.MAX_ARTIFACT_BODY],
                            meta=art_meta, step_id=int(step_id), attempt=att)
-        msg_ref = _b.post_msg(conn, scope_id, canon, _b._resolve_sender_name(conn, scope_id, canon, scope=scope, member=jm), "verdict",
-                           f"{word}: {(body or '').strip()}"[:_b.MAX_BODY], verdict_of_step=int(step_id), verdict_of_attempt=att)
+        msg_id_val, bseq_val = 0, 0
+        if post_message:
+            msg_ref = _b.post_msg(conn, scope_id, canon, _b._resolve_sender_name(conn, scope_id, canon, scope=scope, member=jm), "verdict",
+                               f"{word}: {(body or '').strip()}"[:_b.MAX_BODY], verdict_of_step=int(step_id), verdict_of_attempt=att)
+            msg_id_val, bseq_val = int(msg_ref), msg_ref.board_seq
         now = _b._now()
         if word == "PASS" and step["status"] in ("active", "waiting"):
             conn.execute("UPDATE steps SET status='done', ended_ts=? WHERE scope_id=? AND step_id=?", (now, scope_id, int(step_id)))
@@ -612,7 +618,7 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             conn.execute("UPDATE steps SET status='failed', ended_ts=? WHERE scope_id=? AND step_id=?", (now, scope_id, int(step_id)))
         return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "attempt": att,
                 "verdict": word, "judge_session": canon, "artifact_id": int(art["id"]),
-                "message_id": int(msg_ref), "board_seq": msg_ref.board_seq,
+                "message_id": msg_id_val, "board_seq": bseq_val,
                 "same_model_family": same_fam, "author_model_family": author_fam, "judge_model_family": judge_fam,
                 "self_verdict": self_verdict, "verifies": not self_verdict,
                 **({"retry_brief": fail_brief} if fail_brief else {})}
@@ -1312,7 +1318,9 @@ def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
     need_nt = _NODE_TEST_DIR_RE.sub(r"\1", need)
     return bool(need_nt != need and need_nt in ran)
 
-def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_delta_evidence: bool = False) -> dict[str, Any]:
+def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_delta_evidence: bool = False,
+              expected_tree_sha_override: str | None = None, attempt_override: int | None = None,
+              status_override: str | None = None) -> dict[str, Any]:
     """Evaluate step gate allowing >= step.attempt evidence/verdicts while enforcing tree SHA and invalidation.
 
     ``require_delta_evidence`` opts into the strict close-time rule: a step that produced a delta (wrote files)
@@ -1322,15 +1330,20 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
     step = _b.step_get(conn, scope_id, step_id)
     if step is None:
         return {"ok": False, "step_id": int(step_id), "reason": "step not found"}
-    attempt = int(step["attempt"] or 1)
-    if step["status"] in ("skipped", "failed", "blocked"):
-        return {"ok": step["status"] == "skipped", "step_id": int(step_id), "attempt": attempt, "reason": step["status"]}
+    attempt = max(1, int(attempt_override if attempt_override is not None else (step["attempt"] or 1)))
+    eff_status = str(status_override if status_override is not None else step["status"])
+    if eff_status in ("skipped", "failed", "blocked"):
+        return {"ok": eff_status == "skipped", "step_id": int(step_id), "attempt": attempt, "reason": eff_status}
     delta = conn.execute(
         "SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='delta'"
         " ORDER BY attempt DESC, version DESC, id DESC LIMIT 1",
         (scope_id, int(step_id), attempt),
     ).fetchone()
-    expected_sha = (delta["git_tree_sha"] if delta else "") or ""
+    expected_sha = (
+        str(expected_tree_sha_override).strip()
+        if expected_tree_sha_override is not None
+        else ((delta["git_tree_sha"] if delta else "") or "")
+    )
     delta_present = delta is not None
     ev_rows = conn.execute(
         "SELECT attempt, producer_session, name, git_tree_sha, meta_json FROM artifacts"
@@ -2628,7 +2641,7 @@ def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
             falsifiers.append(fals.strip())
         else:
             falsifiers.append(str(item).strip())
-    explicit_fals = verdict_data.get("obligation_falsifiers") or verdict_data.get("falsifiers")
+    explicit_fals = verdict_data.get("obligation_falsifiers") or verdict_data.get("falsifiers") or verdict_data.get("falsifier")
     if isinstance(explicit_fals, (list, tuple)):
         for item in explicit_fals:
             text = str(item).strip()
@@ -2637,6 +2650,22 @@ def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
     elif isinstance(explicit_fals, str) and explicit_fals.strip():
         if explicit_fals.strip() not in falsifiers:
             falsifiers.append(explicit_fals.strip())
+    failed_checks = verdict_data.get("failed_checks")
+    if isinstance(failed_checks, (list, tuple)):
+        for item in failed_checks:
+            text = _retry_check_text(item)
+            if text and text not in falsifiers:
+                falsifiers.append(text)
+    checks_raw = verdict_data.get("checks")
+    if isinstance(checks_raw, (list, tuple)):
+        for item in checks_raw:
+            if not isinstance(item, dict):
+                continue
+            c_status = str(item.get("status") or item.get("result") or item.get("outcome") or "").strip().lower()
+            if item.get("ok") is False or item.get("passed") is False or c_status in ("fail", "failed", "error"):
+                text = _retry_check_text(item)
+                if text and text not in falsifiers:
+                    falsifiers.append(text)
     falsifiers = [f for f in falsifiers if f]
     out["findings"] = findings
     out["falsifiers"] = falsifiers

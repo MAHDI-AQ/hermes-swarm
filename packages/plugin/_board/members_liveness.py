@@ -30,24 +30,28 @@ from .steps_overview import (
 def _pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if int(pid) == os.getpid():
+        return True
     if os.name == "nt":
+        # Never fall through to os.kill(pid, 0) on Windows (CTRL_C_EVENT kills the console group).
         try:
             import ctypes
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
-                return False
+                return ctypes.get_last_error() == 5
             try:
                 code = ctypes.c_ulong()
-                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                if kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
                     return int(code.value) == STILL_ACTIVE
                 return True
             finally:
-                kernel32.CloseHandle(handle)
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
         except Exception:
-            pass
+            return False
     try:
         os.kill(int(pid), 0)
         return True

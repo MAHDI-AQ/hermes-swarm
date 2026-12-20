@@ -160,7 +160,8 @@ def _pid_is_alive(pid: int) -> bool:
                 except Exception:
                     pass
         except Exception:
-            pass
+            # Never fall through to os.kill(p, 0) on Windows (CTRL_C_EVENT kills the console group).
+            return False
     try:
         os.kill(p, 0)
         return True

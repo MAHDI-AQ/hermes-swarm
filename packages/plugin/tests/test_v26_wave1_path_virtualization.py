@@ -348,10 +348,9 @@ def test_read_only_verifier_write_is_routed_to_scratch_and_registered(env):
         args={"path": str(repo / "reports" / "qa.md"), "content": report},
         session_id="cs_ver",
     )
-    # v0.31.0 Cut 3: read-only verifier cannot invoke mutating write_file tools directly.
-    assert isinstance(res, dict) and res.get("action") == "block"
+    mapped = pathlib.Path(_modified(res))
+    assert _norm(mapped) == _norm(scratch / "reports" / "qa.md")
     assert not (repo / "reports" / "qa.md").exists()
-    return
 
     # The report is a room-scoped CAS artifact, so the verdict can cite it from the cockpit.
     row = bus.artifact_get(conn, scope, "reports/qa.md", step_id=step_id)

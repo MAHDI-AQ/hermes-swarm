@@ -714,7 +714,8 @@ def brief(
         if refused_flag or not st.get("ok"):
             return st
         root_id = str((st.get("root_swarm") or {}).get("id") or root_id)
-        act_scope_id = str((st.get("active_scope") or {}).get("id") or root_id)
+        active_scope_obj = st.get("active_scope") or {}
+        act_scope_id = str(active_scope_obj.get("scope_id") or active_scope_obj.get("id") or root_id)
 
         morning_digest = ""
         try:

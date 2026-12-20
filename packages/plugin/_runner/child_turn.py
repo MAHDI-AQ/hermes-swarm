@@ -1719,7 +1719,7 @@ def _submit_persistent_child_turn(
             err_close = False
             try:
                 err_conn, err_close = _connect_for_scope(worker_db)
-                if _is_quota_or_rate_error(exc) and m_now is not None and not bool(_json_loads(m_now.get("allowed_paths_json"), None) and False):
+                if _is_quota_or_rate_error(exc) and m_now is not None:
                     cur_mod = str(m_now.get("model") or "").strip()
                     fb_spec = _resolve_model_tier_spec(ctx, "fast")
                     fb_mod = str(fb_spec.get("model") or "").strip() if fb_spec.get("model") != cur_mod else ""

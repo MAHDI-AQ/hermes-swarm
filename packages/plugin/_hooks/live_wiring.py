@@ -504,8 +504,46 @@ def _close_fresh_conn(fresh: Any, db_file: str) -> None:
         pass
 
 
-def repo_janitor_close_sweep(conn: Any, scope_id: str, project_root: str, *, owner: str = "") -> dict[str, Any]:
-    """Wave 28.15 close-time repo litter sweep (moves scratch into archived_scratch/<scope>)."""
+def _truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on", "enable", "enabled")
+
+
+def _auto_janitor_on_close_enabled(*, config: Mapping[str, Any] | None = None) -> bool:
+    """Close-time automatic repo janitor sweep is opt-in (default False)."""
+    cfg = config if isinstance(config, Mapping) else _runtime_cfg()
+    if isinstance(cfg, Mapping):
+        if "auto_janitor_on_close" in cfg and cfg["auto_janitor_on_close"] is not None:
+            return _truthy_flag(cfg["auto_janitor_on_close"])
+        hygiene_cfg = cfg.get("hygiene")
+        if isinstance(hygiene_cfg, Mapping) and hygiene_cfg.get("auto_janitor_on_close") is not None:
+            return _truthy_flag(hygiene_cfg.get("auto_janitor_on_close"))
+    ctx = getattr(_rs, "get_plugin_ctx", lambda: None)()
+    ctx_val = _ctx_config(ctx, "auto_janitor_on_close", None)
+    if ctx_val is not None:
+        return _truthy_flag(ctx_val)
+    env_val = os.environ.get("HERMES_SWARM_AUTO_JANITOR_ON_CLOSE")
+    if env_val is not None and str(env_val).strip() != "":
+        return _truthy_flag(env_val)
+    return False
+
+
+def repo_janitor_close_sweep(
+    conn: Any,
+    scope_id: str,
+    project_root: str,
+    *,
+    owner: str = "",
+    enabled: bool | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Wave 28.15 close-time repo litter sweep (opt-in via ``auto_janitor_on_close``)."""
+    opt_in = _auto_janitor_on_close_enabled(config=config) if enabled is None else bool(enabled)
+    if not opt_in:
+        return {"ok": True, "skipped": "auto_janitor_disabled", "swept_count": 0, "moved": []}
     if not project_root or not os.path.isdir(project_root):
         return {"ok": False, "skipped": "no_project_root", "swept_count": 0, "moved": []}
     janitor = _mod("_hygiene.repo_janitor")
@@ -711,6 +749,10 @@ def steward_post_close_dispatch(
     )
     ctx_eff = ctx if ctx is not None else getattr(_rs, "get_plugin_ctx", lambda: None)()
     cfg = _runtime_cfg()
+    if "rsi_mode" not in cfg:
+        ctx_rsi = _ctx_config(ctx_eff, "rsi_mode", None)
+        if ctx_rsi is not None:
+            cfg["rsi_mode"] = ctx_rsi
     db_file = _conn_db_file(conn)
 
     def _run_dispatch_fresh() -> Any:
@@ -817,7 +859,9 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
                 report_path = report_dir / f"{scope_id}.json"
                 safe = {k: v for k, v in out.items() if k not in ("thread", "repo_janitor")}
                 safe["repo_janitor"] = {
-                    k: v for k, v in (out.get("repo_janitor") or {}).items() if k in ("ok", "swept_count", "archived_dir", "manifest_path")
+                    k: v
+                    for k, v in (out.get("repo_janitor") or {}).items()
+                    if k in ("ok", "swept_count", "archived_dir", "manifest_path", "skipped", "non_git_skipped")
                 }
                 report_path.write_text(json.dumps(safe, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
                 out["report_path"] = str(report_path)

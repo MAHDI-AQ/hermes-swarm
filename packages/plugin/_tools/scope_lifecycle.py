@@ -3140,6 +3140,37 @@ def resume_paused_scope(
             (json.dumps(lp, ensure_ascii=False), scope_id),
         ),
     )
+    resumed_steps: list[dict[str, Any]] = []
+    resume_fn = getattr(_t._bus, "scope_resume", None)
+    if callable(resume_fn):
+        with contextlib.suppress(Exception):
+            r_res = resume_fn(
+                conn,
+                scope_id,
+                reason=reason,
+                actor_session=actor_session or "owner",
+                mark_spec=False,
+            )
+            if isinstance(r_res, dict):
+                resumed_steps = list(r_res.get("resumed_steps") or [])
+    worktree_rebase: dict[str, Any] = {}
+    rebase_fn = getattr(_t._bus, "rebase_drifted_worktrees", None)
+    if callable(rebase_fn):
+        with contextlib.suppress(Exception):
+            proj_rb = str(lp.get("project_root") or lp.get("cwd") or "").strip()
+            head_fn = getattr(_t._bus, "compute_git_commit_sha", None)
+            head_rb = ""
+            if proj_rb and callable(head_fn):
+                with contextlib.suppress(Exception):
+                    head_rb = str(head_fn(proj_rb) or "").strip()
+            bus_root_fn = getattr(_t, "_bus_root_for_conn", None)
+            bus_root = bus_root_fn(conn) if callable(bus_root_fn) else ""
+            worktree_rebase = rebase_fn(
+                conn,
+                scope_id,
+                bus_root=bus_root,
+                base_ref=head_rb,
+            ) or {}
     mute_fn = getattr(_t._bus, "scope_set_watchdog_muted", None)
     if callable(mute_fn):
         with contextlib.suppress(Exception):
@@ -3177,6 +3208,24 @@ def resume_paused_scope(
                     if isinstance(wres, dict) and (wres.get("woke") or wres.get("steered") or wres.get("queued")):
                         woke.append(coord_session)
     _t._driver.signal_board_event()
+    with contextlib.suppress(Exception):
+        import importlib
+        _sb_mod = None
+        _pkg_root = (__package__ or "").rpartition(".")[0]
+        for _dotted in ([f"{_pkg_root}._runner.sync_baton"] if _pkg_root else []) + ["_runner.sync_baton"]:
+            try:
+                _sb_mod = importlib.import_module(_dotted)
+                break
+            except Exception:
+                _sb_mod = None
+        if _sb_mod is None:
+            for _mname, _loaded in list(sys.modules.items()):
+                if _mname.endswith("._runner.sync_baton") and _loaded is not None:
+                    _sb_mod = _loaded
+                    break
+        _notify_fn = getattr(_sb_mod, "notify_scope_state_changed", None) if _sb_mod is not None else None
+        if callable(_notify_fn):
+            _notify_fn(scope_id, reason="resume")
     return {
         "ok": True,
         "scope_id": scope_id,
@@ -3184,6 +3233,8 @@ def resume_paused_scope(
         "was_suspended": was_suspended,
         "woke": woke,
         "state": state,
+        "resumed_steps": resumed_steps,
+        **({"worktree_rebase": worktree_rebase} if worktree_rebase else {}),
     }
 
 

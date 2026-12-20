@@ -1067,12 +1067,42 @@ const mergeStatePatch = (prev, patch) => {
   // An out-of-order patch is dropped without refetching: the newer state is already on screen and a
   // refetch would race the same stale snapshot straight back in.
   if (compareStatePatchOrder(prev, patch) === 'stale') return prev
+  const patchData = patch.data || {}
   const merged = {
     ...prev,
-    ...(patch.data || {}),
+    ...patchData,
     rev: patch.rev ?? prev.rev,
     live_rev: patch.live_rev ?? prev.live_rev,
     slice_revs: patch.slice_revs || prev.slice_revs
+  }
+  // Fold telemetry-only / partial overview updates into merged.overview without clobbering sibling keys.
+  const prevOverview = prev.overview && typeof prev.overview === 'object' ? prev.overview : null
+  const patchOverview = patchData.overview && typeof patchData.overview === 'object' ? patchData.overview : null
+  const patchOverviewDelta = patchData.overview_patch && typeof patchData.overview_patch === 'object' ? patchData.overview_patch : null
+  const hasTeleSummary = Object.prototype.hasOwnProperty.call(patchData, 'telemetry_summary')
+  const hasCacheHit = Object.prototype.hasOwnProperty.call(patchData, 'cache_hit_pct')
+  const hasWsRecords = Object.prototype.hasOwnProperty.call(patchData, 'workstream_records')
+  if (patchOverview || patchOverviewDelta || hasTeleSummary || hasCacheHit || hasWsRecords) {
+    const baseOv = patchOverview
+      ? (prevOverview ? { ...prevOverview, ...patchOverview } : { ...patchOverview })
+      : { ...(prevOverview || {}) }
+    if (patchOverviewDelta) Object.assign(baseOv, patchOverviewDelta)
+    if (hasTeleSummary) baseOv.telemetry_summary = patchData.telemetry_summary
+    if (hasCacheHit) baseOv.cache_hit_pct = patchData.cache_hit_pct
+    if (hasWsRecords && !patchOverview) baseOv.workstream_records = patchData.workstream_records
+    merged.overview = baseOv
+  }
+  delete merged.overview_patch
+  if (!patchData.status && prev.status && typeof prev.status === 'object') {
+    const hasWaiting = Object.prototype.hasOwnProperty.call(patchData, 'waiting_reason')
+    const hasScopeMetrics = Object.prototype.hasOwnProperty.call(patchData, 'scope_metrics')
+    if (hasWaiting || hasScopeMetrics) {
+      merged.status = {
+        ...prev.status,
+        ...(hasWaiting ? { waiting_reason: patchData.waiting_reason } : {}),
+        ...(hasScopeMetrics ? { scope_metrics: patchData.scope_metrics } : {})
+      }
+    }
   }
   const mergedSeq = Math.max(stateBoardSeq(prev), stateBoardSeq(patch.data), Number(patch.board_head_seq ?? patch.head_seq ?? 0) || 0)
   if (mergedSeq > 0) merged.board_head_seq = mergedSeq

@@ -272,6 +272,11 @@ def test_swarm_launch_preflight_spend_shield_and_proportional_envelope(env):
 
 def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     ctx, ws = env["ctx"], env["ws"]
+    # Phase A safety defaults: opt in explicitly to close-time janitor sweep and steward RSI
+    # on a git worktree to verify the live wiring end to end.
+    ctx.config["auto_janitor_on_close"] = True
+    ctx.config["rsi_mode"] = "canary_auto"
+    (ws / ".git").mkdir(exist_ok=True)
     wf = _write_workflow(ws)
     handler = commands._make_swarm_launch_handler(ctx)
     env["lw"].reset_observed_route_for_tests()

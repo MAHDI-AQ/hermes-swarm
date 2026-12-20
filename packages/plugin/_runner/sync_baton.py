@@ -838,6 +838,13 @@ def _is_tier1_scope(scope: dict[str, Any] | None, members: list[dict[str, Any]] 
     if isinstance(lp, dict):
         if lp.get("needs_coordinator"):
             return False
+        adm = lp.get("admission")
+        if isinstance(adm, dict):
+            adm_tier = str(adm.get("tier") or "").strip().lower()
+            if adm_tier in ("tier_1", "tier1", "t1", "1"):
+                return True
+            if adm_tier in ("tier_2", "tier2", "t2", "2", "tier_3", "tier3", "t3", "3"):
+                return False
         topo = str(lp.get("topology") or "").strip().lower()
         if topo in _TIER1_FLAT_TOPOLOGIES:
             return True

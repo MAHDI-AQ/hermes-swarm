@@ -252,20 +252,22 @@ def _pid_is_alive(pid: int) -> bool:
     if pid == os.getpid():
         return True
     if os.name == "nt":
+        # Never fall through to os.kill(pid, 0) on Windows (CTRL_C_EVENT kills the console group).
         try:
-            k32 = ctypes.windll.kernel32
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = ctypes.c_void_p
             handle = k32.OpenProcess(0x1000, False, int(pid))
             if not handle:
-                return False
+                return ctypes.get_last_error() == 5
             try:
                 exit_code = ctypes.c_ulong(0)
-                if k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                if k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(exit_code)):
                     return int(exit_code.value) == 259  # STILL_ACTIVE
                 return True
             finally:
-                k32.CloseHandle(handle)
+                k32.CloseHandle(ctypes.c_void_p(handle))
         except Exception:
-            pass
+            return False
     try:
         os.kill(pid, 0)
         return True

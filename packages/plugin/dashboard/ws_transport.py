@@ -231,10 +231,15 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
         _copy_keys(("live_rev", "counts", "metrics"))
         ov = st.get("overview")
         if isinstance(ov, dict):
+            ov_patch: dict[str, Any] = {}
             if "telemetry_summary" in ov:
                 data["telemetry_summary"] = ov["telemetry_summary"]
+                ov_patch["telemetry_summary"] = ov["telemetry_summary"]
             if "cache_hit_pct" in ov:
                 data["cache_hit_pct"] = ov["cache_hit_pct"]
+                ov_patch["cache_hit_pct"] = ov["cache_hit_pct"]
+            if ov_patch and "overview" not in data:
+                data["overview_patch"] = ov_patch
     if "steps" in changed:
         _copy_keys(("steps", "race_groups", "counts", "status", "metrics"))
     if "claims" in changed:
@@ -282,7 +287,51 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
         data["files"] = st["files"]
     if "blackboard" in changed and "blackboard" in st:
         data["blackboard"] = st["blackboard"]
+    if "capacity" in changed:
+        _copy_keys(("capacity",))
+    if "brain" in changed:
+        _copy_keys(("brain", "status"))
+    if "workstreams" in changed:
+        _copy_keys(("workstream_records", "counts"))
+    if "waiting_reason" in changed:
+        _copy_keys(("status",))
+        st_status = st.get("status")
+        if isinstance(st_status, dict) and "waiting_reason" in st_status:
+            data["waiting_reason"] = st_status["waiting_reason"]
+        elif "waiting_reason" in st:
+            data["waiting_reason"] = st["waiting_reason"]
+    if "scope_metrics" in changed:
+        _copy_keys(("status",))
+        st_status = st.get("status")
+        if isinstance(st_status, dict) and "scope_metrics" in st_status:
+            data["scope_metrics"] = st_status["scope_metrics"]
+        elif "scope_metrics" in st:
+            data["scope_metrics"] = st["scope_metrics"]
     return data
+
+
+def _ws_state_db_path() -> Path:
+    fn = getattr(_routes_read, "_state_db_path", None)
+    if callable(fn):
+        try:
+            return Path(fn())
+        except Exception:
+            pass
+    return _auth._state_db()
+
+
+def _ws_open_state() -> sqlite3.Connection | None:
+    """Open host ``state.db`` via ``routes_read._open_state`` (honoring ``sdk_compat`` + ``file_safety``)."""
+    state_path = _ws_state_db_path()
+    if not state_path.exists():
+        return None
+    opener = getattr(_routes_read, "_open_state", None)
+    try:
+        if callable(opener):
+            return opener()
+        return _auth._open_state()
+    except (sqlite3.Error, OSError):
+        return None
 
 
 def _ws_compute_bundle(
@@ -312,11 +361,7 @@ def _ws_compute_bundle(
     state_conn = None
     try:
         bus = _auth._open_ro(bus_path)
-        if _auth._state_db().exists():
-            try:
-                state_conn = _auth._open_state()
-            except sqlite3.Error:
-                state_conn = None
+        state_conn = _ws_open_state()
 
         # API-02 residual: a requested scope must belong to the resolved room. Without this
         # guard ``payload_for`` silently painted the *root* board for an unknown/foreign
@@ -526,7 +571,7 @@ async def ws_events(
         bp, _, _ = _auth._resolve_viewer_db(bound_aliases, swarm_ref=cur_root)
         if bp is not None:
             last_ws_bus_path = bp
-        sp = _auth._state_db()
+        sp = _ws_state_db_path()
         last_ws_light_sig = _lightweight_rev_sig(
             last_ws_bus_path,
             board,
@@ -734,7 +779,7 @@ async def ws_events(
             now = time.monotonic()
             need_catchup = (now - last_catchup) >= float(_auth.WS_CATCHUP_S)
             if need_catchup and not saw_hub_event and not force_lane and last_sent_ok:
-                sp = _auth._state_db()
+                sp = _ws_state_db_path()
                 cur_ws_sig = _lightweight_rev_sig(
                     last_ws_bus_path,
                     board,

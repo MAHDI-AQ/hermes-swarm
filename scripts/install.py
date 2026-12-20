@@ -64,6 +64,7 @@ import argparse
 import codecs
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -1893,45 +1894,49 @@ def verify_install(home: Path) -> int:
     return EXIT_OK
 
 
+def _delegate_uninstall(home: Path, *, dry_run: bool = False) -> int:
+    """Delegate ``--uninstall`` to ``scripts/uninstall.py`` for OPS-07 live-PID / held-file safety."""
+    uninstall_path = Path(__file__).resolve().parent / "uninstall.py"
+    if not uninstall_path.is_file():
+        raise InstallFailure(
+            "UNINSTALL_SCRIPT_MISSING",
+            f"scripts/uninstall.py not found next to {Path(__file__).name}",
+            path=uninstall_path,
+            fix="restore scripts/uninstall.py from the repository and re-run",
+        )
+    spec = importlib.util.spec_from_file_location("_hermes_swarm_uninstall_delegate", uninstall_path)
+    if spec is None or spec.loader is None:
+        raise InstallFailure(
+            "UNINSTALL_LOAD_FAILED",
+            f"could not load {uninstall_path}",
+            path=uninstall_path,
+            fix="check file permissions on scripts/uninstall.py and re-run",
+        )
+    uninst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(uninst)
+    self_mod = sys.modules.get(__name__)
+    if self_mod is not None:
+        uninst.install = self_mod
+    argv = ["--hermes-home", str(home)]
+    if dry_run:
+        argv.append("--dry-run")
+    rc = int(uninst.main(argv))
+    if rc == EXIT_OK and not dry_run:
+        print("db: plugin-data is never touched")
+    return rc
+
+
 def _run(args: argparse.Namespace, home: Path) -> int:
     plugin_dst = home / "plugins" / ID
     desktop_dst = home / "desktop-plugins" / ID
     skill_dirs = discover_skill_dirs()
 
-    verify_only = args.verify and not args.uninstall and plugin_dst.exists()
+    if args.uninstall:
+        return _delegate_uninstall(home, dry_run=bool(args.dry_run))
+
+    verify_only = args.verify and plugin_dst.exists()
     if not args.dry_run and not verify_only:
         preflight_home(home)
-
-    if args.uninstall:
-        # INS-08: a crashed run's swapped-out duplicate must not survive the removal.
-        reap_swap_leftovers(home, dry=args.dry_run)
-        targets = [plugin_dst, desktop_dst, *(home / "skills" / s.name for s in skill_dirs)]
-        locked_uninstall: list[str] = []
-        for d in targets:
-            if d.exists() and not args.dry_run:
-                locked = _rmtree_safe(d)
-                if locked:
-                    locked_uninstall.extend(locked)
-                    print(f"files: partially removed {d} (locked: {', '.join(locked)})")
-                else:
-                    print(f"files: removed {d}")
-            elif d.exists() and args.dry_run:
-                print(f"files: would remove {d}")
-            else:
-                print(f"files: {d} not present")
-        patch_config(home, enable=False, dry=args.dry_run)
-        print("db: plugin-data is never touched")
-        if locked_uninstall:
-            print(
-                "\nERROR: uninstall incomplete (exit 3) — locked file(s) could not be removed:",
-                file=sys.stderr,
-            )
-            for item in locked_uninstall:
-                print(f"  - {item}", file=sys.stderr)
-            print("Close Hermes Desktop / gateway and re-run scripts/uninstall.py.", file=sys.stderr)
-            return EXIT_PARTIAL_LOCKED
-        print("\nOpen a new chat (tools/hooks) and reload the app (desktop half) for the removal to take effect.")
-        return EXIT_OK
 
     if args.verify and not args.dry_run and plugin_dst.exists():
         return verify_install(home)

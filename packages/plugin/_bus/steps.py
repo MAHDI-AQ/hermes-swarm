@@ -762,7 +762,8 @@ def step_clear_assignee(conn: sqlite3.Connection, scope_id: str, step_id: int) -
 
 def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_session: str, status: str = "done",
                 summary: str = "", files_changed: list[str] | None = None, evidence_refs: list[str] | None = None,
-                git_tree_sha: str = "", *, attempt_override: int | None = None, escalation_reason: str = "") -> dict[str, Any]:
+                git_tree_sha: str = "", *, attempt_override: int | None = None, escalation_reason: str = "",
+                enforce_evidence_gate: bool = False) -> dict[str, Any]:
     def _op() -> dict[str, Any]:
         step = step_get(conn, scope_id, step_id)
         if step is None:
@@ -794,6 +795,34 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
             attempt = min(max_att, int(attempt_override))
         else:
             attempt = step_att
+        if enforce_evidence_gate and norm == "done":
+            # Atomic pre-commit gate evaluation (V5): reject failing VER-03 / evidence gates
+            # BEFORE writing any delta artifact, updating steps.status='done', or posting messages.
+            pre_gate = _b.gate_eval(
+                conn,
+                scope_id,
+                int(step_id),
+                expected_tree_sha_override=(git_tree_sha or "").strip() if git_tree_sha else None,
+                attempt_override=attempt,
+                status_override=norm,
+            )
+            if (
+                isinstance(pre_gate, dict)
+                and pre_gate.get("evidence_ok") is False
+                and pre_gate.get("evidence_declared", True)
+            ):
+                runner_miss = bool(pre_gate.get("runner_evidence_required"))
+                return {
+                    "ok": False,
+                    "scope_id": scope_id,
+                    "step_id": int(step_id),
+                    "attempt": attempt,
+                    "status": str(step.get("status") or ""),
+                    "error": str(pre_gate.get("reason") or "missing valid exit=0 evidence"),
+                    "error_code": "evidence_not_verification" if runner_miss else "evidence_gate_failed",
+                    "runner_evidence_required": runner_miss,
+                    "gate": pre_gate,
+                }
         is_briefer = str(step.get("role_profile") or "").lower() in ("briefer", "librarian", "researcher") and norm == "done"
         art = _b.artifact_add(conn, scope_id, canon, f"brief:{step.get('name') or step_id}" if is_briefer else "submit",
                            type_value="context_pack" if is_briefer else "delta", body=(summary or "")[:_b.MAX_ARTIFACT_BODY],

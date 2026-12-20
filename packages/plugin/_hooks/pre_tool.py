@@ -3369,6 +3369,19 @@ _DIRECT_SSH_RE = re.compile(r"^\s*(?:ssh|scp|sftp|rsync)(?:\.exe)?\b", re.IGNORE
 _VERIFIER_PROBE_BUDGET_MSG = (
     "Verification probe budget reached; submit your spec-grounded verdict via hive_submit now."
 )
+_JUDGE_REPORT_EXTS = frozenset(
+    {
+        ".md", ".markdown", ".txt", ".rst", ".json", ".html", ".htm", ".csv",
+        ".log", ".xml", ".yaml", ".yml", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".pdf",
+    }
+)
+_REPO_MANIFEST_BASENAMES = frozenset(
+    {
+        "package.json", "package-lock.json", "tsconfig.json", "jsconfig.json",
+        "composer.json", "docker-compose.yml", "docker-compose.yaml",
+        "pyproject.toml", "cargo.toml", "go.mod",
+    }
+)
 
 
 def _is_direct_ssh_call(wrapped_calls: list[tuple[str, Any]]) -> bool:
@@ -3457,6 +3470,13 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
     bundle: Any = None
     explicit_max_calls: int | None = None
     is_tier1 = True
+    project_root = ""
+    scratch_dir = ""
+    own_scratch_dirs: list[Path] = []
+    allowed_paths: list[str] = []
+    pkt_read_only: bool | None = None
+    obligation_probe_path = ""
+    pkt_cwd = ""
     scope_id = str(coords[1] or coords[0] or "") if coords else ""
     conn, must_close = _open_gate_conn(session_id)
     if conn is not None:
@@ -3495,6 +3515,24 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
                     if "max_tool_calls" in pkt and pkt.get("max_tool_calls") is not None:
                         with contextlib.suppress(TypeError, ValueError):
                             explicit_max_calls = max(0, int(pkt.get("max_tool_calls")))
+                    if isinstance(pkt.get("read_only"), bool):
+                        pkt_read_only = bool(pkt.get("read_only"))
+                    obligation_probe_path = str(pkt.get("obligation_probe_path") or "").strip()
+                    pkt_cwd = str(pkt.get("cwd") or "").strip()
+                    project_root = str(pkt.get("project_root") or "").strip()
+                    raw_ap = pkt.get("allowed_paths")
+                    if isinstance(raw_ap, (list, tuple)):
+                        allowed_paths.extend(str(p).strip() for p in raw_ap if str(p or "").strip())
+                    elif isinstance(raw_ap, str) and raw_ap.strip():
+                        allowed_paths.append(raw_ap.strip())
+                if member and member.get("allowed_paths_json"):
+                    with contextlib.suppress(Exception):
+                        m_ap = json.loads(str(member.get("allowed_paths_json") or "[]"))
+                        if isinstance(m_ap, list):
+                            for p in m_ap:
+                                ps = str(p or "").strip()
+                                if ps and ps not in allowed_paths:
+                                    allowed_paths.append(ps)
                 if scope:
                     tier = str(scope.get("tier") or "B").strip().upper()
                     lp: dict[str, Any] = {}
@@ -3502,6 +3540,8 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
                         raw_lp = json.loads(str(scope.get("loop_spec_json") or "{}"))
                         if isinstance(raw_lp, Mapping):
                             lp = dict(raw_lp)
+                    if not project_root:
+                        project_root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
                     has_coord = bool(lp.get("needs_coordinator"))
                     if not has_coord:
                         with contextlib.suppress(Exception):
@@ -3512,8 +3552,24 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
                                 (scope_id,),
                             ).fetchone()
                             has_coord = crow is not None
-                    topo = str(lp.get("topology") or "").strip().lower()
-                    is_tier1 = (not has_coord) and (tier in _TIER1_GATE_NAMES or topo in _TIER1_FLAT_TOPOLOGIES)
+                    adm = lp.get("admission")
+                    adm_tier = str(adm.get("tier") or "").strip().lower() if isinstance(adm, Mapping) else ""
+                    if adm_tier in ("tier_1", "tier1", "t1", "1"):
+                        is_tier1 = not has_coord
+                    elif adm_tier in ("tier_2", "tier2", "t2", "2", "tier_3", "tier3", "t3", "3"):
+                        is_tier1 = False
+                    else:
+                        topo = str(lp.get("topology") or "").strip().lower()
+                        is_tier1 = (not has_coord) and (tier in _TIER1_GATE_NAMES or topo in _TIER1_FLAT_TOPOLOGIES)
+                with contextlib.suppress(Exception):
+                    scratch_dir = str(_rs._step_scratch_dir(step, tuple(allowed_paths)) or "").strip()
+                with contextlib.suppress(Exception):
+                    own_scratch_dirs = list(
+                        _ig._caller_own_scratch_dirs(
+                            canon_sid, coords, step, member, write_paths=tuple(allowed_paths)
+                        )
+                        or ()
+                    )
         except Exception:
             pass
         finally:
@@ -3545,7 +3601,133 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
         "is_tier1": is_tier1,
         "bundle": bundle,
         "explicit_max_tool_calls": explicit_max_calls,
+        "project_root": project_root,
+        "scratch_dir": scratch_dir,
+        "own_scratch_dirs": own_scratch_dirs,
+        "allowed_paths": allowed_paths,
+        "pkt_read_only": pkt_read_only,
+        "obligation_probe_path": obligation_probe_path,
+        "pkt_cwd": pkt_cwd,
     }
+
+
+def _extract_write_operands(tool_name: str, raw_args: Any) -> list[str]:
+    """Return every path operand referenced by a structured write/patch call."""
+    args_d = _rs._args_dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    out = [raw for _, raw in _virtual_operands(tool_name, args_d)]
+    for pkey in ("patch", "diff"):
+        raw_patch = args_d.get(pkey)
+        if isinstance(raw_patch, str) and raw_patch.strip():
+            for line in raw_patch.splitlines():
+                m = _V4A_PATH_LINE_RE.match(line)
+                if m:
+                    hdr = m.group(2).strip()
+                    if hdr:
+                        out.append(hdr)
+    return list(dict.fromkeys(out))
+
+
+def _seat_scratch_dirs(ctx_info: Mapping[str, Any]) -> list[Path]:
+    dirs: list[Path] = []
+    sd = str(ctx_info.get("scratch_dir") or "").strip()
+    if sd:
+        with contextlib.suppress(Exception):
+            dirs.extend(_ig._realpath_variants(Path(_ig._from_msys_drive_path(sd))))
+    for d in ctx_info.get("own_scratch_dirs") or ():
+        with contextlib.suppress(Exception):
+            dirs.extend(_ig._realpath_variants(Path(d)))
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for d in dirs:
+        k = str(d)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(d)
+    return uniq
+
+
+def _spec_test_author_write_allowed(tool_name: str, raw_args: Any, ctx_info: Mapping[str, Any]) -> bool:
+    """V1: allow @spec_test_author writes strictly inside its scratch allowed_paths; block all repo writes."""
+    if not ctx_info.get("is_spec_test_author") or ctx_info.get("pkt_read_only") is True:
+        return False
+    allowed_paths = tuple(str(p).strip() for p in (ctx_info.get("allowed_paths") or ()) if str(p or "").strip())
+    scratch_dirs = _seat_scratch_dirs(ctx_info)
+    if not allowed_paths or not scratch_dirs:
+        return False
+    operands = _extract_write_operands(tool_name, raw_args)
+    if not operands:
+        return False
+    args_d = _rs._args_dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    scratch_dir = str(ctx_info.get("scratch_dir") or "").strip() or str(scratch_dirs[0])
+    project_root = str(ctx_info.get("project_root") or "").strip()
+    probe_path = str(ctx_info.get("obligation_probe_path") or "").strip()
+    base_cwd = _ig._session_or_process_cwd(args_d) or ""
+    if not base_cwd:
+        pkt_cwd = str(ctx_info.get("pkt_cwd") or "").strip()
+        if pkt_cwd and _ig._is_target_in_dirs(pkt_cwd, scratch_dirs, project_root=project_root, worktree_root=scratch_dir):
+            base_cwd = pkt_cwd
+    for raw in operands:
+        clean = _virtual_clean(raw)
+        if not clean or _ig._has_unsafe_target_path(clean, worktree_root=scratch_dir):
+            return False
+        p = Path(clean)
+        if not p.is_absolute():
+            if not base_cwd:
+                return False
+            resolved = str(Path(base_cwd) / clean)
+        else:
+            resolved = clean
+        if not _ig._is_target_in_dirs(
+            resolved, scratch_dirs, base_cwd=base_cwd, project_root=project_root, worktree_root=scratch_dir
+        ):
+            return False
+        matched_probe = False
+        if probe_path:
+            with contextlib.suppress(Exception):
+                t_vars = set(_ig._realpath_variants(Path(resolved)))
+                p_vars = set(_ig._realpath_variants(Path(_virtual_clean(probe_path))))
+                matched_probe = bool(t_vars & p_vars)
+        if not matched_probe and not _virtual_allowed(
+            resolved, allowed_paths, lane_root=scratch_dir, project_root=project_root, base_cwd=base_cwd
+        ):
+            return False
+    return True
+
+
+def _judge_report_write_eligible(tool_name: str, raw_args: Any, ctx_info: Mapping[str, Any]) -> bool:
+    """V2: allow read-only judge whole-file report writes eligible for :4318-4444 scratch routing.
+
+    Source files, repo manifests, relative/escape paths, and all patch/edit/delete tools remain
+    hard-blocked here so judges can never mutate repository source files.
+    """
+    if not ctx_info.get("is_verifier") or ctx_info.get("is_spec_test_author"):
+        return False
+    if tool_name not in _VIRTUAL_CONTENT_TOOLS:
+        return False
+    args_d = _rs._args_dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    if args_d.get("patch") or args_d.get("diff"):
+        return False
+    operands = [raw for _, raw in _virtual_operands(tool_name, args_d)]
+    if not operands:
+        return False
+    project_root = str(ctx_info.get("project_root") or "").strip()
+    scratch_dirs = _seat_scratch_dirs(ctx_info)
+    for raw in operands:
+        clean = _virtual_clean(raw)
+        if not clean or _ig._has_unsafe_target_path(clean):
+            return False
+        p = Path(clean)
+        if p.suffix.lower() not in _JUDGE_REPORT_EXTS:
+            return False
+        if p.name.lower() in _REPO_MANIFEST_BASENAMES:
+            return False
+        in_project = bool(project_root) and (_virtual_rel_inside(clean, project_root) is not None)
+        in_scratch = bool(scratch_dirs) and p.is_absolute() and _ig._is_target_in_dirs(
+            clean, scratch_dirs, project_root=project_root
+        )
+        if not (in_project or in_scratch):
+            return False
+    return True
 
 
 def _seat_budget_key(session_id: str, coords: tuple[str, str] | None) -> tuple[str, str]:
@@ -3587,19 +3769,27 @@ def _check_seat_budgets_and_readonly(
     if not is_readonly_judge and not is_maker:
         return None
 
-    # 1. Verifier / judge / spec_test_author READ-ONLY write block (strict: blocks write_file/patch/etc.)
+    # 1. Verifier / judge / spec_test_author READ-ONLY write block (strict: blocks write_file/patch/etc.
+    #    on repo source files, while allowing @spec_test_author scratch allowed_paths writes [V1] and
+    #    judge report writes eligible for :4318-4444 scratch redirection [V2]).
     if is_readonly_judge:
-        for cn in call_names:
-            if cn in _READONLY_BLOCKED_WRITE_TOOLS:
-                role_lbl = "spec_test_author" if ctx_info.get("is_spec_test_author") else (ctx_info.get("role_profile") or "verifier")
-                return _block_pre_tool_call(
-                    session_id,
-                    coords,
-                    cn,
-                    f"[swarm] Read-only role '{role_lbl}' cannot call `{cn}`. "
-                    "Judge read-only against the diff/precomputed bundle and submit your verdict via `hive_submit`.",
-                    role=role_lbl,
-                )
+        for raw_wn, raw_wa in wrapped_calls:
+            cn = str(raw_wn or "").strip().lower()
+            if cn not in _READONLY_BLOCKED_WRITE_TOOLS:
+                continue
+            if _spec_test_author_write_allowed(cn, raw_wa, ctx_info):
+                continue
+            if _judge_report_write_eligible(cn, raw_wa, ctx_info):
+                continue
+            role_lbl = "spec_test_author" if ctx_info.get("is_spec_test_author") else (ctx_info.get("role_profile") or "verifier")
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                cn,
+                f"[swarm] Read-only role '{role_lbl}' cannot call `{cn}`. "
+                "Judge read-only against the diff/precomputed bundle and submit your verdict via `hive_submit`.",
+                role=role_lbl,
+            )
 
     if not is_domain_call:
         return None

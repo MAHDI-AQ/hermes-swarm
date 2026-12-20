@@ -267,7 +267,7 @@ def test_delta_triggers_wake_only_the_matching_steward(env):
 def test_deferred_dispatch_registers_idle_task_and_runs(env):
     ctx = _RecordingCtx()
     event = {"scope_id": "sc_idle", "wasted_turns": 2, "steps": _steps_with_step2_drop(), "failed_step_id": 4}
-    report = dispatcher.dispatch(ctx, event, project_root=str(env["project"]), conn=env["conn"], defer=True)
+    report = dispatcher.dispatch(ctx, event, project_root=str(env["project"]), conn=env["conn"], mode="canary_auto", defer=True)
     assert report["registered_idle_task"] is True
     assert report["reason"] == "scheduled_idle_task"
     assert report["woke"] == [] and report["tokens"] == 0 and report["critical_path_wait_ms"] == 0
@@ -355,7 +355,7 @@ def test_kaizen_wires_protea_into_project_yaml_hints_via_canary(env):
     assert direct["proposal"]["target_path"] == ".swarm/project.yaml"
     assert 'rsi_hints:' in direct["proposal"]["content"]
 
-    report = dispatcher.dispatch(None, event, project_root=str(project), conn=conn)
+    report = dispatcher.dispatch(None, event, project_root=str(project), conn=conn, mode="canary_auto")
     assert report["woke"] == ["kaizen"]
     assert len(report["applied"]) == 1
     applied = report["applied"][0]
@@ -413,6 +413,7 @@ def test_coach_distills_fail_fix_delta_and_cuts_run2_retries(env):
         },
         project_root=str(project),
         conn=conn,
+        mode="canary_auto",
     )
     assert report["woke"] == ["coach"]
     assert report["applied"][0]["status"] == "canary"
@@ -442,6 +443,7 @@ def test_coach_distills_fail_fix_delta_and_cuts_run2_retries(env):
         },
         project_root=str(project),
         conn=conn,
+        mode="canary_auto",
     )
     assert again["woke"] == ["coach"] and again["applied"] == [] and again["mutations"] == []
     assert memory.read_text(encoding="utf-8").count("[Fail vs. Fix]") == 1
@@ -481,6 +483,7 @@ def test_calibrator_sharpens_rubric_and_hard_blocks_weakening(env):
         },
         project_root=str(project),
         conn=conn,
+        mode="canary_auto",
     )
     assert report["woke"] == ["calibrator"]
     assert report["applied"][0]["status"] == "canary"
@@ -502,13 +505,13 @@ def test_calibrator_sharpens_rubric_and_hard_blocks_weakening(env):
         "check": "flaky e2e",
         "human_reason": "passed locally",
     }
-    r2 = dispatcher.dispatch(None, flaky_event, project_root=str(project), conn=conn)
+    r2 = dispatcher.dispatch(None, flaky_event, project_root=str(project), conn=conn, mode="canary_auto")
     assert r2["woke"] == ["calibrator"] and r2["applied"][0]["status"] == "canary"
     text2 = rubric.read_text(encoding="utf-8")
     assert "[flaky] `flaky e2e`" in text2 and "2/2 independent confirmations" in text2
     assert ledger.get_mutation(conn, r2["mutations"][0])["proposal"]["metadata"]["flaky"] is True
     before_count = len(_rows(conn, "steward='calibrator'"))
-    r3 = dispatcher.dispatch(None, flaky_event, project_root=str(project), conn=conn)
+    r3 = dispatcher.dispatch(None, flaky_event, project_root=str(project), conn=conn, mode="canary_auto")
     assert r3["applied"] == [] and len(_rows(conn, "steward='calibrator'")) == before_count
 
     # Hard block #1: local calibrator refusal for weakening content and protected targets.
@@ -547,6 +550,7 @@ def test_calibrator_sharpens_rubric_and_hard_blocks_weakening(env):
         },
         project_root=str(project),
         conn=conn,
+        mode="canary_auto",
     )
     assert blocked["woke"] == ["calibrator"]
     assert blocked["applied"] == [] and blocked["rejected"]
@@ -585,11 +589,11 @@ def test_alchemist_sweeps_every_five_runs_and_stages_candidates(env):
     assert {r["tool"] for r in repeated} == {"rg", "read_file", "edit"}
 
     # Four closed runs: no sweep, no trigger, nothing written.
-    r4 = dispatcher.dispatch(None, {"scope_id": "sc_alk", "closed_runs": 4, "runs": runs}, project_root=str(project), conn=conn)
+    r4 = dispatcher.dispatch(None, {"scope_id": "sc_alk", "closed_runs": 4, "runs": runs}, project_root=str(project), conn=conn, mode="canary_auto")
     assert r4["woke"] == [] and r4["applied"] == [] and _rows(conn) == []
 
     # Five closed runs: stage a workflow candidate + repeated-tool candidates.
-    r5 = dispatcher.dispatch(None, {"scope_id": "sc_alk", "closed_runs": 5, "runs": runs}, project_root=str(project), conn=conn)
+    r5 = dispatcher.dispatch(None, {"scope_id": "sc_alk", "closed_runs": 5, "runs": runs}, project_root=str(project), conn=conn, mode="canary_auto")
     assert r5["woke"] == ["alchemist"]
     targets = [a["target_path"] for a in r5["applied"]]
     assert targets, r5["rejected"]
@@ -661,15 +665,17 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
     assert warden.resolve_rsi_max_budget_share(env={"HERMES_SWARM_RSI_MAX_BUDGET_SHARE": "0.07"}) == 0.07
     assert warden.resolve_rsi_max_budget_share(0.05, config={"rsi_max_budget_share": 0.2}) == 0.05
 
-    assert warden.resolve_rsi_mode() == "canary_auto"
+    assert warden.resolve_rsi_mode() == "off"
+    assert warden.resolve_rsi_mode("canary_auto") == "canary_auto"
     assert warden.resolve_rsi_mode("propose_only") == "propose_only"
     assert warden.resolve_rsi_mode("off") == "off"
     assert warden.resolve_rsi_mode(config={"rsi_mode": "propose_only"}) == "propose_only"
-    assert warden.resolve_rsi_mode(env={"HERMES_SWARM_RSI_MODE": "off"}) == "off"
-    assert warden.resolve_rsi_mode("bogus") == "canary_auto"
-    assert warden.rsi_enabled() is True
+    assert warden.resolve_rsi_mode(env={"HERMES_SWARM_RSI_MODE": "canary_auto"}) == "canary_auto"
+    assert warden.resolve_rsi_mode("bogus") == "off"
+    assert warden.rsi_enabled() is False
+    assert warden.rsi_enabled(mode="canary_auto") is True
     assert warden.rsi_enabled(mode="off") is False
-    assert warden.rsi_enabled(0) is False
+    assert warden.rsi_enabled(0, mode="canary_auto") is False
 
     within = warden.check_budget(rsi_spent_usd=2.0, total_spent_usd=100.0)
     assert within["allowed"] is True and within["share"] == 0.03 and within["cap_usd"] == pytest.approx(3.0)
@@ -691,13 +697,14 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
     before = _all_files(project)
     off = dispatcher.dispatch(None, event, project_root=str(project), conn=conn, mode="off")
     assert off["woke"] == [] and off["tokens"] == 0 and off["skipped_reason"] == "rsi_mode_off"
-    zero = dispatcher.dispatch(None, event, project_root=str(project), conn=conn, share=0)
+    zero = dispatcher.dispatch(None, event, project_root=str(project), conn=conn, mode="canary_auto", share=0)
     assert zero["woke"] == [] and zero["skipped_reason"] == "rsi_budget_off"
     over_dispatch = dispatcher.dispatch(
         None,
         {**event, "rsi_spent_usd": 3.0, "total_spent_usd": 100.0, "projected_cost_usd": 1.0},
         project_root=str(project),
         conn=conn,
+        mode="canary_auto",
     )
     assert over_dispatch["woke"] == [] and over_dispatch["skipped_reason"] == "budget_share_exceeded"
     assert _all_files(project) == before and _rows(conn) == []
@@ -706,6 +713,7 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
         {**event, "rsi_spent_usd": 2.0, "total_spent_usd": 100.0, "projected_cost_usd": 0.5},
         project_root=str(project),
         conn=conn,
+        mode="canary_auto",
     )
     assert allowed_dispatch["woke"] == ["kaizen"] and allowed_dispatch["applied"][0]["status"] == "canary"
 
@@ -717,6 +725,7 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
             "content": "# Role memory — coder\n\n- repair the baord and profuct; a coder failed a false route in roles.\n",
         },
         project_root=str(project),
+        mode="canary_auto",
     )
     assert typo["allowed"] is True and typo["canonicalized"] is True
     fixed = typo["proposal"]["content"]
@@ -731,6 +740,7 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
         {"steward": "coach", "target_path": ".swarm/roles/coder.memory.md", "content": long_content},
         project_root=str(project),
         config={"role_memory_soft_lines": 10},
+        mode="canary_auto",
     )
     assert compacted["allowed"] is True and compacted["compacted"] is True
     assert len(compacted["proposal"]["content"].splitlines()) <= 10
@@ -739,6 +749,7 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
         {"steward": "coach", "target_path": ".swarm/roles/coder.memory.md", "content": long_content},
         project_root=str(project),
         config={"role_memory_soft_lines": 0},
+        mode="canary_auto",
     )
     assert unlimited["allowed"] is True and unlimited["compacted"] is False
     assert len(unlimited["proposal"]["content"].splitlines()) == 47
@@ -771,9 +782,9 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
     assert warden.review({"steward": "warden", "target_path": ".swarm/wiki/MAP.md", "content": "x"}, project_root=str(project))["allowed"] is False
     assert warden.review(None)["ok"] is False
     # Valid territories pass (config path / rubric / map / staging).
-    assert warden.review({"steward": "cartographer", "target_path": ".swarm/wiki/MAP.md", "content": "- `a.py` (added)"}, project_root=str(project))["allowed"] is True
-    assert warden.review({"steward": "calibrator", "target_path": ".swarm/rubrics/quality.md", "content": "- FAIL if: human disagrees"}, project_root=str(project))["allowed"] is True
-    assert warden.review({"steward": "alchemist", "target_path": ".swarm/staging/alchemist/workflows/x.yaml", "content": "name: x"}, project_root=str(project))["allowed"] is True
+    assert warden.review({"steward": "cartographer", "target_path": ".swarm/wiki/MAP.md", "content": "- `a.py` (added)"}, project_root=str(project), mode="canary_auto")["allowed"] is True
+    assert warden.review({"steward": "calibrator", "target_path": ".swarm/rubrics/quality.md", "content": "- FAIL if: human disagrees"}, project_root=str(project), mode="canary_auto")["allowed"] is True
+    assert warden.review({"steward": "alchemist", "target_path": ".swarm/staging/alchemist/workflows/x.yaml", "content": "name: x"}, project_root=str(project), mode="canary_auto")["allowed"] is True
 
 
 # ── canary probation + atomic auto-revert ───────────────────────────────────
@@ -914,7 +925,8 @@ def test_canary_promotes_after_three_runs_and_atomically_auto_reverts(env):
 # ── @cartographer ───────────────────────────────────────────────────────────
 
 
-def test_cartographer_structural_diff_and_clean_close_hook(env):
+def test_cartographer_structural_diff_and_clean_close_hook(env, monkeypatch):
+    monkeypatch.setenv("HERMES_SWARM_RSI_MODE", "canary_auto")
     conn = env["conn"]
     project = env["project"]
     # Clean close hook: verified domains alone are not a structural trigger.

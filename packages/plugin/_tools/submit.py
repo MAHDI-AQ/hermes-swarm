@@ -1737,6 +1737,82 @@ def _commit_remediation(
     )
 
 
+_EVIDENCE_REF_PREFIXES = (
+    "artifact:",
+    "cas:",
+    "precomputed:",
+    "evidence:",
+    "report:",
+    "diff:",
+    "screenshot:",
+    "log:",
+    "sha256:",
+    "http://",
+    "https://",
+    "file://",
+)
+_EVIDENCE_REF_PROOF_RE = re.compile(
+    r"(?:\b(?:exit|rc|returncode)\s*[=:]?\s*0\b|\b\d+\s+(?:passed|tests?\s+passed|checks?\s+passed)\b|\b0\s+failed\b|\bsha256:[0-9a-f]{8,}\b)",
+    re.IGNORECASE,
+)
+_EVIDENCE_REF_PATH_RE = re.compile(
+    r"(?:[/\\]|^)[A-Za-z0-9._-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cpp|h|rb|php|md|txt|json|html|htm|log|xml|yaml|yml|csv|png|jpg|jpeg|webp|svg|pdf|diff|patch)(?::\d+)?\b",
+    re.IGNORECASE,
+)
+
+
+def _has_substantive_evidence_ref(refs: list[str] | None) -> bool:
+    """True when at least one evidence_ref names a real runner, artifact/URI/path, or exit/count proof.
+
+    Rejects bare LLM filler strings such as ``["ok"]``, ``["lgtm"]``, or ``["verified"]`` so
+    sycophancy_guard cannot be bypassed with an empty confirmation string.
+    """
+    cmd_check = getattr(_t._bus, "is_verification_evidence_cmd", None)
+    for raw in refs or ():
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith(_EVIDENCE_REF_PREFIXES) or low == "precomputed_verify_bundle":
+            return True
+        if _EVIDENCE_REF_PROOF_RE.search(s):
+            return True
+        if _EVIDENCE_REF_PATH_RE.search(s):
+            return True
+        if callable(cmd_check):
+            with contextlib.suppress(Exception):
+                if cmd_check(s):
+                    return True
+    return False
+
+
+def _format_evidence_gate_fail(
+    conn: Any,
+    scope_id: str,
+    step: dict[str, Any],
+    step_id: int,
+    caller_sid: str,
+    attempt_cur: int,
+    gate: dict[str, Any],
+) -> str:
+    runner_miss = bool(isinstance(gate, dict) and gate.get("runner_evidence_required"))
+    code_kw = {"error_code": "evidence_not_verification"} if runner_miss else {}
+    _note_evidence_rejection(conn, scope_id, step, caller_sid, attempt_cur)
+    return _t._fail(
+        str(gate.get("reason") or "missing valid exit=0 evidence"),
+        **code_kw,
+        scope_id=scope_id,
+        step_id=step_id,
+        next=(
+            "No recognized test/build/typecheck/lint run covers this tree. Run one (for example "
+            "`pytest -q`, `npm test`, `tsc --noEmit` or your project's lint/build command) and retry "
+            "hive_submit — version/help/collect-only/dry-run probes do not count as evidence."
+            if runner_miss
+            else "Run verification checks after your latest edits and retry hive_submit."
+        ),
+    )
+
+
 def _land_worktree_commit(
     conn: Any,
     scope_id: str,
@@ -2006,25 +2082,10 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         and not judge_without_own_step
         and not (step_prof.can_judge or caller_is_judge)
     ):
-        # PROJ-08: land the lane commit BEFORE the replay short-circuit and BEFORE step_submit.
-        # A timeout / commit_failed / repo_lock_stale / error must surface as a typed failure:
-        # step 1227-1242 used to swallow it with logger.warning and still return ok.
-        try:
-            merge_q_res = _land_worktree_commit(
-                conn, scope_id, step, session_id=session_id, canon_caller=canon_caller
-            )
-        except _WorktreeCommitError as exc:
-            return _t._fail(
-                str(exc),
-                error_code=exc.error_code,
-                scope_id=scope_id,
-                step_id=step_id,
-                next=exc.next_step,
-                **exc.details,
-            )
         # LIFE-05: an identical replay of an already-recorded submission returns the prior result
         # (same message id/board_seq), skips attachment/artifact re-writes, and never appends a
-        # second completion message to the board.
+        # second completion message to the board. Note (V6): _land_worktree_commit now runs AFTER
+        # evidence validation & auto-oracle so it never mutates HEAD / git_tree_sha prematurely.
         prior = _find_prior_submit(
             conn, scope_id, step_id, max(1, int(step.get("attempt") or 1)), "done", summary, files_changed
         )
@@ -2037,7 +2098,6 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 board_seq=prior["board_seq"],
                 artifact_id=prior["artifact_id"],
                 idempotent_replay=True,
-                **({"merge_queue": merge_q_res} if merge_q_res else {}),
                 note="Replay of an already-recorded submission for this step/attempt; no new board message was posted.",
                 next="End your turn now to wait for review or follow-up updates.",
             )
@@ -2195,15 +2255,20 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     step_id=step_id,
                     next="Inspect the screenshot artifacts with vision_analyze first, or submit outcome='needs_info' / 'blocked'.",
                 )
-            if eff_judge_role in ("verifier", "breaker", "critic") and _t._read_qa_gate_mode(ctx) != "advisory":
-                has_indep_ev = bool(evidence_refs or stored_atts or _ver_bundle_green)
+            _syc_judge_role = bool(
+                is_judge_role
+                or getattr(step_prof, "can_judge", False)
+                or eff_judge_role in ("verifier", "breaker", "critic", "auditor", "security", "warden")
+                or (eff_judge_role and _t._driver.resolve_role_profile(eff_judge_role).can_judge)
+            )
+            if _syc_judge_role and _t._read_qa_gate_mode(ctx) != "advisory":
+                has_indep_ev = bool(stored_atts or _ver_bundle_green or _has_substantive_evidence_ref(evidence_refs))
                 if not has_indep_ev:
                     # Credit Python-recorded domain probes run by this judge (prevents deadlock
                     # when pre_tool's hard probe cap stops further commands before hive_submit).
                     with contextlib.suppress(Exception):
                         _pt_mod = _t._driver._import_sibling("_hooks.pre_tool") if hasattr(_t._driver, "_import_sibling") else None
                         if _pt_mod is None:
-                            import importlib
                             _pkg = (__package__ or "").rpartition(".")[0]
                             for _mod_name in ([f"{_pkg}._hooks.pre_tool"] if _pkg else []) + ["_hooks.pre_tool"]:
                                 try:
@@ -2228,21 +2293,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         ).fetchone()
                         if art_hit is not None:
                             has_indep_ev = True
-                        if not has_indep_ev:
-                            with contextlib.suppress(Exception):
-                                ev_hit = conn.execute(
-                                    f"SELECT 1 FROM evidence_runs WHERE scope_id = ? AND session_id IN ({ph}) LIMIT 1",
-                                    (scope_id, *sess_cands),
-                                ).fetchone()
-                                if ev_hit is not None:
-                                    has_indep_ev = True
                 if not has_indep_ev:
                     return _t._fail(
-                        "Sycophancy guard: verifier/breaker/critic cannot submit verdict='PASS' with 0 independent verification evidence or tool-run records.",
+                        "Sycophancy guard: judge role cannot submit verdict='PASS' with 0 independent verification evidence or tool-run records.",
                         error_code="sycophancy_guard",
                         scope_id=scope_id,
                         step_id=step_id,
-                        next="Run verification commands or attach evidence/artifacts before submitting PASS (or set qa_gate_mode='advisory').",
+                        next="Run verification commands or attach substantive verification evidence/artifacts before submitting PASS (or set qa_gate_mode='advisory').",
                     )
 
         if verdict_val == "NEEDS_INFO":
@@ -2374,10 +2431,15 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         vr_kwargs: dict[str, Any] = {}
         if _t._BUS_CAPS.has(_t._bus.verdict_record, "standalone"):
             vr_kwargs["standalone"] = standalone
-        # VER-08: hand the judge's structured failure to the bus so the recorded artifact (and
-        # the retry wake the outer loop builds from it) leads with numbered checks + falsifier.
-        if verdict_val == "FAIL" and verdict_data and _t._BUS_CAPS.has(_t._bus.verdict_record, "verdict_data"):
-            vr_kwargs["verdict_data"] = verdict_data
+        # VER-08 & V3: pass structured verdict_data on BOTH PASS and FAIL so verdict_record
+        # enforces obligation_falsification_gate on PASS and formats retry directives on FAIL.
+        eff_verdict_data: dict[str, Any] = dict(verdict_data) if isinstance(verdict_data, dict) else {}
+        if not eff_verdict_data and isinstance(structured_bundle.get("verdict_data"), dict):
+            eff_verdict_data = dict(structured_bundle["verdict_data"])
+        if checks_list and "checks" not in eff_verdict_data:
+            eff_verdict_data["checks"] = list(checks_list)
+        if verdict_val in ("PASS", "FAIL") and eff_verdict_data and _t._BUS_CAPS.has(_t._bus.verdict_record, "verdict_data"):
+            vr_kwargs["verdict_data"] = eff_verdict_data
         all_targets = explicit_targets if explicit_targets else [target_step_id]
         vres: dict[str, Any] | Any = None
         sup_fn = getattr(_t._bus, "step_supersede_lane_failures", None)
@@ -2388,29 +2450,43 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 if t_row is None:
                     return _t._fail(f"no matching target step {tid_i} in scope {scope_id!r}")
                 t_att = int(packet.get("verify_of_attempt") or t_row.get("attempt") or 1)
-                t_role = str(t_row.get("role_profile") or "").strip().lower()
-                t_sa = bool(standalone and _t._driver.resolve_role_profile(t_role).can_judge) if t_role else False
-                if judge == str(scope_row.get("owner_session") or "") or (not t_sa and judge == str(t_row.get("child_session") or "")):
-                    raise ValueError("judge cannot be step author or scope owner_session")
                 resolved_rows.append((int(tid_i), t_row, t_att))
             targets_tag = ", ".join(
                 f"@{str((t_row.get('lane_key') or t_row.get('name') or tid_i)).lstrip('@')} (#{tid_i})"
                 for tid_i, t_row, _ in resolved_rows
             )
-            first_tid, first_row, first_att = resolved_rows[0]
             coalesced_summary = f"{summary}\n[Verified targets: {targets_tag}]"
+            all_tids = [t[0] for t in resolved_rows]
+            has_post_msg = _t._BUS_CAPS.has(_t._bus.verdict_record, "post_message")
+            has_coal_t = _t._BUS_CAPS.has(_t._bus.verdict_record, "coalesced_targets")
+
+            def _record_multi_verdicts() -> dict[str, Any]:
+                first_res: dict[str, Any] = {}
+                for idx_t, (tid_i, _t_row, t_att) in enumerate(resolved_rows):
+                    call_kw = dict(vr_kwargs)
+                    if has_coal_t:
+                        call_kw["coalesced_targets"] = all_tids
+                    if idx_t > 0 and has_post_msg:
+                        call_kw["post_message"] = False
+                    cur_v = _t._bus.verdict_record(
+                        conn,
+                        scope_id,
+                        tid_i,
+                        t_att,
+                        judge,
+                        verdict_val,
+                        coalesced_summary if idx_t == 0 else summary,
+                        evidence_refs,
+                        **call_kw,
+                    )
+                    if isinstance(cur_v, dict) and cur_v.get("ok") is False:
+                        return cur_v
+                    if idx_t == 0 and isinstance(cur_v, dict):
+                        first_res = cur_v
+                return first_res
+
             try:
-                cur_v = _t._bus.verdict_record(
-                    conn,
-                    scope_id,
-                    first_tid,
-                    first_att,
-                    judge,
-                    verdict_val,
-                    coalesced_summary,
-                    evidence_refs,
-                    **vr_kwargs,
-                )
+                cur_v = _t._bus._run_immediate(conn, _record_multi_verdicts)
             except ValueError as exc:
                 msg_e = str(exc)
                 if "cannot judge" in msg_e.lower():
@@ -2418,42 +2494,17 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         f"Your role '{caller_role or step_role}' cannot issue verdicts; "
                         "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
                     )
+                if "unresolved obligation falsifiers" in msg_e.lower():
+                    return _t._fail(
+                        msg_e,
+                        error_code="obligation_falsification_gate",
+                        scope_id=scope_id,
+                        step_id=step_id,
+                    )
                 raise
             if isinstance(cur_v, dict) and cur_v.get("ok") is False:
                 return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
             vres = cur_v
-            for tid_i, t_row, t_att in resolved_rows[1:]:
-                _t._bus.artifact_add(
-                    conn,
-                    scope_id,
-                    judge,
-                    "verdict",
-                    type_value="verdict",
-                    body=(f"{verdict_val}: {summary}")[: int(getattr(_t._bus, "MAX_ARTIFACT_BODY", 16000) or 16000)],
-                    meta={
-                        "verdict": verdict_val,
-                        "evidence_refs": list(evidence_refs or []),
-                        "coalesced_targets": [t[0] for t in resolved_rows],
-                    },
-                    step_id=int(tid_i),
-                    attempt=int(t_att),
-                )
-                if verdict_val == "PASS" and str(t_row.get("status") or "") in ("active", "waiting"):
-                    _t._driver._db_write(
-                        conn,
-                        lambda _tid=int(tid_i): conn.execute(
-                            "UPDATE steps SET status = 'done', ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
-                            (time.time(), scope_id, _tid),
-                        ),
-                    )
-                elif verdict_val == "FAIL" and str(t_row.get("status") or "") in ("done", "waiting"):
-                    _t._driver._db_write(
-                        conn,
-                        lambda _tid=int(tid_i): conn.execute(
-                            "UPDATE steps SET status = 'failed', ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
-                            (time.time(), scope_id, _tid),
-                        ),
-                    )
             if verdict_val == "PASS" and callable(sup_fn):
                 for tid_i, t_row, _ in resolved_rows:
                     if tid_i > 0:
@@ -2492,6 +2543,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         return _t._fail(
                             f"Your role '{caller_role or step_role}' cannot issue verdicts; "
                             "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
+                        )
+                    if "unresolved obligation falsifiers" in msg_e.lower():
+                        return _t._fail(
+                            msg_e,
+                            error_code="obligation_falsification_gate",
+                            scope_id=scope_id,
+                            step_id=step_id,
                         )
                     raise
                 if isinstance(cur_v, dict) and cur_v.get("ok") is False:
@@ -2600,6 +2658,15 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     step_pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
     if not isinstance(step_pkt, dict):
         step_pkt = {}
+    # V6: prefer the lane's actual worktree directory when computing git_tree_sha and running
+    # auto-oracles (matching auto_harvest_turn_end) so evidence recorded inside the worktree
+    # hashes the same tree rather than the unchanged project root.
+    wt_member_cwd = None
+    with contextlib.suppress(Exception):
+        wt_member_cwd = _t._bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
+    wt_path_cwd = str((wt_member_cwd or {}).get("worktree_path") or step_pkt.get("worktree_path") or "").strip()
+    if wt_path_cwd and os.path.isdir(wt_path_cwd):
+        cwd = wt_path_cwd
     # Wave 29.2: when the session has no live cwd (headless caller), the step's project
     # root is the tree the evidence command actually runs in; never fingerprint the daemon's
     # own launch directory instead.
@@ -2903,9 +2970,61 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         if checklist_block:
             return checklist_block
 
+    enforce_ev_gate = bool(
+        status_norm == "done"
+        and not step_is_coord
+        and not is_judge_role
+        and step_eff.can_write
+        and not caller_is_coord
+    )
+    if enforce_ev_gate and callable(getattr(_t._bus, "gate_eval", None)):
+        # V5 & V6: fail closed BEFORE _land_worktree_commit or step_submit when VER-03 /
+        # evidence gate rejects the tree (e.g. probe-only evidence with no real runner).
+        ge_kw: dict[str, Any] = {}
+        if _t._BUS_CAPS.has(_t._bus.gate_eval, "expected_tree_sha_override"):
+            ge_kw["expected_tree_sha_override"] = submit_tree_sha or None
+        if _t._BUS_CAPS.has(_t._bus.gate_eval, "attempt_override"):
+            ge_kw["attempt_override"] = attempt_cur
+        if _t._BUS_CAPS.has(_t._bus.gate_eval, "status_override"):
+            ge_kw["status_override"] = status_norm
+        pre_gate = _t._bus.gate_eval(conn, scope_id, step_id, **ge_kw)
+        if (
+            isinstance(pre_gate, dict)
+            and pre_gate.get("evidence_ok") is False
+            and pre_gate.get("evidence_declared", True)
+        ):
+            return _format_evidence_gate_fail(
+                conn, scope_id, step, step_id, canon_caller or session_id, attempt_cur, pre_gate
+            )
+
+    if (
+        status_norm == "done"
+        and not raw_verdict
+        and not judge_without_own_step
+        and not (step_prof.can_judge or caller_is_judge)
+    ):
+        # PROJ-08 & V6: land the lane commit AFTER evidence validation/auto-oracle succeeds
+        # (so committing never invalidates git_tree_sha before verification) and BEFORE
+        # step_submit records the step done (so commit failure never marks the step done).
+        try:
+            merge_q_res = _land_worktree_commit(
+                conn, scope_id, step, session_id=session_id, canon_caller=canon_caller
+            )
+        except _WorktreeCommitError as exc:
+            return _t._fail(
+                str(exc),
+                error_code=exc.error_code,
+                scope_id=scope_id,
+                step_id=step_id,
+                next=exc.next_step,
+                **exc.details,
+            )
+
     submit_kwargs: dict[str, Any] = {}
     if _t._BUS_CAPS.has(_t._bus.step_submit, "attempt_override"):
         submit_kwargs["attempt_override"] = attempt_cur
+    if _t._BUS_CAPS.has(_t._bus.step_submit, "enforce_evidence_gate"):
+        submit_kwargs["enforce_evidence_gate"] = enforce_ev_gate
     stale_owner_res: list[dict[str, Any]] = []
 
     def _fenced_step_submit() -> dict[str, Any]:
@@ -2940,6 +3059,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             **submit_kwargs,
         )
 
+    sres = _t._bus._run_immediate(conn, _fenced_step_submit)
     if stale_owner_res:
         # The optimistic check already returned on a stale owner; this guards the race where
         # the reclaim landed between that check and the transaction.
@@ -2951,8 +3071,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 canon_caller,
                 _StaleOwner(str(stale_owner_res[0].get("error") or "stale owner")),
             )
-    sres = _t._bus._run_immediate(conn, _fenced_step_submit)
     if isinstance(sres, dict) and sres.get("ok") is False:
+        if sres.get("error_code") in ("evidence_not_verification", "evidence_gate_failed") and isinstance(
+            sres.get("gate"), dict
+        ):
+            return _format_evidence_gate_fail(
+                conn, scope_id, step, step_id, canon_caller or session_id, attempt_cur, sres["gate"]
+            )
         return json.dumps({**sres, "scope_id": scope_id, "step_id": step_id})
     if status_norm == "done" and structured_bundle:
         with contextlib.suppress(Exception):
@@ -2973,26 +3098,10 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             isinstance(gate, dict)
             and gate.get("evidence_ok") is False
             and gate.get("evidence_declared", True)
-            and not step_is_coord
-            and not is_judge_role
-            and step_eff.can_write
-            and not caller_is_coord
+            and enforce_ev_gate
         ):
-            runner_miss = bool(isinstance(gate, dict) and gate.get("runner_evidence_required"))
-            code_kw = {"error_code": "evidence_not_verification"} if runner_miss else {}
-            _note_evidence_rejection(conn, scope_id, step, canon_caller or session_id, attempt_cur)
-            return _t._fail(
-                str(gate.get("reason") or "missing valid exit=0 evidence"),
-                **code_kw,
-                scope_id=scope_id,
-                step_id=step_id,
-                next=(
-                    "No recognized test/build/typecheck/lint run covers this tree. Run one (for example "
-                    "`pytest -q`, `npm test`, `tsc --noEmit` or your project's lint/build command) and retry "
-                    "hive_submit — version/help/collect-only/dry-run probes do not count as evidence."
-                    if runner_miss
-                    else "Run verification checks after your latest edits and retry hive_submit."
-                ),
+            return _format_evidence_gate_fail(
+                conn, scope_id, step, step_id, canon_caller or session_id, attempt_cur, gate
             )
 
     # Wave 28.18 — inline facts=[...] recorded in the same compound submit call.

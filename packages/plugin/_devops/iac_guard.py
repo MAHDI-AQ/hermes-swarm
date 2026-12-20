@@ -456,6 +456,37 @@ def _utc_stamp(now: float) -> str:
     return _dt.datetime.fromtimestamp(now, _dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _resolve_outbox_dir(project_root: str | os.PathLike[str]) -> Path:
+    """Resolve the IaC outbox directory via ``_brain.layout.resolve_swarm_dir``.
+
+    Preserves ``<project_root>/.swarm/outbox`` when ``.swarm/`` already exists;
+    on clean repos routes to external state under ``$HERMES_HOME/plugins/hermes-swarm/state/...``.
+    """
+    root = Path(project_root).expanduser()
+    try:
+        from .._brain import layout as _layout  # type: ignore
+    except Exception:
+        try:
+            from _brain import layout as _layout  # type: ignore
+        except Exception:
+            _layout = None  # type: ignore[assignment]
+    if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
+        return Path(_layout.resolve_swarm_dir(root)) / "outbox"
+    if (root / ".swarm").exists():
+        return root / ".swarm" / "outbox"
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
+    h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(root))).encode("utf-8", "replace")).hexdigest()[:12]
+    return home / "plugins" / "hermes-swarm" / "state" / "projects" / h12 / "outbox"
+
+
+def _display_outbox_path(path: Path, root: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def stage_iac_outbox(
     project_root: str | os.PathLike[str],
     analysis: dict[str, Any],
@@ -467,14 +498,14 @@ def stage_iac_outbox(
     context: dict[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Write a pending Tier-3 IaC record (plus plan diff attachment) into ``.swarm/outbox/``."""
+    """Write a pending Tier-3 IaC record (plus plan diff attachment) into the resolved outbox."""
     root = Path(project_root).expanduser()
     cmd = str(command or analysis.get("command") or "")
     ts = time.time() if now is None else float(now)
     digest = hashlib.sha256(cmd.encode("utf-8", errors="replace")).hexdigest()
     action = str(analysis.get("verb") or "iac").replace(" ", "-")[:32] or "iac"
     stem = f"iac-{action}-{_utc_stamp(ts)}-{digest[:8]}"
-    outbox_dir = root / ".swarm" / "outbox"
+    outbox_dir = _resolve_outbox_dir(root)
     outbox_dir.mkdir(parents=True, exist_ok=True)
     diff_text = str(plan_diff or "")
     summary = str(plan_summary or "")
@@ -491,7 +522,7 @@ def stage_iac_outbox(
         attachments.append(
             {
                 "kind": "plan_diff",
-                "path": diff_path.relative_to(root).as_posix(),
+                "path": _display_outbox_path(diff_path, root),
                 "sha256": hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest(),
                 "bytes": len(diff_text.encode("utf-8", errors="replace")),
             }
@@ -525,9 +556,9 @@ def stage_iac_outbox(
     return {
         "ok": True,
         "record": record,
-        "path": json_path.relative_to(root).as_posix(),
+        "path": _display_outbox_path(json_path, root),
         "abs_path": str(json_path),
-        "diff_path": diff_path.relative_to(root).as_posix() if diff_path else "",
+        "diff_path": _display_outbox_path(diff_path, root) if diff_path else "",
         "diff_abs_path": str(diff_path) if diff_path else "",
     }
 
@@ -574,8 +605,8 @@ def guard_command(
 
 
 def list_outbox(project_root: str | os.PathLike[str]) -> list[dict[str, Any]]:
-    """Read staged outbox records (most recent first) from ``.swarm/outbox/``."""
-    outbox = Path(project_root).expanduser() / ".swarm" / "outbox"
+    """Read staged outbox records (most recent first) from the resolved outbox directory."""
+    outbox = _resolve_outbox_dir(project_root)
     if not outbox.is_dir():
         return []
     rows: list[dict[str, Any]] = []

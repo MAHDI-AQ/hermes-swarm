@@ -17,8 +17,8 @@ become a canary mutation. ``@warden`` enforces:
 * **No weakening of verification** — proposals that would weaken
   ``verdict_record``, Tier-3 approval, or ``ASI06`` taint checks are denied.
 * **``rsi_max_budget_share``** — default ``0.03`` (3% of the run budget);
-  ``0`` means RSI is off. ``rsi_mode`` is one of ``canary_auto``,
-  ``propose_only`` or ``off``.
+  ``0`` means RSI is off. ``rsi_mode`` is one of ``off`` (default, opt-in),
+  ``propose_only``, or ``canary_auto``.
 
 All public entry points are fail-safe: they return a dict and never raise.
 """
@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_RSI_MAX_BUDGET_SHARE = 0.03
-DEFAULT_RSI_MODE = "canary_auto"
+DEFAULT_RSI_MODE = "off"
 RSI_MODES: tuple[str, ...] = ("canary_auto", "propose_only", "off")
 BUDGET_SHARE_ENV = "HERMES_SWARM_RSI_MAX_BUDGET_SHARE"
 RSI_MODE_ENV = "HERMES_SWARM_RSI_MODE"

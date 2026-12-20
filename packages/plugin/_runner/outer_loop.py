@@ -406,7 +406,7 @@ def _with_topology_result(payload: dict[str, Any], state: dict[str, Any]) -> dic
 
 def _has_verifier_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> bool:
     rows = conn.execute(
-        "SELECT step_id, work_packet_json FROM steps WHERE scope_id = ? AND role_profile = 'verifier'",
+        "SELECT step_id, work_packet_json, depends_on_json FROM steps WHERE scope_id = ? AND role_profile = 'verifier'",
         (scope_id,),
     ).fetchall()
     for r in rows:
@@ -824,7 +824,7 @@ def _scope_is_primary_direct(scope: dict) -> bool:
     lp = _scope_loop_spec(scope)
     if lp.get("needs_coordinator") is False:
         return True
-    return str(lp.get("launch_mode") or "").strip().lower() == "primary_direct" and lp.get("needs_coordinator") is not False
+    return str(lp.get("launch_mode") or "").strip().lower() == "primary_direct" and lp.get("needs_coordinator") is not True
 
 
 def _promotion_already_done(conn: Any, scope: dict) -> bool:

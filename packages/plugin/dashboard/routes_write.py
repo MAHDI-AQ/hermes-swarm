@@ -335,14 +335,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
 
         if action in ("outbox_list", "outbox_batch_approve", "outbox_batch_reject", "outbox_stage"):
             project_root = str(payload.get("project_root") or "").strip() or _room_project_root(conn, target_scope or root_id)
-            if action == "outbox_list":
-                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
-            elif action == "outbox_batch_approve":
-                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
-            elif action == "outbox_batch_reject":
-                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
-            else:
-                res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
+            res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
             if not res.get("ok"):
                 return _auth._error_payload(
                     str(res.get("error_code") or "invalid_request"),
@@ -755,8 +748,9 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
         if action == "retire":
             if target_session in root_owner_aliases:
                 return {"ok": False, "error": "cannot retire the primary root owner"}
+            ld = _auth._loop_driver()
             _cancel_member_runner(
-                _auth._loop_driver(),
+                ld,
                 post_scope,
                 target_session,
                 reason="retired_from_ui",
@@ -770,6 +764,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                     claim_rel(conn, post_scope, target_session)
                 except Exception as exc:
                     _auth.logger.debug("claim_release_all failed for %s: %s", target_session, exc)
+            _auth._signal_board_event(ld)
             _auth._audit({"action": "retire", "room": root_id, "scope_id": post_scope, "viewer": eff_viewer, "to": target_session})
             return {
                 "ok": True,
