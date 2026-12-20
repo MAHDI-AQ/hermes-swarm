@@ -230,3 +230,56 @@ def test_worktrees_git_rmtree_clears_readonly_bits(tmp_path):
     os.chmod(ro_file, stat.S_IREAD)
     worktrees_git._rmtree_clear_readonly(str(target))
     assert not target.exists()
+
+
+def test_shared_contract_pinned_once_and_never_clips_stratum2(tmp_path):
+    import bus
+
+    db = tmp_path / "swarm.db"
+    conn = bus.connect(db, pooled=False)
+    try:
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        (proj / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        sid = "sw-contract-once"
+        bus.scope_open(
+            conn,
+            root_swarm_id=sid,
+            scope_id=sid,
+            owner_session="primary-1",
+            tier="B",
+            vision_anchor={"goal": "Build app"},
+            loop_spec={"project_root": str(proj), "topology": "parallel"},
+        )
+        big_contract = "# Shared API Contract\n" + ("CLAUSE_LINE_UNIQUE_XYZ\n" * 900)
+        assert len(big_contract) > 18_000
+        (proj / "CONTRACT.md").write_text(big_contract, encoding="utf-8")
+        step_id = bus.step_create(
+            conn,
+            sid,
+            name="core",
+            role_profile="coder",
+            lane_key="core",
+            work_packet={
+                "objective": "TAIL_SENTINEL_KEEP_INTACT: implement app.py per contract.",
+                "allowed_paths": ["app.py"],
+                "project_root": str(proj),
+            },
+        )
+        pkt_txt = work_packet.compile_work_packet(conn, sid, step_id)
+        assert pkt_txt.count("## Shared Contract (Stratum 1") == 1
+        assert "[CONTRACT truncated]" in pkt_txt
+        assert "TAIL_SENTINEL_KEEP_INTACT" in pkt_txt
+        # Live child launch bridge always strips duplicate JSON schemas for every seat.
+        kw = hermes_bridge._build_child_kwargs(
+            goal="build",
+            context=pkt_txt,
+            toolsets=["swarm-leaf", "file"],
+            model=None,
+            parent_agent=None,
+            role="coder",
+        )
+        assert "Canonical hive_* tool schemas" not in kw["context"]
+        assert kw["context"].count("## Shared Contract (Stratum 1") == 1
+    finally:
+        conn.close()

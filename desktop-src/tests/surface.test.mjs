@@ -3304,5 +3304,24 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
   )
 }
 
+// Iter-3B P0: SwarmCompanionPill attaches ref-counted useSwarmEvents WS lease for instant blank-chat Sidecar auto-open
+{
+  const placementSrc = readFileSync(join(HERE, '..', 'src', '13a-placement.js'), 'utf8')
+  const pillMatch = placementSrc.match(/export function SwarmCompanionPill\([\s\S]*?\n\}/)
+  const pillSrc = pillMatch ? pillMatch[0] : ''
+  const wiresWsLease =
+    /useSwarmEvents\(\s*ctx,\s*viewer,/.test(pillSrc) &&
+    /onPushPatch:\s*handlePushPatch/.test(pillSrc) &&
+    /onScopeReopened:\s*handleScopeReopened/.test(pillSrc) &&
+    /mType === 'scope\.opened'/.test(pillSrc) &&
+    /mType === 'scope_opened'/.test(pillSrc) &&
+    /!\(payload\.status \|\| \{\}\)\.closed/.test(pillSrc) &&
+    /controller\.notifyRoomAvailable\(\)/.test(pillSrc)
+  check('Iter-3B P0: SwarmCompanionPill attaches ref-counted useSwarmEvents WS lease for instant Sidecar wake on scope.opened/hello',
+    wiresWsLease,
+    `len=${pillSrc.length}`
+  )
+}
+
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

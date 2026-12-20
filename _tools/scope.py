@@ -2026,6 +2026,7 @@ def _scope_action_launch(
         "needs_coordinator": needs_coordinator,
         "launch_mode": "primary_direct" if not needs_coordinator else "coordinator",
         "pin_budget_chars": pin_budget_chars,
+        "primary_parked_async": not bool(wait_flag),
         "allow_spec_tester": bool(contract.get("allow_spec_tester")),
     }
     if isinstance(existing_lp, dict) and existing_lp.get("user_stopped"):
@@ -3164,6 +3165,9 @@ def _hive_scope_body(
             "primary_unlocked": is_susp,
             "suspended_ts" if is_susp else "resumed_ts": time.time(),
         }
+        if not is_susp:
+            _rs_wait_pre, _, _ = _parse_sync_wait_args(args, default_wait=False)
+            lp_patch["primary_parked_async"] = not bool(_rs_wait_pre)
         if not is_susp:
             lp_patch["user_stopped"] = False
             _clear_scope_user_stopped(scope_id)

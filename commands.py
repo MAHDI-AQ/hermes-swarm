@@ -509,12 +509,9 @@ def _launch_swarm(
             "hermes-swarm: cannot start a swarm from this command in this chat.\n"
             "  Send the goal as a normal chat message instead."
         )
-    # v28 Wave 28.1B: delivery goes through the isolation-aware seam. ``in_process`` uses
-    # ``ctx.inject_message`` (a scheduled turn); ``plugins.isolation: host`` only offers
-    # ``ctx.emit_to_session``, and a command that assumed the former simply failed there.
-    has_delivery = callable(getattr(ctx, "inject_message", None)) or callable(
-        getattr(ctx, "emit_to_session", None)
-    )
+    # Hermes v1.0.8: agent-turn delivery uses ``ctx.inject_message`` only (``ctx.emit_to_session``
+    # pushes viewer UI events, never scheduled agent turns; matches ``_deliver_to_session``).
+    has_delivery = callable(getattr(ctx, "inject_message", None))
 
     def _deliver(content: str) -> bool:
         res = _rs._deliver_to_session(ctx, route_key, content)

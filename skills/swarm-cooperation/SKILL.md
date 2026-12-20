@@ -11,6 +11,8 @@ version: "0.31.1"
 - **End turns to park**: finish a turn after spawning or messaging to sleep cleanly until woken; catch up with `hive_inbox` on wake, use `hive_scope` to suspend/resume/retire/close, and load `skill_view('hermes-swarm:swarm', file_path='references/...')` when needed.
 - **Verify independently and clean up**: run real build/test/browser/rubric checks via non-author judges, resolve decisions through the 3-tier ladder (`worker -> @lead/@coordinator -> Primary -> human`), call `hive_submit`, stop background processes via `process_manage(action="kill")`, and retire settled lanes before closing.
 - **Profile hygiene**: never write swarm rules to `MEMORY.md`/`USER.md` or edit bundled skills/installed plugin files; never use role names as tool names or `delegate_task` inside a swarm.
-```bash
-$ hive_task action=lease paths=["src/**"] && hive_submit outcome=done summary="<proof>"
+```powershell
+# Claim disjoint paths before editing, then submit verified proof (PowerShell-safe, separate calls):
+# hive_task(action="lease", paths=["src/**"])
+# hive_submit(outcome="done", summary="<proof>")
 ```

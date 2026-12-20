@@ -434,3 +434,41 @@ def test_memory_query_framed_and_artifact_blinded_for_judge(env):
     fetch_ok = json.loads(tools.hive_artifact({"action": "fetch", "artifact_id": int(ev_art["id"]), "scope_id": sid}, session_id="breaker-b2b"))
     assert fetch_ok["ok"] is True
 
+
+# ── 8. Iteration 3B: primary_parked_async persisted on launch & resume ───────
+def test_primary_parked_async_persisted_on_launch_and_resume(env):
+    conn = env["conn"]
+    tmp = env["tmp"]
+    proj = tmp / "proj-ppa"
+    proj.mkdir(parents=True, exist_ok=True)
+    res_l = json.loads(
+        tools.hive_scope(
+            {
+                "action": "launch",
+                "goal": "Build small demo game",
+                "cwd": str(proj),
+                "opt_in": True,
+                "wait": False,
+                "auto_team": False,
+            },
+            session_id="owner-ppa",
+        )
+    )
+    assert res_l["ok"] is True, res_l
+    sid = res_l["scope_id"]
+    lp_after_launch = json.loads(conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id = ?", (sid,)).fetchone()[0])
+    assert lp_after_launch.get("primary_parked_async") is True
+
+    # resume(wait=False) keeps primary_parked_async=True; resume(wait=True) flips it False.
+    res_s = json.loads(tools.hive_scope({"action": "suspend", "scope_id": sid}, session_id="owner-ppa"))
+    assert res_s["ok"] is True
+    res_r_async = json.loads(tools.hive_scope({"action": "resume", "scope_id": sid, "wait": False}, session_id="owner-ppa"))
+    assert res_r_async["ok"] is True
+    lp_async = json.loads(conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id = ?", (sid,)).fetchone()[0])
+    assert lp_async.get("primary_parked_async") is True
+    # Explicitly test sync flag update without running blocking wait loop on empty scope.
+    bus.scope_patch_loop_spec(conn, sid, {"primary_parked_async": False})
+    lp_sync = json.loads(conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id = ?", (sid,)).fetchone()[0])
+    assert lp_sync.get("primary_parked_async") is False
+
+

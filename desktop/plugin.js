@@ -9204,9 +9204,9 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
   return { query: effQuery, cacheKey, qKey, loadOlder, loadingOlder }
 }
 
-return { useSwarmEvents, useSwarm, useTelemetry, useLane }
+return { WS_LEASE_GRACE_MS, useSwarmEvents, useSwarm, useTelemetry, useLane }
 })()
-const { useSwarmEvents, useSwarm, useTelemetry, useLane } = __HSW_MODULE_11
+const { WS_LEASE_GRACE_MS, useSwarmEvents, useSwarm, useTelemetry, useLane } = __HSW_MODULE_11
 
 // ── module 07a-overview-chrome.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_12 = (() => {
@@ -31634,6 +31634,9 @@ function SwarmCompanionPill({ ctx, controller = null }) {
   const knownStatus = (viewer && statusMap && statusMap[viewer]) || (storedSid && statusMap && statusMap[storedSid]) || null
   const storedParam = storedSessionQueryParam(viewer, storedSid)
 
+  const [liveRoomData, setLiveRoomData] = useState(null)
+  const refetchProbeRef = useRef(null)
+
   const probe = useQuery({
     queryKey: [ID, 'state', viewer, 'all'],
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all${storedParam}&board_limit=100`),
@@ -31643,8 +31646,67 @@ function SwarmCompanionPill({ ctx, controller = null }) {
     staleTime: 15000,
     retry: 0
   })
+  refetchProbeRef.current = probe && typeof probe.refetch === 'function' ? probe.refetch : null
 
-  const pData = probe && probe.data && probe.data.ok === true ? probe.data : null
+  // Reset cached live push payload when switching sessions.
+  useEffect(() => {
+    setLiveRoomData(null)
+  }, [viewer, storedSid])
+
+  const handleWakeEvent = useCallback(
+    msg => {
+      const mType = String((msg && (msg.type || msg.event)) || '').toLowerCase()
+      const isOpenSignal =
+        Boolean(msg && msg.forceRefresh) ||
+        mType === 'scope.opened' ||
+        mType === 'scope_opened' ||
+        mType === 'scope.reopened' ||
+        mType === 'scope_reopened' ||
+        (typeof isScopeReopenEvent === 'function' && isScopeReopenEvent(mType))
+      if (isOpenSignal && controller && typeof controller.notifyRoomAvailable === 'function') {
+        controller.notifyRoomAvailable()
+      }
+      if (typeof refetchProbeRef.current === 'function') refetchProbeRef.current()
+    },
+    [controller]
+  )
+
+  const handlePushPatch = useCallback(
+    msg => {
+      if (!msg || typeof msg !== 'object') return
+      const payload = msg.type === 'hello' ? msg.state : msg.data || msg.patch
+      if (payload && payload.ok === true) {
+        setLiveRoomData(payload)
+        if (!(payload.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+          controller.notifyRoomAvailable()
+        }
+        return
+      }
+      if (msg.type === 'hello' && typeof refetchProbeRef.current === 'function') {
+        refetchProbeRef.current()
+      }
+    },
+    [controller]
+  )
+
+  const handleScopeReopened = useCallback(() => {
+    if (controller && typeof controller.notifyRoomAvailable === 'function') controller.notifyRoomAvailable()
+    if (typeof refetchProbeRef.current === 'function') refetchProbeRef.current()
+  }, [controller])
+
+  // Attach the existing ref-counted WS lease while waiting in sidecar-closed / blank-chat mode
+  // so EVENT_HUB scope.opened / hello wakes this pill in <50ms with zero idle polling and
+  // hands the live socket cleanly to SwarmSidecarSurface within WS_LEASE_GRACE_MS.
+  useSwarmEvents(ctx, viewer, Boolean(viewer && ctx && typeof ctx.rest === 'function'), handleWakeEvent, {
+    scopeId: 'all',
+    storedSessionId: storedSid,
+    onPushPatch: handlePushPatch,
+    onScopeReopened: handleScopeReopened
+  })
+
+  const pData =
+    (liveRoomData && liveRoomData.ok === true ? liveRoomData : null) ||
+    (probe && probe.data && probe.data.ok === true ? probe.data : null)
   const pCounts = (pData && (pData.tree_counts || pData.counts)) || {}
   const active = knownSummary ? Number(knownSummary.active) || 0 : Number(pCounts.active) || 0
   const total = knownSummary ? Number(knownSummary.total) || 0 : Number(pCounts.members) || 0

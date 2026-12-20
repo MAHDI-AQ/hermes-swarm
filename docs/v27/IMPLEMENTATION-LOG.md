@@ -621,7 +621,7 @@ Hygiene scan over the regenerated archive — 16 files, 299,709 bytes:
 | token | occurrences |
 |---|---|
 | `C:\Users`, `C:/Users`, `/Users/`, `/home/`, `/root/`, `AppData` | `0` |
-| the username (`mahdi`, case-sensitive) — bare or as a path segment | `0` |
+| the username (`<owner-handle>`, case-sensitive) — bare or as a path segment | `0` |
 | `pytest-of-<name>`, `sk-`, `Bearer `, `api_key`, `password`, `token=` | `0` |
 | labels written instead | `<home>` ×122, `<tmp>` ×30, `<user>` ×40 |
 

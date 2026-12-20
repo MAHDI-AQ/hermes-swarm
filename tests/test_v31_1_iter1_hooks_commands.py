@@ -268,3 +268,9 @@ def test_telemetry_target_reuses_existing_step_bucket_and_session_coords_pop():
         with rs.LIVE_TELEMETRY_LOCK:
             rs.LIVE_TELEMETRY.pop(("scope_t", 7, "tel_sid"), None)
         rs._session_coords_pop("tel_sid")
+
+
+def test_swarm_launch_rejects_emit_to_session_only_host():
+    emit_only_ctx = SimpleNamespace(emit_to_session=lambda *a, **kw: True)
+    msg = commands._launch_swarm(emit_only_ctx, "build a game", inject_key="sess_emit_only", owner_id="sess_emit_only")
+    assert "cannot start a swarm from a command" in msg.lower()

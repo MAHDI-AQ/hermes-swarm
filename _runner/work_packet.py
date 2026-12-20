@@ -2401,8 +2401,6 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             if _pack_text:
                 _shared_pack_text = str(_pack_text)
     _contract_s1 = _shared_contract_block(conn, scope_id, scope, project_root=project_root_pkt)
-    if _contract_s1:
-        _shared_pack_text = f"{_shared_pack_text}\n\n{_contract_s1}" if _shared_pack_text else _contract_s1
     if _shared_pack_text and "## Pinned Sources (verbatim — authoritative, never paraphrase)" in _shared_pack_text:
         lines.append(
             "- Pinned sources are mounted verbatim in Stratum 1 and are authoritative: quote, implement and "
