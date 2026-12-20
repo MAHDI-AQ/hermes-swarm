@@ -5,11 +5,12 @@
 // with `/swarm undo --external` compensating descriptors. Degrades to nothing when the room has
 // no staged cards; a failed action keeps the user's edits and selection for an instant retry.
 
-const OUTBOX_KIND_LABEL = {
-  iac: 'IaC plan',
-  mcp: 'MCP mutation',
-  api: 'API mutation',
-  external: 'External mutation'
+const outboxKindLabel = (t, kind) => {
+  if (kind === 'iac') return t('outbox.kindIac')
+  if (kind === 'mcp') return t('outbox.kindMcp')
+  if (kind === 'api') return t('outbox.kindApi')
+  if (kind === 'external') return t('outbox.kindExternal')
+  return kind || t('outbox.kindExternal')
 }
 
 const outboxCardsFromData = data => {
@@ -39,7 +40,7 @@ const outboxCardKind = card => {
   return kind || 'external'
 }
 
-let OutboxTray = memo(function OutboxTray({
+const OutboxTray = memo(function OutboxTray({
   t,
   ctx,
   viewer = '',
@@ -67,26 +68,37 @@ let OutboxTray = memo(function OutboxTray({
 
   const loadCards = async () => {
     if (!canAct) return
+    const scopeParam = targetScope ? `&scope_id=${encodeURIComponent(targetScope)}` : ''
+    const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer))
     try {
-      const out = await ctx.rest('/say', {
-        method: 'POST',
-        body: withStoredSessionBody(viewer, {
-          viewer,
-          scope_id: targetScope || '',
-          action: 'outbox_list'
+      let out = null
+      try {
+        out = await ctx.rest(`/outbox?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`)
+      } catch {
+        out = null
+      }
+      // Graceful fallback for older gateways that have not yet mounted read-only GET /outbox.
+      if (!out || (out.ok === false && (out.error_code === 'not_found' || out.http_status === 404 || out.http_status === 405))) {
+        out = await ctx.rest('/say', {
+          method: 'POST',
+          body: withStoredSessionBody(viewer, {
+            viewer,
+            scope_id: targetScope || '',
+            action: 'outbox_list'
+          })
         })
-      })
+      }
       if (out && out.ok) {
         applyLoaded(out.cards || [])
         setLoaded(true)
         if (out.error) setNote(String(out.error))
       } else {
         setLoaded(true)
-        setNote((out && out.error) || 'Outbox unavailable')
+        setNote((out && out.error) || t('outbox.unavailable'))
       }
     } catch {
       setLoaded(true)
-      setNote('Outbox unavailable')
+      setNote(t('outbox.unavailable'))
     }
   }
 
@@ -155,21 +167,21 @@ let OutboxTray = memo(function OutboxTray({
           overrides: overridesPayload(),
           execute: true,
           approve_and_execute: true,
-          reason: 'Approved & executed from Visual Outbox tray'
+          reason: t('outbox.approveReason')
         })
       })
       if (out && out.ok) {
         const count = Number(out.count || (out.approved && out.approved.length) || selected.length)
         const compCount = Number((out.compensation_descriptors && out.compensation_descriptors.length) || 0)
-        setNote(`Approved & executed ${count} card(s) · ${compCount} compensation descriptor(s)`)
+        setNote(t('outbox.approvedNote', count, compCount))
         setEdits({})
         if (typeof onMutate === 'function') onMutate()
         await loadCards()
       } else {
-        setNote((out && out.error) || 'Batch approval failed — selection kept for retry')
+        setNote((out && out.error) || t('outbox.approveFailed'))
       }
     } catch {
-      setNote('Batch approval failed — selection kept for retry')
+      setNote(t('outbox.approveFailed'))
     } finally {
       setBusy('')
     }
@@ -187,18 +199,18 @@ let OutboxTray = memo(function OutboxTray({
           scope_id: targetScope || '',
           action: 'outbox_batch_reject',
           card_ids: selected,
-          reason: 'Rejected from Visual Outbox tray'
+          reason: t('outbox.rejectReason')
         })
       })
       if (out && out.ok) {
-        setNote(`Rejected ${Number(out.count || selected.length)} card(s)`)
+        setNote(t('outbox.rejectedNote', Number(out.count || selected.length)))
         if (typeof onMutate === 'function') onMutate()
         await loadCards()
       } else {
-        setNote((out && out.error) || 'Reject failed')
+        setNote((out && out.error) || t('outbox.rejectFailed'))
       }
     } catch {
-      setNote('Reject failed')
+      setNote(t('outbox.rejectFailed'))
     } finally {
       setBusy('')
     }
@@ -222,14 +234,14 @@ let OutboxTray = memo(function OutboxTray({
       const first = scopes[0] || out || {}
       const count = Number(first.compensated_count ?? (out && out.compensated_count) ?? first.reverted_count ?? 0)
       if (out && out.ok) {
-        setNote(count > 0 ? `Compensated ${count} external mutation(s)` : 'No external mutations to compensate')
+        setNote(count > 0 ? t('outbox.compensatedNote', count) : t('outbox.noCompensation'))
         if (typeof onMutate === 'function') onMutate()
         await loadCards()
       } else {
-        setNote((out && out.error) || 'External undo failed')
+        setNote((out && out.error) || t('outbox.undoFailed'))
       }
     } catch {
-      setNote('External undo failed')
+      setNote(t('outbox.undoFailed'))
     } finally {
       setBusy('')
     }
@@ -238,13 +250,13 @@ let OutboxTray = memo(function OutboxTray({
   return jsxs('section', {
     className: 'hsw-outbox',
     'data-hsw-outbox': '1',
-    'aria-label': 'Visual Outbox staging tray',
+    'aria-label': t('outbox.ariaLabel'),
     children: [
       jsxs('div', {
         className: 'hsw-outbox-head',
         children: [
-          jsx('strong', { children: 'Visual Outbox' }, 'title'),
-          jsx('span', { className: 'hsw-pill hsw-pill-wait', 'data-outbox-count': String(pendingKeys.length), children: `${pendingKeys.length} pending` }, 'cnt'),
+          jsx('strong', { children: t('outbox.title') }, 'title'),
+          jsx('span', { className: 'hsw-pill hsw-pill-wait', 'data-outbox-count': String(pendingKeys.length), children: t('outbox.pendingCount', pendingKeys.length) }, 'cnt'),
           jsx('span', { className: 'hsw-dim hsw-mono', children: '.swarm/outbox/' }, 'dir'),
           jsx('span', { className: 'hsw-spacer' }, 'sp'),
           pendingKeys.length
@@ -255,7 +267,7 @@ let OutboxTray = memo(function OutboxTray({
                   className: 'hsw-link',
                   'data-outbox-select-all': '1',
                   onClick: toggleAll,
-                  children: selected.length >= pendingKeys.length ? 'Clear selection' : 'Select all'
+                  children: selected.length >= pendingKeys.length ? t('outbox.clearSelection') : t('outbox.selectAll')
                 },
                 'all'
               )
@@ -284,11 +296,11 @@ let OutboxTray = memo(function OutboxTray({
                     type: 'checkbox',
                     checked: isChecked,
                     disabled: !pending,
-                    'aria-label': `Select ${card.title || key}`,
+                    'aria-label': t('outbox.selectCard', card.title || key),
                     'data-outbox-select': key,
                     onChange: () => toggleCard(key)
                   }, 'chk'),
-                  jsx('span', { className: 'hsw-pill', children: OUTBOX_KIND_LABEL[kind] || kind }, 'kind'),
+                  jsx('span', { className: 'hsw-pill', children: outboxKindLabel(t, kind) }, 'kind'),
                   jsx('strong', { className: 'hsw-outbox-title hsw-ellipsis', children: String(card.title || card.command || key) }, 'ttl'),
                   jsx('span', { className: 'hsw-dim hsw-mono', children: String(card.status || 'pending') }, 'st')
                 ]
@@ -298,7 +310,7 @@ let OutboxTray = memo(function OutboxTray({
                     type: 'text',
                     className: 'hsw-outbox-edit hsw-mono',
                     value: currentCommand(card),
-                    'aria-label': `Editable dry-run command for ${card.title || key}`,
+                    'aria-label': t('outbox.editCommandAria', card.title || key),
                     'data-outbox-command-input': key,
                     onChange: e => editField(key, 'command', e.target.value)
                   }, 'cmd')
@@ -314,7 +326,7 @@ let OutboxTray = memo(function OutboxTray({
                           className: 'hsw-link',
                           'data-outbox-diff-toggle': key,
                           onClick: () => setOpenDiff(prev => ({ ...prev, [key]: !prev[key] })),
-                          children: diffOpen ? 'Hide plan diff' : 'Show plan diff'
+                          children: diffOpen ? t('outbox.hideDiff') : t('outbox.showDiff')
                         },
                         'tog'
                       ),
@@ -326,7 +338,7 @@ let OutboxTray = memo(function OutboxTray({
                 ? jsx('div', {
                     className: 'hsw-outbox-comp hsw-dim hsw-mono',
                     'data-outbox-compensation': key,
-                    children: `Undo: ${String(comp.action || 'rollback')} · ${String(comp.target || comp.command || comp.tool || '')}`
+                    children: t('outbox.undoLabel', String(comp.action || 'rollback'), String(comp.target || comp.command || comp.tool || ''))
                   }, 'comp')
                 : null,
               card.reason ? jsx('div', { className: 'hsw-dim hsw-outbox-reason', children: String(card.reason) }, 'why') : null
@@ -345,7 +357,7 @@ let OutboxTray = memo(function OutboxTray({
               disabled: Boolean(busy) || !canAct || !selected.length,
               'data-outbox-action': 'approve-execute-all',
               onClick: approveAll,
-              children: busy === 'approve' ? 'Approving…' : `Approve & Execute All${selected.length ? ` (${selected.length})` : ''}`
+              children: busy === 'approve' ? t('outbox.approving') : t('outbox.approveAll', selected.length)
             },
             'approve'
           ),
@@ -357,7 +369,7 @@ let OutboxTray = memo(function OutboxTray({
               disabled: Boolean(busy) || !canAct || !selected.length,
               'data-outbox-action': 'reject-selected',
               onClick: rejectSelected,
-              children: busy === 'reject' ? 'Rejecting…' : 'Reject selected'
+              children: busy === 'reject' ? t('outbox.rejecting') : t('outbox.rejectSelected')
             },
             'reject'
           ),
@@ -370,7 +382,7 @@ let OutboxTray = memo(function OutboxTray({
               title: '/swarm undo --external',
               'data-outbox-action': 'undo-external',
               onClick: undoExternal,
-              children: busy === 'undo' ? 'Compensating…' : 'Undo external (/swarm undo --external)'
+              children: busy === 'undo' ? t('outbox.compensating') : t('outbox.undoExternal')
             },
             'undo'
           )

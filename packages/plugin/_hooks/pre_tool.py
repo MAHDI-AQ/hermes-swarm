@@ -4167,7 +4167,8 @@ def _on_pre_tool_call_inner(
                             session_id, coords, b_tool,
                             f"[swarm] `{b_tool}` failed {streak + 1} consecutive times with identical arguments. "
                             "SPIN DETECTED — log the ruled-out hypothesis in NOTES.md under 'Ruled-Out Dead Ends', "
-                            "pivot strategy, or raise the blocker via `hive_post(kind='blocker', to='@lead', message=...)`.",
+                            "pivot strategy, or escalate via `hive_post(kind='need_decision', to='@parent', decision=True, message=...)` "
+                            "(or `hive_submit(outcome='blocked', summary=...)`).",
                         )
                     # Legacy semantic normalized-error breaker. Wave 28.5 guarantees it NEVER counts
                     # distinct ssh/scp/docker/compiler/benchmark commands: those are advancing work.
@@ -4184,7 +4185,8 @@ def _on_pre_tool_call_inner(
                             f"[swarm] `{b_tool}` repeated the same normalized error {err_streak} consecutive times{hint}. "
                             "SPIN DETECTED — log the ruled-out hypothesis in NOTES.md under 'Ruled-Out Dead Ends' "
                             "and pivot strategy; do not repeat this command. If blocked, call "
-                            "`hive_post(kind='blocker', to='@lead', message=...)`.",
+                            "`hive_post(kind='need_decision', to='@parent', decision=True, message=...)` "
+                            "(or `hive_submit(outcome='blocked', summary=...)`).",
                         )
                 # A Worker spin intervention recorded by post_tool blocks only the NEXT identical tuple.
                 if spin_mod is not None:

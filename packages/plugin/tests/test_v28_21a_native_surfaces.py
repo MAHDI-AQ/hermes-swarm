@@ -34,10 +34,7 @@ bus = load("bus")
 tools = load("tools")
 init = load("__init__")
 plugin_api = load("dashboard.plugin_api")
-standalone_ui = load("dashboard.standalone_ui")
 cards = load("_host.messaging_cards")
-kanban = load("_host.kanban_sync")
-sandbox = load("_host.sandbox_burst")
 lineage = load("_bus.lineage")
 
 REPO_ROOT = PLUGIN_DIR.parent.parent
@@ -53,11 +50,9 @@ def env(tmp_path, monkeypatch):
     tools.set_ctx(None)
     init._PLUGIN_CTX = None  # noqa: SLF001
     cards.reset_cards()
-    kanban.reset_sync_state()
     conn = bus.connect(db)
     yield {"db": db, "conn": conn, "tmp": tmp_path}
     cards.reset_cards()
-    kanban.reset_sync_state()
     tools.set_ctx(None)
     init._PLUGIN_CTX = None  # noqa: SLF001
     bus.close_pooled(db)
@@ -72,34 +67,14 @@ def _host(session_id: str = "owner_1", *, locale: str = "", headers: dict | None
     )
 
 
-# ── 1. standalone GET /ui shell ──────────────────────────────────────────────
+# ── 1. retired standalone GET /ui shell (v31 Phase C/D) ──────────────────────
 def test_ui_route_serves_authenticated_shell_with_rtl_locale(env):
+    # Standalone GET /ui was retired in favor of the native Hermes Desktop plugin cockpit.
     routes = {r.path for r in plugin_api.router.routes}
-    assert "/ui" in routes
-    assert plugin_api.RPC_PROTOCOL == "plugin-rpc-v1"
-
-    # Unauthenticated / no viewer is refused with the typed envelope, not HTML.
-    refused = plugin_api.ui(viewer="", request=None, response=None)
-    assert isinstance(refused, dict) and refused["ok"] is False
-
-    resp = plugin_api.ui(viewer="", request=_host("owner_1"), response=None)
-    assert getattr(resp, "status_code", 0) == 200
-    body = resp.body.decode("utf-8") if isinstance(resp.body, (bytes, bytearray)) else str(resp.body)
-    assert "<!doctype html>" in body.lower()
-    assert 'id="hermes-swarm-cockpit"' in body
-    assert '<html lang="en" dir="ltr">' in body
-    assert 'id="hermes-swarm-boot"' in body
-    assert "plugin-rpc-v1" in body
-    assert len(body.encode("utf-8")) < standalone_ui.INITIAL_BOOT_BUDGET_BYTES
-    assert standalone_ui.INITIAL_BOOT_BUDGET_BYTES == 400 * 1024
-
-    rtl_resp = plugin_api.ui(viewer="", request=_host("owner_1", locale="ar"), response=None)
-    rtl_body = rtl_resp.body.decode("utf-8") if isinstance(rtl_resp.body, (bytes, bytearray)) else str(rtl_resp.body)
-    assert '<html lang="ar" dir="rtl">' in rtl_body
-    assert standalone_ui.locale_direction("ar") == "rtl"
-    assert standalone_ui.locale_direction("ar-SA") == "rtl"
-    assert standalone_ui.locale_direction("en") == "ltr"
-    assert standalone_ui.locale_metadata("ar") == {"locale": "ar", "dir": "rtl", "rtl": True}
+    assert "/ui" not in routes
+    assert "/outbox" in routes and "/room-settings" in routes
+    assert not hasattr(plugin_api, "ui")
+    assert not (PLUGIN_DIR / "dashboard" / "standalone_ui.py").exists()
 
 
 # ── 2. pattern-scoped messaging callbacks ────────────────────────────────────
@@ -210,89 +185,6 @@ class _FakeKanbanCtx:
         return json.dumps({"ok": True, "task": {"id": (args or {}).get("id")}})
 
 
-def test_eight_kanban_hooks_sync_without_private_host_refs():
-    assert len(kanban.KANBAN_HOOKS) == 8 and len(set(kanban.KANBAN_HOOKS)) == 8
-    assert set(kanban.KANBAN_HOOKS) == {
-        "kanban_task_claimed",
-        "kanban_task_completed",
-        "kanban_task_blocked",
-        "on_kanban_worker_spawned",
-        "on_kanban_worker_exited",
-        "on_kanban_worker_stale_claim",
-        "on_kanban_task_updated",
-        "on_kanban_dispatch_tick",
-    }
-    ctx = _FakeKanbanCtx()
-    reg = kanban.register_kanban_hooks(ctx)
-    assert reg["ok"] is True and set(reg["registered"]) == set(kanban.KANBAN_HOOKS)
-    assert reg["profile"] == "work"
-    assert set(ctx.hooks) == set(kanban.KANBAN_HOOKS)
-
-    for i, hook in enumerate(kanban.KANBAN_HOOKS):
-        ctx.hooks[hook](task_id=f"t{i}", board="b1", assignee="worker")
-    assert len(ctx.calls) == 8
-    for tool_name, args in ctx.calls:
-        assert tool_name.startswith("kanban_")
-        assert args["profile"] == "work"
-    snap = kanban.sync_snapshot()
-    assert len(snap["by_task"]) == 8
-
-    # Dispatch failures never raise through the hook.
-    bad = _FakeKanbanCtx(fail=True)
-    kanban.register_kanban_hooks(bad)
-    bad.hooks["kanban_task_completed"](task_id="t_fail", board="b1")
-    assert kanban.sync_snapshot()["by_task"]["t_fail"]["ok"] is False
-
-    # Env fallback when the host context has no profile_name.
-    assert kanban.profile_name(SimpleNamespace()) == "default"
-    assert kanban.profile_name(SimpleNamespace(profile_name="lab")) == "lab"
-
-    # Static scan: the new sync surface carries no private host attribute access.
-    text = (PLUGIN_DIR / "_host" / "kanban_sync.py").read_text(encoding="utf-8")
-    assert "_cli_ref" not in text
-    assert "._manager" not in text
-
-
-# ── 4. sandbox burst backends ────────────────────────────────────────────────
-def test_sandbox_backends_probe_select_and_burst():
-    assert sandbox.SANDBOX_BACKENDS == ("auto", "local", "docker", "ssh", "modal", "daytona", "vercel")
-
-    def which_all(name):
-        return f"/usr/bin/{name}"
-
-    probes = sandbox.probe_backends({"ssh_host": "box.example"}, which=which_all, find_spec=lambda n: None)
-    assert probes["local"]["available"] is True
-    for backend in ("docker", "ssh", "modal", "daytona", "vercel"):
-        assert probes[backend]["available"] is True, backend
-
-    auto = sandbox.select_backend("auto", probes=probes)
-    assert auto["ok"] is True and auto["backend"] == "local" and auto["fallback"] is False
-
-    # Docker-only host: auto falls through to docker.
-    assert sandbox.select_backend("auto", probes=probes, which=lambda n: None)["backend"] == "local"
-    docker_only = {
-        "local": {"available": False, "detail": "no"},
-        "docker": {"available": True, "detail": "docker"},
-        "ssh": {"available": False, "detail": ""},
-        "modal": {"available": False, "detail": ""},
-        "daytona": {"available": False, "detail": ""},
-        "vercel": {"available": False, "detail": ""},
-    }
-    chosen = sandbox.select_backend("auto", probes=docker_only)
-    assert chosen["ok"] is True and chosen["backend"] == "docker" and chosen["fallback"] is True
-
-    unavailable = sandbox.select_backend("modal", probes=docker_only)
-    assert unavailable["ok"] is False and unavailable["error_code"] == "backend_unavailable"
-
-    invalid = sandbox.select_backend("kubernetes", probes=docker_only)
-    assert invalid["ok"] is False and invalid["error_code"] == "invalid_backend"
-
-    plan = sandbox.burst_plan("docker", count=3, probes=docker_only)
-    assert plan["ok"] is True and plan["count"] == 3
-    assert [s["backend"] for s in plan["slots"]] == ["docker", "docker", "docker"]
-    assert all(s["isolated"] for s in plan["slots"])
-
-
 # ── 5. automation blueprints ─────────────────────────────────────────────────
 def test_automation_blueprints_validate():
     keys = [spec["key"] for spec in init._AUTOMATION_BLUEPRINTS]  # noqa: SLF001
@@ -372,18 +264,16 @@ class _FakeCtx:
         pass
 
 
-def test_register_wires_rpc_cli_messaging_kanban_blueprints(env):
+def test_register_wires_rpc_cli_messaging_blueprints(env):
     ctx = _FakeCtx(env["tmp"])
     init.register(ctx)
 
-    assert {"state", "surfaces", "sandbox"} <= set(ctx.rpcs)
+    assert {"state", "surfaces"} <= set(ctx.rpcs)
     state = ctx.rpcs["state"]({}, session_id="s1")
     assert state["ok"] is True and state["rpc_protocol"] == "plugin-rpc-v1"
     surfaces = ctx.rpcs["surfaces"]({}, session_id="s1")
     assert surfaces["ok"] is True and "ui" in surfaces["surfaces"]
-    assert surfaces["sandbox_backends"] == list(sandbox.SANDBOX_BACKENDS)
     assert surfaces["locales"] == ["ar", "en"]
-    assert ctx.rpcs["sandbox"]({"backend": "auto"}, session_id="s1")["ok"] is True
 
     assert [c[0] for c in ctx.cli] == ["swarm"]
     import argparse
@@ -405,13 +295,12 @@ def test_register_wires_rpc_cli_messaging_kanban_blueprints(env):
         assert desc["handles"]("swarm:approve", "owner_1")["handled"] is True
         assert desc["handles"]("core:approve", "owner_1")["handled"] is False
 
-    # 20 host hooks + 8 Kanban + gateway_platform_event.
-    assert len(ctx.hooks) == 29
-    assert set(kanban.KANBAN_HOOKS) <= set(ctx.hooks)
+    # 20 host hooks + gateway_platform_event (8 dead Kanban observer hooks retired).
+    assert len(ctx.hooks) == 21
     assert "gateway_platform_event" in ctx.hooks
 
     assert [b["key"] for b in ctx.blueprints] == ["watchtower", "standup"]
-    assert init._NATIVE_SURFACES["rpc"] == ["state", "surfaces", "sandbox"]  # noqa: SLF001
+    assert init._NATIVE_SURFACES["rpc"] == ["state", "surfaces"]  # noqa: SLF001
     assert init._NATIVE_SURFACES["automation"] == ["watchtower", "standup"]  # noqa: SLF001
 
 

@@ -1,5 +1,5 @@
-"""Wave 28.12 DevOps backend core: direct-SSH devboxes, IaC guard, container leases."""
+"""DevOps backend core: direct-SSH devboxes and IaC guard."""
 
 from __future__ import annotations
 
-__all__ = ["container_lease", "iac_guard", "ssh_devbox"]
+__all__ = ["iac_guard", "ssh_devbox"]

@@ -1894,3 +1894,208 @@ def swarms_detail(
         }
     )
     return payload
+
+
+def _room_project_root_ro(conn: sqlite3.Connection, scope_id: str) -> str:
+    """Read-only lookup of a scope's ``project_root`` / ``cwd`` / ``space_path``."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        row = conn.execute(
+            "SELECT loop_spec_json FROM scopes WHERE scope_id=? OR root_swarm_id=? ORDER BY depth ASC LIMIT 1",
+            (sid, sid),
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is not None:
+        raw = row["loop_spec_json"] if hasattr(row, "keys") else row[0]
+        if isinstance(raw, str) and raw.strip():
+            try:
+                spec = json.loads(raw)
+                if isinstance(spec, dict):
+                    for key in ("project_root", "cwd", "space_path"):
+                        val = str(spec.get(key) or "").strip()
+                        if val:
+                            return val
+            except Exception:
+                pass
+    return ""
+
+
+def outbox(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    include_resolved: Any = "",
+    project_root: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """``GET /outbox`` — read-only Visual Outbox card listing (owner-scoped, read rate-limited)."""
+    board = _auth._board_state()
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    inc_flag, bad = _bool_param(include_resolved, "include_resolved", False, response)
+    if bad is not None:
+        return bad
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
+
+    ref = (swarm or "").strip()
+    req_scope = (scope_id or "").strip()
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return _auth._error_payload("no_room", "no_room")
+
+    root_id, target_scope, owner_err = _auth._verify_root_owner_ro(
+        bus_path,
+        board,
+        ref,
+        eff_viewer,
+        aliases,
+        response,
+        denied_msg="refused: outbox is owner-only",
+        req_scope=req_scope,
+    )
+    if owner_err is not None:
+        return owner_err
+
+    try:
+        bus_mod = _auth._bus_module()
+    except Exception:
+        bus_mod = None
+    fn = (getattr(bus_mod, "outbox_cards", None) or getattr(bus_mod, "outbox_list", None)) if bus_mod is not None else None
+    if not callable(fn):
+        return _auth._error_payload("unavailable", "outbox is unavailable in this bus module", response=response)
+
+    conn = None
+    try:
+        conn = _auth._open_ro(bus_path)
+        proj = str(project_root or "").strip() or _room_project_root_ro(conn, target_scope or root_id)
+        cards = fn(conn, target_scope or root_id, project_root=proj, include_resolved=bool(inc_flag))
+        return {
+            "ok": True,
+            "action": "outbox_list",
+            "v": getattr(board, "API_VERSION", 3),
+            "generated_at": board.now_iso(),
+            "swarm": root_id,
+            "scope_id": target_scope or root_id,
+            "cards": list(cards or []),
+            "count": len(cards or []),
+            "outbox_dir": ".swarm/outbox/",
+        }
+    except sqlite3.Error as exc:
+        return _auth._error_payload("unavailable", f"outbox unavailable: {_redact(exc)}", response=response)
+    except Exception as exc:
+        return _auth._error_payload("internal", f"outbox read failed: {_redact(exc)}", response=response)
+    finally:
+        _auth._close_quietly(conn)
+
+
+def room_settings(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    project_root: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """``GET /room-settings`` — resolved interaction mode (``pyramid`` vs ``room``) for the Cockpit."""
+    board = _auth._board_state()
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
+
+    from . import routes_write as _rw
+
+    ref = (swarm or "").strip()
+    req_scope = (scope_id or "").strip()
+    explicit_mode = ""
+    proj = str(project_root or "").strip()
+    conn = None
+    resolved_scope = req_scope
+    try:
+        bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
+        if bus_path is not None and bus_path.exists():
+            conn = _auth._open_ro(bus_path)
+            root_id = board.resolve_room(conn, ref, eff_viewer, viewer_aliases=aliases)
+            if root_id:
+                target_scope, present = _auth._scope_in_room(conn, root_id, req_scope)
+                if not present:
+                    return _auth._error_payload(
+                        "scope_not_found",
+                        f"scope {target_scope!r} does not belong to this swarm",
+                        response=response,
+                    )
+                resolved_scope = target_scope or root_id
+                row = conn.execute(
+                    "SELECT loop_spec_json FROM scopes WHERE scope_id=? LIMIT 1",
+                    (resolved_scope,),
+                ).fetchone()
+                if row is not None:
+                    raw = row["loop_spec_json"] if hasattr(row, "keys") else row[0]
+                    if isinstance(raw, str) and raw.strip():
+                        try:
+                            ls = json.loads(raw)
+                            if isinstance(ls, dict):
+                                m = str(ls.get("interaction_mode") or "").strip().lower()
+                                if m in ("pyramid", "room"):
+                                    explicit_mode = m
+                                if not proj:
+                                    for key in ("project_root", "cwd", "space_path"):
+                                        v = str(ls.get(key) or "").strip()
+                                        if v:
+                                            proj = v
+                                            break
+                        except Exception:
+                            pass
+        mode = _rw._interaction_mode(
+            {"interaction_mode": explicit_mode, "project_root": proj} if (explicit_mode or proj) else {},
+            project_root=proj,
+            conn=conn,
+            scope_id=resolved_scope,
+        )
+    except Exception:
+        mode = _rw._interaction_mode({"project_root": proj} if proj else {})
+    finally:
+        _auth._close_quietly(conn)
+
+    return {
+        "ok": True,
+        "v": getattr(board, "API_VERSION", 3),
+        "generated_at": board.now_iso(),
+        "interaction_mode": mode,
+        "room_composer": mode == "room",
+        "direct_say": mode == "room",
+        "hint": (
+            "Room mode: direct @agent chat is on."
+            if mode == "room"
+            else "Pyramid mode: you talk to Primary; the team runs underneath."
+        ),
+    }

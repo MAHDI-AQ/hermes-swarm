@@ -600,40 +600,17 @@ def wiki_close_update(
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def tdd_gate_close_check(scope_id: str, project_root: str) -> dict[str, Any]:
-    """Wave 28.12 close update: test-tamper lock against ``.swarm/tdd_snapshot.json``."""
-    if not project_root or not os.path.isdir(project_root):
-        return {"ok": True, "skipped": "no_project_root", "checked": 0, "violations": []}
-    gate = _mod("_se.tdd_gate")
-    if gate is None:
-        return {"ok": True, "skipped": "module_unavailable", "checked": 0, "violations": []}
-    try:
-        snapshot = gate.load_snapshot(project_root)
-        if not snapshot:
-            return {"ok": True, "skipped": "no_snapshot", "checked": 0, "violations": []}
-        res = gate.check_test_tamper(snapshot, project_root)
-        out = dict(res or {})
-        out["scope_id"] = scope_id
-        return out
-    except Exception as exc:
-        return {"ok": True, "skipped": f"error:{type(exc).__name__}", "checked": 0, "violations": []}
-
-
 def ssh_devbox_close_report(conn: Any, scope_id: str, project_root: str) -> dict[str, Any]:
-    """Wave 28.12 close update: remote SSH devbox config + open remote-claim report."""
+    """Close-time remote SSH devbox config status report."""
     ssh = _mod("_devops.ssh_devbox")
     if ssh is None:
         return {"ok": False, "skipped": "module_unavailable"}
-    out: dict[str, Any] = {"ok": True, "configured": False, "remote_claims": 0}
+    out: dict[str, Any] = {"ok": True, "configured": False}
     try:
         cfg = ssh.load_remote_ssh_config(project_root or "")
         out["configured"] = bool(cfg.get("configured") and cfg.get("host"))
         if out["configured"]:
             out["host"] = str(cfg.get("host") or "")
-        bus_mod = getattr(_rs, "_bus_mod", lambda: None)()
-        if bus_mod is not None and conn is not None:
-            claims = ssh.list_remote_claims(bus_mod, conn, scope_id)
-            out["remote_claims"] = len(claims or [])
     except Exception as exc:
         out["ok"] = False
         out["error"] = f"{type(exc).__name__}: {exc}"
@@ -641,14 +618,43 @@ def ssh_devbox_close_report(conn: Any, scope_id: str, project_root: str) -> dict
 
 
 def register_ssh_devbox_env(ctx: Any, *, project_root: str = "") -> dict[str, Any]:
-    """Register ``SWARM_SSH_OPTS`` through the public ``ssh_devbox.install_session_env`` seam."""
+    """Register ``SWARM_SSH_OPTS`` through the public ``ssh_devbox.install_session_env`` seam.
+
+    When *project_root* is omitted, the resolver queries the active workspace CWD dynamically
+    on every call (``ctx.session_cwd()`` / ``resolve_agent_cwd(ctx)`` / ``HERMES_SESSION_CWD`` /
+    ``os.getcwd()``) so workspace switches pick up the new project's ``remote_ssh`` config.
+    """
     ssh = _mod("_devops.ssh_devbox")
     if ssh is None:
         return {"registered": False, "reason": "module_unavailable"}
 
+    pinned_root = str(project_root or "").strip()
+
+    def _current_root() -> str:
+        if pinned_root:
+            return pinned_root
+        sess_cwd = getattr(ctx, "session_cwd", None) if ctx is not None else None
+        if callable(sess_cwd):
+            with contextlib.suppress(Exception):
+                val = str(sess_cwd() or "").strip()
+                if val:
+                    return val
+        cwd_fn = getattr(_rs, "resolve_agent_cwd", None)
+        if callable(cwd_fn):
+            with contextlib.suppress(Exception):
+                val = str(cwd_fn(ctx) or "").strip()
+                if val:
+                    return val
+        env_cwd = str(os.environ.get("HERMES_SESSION_CWD") or "").strip()
+        if env_cwd:
+            return env_cwd
+        with contextlib.suppress(Exception):
+            return os.getcwd()
+        return ""
+
     def _resolve(session_id: str = "") -> dict[str, str]:
         try:
-            cfg = ssh.load_remote_ssh_config(project_root or "")
+            cfg = ssh.load_remote_ssh_config(_current_root())
             if not (cfg.get("configured") and cfg.get("host")):
                 return {}
             return dict(ssh.remote_session_env(cfg))
@@ -811,7 +817,6 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
         "cancelled": bool(cancelled),
         "repo_janitor": {},
         "wiki": {},
-        "tdd_gate": {},
         "ssh_devbox": {},
         "stewards": {},
     }
@@ -836,7 +841,6 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
             summary=summary,
             closed_by=closed_by,
         )
-        out["tdd_gate"] = tdd_gate_close_check(scope_id, project_root)
         out["ssh_devbox"] = ssh_devbox_close_report(conn, scope_id, project_root)
         out["stewards"] = steward_post_close_dispatch(
             conn, scope, scope_id, project_root, verified=verified, cancelled=cancelled
@@ -891,6 +895,5 @@ __all__ = [
     "run_close_time_hooks",
     "ssh_devbox_close_report",
     "steward_post_close_dispatch",
-    "tdd_gate_close_check",
     "wiki_close_update",
 ]

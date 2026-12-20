@@ -33,41 +33,8 @@ export function resolveInteractionMode(data) {
   return 'pyramid'
 }
 
-const BOARD_ROOM_TEXT = {
-  en: {
-    mode: 'Room mode',
-    roomOn: 'Room mode is ON',
-    roomOff: 'Room mode is OFF',
-    hint: 'Direct chat is on — talk to a specialist or the whole room.',
-    targetAll: '@all',
-    placeholder: 'Say something to @all or pick a specialist…',
-    placeholderTo: name => `Say something to @${name}…`,
-    send: 'Send to room',
-    sending: 'Sending…',
-    sent: 'Sent to the room',
-    failed: 'Could not post to the room',
-    needViewer: 'Open this chat as its owner to speak in the room',
-    pyramidNote: 'Direct chat is off in Pyramid mode — you talk to Primary.'
-  },
-  ar: {
-    mode: 'وضع الغرفة',
-    roomOn: 'وضع الغرفة مُفعّل',
-    roomOff: 'وضع الغرفة متوقف',
-    hint: 'الدردشة المباشرة مفعّلة — تحدّث مع مختص أو الغرفة كاملة.',
-    targetAll: '@all',
-    placeholder: 'اكتب رسالة إلى @all أو اختر مختصًا…',
-    placeholderTo: name => `اكتب رسالة إلى @${name}…`,
-    send: 'أرسل إلى الغرفة',
-    sending: 'جارٍ الإرسال…',
-    sent: 'تم الإرسال إلى الغرفة',
-    failed: 'تعذّر الإرسال إلى الغرفة',
-    needViewer: 'افتح هذه الدردشة بصفتك مالكها للتحدث في الغرفة',
-    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع Primary.'
-  }
-}
-
 function boardRoomText(dir) {
-  return dir === 'rtl' ? BOARD_ROOM_TEXT.ar : BOARD_ROOM_TEXT.en
+  return dir === 'rtl' ? AR.boardRoom : EN.boardRoom
 }
 
 const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, members = [], dir = 'ltr', onMutate = null }) {
@@ -209,174 +176,15 @@ function resolveToLabel(m, memberBySession) {
 // Preserves the native BoardCard layout while adding mentions/cc badges, expandable
 // thread/huddle summary pills, zero-token reactions, delivery badges, scoped channel tabs,
 // discovery_alert highlighting, handoff/contract cards, a concise/technical log toggle and
-// a /swarm wrap control. Labels stay local (EN/AR) so the shared i18n catalog stays untouched.
-
-const BOARD_V2_TEXT = {
-  en: {
-    logView: 'Board log view',
-    concise: 'Concise',
-    technical: 'Technical',
-    channels: 'Channels',
-    allChannels: 'All channels',
-    channelGeneral: 'General',
-    reactions: 'Reactions',
-    reactAck: 'Ack',
-    reactEyes: 'Eyes',
-    reactApproved: 'Approved',
-    reactVeto: 'Veto',
-    reactHold: 'Hold',
-    delivery: 'Delivery',
-    deliveryPosted: 'Posted',
-    deliveryDelivered: 'Delivered',
-    deliveryActed: 'Acted',
-    mentions: 'Mentions',
-    cc: 'CC',
-    thread: 'Thread',
-    huddle: 'Huddle',
-    threadToggle: 'Show or hide this conversation',
-    threadSummary: (n, seq) => `${n} messages · first #${seq}`,
-    huddleSummary: (n) => `${n} turns`,
-    huddleSummaryMax: (n, max) => `${n}/${max} turns`,
-    huddleFull: 'Huddle full',
-    huddleParties: (names) => names.join(' ↔ '),
-    discoveryAlert: 'Discovery alert',
-    discoveryHold: 'Hold On!',
-    discoveryHint: 'A shared premise changed — re-check before continuing.',
-    handoff: 'Handoff',
-    handoffTo: to => `Baton → @${to}`,
-    handoffFiles: 'Files',
-    handoffArtifacts: 'Artifacts',
-    contract: 'Contract',
-    contractApproved: 'Approved',
-    contractPending: 'Awaiting approval',
-    contractVetoed: 'Vetoed',
-    contractCount: (a, r) => `${a}/${r} approvals`,
-    wrap: 'Wrap up',
-    wrapTitle: 'Run /swarm wrap — graceful 30s wrap-up synthesis',
-    wrapReady: '/swarm wrap inserted in the composer',
-    wrapHint: 'Type /swarm wrap in chat',
-    kindPing: 'Ping',
-    kindHandoff: 'Handoff',
-    kindContract: 'Contract',
-    kindDiscoveryAlert: 'Discovery alert',
-    kindProposal: 'Proposal',
-    kindBlocker: 'Blocker',
-    kindStatus: 'Status',
-    techLabel: 'Technical record'
-  },
-  ar: {
-    logView: 'عرض سجل اللوحة',
-    concise: 'مختصر',
-    technical: 'تقني',
-    channels: 'القنوات',
-    allChannels: 'كل القنوات',
-    channelGeneral: 'عام',
-    reactions: 'التفاعلات',
-    reactAck: 'إقرار',
-    reactEyes: 'متابعة',
-    reactApproved: 'موافقة',
-    reactVeto: 'نقض',
-    reactHold: 'تعليق',
-    delivery: 'التسليم',
-    deliveryPosted: 'نُشر',
-    deliveryDelivered: 'وُصل',
-    deliveryActed: 'نُفّذ',
-    mentions: 'الإشارات',
-    cc: 'نسخة',
-    thread: 'سلسلة',
-    huddle: 'مشاورة',
-    threadToggle: 'إظهار أو إخفاء هذه المحادثة',
-    threadSummary: (n, seq) => `${n} رسائل · الأولى #${seq}`,
-    huddleSummary: (n) => `${n} أدوار`,
-    huddleSummaryMax: (n, max) => `${n}/${max} أدوار`,
-    huddleFull: 'اكتملت المشاورة',
-    huddleParties: (names) => names.join(' ↔ '),
-    discoveryAlert: 'تنبيه اكتشاف',
-    discoveryHold: 'توقّف لحظة!',
-    discoveryHint: 'تغيّرت فرضية مشتركة — أعد التحقق قبل المتابعة.',
-    handoff: 'تسليم',
-    handoffTo: to => `العصا → @${to}`,
-    handoffFiles: 'الملفات',
-    handoffArtifacts: 'المخرجات',
-    contract: 'عقد',
-    contractApproved: 'معتمد',
-    contractPending: 'بانتظار الموافقة',
-    contractVetoed: 'منقوض',
-    contractCount: (a, r) => `${a}/${r} موافقات`,
-    wrap: 'الختام',
-    wrapTitle: 'شغّل /swarm wrap — ختام سلس خلال ٣٠ ثانية',
-    wrapReady: 'أُدرج /swarm wrap في المحرّر',
-    wrapHint: 'اكتب /swarm wrap في الدردشة',
-    kindPing: 'نبضة',
-    kindHandoff: 'تسليم',
-    kindContract: 'عقد',
-    kindDiscoveryAlert: 'تنبيه اكتشاف',
-    kindProposal: 'مقترح',
-    kindBlocker: 'عائق',
-    kindStatus: 'حالة',
-    techLabel: 'السجل التقني'
-  }
-}
+// a /swarm wrap control. Labels and styles live in the shared 13-i18n.js and 12-styles.js catalogs.
 
 function boardV2Text(dir) {
-  return dir === 'rtl' ? BOARD_V2_TEXT.ar : BOARD_V2_TEXT.en
+  return dir === 'rtl' ? AR.boardV2 : EN.boardV2
 }
 
 const BOARD_REACTION_ORDER = ['ack', 'eyes', 'approved', 'veto', 'hold']
 const BOARD_REACTION_ICONS = { ack: '✓', eyes: '👁', approved: '✔', veto: '✖', hold: '✋' }
 const BOARD_CHANNEL_ORDER = { main: 0, general: 0, announcements: 1, contracts: 2, chore: 3 }
-
-const BOARD2_CSS = `
-.hsw-board-v2{min-width:0}
-.hsw-board2-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-inline-start:auto}
-.hsw-log-toggle{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-secondary)}
-.hsw-log-toggle button{appearance:none;border:0;background:transparent;color:var(--ui-text-tertiary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer}
-.hsw-log-toggle button.is-on{background:var(--ui-bg-quaternary);color:var(--ui-text-primary);font-weight:650}
-.hsw-log-toggle button:focus-visible,.hsw-channel-tab:focus-visible,.hsw-thread-pill:focus-visible,.hsw-wrap-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
-.hsw-board2-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:0 14px 6px;min-width:0}
-.hsw-channel-tabs{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0}
-.hsw-channel-tab{appearance:none;border:1px solid var(--ui-stroke-tertiary);background:transparent;color:var(--ui-text-tertiary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hsw-channel-tab.is-on{border-color:var(--ui-accent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 12%,transparent)}
-.hsw-channel-count{font-family:var(--ui-font-mono,ui-monospace,monospace);opacity:.72;margin-inline-start:4px}
-.hsw-wrap-btn{appearance:none;border:1px solid var(--ui-stroke-tertiary);background:transparent;color:var(--ui-text-secondary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer}
-.hsw-wrap-btn:hover{border-color:var(--ui-accent);color:var(--ui-text-primary)}
-.hsw-board-wrap-note{padding:0 14px 4px;font-size:.64rem;color:var(--ui-text-tertiary)}
-.hsw-mention-badge,.hsw-cc-badge{max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:4px;font-size:.6rem;border:1px solid var(--ui-stroke-tertiary)}
-.hsw-mention-badge{color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 9%,transparent)}
-.hsw-cc-badge{color:var(--ui-text-tertiary);background:var(--ui-bg-quaternary);font-style:italic}
-.hsw-board-signals{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:5px;min-width:0}
-.hsw-reaction-row{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px}
-.hsw-reaction-chip{display:inline-flex;align-items:center;gap:3px;font-size:.6rem;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary);background:var(--ui-bg-secondary)}
-.hsw-reaction-chip.is-approved{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 35%,transparent)}
-.hsw-reaction-chip.is-veto{color:var(--ui-red,rgb(207,45,86));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,transparent)}
-.hsw-reaction-chip.is-hold{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
-.hsw-delivery-badge{font-size:.6rem;padding:1px 6px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary)}
-.hsw-delivery-badge.is-delivered{border-color:color-mix(in srgb,var(--ui-accent) 35%,transparent);color:var(--ui-accent)}
-.hsw-delivery-badge.is-acted{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 35%,transparent)}
-.hsw-delivery-track{display:inline-flex;align-items:center;gap:3px;font-size:.6rem}
-.hsw-delivery-step{opacity:.42;padding:0 3px;border-radius:3px;border:1px solid transparent}
-.hsw-delivery-step.is-on{opacity:1;color:var(--ui-text-secondary);border-color:var(--ui-stroke-tertiary)}
-.hsw-alert-banner{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0 2px;padding:4px 8px;border-radius:6px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 45%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);color:var(--ui-yellow,#d9a441);font-size:.68rem;font-weight:650}
-.hsw-alert-hint{font-weight:400;color:var(--ui-text-tertiary)}
-.hsw-board-card.is-discovery_alert{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 7%,transparent)}
-.hsw-handoff-card,.hsw-contract-card{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:5px;padding:5px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);font-size:.66rem;min-width:0}
-.hsw-kind-card-label{font-weight:650;color:var(--ui-text-primary)}
-.hsw-kind-card-chip{padding:1px 6px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hsw-contract-card.is-approved{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 38%,transparent)}
-.hsw-contract-card.is-vetoed{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 38%,transparent)}
-.hsw-contract-status.is-approved{color:var(--ui-green,rgb(31,138,101))}
-.hsw-contract-status.is-vetoed{color:var(--ui-red,rgb(207,45,86))}
-.hsw-contract-status.is-pending{color:var(--ui-yellow,#d9a441)}
-.hsw-thread-block{display:flex;flex-direction:column;gap:4px;min-width:0}
-.hsw-thread-pill{appearance:none;display:inline-flex;align-items:center;gap:6px;align-self:flex-start;max-width:100%;border:1px dashed var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.68rem;padding:3px 9px;border-radius:999px;cursor:pointer}
-.hsw-thread-pill.is-huddle{border-color:color-mix(in srgb,var(--ui-accent) 40%,transparent);color:var(--ui-accent)}
-.hsw-thread-pill.is-full{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 45%,transparent)}
-.hsw-thread-caret{font-size:.6rem;opacity:.75}
-.hsw-thread-count{font-family:var(--ui-font-mono,ui-monospace,monospace);font-size:.6rem;color:var(--ui-text-tertiary)}
-.hsw-thread-body{display:flex;flex-direction:column;gap:6px;padding-inline-start:10px;border-inline-start:2px solid var(--ui-stroke-tertiary);min-width:0}
-.hsw-board-tech{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:5px;padding:5px 8px;border-radius:6px;border:1px dashed var(--ui-stroke-tertiary);font-family:var(--ui-font-mono,ui-monospace,monospace);font-size:.6rem;color:var(--ui-text-tertiary);min-width:0;word-break:break-word}
-.hsw-tech-cell{max-width:100%;overflow-wrap:anywhere}
-`
 
 function boardKindLabel(t, kind, dir) {
   const k = String(kind || 'info')
@@ -573,10 +381,6 @@ function boardChannelTabsFor(messages, data, copy) {
     { id: 'all', label: copy.allChannels, count: (messages || []).length },
     ...ids.map(id => ({ id, label: boardChannelLabel(copy, id), count: counts[id] || 0 }))
   ]
-}
-
-function BoardV2Style() {
-  return jsx('style', { id: 'hsw-board2-style', 'data-hsw-board2': '1', children: BOARD2_CSS }, 'b2-css')
 }
 
 const BoardCard = memo(function BoardCard({
@@ -1345,7 +1149,6 @@ const Board = memo(function Board({
     'data-board-log-view': logView,
     'data-board-channel': effChannelFilter,
     children: [
-      jsx(BoardV2Style, {}, 'b2-style'),
       jsxs(
         'div',
         {

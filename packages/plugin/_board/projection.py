@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import inspect
 import json
 import os
 import sys
@@ -91,120 +90,43 @@ def _board_bus_module(filename: str) -> Any:
 
 
 # ── Wave 28.4: 3-Tier File Brain / Lease board slice ─────────────────────────
-_BRAIN_SUBMODULES = ("", "layout", "lease_desk", "fold_up", "ledger")
-_BRAIN_MODS_CACHE: dict[str, tuple[tuple[str, ...], list[Any]]] = {}
+_BRAIN_MOD_CACHE: dict[str, Any] = {}
 
 
 def _brain_reset_cache() -> None:
-    _BRAIN_MODS_CACHE.clear()
-
-
-def _brain_pkg_roots() -> list[str]:
-    roots: list[str] = []
-    pkg = str(__package__ or "")
-    if pkg:
-        root = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
-        roots.append(root)
-    # Keep this plugin's own package root first so a ``plugin._brain`` loaded by a
-    # different harness cannot shadow the sibling brain mounted on our package.
-    for name in list(sys.modules.keys()):
-        if "._brain" in name:
-            root = name.split("._brain", 1)[0]
-            if root and root not in roots:
-                roots.append(root)
-    for cand in ("hermes_swarm", "plugin", "packages.plugin"):
-        if cand not in roots:
-            roots.append(cand)
-    return roots
+    _BRAIN_MOD_CACHE.clear()
 
 
 def _brain_modules() -> list[Any]:
-    for root in _brain_pkg_roots():
-        loaded_key = tuple(
-            sorted(n for n in sys.modules if n == f"{root}._brain" or n.startswith(f"{root}._brain."))
-        )
-        cached = _BRAIN_MODS_CACHE.get(root)
-        if cached is not None and cached[0] == loaded_key:
-            if cached[1]:
-                return list(cached[1])
-            continue
-        found: list[Any] = []
-        seen: set[int] = set()
-        for sub in _BRAIN_SUBMODULES:
-            mname = f"{root}._brain" + (f".{sub}" if sub else "")
-            mod = sys.modules.get(mname)
-            if mod is None:
-                try:
-                    mod = importlib.import_module(mname)
-                except Exception:
-                    mod = None
-            if mod is not None and id(mod) not in seen:
-                seen.add(id(mod))
-                found.append(mod)
-        _BRAIN_MODS_CACHE[root] = (loaded_key, found)
-        if found:
-            return found
-    return []
-
-
-def _brain_fn(*names: str) -> Any:
-    for mod in _brain_modules():
-        for name in names:
-            fn = getattr(mod, name, None)
-            if callable(fn):
-                return fn
-    return None
-
-
-def _brain_invoke(fn: Any, candidates: dict[str, Any], positional_variants: tuple[tuple[Any, ...], ...] = ()) -> Any:
-    if not callable(fn):
-        return None
-    try:
-        sig = inspect.signature(fn)
-        params = list(sig.parameters.values())
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-            try:
-                return fn(**candidates)
-            except Exception:
-                pass
-        kw: dict[str, Any] = {}
-        for p in params:
-            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) and p.name in candidates:
-                kw[p.name] = candidates[p.name]
-        missing = [
-            p
-            for p in params
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-            and p.default is inspect.Parameter.empty
-            and p.name not in kw
-        ]
-        if not missing:
-            try:
-                return fn(**kw)
-            except Exception:
-                pass
-        kw_only = {p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY}
-        for pos in positional_variants:
-            try:
-                return fn(*pos, **{k: v for k, v in kw.items() if k in kw_only})
-            except Exception:
-                continue
-        if kw:
-            try:
-                return fn(**kw)
-            except Exception:
-                pass
-    except Exception:
-        pass
-    for pos in positional_variants:
+    """Resolve the sibling ``_brain`` package directly (no reflection shim)."""
+    pkg = str(__package__ or "")
+    parent = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
+    candidates: list[str] = []
+    if parent:
+        candidates.append(f"{parent}._brain")
+    for name in list(sys.modules.keys()):
+        if name.endswith("._brain") and name not in candidates:
+            candidates.append(name)
+    for cand in ("hermes_swarm._brain", "plugin._brain", "packages.plugin._brain", "_brain"):
+        if cand not in candidates:
+            candidates.append(cand)
+    for mname in candidates:
+        mod = sys.modules.get(mname)
+        if mod is not None:
+            _BRAIN_MOD_CACHE["mod"] = mod
+            return [mod]
+    cached = _BRAIN_MOD_CACHE.get("mod")
+    if cached is not None:
+        return [cached]
+    for mname in candidates:
         try:
-            return fn(*pos)
+            mod = importlib.import_module(mname)
         except Exception:
-            continue
-    try:
-        return fn(**candidates)
-    except Exception:
-        return None
+            mod = None
+        if mod is not None:
+            _BRAIN_MOD_CACHE["mod"] = mod
+            return [mod]
+    return []
 
 
 def _brain_path_of(result: Any, keys: tuple[str, ...]) -> str:
@@ -228,6 +150,8 @@ def _brain_scope_root(row: Any, fallback: Any = None) -> str:
                 ls = json.loads(ls or "{}")
             except Exception:
                 ls = {}
+        elif ls is None:
+            ls = src.get("loop_spec")
         if isinstance(ls, dict):
             for key in ("project_root", "cwd", "space_path"):
                 val = str(ls.get(key) or "").strip()
@@ -238,6 +162,203 @@ def _brain_scope_root(row: Any, fallback: Any = None) -> str:
             if val:
                 return val
     return ""
+
+
+def _resolve_interaction_mode(active_row: Any, root_scope: Any = None) -> str:
+    """Resolve ``pyramid`` vs ``room`` matching ``dashboard/routes_write._interaction_mode``."""
+    for src in (active_row, root_scope):
+        if not isinstance(src, dict):
+            continue
+        ls = src.get("loop_spec")
+        if not isinstance(ls, dict):
+            raw = src.get("loop_spec_json")
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    parsed = json.loads(raw)
+                    ls = parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    ls = {}
+            else:
+                ls = {}
+        explicit = str(ls.get("interaction_mode") or "").strip().lower()
+        if explicit in ("pyramid", "room"):
+            return explicit
+    env = (os.environ.get("HERMES_SWARM_INTERACTION_MODE") or "").strip().lower()
+    if env in ("pyramid", "room"):
+        return env
+    project_root = _brain_scope_root(active_row, root_scope)
+    pkg = str(__package__ or "")
+    parent = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
+    for cand in ([f"{parent}._policies.config"] if parent else []) + ["hermes_swarm._policies.config", "_policies.config"]:
+        try:
+            pcfg = importlib.import_module(cand)
+        except Exception:
+            continue
+        resolver = getattr(pcfg, "resolve_interaction_mode", None)
+        if callable(resolver):
+            try:
+                mode = str(resolver(project_root or None) or "").strip().lower()
+                if mode in ("pyramid", "room"):
+                    return mode
+            except Exception:
+                pass
+            break
+    for cand in ([f"{parent}.runtime_state"] if parent else []) + ["hermes_swarm.runtime_state", "runtime_state"]:
+        try:
+            rs = importlib.import_module(cand)
+        except Exception:
+            continue
+        fn = getattr(rs, "get_runtime_config", None)
+        if callable(fn):
+            try:
+                cfg = fn() or {}
+                mode = str((cfg.get("interaction_mode") if isinstance(cfg, dict) else "") or "").strip().lower()
+                if mode in ("pyramid", "room"):
+                    return mode
+            except Exception:
+                pass
+            break
+    return "pyramid"
+
+
+def _extract_reversibility_slice(
+    conn: Any,
+    *,
+    wm: dict[str, Any],
+    sc_cache: dict[str, Any] | None,
+    existing_tables: set[str],
+    root_swarm_id: str,
+    active_scope_id: str,
+    target_scope_ids: list[str],
+    target_marks: str,
+    active_row: dict[str, Any],
+    root_scope: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+    """Return ``(git_landed_sha, review_receipt, attention_zones)`` for the active scope."""
+    receipt_wm_key = (wm["scopes"], wm["artifacts"], tuple(target_scope_ids))
+    receipt_slot = sc_cache.get("reversibility_receipt_slot") if sc_cache is not None else None
+    if receipt_slot is not None and receipt_slot[0] == receipt_wm_key:
+        receipt_landed, review_receipt, attention_zones = receipt_slot[1]
+    else:
+        receipt_landed = ""
+        review_receipt = None
+        attention_zones = None
+        if "artifacts" in existing_tables and target_scope_ids:
+            try:
+                row = conn.execute(
+                    f"SELECT body, meta_json FROM artifacts "
+                    f"WHERE scope_id IN ({target_marks}) "
+                    f"AND (LOWER(name) IN ('completion-receipt.json', 'review-receipt.json') "
+                    f"     OR LOWER(type) IN ('receipt', 'completion_receipt', 'review_receipt')) "
+                    f"ORDER BY id DESC LIMIT 1",
+                    target_scope_ids,
+                ).fetchone()
+            except Exception:
+                row = None
+            if row is not None:
+                raw_meta = row["meta_json"] if hasattr(row, "keys") else row[1]
+                raw_body = row["body"] if hasattr(row, "keys") else row[0]
+                meta: dict[str, Any] = {}
+                if isinstance(raw_meta, str) and raw_meta.strip():
+                    with _suppress():
+                        parsed_m = json.loads(raw_meta)
+                        if isinstance(parsed_m, dict):
+                            meta = parsed_m
+                body_obj: dict[str, Any] | None = None
+                if isinstance(raw_body, str) and raw_body.strip():
+                    with _suppress():
+                        parsed_b = json.loads(raw_body)
+                        if isinstance(parsed_b, dict):
+                            body_obj = parsed_b
+                if isinstance(body_obj, dict):
+                    git_blk = body_obj.get("git") if isinstance(body_obj.get("git"), dict) else {}
+                    receipt_landed = str(
+                        body_obj.get("git_landed_sha")
+                        or body_obj.get("landed_sha")
+                        or git_blk.get("landed_sha")
+                        or git_blk.get("git_landed_sha")
+                        or ""
+                    ).strip()
+                    az = body_obj.get("attention_zones")
+                    if isinstance(az, dict) and any(k in az for k in ("red", "yellow", "green", "zones")):
+                        attention_zones = az
+                    elif any(k in body_obj for k in ("red", "yellow", "green", "zones")):
+                        attention_zones = body_obj
+                    review_receipt = {
+                        "scope_id": str(body_obj.get("scope_id") or active_scope_id or ""),
+                        "verified": bool(body_obj.get("verified", meta.get("verified", False))),
+                        "git_landed_sha": receipt_landed,
+                        "git": {
+                            "base_sha": str(git_blk.get("base_sha") or meta.get("base_sha") or ""),
+                            "landed_sha": str(git_blk.get("landed_sha") or receipt_landed or ""),
+                            "integrate_branch": str(git_blk.get("integrate_branch") or ""),
+                        } if git_blk or receipt_landed else {},
+                        "attention_zones": attention_zones,
+                        "parked_followups": list(body_obj.get("parked_followups") or []),
+                        "generated_ts": body_obj.get("generated_ts"),
+                    }
+                if not receipt_landed:
+                    receipt_landed = str(
+                        meta.get("landed_sha") or meta.get("git_landed_sha") or ""
+                    ).strip()
+        if sc_cache is not None:
+            sc_cache["reversibility_receipt_slot"] = (
+                receipt_wm_key,
+                (receipt_landed, review_receipt, attention_zones),
+            )
+
+    landed_sha = ""
+    if "runtime_kv" in existing_tables:
+        kv_scopes: list[str] = []
+        for s_cand in (active_scope_id, root_swarm_id):
+            sc_s = str(s_cand or "").strip()
+            if sc_s and sc_s != "all" and sc_s not in kv_scopes:
+                kv_scopes.append(sc_s)
+        if kv_scopes:
+            try:
+                kv_marks = ",".join("?" * len(kv_scopes))
+                kv_rows = conn.execute(
+                    f"SELECT scope_id, key, value_json FROM runtime_kv "
+                    f"WHERE scope_id IN ({kv_marks}) "
+                    f"AND key IN ('landed_sha', 'git_landed_sha', 'integrate_head')",
+                    kv_scopes,
+                ).fetchall()
+                kv_map: dict[tuple[str, str], str] = {}
+                for kr in kv_rows:
+                    sc_k = str(kr["scope_id"] if hasattr(kr, "keys") else kr[0])
+                    k_k = str(kr["key"] if hasattr(kr, "keys") else kr[1])
+                    raw_v = kr["value_json"] if hasattr(kr, "keys") else kr[2]
+                    val_s = ""
+                    if isinstance(raw_v, str) and raw_v.strip():
+                        try:
+                            dec = json.loads(raw_v)
+                            val_s = str(dec or "").strip() if isinstance(dec, str) else ""
+                        except Exception:
+                            val_s = raw_v.strip().strip('"')
+                    if val_s:
+                        kv_map[(sc_k, k_k)] = val_s
+                for sc_k in kv_scopes:
+                    for k_k in ("landed_sha", "git_landed_sha", "integrate_head"):
+                        if (sc_k, k_k) in kv_map:
+                            landed_sha = kv_map[(sc_k, k_k)]
+                            break
+                    if landed_sha:
+                        break
+            except Exception:
+                pass
+    if not landed_sha:
+        landed_sha = receipt_landed
+    if not landed_sha:
+        for src in (active_row, root_scope):
+            ls = src.get("loop_spec") if isinstance(src, dict) else None
+            if isinstance(ls, dict):
+                cand = str(ls.get("git_landed_sha") or ls.get("landed_sha") or "").strip()
+                if cand:
+                    landed_sha = cand
+                    break
+    if landed_sha and isinstance(review_receipt, dict) and not review_receipt.get("git_landed_sha"):
+        review_receipt = {**review_receipt, "git_landed_sha": landed_sha}
+    return landed_sha, review_receipt, attention_zones
 
 
 def _build_brain_slice(
@@ -268,54 +389,41 @@ def _build_brain_slice(
     }
     try:
         mods = _brain_modules()
-        out["available"] = bool(mods)
+        brain = mods[0] if mods else None
+        out["available"] = brain is not None
         project_root = _brain_scope_root(active_row, root_scope)
         out["project_root"] = project_root
-        brain_dir = ""
+        brain_dir_str = ""
         if project_root:
-            dir_fn = _brain_fn("project_brain_dir", "brain_dir", "project_brain_path")
-            if dir_fn is not None:
-                brain_dir = _brain_path_of(
-                    _brain_invoke(
-                        dir_fn,
-                        {
-                            "project_root": project_root,
-                            "project_root_or_space": project_root,
-                            "root": project_root,
-                            "project": project_root,
-                            "scope_id": scope_id,
-                        },
-                        ((project_root,),),
-                    ),
-                    ("project_dir", "brain_dir", "path"),
-                )
-            if not brain_dir:
-                brain_dir = os.path.join(project_root, ".swarm", "brain")
-            out["project_dir"] = brain_dir
-            out["project_brain_dir"] = brain_dir
-            out["exists"] = os.path.isdir(brain_dir)
-            ledger_path = os.path.join(brain_dir, "ledger.json")
-            out["ledger"]["path"] = ledger_path
-            handover = os.path.join(brain_dir, "HANDOVER.md")
+            dir_fn = getattr(brain, "brain_dir", None) if brain is not None else None
+            if callable(dir_fn):
+                try:
+                    brain_dir_str = _brain_path_of(dir_fn(project_root, scope_id=scope_id), ("project_dir", "brain_dir", "path"))
+                except TypeError:
+                    with _suppress():
+                        brain_dir_str = _brain_path_of(dir_fn(project_root), ("project_dir", "brain_dir", "path"))
+                except Exception:
+                    brain_dir_str = ""
+            if not brain_dir_str:
+                brain_dir_str = os.path.join(project_root, ".swarm", "brain")
+            out["project_dir"] = brain_dir_str
+            out["project_brain_dir"] = brain_dir_str
+            out["exists"] = os.path.isdir(brain_dir_str)
+            ledger_path_str = os.path.join(brain_dir_str, "ledger.json")
+            out["ledger"]["path"] = ledger_path_str
+            handover = os.path.join(brain_dir_str, "HANDOVER.md")
             out["handover_path"] = handover if os.path.isfile(handover) else ""
-            domains_dir = os.path.join(brain_dir, "domains")
+            domains_dir = os.path.join(brain_dir_str, "domains")
             if os.path.isdir(domains_dir):
                 with _suppress():
                     out["domains_count"] = sum(
                         1 for name in os.listdir(domains_dir) if os.path.isdir(os.path.join(domains_dir, name))
                     )
-            read_fn = _brain_fn("read_ledger", "ledger_read", "load_ledger", "read")
-            if read_fn is not None:
-                entries_raw = _brain_invoke(
-                    read_fn,
-                    {
-                        "target": project_root,
-                        "project_root": project_root,
-                        "root": project_root,
-                        "path": ledger_path,
-                    },
-                    ((project_root,), (ledger_path,)),
-                )
+            read_fn = getattr(brain, "read_ledger", None) if brain is not None else None
+            if callable(read_fn):
+                entries_raw: Any = None
+                with _suppress():
+                    entries_raw = read_fn(project_root)
                 entries: list[Any] = []
                 if isinstance(entries_raw, dict):
                     for key in ("items", "entries", "ledger", "requirements"):
@@ -341,17 +449,11 @@ def _build_brain_slice(
                     }
                 )
         if scope_id:
-            mission_fn = _brain_fn("mission_root", "mission_dir", "mission_path")
+            mission_fn = getattr(brain, "mission_root", None) if brain is not None else None
             mission = ""
-            if mission_fn is not None:
-                mission = _brain_path_of(
-                    _brain_invoke(
-                        mission_fn,
-                        {"bus_root": None, "scope_id": scope_id, "scope": scope_id},
-                        ((scope_id,),),
-                    ),
-                    ("mission_root", "mission_dir", "path", "dir"),
-                )
+            if callable(mission_fn):
+                with _suppress():
+                    mission = _brain_path_of(mission_fn(None, scope_id), ("mission_root", "mission_dir", "path", "dir"))
             if not mission:
                 home = str(os.environ.get("HERMES_HOME") or "").strip()
                 if not home and os.name == "nt":
@@ -366,8 +468,8 @@ def _build_brain_slice(
                 out["workstreams_dir"] = os.path.join(mission, "workstreams")
 
         # Workstream desks + lease dirs for the scope's raw steps.
-        ws_fn = _brain_fn("workstream_dir", "workstream_path", "ws_dir")
-        lease_fn = _brain_fn("lease_dir", "lease_path", "lease_folder")
+        ws_fn = getattr(brain, "workstream_dir", None) if brain is not None else None
+        lease_fn = getattr(brain, "lease_dir", None) if brain is not None else None
         steps_list = [s for s in (raw_steps or []) if isinstance(s, dict)]
         scope_steps = [s for s in steps_list if str(s.get("scope_id") or scope_id) == str(scope_id or "")]
         if not scope_steps:
@@ -389,23 +491,12 @@ def _build_brain_slice(
             ws_name = str(pkt.get("workstream") or "").strip()
             if ws_name and ws_name not in ws_dirs:
                 ws_dir = ""
-                if ws_fn is not None:
-                    ws_dir = _brain_path_of(
-                        _brain_invoke(
-                            ws_fn,
-                            {
-                                "bus_root": None,
-                                "scope_id": str(scope_id or ""),
-                                "scope": str(scope_id or ""),
-                                "workstream": ws_name,
-                                "ws": ws_name,
-                                "ws_slug": ws_name,
-                                "slug": ws_name,
-                            },
-                            ((None, str(scope_id or ""), ws_name), (str(scope_id or ""), ws_name), (ws_name,)),
-                        ),
-                        ("workstream_dir", "ws_dir", "path", "dir"),
-                    )
+                if callable(ws_fn):
+                    with _suppress():
+                        ws_dir = _brain_path_of(
+                            ws_fn(None, str(scope_id or ""), ws_name),
+                            ("workstream_dir", "ws_dir", "path", "dir"),
+                        )
                 if not ws_dir and out["workstreams_dir"]:
                     ws_dir = os.path.join(out["workstreams_dir"], ws_name)
                 ws_dirs[ws_name] = ws_dir
@@ -416,25 +507,12 @@ def _build_brain_slice(
             if role in ("coordinator", "lead", "briefer", "chore", "toolsmith", "secretary", "refinery", "helper") or role.startswith("steward"):
                 continue
             lease_path = str(pkt.get("brain_lease_dir") or pkt.get("lease_dir") or "").strip()
-            if not lease_path and lease_fn is not None and step_id:
-                lease_path = _brain_path_of(
-                    _brain_invoke(
-                        lease_fn,
-                        {
-                            "bus_root": None,
-                            "scope_id": str(scope_id or ""),
-                            "scope": str(scope_id or ""),
-                            "step_id": step_id,
-                            "step": step_id,
-                            "role": role,
-                            "role_profile": role,
-                            "role_name": str(st.get("lane_key") or st.get("name") or role),
-                            "workstream": ws_name,
-                        },
-                        ((None, str(scope_id or ""), step_id, role), (str(scope_id or ""), step_id, role)),
-                    ),
-                    ("lease_dir", "lease_path", "path", "dir"),
-                )
+            if not lease_path and callable(lease_fn) and step_id:
+                with _suppress():
+                    lease_path = _brain_path_of(
+                        lease_fn(None, str(scope_id or ""), step_id, role),
+                        ("lease_dir", "lease_path", "path", "dir"),
+                    )
             if not lease_path:
                 continue
             exists = os.path.isdir(lease_path)
@@ -695,6 +773,12 @@ def state_payload(
                     tuple(sorted(str(x) for x in (rt_liveness.get("active_sessions") or ()) if x)),
                     tuple(sorted(str(x) for x in (rt_liveness.get("subagent_registry_active") or ()) if x)),
                 )
+                c_proj_root = str(sc_cache.get("_proj_root") or "")
+                c_mode_sig = (
+                    (os.environ.get("HERMES_SWARM_INTERACTION_MODE") or "").strip().lower(),
+                    _file_stat_sig(Path(c_proj_root) / ".swarm" / "project.yaml") if c_proj_root else None,
+                    _resolve_interaction_mode({"project_root": c_proj_root} if c_proj_root else {}),
+                )
                 cur_ctx_key = (
                     viewer_key,
                     eff_board_before,
@@ -708,6 +792,7 @@ def state_payload(
                     sidecar_sig,
                     c_rt_sig,
                     _slice_hash(ui_prefs),
+                    c_mode_sig,
                 )
                 if cur_ctx_key == c_ctx_key and (not c_has_active or (now - float(sc_cache.get("_full_ts") or 0.0)) < 1.0):
                     return {**c_payload, "generated_at": now_iso()}
@@ -1246,10 +1331,33 @@ def state_payload(
         root_scope,
         all_steps_dicts or steps,
     )
+    git_landed_sha, review_receipt, attention_zones = _extract_reversibility_slice(
+        conn,
+        wm=wm,
+        sc_cache=sc_cache,
+        existing_tables=existing_tables,
+        root_swarm_id=root_swarm_id,
+        active_scope_id=active_scope_id,
+        target_scope_ids=target_scope_ids,
+        target_marks=target_marks,
+        active_row=active_row,
+        root_scope=root_scope,
+    )
+    interaction_mode = _resolve_interaction_mode(active_row, root_scope)
+    if git_landed_sha:
+        active_scope["git_landed_sha"] = git_landed_sha
+    if review_receipt is not None:
+        active_scope["review_receipt"] = review_receipt
+    if attention_zones is not None:
+        active_scope["attention_zones"] = attention_zones
+    active_scope["interaction_mode"] = interaction_mode
+
     slice_revs["waiting_reason"] = _slice_hash(waiting_reason)
     slice_revs["scope_metrics"] = _slice_hash(scope_metrics_payload)
     slice_revs["brain"] = _slice_hash(brain_payload)
     slice_revs["workstreams"] = _slice_hash(registered_workstreams)
+    slice_revs["reversibility"] = _slice_hash((git_landed_sha, review_receipt, attention_zones))
+    slice_revs["interaction_mode"] = _slice_hash(interaction_mode)
 
     payload_out = {
         "ok": True,
@@ -1259,6 +1367,10 @@ def state_payload(
         "rev": rev,
         "live_rev": eff_live_rev,
         "slice_revs": slice_revs,
+        "interaction_mode": interaction_mode,
+        "git_landed_sha": git_landed_sha,
+        "review_receipt": review_receipt,
+        "attention_zones": attention_zones,
         "capacity": capacity_payload,
         "brain": brain_payload,
         "workstream_records": registered_workstreams,
@@ -1389,6 +1501,12 @@ def state_payload(
             tuple(sorted(str(x) for x in (rt_liveness.get("active_sessions") or ()) if x)),
             tuple(sorted(str(x) for x in (rt_liveness.get("subagent_registry_active") or ()) if x)),
         )
+        proj_root_store = _brain_scope_root(active_row, root_scope)
+        mode_sig_store = (
+            (os.environ.get("HERMES_SWARM_INTERACTION_MODE") or "").strip().lower(),
+            _file_stat_sig(Path(proj_root_store) / ".swarm" / "project.yaml") if proj_root_store else None,
+            _resolve_interaction_mode({"project_root": proj_root_store} if proj_root_store else {}),
+        )
         ctx_key_store = (
             viewer_key,
             eff_board_before,
@@ -1402,7 +1520,9 @@ def state_payload(
             sidecar_sig,
             rt_sig_store,
             _slice_hash(ui_prefs),
+            mode_sig_store,
         )
+        sc_cache["_proj_root"] = proj_root_store
         sc_cache["_full_ts"] = now
         sc_cache["full_payload_slot"] = (
             all_wm_tuple,

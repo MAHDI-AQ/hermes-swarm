@@ -26,7 +26,6 @@ from ..harness import git, write_text
 from .base import Case, Scenario, as_json
 
 lineage = load("_bus.lineage")
-standalone_ui = load("dashboard.standalone_ui")
 
 
 def _settle(room, case: Case) -> None:
@@ -185,7 +184,7 @@ def run(room, case: Case) -> None:
     case.check("panel_exposes_a11y_marker_and_aria_shortcuts", "'data-hsw-a11y': 'shortcuts+aria'" in panel and "aria-keyshortcuts" in chrome, "a11y markers")
     case.check("shortcut_hints_localised_in_en_and_ar", "shortcutsHint" in i18n and "j / k" in i18n and "اختصارات لوحة المفاتيح" in i18n, "en/ar hints")
     case.check("committed_bundle_carries_a11y_contract", "data-hsw-a11y" in bundle and "COCKPIT_SHORTCUT_KEYS" in bundle and "shortcutsHint" in bundle, "bundle parity")
-    case.check("standalone_locales_rtl_direction", standalone_ui.locale_direction("ar") == "rtl" and standalone_ui.locale_direction("ar-SA") == "rtl" and standalone_ui.locale_direction("en") == "ltr", "direction resolver")
+    case.check("rtl_direction_resolver_in_bundle", "isRtlLocale" in bundle and "resolveTextDir" in bundle, "direction resolver")
 
     _settle(room, case)
 

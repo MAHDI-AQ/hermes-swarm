@@ -81,12 +81,9 @@ def _suppress_post_tool_call_hook(suppress: bool = True):
 
 def _get_pool_cls() -> Any:
     if _PoolCls is None:
-        try:
-            from agent.daemon_pool import DaemonThreadPoolExecutor
-            set_scalar("_PoolCls", DaemonThreadPoolExecutor)
-        except ImportError:  # pragma: no cover
-            from concurrent.futures import ThreadPoolExecutor
-            set_scalar("_PoolCls", ThreadPoolExecutor)
+        from . import host_adapter as _host
+
+        set_scalar("_PoolCls", _host.host_adapter().daemon_executor.pool_class())
     return _PoolCls
 
 

@@ -523,6 +523,7 @@ def _load_base_room_slices(
         "cost_usd": _subtree_cost(str(root_scope["scope_id"]) if is_all_scopes else active_scope_id),
         "channels": target_channels,
         "breadcrumbs": breadcrumbs,
+        "git_landed_sha": "",
     }
 
     identity = _build_identity_resolver(

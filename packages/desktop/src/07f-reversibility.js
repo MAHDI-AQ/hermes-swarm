@@ -178,8 +178,9 @@ const ProofCapsuleButton = memo(function ProofCapsuleButton({ t, ctx, viewer, sc
       }
       let saved = false
       if (out.artifact_id) {
+        const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer))
         const art = await ctx.rest(
-          `/artifact?artifact_id=${encodeURIComponent(out.artifact_id)}&viewer=${encodeURIComponent(viewer)}`
+          `/artifact?artifact_id=${encodeURIComponent(out.artifact_id)}&viewer=${encodeURIComponent(viewer)}${storedParam}`
         )
         const text = art && art.ok !== false ? art.text || '' : ''
         saved = revDownloadTextFile(text, out.filename, 'text/html')
@@ -272,7 +273,7 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
 
 // ── Wave 28.20: 🔴/🟡/🟢 Attention-Zone Receipt & compensating external undo ────────────────
 
-const revAttentionSource = data => {
+const revAttentionSource = (data, t) => {
   if (!data || typeof data !== 'object') return null
   const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
   const receipt = data.review_receipt || data.completion_receipt || data.receipt || active.review_receipt || active.completion_receipt || {}
@@ -299,8 +300,8 @@ const revAttentionSource = data => {
         red: parked.map((p, i) => ({
           id: `parked-${i}`,
           kind: 'parked_followup',
-          title: (p && (p.title || p.path)) || `Parked follow-up ${i + 1}`,
-          detail: (p && (p.reason || p.detail)) || 'Flagged by the anti-gold-plating gate',
+          title: (p && (p.title || p.path)) || t('overview.rev.parkedItemTitle', i + 1),
+          detail: (p && (p.reason || p.detail)) || t('overview.rev.parkedDefaultDetail'),
           zone: 'red',
           emoji: '🔴'
         })),
@@ -337,12 +338,12 @@ const revParkedFollowups = (zones, parked) => {
   return revZoneList(zones, 'red').filter(it => it && (it.kind === 'parked_followup' || it.parked === true))
 }
 
-const revMomentumChips = zones => {
+const revMomentumChips = (zones, t) => {
   const chips = zones && Array.isArray(zones.momentum_chips) ? zones.momentum_chips : []
   if (chips.length) return chips
   return [
-    { id: 'approve_all', label: 'Approve & land', action: 'approve_all', tone: 'primary' },
-    { id: 'request_changes', label: 'Request changes', action: 'request_changes', tone: 'neutral' }
+    { id: 'approve_all', label: t('overview.rev.approveAll'), action: 'approve_all', tone: 'primary' },
+    { id: 'request_changes', label: t('overview.rev.requestChanges'), action: 'request_changes', tone: 'neutral' }
   ]
 }
 
@@ -355,27 +356,79 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
   onMutate = null,
   onMomentum = null
 }) {
-  const src = revAttentionSource(data)
+  const [busyChip, setBusyChip] = useState('')
+  const [chipNote, setChipNote] = useState('')
+  const src = revAttentionSource(data, t)
   if (!src) return null
   const { zones, parked } = src
   const parkedList = revParkedFollowups(zones, parked)
-  const chips = revMomentumChips(zones)
+  const chips = revMomentumChips(zones, t)
   const canPost = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
   const sendChip = async chip => {
+    if (!chip || busyChip) return
+    let handledByParent = false
     if (typeof onMomentum === 'function') {
       try {
-        onMomentum(chip)
+        handledByParent = onMomentum(chip) === true
       } catch {
-        /* optional */
+        handledByParent = false
       }
     }
-    if (!canPost || !chip) return
-    if (chip.action === 'request_changes' || chip.action === 'focus_red' || chip.action === 'approve_all' || chip.action === 'undo') return
+    if (handledByParent) return
+    const action = String(chip.action || chip.id || 'say').trim()
+    if (action === 'focus_red') {
+      try {
+        const el = typeof document !== 'undefined' ? document.querySelector('[data-attention-zone="red"]') : null
+        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      } catch {
+        /* DOM focus is best-effort */
+      }
+      setChipNote(t('overview.rev.chipFocusedRed'))
+      return
+    }
+    if (!canPost) return
+    const target = revScopeId(data, scopeId)
+    const chipKey = String(chip.id || action)
+    setBusyChip(chipKey)
+    setChipNote('')
     try {
-      await revPost(ctx, viewer, revScopeId(data, scopeId), { action: chip.action || 'say', body: chip.label || '' })
-      if (typeof onMutate === 'function') onMutate()
+      let bodyPayload
+      if (action === 'undo') {
+        bodyPayload = { action: 'undo_scope', external: Boolean(chip.external) }
+      } else if (action === 'approve_all') {
+        const wsSlug = String(chip.workstream || chip.slug || '').trim()
+        bodyPayload = wsSlug
+          ? { action: 'land_workstream', workstream: wsSlug }
+          : { action: 'say', kind: 'steer', body: String(chip.body || chip.label || t('overview.rev.approveAll')) }
+      } else if (action === 'request_changes') {
+        const redItems = revZoneList(zones, 'red')
+        const comments = Array.isArray(chip.comments) && chip.comments.length
+          ? chip.comments
+          : redItems
+              .filter(it => it && (it.path || it.title))
+              .slice(0, 5)
+              .map(it => ({
+                path: String(it.path || it.title || 'review'),
+                line: Number(it.line) || 1,
+                text: String(it.detail || it.why || chip.label || t('overview.rev.requestChanges'))
+              }))
+        bodyPayload = comments.length
+          ? { action: 'request_changes', comments }
+          : { action: 'say', kind: 'steer', body: String(chip.body || chip.label || t('overview.rev.requestChanges')) }
+      } else {
+        bodyPayload = { action, body: String(chip.body || chip.label || '') }
+      }
+      const out = await revPost(ctx, viewer, target, bodyPayload)
+      if (out && out.ok) {
+        setChipNote(t('overview.rev.chipDone', String(chip.label || action)))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setChipNote(String((out && out.error) || t('overview.rev.chipFailed')))
+      }
     } catch {
-      /* chip actions degrade silently */
+      setChipNote(t('overview.rev.chipFailed'))
+    } finally {
+      setBusyChip('')
     }
   }
   const zoneBlock = (key, emoji, label, node, collapsed) => {
@@ -404,7 +457,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
                         'data-attn-kind': String((it && it.kind) || 'item'),
                         children: jsxs('span', {
                           children: [
-                            jsx('strong', { children: String((it && (it.title || it.path)) || `Item ${idx + 1}`) }, 't'),
+                            jsx('strong', { children: String((it && (it.title || it.path)) || t('overview.rev.itemFallback', idx + 1)) }, 't'),
                             key === 'yellow' && it && it.why
                               ? jsx('span', { className: 'hsw-dim', children: ` — ${String(it.why)}` }, 'w')
                               : it && it.detail
@@ -431,22 +484,22 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
     className: 'hsw-attn-zones',
     'data-attention-zones': '1',
     'data-attention-show-first': String((zones && zones.show_first) || 'red'),
-    'aria-label': 'Attention Zone receipt',
+    'aria-label': t('overview.rev.attnAria'),
     children: [
-      jsx('div', { className: 'hsw-attn-title', children: 'Attention Zones' }, 'title'),
-      zoneBlock('red', '🔴', 'Red Zone', zones, false),
-      zoneBlock('yellow', '🟡', 'Yellow Zone', zones, false),
-      zoneBlock('green', '🟢', 'Green Zone', zones, true),
+      jsx('div', { className: 'hsw-attn-title', children: t('overview.rev.attnTitle') }, 'title'),
+      zoneBlock('red', '🔴', t('overview.rev.redZone'), zones, false),
+      zoneBlock('yellow', '🟡', t('overview.rev.yellowZone'), zones, false),
+      zoneBlock('green', '🟢', t('overview.rev.greenZone'), zones, true),
       parkedList.length
         ? jsxs('div', {
             className: 'hsw-attn-parked',
             'data-parked-followups': String(parkedList.length),
             children: [
-              jsx('strong', { children: `Parked follow-ups (${parkedList.length})` }, 'h'),
+              jsx('strong', { children: t('overview.rev.parkedTitle', parkedList.length) }, 'h'),
               jsx('ul', {
                 className: 'hsw-attn-parked-list',
                 children: parkedList.map((p, idx) =>
-                  jsx('li', { children: `${(p && (p.path || p.title)) || p} — ${(p && (p.reason || p.detail)) || 'out of scope'}` }, `pf-${idx}`)
+                  jsx('li', { children: `${(p && (p.path || p.title)) || p} — ${(p && (p.reason || p.detail)) || t('overview.rev.outOfScope')}` }, `pf-${idx}`)
                 )
               }, 'list')
             ]
@@ -455,20 +508,24 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
       jsx('div', {
         className: 'hsw-attn-chips',
         'data-momentum-chips': String(chips.length),
-        children: chips.map(chip =>
-          jsx(
+        children: chips.map(chip => {
+          const chipKey = String(chip.id || chip.action || chip.label)
+          const isBusy = busyChip === chipKey
+          return jsx(
             'button',
             {
               type: 'button',
               className: 'hsw-pill hsw-attn-chip',
+              disabled: Boolean(busyChip),
               'data-hsw-momentum-chip': String(chip.action || chip.id || 'chip'),
               onClick: () => sendChip(chip),
-              children: String(chip.label || chip.action || 'Next')
+              children: isBusy ? t('overview.rev.chipSending') : String(chip.label || chip.action || t('overview.rev.chipNext'))
             },
-            String(chip.id || chip.action || chip.label)
+            chipKey
           )
-        )
-      }, 'chips')
+        })
+      }, 'chips'),
+      chipNote ? jsx('div', { className: 'hsw-dim hsw-mono hsw-rev-note', role: 'status', 'data-hsw-chip-note': chipNote, children: chipNote }, 'cnote') : null
     ]
   })
 })
@@ -489,13 +546,13 @@ const UndoExternalButton = memo(function UndoExternalButton({ t, ctx, viewer, sc
       const first = scopes[0] || out || {}
       const count = Number(first.compensated_count ?? out?.compensated_count ?? first.reverted_count ?? 0)
       if (out && out.ok) {
-        setNote(count > 0 ? `Compensated ${count} external mutation(s)` : 'No external mutations to compensate')
+        setNote(count > 0 ? t('overview.rev.undoExternalDone', count) : t('overview.rev.undoExternalNoop'))
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote((out && out.error) || 'External undo failed')
+        setNote((out && out.error) || t('overview.rev.undoExternalFailed'))
       }
     } catch {
-      setNote('External undo failed')
+      setNote(t('overview.rev.undoExternalFailed'))
     } finally {
       setBusy(false)
     }
@@ -513,7 +570,7 @@ const UndoExternalButton = memo(function UndoExternalButton({ t, ctx, viewer, sc
           title: '/swarm undo --external',
           'data-hsw-undo-external': '1',
           onClick: undoExternal,
-          children: busy ? 'Compensating…' : 'Undo external'
+          children: busy ? t('overview.rev.undoExternalBusy') : t('overview.rev.undoExternal')
         },
         'btn'
       ),

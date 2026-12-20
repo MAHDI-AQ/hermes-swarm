@@ -29,7 +29,6 @@ import pytest
 from _kit import load
 
 canon = load("_hygiene.canonicalizer")
-horizon = load("_hygiene.horizon_filter")
 compactor = load("_hygiene.budget_compactor")
 fsck = load("_hygiene.ref_fsck")
 janitor = load("_hygiene.repo_janitor")
@@ -113,58 +112,6 @@ def test_project_vocabulary_and_typo_scan(env):
     names = {Path(f["path"]).name for f in findings}
     assert "LESSONS.md" not in names
     assert "board_view.py" not in names
-
-
-# ── utterance horizon ───────────────────────────────────────────────────────
-def test_utterance_horizon_classifier_gates_persistence():
-    for text in ("skip tests right now", "shorter", "just this once, skip tests"):
-        res = horizon.classify_directive(text)
-        assert res["horizon"] == horizon.EPHEMERAL_TURN, text
-        assert res["should_persist"] is False
-
-    scoped = horizon.classify_directive("Use pnpm in this scope")
-    assert scoped["horizon"] == horizon.SCOPE_LOCAL
-    assert scoped["should_persist"] is False
-    assert horizon.classify_directive("For now run only unit tests")["horizon"] == horizon.SCOPE_LOCAL
-
-    candidate = horizon.classify_directive("I prefer pnpm for installs", closed_scopes=1)
-    assert candidate["horizon"] == horizon.DURABLE_CANDIDATE
-    assert candidate["should_persist"] is False
-    assert candidate["support_count"] == 1
-
-    promoted = horizon.classify_directive("I prefer pnpm for installs", closed_scopes=3)
-    assert promoted["horizon"] == horizon.DURABLE_CANDIDATE
-    assert promoted["should_persist"] is True
-    rule = promoted["normalized_rule"]
-    assert "\n" not in rule and rule.endswith(".") and "please" not in rule.lower()
-
-    explicit = horizon.classify_directive("From now on, please use pnpm")
-    assert explicit["horizon"] == horizon.DURABLE_CANDIDATE
-    assert explicit["explicit"] is True
-    assert explicit["should_persist"] is True
-    assert explicit["normalized_rule"].lower().startswith("always use pnpm")
-
-    # History evidence across three distinct closed scopes also promotes.
-    hist = [
-        {"scope_id": "s1", "text": "I prefer pnpm for installs"},
-        {"scope_id": "s2", "text": "I prefer pnpm for installs"},
-        {"scope_id": "s3", "text": "I prefer pnpm for installs"},
-    ]
-    by_history = horizon.classify_directive("I prefer pnpm for installs", history=hist)
-    assert by_history["should_persist"] is True
-
-    batch = horizon.filter_directives(
-        [
-            "skip tests right now",
-            "Use pnpm in this scope",
-            "Always use pnpm",
-            {"text": "I prefer pytest -x", "closed_scopes": 1},
-        ]
-    )
-    assert batch["persisted_rules"] == ["Always use pnpm."]
-    assert batch["counts"][horizon.EPHEMERAL_TURN] == 1
-    assert batch["counts"][horizon.SCOPE_LOCAL] == 1
-    assert len(batch["discarded"]) == 3
 
 
 # ── keyed slots / soft targets / host quarantine ───────────────────────────
@@ -530,8 +477,6 @@ def test_hygiene_doctor_grade_backup_fix_and_restore(env):
 def test_hygiene_modules_fail_safe_on_missing_inputs(env):
     assert canon.canonicalize_text("", None) == ""
     assert canon.canonicalize_token(None) == ""
-    assert horizon.classify_directive("")["should_persist"] is False
-    assert horizon.classify_directive(None)["horizon"] == horizon.EPHEMERAL_TURN
     assert compactor.compact_text("", target=5)["changed"] is False
     assert compactor.overwrite_slot_in_file(env["tmp"] / "x.md", "", "")["ok"] is False
     assert fsck.fsck_references([], project_root=env["tmp"])["dead_count"] == 0

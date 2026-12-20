@@ -91,7 +91,11 @@ def _register_lane_session_env(ctx: Any) -> dict[str, Any]:
 
 
 def _register_ssh_devbox_session_env(ctx: Any) -> dict[str, Any]:
-    """Wave 29.5: register ``SWARM_SSH_OPTS`` via ``_devops/ssh_devbox.install_session_env``."""
+    """Wave 29.5: register ``SWARM_SSH_OPTS`` via ``_devops/ssh_devbox.install_session_env``.
+
+    Leaves ``project_root`` unbound so the resolver reads the active workspace CWD dynamically
+    on every tool call rather than freezing startup CWD.
+    """
     try:
         lw = importlib.import_module(
             f"{__package__}._hooks.live_wiring" if __package__ else "_hooks.live_wiring"
@@ -101,15 +105,8 @@ def _register_ssh_devbox_session_env(ctx: Any) -> dict[str, Any]:
     fn = getattr(lw, "register_ssh_devbox_env", None) if lw is not None else None
     if not callable(fn):
         return {"registered": False, "reason": "live_wiring unavailable"}
-    root = ""
-    cwd_fn = getattr(_rs, "resolve_agent_cwd", None)
-    if callable(cwd_fn):
-        try:
-            root = str(cwd_fn(ctx) or "")
-        except Exception:
-            root = ""
     try:
-        return dict(fn(ctx, project_root=root) or {})
+        return dict(fn(ctx) or {})
     except Exception as exc:
         return {"registered": False, "reason": f"{type(exc).__name__}: {exc}"}
 
@@ -217,23 +214,11 @@ def _rpc_state(params: Any = None, *, session_id: str = "", **_: Any) -> dict[st
 
 def _rpc_surfaces(params: Any = None, *, session_id: str = "", **_: Any) -> dict[str, Any]:
     """``plugin.hermes-swarm.surfaces`` JSON-RPC: registered native surface capability list."""
-    surfaces = ["ui", "state", "events", "ws", "rpc", "cli", "messaging_cards", "kanban_sync", "blueprints"]
+    surfaces = ["ui", "state", "events", "ws", "rpc", "cli", "messaging_cards", "blueprints"]
     locales: list[str] = []
-    backends: list[str] = []
-    hooks: list[str] = []
     try:
         mc = _import_host_submodule("messaging_cards")
         surfaces = sorted(set(surfaces) | {"platforms:" + p for p in mc.PLATFORMS})
-    except Exception:
-        pass
-    try:
-        sb = _import_host_submodule("sandbox_burst")
-        backends = list(sb.SANDBOX_BACKENDS)
-    except Exception:
-        pass
-    try:
-        ks = _import_host_submodule("kanban_sync")
-        hooks = list(ks.KANBAN_HOOKS)
     except Exception:
         pass
     try:
@@ -245,23 +230,7 @@ def _rpc_surfaces(params: Any = None, *, session_id: str = "", **_: Any) -> dict
         "ok": True,
         "surfaces": surfaces,
         "locales": locales,
-        "sandbox_backends": backends,
-        "kanban_hooks": hooks,
     }
-
-
-def _rpc_sandbox(params: Any = None, *, session_id: str = "", **_: Any) -> dict[str, Any]:
-    """``plugin.hermes-swarm.sandbox`` JSON-RPC: resolve a sandbox burst backend."""
-    try:
-        sb = _import_host_submodule("sandbox_burst")
-    except Exception as exc:
-        return {"ok": False, "error": f"sandbox module unavailable: {exc}"}
-    data = params if isinstance(params, Mapping) else {}
-    return sb.burst_plan(
-        data.get("backend") or data.get("requested") or "auto",
-        count=data.get("count") or 1,
-        config=data.get("config") if isinstance(data.get("config"), Mapping) else None,
-    )
 
 
 def _cli_setup(parser: Any) -> None:
@@ -342,14 +311,13 @@ _AUTOMATION_BLUEPRINTS: tuple[dict[str, Any], ...] = (
 
 
 def _register_native_surfaces(ctx: Any) -> dict[str, Any]:
-    """Register Wave 28.21A native surfaces: RPC, CLI, Slack/platform, Kanban hooks, blueprints."""
+    """Register native surfaces: RPC, CLI, Slack/platform messaging cards, blueprints."""
     global _NATIVE_CTX
     _NATIVE_CTX = ctx
     out: dict[str, Any] = {
         "rpc": [],
         "cli": "",
         "messaging": None,
-        "kanban": None,
         "automation": [],
         "errors": {},
     }
@@ -358,7 +326,6 @@ def _register_native_surfaces(ctx: Any) -> dict[str, Any]:
         for name, handler in (
             ("state", _rpc_state),
             ("surfaces", _rpc_surfaces),
-            ("sandbox", _rpc_sandbox),
         ):
             try:
                 reg_rpc(name, handler)
@@ -389,12 +356,6 @@ def _register_native_surfaces(ctx: Any) -> dict[str, Any]:
         out["messaging"] = mc.register_messaging_surfaces(ctx)
     except Exception as exc:
         out["errors"]["messaging"] = f"{type(exc).__name__}: {exc}"
-
-    try:
-        ks = _import_host_submodule("kanban_sync")
-        out["kanban"] = ks.register_kanban_hooks(ctx)
-    except Exception as exc:
-        out["errors"]["kanban"] = f"{type(exc).__name__}: {exc}"
 
     reg_bp = getattr(ctx, "register_automation_blueprint", None)
     if callable(reg_bp):
@@ -543,7 +504,7 @@ def _cold_boot_has_bus_state() -> bool:
 
 
 def register(ctx: Any) -> None:
-    """Register the 9 hive_* tools, 20 lifecycle/gate hooks, prompt section, provider, slash commands, skills, and teardown."""
+    """Register the 9 hive_* tools, 21 lifecycle/gate hooks, 1 middleware, prompt section, slash commands, skills, and teardown."""
     rt = _rs._rt
     _rs.set_plugin_ctx(ctx)
     _rs._install_relay_noise_filter()
@@ -639,9 +600,9 @@ def register(ctx: Any) -> None:
     except Exception as exc:
         _rs.logger.debug("hermes-swarm tool_request middleware registration skipped: %s", exc)
 
-    # Wave 28.21A: native surfaces — RPC, `hermes swarm` CLI, Slack/platform messaging
-    # cards, 8-hook Kanban sync, and Watchtower/Standup automation blueprints. Every
-    # registration degrades cleanly on an older host (never raises, never aborts load).
+    # Native surfaces: RPC, `hermes swarm` CLI, Slack/platform messaging cards,
+    # and Watchtower/Standup automation blueprints. Every registration degrades
+    # cleanly on an older host (never raises, never aborts load).
     try:
         _NATIVE_SURFACES.clear()
         _NATIVE_SURFACES.update(_register_native_surfaces(ctx))

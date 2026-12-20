@@ -311,7 +311,8 @@ function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false, storedSe
     queryKey: [ID, 'telemetry', viewer, scopeId || ''],
     queryFn: () => ctx.rest(`/telemetry?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`),
     enabled: Boolean(viewer && enabled),
-    refetchInterval: streaming ? TELEMETRY_STREAM_MS : 15000,
+    refetchInterval: () =>
+      typeof document !== 'undefined' && document.hidden ? false : streaming ? TELEMETRY_STREAM_MS : 15000,
     refetchOnWindowFocus: !streaming,
     staleTime: 8000,
     retry: 0
@@ -344,7 +345,8 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
       return mergeTranscriptData(cached, res, cacheKey, { isIncremental: afterId > 0 })
     },
     enabled: Boolean(enabled && viewer && member),
-    refetchInterval: streaming ? LANE_LIVE_MS : LANE_MS,
+    refetchInterval: () =>
+      typeof document !== 'undefined' && document.hidden ? false : streaming ? LANE_LIVE_MS : LANE_MS,
     refetchOnWindowFocus: !streaming,
     staleTime: streaming ? 8000 : 4000,
     retry: 0

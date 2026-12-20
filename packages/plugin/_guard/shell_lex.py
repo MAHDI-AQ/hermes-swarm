@@ -1673,7 +1673,7 @@ def _shell_mutating_operands(
 
     Both spellings matter: an absolute operand names a location outside the caller's lane on its
     own, while a relative operand names one only once it is resolved against the command's effective
-    cwd (`rm -rf ../repo/src`). Known launcher wrappers (``sudo``, ``cmd /c``, ``powershell -Command``)
+    cwd (`unlink ../repo/src`). Known launcher wrappers (``sudo``, ``cmd /c``, ``powershell -Command``)
     are skipped so the verb is resolved, never a flag or an argument; long-form PowerShell cmdlets and
     in-place editors resolve their file operands the same way as the POSIX spelling of the intent.
 
@@ -1813,7 +1813,7 @@ def _terminal_target_paths(
 
     ``include_relative=True`` additionally resolves verb operands and redirections that are relative
     in the command text against the command's effective cwd (``cd`` targets included), which is what
-    a worktree clamp needs: `rm -rf ../repo/src` only names a location outside the lane once it is
+    a worktree clamp needs: `unlink ../repo/src` only names a location outside the lane once it is
     anchored on the cwd the shell will run in. The default keeps the write-claim view (absolute
     operands, redirect targets, inline-interpreter literals) so claim bookkeeping is unchanged.
 

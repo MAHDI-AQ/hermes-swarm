@@ -152,21 +152,34 @@ def _resolve_loop_driver(loop_driver: Any = None) -> Any:
 
 
 # ── quota_cache.json reader (sub-millisecond, zero network) ──────────────────
+def _sdk_compat_mod() -> Any:
+    for name in (f"{_ROOT_PKG}._host.sdk_compat" if _ROOT_PKG else "", "_host.sdk_compat", "hermes_swarm_sdk_compat"):
+        if not name:
+            continue
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    for name in (f"{_ROOT_PKG}._host.sdk_compat" if _ROOT_PKG else "", "_host.sdk_compat"):
+        if not name:
+            continue
+        with contextlib.suppress(Exception):
+            return importlib.import_module(name)
+    return None
+
+
 def quota_cache_path() -> Path | None:
-    """``$HERMES_HOME/quota_cache.json`` through the env or the host's home helper."""
+    """``$HERMES_HOME/quota_cache.json`` via ``sdk_compat.hermes_home()``."""
     raw = str(os.environ.get("HERMES_HOME") or "").strip()
-    if not raw:
-        mod = sys.modules.get("hermes_constants")
-        if mod is None:
-            with contextlib.suppress(Exception):
-                mod = importlib.import_module("hermes_constants")
-        fn = getattr(mod, "get_hermes_home", None) if mod is not None else None
-        if callable(fn):
-            with contextlib.suppress(Exception):
-                raw = str(fn() or "").strip()
-    if not raw:
-        return None
-    return Path(raw) / QUOTA_CACHE_NAME
+    if raw:
+        return Path(raw) / QUOTA_CACHE_NAME
+    sdk = _sdk_compat_mod()
+    home_fn = getattr(sdk, "hermes_home", None) if sdk is not None else None
+    if callable(home_fn):
+        with contextlib.suppress(Exception):
+            home = home_fn()
+            if home is not None:
+                return Path(home) / QUOTA_CACHE_NAME
+    return None
 
 
 def reset_for_tests() -> None:
@@ -626,20 +639,8 @@ def _dedupe_routes(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _host_delegation_routes(ctx: Any) -> list[dict[str, Any]]:
-    # Optional sibling bridge from the parallel delegation wave, when present.
-    mod = sys.modules.get(f"{_ROOT_PKG}._host.delegation_compat") if _ROOT_PKG else None
-    if mod is None and _ROOT_PKG:
-        with contextlib.suppress(Exception):
-            mod = importlib.import_module(f"{_ROOT_PKG}._host.delegation_compat")
-    for fn_name in ("eligible_routes", "list_routes", "routes"):
-        fn = getattr(mod, fn_name, None) if mod is not None else None
-        if callable(fn):
-            with contextlib.suppress(Exception):
-                got = _routes_from_any(fn(ctx) if ctx is not None else fn())
-                if got:
-                    return got
     # Host config (dotted ctx.get_config first, then public config loader).
-    for key in ("delegation.backends.model_map.options", "delegation.backends.model_map.options", "delegation"):
+    for key in ("delegation.backends.model_map.options", "delegation"):
         raw = _cfg_get(ctx, key, None)
         if raw is not None:
             got = _routes_from_any(raw)

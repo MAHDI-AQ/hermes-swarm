@@ -74,22 +74,42 @@ def _tool_preview_str(tool_name: str, preview: Any, args: Any) -> str:
     return ""
 
 
-def _tool_emoji(tool_name: str) -> str:
-    try:
-        from agent.display import get_tool_emoji
+_TOOL_EMOJI_MAP: dict[str, str] = {
+    "read_file": "📖",
+    "view_file": "📖",
+    "write_file": "✏️",
+    "edit_file": "✏️",
+    "patch": "✏️",
+    "search_files": "🔍",
+    "grep_search": "🔍",
+    "find_by_name": "🔍",
+    "web_search": "🌐",
+    "web_extract": "🌐",
+    "terminal": "⚡",
+    "execute_code": "🐍",
+    "process": "⚙️",
+    "process_manage": "⚙️",
+    "delegate_task": "🤝",
+    "skill_view": "📚",
+    "skills_list": "📚",
+}
 
-        em = str(get_tool_emoji(tool_name or "") or "").strip()
-        if em:
-            return em
-    except Exception:
-        pass
-    low = (tool_name or "").lower()
+
+def _tool_emoji(tool_name: str) -> str:
+    low = (tool_name or "").strip().lower()
+    mapped = _TOOL_EMOJI_MAP.get(low)
+    if mapped:
+        return mapped
     if any(k in low for k in ("read", "view", "search", "grep", "find")):
         return "🔍"
     if any(k in low for k in ("write", "edit", "patch", "replace")):
         return "✏️"
     if any(k in low for k in ("term", "exec", "shell", "cmd")):
         return "⚡"
+    if low.startswith("browser") or "playwright" in low:
+        return "🌐"
+    if low.startswith("vision") or "image" in low:
+        return "👁️"
     if low.startswith("hive_"):
         return "🐝"
     return "🔧"

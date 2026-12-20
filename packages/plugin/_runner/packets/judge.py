@@ -206,8 +206,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "crash or error-precedence bug, or a failing test. Never FAIL for style, nitpicks, or unrequested features."
     )
     lines.append(
-        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...]). "
-        "Blocked? hive_post(to='coordinator', decision=True, message=...)."
+        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...]). "
+        "If blocked or missing information, submit outcome='needs_info' or 'blocked' with the exact gap in summary."
     )
     return "\n".join(lines)
 

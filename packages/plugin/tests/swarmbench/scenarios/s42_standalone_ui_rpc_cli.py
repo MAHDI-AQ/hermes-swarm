@@ -27,7 +27,6 @@ from .base import Case, Scenario, as_json
 
 init = load("__init__")
 plugin_api = load("dashboard.plugin_api")
-standalone_ui = load("dashboard.standalone_ui")
 sandbox = load("_host.sandbox_burst")
 
 
@@ -84,25 +83,9 @@ def run(room, case: Case) -> None:
     git(room.project, "commit", "-q", "-m", "base")
     room.launch("Ship standalone UI and RPC surfaces", paths=["README.md"], profile="P5")
 
-    # ── GET /ui shell: auth, boot budget, RPC marker, RTL locale ─────────────
+    # ── Retired standalone GET /ui shell + read-only /outbox & /room-settings ─
     routes = {r.path for r in plugin_api.router.routes}
-    case.check("ui_route_registered", "/ui" in routes and plugin_api.RPC_PROTOCOL == "plugin-rpc-v1", as_json(sorted(routes))[:300])
-    refused = plugin_api.ui(viewer="", request=None, response=None)
-    case.check("ui_refuses_unauthenticated_with_typed_envelope", isinstance(refused, dict) and refused.get("ok") is False, as_json(refused)[:300])
-    resp = plugin_api.ui(viewer="", request=_host(room.owner), response=None)
-    html = _body(resp)
-    size_kb = round(len(html.encode("utf-8")) / 1024.0, 1)
-    case.extras["ui"] = {"status": getattr(resp, "status_code", None), "bytes": len(html.encode("utf-8")), "budget": standalone_ui.INITIAL_BOOT_BUDGET_BYTES}
-    case.check("ui_shell_returns_200_html", getattr(resp, "status_code", 0) == 200 and "<!doctype html>" in html.lower(), str(getattr(resp, "status_code", None)))
-    case.check("ui_shell_mounts_cockpit_and_boot_contract", 'id="hermes-swarm-cockpit"' in html and 'id="hermes-swarm-boot"' in html and "plugin-rpc-v1" in html, html[:300])
-    case.check("ui_shell_is_ltr_english_by_default", '<html lang="en" dir="ltr">' in html, "en ltr")
-    case.check("ui_shell_under_400kb_boot_budget", len(html.encode("utf-8")) < standalone_ui.INITIAL_BOOT_BUDGET_BYTES == 400 * 1024, f"{size_kb} KB < 400 KB")
-    headers = getattr(resp, "headers", {}) or {}
-    case.check("ui_shell_sets_security_headers", str(headers.get("Content-Security-Policy") or "").startswith("default-src 'self'") and headers.get("X-Content-Type-Options") == "nosniff" and headers.get("Cache-Control") == "no-store", as_json(dict(headers))[:300])
-    rtl = plugin_api.ui(viewer="", request=_host(room.owner, locale="ar"), response=None)
-    rtl_html = _body(rtl)
-    case.check("ui_shell_serves_arabic_rtl", '<html lang="ar" dir="rtl">' in rtl_html and standalone_ui.locale_direction("ar-SA") == "rtl" and standalone_ui.locale_direction("en") == "ltr", "ar rtl")
-    case.check("ui_locale_metadata_rtl_flag", standalone_ui.locale_metadata("ar") == {"locale": "ar", "dir": "rtl", "rtl": True}, as_json(standalone_ui.locale_metadata("ar")))
+    case.check("ui_route_retired_and_cockpit_routes_mounted", "/ui" not in routes and "/outbox" in routes and "/room-settings" in routes, as_json(sorted(routes))[:300])
 
     # ── plugin-rpc-v1 handlers ────────────────────────────────────────────────
     state = init._rpc_state({}, session_id="sess-42")
@@ -141,15 +124,12 @@ def run(room, case: Case) -> None:
     desktop = Path(__file__).resolve().parents[4] / "desktop"
     index_js = (desktop / "src" / "14-index.js").read_text(encoding="utf-8")
     settings_js = (desktop / "src" / "13b-settings.js").read_text(encoding="utf-8")
-    standalone_js = (desktop / "src" / "13c-standalone.js").read_text(encoding="utf-8")
     bundle = (desktop / "plugin.js").read_text(encoding="utf-8")
     settings_event = "plugin.hermes-swarm.settings.changed"
     case.check("desktop_registers_settings_changed_event", settings_event in index_js and "ctx.onEvent(" in index_js, "14-index onEvent registration")
     case.check("settings_module_fans_out_reload_event", "hermes-swarm:settings-changed" in settings_js and "swarmSettingsRevision" in settings_js, "13b-settings fanout")
-    case.check("standalone_shell_subscribes_to_plugin_events", "ctx.onEvent" in standalone_js and "settings" in standalone_js, "13c-standalone subscription")
     case.check("committed_bundle_contains_settings_sync", settings_event in bundle and "hermes-swarm:settings-changed" in bundle, "plugin.js contains event wiring")
-    case.check("standalone_mount_contract_shipped", standalone_ui.INITIAL_BOOT_BUDGET_BYTES == 400 * 1024 and "hermes-swarm-standalone" in bundle and "__HERMES_SWARM_STANDALONE__" in bundle, "standalone mount contract in bundle")
-    case.check("standalone_ui_module_serves_boot_config", callable(getattr(standalone_ui, "render_ui_shell", None)) and json.loads(json.dumps(surfaces))["ok"] is True, "standalone renderer + serialisable rpc payload")
+    case.check("standalone_shim_retired", not (desktop / "src" / "13c-standalone.js").exists() and json.loads(json.dumps(surfaces))["ok"] is True, "retired 13c-standalone + serialisable rpc payload")
 
     _settle(room, case)
 

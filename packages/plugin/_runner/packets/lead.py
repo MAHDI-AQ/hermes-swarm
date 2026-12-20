@@ -33,7 +33,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "hive_spawn(name, role, brief, paths, workstream) with disjoint paths.",
         "- Launch a wave in one hive_spawn(workers=[{name, role, brief, paths}, ...]) call; never nest separate hive_spawn calls in one envelope.",
         f"- Keep your focus on contracts, lane status, and unblocking — leave {impl_noun} to specialists.",
-        "- Use Coordinator Helpers when the workstream is large: hive_task(action='request_helper', helper='planner'|'secretary'|'toolsmith'|'briefer'|'chore', brief=...).",
+        "- Request a stateless helper when needed: hive_task(action='request_helper', helper='toolsmith'|'briefer'|'chore', brief=...) "
+        "(or use hive_spawn for persistent 'planner'/'secretary' lanes).",
         "- Mentioning @name in hive_post wakes parked teammates; attach evidence via attachments=[...].",
         "- Have an independent verifier/breaker inspect completed work (PASS) before wrapping up; store contracts in hive_memory and deliverables in hive_artifact.",
         "- Close your sub-scope via hive_scope(action='close', summary=..., attachments=[...]) with complete proof to roll up to @coordinator.",

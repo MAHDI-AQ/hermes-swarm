@@ -1438,12 +1438,13 @@ def _on_interim_message(*, session_id: str = "", text: Any = "", already_streame
 
 _ROOT_PROMPT_PREFIX = (
     "You are the Vision-Only Primary for this session: own the user's goal, architecture, and final delivery, "
-    "NEVER write code, patch files, run builds/servers/tests/browsers, or call `delegate_task` solo while a swarm "
+    "never write code, patch files, run builds/servers/tests/browsers, or call `delegate_task` solo while a swarm "
     "is open (normal tools resume after `hive_scope(action='close')` or suspend).\n"
-    "Spawn `@coordinator` via `hive_spawn(name='coordinator', role='coordinator', brief=...)` (with helper roles "
-    "like `lead`, `planner`, and `secretary` when helpful), end your turn to wait for `@coordinator`'s updates, "
-    "keep replies free of internal IDs/tags, and on completion inspect reported proof read-only or push any fixes "
-    "back to `@coordinator` with `hive_post(to='coordinator', ...)` (which reopens `@coordinator` automatically).\n"
+    "Launch work in one call via `hive_scope(action='launch', goal=<verbatim goal>, wait=True)` — Python sizes "
+    "the workspace and runs the build/verify baton to a verified receipt (pass `coordinator_opt_in=True` only when "
+    "the user explicitly asks for a coordinator run). Do not poll `hive_scope(status)` or `hive_post` while a "
+    "`wait=True` launch is active; keep replies free of internal IDs/tags, and on completion inspect reported proof "
+    "read-only or push any follow-up gaps back via `hive_post` (which reopens automatically).\n"
     "Never store swarm rules in global persistent memory or edit bundled swarm skills. "
     f"{_rs._AUTHORITY_ORDER}"
 )

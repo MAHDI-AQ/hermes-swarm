@@ -30,7 +30,6 @@ init = load("__init__")
 commands = load("commands")
 loop_driver = load("loop_driver")
 janitor = load("_hygiene.repo_janitor")
-tdd_gate = load("_se.tdd_gate")
 wiki = load("_spaces.wiki")
 plugin_api = load("dashboard.plugin_api")
 routes_write = load("dashboard.routes_write")
@@ -287,17 +286,10 @@ def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     assert len(scopes) == 1, scopes
     scope_id = scopes[0]["scope_id"]
 
-    # Arrange close-time work: repo litter, a TDD snapshot whose test got modified, a failed
-    # step (so the post-close @kaizen trigger fires), and a remote SSH host for the report.
+    # Arrange close-time work: repo litter, a failed step (so the post-close @kaizen
+    # trigger fires), and a remote SSH host for the report.
     (ws / "tmp_wave295_probe.txt").write_text("scratch\n", encoding="utf-8")
     (ws / "debug_wave295.log").write_text("debug\n", encoding="utf-8")
-    tests_dir = ws / "tests"
-    tests_dir.mkdir(parents=True, exist_ok=True)
-    test_file = tests_dir / "test_calc.py"
-    test_file.write_text("def test_add():\n    assert 1 + 1 == 2\n", encoding="utf-8")
-    snapshot = tdd_gate.snapshot_test_files(ws)
-    tdd_gate.save_snapshot(ws, snapshot)
-    test_file.write_text("def test_add():\n    assert 2 + 2 == 4\n", encoding="utf-8")  # tampered
 
     dbp, conn = _conn(SID)
     try:
@@ -345,11 +337,11 @@ def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     assert report.get("woke"), report
     assert report.get("scope_id") == scope_id
 
-    # The persisted close_hooks report records the TDD tamper + SSH report.
+    # The persisted close_hooks report records the janitor, wiki, and SSH reports.
     report_path = ws / ".swarm" / "close_hooks" / f"{scope_id}.json"
     assert report_path.is_file(), f"close hooks must write their report at {report_path}"
     body = json.loads(report_path.read_text(encoding="utf-8"))
-    assert body["tdd_gate"]["ok"] is False and body["tdd_gate"]["violations"], body["tdd_gate"]
+    assert "tdd_gate" not in body
     assert body["repo_janitor"]["swept_count"] >= 2
     assert body["wiki"]["ok"] is True and body["ssh_devbox"]["ok"] is True
 

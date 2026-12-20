@@ -12,5 +12,5 @@ version: "0.30.0"
 - **Verify independently and clean up**: run real build/test/browser/rubric checks via non-author judges, resolve decisions through the 3-tier ladder (`worker -> @lead/@coordinator -> Primary -> human`), call `hive_submit`, stop background processes via `process_manage(action="kill")`, and retire settled lanes before closing.
 - **Profile hygiene**: never write swarm rules to `MEMORY.md`/`USER.md` or edit bundled skills/installed plugin files; never use role names as tool names or `delegate_task` inside a swarm.
 ```bash
-$ hive_task action=lease paths=["src/**"] && hive_submit status=done summary="<proof>"
+$ hive_task action=lease paths=["src/**"] && hive_submit outcome=done summary="<proof>"
 ```

@@ -1284,19 +1284,148 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
         return err_payload
 
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=swarm_ref)
-    if bus_path is None or not bus_path.exists():
-        return _auth._error_payload("no_room", "no_room")
+    root_id = ""
+    source_scope = ""
+    owner_err: dict[str, Any] | None = None
+    if bus_path is not None and bus_path.exists():
+        root_id, source_scope, owner_err = _auth._verify_root_owner_ro(
+            bus_path,
+            board,
+            swarm_ref,
+            eff_viewer,
+            aliases,
+            response,
+            denied_msg="refused: only the primary owner can fork a scope",
+            req_scope=req_scope,
+        )
+    else:
+        owner_err = _auth._error_payload("no_room", "no_room")
 
-    root_id, source_scope, owner_err = _auth._verify_root_owner_ro(
-        bus_path,
-        board,
-        swarm_ref,
-        eff_viewer,
-        aliases,
-        response,
-        denied_msg="refused: only the primary owner can fork a scope",
-        req_scope=req_scope,
-    )
+    # Cross-session archive fork (Past Swarms drawer in a new owner chat):
+    # Only when the target is an archived (closed) swarm in this profile's catalog AND the caller
+    # passes the owner-only archive gate (strictly blocking workers and unauthorized cross-room
+    # sessions with 403). Never bypasses 404 scope_not_found or active-swarm ownership.
+    cross_session_archive = False
+    if (
+        owner_err is not None
+        and swarm_ref
+        and owner_err.get("error_code") in ("forbidden", "no_room")
+    ):
+        bus_mod_chk = None
+        try:
+            bus_mod_chk = _auth._bus_module()
+        except Exception:
+            bus_mod_chk = None
+        gate_fn = getattr(bus_mod_chk, "archive_owner_check", None) if bus_mod_chk is not None else None
+        cat_get_fn = getattr(bus_mod_chk, "catalog_get", None) if bus_mod_chk is not None else None
+        rel_fn = getattr(bus_mod_chk, "lineage_db_for_relpath", None) if bus_mod_chk is not None else None
+        open_id_fn = getattr(bus_mod_chk, "archive_identity_conn", None) if bus_mod_chk is not None else None
+        if callable(gate_fn) and callable(cat_get_fn):
+            id_conn = None
+            if callable(open_id_fn):
+                try:
+                    id_conn = open_id_fn(eff_viewer, base_db_path=_auth._bus_db())
+                except Exception:
+                    id_conn = None
+            try:
+                gate = gate_fn(eff_viewer, conn=id_conn, base_db_path=_auth._bus_db()) or {}
+            finally:
+                _auth._close_quietly(id_conn)
+            if not gate.get("allowed"):
+                return _auth._refused_payload(
+                    "forbidden",
+                    str(gate.get("reason") or "refused: only the primary owner can fork a scope"),
+                    response=response,
+                    board=board,
+                )
+            cat_row = None
+            try:
+                cat_row = cat_get_fn(swarm_ref, base_db_path=_auth._bus_db())
+            except Exception:
+                cat_row = None
+            if isinstance(cat_row, dict):
+                cat_state = str(cat_row.get("state") or "").strip().lower()
+                if cat_state in ("", "open", "active"):
+                    return _auth._refused_payload(
+                        "forbidden",
+                        "refused: only the primary owner can fork an active swarm",
+                        response=response,
+                        board=board,
+                    )
+                arch_path: Path | None = None
+                rel = str(cat_row.get("db_relpath") or "").strip()
+                if rel and callable(rel_fn):
+                    try:
+                        arch_path = Path(rel_fn(rel, base_db_path=_auth._bus_db()))
+                    except Exception:
+                        arch_path = None
+                if arch_path is None:
+                    cand_base = _auth._bus_db()
+                    if cand_base.is_file():
+                        arch_path = cand_base
+                if arch_path is None or not arch_path.is_file():
+                    return _auth._error_payload(
+                        "not_found",
+                        f"archived database for {swarm_ref!r} is no longer on disk",
+                        response=response,
+                    )
+                arch_conn = None
+                try:
+                    arch_conn = _auth._open_ro(arch_path)
+                    root_row = arch_conn.execute(
+                        "SELECT scope_id, root_swarm_id, state, closed_ts, owner_session "
+                        "FROM scopes WHERE scope_id=? OR root_swarm_id=? ORDER BY depth ASC LIMIT 1",
+                        (swarm_ref, swarm_ref),
+                    ).fetchone()
+                    if root_row is not None:
+                        r_state = str(root_row["state"] or "").strip().lower()
+                        r_closed = (r_state not in ("", "open", "active")) or (root_row["closed_ts"] is not None)
+                        if not r_closed:
+                            return _auth._refused_payload(
+                                "forbidden",
+                                "refused: only the primary owner can fork an active swarm",
+                                response=response,
+                                board=board,
+                            )
+                        # Refuse if caller is a non-owner roster member inside the archived DB.
+                        is_member_elsewhere = False
+                        try:
+                            member_row = arch_conn.execute(
+                                "SELECT 1 FROM roster r JOIN scopes s ON s.scope_id = r.scope_id "
+                                "WHERE (r.child_session=? OR r.tip_session_id=? OR COALESCE(r.subagent_id,'')=?) "
+                                "  AND COALESCE(s.owner_session,'')<>? LIMIT 1",
+                                (eff_viewer, eff_viewer, eff_viewer, eff_viewer),
+                            ).fetchone()
+                            is_member_elsewhere = member_row is not None
+                        except sqlite3.Error:
+                            is_member_elsewhere = False
+                        if is_member_elsewhere:
+                            return _auth._refused_payload(
+                                "forbidden",
+                                "refused: only the primary owner can fork a scope",
+                                response=response,
+                                board=board,
+                            )
+                        arch_root = str(root_row["root_swarm_id"] or root_row["scope_id"])
+                        arch_scope, present = _auth._scope_in_room(arch_conn, arch_root, req_scope)
+                        if not present:
+                            return _auth._error_payload(
+                                "scope_not_found",
+                                f"scope {arch_scope!r} does not belong to this swarm",
+                                response=response,
+                            )
+                        bus_path = arch_path
+                        root_id = arch_root
+                        source_scope = arch_scope or arch_root
+                        owner_err = None
+                        cross_session_archive = True
+                        if response is not None:
+                            response.status_code = 200
+                except sqlite3.Error:
+                    pass
+                finally:
+                    _auth._close_quietly(arch_conn)
+
     if owner_err is not None:
         return owner_err
 
@@ -1317,17 +1446,25 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
         bus_mod = _auth._bus_module()
         fork_fn = getattr(bus_mod, "fork_scope_from_seq", None) if bus_mod is not None else None
         if callable(fork_fn):
-            fres = fork_fn(
-                conn,
-                source_scope,
-                at_seq,
-                override_goal=override_goal,
-                steer_note=steer_note or None,
-            )
+            fork_kwargs: dict[str, Any] = {
+                "override_goal": override_goal,
+                "steer_note": steer_note or None,
+            }
+            try:
+                sig = inspect.signature(fork_fn)
+                if "owner_session" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    fork_kwargs["owner_session"] = eff_viewer
+            except (TypeError, ValueError):
+                pass
+            fres = fork_fn(conn, source_scope, at_seq, **fork_kwargs)
             if isinstance(fres, dict):
                 out = {"ok": bool(fres.get("ok", True)), "source_scope_id": source_scope, "at_seq": at_seq, **fres}
             else:
                 out = {"ok": True, "source_scope_id": source_scope, "at_seq": at_seq, "forked_scope_id": str(fres)}
+            if cross_session_archive:
+                out["cross_session_archive"] = True
         else:
             import uuid as _uuid
 

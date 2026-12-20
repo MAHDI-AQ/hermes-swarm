@@ -747,8 +747,14 @@ def _stored_child_session_for_subagent(subagent_id: str, hints: tuple[str, ...] 
     if not sub_id:
         return ""
     try:
-        from agent.subagents.sessions import stored_child_session
-        from persistence_assembly import open_persistence, profile_scope
+        from . import host_adapter as _host
+
+        sp = _host.host_adapter().session_persistence
+        open_persistence = sp.open_persistence()
+        profile_scope = sp.profile_scope()
+        stored_child_session = sp.symbol("agent.subagents.sessions", "stored_child_session")
+        if not (callable(open_persistence) and callable(profile_scope) and callable(stored_child_session)):
+            return ""
 
         clean_hints = [str(h) for h in (hints or ()) if str(h or "").strip()]
         store = open_persistence(profile_scope())

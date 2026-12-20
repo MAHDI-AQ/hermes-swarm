@@ -30,9 +30,7 @@ from _kit import PLUGIN_DIR, load
 bus = load("bus")
 ssh_devbox = load("_devops.ssh_devbox")
 iac_guard = load("_devops.iac_guard")
-container_lease = load("_devops.container_lease")
 symbol_graph = load("_se.symbol_graph")
-tdd_gate = load("_se.tdd_gate")
 pr_autopilot = load("_se.pr_autopilot")
 steps_dag = load("_bus.steps_dag")
 
@@ -117,56 +115,6 @@ class _FakeRegister:
 # --------------------------------------------------------------------------- #
 # Direct-SSH remote devbox
 # --------------------------------------------------------------------------- #
-def test_remote_claim_keys_are_canonical_and_lock_conflicts(bus_env):
-    conn, scope_id = bus_env["conn"], bus_env["scope_id"]
-    remote = {"host": "devbox.example.com", "workdir": "/opt/app"}
-
-    # Canonical forms collapse `.` / `//` / backslashes into one key.
-    assert ssh_devbox.remote_claim_key("devbox.example.com", "./src//a.py") == ssh_devbox.remote_claim_key(
-        "devbox.example.com", "src/a.py"
-    )
-    assert ssh_devbox.remote_claim_key("devbox.example.com", "src\\nested\\b.py") == "ssh://devbox.example.com/src/nested/b.py"
-    with pytest.raises(ValueError):
-        ssh_devbox.normalize_remote_relpath("../escape.py")
-    with pytest.raises(ValueError):
-        ssh_devbox.remote_claim_key("-oProxyCommand=evil", "a.py")
-
-    first = ssh_devbox.acquire_remote_claim(bus, conn, scope_id, remote, "./src/a.py", "holder-a", ttl=120)
-    assert first["ok"] is True and first["remote_claim"] is True
-    assert first["key"] == "ssh://devbox.example.com/src/a.py"
-    assert first["ssh_host"] == "devbox.example.com" and first["remote_relpath"] == "src/a.py"
-
-    # A different SSH host with the same relative path is a different key (no conflict).
-    other_host = ssh_devbox.acquire_remote_claim(bus, conn, scope_id, "gpu-box.example.com", "src/a.py", "holder-gpu", ttl=120)
-    assert other_host["ok"] is True
-
-    # Same (host, relpath) from another teammate conflicts — even when spelled differently.
-    conflict = ssh_devbox.acquire_remote_claim(bus, conn, scope_id, remote, "src//./a.py", "holder-b", ttl=120)
-    assert conflict["ok"] is False
-    assert conflict.get("error_code") == "conflict" or "conflict" in str(conflict.get("error", "")).lower()
-
-    # A different path on the same host is free.
-    other_path = ssh_devbox.acquire_remote_claim(bus, conn, scope_id, remote, "src/b.py", "holder-b", ttl=120)
-    assert other_path["ok"] is True
-
-    conflicts = ssh_devbox.remote_claim_conflicts(bus, conn, scope_id, remote, ["src/a.py"], holder_session="holder-c")
-    assert conflicts and any(
-        (ssh_devbox.parse_remote_claim_key(c.get("item")) or {}).get("relpath") == "src/a.py" for c in conflicts
-    )
-
-    listed = ssh_devbox.list_remote_claims(bus, conn, scope_id)
-    assert len(listed) == 3
-    parsed = ssh_devbox.parse_remote_claim_key("ssh://devbox.example.com/src/a.py")
-    assert parsed and parsed["host"] == "devbox.example.com" and parsed["relpath"] == "src/a.py"
-    assert ssh_devbox.parse_remote_claim_key("src/local.py") is None
-
-    # Release frees the key for the next holder.
-    rel = ssh_devbox.release_remote_claim(bus, conn, scope_id, remote, "src/a.py", "holder-a")
-    assert rel["ok"] is True
-    takeover = ssh_devbox.acquire_remote_claim(bus, conn, scope_id, remote, "src/a.py", "holder-b", ttl=120)
-    assert takeover["ok"] is True
-
-
 def test_ssh_control_master_opts_and_session_env_registration():
     opts = ssh_devbox.ssh_control_master_opts("devbox.example.com", control_persist="10m", control_dir="~/.ssh")
     assert "ControlMaster=auto" in opts
@@ -360,80 +308,6 @@ def test_symbol_coupling_partitioner_groups_coupled_files(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# Red-first TDD gate
-# --------------------------------------------------------------------------- #
-class _SeqRunner:
-    def __init__(self, codes):
-        self.codes = list(codes)
-        self.calls = 0
-
-    def __call__(self, command, **kwargs):
-        self.calls += 1
-        code = self.codes[min(self.calls - 1, len(self.codes) - 1)]
-        return _Completed(code, "failed" if code else "passed", "")
-
-
-def test_red_first_tdd_gate_and_test_tamper_lock(tmp_path):
-    repo = tmp_path / "tdd"
-    _write(repo / "src" / "mod.py", "def value():\n    return 1\n")
-    _write(repo / "tests" / "test_mod.py", "def test_value():\n    assert True\n")
-
-    # 1. Base tests already pass -> coder is NOT unlocked.
-    already_green = tdd_gate.evaluate_tdd_gate(repo, "pytest -q", runner=_SeqRunner([0, 0]))
-    assert already_green["ok"] is False and already_green["gate"] == "red_first"
-    assert already_green["unlocked"] is False
-    assert "already pass" in already_green["red"]["reason"]
-
-    # 2. Failing base + passing head -> pass, and the test snapshot is recorded.
-    runner = _SeqRunner([1, 0])
-    gate = tdd_gate.evaluate_tdd_gate(repo, "pytest -q", base_sha="base123", runner=runner)
-    assert gate["ok"] is True and gate["gate"] == "passed"
-    assert gate["unlocked"] is True and gate["green"] is True and gate["tamper"]["ok"] is True
-    assert "tests/test_mod.py" in gate["snapshot"]
-    assert runner.calls == 2
-
-    # 3. Green head but tampered test (assertion weakened) -> tamper violation fails the gate.
-    snapshot = tdd_gate.snapshot_test_files(repo)
-    assert snapshot == gate["snapshot"]
-    _write(repo / "tests" / "test_mod.py", "def test_value():\n    assert 1 == 1\n")
-    tamper = tdd_gate.check_test_tamper(snapshot, repo)
-    assert tamper["ok"] is False and tamper["violations"][0]["kind"] == "modified"
-    tampered_gate = tdd_gate.evaluate_tdd_gate(
-        repo, "pytest -q", runner=_SeqRunner([1, 0]), snapshot=snapshot, head_result={"returncode": 0}
-    )
-    assert tampered_gate["ok"] is False and tampered_gate["gate"] == "test_tamper"
-
-    # 4. Deleted test file -> violation too.
-    locked = tdd_gate.snapshot_test_files(repo)
-    (repo / "tests" / "test_mod.py").unlink()
-    deleted = tdd_gate.check_test_tamper(locked, repo)
-    assert deleted["ok"] is False and deleted["violations"][0]["kind"] == "deleted"
-
-    # 5. Stateful gate flow: start() unlocks on red, verify() rejects tamper, accepts honest green.
-    _write(repo / "tests" / "test_mod.py", "def test_value():\n    assert True\n")
-    tgate = tdd_gate.TddGate(repo, "pytest -q", base_sha="base123", runner=_SeqRunner([1, 0]))
-    started = tgate.start()
-    assert started["ok"] is True and started["unlocked"] is True
-    _write(repo / "tests" / "test_mod.py", "def test_value():\n    assert True or False\n")
-    bad = tgate.verify(head_result={"returncode": 0})
-    assert bad["ok"] is False and bad["gate"] == "test_tamper"
-
-    # 6. Green head still failing -> green gate failure.
-    clean = tdd_gate.evaluate_tdd_gate(repo, "pytest -q", runner=_SeqRunner([1, 0]), head_result={"returncode": 1})
-    assert clean["ok"] is False and clean["green"] is False and clean["gate"] == "green"
-
-    # 7. Red-first disabled lets an already-green base proceed.
-    relaxed = tdd_gate.evaluate_tdd_gate(repo, "pytest -q", runner=_SeqRunner([0, 0]), require_red_first=False)
-    assert relaxed["ok"] is True and relaxed["unlocked"] is True
-
-    # 8. Snapshot persists/loads round-trip.
-    snap = tdd_gate.snapshot_test_files(repo)
-    out = tdd_gate.save_snapshot(repo, snap)
-    assert Path(out).is_file()
-    assert tdd_gate.load_snapshot(repo) == snap
-
-
-# --------------------------------------------------------------------------- #
 # IaC plan-to-Outbox guard
 # --------------------------------------------------------------------------- #
 def test_iac_guard_allows_plan_and_stages_mutations_to_outbox(tmp_path):
@@ -525,102 +399,6 @@ def test_iac_guard_allows_plan_and_stages_mutations_to_outbox(tmp_path):
     # Terraform plan summary parser.
     summary = iac_guard.plan_diff_summary("...\nPlan: 1 to add, 2 to change, 0 to destroy.\n")
     assert summary["add"] == 1 and summary["change"] == 2 and summary["destroy"] == 0
-
-
-# --------------------------------------------------------------------------- #
-# Container Compose lease / teardown
-# --------------------------------------------------------------------------- #
-def test_compose_project_port_lease_and_guaranteed_teardown(tmp_path):
-    name = container_lease.compose_project_name("scope/Main:1", "WS Alpha!")
-    assert name.startswith("swarm_") and len(name) <= 63
-    assert all(ch.islower() or ch.isdigit() or ch in "_-" for ch in name)
-    assert container_lease.compose_project_name("scope/Main:1", "WS Alpha!") == name  # deterministic
-    long_name = container_lease.compose_project_name("x" * 100, "y" * 100)
-    assert len(long_name) <= 63 and long_name.startswith("swarm_")
-
-    env = container_lease.compose_env("scope-1", "ws-1", port=21234)
-    assert env["COMPOSE_PROJECT_NAME"] == container_lease.compose_project_name("scope-1", "ws-1")
-    assert env["SWARM_PORT"] == "21234" and env["SWARM_SCOPE_ID"] == "scope-1"
-
-    manager = container_lease.PortLeaseManager(tmp_path / "leases.sqlite")
-    probe = lambda p: True  # noqa: E731 - hermetic host probe
-    first = manager.acquire("scope-1", "ws-1", preferred_port=21555, probe=probe)
-    assert first["ok"] is True and first["port"] == 21555
-    assert first["env"]["SWARM_PORT"] == "21555"
-    assert first["env"]["COMPOSE_PROJECT_NAME"] == container_lease.compose_project_name("scope-1", "ws-1")
-    busy = manager.acquire("scope-1", "ws-2", preferred_port=21555, probe=probe)
-    assert busy["ok"] is False and busy["error_code"] == "port_busy"
-    second = manager.acquire("scope-1", "ws-2", preferred_port=21556, probe=probe)
-    assert second["ok"] is True and second["port"] == 21556
-    auto = manager.acquire("scope-2", "ws-1", port_range=(23000, 23002), probe=probe)
-    assert auto["ok"] is True and 23000 <= auto["port"] <= 23002
-    assert len(manager.list_active()) == 3
-    # Exhaustion is reported, not guessed.
-    for idx in range(2):
-        more = manager.acquire(f"scope-ex-{idx}", "ws-1", port_range=(23000, 23002), probe=probe)
-        assert more["ok"] is True
-    exhausted = manager.acquire("scope-ex-3", "ws-1", port_range=(23000, 23002), probe=probe)
-    assert exhausted["ok"] is False and exhausted["error_code"] == "no_ports"
-
-    # Compose command shape + guaranteed teardown via context manager.
-    down_argv = container_lease.compose_command("scope-1", "ws-1", "down")
-    assert down_argv[:4] == ["docker", "compose", "-p", container_lease.compose_project_name("scope-1", "ws-1")]
-    assert "down" in down_argv and "-v" in down_argv and "--remove-orphans" in down_argv
-
-    calls: list[dict] = []
-
-    def compose_runner(argv, *, env=None, timeout=0):
-        calls.append({"argv": list(argv), "env": dict(env or {})})
-        return _Completed(0, "removed", "")
-
-    with container_lease.ComposeLease(
-        "scope-lease",
-        "ws-lease",
-        manager=manager,
-        preferred_port=21557,
-        probe=probe,
-        runner=compose_runner,
-    ) as lease:
-        assert lease.port == 21557 and lease.env["SWARM_PORT"] == "21557"
-        up = lease.up()
-        assert up["ok"] is True and "up" in up["command"] and "-d" in up["command"]
-        assert up["env"]["COMPOSE_PROJECT_NAME"] == container_lease.compose_project_name("scope-lease", "ws-lease")
-    teardown = lease.teardown_result
-    assert teardown is not None and teardown["ok"] is True
-    assert teardown["command"][-1] == "--remove-orphans" and "down" in teardown["command"] and "-v" in teardown["command"]
-    assert teardown["env"]["SWARM_PORT"] == "21557"
-    assert teardown["volumes_removed"] is True and teardown["orphans_removed"] is True
-    assert teardown["released_ports"] == [21557]
-    assert manager.list_active(scope_id="scope-lease", workstream_id="ws-lease") == []
-
-    # Teardown still runs and still releases the lease when compose itself fails.
-    def failing_runner(argv, *, env=None, timeout=0):
-        raise RuntimeError("docker daemon unavailable")
-
-    with container_lease.ComposeLease(
-        "scope-fail",
-        "ws-fail",
-        manager=manager,
-        preferred_port=21558,
-        probe=probe,
-        runner=failing_runner,
-    ) as lease2:
-        assert lease2.port == 21558
-    failed = lease2.teardown_result
-    assert failed is not None and failed["ok"] is False
-    assert "down" in failed["command"] and "-v" in failed["command"] and "--remove-orphans" in failed["command"]
-    assert failed["released_ports"] == [21558]
-    assert manager.list_active(scope_id="scope-fail", workstream_id="ws-fail") == []
-    assert manager.is_leased(21558) is False
-
-    # TTL expiry sweeps stale leases.
-    clock = [1000.0]
-    ttl_mgr = container_lease.PortLeaseManager(tmp_path / "ttl.sqlite", clock=lambda: clock[0])
-    held = ttl_mgr.acquire("scope-ttl", "ws-1", preferred_port=21600, ttl=10, probe=probe)
-    assert held["ok"] is True
-    clock[0] += 20.0
-    reclaimed = ttl_mgr.acquire("scope-ttl2", "ws-1", preferred_port=21600, ttl=10, probe=probe)
-    assert reclaimed["ok"] is True and reclaimed["port"] == 21600
 
 
 # --------------------------------------------------------------------------- #

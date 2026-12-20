@@ -232,8 +232,8 @@ def test_register_exposes_namespaced_skills_and_tool_request_middleware(env):
         assert path == PLUGIN_DIR / "skills" / name / "SKILL.md" and path.is_file()
         assert desc and fm and fm.get("version")
     assert ctx.middlewares.get("tool_request") == [mw.on_tool_request]
-    # Existing 20-hook + 9-tool contract stays untouched.
-    assert len(ctx.hooks) == 29 and len(ctx.tools) == 9
+    # 21 live hooks + 9 tools contract (8 retired dead Kanban observer hooks removed).
+    assert len(ctx.hooks) == 21 and len(ctx.tools) == 9
 
 
 # ── 3. pre_tool owns path virtualization + populates middleware_trace ────────

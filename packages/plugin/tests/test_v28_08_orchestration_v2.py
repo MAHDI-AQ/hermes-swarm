@@ -38,7 +38,6 @@ profiles = load("_bus.profiles")
 shared_context = load("_runner.shared_context")
 work_packet_mod = load("_runner.work_packet")
 chore_crew = load("_runner.chore_crew")
-bounty = load("_protocols.bounty_board")
 outer_loop = load("_runner.outer_loop")
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
@@ -500,76 +499,6 @@ def test_shared_context_cuts_duplicate_read_and_rg_calls_by_at_least_35_pct(tmp_
     assert cache.reduction_pct(naive_calls=total) >= 35.0
     assert cache.covered("read_file", {"path": "src/alpha.py"}) is True
     assert cache.covered("rg", {"pattern": "nonexistent_symbol_xyz"}) is False
-
-
-# ── Open Bounty Board racing ─────────────────────────────────────────────────
-
-
-def test_open_bounty_races_and_instantly_cancels_siblings(env):
-    _seed(env)
-    root, conn = env.root, env.conn
-    opened = bounty.open_bounty(
-        conn, root, "find auth token verifier",
-        strategies=["direct_scan", "symbol_search", "dependency_trace"],
-        created_by="owner1",
-        evidence_cmd="pytest -q",
-    )
-    assert opened["ok"] is True, opened
-    assert 2 <= opened["racer_count"] <= 4
-    assert opened["race_group"].startswith("bounty:")
-    steps = opened["steps"]
-    assert len(steps) == 3
-    assert len({s["strategy"] for s in steps}) == 3
-    step_rows = {int(s["step_id"]): s for s in bus.step_list(conn, root)}
-    for s in steps:
-        row = step_rows[int(s["step_id"])]
-        assert row["race_group"] == opened["race_group"]
-        pkt = json.loads(row["work_packet_json"])
-        assert pkt["read_only"] is True and pkt["bounty_id"] == opened["bounty_id"]
-    # Simulate active racer sessions.
-    for idx, s in enumerate(steps):
-        conn.execute(
-            "UPDATE steps SET child_session=?, status='active' WHERE scope_id=? AND step_id=?",
-            (f"racer-{idx}", root, int(s["step_id"])),
-        )
-    conn.commit()
-
-    hub = event_hub.EVENT_HUB
-    sub_id, sync_ev = hub.subscribe_sync(root, event_types={"step.cancelled", "bounty.cancelled"})
-    cancelled_hook: list[tuple[str, str]] = []
-    winner = steps[0]["step_id"]
-    res = bounty.claim_bounty_proof(
-        conn, root, opened["bounty_id"], winner,
-        "src/auth.py:10 verify_token() proves it",
-        verified=True,
-        by_session="racer-0",
-        canceller=lambda scope_id, cs, item: cancelled_hook.append((scope_id, cs)),
-    )
-    hub.unsubscribe_sync(sub_id)
-    assert res["ok"] is True and res["accepted"] is True, res
-    assert res["state"] == "won" and res["winner_step_id"] == winner
-    assert res["cancelled_count"] == 2
-    assert res["instant"] is True
-    assert sync_ev.is_set(), "EVENT_HUB must wake subscribers immediately"
-    assert sorted(cs for _, cs in cancelled_hook) == ["racer-1", "racer-2"]
-    live = {int(s["step_id"]): str(s["status"]) for s in bus.step_list(conn, root)}
-    assert live[winner] == "done"
-    for s in steps[1:]:
-        assert live[int(s["step_id"])] == "skipped"
-    state = bounty.bounty_state(conn, root, opened["bounty_id"])
-    assert state["state"] == "won" and state["cancelled_count"] == 2
-    assert [b["bounty_id"] for b in bounty.bounty_board(conn, root)] == [opened["bounty_id"]]
-    # A second proof is ignored — the bounty already has a winner.
-    again = bounty.claim_bounty_proof(conn, root, opened["bounty_id"], steps[1]["step_id"], "late proof")
-    assert again["ok"] is True and again.get("already_closed") is True and again["cancelled_count"] == 0
-
-
-def test_bounty_hook_is_noop_for_non_bounty_race_group(env):
-    _seed(env)
-    root, conn = env.root, env.conn
-    st = bus.step_create(conn, root, name="plain-race", role_profile="researcher", race_group="ordinary")
-    res = bounty.bounty_on_step_completed(conn, root, st, "ordinary")
-    assert res == {"ok": True, "bounty": False}
 
 
 def test_post_wave_outer_loop_runs_chore_sweep_and_records_it(env, tmp_path):

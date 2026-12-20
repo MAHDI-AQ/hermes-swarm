@@ -238,13 +238,12 @@ def preflight_home(home: Path) -> None:
         text, _had_bom, _raw = _read_config(cfg)
         _assert_no_duplicate_top_level_keys(text, cfg)
 
-IGNORE = shutil.ignore_patterns(
+_COMMON_IGNORE_PATTERNS = (
     "__pycache__",
     "*.pyc",
     "*.pyo",
     ".pytest_cache",
     "tests",
-    "src",
     "build.mjs",
     ".plugin-under-test.mjs",
     ".sdk-stub.mjs",
@@ -258,6 +257,22 @@ IGNORE = shutil.ignore_patterns(
     ".hermes-tmp.*",
     MANIFEST_FILENAME,
 )
+PLUGIN_IGNORE = shutil.ignore_patterns(*_COMMON_IGNORE_PATTERNS)
+DESKTOP_IGNORE = shutil.ignore_patterns(*_COMMON_IGNORE_PATTERNS, "src")
+# Backwards-compatible default ignore (no longer strips ``src`` from non-desktop trees).
+IGNORE = PLUGIN_IGNORE
+
+
+def _ignore_for_source(src: Path):
+    """Scope the ``src`` ignore strictly to the desktop bundle tree, never ``PLUGIN_SRC``."""
+    try:
+        if src.resolve() == DESKTOP_SRC.resolve():
+            return DESKTOP_IGNORE
+    except OSError:
+        pass
+    if src.name == "desktop" and (src / "plugin.js").is_file() and (src / "build.mjs").is_file():
+        return DESKTOP_IGNORE
+    return PLUGIN_IGNORE
 PRUNE_ON_INSTALL = frozenset({".pytest_cache", "tests", ".plugin-under-test.mjs", ".sdk-stub.mjs", ".DS_Store"})
 BRIDGE_DIRS = ("hermes-swarm-bridge", "antigravity-hermes-bridge")
 QUARANTINE_DIRNAME = ".hermes-swarm-quarantine"
@@ -1395,7 +1410,7 @@ def copy_tree(src: Path, dst: Path, dry: bool, *, version: str = "") -> list[str
 
     # Step 1: Stage complete clean tree + manifest
     try:
-        shutil.copytree(src, staging, ignore=IGNORE)
+        shutil.copytree(src, staging, ignore=_ignore_for_source(src))
         staged_files = _collect_tree_files(staging, exclude_manifest=True)
         staged_hashes = {rel: _sha256_file(fpath) for rel, fpath in staged_files.items()}
         manifest_ver = _detect_tree_version(staging, fallback=version)
@@ -1587,8 +1602,9 @@ def _verify_target_tree(target_dst: Path, target_src: Path, label: str, issues: 
             issues.append(f"invalid install manifest root type ({label}): {manifest_path}")
 
     # When run from the repo, ALSO compare directly against repo source files
+    ignore_fn = _ignore_for_source(target_src)
     if target_src.is_dir():
-        src_files = _collect_tree_files(target_src, ignore=IGNORE, exclude_manifest=True)
+        src_files = _collect_tree_files(target_src, ignore=ignore_fn, exclude_manifest=True)
         for rel, src_file in sorted(src_files.items()):
             inst_file = target_dst / Path(*rel.split("/"))
             if not inst_file.is_file():
@@ -1601,7 +1617,7 @@ def _verify_target_tree(target_dst: Path, target_src: Path, label: str, issues: 
                     f"SHA-256 mismatch vs repo ({label}): {rel} "
                     f"(repo {src_sha[:12]}..., installed {inst_sha[:12]}...)"
                 )
-        dst_files = _collect_tree_files(target_dst, ignore=IGNORE, exclude_manifest=True)
+        dst_files = _collect_tree_files(target_dst, ignore=ignore_fn, exclude_manifest=True)
         extra_files = sorted(set(dst_files.keys()) - set(src_files.keys()))
         for extra_rel in extra_files:
             issues.append(f"unexpected stale file in install ({label}): {extra_rel}")
@@ -1747,12 +1763,14 @@ def verify_install(home: Path) -> int:
         plugin_dst / "__init__.py",
         plugin_dst / "board_state.py",
         plugin_dst / "dashboard" / "plugin_api.py",
-        plugin_dst / "dashboard" / "standalone_ui.py",
         desktop_dst / "plugin.js",
         desktop_dst / ".hermes-package.json",
     ):
         if not req.is_file():
             issues.append(f"missing file: {req}")
+    repo_desktop_js = DESKTOP_SRC / "plugin.js"
+    if DESKTOP_SRC.is_dir() and not repo_desktop_js.is_file():
+        issues.append(f"missing desktop bundle: {repo_desktop_js}")
 
     for sdir in skills:
         sfile = home / "skills" / sdir.name / "SKILL.md"
@@ -1781,6 +1799,19 @@ def verify_install(home: Path) -> int:
             issues.append(f"corrupt desktop manifest: {desktop_dst / '.hermes-package.json'} ({exc})")
     if py_yaml_ver and pkg_ver and py_yaml_ver != pkg_ver:
         issues.append(f"version mismatch: plugin.yaml={py_yaml_ver} vs .hermes-package.json={pkg_ver}")
+    desktop_js = desktop_dst / "plugin.js"
+    if desktop_js.is_file():
+        try:
+            js_head = desktop_js.read_text(encoding="utf-8", errors="replace")
+            m_js = re.search(r"PLUGIN_VERSION_FALLBACK\s*=\s*['\"]([^'\"]+)['\"]", js_head)
+            js_ver = m_js.group(1).strip() if m_js else ""
+        except Exception as exc:  # noqa: BLE001
+            js_ver = ""
+            issues.append(f"unreadable desktop bundle: {desktop_js} ({exc})")
+        if not js_ver:
+            issues.append(f"missing embedded version in desktop bundle: {desktop_js}")
+        elif py_yaml_ver and js_ver != py_yaml_ver:
+            issues.append(f"version mismatch: plugin.yaml={py_yaml_ver} vs desktop/plugin.js={js_ver}")
     for sdir in skills:
         sfile = home / "skills" / sdir.name / "SKILL.md"
         if sfile.is_file():

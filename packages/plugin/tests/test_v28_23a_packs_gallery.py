@@ -31,7 +31,6 @@ packs = load("_spaces.packs")
 cascade = load("_spaces.cascade")
 steps_dag = load("_bus.steps_dag")
 workflow_engine = load("_protocols.workflow_engine")
-casting = load("_protocols.casting")
 anti_slop = load("_oracles.anti_slop")
 postures = load("_oracles.postures")
 commands = load("commands")
@@ -128,7 +127,7 @@ def _all_text(doc: dict) -> str:
 
 def _fresh_project(tmp_path: Path, name: str) -> Path:
     project = tmp_path / name / "project"
-    project.mkdir(parents=True, exist_ok=True)
+    (project / ".swarm").mkdir(parents=True, exist_ok=True)
     return project
 
 
@@ -305,18 +304,13 @@ def test_imported_packs_load_in_cascade_workflows_casting_and_antislop(gallery_e
             assert cfg["remote_ssh"]["host"] == "gpu-devbox"
             assert cfg["remote_ssh"]["control_persist"] == "10m"
 
-        # Every imported role is a castable persona with YAML frontmatter bound to one skeleton.
+        # Every imported role has valid YAML frontmatter and loads cleanly in the cascade.
         role_stems = [Path(rel).stem for rel in files if rel.startswith("roles/") and rel.endswith(".md")]
         assert role_stems, f"{name}: no roles"
         for stem in role_stems:
             assert casc["roles"][stem] == files[f"roles/{stem}.md"]
             text = files[f"roles/{stem}.md"]
             assert text.startswith("---\n") and "\n---\n" in text, f"{name}:{stem} missing YAML frontmatter"
-            persona = casting.cast_persona(stem, project_root=str(project))
-            assert persona["ok"] is True, f"{name}:{stem} cast failed: {persona.get('error')}"
-            assert persona["skeleton"] in SKELETONS
-            assert persona["confinement"]["skeleton_locked"] is True
-            assert persona["confinement"]["violations"] == []
 
         # Every imported workflow normalizes, loads through the one workflow engine and casts cleanly.
         wf_names: list[str] = []

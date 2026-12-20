@@ -31,13 +31,13 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 
 | path | what |
 |---|---|
-| `packages/plugin/plugin.yaml` | Canonical plugin manifest (`version: "0.27.1"`), tools, hooks, commands, and `config_schema` |
+| `packages/plugin/plugin.yaml` | Canonical plugin manifest (single source of truth for version), tools, hooks, commands, and `config_schema` |
 | `packages/plugin/bus.py` | SQLite store (`swarm_bus.db`): scopes, members, steps, messages, notes, claims, verdicts, artifacts |
 | `packages/plugin/board_state.py` | Board API v3 state builder (`API_VERSION = 3`): workstreams, `runtime_liveness`/orphans, `needs_you`, `claim_history`, `verdicts` |
 | `packages/plugin/tools.py` | The 9 `hive_*` tool handlers; every handler returns a JSON string |
 | `packages/plugin/__init__.py` | Lifecycle hooks (`subagent_start/stop`, `pre_llm_call`, `post_compaction`, etc.) & `/swarm*` commands |
 | `packages/plugin/dashboard/plugin_api.py` | FastAPI gateway router `/api/plugins/hermes-swarm/`: `/state`, event-driven SSE `/events`, WS `/ws`, `/flamegraph`, `/say` |
-| `packages/desktop/src/*.js` + `build.mjs` | Modular ES source bundled cleanly into `packages/desktop/plugin.js` (`composer.top` band + 5-tab ADE cockpit) |
+| `packages/desktop/src/*.js` + `build.mjs` | Modular ES source bundled cleanly into `packages/desktop/plugin.js` (`composer.top` band + 6-tab ADE cockpit: Overview, Board, Members, Files, Graph, Past) |
 | `packages/plugin/skills/` | Bundled `swarm` and `swarm-cooperation` skills installed to `$HERMES_HOME/skills/` |
 | `scripts/install.py` + `scripts/uninstall.py` | Idempotent installer/uninstaller & `--verify` parity check |
 

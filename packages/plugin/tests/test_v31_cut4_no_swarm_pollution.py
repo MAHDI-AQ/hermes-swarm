@@ -34,7 +34,6 @@ live_wiring = load("_hooks.live_wiring")
 wiki = load("_spaces.wiki")
 cascade = load("_spaces.cascade")
 spawn = load("_runner.spawn")
-container_lease = load("_devops.container_lease")
 
 
 @pytest.fixture()
@@ -198,14 +197,6 @@ def test_clean_repo_spawn_and_container_lease_write_externally(isolated_env, mon
     assert not (repo / ".swarm").exists()
     assert not (git_info / "exclude").exists()
 
-    # ComposeLease default port lease DB routes externally when cwd is a clean repo.
-    monkeypatch.chdir(repo)
-    lease = container_lease.ComposeLease(scope_id, "ws-1", probe=lambda _p: True, runner=lambda *a, **kw: {"ok": True})
-    with lease:
-        assert Path(lease.manager.db_path) == expected_dir / "port_leases.sqlite"
-        assert Path(lease.manager.db_path).is_file()
-    assert not (repo / ".swarm").exists()
-
 
 def test_preexisting_swarm_dir_or_in_repo_opt_in_preserves_in_repo_paths(isolated_env, monkeypatch):
     home = isolated_env["home"]
@@ -236,9 +227,3 @@ def test_preexisting_swarm_dir_or_in_repo_opt_in_preserves_in_repo_paths(isolate
         conn.close()
     assert Path(out["report_path"]) == repo / ".swarm" / "close_hooks" / f"{scope_id}.json"
     assert Path(out["wiki"]["path"]) == repo / ".swarm" / "wiki" / "INDEX.md"
-
-    # ComposeLease also respects pre-existing <cwd>/.swarm/.
-    monkeypatch.chdir(repo)
-    lease = container_lease.ComposeLease(scope_id, "ws-1", probe=lambda _p: True, runner=lambda *a, **kw: {"ok": True})
-    with lease:
-        assert Path(lease.manager.db_path) == repo / ".swarm" / "port_leases.sqlite"

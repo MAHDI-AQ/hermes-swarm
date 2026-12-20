@@ -80,19 +80,11 @@ capabilities:
     - pre_approval_request
     - post_approval_response
     - gateway_platform_event
-    - kanban_task_claimed
-    - kanban_task_completed
-    - kanban_task_blocked
-    - on_kanban_worker_spawned
-    - on_kanban_worker_exited
-    - on_kanban_worker_stale_claim
-    - on_kanban_task_updated
-    - on_kanban_dispatch_tick
   provides_middleware:
     - tool_request
   requires_env: []
 known_issues:
-  - The catalog install of subdir packages/plugin ships the agent half (9 hive_* tools, 29 hooks, commands, skills, dashboard routes); the optional desktop cockpit lives at packages/desktop/plugin.js and is installed separately by scripts/install.py.
+  - The catalog install of subdir packages/plugin ships the agent half (9 hive_* tools, 21 hooks, commands, skills, dashboard routes); the optional desktop cockpit lives at packages/desktop/plugin.js and is installed separately by scripts/install.py.
   - Guarded try/except fallback imports of older host internals exist for hosts without the current public seam (agent.subagents.*, agent.title_generator, agent.usage_pricing, agent.display, agent.daemon_pool, tools.calls, tools.env_var_tools, hermes_cli.profiles); they never run on a host that exposes the public plugin API.
   - The v0.30.0 generalization matrix (docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md) reached hidden parity and blind-rubric B>=A on all four archetypes but missed wall/tool/token targets on all four; the lean canary path is not the default topology across archetypes.
   - The installer script in this repository needs PyYAML; the plugin itself declares zero Python dependencies in pyproject.toml.

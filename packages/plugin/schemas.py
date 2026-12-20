@@ -70,7 +70,7 @@ HIVE_SUBMIT = {
             "outcome": {
                 "type": "string",
                 "enum": ["done", "pass", "fail", "blocked", "needs_info"],
-                "description": "Builders: done/blocked; judges: pass/fail/needs_info.",
+                "description": "Builders: done/blocked; judges: pass/fail/needs_info/blocked.",
             },
             "step_id": {"type": "integer"},
             "summary": _s(),
@@ -92,9 +92,13 @@ HIVE_POST = {
     "parameters": {
         "type": "object",
         "properties": {
-            "to": {"type": "string", "description": "'@api', '@parent', 'all', 'human'."},
+            "to": {"type": "string", "description": "'@name', '@parent', 'all', 'human'."},
             "message": _s(),
-            "kind": {"type": "string", "enum": ["info", "need_decision", "verdict", "steer"]},
+            "kind": {
+                "type": "string",
+                "enum": ["info", "need_decision", "verdict", "steer"],
+                "description": "Use need_decision for blockers/escalations.",
+            },
             "attachments": _ATTACHMENTS_PROP,
             "reply_to": {"type": "integer"},
             "thread_id": _s(),
@@ -220,7 +224,7 @@ _STEP_ITEM_SCHEMA = {"type": "object", "properties": _STEP_ITEM_PROPS, "required
 
 HIVE_TASK = {
     "name": "hive_task",
-    "description": "DAG view; claim/plan/split/reparent/skip/requeue; leases; checkpoint; request_helper.",
+    "description": "DAG view; claim/plan/split/reparent/skip/requeue; leases; checkpoint; request_helper (toolsmith/briefer/chore).",
     "parameters": {
         "type": "object",
         "properties": {
@@ -291,7 +295,7 @@ HIVE_REVIEW = {
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": "Launch and manage swarm scopes: launch(goal, wait=True) runs maker->verifier to a receipt; resume continues a wait.",
+    "description": "Launch/manage swarms: launch(goal, wait=True) runs maker->verifier to receipt; resume waits; close wraps up.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -309,13 +313,17 @@ HIVE_SCOPE = {
             "goal": {"type": "string", "description": "launch/open: the full task, spec included."},
             "steps": {
                 "type": "array",
-                "description": "Optional launch DAG [{role, objective, paths, depends_on_indices}]; omit on standard tasks (maker->verifier is built for you).",
+                "description": "Optional launch DAG [{role, objective, paths, depends_on_indices}]; omit on standard tasks (maker->verifier is auto-built).",
                 "items": {"type": "object"},
             },
             "pin_sources": {"type": "array", "description": "Spec/contract file paths to pin verbatim."},
             "scope_id": _s(),
             "target": {"type": ["string", "null"]},
-            "mode": {"type": "string", "enum": ["bounded", "metric", "overnight"]},
+            "mode": {
+                "type": "string",
+                "enum": ["bounded", "metric", "overnight"],
+                "description": "Campaign mode; coordinator opt-in uses coordinator_opt_in=true.",
+            },
             "wait": {"type": "boolean", "default": True, "description": "launch/resume: block until the verified receipt (default true)."},
             "force": _b(),
         },
@@ -474,8 +482,8 @@ MICRO_REVIEW = _micro(
 )
 MICRO_SCOPE = _micro(
     "hive_scope",
-    "Manage swarms: status/list/close/reopen/resize/retire/approve/campaign.",
-    {"action": {"type": "string", "enum": ["status", "list", "open", "close", "reopen", "retire", "cancel", "resize", "integrate", "approvals_list", "approval_resolve", "history"]}, "target": _s(), "scope_id": _s(), "goal": _s(), "intent": _s(), "summary": _s(), "reason": _s()},
+    "Manage swarms: launch/resume/status/list/close/reopen/resize/retire/approve/campaign.",
+    {"action": {"type": "string", "enum": ["launch", "resume", "status", "list", "open", "close", "reopen", "retire", "cancel", "resize", "integrate", "approvals_list", "approval_resolve", "history"]}, "target": _s(), "scope_id": _s(), "goal": _s(), "wait": _b(), "summary": _s(), "reason": _s()},
     ("action",),
 )
 MICRO_SPAWN = _micro(

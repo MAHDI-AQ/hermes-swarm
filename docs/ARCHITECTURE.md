@@ -49,30 +49,37 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `e640065`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `a50d119`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
 
 | Area | Files | LOC |
 |---|---:|---:|
-| `packages/plugin/*.py` (top level) | 19 | 10,983 |
+| `packages/plugin/*.py` (top level) | 19 | 10,950 |
+| `_board/` | 14 | 12,414 |
+| `_brain/` | 8 | 5,862 |
 | `_bus/` | 26 | 32,614 |
-| `_board/` | 14 | 12,293 |
-| `_guard/` | 9 | 6,841 |
-| `_hooks/` | 19 | 21,470 |
-| `_host/` | 8 | 5,233 |
+| `_devops/` | 3 | 1,327 |
+| `_guard/` | 9 | 6,842 |
+| `_hooks/` | 19 | 21,484 |
+| `_host/` | 6 | 4,854 |
 | `_hub/` | 5 | 3,018 |
+| `_hygiene/` | 7 | 3,126 |
 | `_oracles/` | 14 | 9,329 |
 | `_policies/` | 7 | 3,994 |
-| `_runner/` | 32 | 33,264 |
+| `_protocols/` | 4 | 2,416 |
+| `_runner/` | 32 | 33,257 |
+| `_se/` | 3 | 937 |
+| `_spaces/` | 10 | 6,562 |
+| `_stewards/` | 10 | 4,359 |
 | `_tools/` | 13 | 21,034 |
 | `_watchdog/` | 7 | 5,100 |
-| `dashboard/` | 8 | 7,825 |
-| `scripts/` | 9 | 6,004 |
-| `packages/desktop/src/` | 32 | 30,749 |
-| `packages/plugin/tests/` | 236 | 109,860 |
-| **runtime Python (no tests)** | **234** | **202,810** |
+| `dashboard/` | 7 | 7,963 |
+| `scripts/` | 9 | 6,042 |
+| `packages/desktop/src/` | 31 | 30,447 |
+| `packages/plugin/tests/` | 238 | 109,227 |
+| **runtime Python (no tests)** | **223** | **197,442** |
 
 `store_schema.py`: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables in `ALL_TABLES` (measured by import, not transcribed).
 <!-- END GENERATED INVENTORY -->

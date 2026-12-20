@@ -2794,5 +2794,57 @@ globalThis.__HSW_ATOM.current = {
   pastSwarm: {}
 }
 
+// ── v31 Phase C/D: DiagnosticsBanner, consolidated Board2 CSS, AttentionZoneReceipt & Outbox ──
+const diagState = makeState('all')
+diagState.status = {
+  ...(diagState.status || {}),
+  closed: false,
+  waiting_reason: { code: 'awaiting_human_decision', label: 'Waiting for your decision', detail: { open_decisions: 1 } },
+  config_warnings: { yaml: 'parse_error', internal_warnings: 1, message: 'config.yaml is not valid YAML' }
+}
+diagState.git_landed_sha = 'abc123def4567890'
+diagState.active_scope = { ...(diagState.active_scope || {}), git_landed_sha: 'abc123def4567890' }
+diagState.attention_zones = {
+  red: [{ id: 'r1', kind: 'security', title: 'auth.py', detail: 'Check token check' }],
+  yellow: [{ id: 'y1', kind: 'docs', title: 'README.md', why: 'Updated usage' }],
+  green: [{ id: 'g1', kind: 'test', title: 'tests/test_a.py' }],
+  counts: { red: 1, yellow: 1, green: 1, total: 3 },
+  parked_followups: [],
+  momentum_chips: []
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: diagState, isError: false }
+}
+const diagHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v31 DiagnosticsBanner renders OBS-05 waiting_reason and SILENT-01 config_warnings in Overview chrome',
+  diagHtml.includes('data-hsw-diagnostics="1"') &&
+    diagHtml.includes('data-hsw-waiting-reason="awaiting_human_decision"') &&
+    diagHtml.includes('Waiting for your decision') &&
+    diagHtml.includes('data-hsw-config-warning="parse_error"') &&
+    diagHtml.includes('config.yaml is not valid YAML')
+)
+check(
+  'v31 ReversibilityStrip renders Undo merge and AttentionZoneReceipt from backend git_landed_sha + attention_zones',
+  diagHtml.includes('data-rev-action="undo"') &&
+    diagHtml.includes('data-attention-zones="1"') &&
+    diagHtml.includes('data-attention-zone="red"') &&
+    diagHtml.includes('data-hsw-momentum-chip="approve_all"')
+)
+
+globalThis.__HSW_ATOM.current = {
+  expanded: { 'stored-this-chat': true },
+  tab: { 'stored-this-chat': 'board' },
+  scopeId: {},
+  openSteps: {},
+  pastSwarm: {}
+}
+const boardDiagHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v31 Board2 CSS folded into 12-styles.js (no inline <style id="hsw-board2-style">)',
+  !boardDiagHtml.includes('id="hsw-board2-style"') && !boardDiagHtml.includes('data-hsw-board2')
+)
+
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

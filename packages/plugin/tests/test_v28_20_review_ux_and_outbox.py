@@ -498,7 +498,8 @@ def test_desktop_sources_wire_review_ux_and_outbox():
     md = (PLUGIN_DIR.parent / "desktop" / "src" / "04-markdown.js").read_text(encoding="utf-8")
     rev = (PLUGIN_DIR.parent / "desktop" / "src" / "07f-reversibility.js").read_text(encoding="utf-8")
     panel = (PLUGIN_DIR.parent / "desktop" / "src" / "11-panel.js").read_text(encoding="utf-8")
-    outbox = (PLUGIN_DIR.parent / "desktop" / "src" / "18-outbox.js").read_text(encoding="utf-8")
+    outbox = (PLUGIN_DIR.parent / "desktop" / "src" / "07g-outbox.js").read_text(encoding="utf-8")
+    i18n = (PLUGIN_DIR.parent / "desktop" / "src" / "13-i18n.js").read_text(encoding="utf-8")
     bundle = (PLUGIN_DIR.parent / "desktop" / "plugin.js").read_text(encoding="utf-8")
 
     # 04-markdown: prose diff toggle + line comments + quick edit + retry.
@@ -510,10 +511,10 @@ def test_desktop_sources_wire_review_ux_and_outbox():
     assert "AttentionZoneReceipt" in rev and "🔴" in rev and "🟡" in rev and "🟢" in rev
     assert "data-attention-zone" in rev and "data-parked-followups" in rev and "data-momentum-chips" in rev
     assert "UndoExternalButton" in rev and "external: true" in rev and "/swarm undo --external" in rev
-    # 11-panel: outbox wiring; 18-outbox: visual tray with batch approve + undo.
+    # 11-panel: outbox wiring; 07g-outbox: visual tray with GET /outbox + batch approve + undo (copy in 13-i18n).
     assert "OutboxTray" in panel and "outbox-tray" in panel
-    assert "hsw-outbox" in outbox and "Approve & Execute All" in outbox
-    assert "outbox_batch_approve" in outbox and "outbox_list" in outbox
+    assert "hsw-outbox" in outbox and "Approve & Execute All" in i18n
+    assert "outbox_batch_approve" in outbox and "/outbox" in outbox and "outbox_list" in outbox
     assert "data-outbox-action\": 'approve-execute-all'" in outbox or "approve-execute-all" in outbox
     assert "undo_scope" in outbox and "external: true" in outbox and "/swarm undo --external" in outbox
     # Rebuilt bundle contains the modules (and passes node --check in the desktop check step).

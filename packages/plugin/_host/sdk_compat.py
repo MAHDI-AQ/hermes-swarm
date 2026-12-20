@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 __all__ = [
+    "BUS_PLUGIN_ID",
     "PLUGIN_ID",
     "STATE_DB_NAME",
     "StateReader",
@@ -64,6 +65,7 @@ __all__ = [
     "reader_for",
     "redact_text",
     "reset_for_tests",
+    "runtime_cwd",
     "state_db_path",
     "state_reader",
     "yaml_available",
@@ -72,6 +74,7 @@ __all__ = [
 ]
 
 PLUGIN_ID = "hermes-swarm"
+BUS_PLUGIN_ID = "swarm-bus"
 STATE_DB_NAME = "state.db"
 
 #: A transcript page never asks the store for more rows than this while filtering tool rows.
@@ -211,20 +214,41 @@ def plugin_data_dir(plugin_id: str = PLUGIN_ID, *, create: bool = True) -> Path 
     return path
 
 
-def plugin_db_path(name: str = "swarm_bus.db", plugin_id: str = PLUGIN_ID) -> Path | None:
-    """``plugins.plugin_storage.plugin_db`` when the host has it, else the data dir path."""
+def runtime_cwd() -> str:
+    """Return the active runtime working directory via ``agent.runtime_cwd`` or ``os.getcwd()``."""
+    import os
+
+    for attr in ("get_runtime_cwd", "runtime_cwd", "get_current_working_directory"):
+        fn = _fn("agent.runtime_cwd", attr)
+        if fn is not None:
+            with suppress(Exception):
+                val = str(fn() or "").strip()
+                if val and os.path.isdir(val):
+                    return val
+    with suppress(Exception):
+        return os.getcwd()
+    return ""
+
+
+def plugin_db_path(name: str = "swarm_bus.db", plugin_id: str | None = None) -> Path | None:
+    """``plugins.plugin_storage.plugin_db`` when the host has it, else the data dir path.
+
+    Defaults ``swarm_bus.db`` to :data:`BUS_PLUGIN_ID` (``plugin-data/swarm-bus/swarm_bus.db``)
+    so it aligns with ``bus.py``; other DB names default to :data:`PLUGIN_ID`.
+    """
+    pid = plugin_id if plugin_id is not None else (BUS_PLUGIN_ID if str(name or "").strip() == "swarm_bus.db" else PLUGIN_ID)
     fn = _fn("plugins.plugin_storage", "plugin_db")
     if fn is not None:
         try:
-            return Path(fn(plugin_id, name))
+            return Path(fn(pid, name))
         except TypeError:
             with suppress(Exception):
-                return Path(fn(plugin_id)) / name
+                return Path(fn(pid)) / name
         except FileNotFoundError:
             return None
         except Exception:
             pass
-    base = plugin_data_dir(plugin_id)
+    base = plugin_data_dir(pid)
     return None if base is None else base / name
 
 

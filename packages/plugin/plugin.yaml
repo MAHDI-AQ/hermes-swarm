@@ -12,7 +12,7 @@ kind: standalone
 requires_hermes: ">=0.21.4"
 # Optional capabilities (manifest v2): declared so the host can show a consent screen and so a
 # granted build may use them. Every call site degrades cleanly when ungranted — no capability is
-# required for the 9 hive_* tools, the 20 hooks or the 6 commands.
+# required for the 9 hive_* tools, the 21 hooks, 1 middleware, or the 6 commands.
 capabilities:
   - llm.side_question
   - llm.session_fork
@@ -58,14 +58,6 @@ provides_hooks:
   - pre_approval_request
   - post_approval_response
   - gateway_platform_event
-  - kanban_task_claimed
-  - kanban_task_completed
-  - kanban_task_blocked
-  - on_kanban_worker_spawned
-  - on_kanban_worker_exited
-  - on_kanban_worker_stale_claim
-  - on_kanban_task_updated
-  - on_kanban_dispatch_tick
 # Wave 28.18B registers ``ctx.register_middleware("tool_request", ...)``; the manifest must
 # declare it or ``hermes plugins validate`` fails the "declared middleware" check (Catalog
 # Rule 6: declared capabilities match what the plugin registers).

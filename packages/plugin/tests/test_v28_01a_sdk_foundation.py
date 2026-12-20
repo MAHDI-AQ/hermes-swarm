@@ -65,16 +65,8 @@ DECLARED_HOOKS = {
     "on_session_finalize",
     "pre_approval_request",
     "post_approval_response",
-    # Wave 28.21A native surfaces: gateway platform events + 8 Kanban observer hooks.
+    # Native surface: gateway platform events.
     "gateway_platform_event",
-    "kanban_task_claimed",
-    "kanban_task_completed",
-    "kanban_task_blocked",
-    "on_kanban_worker_spawned",
-    "on_kanban_worker_exited",
-    "on_kanban_worker_stale_claim",
-    "on_kanban_task_updated",
-    "on_kanban_dispatch_tick",
 }
 
 

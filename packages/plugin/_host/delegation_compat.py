@@ -340,13 +340,6 @@ def resolve_route(
 
 
 def _profile_home(name: str) -> Path | None:
-    try:
-        mod = importlib.import_module("hermes_cli.profiles")
-        fn = getattr(mod, "get_profile_dir", None)
-        if callable(fn):
-            return Path(fn(name))
-    except Exception:
-        pass
     home = None
     if _sdk_compat is not None:
         with contextlib.suppress(Exception):
@@ -365,14 +358,6 @@ def _profile_home(name: str) -> Path | None:
 def _read_profile_model(profile_home: Path | None) -> tuple[str | None, str | None]:
     if profile_home is None:
         return None, None
-    try:
-        mod = importlib.import_module("hermes_cli.profiles")
-        fn = getattr(mod, "_read_config_model", None)
-        if callable(fn):
-            model, provider = fn(profile_home)
-            return (str(model or "").strip() or None, str(provider or "").strip() or None)
-    except Exception:
-        pass
     cfg_path = Path(profile_home) / "config.yaml"
     if not cfg_path.is_file():
         return None, None

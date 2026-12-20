@@ -1,12 +1,11 @@
-"""Wave 28.12 — First-class Direct-SSH / remote devbox mode.
+"""Direct-SSH / remote devbox mode.
 
 For engineers whose code, compilers, GPUs and services live on a remote SSH host with no
 local git checkout, this module provides:
 
-* ``remote_ssh`` config loading from ``.swarm/project.yaml`` (with env overrides and
+* ``remote_ssh`` config loading from ``.swarm/project.yaml`` (resolved dynamically from
+  the current workspace CWD when *project_root* is omitted, with env overrides and
   best-effort auto-detection from ``OPS_LOG.md``);
-* canonical ``(ssh_host, remote_relpath)`` claim keys so parallel SSH teammates never
-  clobber the same remote file (claims are booked through the existing SQLite bus);
 * SSH ``ControlMaster`` connection-multiplexing options exported as ``SWARM_SSH_OPTS``
   (registered with the host through ``ctx.register_session_env``);
 * remote ``evidence_cmd`` / benchmark / checksum / git-diff capture that runs entirely
@@ -31,7 +30,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 SSH_OPTS_ENV = "SWARM_SSH_OPTS"
-REMOTE_CLAIM_SCHEME = "ssh"
 DEFAULT_CONTROL_PERSIST = "10m"
 DEFAULT_SSH_TIMEOUT = 300
 SESSION_ENV_NAMES: tuple[str, ...] = ("SWARM_SSH_OPTS",)
@@ -98,7 +96,15 @@ def load_remote_ssh_config(project_root: str | os.PathLike[str] = "", *, env: di
         "identity_file": "",
         "source": "",
     }
-    root = Path(project_root).expanduser() if str(project_root or "").strip() else None
+    raw_root = str(project_root or "").strip()
+    if not raw_root:
+        raw_root = str(env_map.get("HERMES_SESSION_CWD") or "").strip()
+    if not raw_root:
+        try:
+            raw_root = os.getcwd()
+        except OSError:
+            raw_root = ""
+    root = Path(raw_root).expanduser() if raw_root else None
     if root is not None:
         cfg_path = root / ".swarm" / "project.yaml"
         if cfg_path.is_file():
@@ -209,38 +215,6 @@ def normalize_remote_relpath(path: Any) -> str:
     if not parts:
         raise ValueError(f"remote path is empty after normalization: {path!r}")
     return "/".join(parts)
-
-
-def remote_claim_key(host: Any, relpath: Any) -> str:
-    """Canonical SQLite claim key for one remote file: ``ssh://<host>/<relpath>``."""
-    h = clean_host(host)
-    rel = normalize_remote_relpath(relpath)
-    return f"{REMOTE_CLAIM_SCHEME}://{h}/{rel}"
-
-
-def remote_claim_keys(host: Any, relpaths: Any) -> list[str]:
-    return [remote_claim_key(host, p) for p in (relpaths or []) if str(p or "").strip()]
-
-
-def parse_remote_claim_key(key: Any) -> dict[str, str] | None:
-    """Parse a canonical remote claim key (tolerates bus path normalization)."""
-    s = str(key or "").strip().replace("\\", "/")
-    if not s.lower().startswith(f"{REMOTE_CLAIM_SCHEME}:"):
-        return None
-    rest = s[len(REMOTE_CLAIM_SCHEME) + 1 :]
-    rest = rest.lstrip("/")
-    host, _, rel = rest.partition("/")
-    if not host or not rel:
-        return None
-    try:
-        rel_norm = normalize_remote_relpath(rel)
-    except ValueError:
-        rel_norm = rel
-    return {"host": host, "relpath": rel_norm, "key": remote_claim_key(host, rel_norm)}
-
-
-def is_remote_claim_key(key: Any) -> bool:
-    return parse_remote_claim_key(key) is not None
 
 
 def _host_and_workdir(remote: Any) -> tuple[str, str]:
@@ -712,126 +686,6 @@ def run_benchmark(
             out["meets_target"] = False
     out["ok"] = bool(res.get("ok")) and parsed is not None and bool(out.get("meets_target", True))
     return out
-
-
-# --------------------------------------------------------------------------- #
-# Remote path claims through the SQLite bus
-# --------------------------------------------------------------------------- #
-def _bus_claim(bus_mod: Any, conn: Any, scope_id: str, key: str, holder_session: str, ttl: int) -> dict[str, Any]:
-    fn = getattr(bus_mod, "claim_acquire", None)
-    if not callable(fn):
-        fn = getattr(bus_mod, "claim_upsert", None)
-    if not callable(fn):
-        return {"ok": False, "error": "bus module has no claim_acquire", "error_code": "no_bus"}
-    return fn(conn, scope_id, key, holder_session, ttl=ttl)
-
-
-def acquire_remote_claim(
-    bus_mod: Any,
-    conn: Any,
-    scope_id: str,
-    remote: Any,
-    relpath: Any,
-    holder_session: str,
-    *,
-    ttl: int = 900,
-) -> dict[str, Any]:
-    """Acquire a SQLite path claim on the canonical ``(ssh_host, remote_relpath)`` key."""
-    try:
-        host = clean_host(remote.get("host") if isinstance(remote, dict) else remote)
-        rel = normalize_remote_relpath(relpath)
-        key = remote_claim_key(host, rel)
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc), "error_code": "invalid_remote_path"}
-    res = _bus_claim(bus_mod, conn, scope_id, key, holder_session, int(ttl))
-    if not isinstance(res, dict):
-        res = {"ok": bool(res)}
-    out = dict(res)
-    out.update({"remote_claim": True, "ssh_host": host, "remote_relpath": rel, "key": key, "holder": out.get("holder") or holder_session})
-    if not out.get("ok"):
-        if not out.get("error_code"):
-            conflict_markers = ("conflict_item", "conflict_scope_id", "held_by", "holder_session")
-            out["error_code"] = "conflict" if any(k in out for k in conflict_markers) else "claim_failed"
-        if not out.get("error"):
-            out["error"] = (
-                f"remote path {rel!r} on {host} is already claimed"
-                if out["error_code"] == "conflict"
-                else "remote claim failed"
-            )
-    return out
-
-
-def release_remote_claim(
-    bus_mod: Any,
-    conn: Any,
-    scope_id: str,
-    remote: Any,
-    relpath: Any,
-    holder_session: str,
-) -> dict[str, Any]:
-    """Release the canonical remote path claim held by *holder_session*."""
-    try:
-        host = clean_host(remote.get("host") if isinstance(remote, dict) else remote)
-        rel = normalize_remote_relpath(relpath)
-        key = remote_claim_key(host, rel)
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc), "error_code": "invalid_remote_path"}
-    fn = getattr(bus_mod, "claim_release", None)
-    if not callable(fn):
-        return {"ok": False, "error": "bus module has no claim_release", "error_code": "no_bus"}
-    res = fn(conn, scope_id, key, holder_session)
-    out = dict(res) if isinstance(res, dict) else {"ok": bool(res)}
-    out.update({"remote_claim": True, "ssh_host": host, "remote_relpath": rel, "key": key})
-    return out
-
-
-def list_remote_claims(bus_mod: Any, conn: Any, scope_id: str, *, holder_session: str = "") -> list[dict[str, Any]]:
-    """Active remote-file claims in a scope, with parsed host/relpath fields."""
-    fn = getattr(bus_mod, "claim_list", None)
-    if not callable(fn):
-        return []
-    try:
-        rows = fn(conn, scope_id, holder_session=holder_session)
-    except TypeError:
-        rows = fn(conn, scope_id, holder_session)
-    out: list[dict[str, Any]] = []
-    for row in rows or []:
-        item = str(row.get("item") or row.get("raw_item") or "")
-        parsed = parse_remote_claim_key(item)
-        if not parsed:
-            continue
-        rec = dict(row)
-        rec.update(parsed)
-        rec["remote_claim"] = True
-        out.append(rec)
-    return out
-
-
-def remote_claim_conflicts(
-    bus_mod: Any,
-    conn: Any,
-    scope_id: str,
-    remote: Any,
-    relpaths: Any,
-    holder_session: str = "",
-) -> list[dict[str, Any]]:
-    """List live claims that overlap the given remote paths for *remote*."""
-    try:
-        host = clean_host(remote.get("host") if isinstance(remote, dict) else remote)
-        keys = [remote_claim_key(host, p) for p in relpaths or [] if str(p or "").strip()]
-    except ValueError:
-        return []
-    if not keys:
-        return []
-    fn = getattr(bus_mod, "claim_conflicts_prefix", None)
-    if callable(fn):
-        try:
-            return list(fn(conn, scope_id, holder_session, keys) or [])
-        except Exception:  # noqa: BLE001
-            pass
-    active = list_remote_claims(bus_mod, conn, scope_id)
-    wanted = set(keys)
-    return [c for c in active if str(c.get("holder_session") or "") != holder_session and str(c.get("key") or c.get("item")) in wanted]
 
 
 def dump_remote_evidence_json(packet: dict[str, Any], path: str | os.PathLike[str] | None = None) -> str:

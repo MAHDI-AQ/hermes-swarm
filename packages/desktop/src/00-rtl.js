@@ -40,23 +40,10 @@ function readCockpitLocale(ctx, appLocale) {
   return ''
 }
 
-/** Standalone `GET /ui` config locale/dir, when the shell injected one. */
-function readStandaloneLocale() {
-  try {
-    if (typeof readStandaloneConfig === 'function') {
-      const cfg = readStandaloneConfig()
-      return { locale: String(cfg.locale || ''), dir: String(cfg.dir || '') }
-    }
-  } catch {
-    /* standalone config is optional */
-  }
-  return { locale: '', dir: '' }
-}
-
 /**
  * Reactive locale/direction for the cockpit container. Re-reads on `ctx.i18n.onLocaleChange` (the
  * documented plugin seam), when the app locale context changes, and when the user toggles
- * EN/ع (the persisted override store) or the standalone shell supplies a locale.
+ * EN/ع (the persisted override store).
  */
 function useCockpitLocale(ctx) {
   const appI18n = useAppI18nHook ? useAppI18nHook() : null
@@ -69,10 +56,9 @@ function useCockpitLocale(ctx) {
     const off = door.onLocaleChange(() => setTick(v => v + 1))
     return typeof off === 'function' ? off : undefined
   }, [ctx])
-  const standalone = readStandaloneLocale()
-  const effectiveOverride = override || standalone.locale || ''
+  const effectiveOverride = override || ''
   const locale = effectiveOverride || readCockpitLocale(ctx, appLocale)
-  const dir = standalone.dir && !override ? resolveTextDir(standalone.dir) : resolveTextDir(locale)
+  const dir = resolveTextDir(locale)
   useEffect(() => {
     if (!override || typeof document === 'undefined' || !document.documentElement) return
     const el = document.documentElement

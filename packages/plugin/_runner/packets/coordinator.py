@@ -33,8 +33,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     impl_noun = "work files" if c.get("is_non_code") else "application implementation files"
     lean_line = (
         "- Lean protocol: in structured scopes skip hive_inbox/status polling and hive_post(kind='info') narration; "
-        "launch in ONE hive_spawn(workers=[...]) and let hive_submit/verdicts wake you. Never spawn into a full "
-        "P3 pocket — use hive_post instead."
+        "launch in ONE hive_spawn(workers=[...]) and let hive_submit/verdicts wake you. Reuse warm teammates via "
+        "hive_post instead of spawning duplicate lanes."
     )
     if c.get("is_child_lead"):
         return (

@@ -5,7 +5,6 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 let _lastActivePaneId
 let _mountSeq
 let fxLayerEl
-let OutboxTray
 
 // ── module 00-notify.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_01 = (() => {
@@ -280,23 +279,10 @@ function readCockpitLocale(ctx, appLocale) {
   return ''
 }
 
-/** Standalone `GET /ui` config locale/dir, when the shell injected one. */
-function readStandaloneLocale() {
-  try {
-    if (typeof readStandaloneConfig === 'function') {
-      const cfg = readStandaloneConfig()
-      return { locale: String(cfg.locale || ''), dir: String(cfg.dir || '') }
-    }
-  } catch {
-    /* standalone config is optional */
-  }
-  return { locale: '', dir: '' }
-}
-
 /**
  * Reactive locale/direction for the cockpit container. Re-reads on `ctx.i18n.onLocaleChange` (the
  * documented plugin seam), when the app locale context changes, and when the user toggles
- * EN/ع (the persisted override store) or the standalone shell supplies a locale.
+ * EN/ع (the persisted override store).
  */
 function useCockpitLocale(ctx) {
   const appI18n = useAppI18nHook ? useAppI18nHook() : null
@@ -309,10 +295,9 @@ function useCockpitLocale(ctx) {
     const off = door.onLocaleChange(() => setTick(v => v + 1))
     return typeof off === 'function' ? off : undefined
   }, [ctx])
-  const standalone = readStandaloneLocale()
-  const effectiveOverride = override || standalone.locale || ''
+  const effectiveOverride = override || ''
   const locale = effectiveOverride || readCockpitLocale(ctx, appLocale)
-  const dir = standalone.dir && !override ? resolveTextDir(standalone.dir) : resolveTextDir(locale)
+  const dir = resolveTextDir(locale)
   useEffect(() => {
     if (!override || typeof document === 'undefined' || !document.documentElement) return
     const el = document.documentElement
@@ -9288,7 +9273,8 @@ function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false, storedSe
     queryKey: [ID, 'telemetry', viewer, scopeId || ''],
     queryFn: () => ctx.rest(`/telemetry?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`),
     enabled: Boolean(viewer && enabled),
-    refetchInterval: streaming ? TELEMETRY_STREAM_MS : 15000,
+    refetchInterval: () =>
+      typeof document !== 'undefined' && document.hidden ? false : streaming ? TELEMETRY_STREAM_MS : 15000,
     refetchOnWindowFocus: !streaming,
     staleTime: 8000,
     retry: 0
@@ -9321,7 +9307,8 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
       return mergeTranscriptData(cached, res, cacheKey, { isIncremental: afterId > 0 })
     },
     enabled: Boolean(enabled && viewer && member),
-    refetchInterval: streaming ? LANE_LIVE_MS : LANE_MS,
+    refetchInterval: () =>
+      typeof document !== 'undefined' && document.hidden ? false : streaming ? LANE_LIVE_MS : LANE_MS,
     refetchOnWindowFocus: !streaming,
     staleTime: streaming ? 8000 : 4000,
     retry: 0
@@ -10008,6 +9995,72 @@ function VersionBanner({ t, data }) {
   })
 }
 
+/**
+ * Surfaces OBS-05 (`status.waiting_reason`) and SILENT-01 (`status.config_warnings`) from the
+ * backend status block directly in the Overview chrome whenever present.
+ */
+function DiagnosticsBanner({ t, data }) {
+  const status = (data && data.status) || {}
+  const closed = Boolean(status.closed)
+  const wr = !closed && status.waiting_reason && typeof status.waiting_reason === 'object' ? status.waiting_reason : null
+  const wrCode = wr ? String(wr.code || '').trim() : ''
+  const wrLabel = wr ? String(wr.label || wr.code || '').trim() : ''
+  const cw = status.config_warnings && typeof status.config_warnings === 'object' ? status.config_warnings : null
+  const cwYaml = cw ? String(cw.yaml || '').trim() : ''
+  const cwMsg = cw ? String(cw.message || '').trim() : ''
+  const cwCount = cw ? (Number(cw.internal_warnings) || 0) + (Number(cw.internal_bus) || 0) : 0
+  const hasConfigWarn = Boolean(
+    cwMsg ||
+      cwCount > 0 ||
+      (cwYaml && ['parse_error', 'missing', 'read_error'].includes(cwYaml.toLowerCase()))
+  )
+  const hasWaiting = Boolean(wrCode || wrLabel)
+  if (!hasWaiting && !hasConfigWarn) return null
+  return jsxs('div', {
+    className: 'hsw-diag-wrap',
+    'data-hsw-diagnostics': '1',
+    children: [
+      hasConfigWarn
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diag-banner is-config-warn',
+              role: 'alert',
+              'data-hsw-config-warning': cwYaml || 'internal',
+              children: [
+                jsx('span', { className: 'hsw-diag-k', children: t('diag.configWarnTitle') }, 'k'),
+                jsx(
+                  'span',
+                  {
+                    className: 'hsw-diag-body',
+                    children: cwMsg || t('diag.internalWarnings', cwCount)
+                  },
+                  'body'
+                )
+              ]
+            },
+            'cfg-warn'
+          )
+        : null,
+      hasWaiting
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diag-banner is-waiting',
+              role: 'status',
+              'data-hsw-waiting-reason': wrCode || 'waiting',
+              children: [
+                jsx('span', { className: 'hsw-diag-k', children: t('diag.waitingTitle') }, 'k'),
+                jsx('span', { className: 'hsw-diag-body', children: wrLabel || wrCode }, 'body')
+              ]
+            },
+            'waiting'
+          )
+        : null
+    ]
+  })
+}
+
 // ── panel chrome & scope selector ──────────────────────────────────────────
 const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null }) {
   const counts = data.counts || {}
@@ -10184,6 +10237,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
       ),
       jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
       jsx(VersionBanner, { t, data }, 'version'),
+      jsx(DiagnosticsBanner, { t, data }, 'diagnostics'),
       jsx(
         'div',
         {
@@ -14866,8 +14920,9 @@ const ProofCapsuleButton = memo(function ProofCapsuleButton({ t, ctx, viewer, sc
       }
       let saved = false
       if (out.artifact_id) {
+        const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer))
         const art = await ctx.rest(
-          `/artifact?artifact_id=${encodeURIComponent(out.artifact_id)}&viewer=${encodeURIComponent(viewer)}`
+          `/artifact?artifact_id=${encodeURIComponent(out.artifact_id)}&viewer=${encodeURIComponent(viewer)}${storedParam}`
         )
         const text = art && art.ok !== false ? art.text || '' : ''
         saved = revDownloadTextFile(text, out.filename, 'text/html')
@@ -14960,7 +15015,7 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
 
 // ── Wave 28.20: 🔴/🟡/🟢 Attention-Zone Receipt & compensating external undo ────────────────
 
-const revAttentionSource = data => {
+const revAttentionSource = (data, t) => {
   if (!data || typeof data !== 'object') return null
   const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
   const receipt = data.review_receipt || data.completion_receipt || data.receipt || active.review_receipt || active.completion_receipt || {}
@@ -14987,8 +15042,8 @@ const revAttentionSource = data => {
         red: parked.map((p, i) => ({
           id: `parked-${i}`,
           kind: 'parked_followup',
-          title: (p && (p.title || p.path)) || `Parked follow-up ${i + 1}`,
-          detail: (p && (p.reason || p.detail)) || 'Flagged by the anti-gold-plating gate',
+          title: (p && (p.title || p.path)) || t('overview.rev.parkedItemTitle', i + 1),
+          detail: (p && (p.reason || p.detail)) || t('overview.rev.parkedDefaultDetail'),
           zone: 'red',
           emoji: '🔴'
         })),
@@ -15025,12 +15080,12 @@ const revParkedFollowups = (zones, parked) => {
   return revZoneList(zones, 'red').filter(it => it && (it.kind === 'parked_followup' || it.parked === true))
 }
 
-const revMomentumChips = zones => {
+const revMomentumChips = (zones, t) => {
   const chips = zones && Array.isArray(zones.momentum_chips) ? zones.momentum_chips : []
   if (chips.length) return chips
   return [
-    { id: 'approve_all', label: 'Approve & land', action: 'approve_all', tone: 'primary' },
-    { id: 'request_changes', label: 'Request changes', action: 'request_changes', tone: 'neutral' }
+    { id: 'approve_all', label: t('overview.rev.approveAll'), action: 'approve_all', tone: 'primary' },
+    { id: 'request_changes', label: t('overview.rev.requestChanges'), action: 'request_changes', tone: 'neutral' }
   ]
 }
 
@@ -15043,27 +15098,79 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
   onMutate = null,
   onMomentum = null
 }) {
-  const src = revAttentionSource(data)
+  const [busyChip, setBusyChip] = useState('')
+  const [chipNote, setChipNote] = useState('')
+  const src = revAttentionSource(data, t)
   if (!src) return null
   const { zones, parked } = src
   const parkedList = revParkedFollowups(zones, parked)
-  const chips = revMomentumChips(zones)
+  const chips = revMomentumChips(zones, t)
   const canPost = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
   const sendChip = async chip => {
+    if (!chip || busyChip) return
+    let handledByParent = false
     if (typeof onMomentum === 'function') {
       try {
-        onMomentum(chip)
+        handledByParent = onMomentum(chip) === true
       } catch {
-        /* optional */
+        handledByParent = false
       }
     }
-    if (!canPost || !chip) return
-    if (chip.action === 'request_changes' || chip.action === 'focus_red' || chip.action === 'approve_all' || chip.action === 'undo') return
+    if (handledByParent) return
+    const action = String(chip.action || chip.id || 'say').trim()
+    if (action === 'focus_red') {
+      try {
+        const el = typeof document !== 'undefined' ? document.querySelector('[data-attention-zone="red"]') : null
+        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      } catch {
+        /* DOM focus is best-effort */
+      }
+      setChipNote(t('overview.rev.chipFocusedRed'))
+      return
+    }
+    if (!canPost) return
+    const target = revScopeId(data, scopeId)
+    const chipKey = String(chip.id || action)
+    setBusyChip(chipKey)
+    setChipNote('')
     try {
-      await revPost(ctx, viewer, revScopeId(data, scopeId), { action: chip.action || 'say', body: chip.label || '' })
-      if (typeof onMutate === 'function') onMutate()
+      let bodyPayload
+      if (action === 'undo') {
+        bodyPayload = { action: 'undo_scope', external: Boolean(chip.external) }
+      } else if (action === 'approve_all') {
+        const wsSlug = String(chip.workstream || chip.slug || '').trim()
+        bodyPayload = wsSlug
+          ? { action: 'land_workstream', workstream: wsSlug }
+          : { action: 'say', kind: 'steer', body: String(chip.body || chip.label || t('overview.rev.approveAll')) }
+      } else if (action === 'request_changes') {
+        const redItems = revZoneList(zones, 'red')
+        const comments = Array.isArray(chip.comments) && chip.comments.length
+          ? chip.comments
+          : redItems
+              .filter(it => it && (it.path || it.title))
+              .slice(0, 5)
+              .map(it => ({
+                path: String(it.path || it.title || 'review'),
+                line: Number(it.line) || 1,
+                text: String(it.detail || it.why || chip.label || t('overview.rev.requestChanges'))
+              }))
+        bodyPayload = comments.length
+          ? { action: 'request_changes', comments }
+          : { action: 'say', kind: 'steer', body: String(chip.body || chip.label || t('overview.rev.requestChanges')) }
+      } else {
+        bodyPayload = { action, body: String(chip.body || chip.label || '') }
+      }
+      const out = await revPost(ctx, viewer, target, bodyPayload)
+      if (out && out.ok) {
+        setChipNote(t('overview.rev.chipDone', String(chip.label || action)))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setChipNote(String((out && out.error) || t('overview.rev.chipFailed')))
+      }
     } catch {
-      /* chip actions degrade silently */
+      setChipNote(t('overview.rev.chipFailed'))
+    } finally {
+      setBusyChip('')
     }
   }
   const zoneBlock = (key, emoji, label, node, collapsed) => {
@@ -15092,7 +15199,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
                         'data-attn-kind': String((it && it.kind) || 'item'),
                         children: jsxs('span', {
                           children: [
-                            jsx('strong', { children: String((it && (it.title || it.path)) || `Item ${idx + 1}`) }, 't'),
+                            jsx('strong', { children: String((it && (it.title || it.path)) || t('overview.rev.itemFallback', idx + 1)) }, 't'),
                             key === 'yellow' && it && it.why
                               ? jsx('span', { className: 'hsw-dim', children: ` — ${String(it.why)}` }, 'w')
                               : it && it.detail
@@ -15119,22 +15226,22 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
     className: 'hsw-attn-zones',
     'data-attention-zones': '1',
     'data-attention-show-first': String((zones && zones.show_first) || 'red'),
-    'aria-label': 'Attention Zone receipt',
+    'aria-label': t('overview.rev.attnAria'),
     children: [
-      jsx('div', { className: 'hsw-attn-title', children: 'Attention Zones' }, 'title'),
-      zoneBlock('red', '🔴', 'Red Zone', zones, false),
-      zoneBlock('yellow', '🟡', 'Yellow Zone', zones, false),
-      zoneBlock('green', '🟢', 'Green Zone', zones, true),
+      jsx('div', { className: 'hsw-attn-title', children: t('overview.rev.attnTitle') }, 'title'),
+      zoneBlock('red', '🔴', t('overview.rev.redZone'), zones, false),
+      zoneBlock('yellow', '🟡', t('overview.rev.yellowZone'), zones, false),
+      zoneBlock('green', '🟢', t('overview.rev.greenZone'), zones, true),
       parkedList.length
         ? jsxs('div', {
             className: 'hsw-attn-parked',
             'data-parked-followups': String(parkedList.length),
             children: [
-              jsx('strong', { children: `Parked follow-ups (${parkedList.length})` }, 'h'),
+              jsx('strong', { children: t('overview.rev.parkedTitle', parkedList.length) }, 'h'),
               jsx('ul', {
                 className: 'hsw-attn-parked-list',
                 children: parkedList.map((p, idx) =>
-                  jsx('li', { children: `${(p && (p.path || p.title)) || p} — ${(p && (p.reason || p.detail)) || 'out of scope'}` }, `pf-${idx}`)
+                  jsx('li', { children: `${(p && (p.path || p.title)) || p} — ${(p && (p.reason || p.detail)) || t('overview.rev.outOfScope')}` }, `pf-${idx}`)
                 )
               }, 'list')
             ]
@@ -15143,20 +15250,24 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
       jsx('div', {
         className: 'hsw-attn-chips',
         'data-momentum-chips': String(chips.length),
-        children: chips.map(chip =>
-          jsx(
+        children: chips.map(chip => {
+          const chipKey = String(chip.id || chip.action || chip.label)
+          const isBusy = busyChip === chipKey
+          return jsx(
             'button',
             {
               type: 'button',
               className: 'hsw-pill hsw-attn-chip',
+              disabled: Boolean(busyChip),
               'data-hsw-momentum-chip': String(chip.action || chip.id || 'chip'),
               onClick: () => sendChip(chip),
-              children: String(chip.label || chip.action || 'Next')
+              children: isBusy ? t('overview.rev.chipSending') : String(chip.label || chip.action || t('overview.rev.chipNext'))
             },
-            String(chip.id || chip.action || chip.label)
+            chipKey
           )
-        )
-      }, 'chips')
+        })
+      }, 'chips'),
+      chipNote ? jsx('div', { className: 'hsw-dim hsw-mono hsw-rev-note', role: 'status', 'data-hsw-chip-note': chipNote, children: chipNote }, 'cnote') : null
     ]
   })
 })
@@ -15177,13 +15288,13 @@ const UndoExternalButton = memo(function UndoExternalButton({ t, ctx, viewer, sc
       const first = scopes[0] || out || {}
       const count = Number(first.compensated_count ?? out?.compensated_count ?? first.reverted_count ?? 0)
       if (out && out.ok) {
-        setNote(count > 0 ? `Compensated ${count} external mutation(s)` : 'No external mutations to compensate')
+        setNote(count > 0 ? t('overview.rev.undoExternalDone', count) : t('overview.rev.undoExternalNoop'))
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote((out && out.error) || 'External undo failed')
+        setNote((out && out.error) || t('overview.rev.undoExternalFailed'))
       }
     } catch {
-      setNote('External undo failed')
+      setNote(t('overview.rev.undoExternalFailed'))
     } finally {
       setBusy(false)
     }
@@ -15201,7 +15312,7 @@ const UndoExternalButton = memo(function UndoExternalButton({ t, ctx, viewer, sc
           title: '/swarm undo --external',
           'data-hsw-undo-external': '1',
           onClick: undoExternal,
-          children: busy ? 'Compensating…' : 'Undo external'
+          children: busy ? t('overview.rev.undoExternalBusy') : t('overview.rev.undoExternal')
         },
         'btn'
       ),
@@ -15228,8 +15339,408 @@ return { PausedScopeCard, ReversibilityStrip }
 })()
 const { PausedScopeCard, ReversibilityStrip } = __HSW_MODULE_17
 
-// ── module 08-board.js ──────────────────────────────────────────────────────
+// ── module 07g-outbox.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_18 = (() => {
+// ── Wave 28.20: Visual Outbox Staging Tray (`.swarm/outbox/`) ───────────────────────────────
+//
+// Batch external MCP/API mutations and IaC `apply` plans as editable dry-run cards. Every card
+// can be edited before landing, approved in one `[Approve & Execute All]` batch, and rolled back
+// with `/swarm undo --external` compensating descriptors. Degrades to nothing when the room has
+// no staged cards; a failed action keeps the user's edits and selection for an instant retry.
+
+const outboxKindLabel = (t, kind) => {
+  if (kind === 'iac') return t('outbox.kindIac')
+  if (kind === 'mcp') return t('outbox.kindMcp')
+  if (kind === 'api') return t('outbox.kindApi')
+  if (kind === 'external') return t('outbox.kindExternal')
+  return kind || t('outbox.kindExternal')
+}
+
+const outboxCardsFromData = data => {
+  if (!data || typeof data !== 'object') return []
+  const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const raw =
+    data.outbox_cards ||
+    data.outbox ||
+    active.outbox_cards ||
+    active.outbox ||
+    (data.overview && (data.overview.outbox_cards || data.overview.outbox)) ||
+    []
+  if (Array.isArray(raw)) return raw.filter(Boolean)
+  if (raw && typeof raw === 'object' && Array.isArray(raw.cards)) return raw.cards.filter(Boolean)
+  return []
+}
+
+const outboxCardKey = card => String((card && (card.card_id || card.cardId || card.id || card.approval_id)) || '')
+
+const outboxIsPending = card => String((card && card.status) || 'pending').toLowerCase() === 'pending'
+
+const outboxCardKind = card => {
+  const kind = String((card && (card.kind || card.type)) || 'external').toLowerCase()
+  if (kind.includes('iac') || kind.includes('terraform')) return 'iac'
+  if (kind.includes('mcp')) return 'mcp'
+  if (kind.includes('api') || kind.includes('http')) return 'api'
+  return kind || 'external'
+}
+
+const OutboxTray = memo(function OutboxTray({
+  t,
+  ctx,
+  viewer = '',
+  scopeId = '',
+  data,
+  onMutate = null
+}) {
+  const initial = outboxCardsFromData(data)
+  const [cards, setCards] = useState(initial)
+  const [selected, setSelected] = useState(() => initial.filter(outboxIsPending).map(outboxCardKey))
+  const [edits, setEdits] = useState({})
+  const [openDiff, setOpenDiff] = useState({})
+  const [busy, setBusy] = useState('')
+  const [note, setNote] = useState('')
+  const [loaded, setLoaded] = useState(false)
+  const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
+  const targetScope = String(scopeId && scopeId !== 'all' ? scopeId : (data && data.active_scope && data.active_scope.scope_id) || '')
+
+  const applyLoaded = list => {
+    const clean = Array.isArray(list) ? list.filter(Boolean) : []
+    setCards(clean)
+    setSelected(clean.filter(outboxIsPending).map(outboxCardKey))
+    setEdits({})
+  }
+
+  const loadCards = async () => {
+    if (!canAct) return
+    const scopeParam = targetScope ? `&scope_id=${encodeURIComponent(targetScope)}` : ''
+    const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer))
+    try {
+      let out = null
+      try {
+        out = await ctx.rest(`/outbox?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`)
+      } catch {
+        out = null
+      }
+      // Graceful fallback for older gateways that have not yet mounted read-only GET /outbox.
+      if (!out || (out.ok === false && (out.error_code === 'not_found' || out.http_status === 404 || out.http_status === 405))) {
+        out = await ctx.rest('/say', {
+          method: 'POST',
+          body: withStoredSessionBody(viewer, {
+            viewer,
+            scope_id: targetScope || '',
+            action: 'outbox_list'
+          })
+        })
+      }
+      if (out && out.ok) {
+        applyLoaded(out.cards || [])
+        setLoaded(true)
+        if (out.error) setNote(String(out.error))
+      } else {
+        setLoaded(true)
+        setNote((out && out.error) || t('outbox.unavailable'))
+      }
+    } catch {
+      setLoaded(true)
+      setNote(t('outbox.unavailable'))
+    }
+  }
+
+  useEffect(() => {
+    if (!canAct) return
+    loadCards()
+  }, [viewer, targetScope, canAct])
+
+  useEffect(() => {
+    const incoming = outboxCardsFromData(data)
+    if (incoming.length) {
+      setCards(incoming)
+      setSelected(prev => {
+        const pending = incoming.filter(outboxIsPending).map(outboxCardKey)
+        const keep = prev.filter(k => pending.includes(k))
+        return keep.length ? keep : pending
+      })
+    }
+  }, [data])
+
+  if (!cards.length) return null
+
+  const pendingKeys = cards.filter(outboxIsPending).map(outboxCardKey)
+  const selectedSet = new Set(selected)
+  const toggleCard = key =>
+    setSelected(prev => (prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]))
+  const toggleAll = () => setSelected(selected.length >= pendingKeys.length ? [] : [...pendingKeys])
+
+  const editField = (key, field, value) =>
+    setEdits(prev => ({ ...prev, [key]: { ...(prev[key] || {}), [field]: value } }))
+
+  const currentCommand = card => {
+    const key = outboxCardKey(card)
+    const ed = edits[key] || {}
+    return ed.command !== undefined ? ed.command : String(card.command || '')
+  }
+
+  const overridesPayload = () => {
+    const out = {}
+    for (const key of Object.keys(edits)) {
+      const ed = edits[key] || {}
+      if (ed.command !== undefined || ed.args !== undefined) {
+        const card = cards.find(c => outboxCardKey(c) === key)
+        out[key] = {
+          ...(ed.command !== undefined ? { command: ed.command } : {}),
+          ...(ed.args !== undefined ? { args: ed.args } : {}),
+          ...(card ? { tool_name: card.tool_name || '' } : {})
+        }
+      }
+    }
+    return out
+  }
+
+  const approveAll = async () => {
+    if (!canAct || busy || !selected.length) return
+    setBusy('approve')
+    setNote('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope || '',
+          action: 'outbox_batch_approve',
+          card_ids: selected,
+          overrides: overridesPayload(),
+          execute: true,
+          approve_and_execute: true,
+          reason: t('outbox.approveReason')
+        })
+      })
+      if (out && out.ok) {
+        const count = Number(out.count || (out.approved && out.approved.length) || selected.length)
+        const compCount = Number((out.compensation_descriptors && out.compensation_descriptors.length) || 0)
+        setNote(t('outbox.approvedNote', count, compCount))
+        setEdits({})
+        if (typeof onMutate === 'function') onMutate()
+        await loadCards()
+      } else {
+        setNote((out && out.error) || t('outbox.approveFailed'))
+      }
+    } catch {
+      setNote(t('outbox.approveFailed'))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const rejectSelected = async () => {
+    if (!canAct || busy || !selected.length) return
+    setBusy('reject')
+    setNote('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope || '',
+          action: 'outbox_batch_reject',
+          card_ids: selected,
+          reason: t('outbox.rejectReason')
+        })
+      })
+      if (out && out.ok) {
+        setNote(t('outbox.rejectedNote', Number(out.count || selected.length)))
+        if (typeof onMutate === 'function') onMutate()
+        await loadCards()
+      } else {
+        setNote((out && out.error) || t('outbox.rejectFailed'))
+      }
+    } catch {
+      setNote(t('outbox.rejectFailed'))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const undoExternal = async () => {
+    if (!canAct || busy) return
+    setBusy('undo')
+    setNote('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope || '',
+          action: 'undo_scope',
+          external: true
+        })
+      })
+      const scopes = Array.isArray(out && out.scopes) ? out.scopes : []
+      const first = scopes[0] || out || {}
+      const count = Number(first.compensated_count ?? (out && out.compensated_count) ?? first.reverted_count ?? 0)
+      if (out && out.ok) {
+        setNote(count > 0 ? t('outbox.compensatedNote', count) : t('outbox.noCompensation'))
+        if (typeof onMutate === 'function') onMutate()
+        await loadCards()
+      } else {
+        setNote((out && out.error) || t('outbox.undoFailed'))
+      }
+    } catch {
+      setNote(t('outbox.undoFailed'))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return jsxs('section', {
+    className: 'hsw-outbox',
+    'data-hsw-outbox': '1',
+    'aria-label': t('outbox.ariaLabel'),
+    children: [
+      jsxs('div', {
+        className: 'hsw-outbox-head',
+        children: [
+          jsx('strong', { children: t('outbox.title') }, 'title'),
+          jsx('span', { className: 'hsw-pill hsw-pill-wait', 'data-outbox-count': String(pendingKeys.length), children: t('outbox.pendingCount', pendingKeys.length) }, 'cnt'),
+          jsx('span', { className: 'hsw-dim hsw-mono', children: '.swarm/outbox/' }, 'dir'),
+          jsx('span', { className: 'hsw-spacer' }, 'sp'),
+          pendingKeys.length
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-link',
+                  'data-outbox-select-all': '1',
+                  onClick: toggleAll,
+                  children: selected.length >= pendingKeys.length ? t('outbox.clearSelection') : t('outbox.selectAll')
+                },
+                'all'
+              )
+            : null
+        ]
+      }, 'head'),
+      jsx('div', {
+        className: 'hsw-outbox-cards',
+        children: cards.map(card => {
+          const key = outboxCardKey(card)
+          const kind = outboxCardKind(card)
+          const pending = outboxIsPending(card)
+          const isChecked = selectedSet.has(key)
+          const comp = card.compensation && typeof card.compensation === 'object' ? card.compensation : null
+          const diffOpen = Boolean(openDiff[key])
+          return jsxs('article', {
+            className: cn('hsw-outbox-card', `is-${kind}`, !pending && 'is-resolved'),
+            'data-outbox-card': key,
+            'data-outbox-kind': kind,
+            'data-outbox-status': String(card.status || 'pending'),
+            children: [
+              jsxs('div', {
+                className: 'hsw-outbox-card-head',
+                children: [
+                  jsx('input', {
+                    type: 'checkbox',
+                    checked: isChecked,
+                    disabled: !pending,
+                    'aria-label': t('outbox.selectCard', card.title || key),
+                    'data-outbox-select': key,
+                    onChange: () => toggleCard(key)
+                  }, 'chk'),
+                  jsx('span', { className: 'hsw-pill', children: outboxKindLabel(t, kind) }, 'kind'),
+                  jsx('strong', { className: 'hsw-outbox-title hsw-ellipsis', children: String(card.title || card.command || key) }, 'ttl'),
+                  jsx('span', { className: 'hsw-dim hsw-mono', children: String(card.status || 'pending') }, 'st')
+                ]
+              }, 'hd'),
+              pending
+                ? jsx('input', {
+                    type: 'text',
+                    className: 'hsw-outbox-edit hsw-mono',
+                    value: currentCommand(card),
+                    'aria-label': t('outbox.editCommandAria', card.title || key),
+                    'data-outbox-command-input': key,
+                    onChange: e => editField(key, 'command', e.target.value)
+                  }, 'cmd')
+                : jsx('div', { className: 'hsw-outbox-cmd hsw-mono', children: String(card.command || '') }, 'cmd'),
+              card.plan_diff
+                ? jsxs('div', {
+                    className: 'hsw-outbox-diff',
+                    children: [
+                      jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-link',
+                          'data-outbox-diff-toggle': key,
+                          onClick: () => setOpenDiff(prev => ({ ...prev, [key]: !prev[key] })),
+                          children: diffOpen ? t('outbox.hideDiff') : t('outbox.showDiff')
+                        },
+                        'tog'
+                      ),
+                      diffOpen ? jsx(InlineDiffBlock, { text: String(card.plan_diff), t }, 'diff') : null
+                    ]
+                  }, 'diff')
+                : null,
+              comp
+                ? jsx('div', {
+                    className: 'hsw-outbox-comp hsw-dim hsw-mono',
+                    'data-outbox-compensation': key,
+                    children: t('outbox.undoLabel', String(comp.action || 'rollback'), String(comp.target || comp.command || comp.tool || ''))
+                  }, 'comp')
+                : null,
+              card.reason ? jsx('div', { className: 'hsw-dim hsw-outbox-reason', children: String(card.reason) }, 'why') : null
+            ]
+          }, key)
+        })
+      }, 'cards'),
+      jsxs('div', {
+        className: 'hsw-outbox-actions',
+        children: [
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-esc-btn is-approve',
+              disabled: Boolean(busy) || !canAct || !selected.length,
+              'data-outbox-action': 'approve-execute-all',
+              onClick: approveAll,
+              children: busy === 'approve' ? t('outbox.approving') : t('outbox.approveAll', selected.length)
+            },
+            'approve'
+          ),
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-esc-btn is-cancel',
+              disabled: Boolean(busy) || !canAct || !selected.length,
+              'data-outbox-action': 'reject-selected',
+              onClick: rejectSelected,
+              children: busy === 'reject' ? t('outbox.rejecting') : t('outbox.rejectSelected')
+            },
+            'reject'
+          ),
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-head-btn hsw-head-tool-btn',
+              disabled: Boolean(busy) || !canAct,
+              title: '/swarm undo --external',
+              'data-outbox-action': 'undo-external',
+              onClick: undoExternal,
+              children: busy === 'undo' ? t('outbox.compensating') : t('outbox.undoExternal')
+            },
+            'undo'
+          )
+        ]
+      }, 'actions'),
+      note ? jsx('div', { className: 'hsw-dim hsw-mono hsw-outbox-note', 'data-outbox-note': note, role: 'status', children: note }, 'note') : null
+    ]
+  })
+})
+return { OutboxTray }
+})()
+const { OutboxTray } = __HSW_MODULE_18
+
+// ── module 08-board.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_19 = (() => {
 // ── board (replaces Inbox; zero native <select>, markdown, full names) ──────
 
 const KIND_FILTERS = [
@@ -15265,41 +15776,8 @@ function resolveInteractionMode(data) {
   return 'pyramid'
 }
 
-const BOARD_ROOM_TEXT = {
-  en: {
-    mode: 'Room mode',
-    roomOn: 'Room mode is ON',
-    roomOff: 'Room mode is OFF',
-    hint: 'Direct chat is on — talk to a specialist or the whole room.',
-    targetAll: '@all',
-    placeholder: 'Say something to @all or pick a specialist…',
-    placeholderTo: name => `Say something to @${name}…`,
-    send: 'Send to room',
-    sending: 'Sending…',
-    sent: 'Sent to the room',
-    failed: 'Could not post to the room',
-    needViewer: 'Open this chat as its owner to speak in the room',
-    pyramidNote: 'Direct chat is off in Pyramid mode — you talk to Primary.'
-  },
-  ar: {
-    mode: 'وضع الغرفة',
-    roomOn: 'وضع الغرفة مُفعّل',
-    roomOff: 'وضع الغرفة متوقف',
-    hint: 'الدردشة المباشرة مفعّلة — تحدّث مع مختص أو الغرفة كاملة.',
-    targetAll: '@all',
-    placeholder: 'اكتب رسالة إلى @all أو اختر مختصًا…',
-    placeholderTo: name => `اكتب رسالة إلى @${name}…`,
-    send: 'أرسل إلى الغرفة',
-    sending: 'جارٍ الإرسال…',
-    sent: 'تم الإرسال إلى الغرفة',
-    failed: 'تعذّر الإرسال إلى الغرفة',
-    needViewer: 'افتح هذه الدردشة بصفتك مالكها للتحدث في الغرفة',
-    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع Primary.'
-  }
-}
-
 function boardRoomText(dir) {
-  return dir === 'rtl' ? BOARD_ROOM_TEXT.ar : BOARD_ROOM_TEXT.en
+  return dir === 'rtl' ? AR.boardRoom : EN.boardRoom
 }
 
 const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, members = [], dir = 'ltr', onMutate = null }) {
@@ -15441,174 +15919,15 @@ function resolveToLabel(m, memberBySession) {
 // Preserves the native BoardCard layout while adding mentions/cc badges, expandable
 // thread/huddle summary pills, zero-token reactions, delivery badges, scoped channel tabs,
 // discovery_alert highlighting, handoff/contract cards, a concise/technical log toggle and
-// a /swarm wrap control. Labels stay local (EN/AR) so the shared i18n catalog stays untouched.
-
-const BOARD_V2_TEXT = {
-  en: {
-    logView: 'Board log view',
-    concise: 'Concise',
-    technical: 'Technical',
-    channels: 'Channels',
-    allChannels: 'All channels',
-    channelGeneral: 'General',
-    reactions: 'Reactions',
-    reactAck: 'Ack',
-    reactEyes: 'Eyes',
-    reactApproved: 'Approved',
-    reactVeto: 'Veto',
-    reactHold: 'Hold',
-    delivery: 'Delivery',
-    deliveryPosted: 'Posted',
-    deliveryDelivered: 'Delivered',
-    deliveryActed: 'Acted',
-    mentions: 'Mentions',
-    cc: 'CC',
-    thread: 'Thread',
-    huddle: 'Huddle',
-    threadToggle: 'Show or hide this conversation',
-    threadSummary: (n, seq) => `${n} messages · first #${seq}`,
-    huddleSummary: (n) => `${n} turns`,
-    huddleSummaryMax: (n, max) => `${n}/${max} turns`,
-    huddleFull: 'Huddle full',
-    huddleParties: (names) => names.join(' ↔ '),
-    discoveryAlert: 'Discovery alert',
-    discoveryHold: 'Hold On!',
-    discoveryHint: 'A shared premise changed — re-check before continuing.',
-    handoff: 'Handoff',
-    handoffTo: to => `Baton → @${to}`,
-    handoffFiles: 'Files',
-    handoffArtifacts: 'Artifacts',
-    contract: 'Contract',
-    contractApproved: 'Approved',
-    contractPending: 'Awaiting approval',
-    contractVetoed: 'Vetoed',
-    contractCount: (a, r) => `${a}/${r} approvals`,
-    wrap: 'Wrap up',
-    wrapTitle: 'Run /swarm wrap — graceful 30s wrap-up synthesis',
-    wrapReady: '/swarm wrap inserted in the composer',
-    wrapHint: 'Type /swarm wrap in chat',
-    kindPing: 'Ping',
-    kindHandoff: 'Handoff',
-    kindContract: 'Contract',
-    kindDiscoveryAlert: 'Discovery alert',
-    kindProposal: 'Proposal',
-    kindBlocker: 'Blocker',
-    kindStatus: 'Status',
-    techLabel: 'Technical record'
-  },
-  ar: {
-    logView: 'عرض سجل اللوحة',
-    concise: 'مختصر',
-    technical: 'تقني',
-    channels: 'القنوات',
-    allChannels: 'كل القنوات',
-    channelGeneral: 'عام',
-    reactions: 'التفاعلات',
-    reactAck: 'إقرار',
-    reactEyes: 'متابعة',
-    reactApproved: 'موافقة',
-    reactVeto: 'نقض',
-    reactHold: 'تعليق',
-    delivery: 'التسليم',
-    deliveryPosted: 'نُشر',
-    deliveryDelivered: 'وُصل',
-    deliveryActed: 'نُفّذ',
-    mentions: 'الإشارات',
-    cc: 'نسخة',
-    thread: 'سلسلة',
-    huddle: 'مشاورة',
-    threadToggle: 'إظهار أو إخفاء هذه المحادثة',
-    threadSummary: (n, seq) => `${n} رسائل · الأولى #${seq}`,
-    huddleSummary: (n) => `${n} أدوار`,
-    huddleSummaryMax: (n, max) => `${n}/${max} أدوار`,
-    huddleFull: 'اكتملت المشاورة',
-    huddleParties: (names) => names.join(' ↔ '),
-    discoveryAlert: 'تنبيه اكتشاف',
-    discoveryHold: 'توقّف لحظة!',
-    discoveryHint: 'تغيّرت فرضية مشتركة — أعد التحقق قبل المتابعة.',
-    handoff: 'تسليم',
-    handoffTo: to => `العصا → @${to}`,
-    handoffFiles: 'الملفات',
-    handoffArtifacts: 'المخرجات',
-    contract: 'عقد',
-    contractApproved: 'معتمد',
-    contractPending: 'بانتظار الموافقة',
-    contractVetoed: 'منقوض',
-    contractCount: (a, r) => `${a}/${r} موافقات`,
-    wrap: 'الختام',
-    wrapTitle: 'شغّل /swarm wrap — ختام سلس خلال ٣٠ ثانية',
-    wrapReady: 'أُدرج /swarm wrap في المحرّر',
-    wrapHint: 'اكتب /swarm wrap في الدردشة',
-    kindPing: 'نبضة',
-    kindHandoff: 'تسليم',
-    kindContract: 'عقد',
-    kindDiscoveryAlert: 'تنبيه اكتشاف',
-    kindProposal: 'مقترح',
-    kindBlocker: 'عائق',
-    kindStatus: 'حالة',
-    techLabel: 'السجل التقني'
-  }
-}
+// a /swarm wrap control. Labels and styles live in the shared 13-i18n.js and 12-styles.js catalogs.
 
 function boardV2Text(dir) {
-  return dir === 'rtl' ? BOARD_V2_TEXT.ar : BOARD_V2_TEXT.en
+  return dir === 'rtl' ? AR.boardV2 : EN.boardV2
 }
 
 const BOARD_REACTION_ORDER = ['ack', 'eyes', 'approved', 'veto', 'hold']
 const BOARD_REACTION_ICONS = { ack: '✓', eyes: '👁', approved: '✔', veto: '✖', hold: '✋' }
 const BOARD_CHANNEL_ORDER = { main: 0, general: 0, announcements: 1, contracts: 2, chore: 3 }
-
-const BOARD2_CSS = `
-.hsw-board-v2{min-width:0}
-.hsw-board2-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-inline-start:auto}
-.hsw-log-toggle{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-secondary)}
-.hsw-log-toggle button{appearance:none;border:0;background:transparent;color:var(--ui-text-tertiary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer}
-.hsw-log-toggle button.is-on{background:var(--ui-bg-quaternary);color:var(--ui-text-primary);font-weight:650}
-.hsw-log-toggle button:focus-visible,.hsw-channel-tab:focus-visible,.hsw-thread-pill:focus-visible,.hsw-wrap-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
-.hsw-board2-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:0 14px 6px;min-width:0}
-.hsw-channel-tabs{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0}
-.hsw-channel-tab{appearance:none;border:1px solid var(--ui-stroke-tertiary);background:transparent;color:var(--ui-text-tertiary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hsw-channel-tab.is-on{border-color:var(--ui-accent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 12%,transparent)}
-.hsw-channel-count{font-family:var(--ui-font-mono,ui-monospace,monospace);opacity:.72;margin-inline-start:4px}
-.hsw-wrap-btn{appearance:none;border:1px solid var(--ui-stroke-tertiary);background:transparent;color:var(--ui-text-secondary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer}
-.hsw-wrap-btn:hover{border-color:var(--ui-accent);color:var(--ui-text-primary)}
-.hsw-board-wrap-note{padding:0 14px 4px;font-size:.64rem;color:var(--ui-text-tertiary)}
-.hsw-mention-badge,.hsw-cc-badge{max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:4px;font-size:.6rem;border:1px solid var(--ui-stroke-tertiary)}
-.hsw-mention-badge{color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 9%,transparent)}
-.hsw-cc-badge{color:var(--ui-text-tertiary);background:var(--ui-bg-quaternary);font-style:italic}
-.hsw-board-signals{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:5px;min-width:0}
-.hsw-reaction-row{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px}
-.hsw-reaction-chip{display:inline-flex;align-items:center;gap:3px;font-size:.6rem;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary);background:var(--ui-bg-secondary)}
-.hsw-reaction-chip.is-approved{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 35%,transparent)}
-.hsw-reaction-chip.is-veto{color:var(--ui-red,rgb(207,45,86));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,transparent)}
-.hsw-reaction-chip.is-hold{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
-.hsw-delivery-badge{font-size:.6rem;padding:1px 6px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary)}
-.hsw-delivery-badge.is-delivered{border-color:color-mix(in srgb,var(--ui-accent) 35%,transparent);color:var(--ui-accent)}
-.hsw-delivery-badge.is-acted{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 35%,transparent)}
-.hsw-delivery-track{display:inline-flex;align-items:center;gap:3px;font-size:.6rem}
-.hsw-delivery-step{opacity:.42;padding:0 3px;border-radius:3px;border:1px solid transparent}
-.hsw-delivery-step.is-on{opacity:1;color:var(--ui-text-secondary);border-color:var(--ui-stroke-tertiary)}
-.hsw-alert-banner{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0 2px;padding:4px 8px;border-radius:6px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 45%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);color:var(--ui-yellow,#d9a441);font-size:.68rem;font-weight:650}
-.hsw-alert-hint{font-weight:400;color:var(--ui-text-tertiary)}
-.hsw-board-card.is-discovery_alert{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 7%,transparent)}
-.hsw-handoff-card,.hsw-contract-card{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:5px;padding:5px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);font-size:.66rem;min-width:0}
-.hsw-kind-card-label{font-weight:650;color:var(--ui-text-primary)}
-.hsw-kind-card-chip{padding:1px 6px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hsw-contract-card.is-approved{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 38%,transparent)}
-.hsw-contract-card.is-vetoed{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 38%,transparent)}
-.hsw-contract-status.is-approved{color:var(--ui-green,rgb(31,138,101))}
-.hsw-contract-status.is-vetoed{color:var(--ui-red,rgb(207,45,86))}
-.hsw-contract-status.is-pending{color:var(--ui-yellow,#d9a441)}
-.hsw-thread-block{display:flex;flex-direction:column;gap:4px;min-width:0}
-.hsw-thread-pill{appearance:none;display:inline-flex;align-items:center;gap:6px;align-self:flex-start;max-width:100%;border:1px dashed var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.68rem;padding:3px 9px;border-radius:999px;cursor:pointer}
-.hsw-thread-pill.is-huddle{border-color:color-mix(in srgb,var(--ui-accent) 40%,transparent);color:var(--ui-accent)}
-.hsw-thread-pill.is-full{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 45%,transparent)}
-.hsw-thread-caret{font-size:.6rem;opacity:.75}
-.hsw-thread-count{font-family:var(--ui-font-mono,ui-monospace,monospace);font-size:.6rem;color:var(--ui-text-tertiary)}
-.hsw-thread-body{display:flex;flex-direction:column;gap:6px;padding-inline-start:10px;border-inline-start:2px solid var(--ui-stroke-tertiary);min-width:0}
-.hsw-board-tech{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:5px;padding:5px 8px;border-radius:6px;border:1px dashed var(--ui-stroke-tertiary);font-family:var(--ui-font-mono,ui-monospace,monospace);font-size:.6rem;color:var(--ui-text-tertiary);min-width:0;word-break:break-word}
-.hsw-tech-cell{max-width:100%;overflow-wrap:anywhere}
-`
 
 function boardKindLabel(t, kind, dir) {
   const k = String(kind || 'info')
@@ -15805,10 +16124,6 @@ function boardChannelTabsFor(messages, data, copy) {
     { id: 'all', label: copy.allChannels, count: (messages || []).length },
     ...ids.map(id => ({ id, label: boardChannelLabel(copy, id), count: counts[id] || 0 }))
   ]
-}
-
-function BoardV2Style() {
-  return jsx('style', { id: 'hsw-board2-style', 'data-hsw-board2': '1', children: BOARD2_CSS }, 'b2-css')
 }
 
 const BoardCard = memo(function BoardCard({
@@ -16577,7 +16892,6 @@ const Board = memo(function Board({
     'data-board-log-view': logView,
     'data-board-channel': effChannelFilter,
     children: [
-      jsx(BoardV2Style, {}, 'b2-style'),
       jsxs(
         'div',
         {
@@ -16979,10 +17293,10 @@ const Board = memo(function Board({
 
 return { resolveInteractionMode, resolveSenderLabel, resolveToLabel, BoardCard, Board }
 })()
-const { resolveInteractionMode, resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_18
+const { resolveInteractionMode, resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_19
 
 // ── module 09a-members-transcript.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_19 = (() => {
+const __HSW_MODULE_20 = (() => {
 // ── members & slide-over conversation drawer ──────────────────────────────
 
 class ProseBoundary extends Component {
@@ -18284,10 +18598,10 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscri
 
 return { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay }
 })()
-const { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay } = __HSW_MODULE_19
+const { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay } = __HSW_MODULE_20
 
 // ── module 09b-members-lane-detail.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_20 = (() => {
+const __HSW_MODULE_21 = (() => {
 function LaneDetail({
   t,
   ctx,
@@ -19207,10 +19521,10 @@ function LaneDetail({
 
 return { LaneDetail }
 })()
-const { LaneDetail } = __HSW_MODULE_20
+const { LaneDetail } = __HSW_MODULE_21
 
 // ── module 09c-members-grid.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_21 = (() => {
+const __HSW_MODULE_22 = (() => {
 const resolveMemberTriageTier = m => {
   const monitoring = isMonitoringMember(m)
   if (isOrphanedMember(m)) return 'attention'
@@ -20379,10 +20693,10 @@ const Members = memo(function Members({
 
 return { resolveMemberTriageTier, TRIAGE_ORDER, resolveAdaptiveDensity, MemberMatrixCell, Members }
 })()
-const { resolveMemberTriageTier, TRIAGE_ORDER, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_21
+const { resolveMemberTriageTier, TRIAGE_ORDER, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_22
 
 // ── module 10a-graph-hive.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_22 = (() => {
+const __HSW_MODULE_23 = (() => {
 // ── GRAPH_TAB_START ───────────────────────────────────────────────────────
 const HEX_ANGLES = [0, 60, 120, 180, 240, 300]
 
@@ -22149,10 +22463,10 @@ const MentionsCanvas = memo(function MentionsCanvas({
 
 return { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas }
 })()
-const { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas } = __HSW_MODULE_22
+const { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas } = __HSW_MODULE_23
 
 // ── module 10b-graph-timeline-flame.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_23 = (() => {
+const __HSW_MODULE_24 = (() => {
 function ScrubberTrack({ events, cursor, onScrub }) {
   const trackRef = useRef(null)
   const count = events.length
@@ -23700,10 +24014,10 @@ const GraphTab = memo(function GraphTab({
 
 return { GraphTab }
 })()
-const { GraphTab } = __HSW_MODULE_23
+const { GraphTab } = __HSW_MODULE_24
 
 // ── module 10z-keyboard.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_24 = (() => {
+const __HSW_MODULE_25 = (() => {
 // ── keyboard a11y, shortcuts & lazy tab hydration (28.21B) ────────────────
 //
 // Two contracts live here so the panel, the standalone shell and the verifier can share one set
@@ -23851,10 +24165,10 @@ function resetTabHydration() {
 }
 return { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration }
 })()
-const { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration } = __HSW_MODULE_24
+const { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration } = __HSW_MODULE_25
 
 // ── module 11-panel.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_25 = (() => {
+const __HSW_MODULE_26 = (() => {
 // ── files cockpit & command palette ──────────────────────────────────────
 
 // OBS-06: not every artifact is text. A binary payload has no readable diff, and a rename has two
@@ -23896,39 +24210,8 @@ function renameDetail(item, info) {
 // Same six intent ids, titles, command spellings and recipe commands as the Python Master Table
 // (`commands.HELP_INTENTS`); the Wave 28.6B test pins this parity.
 
-const PANEL_COPY = {
-  en: {
-    commandPalette: 'Command palette',
-    explorer: 'Capability & Recipe Explorer',
-    explorerTitle: 'Capability & Recipe Explorer',
-    explorerHint: 'Every intent, command and recipe — pick one to drop it in the composer.',
-    sectionRecipes: 'Recipes',
-    sectionCommands: 'Commands',
-    searchPlaceholder: 'Search commands and recipes…',
-    all: 'All',
-    insert: 'Use',
-    empty: 'No command or recipe matches that search.',
-    close: 'Close',
-    recipePalette: 'Recipe palette (Ctrl+K or ?)',
-    roomOn: 'Room composer is on',
-    roomOff: 'Room composer is tucked in Pyramid mode'
-  },
-  ar: {
-    commandPalette: 'لوحة الأوامر',
-    explorer: 'مستكشف القدرات والوصفات',
-    explorerTitle: 'مستكشف القدرات والوصفات',
-    explorerHint: 'كل نية وأمر ووصفة — اختر واحدة لإدراجها في المحرر.',
-    sectionRecipes: 'وصفات',
-    sectionCommands: 'أوامر',
-    searchPlaceholder: 'ابحث في الأوامر والوصفات…',
-    all: 'الكل',
-    insert: 'استخدم',
-    empty: 'لا يوجد أمر أو وصفة تطابق البحث.',
-    close: 'إغلاق',
-    recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
-    roomOn: 'محرر الغرفة مُفعّل',
-    roomOff: 'محرر الغرفة مخفي في وضع الهرم'
-  }
+function panelCopy(dir) {
+  return dir === 'rtl' ? AR.explorer : EN.explorer
 }
 
 const CAPABILITY_INTENTS = [
@@ -24487,7 +24770,7 @@ const CommandPalette = memo(function CommandPalette({
   onOpenExplorer = null,
   onInsertCommand = null
 }) {
-  const copy = dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en
+  const copy = panelCopy(dir)
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
   const inputRef = useRef(null)
@@ -24722,7 +25005,7 @@ const CapabilityExplorer = memo(function CapabilityExplorer({
   onClose,
   onInsertCommand = null
 }) {
-  const copy = dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en
+  const copy = panelCopy(dir)
   const [query, setQuery] = useState('')
   const [intentId, setIntentId] = useState('all')
   const inputRef = useRef(null)
@@ -25486,7 +25769,7 @@ const Panel = memo(function Panel({
         SwarmSection,
         {
           id: 'drawer:explorer',
-          label: (dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en).explorer,
+          label: panelCopy(dir).explorer,
           resetKey: swarmShort,
           t,
           children: jsx(CapabilityExplorer, {
@@ -26185,10 +26468,10 @@ function SwarmActionButton({ ctx }) {
 
 return { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton }
 })()
-const { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton } = __HSW_MODULE_25
+const { isBinaryArtifact, artifactRenameInfo, Panel, SwarmSurface, SwarmStatusBarPill, SwarmActionButton } = __HSW_MODULE_26
 
 // ── module 11b-resilience.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_26 = (() => {
+const __HSW_MODULE_27 = (() => {
 // ── React error boundaries (OBS-10) ───────────────────────────────────────
 //
 // A malformed gateway payload (a member that is a string, a `null` workstream, a diff that is
@@ -26293,10 +26576,10 @@ function SwarmSection({ id, label, t, resetKey, onReload, onError, children }) {
 }
 return { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection }
 })()
-const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_26
+const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_27
 
 // ── module 12-styles.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_27 = (() => {
+const __HSW_MODULE_28 = (() => {
 // ── styles (pure dark-mode surfaces; zero --ui-bg-input / native <select>) ──
 
 const CSS = `
@@ -27639,6 +27922,63 @@ const CSS = `
 .hsw-finops-seat{display:flex;align-items:center;gap:8px;font-size:.66rem;min-width:0;overflow-wrap:anywhere}
 .hsw-finops-seat-role{font-weight:600;color:var(--ui-text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
+.hsw-diag-banner{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);font-size:.7rem;line-height:1.35;background:var(--ui-bg-secondary);color:var(--ui-text-secondary)}
+.hsw-diag-banner.is-waiting{background:color-mix(in srgb,var(--ui-accent) 7%,var(--ui-bg-secondary))}
+.hsw-diag-banner.is-config-warn{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 12%,var(--ui-bg-secondary));border-bottom-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 40%,transparent)}
+.hsw-diag-k{font-weight:650;color:var(--ui-text-primary);white-space:nowrap}
+.hsw-diag-banner.is-config-warn .hsw-diag-k{color:var(--ui-yellow,#d9a441)}
+.hsw-diag-body{min-width:0;overflow-wrap:anywhere}
+
+.hsw-board-v2{min-width:0}
+.hsw-board2-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-inline-start:auto}
+.hsw-log-toggle{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-secondary)}
+.hsw-log-toggle button{appearance:none;border:0;background:transparent;color:var(--ui-text-tertiary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer}
+.hsw-log-toggle button.is-on{background:var(--ui-bg-quaternary);color:var(--ui-text-primary);font-weight:650}
+.hsw-log-toggle button:focus-visible,.hsw-channel-tab:focus-visible,.hsw-thread-pill:focus-visible,.hsw-wrap-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-board2-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:0 14px 6px;min-width:0}
+.hsw-channel-tabs{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0}
+.hsw-channel-tab{appearance:none;border:1px solid var(--ui-stroke-tertiary);background:transparent;color:var(--ui-text-tertiary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-channel-tab.is-on{border-color:var(--ui-accent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 12%,transparent)}
+.hsw-channel-count{font-family:var(--ui-font-mono,ui-monospace,monospace);opacity:.72;margin-inline-start:4px}
+.hsw-wrap-btn{appearance:none;border:1px solid var(--ui-stroke-tertiary);background:transparent;color:var(--ui-text-secondary);font-size:.64rem;padding:2px 8px;border-radius:999px;cursor:pointer}
+.hsw-wrap-btn:hover{border-color:var(--ui-accent);color:var(--ui-text-primary)}
+.hsw-board-wrap-note{padding:0 14px 4px;font-size:.64rem;color:var(--ui-text-tertiary)}
+.hsw-mention-badge,.hsw-cc-badge{max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:4px;font-size:.6rem;border:1px solid var(--ui-stroke-tertiary)}
+.hsw-mention-badge{color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 9%,transparent)}
+.hsw-cc-badge{color:var(--ui-text-tertiary);background:var(--ui-bg-quaternary);font-style:italic}
+.hsw-board-signals{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:5px;min-width:0}
+.hsw-reaction-row{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px}
+.hsw-reaction-chip{display:inline-flex;align-items:center;gap:3px;font-size:.6rem;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary);background:var(--ui-bg-secondary)}
+.hsw-reaction-chip.is-approved{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 35%,transparent)}
+.hsw-reaction-chip.is-veto{color:var(--ui-red,rgb(207,45,86));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,transparent)}
+.hsw-reaction-chip.is-hold{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
+.hsw-delivery-badge{font-size:.6rem;padding:1px 6px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary)}
+.hsw-delivery-badge.is-delivered{border-color:color-mix(in srgb,var(--ui-accent) 35%,transparent);color:var(--ui-accent)}
+.hsw-delivery-badge.is-acted{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 35%,transparent)}
+.hsw-delivery-track{display:inline-flex;align-items:center;gap:3px;font-size:.6rem}
+.hsw-delivery-step{opacity:.42;padding:0 3px;border-radius:3px;border:1px solid transparent}
+.hsw-delivery-step.is-on{opacity:1;color:var(--ui-text-secondary);border-color:var(--ui-stroke-tertiary)}
+.hsw-alert-banner{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0 2px;padding:4px 8px;border-radius:6px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 45%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);color:var(--ui-yellow,#d9a441);font-size:.68rem;font-weight:650}
+.hsw-alert-hint{font-weight:400;color:var(--ui-text-tertiary)}
+.hsw-board-card.is-discovery_alert{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 7%,transparent)}
+.hsw-handoff-card,.hsw-contract-card{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:5px;padding:5px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);font-size:.66rem;min-width:0}
+.hsw-kind-card-label{font-weight:650;color:var(--ui-text-primary)}
+.hsw-kind-card-chip{padding:1px 6px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-contract-card.is-approved{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 38%,transparent)}
+.hsw-contract-card.is-vetoed{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 38%,transparent)}
+.hsw-contract-status.is-approved{color:var(--ui-green,rgb(31,138,101))}
+.hsw-contract-status.is-vetoed{color:var(--ui-red,rgb(207,45,86))}
+.hsw-contract-status.is-pending{color:var(--ui-yellow,#d9a441)}
+.hsw-thread-block{display:flex;flex-direction:column;gap:4px;min-width:0}
+.hsw-thread-pill{appearance:none;display:inline-flex;align-items:center;gap:6px;align-self:flex-start;max-width:100%;border:1px dashed var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.68rem;padding:3px 9px;border-radius:999px;cursor:pointer}
+.hsw-thread-pill.is-huddle{border-color:color-mix(in srgb,var(--ui-accent) 40%,transparent);color:var(--ui-accent)}
+.hsw-thread-pill.is-full{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 45%,transparent)}
+.hsw-thread-caret{font-size:.6rem;opacity:.75}
+.hsw-thread-count{font-family:var(--ui-font-mono,ui-monospace,monospace);font-size:.6rem;color:var(--ui-text-tertiary)}
+.hsw-thread-body{display:flex;flex-direction:column;gap:6px;padding-inline-start:10px;border-inline-start:2px solid var(--ui-stroke-tertiary);min-width:0}
+.hsw-board-tech{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:5px;padding:5px 8px;border-radius:6px;border:1px dashed var(--ui-stroke-tertiary);font-family:var(--ui-font-mono,ui-monospace,monospace);font-size:.6rem;color:var(--ui-text-tertiary);min-width:0;word-break:break-word}
+.hsw-tech-cell{max-width:100%;overflow-wrap:anywhere}
+
 `
 
 const STYLE_ID = 'hermes-swarm-surface'
@@ -27655,10 +27995,10 @@ function ensureStyle(onDispose) {
 
 return { ensureStyle }
 })()
-const { ensureStyle } = __HSW_MODULE_27
+const { ensureStyle } = __HSW_MODULE_28
 
 // ── module 13-i18n.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_28 = (() => {
+const __HSW_MODULE_29 = (() => {
 // ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
@@ -27865,7 +28205,29 @@ const EN = {
       undoDone: n => `Reverted ${n} path(s) — unrelated edits kept`,
       undoNoop: 'Nothing to revert',
       undoFailed: 'Undo refused',
-      undoConfirm: 'Revert this swarm\'s landed commits? Unrelated changes are left untouched.'
+      undoConfirm: 'Revert this swarm\'s landed commits? Unrelated changes are left untouched.',
+      attnAria: 'Attention Zone receipt',
+      attnTitle: 'Attention Zones',
+      redZone: 'Red Zone',
+      yellowZone: 'Yellow Zone',
+      greenZone: 'Green Zone',
+      parkedTitle: n => `Parked follow-ups (${n})`,
+      parkedItemTitle: n => `Parked follow-up ${n}`,
+      parkedDefaultDetail: 'Flagged by the anti-gold-plating gate',
+      outOfScope: 'out of scope',
+      itemFallback: n => `Item ${n}`,
+      approveAll: 'Approve & land',
+      requestChanges: 'Request changes',
+      chipNext: 'Next',
+      chipSending: 'Sending…',
+      chipDone: label => `Sent: ${label}`,
+      chipFocusedRed: 'Focused Red Zone',
+      chipFailed: 'Action failed',
+      undoExternal: 'Undo external',
+      undoExternalBusy: 'Compensating…',
+      undoExternalDone: n => `Compensated ${n} external mutation(s)`,
+      undoExternalNoop: 'No external mutations to compensate',
+      undoExternalFailed: 'External undo failed'
     }
   },
   await: n => `${n} waiting on you`,
@@ -28304,13 +28666,125 @@ const EN = {
     skeleton: 'Loading view…',
     hydrated: n => `${n} views hydrated`
   },
-  standalone: {
-    label: 'Standalone swarm cockpit',
-    title: 'Hermes Swarm',
-    mounted: 'Cockpit mounted',
-    mounting: 'Mounting cockpit…',
-    mountFailed: 'The standalone cockpit could not mount',
-    retry: 'Retry'
+  diag: {
+    waitingTitle: 'Waiting',
+    configWarnTitle: 'Config warning',
+    internalWarnings: n => `${n} internal warning(s) recorded`
+  },
+  outbox: {
+    kindIac: 'IaC plan',
+    kindMcp: 'MCP mutation',
+    kindApi: 'API mutation',
+    kindExternal: 'External mutation',
+    title: 'Visual Outbox',
+    ariaLabel: 'Visual Outbox staging tray',
+    pendingCount: n => `${n} pending`,
+    selectAll: 'Select all',
+    clearSelection: 'Clear selection',
+    selectCard: name => `Select ${name}`,
+    editCommandAria: name => `Editable dry-run command for ${name}`,
+    showDiff: 'Show plan diff',
+    hideDiff: 'Hide plan diff',
+    undoLabel: (action, target) => `Undo: ${action} · ${target}`,
+    approveAll: n => `Approve & Execute All${n ? ` (${n})` : ''}`,
+    approving: 'Approving…',
+    rejectSelected: 'Reject selected',
+    rejecting: 'Rejecting…',
+    undoExternal: 'Undo external (/swarm undo --external)',
+    compensating: 'Compensating…',
+    unavailable: 'Outbox unavailable',
+    approvedNote: (count, compCount) => `Approved & executed ${count} card(s) · ${compCount} compensation descriptor(s)`,
+    approveFailed: 'Batch approval failed — selection kept for retry',
+    rejectedNote: n => `Rejected ${n} card(s)`,
+    rejectFailed: 'Reject failed',
+    compensatedNote: n => `Compensated ${n} external mutation(s)`,
+    noCompensation: 'No external mutations to compensate',
+    undoFailed: 'External undo failed',
+    approveReason: 'Approved & executed from Visual Outbox tray',
+    rejectReason: 'Rejected from Visual Outbox tray'
+  },
+  boardRoom: {
+    mode: 'Room mode',
+    roomOn: 'Room mode is ON',
+    roomOff: 'Room mode is OFF',
+    hint: 'Direct chat is on — talk to a specialist or the whole room.',
+    targetAll: '@all',
+    placeholder: 'Say something to @all or pick a specialist…',
+    placeholderTo: name => `Say something to @${name}…`,
+    send: 'Send to room',
+    sending: 'Sending…',
+    sent: 'Sent to the room',
+    failed: 'Could not post to the room',
+    needViewer: 'Open this chat as its owner to speak in the room',
+    pyramidNote: 'Direct chat is off in Pyramid mode — you talk to Primary.'
+  },
+  boardV2: {
+    logView: 'Board log view',
+    concise: 'Concise',
+    technical: 'Technical',
+    channels: 'Channels',
+    allChannels: 'All channels',
+    channelGeneral: 'General',
+    reactions: 'Reactions',
+    reactAck: 'Ack',
+    reactEyes: 'Eyes',
+    reactApproved: 'Approved',
+    reactVeto: 'Veto',
+    reactHold: 'Hold',
+    delivery: 'Delivery',
+    deliveryPosted: 'Posted',
+    deliveryDelivered: 'Delivered',
+    deliveryActed: 'Acted',
+    mentions: 'Mentions',
+    cc: 'CC',
+    thread: 'Thread',
+    huddle: 'Huddle',
+    threadToggle: 'Show or hide this conversation',
+    threadSummary: (n, seq) => `${n} messages · first #${seq}`,
+    huddleSummary: n => `${n} turns`,
+    huddleSummaryMax: (n, max) => `${n}/${max} turns`,
+    huddleFull: 'Huddle full',
+    huddleParties: names => names.join(' ↔ '),
+    discoveryAlert: 'Discovery alert',
+    discoveryHold: 'Hold On!',
+    discoveryHint: 'A shared premise changed — re-check before continuing.',
+    handoff: 'Handoff',
+    handoffTo: to => `Baton → @${to}`,
+    handoffFiles: 'Files',
+    handoffArtifacts: 'Artifacts',
+    contract: 'Contract',
+    contractApproved: 'Approved',
+    contractPending: 'Awaiting approval',
+    contractVetoed: 'Vetoed',
+    contractCount: (a, r) => `${a}/${r} approvals`,
+    wrap: 'Wrap up',
+    wrapTitle: 'Run /swarm wrap — graceful 30s wrap-up synthesis',
+    wrapReady: '/swarm wrap inserted in the composer',
+    wrapHint: 'Type /swarm wrap in chat',
+    kindPing: 'Ping',
+    kindHandoff: 'Handoff',
+    kindContract: 'Contract',
+    kindDiscoveryAlert: 'Discovery alert',
+    kindProposal: 'Proposal',
+    kindBlocker: 'Blocker',
+    kindStatus: 'Status',
+    techLabel: 'Technical record'
+  },
+  explorer: {
+    commandPalette: 'Command palette',
+    explorer: 'Capability & Recipe Explorer',
+    explorerTitle: 'Capability & Recipe Explorer',
+    explorerHint: 'Every intent, command and recipe — pick one to drop it in the composer.',
+    sectionRecipes: 'Recipes',
+    sectionCommands: 'Commands',
+    searchPlaceholder: 'Search commands and recipes…',
+    all: 'All',
+    insert: 'Use',
+    empty: 'No command or recipe matches that search.',
+    close: 'Close',
+    recipePalette: 'Recipe palette (Ctrl+K or ?)',
+    roomOn: 'Room composer is on',
+    roomOff: 'Room composer is tucked in Pyramid mode'
   }
 }
 
@@ -28517,7 +28991,29 @@ const AR = {
       undoDone: n => `تم التراجع عن ${n} مسار — التغييرات الأخرى محفوظة`,
       undoNoop: 'لا شيء للتراجع عنه',
       undoFailed: 'رُفض التراجع',
-      undoConfirm: 'التراجع عن كوميتات هذا السرب؟ التغييرات غير المتعلقة تبقى كما هي.'
+      undoConfirm: 'التراجع عن كوميتات هذا السرب؟ التغييرات غير المتعلقة تبقى كما هي.',
+      attnAria: 'إيصال مناطق الانتباه',
+      attnTitle: 'مناطق الانتباه',
+      redZone: 'المنطقة الحمراء',
+      yellowZone: 'المنطقة الصفراء',
+      greenZone: 'المنطقة الخضراء',
+      parkedTitle: n => `متابعات مؤجلة (${n})`,
+      parkedItemTitle: n => `متابعة مؤجلة ${n}`,
+      parkedDefaultDetail: 'رُصدت بواسطة بوابة منع التوسع الزائد',
+      outOfScope: 'خارج النطاق',
+      itemFallback: n => `عنصر ${n}`,
+      approveAll: 'اعتماد ودمج',
+      requestChanges: 'طلب تعديلات',
+      chipNext: 'التالي',
+      chipSending: 'جارٍ الإرسال…',
+      chipDone: label => `تم الإرسال: ${label}`,
+      chipFocusedRed: 'تم التركيز على المنطقة الحمراء',
+      chipFailed: 'تعذّر تنفيذ الإجراء',
+      undoExternal: 'تراجع خارجي',
+      undoExternalBusy: 'جارٍ التعويض…',
+      undoExternalDone: n => `تم تعويض ${n} تعديل خارجي`,
+      undoExternalNoop: 'لا توجد تعديلات خارجية للتعويض',
+      undoExternalFailed: 'فشل التراجع الخارجي'
     }
   },
   await: n => `${n} بانتظارك`,
@@ -28956,13 +29452,125 @@ const AR = {
     skeleton: 'جارٍ تحميل العرض…',
     hydrated: n => `تم تحميل ${n} عروض`
   },
-  standalone: {
-    label: 'غرفة عمليات السرب المستقلة',
-    title: 'سرب هيرميس',
-    mounted: 'تم تركيب غرفة العمليات',
-    mounting: 'جارٍ تركيب غرفة العمليات…',
-    mountFailed: 'تعذّر تركيب غرفة العمليات المستقلة',
-    retry: 'إعادة المحاولة'
+  diag: {
+    waitingTitle: 'بانتظار',
+    configWarnTitle: 'تحذير الإعدادات',
+    internalWarnings: n => `تم تسجيل ${n} تحذير داخلي`
+  },
+  outbox: {
+    kindIac: 'خطة البنية التحتية',
+    kindMcp: 'تعديل MCP',
+    kindApi: 'تعديل واجهة برمجية',
+    kindExternal: 'تعديل خارجي',
+    title: 'صندوق الصادر المرئي',
+    ariaLabel: 'صينية صندوق الصادر المرئي',
+    pendingCount: n => `${n} معلّق`,
+    selectAll: 'تحديد الكل',
+    clearSelection: 'مسح التحديد',
+    selectCard: name => `تحديد ${name}`,
+    editCommandAria: name => `أمر تجربة قابل للتعديل لـ ${name}`,
+    showDiff: 'إظهار فرق الخطة',
+    hideDiff: 'إخفاء فرق الخطة',
+    undoLabel: (action, target) => `تراجع: ${action} · ${target}`,
+    approveAll: n => `اعتماد وتنفيذ الكل${n ? ` (${n})` : ''}`,
+    approving: 'جارٍ الاعتماد…',
+    rejectSelected: 'رفض المحدد',
+    rejecting: 'جارٍ الرفض…',
+    undoExternal: 'تراجع خارجي (/swarm undo --external)',
+    compensating: 'جارٍ التعويض…',
+    unavailable: 'صندوق الصادر غير متاح',
+    approvedNote: (count, compCount) => `تم اعتماد وتنفيذ ${count} بطاقة · ${compCount} وصف تعويض`,
+    approveFailed: 'فشل الاعتماد الجماعي — تم الاحتفاظ بالتحديد لإعادة المحاولة',
+    rejectedNote: n => `تم رفض ${n} بطاقة`,
+    rejectFailed: 'فشل الرفض',
+    compensatedNote: n => `تم تعويض ${n} تعديل خارجي`,
+    noCompensation: 'لا توجد تعديلات خارجية للتعويض',
+    undoFailed: 'فشل التراجع الخارجي',
+    approveReason: 'تم الاعتماد والتنفيذ من صينية صندوق الصادر المرئي',
+    rejectReason: 'تم الرفض من صينية صندوق الصادر المرئي'
+  },
+  boardRoom: {
+    mode: 'وضع الغرفة',
+    roomOn: 'وضع الغرفة مُفعّل',
+    roomOff: 'وضع الغرفة متوقف',
+    hint: 'الدردشة المباشرة مفعّلة — تحدّث مع مختص أو الغرفة كاملة.',
+    targetAll: '@all',
+    placeholder: 'اكتب رسالة إلى @all أو اختر مختصًا…',
+    placeholderTo: name => `اكتب رسالة إلى @${name}…`,
+    send: 'أرسل إلى الغرفة',
+    sending: 'جارٍ الإرسال…',
+    sent: 'تم الإرسال إلى الغرفة',
+    failed: 'تعذّر الإرسال إلى الغرفة',
+    needViewer: 'افتح هذه الدردشة بصفتك مالكها للتحدث في الغرفة',
+    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع Primary.'
+  },
+  boardV2: {
+    logView: 'عرض سجل اللوحة',
+    concise: 'مختصر',
+    technical: 'تقني',
+    channels: 'القنوات',
+    allChannels: 'كل القنوات',
+    channelGeneral: 'عام',
+    reactions: 'التفاعلات',
+    reactAck: 'إقرار',
+    reactEyes: 'متابعة',
+    reactApproved: 'موافقة',
+    reactVeto: 'نقض',
+    reactHold: 'تعليق',
+    delivery: 'التسليم',
+    deliveryPosted: 'نُشر',
+    deliveryDelivered: 'وُصل',
+    deliveryActed: 'نُفّذ',
+    mentions: 'الإشارات',
+    cc: 'نسخة',
+    thread: 'سلسلة',
+    huddle: 'مشاورة',
+    threadToggle: 'إظهار أو إخفاء هذه المحادثة',
+    threadSummary: (n, seq) => `${n} رسائل · الأولى #${seq}`,
+    huddleSummary: n => `${n} أدوار`,
+    huddleSummaryMax: (n, max) => `${n}/${max} أدوار`,
+    huddleFull: 'اكتملت المشاورة',
+    huddleParties: names => names.join(' ↔ '),
+    discoveryAlert: 'تنبيه اكتشاف',
+    discoveryHold: 'توقّف لحظة!',
+    discoveryHint: 'تغيّرت فرضية مشتركة — أعد التحقق قبل المتابعة.',
+    handoff: 'تسليم',
+    handoffTo: to => `العصا → @${to}`,
+    handoffFiles: 'الملفات',
+    handoffArtifacts: 'المخرجات',
+    contract: 'عقد',
+    contractApproved: 'معتمد',
+    contractPending: 'بانتظار الموافقة',
+    contractVetoed: 'منقوض',
+    contractCount: (a, r) => `${a}/${r} موافقات`,
+    wrap: 'الختام',
+    wrapTitle: 'شغّل /swarm wrap — ختام سلس خلال ٣٠ ثانية',
+    wrapReady: 'أُدرج /swarm wrap في المحرّر',
+    wrapHint: 'اكتب /swarm wrap في الدردشة',
+    kindPing: 'نبضة',
+    kindHandoff: 'تسليم',
+    kindContract: 'عقد',
+    kindDiscoveryAlert: 'تنبيه اكتشاف',
+    kindProposal: 'مقترح',
+    kindBlocker: 'عائق',
+    kindStatus: 'حالة',
+    techLabel: 'السجل التقني'
+  },
+  explorer: {
+    commandPalette: 'لوحة الأوامر',
+    explorer: 'مستكشف القدرات والوصفات',
+    explorerTitle: 'مستكشف القدرات والوصفات',
+    explorerHint: 'كل نية وأمر ووصفة — اختر واحدة لإدراجها في المحرر.',
+    sectionRecipes: 'وصفات',
+    sectionCommands: 'أوامر',
+    searchPlaceholder: 'ابحث في الأوامر والوصفات…',
+    all: 'الكل',
+    insert: 'استخدم',
+    empty: 'لا يوجد أمر أو وصفة تطابق البحث.',
+    close: 'إغلاق',
+    recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
+    roomOn: 'محرر الغرفة مُفعّل',
+    roomOff: 'محرر الغرفة مخفي في وضع الهرم'
   }
 }
 
@@ -28982,10 +29590,10 @@ function lookupSwarmCopy(locale, key, ...args) {
 }
 return { EN, AR, lookupSwarmCopy }
 })()
-const { EN, AR, lookupSwarmCopy } = __HSW_MODULE_28
+const { EN, AR, lookupSwarmCopy } = __HSW_MODULE_29
 
 // ── module 13b-settings.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_29 = (() => {
+const __HSW_MODULE_30 = (() => {
 // ── Settings ▸ Plugins page (UX-10) ───────────────────────────────────────
 
 /**
@@ -29823,495 +30431,7 @@ function SwarmSettingsPage({ ctx }) {
 }
 return { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 })()
-const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_29
-
-// ── module 13c-standalone.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_30 = (() => {
-// ── standalone GET /ui shell mount compatibility (28.21B) ──────────────────
-//
-// The gateway's authenticated `GET /api/plugins/hermes-swarm/ui` shell serves an HTML page that
-// imports this bundle. Desktop already calls `plugin.register(ctx)` and lets the host render the
-// `composer.top` surface; the standalone shell has no host, so this module supplies:
-//   * `readStandaloneConfig()` — config from `window.__HERMES_SWARM_STANDALONE__` and/or the mount
-//     element's `data-*` attributes;
-//   * `createStandaloneContext()` — a ctx-compatible REST/WS/i18n/storage/event bridge;
-//   * `executeStandaloneMount()` — registers the plugin, captures `composer.top`, and renders it
-//     with a supplied (or global) ReactDOM `createRoot`;
-//   * automatic boot when the shell sets the global config or renders `#hermes-swarm-standalone`.
-
-const STANDALONE_MOUNT_ID = 'hermes-swarm-standalone'
-const STANDALONE_GLOBAL = '__HERMES_SWARM_STANDALONE__'
-const STANDALONE_CONFIG_ALIASES = ['__HSW_STANDALONE_CONFIG__', '__HSW_UI_CONFIG__']
-const STANDALONE_API_BASE = '/api/plugins/hermes-swarm'
-const STANDALONE_MOUNT_BUDGET_BYTES = 400 * 1024
-
-function standaloneRoot() {
-  return typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : {}
-}
-
-function queryParam(doc, name) {
-  try {
-    if (doc && doc.defaultView && doc.defaultView.location && typeof URLSearchParams === 'function') {
-      return String(new URLSearchParams(doc.defaultView.location.search || '').get(name) || '')
-    }
-  } catch {
-    /* ignore malformed locations */
-  }
-  return ''
-}
-
-/**
- * Merge shell-injected config (globals win) with mount-element dataset and URL fallbacks.
- * Never touches DOM APIs beyond reads, so it is safe in SSR/tests.
- */
-function readStandaloneConfig(docArg = null) {
-  const doc = docArg || (typeof document !== 'undefined' ? document : null)
-  const root = standaloneRoot()
-  const cfg = {}
-  const globals = [STANDALONE_GLOBAL, ...STANDALONE_CONFIG_ALIASES]
-  for (const name of globals) {
-    const raw = root && root[name]
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) Object.assign(cfg, raw)
-    else if (typeof raw === 'string' && raw) cfg.viewer = raw
-  }
-  let el = null
-  if (doc && typeof doc.querySelector === 'function') {
-    try {
-      el = doc.getElementById(STANDALONE_MOUNT_ID) || doc.querySelector('[data-hsw-standalone]') || doc.querySelector('#hermes-swarm-ui')
-    } catch {
-      el = null
-    }
-  }
-  if (el && typeof el.getAttribute === 'function') {
-    const attr = (datasetKey, attrName) => {
-      const ds = el.dataset && el.dataset[datasetKey] !== undefined ? el.dataset[datasetKey] : el.getAttribute(attrName)
-      return ds === undefined || ds === null ? '' : String(ds)
-    }
-    const pick = (key, dsKey, attrName) => {
-      if (cfg[key] !== undefined && cfg[key] !== null && String(cfg[key]).trim() !== '') return
-      const val = attr(dsKey, attrName)
-      if (val) cfg[key] = val
-    }
-    pick('viewer', 'viewer', 'data-viewer')
-    pick('sessionId', 'session', 'data-session')
-    pick('storedSessionId', 'storedSession', 'data-stored-session')
-    pick('scopeId', 'scope', 'data-scope')
-    pick('locale', 'locale', 'data-locale')
-    pick('dir', 'dir', 'data-dir')
-    pick('apiBase', 'apiBase', 'data-api-base')
-    pick('title', 'title', 'data-title')
-    if (!cfg.mounted && el.getAttribute('data-hsw-mounted') === '1') cfg.mounted = true
-    if (!cfg.standalone) cfg.standalone = true
-  }
-  const viewer = String(cfg.viewer || cfg.sessionId || queryParam(doc, 'viewer') || queryParam(doc, 'session') || '').trim()
-  const sessionId = String(cfg.sessionId || viewer || '').trim()
-  const storedSessionId = String(cfg.storedSessionId || cfg.stored_session || queryParam(doc, 'stored_session') || '').trim()
-  const scopeId = String(cfg.scopeId || cfg.scope_id || queryParam(doc, 'scope_id') || 'all').trim() || 'all'
-  const locale = String(cfg.locale || cfg.lang || queryParam(doc, 'locale') || '').trim()
-  const dir = String(cfg.dir || '').trim().toLowerCase()
-  return {
-    apiBase: String(cfg.apiBase || cfg.api_base || STANDALONE_API_BASE).replace(/\/+$/, ''),
-    dir: dir === 'rtl' || dir === 'ltr' ? dir : '',
-    locale,
-    mounted: Boolean(cfg.mounted),
-    scopeId,
-    sessionId,
-    storedSessionId,
-    title: String(cfg.title || 'Hermes Swarm'),
-    viewer
-  }
-}
-
-function standaloneStorage() {
-  const memory = new Map()
-  return {
-    get(key, fallback) {
-      try {
-        if (typeof window !== 'undefined' && window.localStorage) {
-          const raw = window.localStorage.getItem(`hermes-swarm.${key}`)
-          return raw === null || raw === undefined ? fallback : JSON.parse(raw)
-        }
-      } catch {
-        /* fall through to memory */
-      }
-      return memory.has(key) ? memory.get(key) : fallback
-    },
-    set(key, value) {
-      try {
-        if (typeof window !== 'undefined' && window.localStorage) {
-          window.localStorage.setItem(`hermes-swarm.${key}`, JSON.stringify(value))
-          return
-        }
-      } catch {
-        /* fall through to memory */
-      }
-      memory.set(key, value)
-    },
-    remove(key) {
-      try {
-        if (typeof window !== 'undefined' && window.localStorage) window.localStorage.removeItem(`hermes-swarm.${key}`)
-      } catch {
-        /* ignore */
-      }
-      memory.delete(key)
-    }
-  }
-}
-
-function absoluteize(apiBase, path, protocol) {
-  const base = String(apiBase || STANDALONE_API_BASE).replace(/\/+$/, '')
-  const suffix = String(path || '').startsWith('/') ? String(path) : `/${path || ''}`
-  if (/^https?:\/\//i.test(base) || /^wss?:\/\//i.test(base)) {
-    const swapped = protocol === 'ws' ? base.replace(/^http/i, 'ws') : base
-    return `${swapped}${suffix}`
-  }
-  if (typeof window !== 'undefined' && window.location && window.location.origin && protocol) {
-    const origin = String(window.location.origin).replace(/^http/i, protocol === 'ws' ? 'ws' : 'http')
-    return `${origin}${base}${suffix}`
-  }
-  return `${base}${suffix}`
-}
-
-/**
- * ctx-compatible bridge for the standalone shell. `ctx.rest`/`ctx.socket` speak the same gateway
- * routes the Desktop host proxies, `ctx.i18n` carries EN/AR bundles and locale events, and
- * `ctx.onEvent` receives server-pushed plugin events (including `settings.changed`).
- */
-function createStandaloneContext(options = {}) {
-  const cfg = { ...readStandaloneConfig(options.document || null), ...(options.config || {}) }
-  const fetchImpl = options.fetch || (typeof fetch === 'function' ? fetch.bind(standaloneRoot()) : null)
-  const storage = options.storage || standaloneStorage()
-  const bundles = {}
-  const localeListeners = new Set()
-  const eventHandlers = new Set()
-  const disposers = []
-  const registrations = []
-  let locale = cfg.locale || 'en'
-  const readLocale = () => locale
-  const applyDocumentLocale = (next, dir) => {
-    try {
-      if (typeof document !== 'undefined' && document.documentElement) {
-        document.documentElement.setAttribute('lang', next)
-        document.documentElement.setAttribute('dir', dir || (/^ar\b/i.test(next) ? 'rtl' : 'ltr'))
-      }
-    } catch {
-      /* ignore read-only documents */
-    }
-  }
-  const translate = (key, ...args) => {
-    const table = bundles[locale] || bundles.en || null
-    if (table) {
-      const value = String(key || '')
-        .split('.')
-        .reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), table)
-      if (typeof value === 'function') return String(value(...args))
-      if (typeof value === 'string') return value
-    }
-    try {
-      const own = typeof lookupSwarmCopy === 'function' ? lookupSwarmCopy(locale, key, ...args) : undefined
-      if (own !== undefined) return own
-    } catch {
-      /* ignore */
-    }
-    return String(key)
-  }
-  const i18n = {
-    get locale() {
-      return readLocale()
-    },
-    getLocale() {
-      return readLocale()
-    },
-    register(bundle) {
-      if (bundle && typeof bundle === 'object') Object.assign(bundles, bundle)
-    },
-    t: translate,
-    onLocaleChange(fn) {
-      if (typeof fn !== 'function') return () => {}
-      localeListeners.add(fn)
-      return () => localeListeners.delete(fn)
-    },
-    setLocale(next, dir) {
-      const val = String(next || '').trim()
-      if (!val) return
-      locale = val
-      applyDocumentLocale(val, dir)
-      for (const fn of localeListeners) {
-        try {
-          fn(val)
-        } catch {
-          /* isolate listeners */
-        }
-      }
-    }
-  }
-  applyDocumentLocale(locale, cfg.dir)
-  const ctx = {
-    apiBase: cfg.apiBase,
-    config: cfg,
-    i18n,
-    standalone: true,
-    storage,
-    rest: async (path, init) => {
-      if (!fetchImpl) return { ok: false, error: 'standalone_fetch_unavailable' }
-      const url = /^https?:\/\//i.test(String(path)) ? String(path) : absoluteize(cfg.apiBase, path)
-      const res = await fetchImpl(url, { credentials: 'same-origin', headers: { accept: 'application/json' }, ...(init || {}) })
-      if (!res || !res.ok) {
-        const err = new Error(`standalone rest ${res ? res.status : 'error'}`)
-        err.status = res ? res.status : 0
-        throw err
-      }
-      const ct = res.headers && typeof res.headers.get === 'function' ? String(res.headers.get('content-type') || '') : ''
-      if (ct.includes('application/json')) return await res.json()
-      return await res.json()
-    },
-    socket: (path, onMessage) => {
-      const WS = options.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null)
-      if (!WS) return () => {}
-      let socket = null
-      try {
-        socket = new WS(absoluteize(cfg.apiBase, path, 'ws'))
-      } catch {
-        return () => {}
-      }
-      if (typeof onMessage === 'function') {
-        socket.onmessage = ev => {
-          try {
-            const data = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data
-            onMessage(data)
-          } catch {
-            /* ignore malformed frames */
-          }
-        }
-      }
-      return () => {
-        try {
-          socket.close()
-        } catch {
-          /* ignore */
-        }
-      }
-    },
-    onDispose(fn) {
-      if (typeof fn === 'function') disposers.push(fn)
-      return () => {
-        const idx = disposers.indexOf(fn)
-        if (idx >= 0) disposers.splice(idx, 1)
-      }
-    },
-    onEvent(pattern, handler) {
-      if (typeof handler !== 'function') return () => {}
-      const entry = { handler, pattern: String(pattern || '*') }
-      eventHandlers.add(entry)
-      return () => eventHandlers.delete(entry)
-    },
-    emit(type, payload) {
-      const ev = { payload, type: String(type || '') }
-      for (const entry of eventHandlers) {
-        const pat = entry.pattern
-        let match = pat === '*' || pat === ev.type
-        if (!match && pat.endsWith('*')) match = ev.type.startsWith(pat.slice(0, -1))
-        if (!match) continue
-        try {
-          entry.handler(ev)
-        } catch {
-          /* isolate listeners */
-        }
-      }
-    },
-    register(contribution) {
-      if (contribution && typeof contribution === 'object') registrations.push(contribution)
-      return () => {
-        const idx = registrations.indexOf(contribution)
-        if (idx >= 0) registrations.splice(idx, 1)
-      }
-    },
-    registerMany(list) {
-      const offs = (Array.isArray(list) ? list : []).map(c => ctx.register(c))
-      return () => offs.forEach(off => off())
-    },
-    dispose() {
-      while (disposers.length) {
-        const fn = disposers.pop()
-        try {
-          fn()
-        } catch {
-          /* isolate disposers */
-        }
-      }
-      eventHandlers.clear()
-      localeListeners.clear()
-    }
-  }
-  return ctx
-}
-
-function resolveCreateRoot(options = {}) {
-  if (typeof options.createRoot === 'function') return options.createRoot
-  const root = standaloneRoot()
-  for (const candidate of [root.__HERMES_SWARM_CREATE_ROOT__, root.__HSW_CREATE_ROOT__]) {
-    if (typeof candidate === 'function') return candidate
-  }
-  for (const namespace of [root.__HERMES_SWARM_REACT_DOM__, root.ReactDOM]) {
-    if (namespace && typeof namespace.createRoot === 'function') return namespace.createRoot.bind(namespace)
-  }
-  return null
-}
-
-function resolveMountTarget(target, doc) {
-  if (target && typeof target === 'object') return target
-  const documentObj = doc || (typeof document !== 'undefined' ? document : null)
-  if (!documentObj || typeof documentObj.querySelector !== 'function') return null
-  if (typeof target === 'string' && target) {
-    try {
-      return documentObj.querySelector(target)
-    } catch {
-      return null
-    }
-  }
-  return documentObj.getElementById(STANDALONE_MOUNT_ID) || documentObj.querySelector('[data-hsw-standalone]') || documentObj.querySelector('#hermes-swarm-ui')
-}
-
-/**
- * Mount the plugin into a standalone shell element. Returns a handle
- * `{ ctx, root, config, element, render, unmount }`.
- */
-function executeStandaloneMount(plugin, target, options = {}) {
-  const doc = options.document || (typeof document !== 'undefined' ? document : null)
-  const element = resolveMountTarget(target, doc)
-  if (!element) {
-    const err = new Error('standalone_mount_target_not_found')
-    err.code = 'standalone_mount_target_not_found'
-    throw err
-  }
-  const cfg = { ...readStandaloneConfig(doc), ...(options.config || {}) }
-  const ctx = options.ctx || createStandaloneContext({ ...options, config: cfg, document: doc })
-  const captured = []
-  const baseRegister = typeof ctx.register === 'function' ? ctx.register.bind(ctx) : null
-  const captureCtx = Object.create(ctx)
-  captureCtx.register = contribution => {
-    captured.push(contribution)
-    return baseRegister ? baseRegister(contribution) : () => {}
-  }
-  const pluginObj = plugin || options.plugin
-  if (!pluginObj || typeof pluginObj.register !== 'function') {
-    const err = new Error('standalone_plugin_register_missing')
-    err.code = 'standalone_plugin_register_missing'
-    throw err
-  }
-  pluginObj.register(captureCtx)
-  const createRoot = resolveCreateRoot(options)
-  if (!createRoot) {
-    const err = new Error('standalone_react_dom_unavailable')
-    err.code = 'standalone_react_dom_unavailable'
-    throw err
-  }
-  const surface = captured.find(c => c && c.area === 'composer.top' && typeof c.render === 'function')
-  if (!surface) {
-    const err = new Error('standalone_surface_missing')
-    err.code = 'standalone_surface_missing'
-    throw err
-  }
-  const buildTree = () => {
-    const node = surface.render()
-    const provider = SdkNs && SdkNs.QueryClientProvider
-    const client = SdkNs && SdkNs.queryClient
-    if (typeof provider === 'function' && client) return createElement(provider, { client }, node)
-    return node
-  }
-  const root = createRoot(element)
-  root.render(buildTree())
-  try {
-    element.setAttribute('data-hsw-mounted', '1')
-    if (cfg.locale) element.setAttribute('lang', cfg.locale)
-    if (cfg.dir) element.setAttribute('dir', cfg.dir)
-  } catch {
-    /* ignore */
-  }
-  const handle = {
-    config: cfg,
-    ctx,
-    element,
-    render: () => root.render(buildTree()),
-    root,
-    unmount: () => {
-      try {
-        root.unmount()
-      } catch {
-        /* ignore */
-      }
-      try {
-        element.removeAttribute('data-hsw-mounted')
-      } catch {
-        /* ignore */
-      }
-      if (typeof ctx.dispose === 'function') ctx.dispose()
-    }
-  }
-  if (typeof window !== 'undefined') {
-    try {
-      window.__HSW_STANDALONE_MOUNTED__ = {
-        config: cfg,
-        elementId: element.id || '',
-        mounted: true,
-        version: typeof PLUGIN_VERSION_FALLBACK === 'string' ? PLUGIN_VERSION_FALLBACK : ''
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  return handle
-}
-
-/** True when the page looks like the standalone `GET /ui` shell. */
-function hasStandaloneBootSignal(docArg = null) {
-  const doc = docArg || (typeof document !== 'undefined' ? document : null)
-  const root = standaloneRoot()
-  for (const name of [STANDALONE_GLOBAL, ...STANDALONE_CONFIG_ALIASES]) {
-    if (root && root[name]) return true
-  }
-  if (doc && typeof doc.querySelector === 'function') {
-    try {
-      if (doc.getElementById(STANDALONE_MOUNT_ID) || doc.querySelector('[data-hsw-standalone]')) return true
-    } catch {
-      /* ignore */
-    }
-  }
-  return false
-}
-
-/**
- * Auto-mount when the shell injected config or rendered the mount element. If the shell's ReactDOM
- * bundle loads later, the shell can call `window.__HSW_STANDALONE_MOUNT__(target, options)`.
- */
-function scheduleStandaloneMount(plugin) {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return null
-  if (!hasStandaloneBootSignal(document)) return null
-  const run = () => {
-    try {
-      const cfg = readStandaloneConfig(document)
-      const target = resolveMountTarget('', document)
-      if (!target || cfg.mounted || target.getAttribute('data-hsw-mounted') === '1') return null
-      if (cfg.title && document.title !== cfg.title) document.title = cfg.title
-      return executeStandaloneMount(plugin, target, { config: cfg, document })
-    } catch (err) {
-      try {
-        window.__HSW_STANDALONE_ERROR__ = String((err && (err.code || err.message)) || err)
-      } catch {
-        /* ignore */
-      }
-      return null
-    }
-  }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', run, { once: true })
-    return null
-  }
-  return Promise.resolve().then(run)
-}
-return { STANDALONE_MOUNT_ID, STANDALONE_GLOBAL, STANDALONE_CONFIG_ALIASES, STANDALONE_API_BASE, STANDALONE_MOUNT_BUDGET_BYTES, readStandaloneConfig, createStandaloneContext, executeStandaloneMount, hasStandaloneBootSignal, scheduleStandaloneMount }
-})()
-const { STANDALONE_MOUNT_ID, STANDALONE_GLOBAL, STANDALONE_CONFIG_ALIASES, STANDALONE_API_BASE, STANDALONE_MOUNT_BUDGET_BYTES, readStandaloneConfig, createStandaloneContext, executeStandaloneMount, hasStandaloneBootSignal, scheduleStandaloneMount } = __HSW_MODULE_30
+const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_30
 
 // ── module 14-index.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_31 = (() => {
@@ -30321,30 +30441,14 @@ const HermesSwarmPlugin = {
   id: ID,
   name: 'Hermes Swarm',
   description:
-    'In-session swarm cockpit above this session’s composer: Overview, Board, Members, and interactive Graph.',
+    'In-session swarm cockpit above this session’s composer: Overview, Board, Members, Files, Graph, and Past.',
   defaultEnabled: true,
-  standalone: {
-    budgetBytes: STANDALONE_MOUNT_BUDGET_BYTES,
-    createContext: createStandaloneContext,
-    mount: (target, options = {}) => executeStandaloneMount(HermesSwarmPlugin, target, options),
-    readConfig: readStandaloneConfig
-  },
 
   register(ctx) {
     ensureStyle(fn => ctx.onDispose(fn))
     ctx.onDispose(disposeFxLayer)
     ctx.onDispose(disposeAvatarFx)
     ctx.i18n.register({ en: EN, ar: AR })
-    if (ctx && ctx.standalone) {
-      const cfg = readStandaloneConfig()
-      if (cfg.locale || cfg.dir) {
-        try {
-          if (ctx.i18n && typeof ctx.i18n.setLocale === 'function') ctx.i18n.setLocale(cfg.locale || 'en', cfg.dir)
-        } catch {
-          /* standalone locale setter is best-effort */
-        }
-      }
-    }
 
     // UX-07 — notifications are observed at the plugin root, not inside a mounted surface: the
     // observer is keyed on (root_swarm_id, transition, seq) and survives collapse, remount and a
@@ -30528,422 +30632,10 @@ const HermesSwarmPlugin = {
 }
 
 const __HSW_DEFAULT_EXPORT__ = HermesSwarmPlugin
-
-/** Standalone `GET /ui` shell entry point (see 13c-standalone.js). */
-function mountStandalone(target, options = {}) {
-  return executeStandaloneMount(HermesSwarmPlugin, target, options)
-}
-
-function standaloneAutoMount() {
-  return scheduleStandaloneMount(HermesSwarmPlugin)
-}
-
-if (typeof window !== 'undefined') {
-  try {
-    window.HermesSwarmStandalone = {
-      budgetBytes: STANDALONE_MOUNT_BUDGET_BYTES,
-      createContext: createStandaloneContext,
-      mount: mountStandalone,
-      plugin: HermesSwarmPlugin,
-      readConfig: readStandaloneConfig
-    }
-    window.__HSW_STANDALONE_MOUNT__ = mountStandalone
-  } catch {
-    /* ignore frozen globals */
-  }
-  scheduleStandaloneMount(HermesSwarmPlugin)
-}
-return { mountStandalone, standaloneAutoMount, __HSW_DEFAULT_EXPORT__ }
+return { __HSW_DEFAULT_EXPORT__ }
 })()
-const { mountStandalone, standaloneAutoMount, __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_31
-
-// ── module 18-outbox.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_32 = (() => {
-// ── Wave 28.20: Visual Outbox Staging Tray (`.swarm/outbox/`) ───────────────────────────────
-//
-// Batch external MCP/API mutations and IaC `apply` plans as editable dry-run cards. Every card
-// can be edited before landing, approved in one `[Approve & Execute All]` batch, and rolled back
-// with `/swarm undo --external` compensating descriptors. Degrades to nothing when the room has
-// no staged cards; a failed action keeps the user's edits and selection for an instant retry.
-
-const OUTBOX_KIND_LABEL = {
-  iac: 'IaC plan',
-  mcp: 'MCP mutation',
-  api: 'API mutation',
-  external: 'External mutation'
-}
-
-const outboxCardsFromData = data => {
-  if (!data || typeof data !== 'object') return []
-  const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
-  const raw =
-    data.outbox_cards ||
-    data.outbox ||
-    active.outbox_cards ||
-    active.outbox ||
-    (data.overview && (data.overview.outbox_cards || data.overview.outbox)) ||
-    []
-  if (Array.isArray(raw)) return raw.filter(Boolean)
-  if (raw && typeof raw === 'object' && Array.isArray(raw.cards)) return raw.cards.filter(Boolean)
-  return []
-}
-
-const outboxCardKey = card => String((card && (card.card_id || card.cardId || card.id || card.approval_id)) || '')
-
-const outboxIsPending = card => String((card && card.status) || 'pending').toLowerCase() === 'pending'
-
-const outboxCardKind = card => {
-  const kind = String((card && (card.kind || card.type)) || 'external').toLowerCase()
-  if (kind.includes('iac') || kind.includes('terraform')) return 'iac'
-  if (kind.includes('mcp')) return 'mcp'
-  if (kind.includes('api') || kind.includes('http')) return 'api'
-  return kind || 'external'
-}
-
-OutboxTray = memo(function OutboxTray({
-  t,
-  ctx,
-  viewer = '',
-  scopeId = '',
-  data,
-  onMutate = null
-}) {
-  const initial = outboxCardsFromData(data)
-  const [cards, setCards] = useState(initial)
-  const [selected, setSelected] = useState(() => initial.filter(outboxIsPending).map(outboxCardKey))
-  const [edits, setEdits] = useState({})
-  const [openDiff, setOpenDiff] = useState({})
-  const [busy, setBusy] = useState('')
-  const [note, setNote] = useState('')
-  const [loaded, setLoaded] = useState(false)
-  const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
-  const targetScope = String(scopeId && scopeId !== 'all' ? scopeId : (data && data.active_scope && data.active_scope.scope_id) || '')
-
-  const applyLoaded = list => {
-    const clean = Array.isArray(list) ? list.filter(Boolean) : []
-    setCards(clean)
-    setSelected(clean.filter(outboxIsPending).map(outboxCardKey))
-    setEdits({})
-  }
-
-  const loadCards = async () => {
-    if (!canAct) return
-    try {
-      const out = await ctx.rest('/say', {
-        method: 'POST',
-        body: withStoredSessionBody(viewer, {
-          viewer,
-          scope_id: targetScope || '',
-          action: 'outbox_list'
-        })
-      })
-      if (out && out.ok) {
-        applyLoaded(out.cards || [])
-        setLoaded(true)
-        if (out.error) setNote(String(out.error))
-      } else {
-        setLoaded(true)
-        setNote((out && out.error) || 'Outbox unavailable')
-      }
-    } catch {
-      setLoaded(true)
-      setNote('Outbox unavailable')
-    }
-  }
-
-  useEffect(() => {
-    if (!canAct) return
-    loadCards()
-  }, [viewer, targetScope, canAct])
-
-  useEffect(() => {
-    const incoming = outboxCardsFromData(data)
-    if (incoming.length) {
-      setCards(incoming)
-      setSelected(prev => {
-        const pending = incoming.filter(outboxIsPending).map(outboxCardKey)
-        const keep = prev.filter(k => pending.includes(k))
-        return keep.length ? keep : pending
-      })
-    }
-  }, [data])
-
-  if (!cards.length) return null
-
-  const pendingKeys = cards.filter(outboxIsPending).map(outboxCardKey)
-  const selectedSet = new Set(selected)
-  const toggleCard = key =>
-    setSelected(prev => (prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]))
-  const toggleAll = () => setSelected(selected.length >= pendingKeys.length ? [] : [...pendingKeys])
-
-  const editField = (key, field, value) =>
-    setEdits(prev => ({ ...prev, [key]: { ...(prev[key] || {}), [field]: value } }))
-
-  const currentCommand = card => {
-    const key = outboxCardKey(card)
-    const ed = edits[key] || {}
-    return ed.command !== undefined ? ed.command : String(card.command || '')
-  }
-
-  const overridesPayload = () => {
-    const out = {}
-    for (const key of Object.keys(edits)) {
-      const ed = edits[key] || {}
-      if (ed.command !== undefined || ed.args !== undefined) {
-        const card = cards.find(c => outboxCardKey(c) === key)
-        out[key] = {
-          ...(ed.command !== undefined ? { command: ed.command } : {}),
-          ...(ed.args !== undefined ? { args: ed.args } : {}),
-          ...(card ? { tool_name: card.tool_name || '' } : {})
-        }
-      }
-    }
-    return out
-  }
-
-  const approveAll = async () => {
-    if (!canAct || busy || !selected.length) return
-    setBusy('approve')
-    setNote('')
-    try {
-      const out = await ctx.rest('/say', {
-        method: 'POST',
-        body: withStoredSessionBody(viewer, {
-          viewer,
-          scope_id: targetScope || '',
-          action: 'outbox_batch_approve',
-          card_ids: selected,
-          overrides: overridesPayload(),
-          execute: true,
-          approve_and_execute: true,
-          reason: 'Approved & executed from Visual Outbox tray'
-        })
-      })
-      if (out && out.ok) {
-        const count = Number(out.count || (out.approved && out.approved.length) || selected.length)
-        const compCount = Number((out.compensation_descriptors && out.compensation_descriptors.length) || 0)
-        setNote(`Approved & executed ${count} card(s) · ${compCount} compensation descriptor(s)`)
-        setEdits({})
-        if (typeof onMutate === 'function') onMutate()
-        await loadCards()
-      } else {
-        setNote((out && out.error) || 'Batch approval failed — selection kept for retry')
-      }
-    } catch {
-      setNote('Batch approval failed — selection kept for retry')
-    } finally {
-      setBusy('')
-    }
-  }
-
-  const rejectSelected = async () => {
-    if (!canAct || busy || !selected.length) return
-    setBusy('reject')
-    setNote('')
-    try {
-      const out = await ctx.rest('/say', {
-        method: 'POST',
-        body: withStoredSessionBody(viewer, {
-          viewer,
-          scope_id: targetScope || '',
-          action: 'outbox_batch_reject',
-          card_ids: selected,
-          reason: 'Rejected from Visual Outbox tray'
-        })
-      })
-      if (out && out.ok) {
-        setNote(`Rejected ${Number(out.count || selected.length)} card(s)`)
-        if (typeof onMutate === 'function') onMutate()
-        await loadCards()
-      } else {
-        setNote((out && out.error) || 'Reject failed')
-      }
-    } catch {
-      setNote('Reject failed')
-    } finally {
-      setBusy('')
-    }
-  }
-
-  const undoExternal = async () => {
-    if (!canAct || busy) return
-    setBusy('undo')
-    setNote('')
-    try {
-      const out = await ctx.rest('/say', {
-        method: 'POST',
-        body: withStoredSessionBody(viewer, {
-          viewer,
-          scope_id: targetScope || '',
-          action: 'undo_scope',
-          external: true
-        })
-      })
-      const scopes = Array.isArray(out && out.scopes) ? out.scopes : []
-      const first = scopes[0] || out || {}
-      const count = Number(first.compensated_count ?? (out && out.compensated_count) ?? first.reverted_count ?? 0)
-      if (out && out.ok) {
-        setNote(count > 0 ? `Compensated ${count} external mutation(s)` : 'No external mutations to compensate')
-        if (typeof onMutate === 'function') onMutate()
-        await loadCards()
-      } else {
-        setNote((out && out.error) || 'External undo failed')
-      }
-    } catch {
-      setNote('External undo failed')
-    } finally {
-      setBusy('')
-    }
-  }
-
-  return jsxs('section', {
-    className: 'hsw-outbox',
-    'data-hsw-outbox': '1',
-    'aria-label': 'Visual Outbox staging tray',
-    children: [
-      jsxs('div', {
-        className: 'hsw-outbox-head',
-        children: [
-          jsx('strong', { children: 'Visual Outbox' }, 'title'),
-          jsx('span', { className: 'hsw-pill hsw-pill-wait', 'data-outbox-count': String(pendingKeys.length), children: `${pendingKeys.length} pending` }, 'cnt'),
-          jsx('span', { className: 'hsw-dim hsw-mono', children: '.swarm/outbox/' }, 'dir'),
-          jsx('span', { className: 'hsw-spacer' }, 'sp'),
-          pendingKeys.length
-            ? jsx(
-                'button',
-                {
-                  type: 'button',
-                  className: 'hsw-link',
-                  'data-outbox-select-all': '1',
-                  onClick: toggleAll,
-                  children: selected.length >= pendingKeys.length ? 'Clear selection' : 'Select all'
-                },
-                'all'
-              )
-            : null
-        ]
-      }, 'head'),
-      jsx('div', {
-        className: 'hsw-outbox-cards',
-        children: cards.map(card => {
-          const key = outboxCardKey(card)
-          const kind = outboxCardKind(card)
-          const pending = outboxIsPending(card)
-          const isChecked = selectedSet.has(key)
-          const comp = card.compensation && typeof card.compensation === 'object' ? card.compensation : null
-          const diffOpen = Boolean(openDiff[key])
-          return jsxs('article', {
-            className: cn('hsw-outbox-card', `is-${kind}`, !pending && 'is-resolved'),
-            'data-outbox-card': key,
-            'data-outbox-kind': kind,
-            'data-outbox-status': String(card.status || 'pending'),
-            children: [
-              jsxs('div', {
-                className: 'hsw-outbox-card-head',
-                children: [
-                  jsx('input', {
-                    type: 'checkbox',
-                    checked: isChecked,
-                    disabled: !pending,
-                    'aria-label': `Select ${card.title || key}`,
-                    'data-outbox-select': key,
-                    onChange: () => toggleCard(key)
-                  }, 'chk'),
-                  jsx('span', { className: 'hsw-pill', children: OUTBOX_KIND_LABEL[kind] || kind }, 'kind'),
-                  jsx('strong', { className: 'hsw-outbox-title hsw-ellipsis', children: String(card.title || card.command || key) }, 'ttl'),
-                  jsx('span', { className: 'hsw-dim hsw-mono', children: String(card.status || 'pending') }, 'st')
-                ]
-              }, 'hd'),
-              pending
-                ? jsx('input', {
-                    type: 'text',
-                    className: 'hsw-outbox-edit hsw-mono',
-                    value: currentCommand(card),
-                    'aria-label': `Editable dry-run command for ${card.title || key}`,
-                    'data-outbox-command-input': key,
-                    onChange: e => editField(key, 'command', e.target.value)
-                  }, 'cmd')
-                : jsx('div', { className: 'hsw-outbox-cmd hsw-mono', children: String(card.command || '') }, 'cmd'),
-              card.plan_diff
-                ? jsxs('div', {
-                    className: 'hsw-outbox-diff',
-                    children: [
-                      jsx(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'hsw-link',
-                          'data-outbox-diff-toggle': key,
-                          onClick: () => setOpenDiff(prev => ({ ...prev, [key]: !prev[key] })),
-                          children: diffOpen ? 'Hide plan diff' : 'Show plan diff'
-                        },
-                        'tog'
-                      ),
-                      diffOpen ? jsx(InlineDiffBlock, { text: String(card.plan_diff), t }, 'diff') : null
-                    ]
-                  }, 'diff')
-                : null,
-              comp
-                ? jsx('div', {
-                    className: 'hsw-outbox-comp hsw-dim hsw-mono',
-                    'data-outbox-compensation': key,
-                    children: `Undo: ${String(comp.action || 'rollback')} · ${String(comp.target || comp.command || comp.tool || '')}`
-                  }, 'comp')
-                : null,
-              card.reason ? jsx('div', { className: 'hsw-dim hsw-outbox-reason', children: String(card.reason) }, 'why') : null
-            ]
-          }, key)
-        })
-      }, 'cards'),
-      jsxs('div', {
-        className: 'hsw-outbox-actions',
-        children: [
-          jsx(
-            'button',
-            {
-              type: 'button',
-              className: 'hsw-esc-btn is-approve',
-              disabled: Boolean(busy) || !canAct || !selected.length,
-              'data-outbox-action': 'approve-execute-all',
-              onClick: approveAll,
-              children: busy === 'approve' ? 'Approving…' : `Approve & Execute All${selected.length ? ` (${selected.length})` : ''}`
-            },
-            'approve'
-          ),
-          jsx(
-            'button',
-            {
-              type: 'button',
-              className: 'hsw-esc-btn is-cancel',
-              disabled: Boolean(busy) || !canAct || !selected.length,
-              'data-outbox-action': 'reject-selected',
-              onClick: rejectSelected,
-              children: busy === 'reject' ? 'Rejecting…' : 'Reject selected'
-            },
-            'reject'
-          ),
-          jsx(
-            'button',
-            {
-              type: 'button',
-              className: 'hsw-head-btn hsw-head-tool-btn',
-              disabled: Boolean(busy) || !canAct,
-              title: '/swarm undo --external',
-              'data-outbox-action': 'undo-external',
-              onClick: undoExternal,
-              children: busy === 'undo' ? 'Compensating…' : 'Undo external (/swarm undo --external)'
-            },
-            'undo'
-          )
-        ]
-      }, 'actions'),
-      note ? jsx('div', { className: 'hsw-dim hsw-mono hsw-outbox-note', 'data-outbox-note': note, role: 'status', children: note }, 'note') : null
-    ]
-  })
-})
-return {  }
-})()
+const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_31
 
 // ── exports ──────────────────────────────────────────────────────────────
-export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage, STANDALONE_MOUNT_ID, STANDALONE_GLOBAL, STANDALONE_CONFIG_ALIASES, STANDALONE_API_BASE, STANDALONE_MOUNT_BUDGET_BYTES, readStandaloneConfig, createStandaloneContext, executeStandaloneMount, hasStandaloneBootSignal, scheduleStandaloneMount, mountStandalone, standaloneAutoMount }
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 export default __HSW_DEFAULT_EXPORT__

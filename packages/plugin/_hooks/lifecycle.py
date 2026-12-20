@@ -655,8 +655,15 @@ def _refresh_tip_session_id(row: Mapping[str, Any] | None, child_sid: str) -> st
     if not sub_id or not canon:
         return tip
     try:
-        from agent.subagents.sessions import stored_child_session
-        from persistence_assembly import open_persistence, profile_scope
+        ha_mod = _import_plugin_module(__package__, "_runner.host_adapter")
+        sp = ha_mod.host_adapter().session_persistence if ha_mod is not None else None
+        open_persistence = sp.open_persistence() if sp is not None else None
+        profile_scope = sp.profile_scope() if sp is not None else None
+        stored_child_session = (
+            sp.symbol("agent.subagents.sessions", "stored_child_session") if sp is not None else None
+        )
+        if not (callable(open_persistence) and callable(profile_scope) and callable(stored_child_session)):
+            return tip
 
         store = open_persistence(profile_scope())
         try:
@@ -1117,8 +1124,8 @@ def _on_subagent_stop(
                                 settle_msg = (
                                     f"{_rs.DATA_PREFIX} All {len(non_coord_rows)} teammate lanes have settled "
                                     "while you were paused. Review deliverables, retire finished teammates with "
-                                    "hive_scope(action='retire', target='@name'), and report the outcome via "
-                                    "hive_submit(outcome='done', ...) and hive_post(to='primary', message='...')."
+                                    "hive_scope(action='retire', target='@name'), and close the scope via "
+                                    "hive_scope(action='close', summary=..., attachments=[...]) with complete verified proof."
                                 )
                                 with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
                                     wake_fn(

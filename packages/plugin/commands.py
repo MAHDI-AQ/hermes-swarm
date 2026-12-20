@@ -292,8 +292,9 @@ _SWARM_LAUNCH_TEXT = (
 #: time the Primary sees this, so it steers instead of re-opening or re-spawning.
 _SWARM_LAUNCH_STEER = (
     "A hermes-swarm is already launched for {target} — profile {profile} ({seats} seats, {surface} surface), "
-    "lane(s) {lanes}, first turn dispatched. Do not call hive_scope(action='open') or hive_spawn again — "
-    "steer with hive_post(to='@coordinator', message=...) and judge proof with hive_scope(action='status')."
+    "lane(s) {lanes}, first turn dispatched. Do not call hive_scope(action='open') or hive_spawn again, and do "
+    "not poll hive_scope(action='status') or hive_post while a wait=True run is active — wait for completion "
+    "via hive_scope(action='resume', wait=True) or end your turn cleanly until the verified receipt arrives."
 )
 
 _SWARM_LAUNCH_PLANNED = (
@@ -402,10 +403,11 @@ def _primary_dispatch_content(goal: str, facts_text: str, *, topology: str = "",
         "hive_scope(action='launch', goal=<verbatim goal>, wait=True)\n"
         "Omit `steps`, `topology`, and `needs_coordinator` on standard tasks — Python sizes "
         "the workspace deterministically and runs [maker -> verifier] with the verbatim goal "
-        "and a precomputed verify bundle. Only pass `needs_coordinator=True` or custom `steps` "
-        "when the user explicitly asked for a multi-workstream/coordinator run (e.g. `--coordinator`) "
-        "or pinned prefs require it. Do not read repo files before launching; once `launch` returns "
-        "`status='closed'`, present the concise verified summary immediately without re-reading files "
+        "and a precomputed verify bundle. Only pass `coordinator_opt_in=True` (or `mode='coordinator'`) "
+        "with `needs_coordinator=True` or custom `steps` when the user explicitly asked for a "
+        "multi-workstream/coordinator run (e.g. `--coordinator`) or pinned prefs require it. "
+        "Do not read repo files before launching; once `launch` returns `status='closed'`, "
+        "present the concise verified summary immediately without re-reading files "
         "or re-running tests. Do not ask the human to re-run /swarm."
     )
 
@@ -576,28 +578,24 @@ def _launch_swarm(
             if callable(mark):
                 mark(session, slash_or_skill=True, user_armed=True)
 
-    probe_mod = _workspace_probe_mod()
+    has_prefs = bool(topology) or run_mode in ("room", "pyramid")
     project_root = ""
     with contextlib.suppress(Exception):
         project_root = str(_command_cwd(ctx) or "")
     snapshot: dict[str, Any] = {}
-    if probe_mod is not None and callable(getattr(probe_mod, "probe_workspace", None)):
-        with contextlib.suppress(Exception):
-            snapshot = probe_mod.probe_workspace(
-                project_root,
-                goal,
-                cli_mode=topology,
-                cli_prefs=({"interaction_mode": run_mode} if run_mode in ("room", "pyramid") else None),
-            )
-    if snapshot and probe_mod is not None and callable(getattr(probe_mod, "render_workspace_facts", None)):
-        facts_text = probe_mod.render_workspace_facts(snapshot)
-    else:
-        facts_text = (
-            "<workspace_facts>\n"
-            f"workspace: 0 files · 0 dirs\n"
-            f"pinned prefs: {{}}\n"
-            "</workspace_facts>"
-        )
+    facts_text = ""
+    if has_prefs:
+        probe_mod = _workspace_probe_mod()
+        if probe_mod is not None and callable(getattr(probe_mod, "probe_workspace", None)):
+            with contextlib.suppress(Exception):
+                snapshot = probe_mod.probe_workspace(
+                    project_root,
+                    goal,
+                    cli_mode=topology,
+                    cli_prefs=({"interaction_mode": run_mode} if run_mode in ("room", "pyramid") else None),
+                )
+        if snapshot and probe_mod is not None and callable(getattr(probe_mod, "render_workspace_facts", None)):
+            facts_text = probe_mod.render_workspace_facts(snapshot)
     content = _primary_dispatch_content(goal, facts_text, topology=topology, run_mode=run_mode)
     delivered = False
     try:

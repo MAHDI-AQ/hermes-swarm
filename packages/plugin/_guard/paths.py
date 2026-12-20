@@ -396,11 +396,12 @@ def _session_or_process_cwd(args: Mapping[str, Any] | None = None) -> str:
         except Exception:
             pass
     try:
-        from tools.env_var_tools import get_current_working_directory  # type: ignore[import-not-found]
-
-        c = get_current_working_directory()
-        if c and os.path.isdir(c):
-            return c
+        sdk = _import_plugin_module(__package__, "_host.sdk_compat")
+        cwd_fn = getattr(sdk, "runtime_cwd", None) if sdk is not None else None
+        if callable(cwd_fn):
+            c = str(cwd_fn() or "").strip()
+            if c and os.path.isdir(c):
+                return c
     except Exception:
         pass
     try:

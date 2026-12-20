@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import db_conn as _db_conn
+from .facade import import_plugin_module as _import_plugin_module
 from .activity import _cancel_all_settle_timers, _session_coords_get, _session_coords_set
 from .config import _get_activation_mode
 from .session_maps import (
@@ -680,10 +681,10 @@ def _collect_live_active_sessions() -> set[str]:
     except Exception:
         pass
     try:
-        import agent.subagents.registry as _reg
-
-        reg_map = getattr(_reg, "_active_subagents", None)
-        reg_lock = getattr(_reg, "_active_subagents_lock", None)
+        ha_mod = _import_plugin_module(__package__, "_runner.host_adapter")
+        cr = ha_mod.host_adapter().child_runner if ha_mod is not None else None
+        reg_map = cr.active_subagents() if cr is not None else {}
+        reg_lock = cr.active_subagents_lock() if cr is not None else None
         if isinstance(reg_map, Mapping):
             if reg_lock is not None:
                 with reg_lock:

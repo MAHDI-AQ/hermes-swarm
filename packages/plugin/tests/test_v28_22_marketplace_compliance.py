@@ -113,7 +113,7 @@ def test_manifest_v2_declares_registered_middleware():
         assert key in manifest, f"plugin.yaml missing manifest-v2 key {key!r}"
     assert set(manifest["provides_tools"]) == set(init.PUBLIC_HIVE_TOOL_NAMES)
     assert len(manifest["provides_tools"]) == 9
-    assert len(manifest["provides_hooks"]) == 29
+    assert len(manifest["provides_hooks"]) == 21
     # Every config_schema type stays inside the host's accepted set.
     known = {"str", "string", "int", "integer", "float", "number", "bool", "boolean", "list", "array", "dict", "object", "secret"}
     for key, spec in manifest["config_schema"].items():
@@ -222,20 +222,12 @@ def test_pyproject_is_zero_dependency_and_python311_floor():
 # removing one requires updating the baseline (so the list never silently rots).
 PRIVATE_BASELINE = sorted(
     [
-        "_guard/paths.py:398 tools.env_var_tools.get_current_working_directory",
-        "_hooks/db_queries.py:683 agent.subagents.registry",
         "_hooks/lifecycle.py:633 tools.calls.suppress_post_tool_call_hook",
-        "_hooks/lifecycle.py:658 agent.subagents.sessions.stored_child_session",
         "_hooks/opt_in.py:245 agent.title_generator",
         "_hooks/telemetry_store.py:271 agent.usage_pricing.CanonicalUsage",
         "_hooks/telemetry_store.py:271 agent.usage_pricing.estimate_usage_cost",
         "_hooks/telemetry_store.py:271 agent.usage_pricing.normalize_usage",
-        "_host/delegation_compat.py:344 hermes_cli.profiles",
-        "_host/delegation_compat.py:369 hermes_cli.profiles",
         "_policies/capability.py:363 agent.subagents.toolsets._expand_parent_toolsets",
-        "_runner/hermes_bridge.py:85 agent.daemon_pool.DaemonThreadPoolExecutor",
-        "_runner/spawn.py:724 agent.subagents.sessions.stored_child_session",
-        "_runner/stream_callbacks.py:79 agent.display.get_tool_emoji",
     ]
 )
 

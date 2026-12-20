@@ -1,2 +1,2 @@
-"""Domain protocol modules (Wave 28.8+): bounties, casting, workflow engine, dissent guard."""
+"""Domain protocol modules: topologies, workflow engine, context packs, workspace probe."""
 from __future__ import annotations

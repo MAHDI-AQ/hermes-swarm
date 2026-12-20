@@ -49,7 +49,6 @@ _routes_read = importlib.import_module(f"{_SIBLING_PKG}.routes_read")
 _ws_transport = importlib.import_module(f"{_SIBLING_PKG}.ws_transport")
 _sse_shim = importlib.import_module(f"{_SIBLING_PKG}.sse_shim")
 _routes_write = importlib.import_module(f"{_SIBLING_PKG}.routes_write")
-_standalone_ui = importlib.import_module(f"{_SIBLING_PKG}.standalone_ui")
 
 _SUBMODULES: tuple[types.ModuleType, ...] = (
     _auth,
@@ -58,7 +57,6 @@ _SUBMODULES: tuple[types.ModuleType, ...] = (
     _ws_transport,
     _sse_shim,
     _routes_write,
-    _standalone_ui,
 )
 
 _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
@@ -91,7 +89,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
         "_state_table_columns", "_empty_totals", "_add_totals", "_telemetry_for_conn",
         "telemetry", "state", "brief", "audit_verify_endpoint", "replay_endpoint",
         "flamegraph_endpoint", "_TRANSCRIPT_FIELDS", "_transcript_for_conn", "transcript", "swarms",
-        "swarms_detail",
+        "swarms_detail", "outbox", "room_settings",
     ),
     _ws_transport: (
         "_LANE_STREAM_EVENTS", "_WS_IGNORED_HUB_EVENTS",
@@ -106,11 +104,6 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
     _routes_write: (
         "_write_say", "say", "campaign_control", "approvals_resolve", "fork_endpoint",
         "swarms_pin", "artifact_inline_edit",
-    ),
-    _standalone_ui: (
-        "UI_PATH", "PLUGIN_JS_PATH", "RPC_PROTOCOL", "SUPPORTED_LOCALES", "RTL_LOCALES",
-        "INITIAL_BOOT_BUDGET_BYTES", "normalize_locale", "locale_direction", "locale_metadata",
-        "render_ui_shell", "ui",
     ),
 }
 
@@ -146,8 +139,9 @@ router.api_route("/swarms", methods=_READ_METHODS)(_routes_read.swarms)
 router.api_route("/swarms/detail", methods=_READ_METHODS)(_routes_read.swarms_detail)
 # Pin/unpin is catalog metadata only: owner-scoped, audited, never touches an archived board.
 router.post("/swarms/pin")(_routes_write.swarms_pin)
-# Wave 28.21A: standalone browser/IDE cockpit shell (authenticated, serves plugin.js mount).
-router.get("/ui")(_standalone_ui.ui)
+# Read-only Visual Outbox listing and resolved interaction mode settings for the Desktop Cockpit.
+router.api_route("/outbox", methods=_READ_METHODS)(_routes_read.outbox)
+router.api_route("/room-settings", methods=_READ_METHODS)(_routes_read.room_settings)
 # Wave 29.5 (28.20): the standalone inline quick-edit route was implemented in routes_write
 # but never mounted; mount it on the gateway router (owner-authenticated, typed refusals).
 router.post("/artifact/inline-edit")(_routes_write.artifact_inline_edit)

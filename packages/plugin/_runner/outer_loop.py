@@ -3118,37 +3118,6 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
     # 2a-race. Read-only race_group winner cancels sibling racers cleanly
     rg_name = str(step.get("race_group") or packet.get("race_group") or "").strip()
     if rg_name and not eff_step.can_write and status in ("done", "skipped"):
-        # Wave 28.8 Open Bounty Board: first verified proof settles the bounty and publishes
-        # protected step.cancelled / bounty.cancelled events so redundant strategies stop now.
-        if rg_name.startswith("bounty:"):
-            with contextlib.suppress(Exception):
-                try:
-                    from .._protocols import bounty_board as _bounty_mod  # type: ignore[import-not-found]
-                except Exception:
-                    from _protocols import bounty_board as _bounty_mod  # type: ignore[no-redef]
-
-                def _bounty_cancel(_scope_id: str, _child_session: str, _item: dict) -> None:
-                    if ctx is None or not _child_session:
-                        return
-                    wake_member(
-                        ctx,
-                        conn,
-                        scope_id,
-                        _child_session,
-                        "cancel",
-                        message=str((_item or {}).get("reason") or f"Lost bounty {rg_name}"),
-                        by_session=str(step.get("child_session") or ""),
-                    )
-
-                _v_art = _latest_verdict_for(conn, scope_id, int(step_id), attempt)
-                _bounty_mod.bounty_on_step_completed(
-                    conn,
-                    scope_id,
-                    int(step_id),
-                    rg_name,
-                    proof=str((_v_art or {}).get("body") or ""),
-                    canceller=_bounty_cancel,
-                )
         sib_fn = getattr(_bus, "step_siblings_in_race_group", None)
         if callable(sib_fn):
             try:

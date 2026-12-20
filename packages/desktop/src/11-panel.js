@@ -39,39 +39,8 @@ function renameDetail(item, info) {
 // Same six intent ids, titles, command spellings and recipe commands as the Python Master Table
 // (`commands.HELP_INTENTS`); the Wave 28.6B test pins this parity.
 
-const PANEL_COPY = {
-  en: {
-    commandPalette: 'Command palette',
-    explorer: 'Capability & Recipe Explorer',
-    explorerTitle: 'Capability & Recipe Explorer',
-    explorerHint: 'Every intent, command and recipe — pick one to drop it in the composer.',
-    sectionRecipes: 'Recipes',
-    sectionCommands: 'Commands',
-    searchPlaceholder: 'Search commands and recipes…',
-    all: 'All',
-    insert: 'Use',
-    empty: 'No command or recipe matches that search.',
-    close: 'Close',
-    recipePalette: 'Recipe palette (Ctrl+K or ?)',
-    roomOn: 'Room composer is on',
-    roomOff: 'Room composer is tucked in Pyramid mode'
-  },
-  ar: {
-    commandPalette: 'لوحة الأوامر',
-    explorer: 'مستكشف القدرات والوصفات',
-    explorerTitle: 'مستكشف القدرات والوصفات',
-    explorerHint: 'كل نية وأمر ووصفة — اختر واحدة لإدراجها في المحرر.',
-    sectionRecipes: 'وصفات',
-    sectionCommands: 'أوامر',
-    searchPlaceholder: 'ابحث في الأوامر والوصفات…',
-    all: 'الكل',
-    insert: 'استخدم',
-    empty: 'لا يوجد أمر أو وصفة تطابق البحث.',
-    close: 'إغلاق',
-    recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
-    roomOn: 'محرر الغرفة مُفعّل',
-    roomOff: 'محرر الغرفة مخفي في وضع الهرم'
-  }
+function panelCopy(dir) {
+  return dir === 'rtl' ? AR.explorer : EN.explorer
 }
 
 const CAPABILITY_INTENTS = [
@@ -630,7 +599,7 @@ const CommandPalette = memo(function CommandPalette({
   onOpenExplorer = null,
   onInsertCommand = null
 }) {
-  const copy = dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en
+  const copy = panelCopy(dir)
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
   const inputRef = useRef(null)
@@ -865,7 +834,7 @@ const CapabilityExplorer = memo(function CapabilityExplorer({
   onClose,
   onInsertCommand = null
 }) {
-  const copy = dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en
+  const copy = panelCopy(dir)
   const [query, setQuery] = useState('')
   const [intentId, setIntentId] = useState('all')
   const inputRef = useRef(null)
@@ -1629,7 +1598,7 @@ const Panel = memo(function Panel({
         SwarmSection,
         {
           id: 'drawer:explorer',
-          label: (dir === 'rtl' ? PANEL_COPY.ar : PANEL_COPY.en).explorer,
+          label: panelCopy(dir).explorer,
           resetKey: swarmShort,
           t,
           children: jsx(CapabilityExplorer, {

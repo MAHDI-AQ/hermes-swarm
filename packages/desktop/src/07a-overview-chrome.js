@@ -614,6 +614,72 @@ function VersionBanner({ t, data }) {
   })
 }
 
+/**
+ * Surfaces OBS-05 (`status.waiting_reason`) and SILENT-01 (`status.config_warnings`) from the
+ * backend status block directly in the Overview chrome whenever present.
+ */
+function DiagnosticsBanner({ t, data }) {
+  const status = (data && data.status) || {}
+  const closed = Boolean(status.closed)
+  const wr = !closed && status.waiting_reason && typeof status.waiting_reason === 'object' ? status.waiting_reason : null
+  const wrCode = wr ? String(wr.code || '').trim() : ''
+  const wrLabel = wr ? String(wr.label || wr.code || '').trim() : ''
+  const cw = status.config_warnings && typeof status.config_warnings === 'object' ? status.config_warnings : null
+  const cwYaml = cw ? String(cw.yaml || '').trim() : ''
+  const cwMsg = cw ? String(cw.message || '').trim() : ''
+  const cwCount = cw ? (Number(cw.internal_warnings) || 0) + (Number(cw.internal_bus) || 0) : 0
+  const hasConfigWarn = Boolean(
+    cwMsg ||
+      cwCount > 0 ||
+      (cwYaml && ['parse_error', 'missing', 'read_error'].includes(cwYaml.toLowerCase()))
+  )
+  const hasWaiting = Boolean(wrCode || wrLabel)
+  if (!hasWaiting && !hasConfigWarn) return null
+  return jsxs('div', {
+    className: 'hsw-diag-wrap',
+    'data-hsw-diagnostics': '1',
+    children: [
+      hasConfigWarn
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diag-banner is-config-warn',
+              role: 'alert',
+              'data-hsw-config-warning': cwYaml || 'internal',
+              children: [
+                jsx('span', { className: 'hsw-diag-k', children: t('diag.configWarnTitle') }, 'k'),
+                jsx(
+                  'span',
+                  {
+                    className: 'hsw-diag-body',
+                    children: cwMsg || t('diag.internalWarnings', cwCount)
+                  },
+                  'body'
+                )
+              ]
+            },
+            'cfg-warn'
+          )
+        : null,
+      hasWaiting
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-diag-banner is-waiting',
+              role: 'status',
+              'data-hsw-waiting-reason': wrCode || 'waiting',
+              children: [
+                jsx('span', { className: 'hsw-diag-k', children: t('diag.waitingTitle') }, 'k'),
+                jsx('span', { className: 'hsw-diag-body', children: wrLabel || wrCode }, 'body')
+              ]
+            },
+            'waiting'
+          )
+        : null
+    ]
+  })
+}
+
 // ── panel chrome & scope selector ──────────────────────────────────────────
 const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null }) {
   const counts = data.counts || {}
@@ -790,6 +856,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
       ),
       jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
       jsx(VersionBanner, { t, data }, 'version'),
+      jsx(DiagnosticsBanner, { t, data }, 'diagnostics'),
       jsx(
         'div',
         {
