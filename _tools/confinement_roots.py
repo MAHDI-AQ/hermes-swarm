@@ -222,6 +222,17 @@ def _prefer_repo_root(dir_path: Path) -> Path:
         cur = parent
     return dir_path
 
+_KNOWN_FILE_EXTS: frozenset[str] = frozenset(
+    {
+        ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml",
+        ".toml", ".md", ".txt", ".rst", ".csv", ".tsv", ".html", ".htm", ".css", ".scss", ".svg",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".sql", ".db", ".sqlite", ".sh", ".ps1", ".bat",
+        ".cmd", ".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".rb", ".php", ".xml",
+        ".ini", ".cfg", ".conf", ".env", ".lock", ".log", ".zip", ".tar", ".gz",
+    }
+)
+
+
 def _resolve_ws_dir_token(
     raw: str,
     *,
@@ -235,6 +246,7 @@ def _resolve_ws_dir_token(
         return ""
     if s.startswith("//") or not re.match(r"^(?:[A-Za-z]:[/\\]|/|~(?:[/\\]|$))", s):
         return ""
+    had_trailing_sep = s.endswith(("/", "\\"))
     try:
         abs_p = Path(os.path.abspath(os.path.expanduser(s)))
     except Exception:
@@ -253,12 +265,14 @@ def _resolve_ws_dir_token(
         return ""
     looks_like_file = False
     try:
-        looks_like_file = abs_p.is_file() or (
-            not abs_p.exists()
-            and bool(abs_p.suffix)
-            and 1 <= len(abs_p.suffix) <= 12
-            and not any(ch in abs_p.suffix for ch in ("/", "\\", " "))
-        )
+        if abs_p.is_file():
+            looks_like_file = True
+        elif not had_trailing_sep and not abs_p.exists() and abs_p.suffix:
+            sfx = abs_p.suffix.lower()
+            looks_like_file = (
+                sfx in _KNOWN_FILE_EXTS
+                and not any(ch in sfx for ch in ("/", "\\", " "))
+            )
     except Exception:
         return ""
     if looks_like_file:
@@ -329,17 +343,59 @@ def _extract_explicit_workspace_root(
                 if hit:
                     return hit
     text_blobs = [str(t or "") for t in texts if t]
-    for existing_only in (True, False):
-        for blob in text_blobs:
-            for cand_tok in _iter_text_path_candidates(blob):
-                hit = _resolve_ws_dir_token(
-                    cand_tok,
-                    allow_file_parent=not existing_only,
-                    prefer_repo_for_file=not existing_only,
-                    allow_existing_dir_only=existing_only,
-                )
-                if hit:
-                    return hit
+    # Prefer the most specific safe candidate (e.g., an explicit greenfield subfolder inside
+    # an existing parent workspace) rather than collapsing to the parent directory.
+    best_existing = ""
+    for blob in text_blobs:
+        for cand_tok in _iter_text_path_candidates(blob):
+            hit = _resolve_ws_dir_token(
+                cand_tok,
+                allow_file_parent=False,
+                prefer_repo_for_file=False,
+                allow_existing_dir_only=True,
+            )
+            if hit:
+                best_existing = hit
+                break
+        if best_existing:
+            break
+    best_greenfield = ""
+    for blob in text_blobs:
+        for cand_tok in _iter_text_path_candidates(blob):
+            hit = _resolve_ws_dir_token(
+                cand_tok,
+                allow_file_parent=False,
+                prefer_repo_for_file=False,
+                allow_existing_dir_only=False,
+            )
+            if hit and not Path(hit).exists():
+                if not best_existing:
+                    best_greenfield = hit
+                    break
+                try:
+                    ex_p = Path(os.path.normcase(os.path.abspath(best_existing)))
+                    gf_p = Path(os.path.normcase(os.path.abspath(hit)))
+                    if ex_p in gf_p.parents:
+                        best_greenfield = hit
+                        break
+                except Exception:
+                    pass
+        if best_greenfield:
+            break
+    if best_greenfield:
+        return best_greenfield
+    if best_existing:
+        return best_existing
+    for blob in text_blobs:
+        for cand_tok in _iter_text_path_candidates(blob):
+            hit = _resolve_ws_dir_token(
+                cand_tok,
+                allow_file_parent=True,
+                prefer_repo_for_file=True,
+                allow_existing_dir_only=False,
+            )
+            if hit:
+                return hit
     clean_paths = [str(p or "").strip() for p in (paths or ()) if str(p or "").strip()]
     for existing_only in (True, False):
         for raw_p in clean_paths:

@@ -591,7 +591,6 @@ def write_handover_entry(
         or dead_clean
         or next_clean
         or findings_clean
-        or pending_lines
         or has_ledger_mutations
     )
     if not has_substance:

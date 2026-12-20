@@ -329,7 +329,7 @@ def ensure_swarm_tree(
             project_storage=mode,
             data_dir=data_dir,
             home=home,
-            in_repo_state=(None if hidden else True),
+            in_repo_state=(None if hidden else (True if (root / ".swarm").is_dir() else None)),
         )
     else:
         raise ValueError("ensure_swarm_tree requires project_root or swarm_dir")

@@ -210,14 +210,10 @@ def classify_cwd(
 
 # ── conversation key / agent cwd ──────────────────────────────────────────────
 def conversation_key(session_id: str = "", conversation_id: str = "") -> str:
-    """Stable conversation key: explicit id -> host env -> room map -> session id."""
+    """Stable conversation key: explicit id -> explicit session room/id -> host env."""
     conv = str(conversation_id or "").strip()
     if conv:
         return conv
-    for env_name in ("HERMES_CONVERSATION_ID", "HERMES_SESSION_CONVERSATION_ID"):
-        val = str(os.environ.get(env_name) or "").strip()
-        if val:
-            return val
     sid = str(session_id or "").strip()
     if sid:
         try:
@@ -229,7 +225,12 @@ def conversation_key(session_id: str = "", conversation_id: str = "") -> str:
                     return room
         except Exception:
             pass
-    return sid
+        return sid
+    for env_name in ("HERMES_CONVERSATION_ID", "HERMES_SESSION_CONVERSATION_ID"):
+        val = str(os.environ.get(env_name) or "").strip()
+        if val:
+            return val
+    return ""
 
 
 def current_agent_cwd(ctx: Any = None) -> str:
@@ -498,7 +499,7 @@ def resolve_space(
         raw_cwd = current_agent_cwd(ctx)
     if classify_cwd(raw_cwd, home=home) != HOMELESS_CLASS:
         root = Path(raw_cwd).expanduser().resolve()
-        return _project_record(
+        rec = _project_record(
             root,
             conversation_id=conv,
             project_storage=project_storage,
@@ -506,6 +507,21 @@ def resolve_space(
             home=home,
             run_override=run_override,
         )
+        # Annotate explicit non-existent greenfield subfolders without creating
+        # them prematurely or climbing into a parent git repo.
+        try:
+            exists = root.exists()
+        except OSError:
+            exists = False
+        if not exists:
+            rec["greenfield"] = True
+            try:
+                rec["parent_exists"] = root.parent.is_dir()
+            except OSError:
+                rec["parent_exists"] = False
+        else:
+            rec["greenfield"] = False
+        return rec
 
     binding = _binding_get(conv, base_db_path=base_db_path) if conv else None
     if binding and binding.get("space_path"):

@@ -599,7 +599,10 @@ def _bundle_is_green(bundle: dict[str, Any], need_cmd: str = "") -> bool:
         rc = int(bundle.get("builder_test_rc", -1))
     except (TypeError, ValueError):
         rc = -1
-    if rc == 0 and (not need_cmd or not cmd or _t._cmd_satisfies_compat(need_cmd, cmd) or need_cmd in cmd):
+    if rc == 0 and (
+        (not need_cmd)
+        or (bool(cmd) and _t._cmd_satisfies_compat(need_cmd, cmd))
+    ):
         return True
     try:
         orc = bundle.get("obligation_rc")
@@ -1285,7 +1288,26 @@ def _validate_contract_requirements(
         for f in _t._str_list(src):
             if f not in req_fields:
                 req_fields.append(f)
-    schema = _safe_dict_arg(args.get("contract_schema")) or _safe_dict_arg(pkt.get("contract_schema"))
+    pkt_schema = _safe_dict_arg(pkt.get("contract_schema"))
+    arg_schema = _safe_dict_arg(args.get("contract_schema"))
+    if pkt_schema and arg_schema:
+        schema = dict(pkt_schema)
+        merged_props = dict(pkt_schema.get("properties") or {}) if isinstance(pkt_schema.get("properties"), dict) else {}
+        if isinstance(arg_schema.get("properties"), dict):
+            merged_props.update(arg_schema["properties"])
+        if merged_props:
+            schema["properties"] = merged_props
+        merged_req: list[str] = []
+        for rsrc in (pkt_schema.get("required"), arg_schema.get("required")):
+            if isinstance(rsrc, list):
+                for rf_raw in rsrc:
+                    rf_s = str(rf_raw or "").strip()
+                    if rf_s and rf_s not in merged_req:
+                        merged_req.append(rf_s)
+        if merged_req:
+            schema["required"] = merged_req
+    else:
+        schema = arg_schema or pkt_schema
     if isinstance(schema.get("required"), list):
         for f in schema["required"]:
             fs = str(f or "").strip()
@@ -2159,17 +2181,23 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     if not is_judge_role and explicit_target <= 0 and not raw_verdict and raw_status in ("pass", "passed"):
         raw_status = "done"
         coerced_pass_note = "Coerced outcome='pass' to 'done' for non-reviewer submission."
-    is_verifier = (
+    # Unified verifier contract (Iter 1D):
+    # - Judges/verifiers may submit outcome='blocked' without being rejected by the verdict branch.
+    # - Non-judge workers submitting outcome='needs_info' stay on the worker branch unless targeting a step.
+    is_judge_blocked = bool(is_judge_role and not raw_verdict and raw_status == "blocked")
+    is_verifier = (not is_judge_blocked) and (
         is_judge_role
         or bool(raw_verdict)
-        or raw_status in ("pass", "passed", "needs_info")
-        or (explicit_target > 0 and raw_status in ("fail", "failed"))
+        or raw_status in ("pass", "passed")
+        or (explicit_target > 0 and raw_status in ("fail", "failed", "needs_info"))
     )
 
     if is_verifier:
-        if is_judge_role and not raw_verdict and raw_status not in ("pass", "passed", "fail", "failed", "needs_info"):
+        if is_judge_role and not raw_verdict and raw_status not in ("pass", "passed", "fail", "failed", "needs_info", "blocked"):
             return _t._fail(
-                "Verifier/auditor hive_submit requires outcome='pass', 'fail', or 'needs_info'."
+                "Verifier/auditor hive_submit requires outcome='pass', 'fail', 'needs_info', or 'blocked'.",
+                role=caller_role or step_role or "verifier",
+                fix_example='{"outcome": "pass", "summary": "verification findings and evidence"}',
             )
         if raw_verdict:
             verdict_val = raw_verdict
@@ -2263,7 +2291,12 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 or (eff_judge_role and _t._driver.resolve_role_profile(eff_judge_role).can_judge)
             )
             if _syc_judge_role and _t._read_qa_gate_mode(ctx) != "advisory":
-                has_indep_ev = bool(stored_atts or _ver_bundle_green or _has_substantive_evidence_ref(evidence_refs))
+                has_indep_ev = bool(
+                    stored_atts
+                    or inline_artifacts
+                    or _ver_bundle_green
+                    or _has_substantive_evidence_ref(evidence_refs)
+                )
                 if not has_indep_ev:
                     # Credit Python-recorded domain probes run by this judge (prevents deadlock
                     # when pre_tool's hard probe cap stops further commands before hive_submit).
@@ -2288,9 +2321,9 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     if sess_cands:
                         ph = ",".join("?" for _ in sess_cands)
                         art_hit = conn.execute(
-                            f"SELECT 1 FROM artifacts WHERE scope_id = ? AND producer_session IN ({ph}) "
+                            f"SELECT 1 FROM artifacts WHERE scope_id = ? AND step_id = ? AND producer_session IN ({ph}) "
                             "AND type IN ('evidence', 'report', 'log', 'diff', 'screenshot', 'image') LIMIT 1",
-                            (scope_id, *sess_cands),
+                            (scope_id, int(step_id), *sess_cands),
                         ).fetchone()
                         if art_hit is not None:
                             has_indep_ev = True
@@ -2635,16 +2668,21 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             target_step_id=target_step_id,
             verdict=verdict_val,
             **structured_bundle,
+            **({"inline_artifacts": inline_artifacts} if inline_artifacts else {}),
             **({"attachments": stored_atts} if stored_atts else {}),
             next="End your turn cleanly now unless another task is active.",
         )
 
     status_map = {"completed": "done", "complete": "done", "ok": "done", "success": "done"}
     status_norm = status_map.get(raw_status, raw_status or "done")
-    if status_norm not in ("done", "fail", "failed", "blocked"):
+    if status_norm not in ("done", "fail", "failed", "blocked", "needs_info"):
         return _t._fail("outcome must be one of: done, pass, fail, blocked, needs_info")
     if status_norm == "fail":
         status_norm = "failed"
+    elif status_norm == "needs_info":
+        status_norm = "blocked"
+    is_partial_submit = bool(_t._parse_bool(args.get("partial"), False))
+    blocker_reason = _t._text(args.get("blocker"), "blocker", limit=500).strip()
 
     producer = _t._canonical_session(conn, scope_id, session_id) or str(step.get("child_session") or "worker")
     base_attempt = max(1, int(step.get("attempt") or 1))
@@ -3266,23 +3304,36 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             msg_fields["message_id"] = int(sres["message_id"])
         if int(sres.get("board_seq") or 0) > 0:
             msg_fields["board_seq"] = int(sres["board_seq"])
+    _compact_fold = None
+    if isinstance(lease_fold, dict):
+        _compact_fold = {
+            k: lease_fold[k]
+            for k in ("ok", "deleted", "stateless", "attempt", "outcome")
+            if k in lease_fold
+        }
+    _compact_ck_done = None
+    if inline_checklist:
+        _raw_ck = list(inline_checklist.get("completed") or [])
+        _compact_ck_done = [str(x)[:80] for x in _raw_ck[:8]] if _raw_ck else []
     return _t._ok(
         scope_id=scope_id,
         step_id=step_id,
         status=final_status,
         **msg_fields,
+        **({"partial": True} if is_partial_submit else {}),
+        **({"blocker": blocker_reason[:240]} if blocker_reason else {}),
         **({"note": coerced_pass_note} if coerced_pass_note else {}),
         **({"auto_verified": auto_verified} if auto_verified else {}),
         **({"attachments": stored_atts} if stored_atts else {}),
-        **({"handback_files": handback_files} if handback_files else {}),
+        **({"handback_files": handback_files[:16]} if handback_files else {}),
         **({"merge_queue": merge_q_res} if merge_q_res else {}),
         **({"needs_info": needs_info_reply} if needs_info_reply else {}),
-        **({"inline_artifacts": inline_artifacts} if inline_artifacts else {}),
-        **({"facts_recorded": facts_recorded} if facts_recorded else {}),
-        **({"checklist_completed": inline_checklist.get("completed") or []} if inline_checklist else {}),
+        **({"inline_artifacts": inline_artifacts[:8]} if inline_artifacts else {}),
+        **({"facts_recorded": facts_recorded[:8]} if facts_recorded else {}),
+        **({"checklist_completed": _compact_ck_done, "checklist_completed_count": len(inline_checklist.get("completed") or [])} if inline_checklist else {}),
         **({"checklist_skipped": inline_checklist.get("skipped")} if inline_checklist.get("skipped") else {}),
         **({"handoff": inline_handoff} if inline_handoff else {}),
-        **({"lease_fold": lease_fold} if lease_fold else {}),
+        **({"lease_fold": _compact_fold} if _compact_fold else {}),
         **({"conflict": True, "conflict_files": list(merge_q_res.get("conflict_files") or [])} if (merge_q_res and merge_q_res.get("conflict")) else {}),
         next="End your turn now to wait for review or follow-up updates.",
     )

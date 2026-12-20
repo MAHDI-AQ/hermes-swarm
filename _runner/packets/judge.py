@@ -192,9 +192,12 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     target_hint = _s(c.get("target_hint")).lstrip("@")
     target_part = f", target='@{target_hint}'" if target_hint else ""
     scratch_dir = _s(c.get("scratch_dir"))
+    allow_scratch = bool(c.get("allow_scratch_write", True)) and bool(scratch_dir)
     lines = ["How to finish:"]
-    if can_write and scratch_dir:
-        lines.append(f"- Temp scripts only in {scratch_dir}; never edit the deliverable.")
+    if allow_scratch:
+        lines.append(
+            f"- Project/worktree is strictly read-only; probes/reports/logs/screenshots only in {scratch_dir}."
+        )
     else:
         lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background jobs.")
     lines.append(

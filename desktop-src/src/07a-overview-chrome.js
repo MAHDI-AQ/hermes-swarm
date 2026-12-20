@@ -1448,8 +1448,12 @@ function matchesWorkstreamFilter(item, filterId, memberBySession, wsIndex, { isB
 }
 
 const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, value, onChange }) {
+  const [showAll, setShowAll] = useState(false)
   if (!wsIndex || !Array.isArray(wsIndex.list) || !wsIndex.list.length || typeof onChange !== 'function') return null
   const activeId = value && wsIndex.byId.has(value) ? value : 'all'
+  const cap = 6
+  const list = showAll || wsIndex.list.length <= cap ? wsIndex.list : wsIndex.list.slice(0, cap)
+  const hidden = Math.max(0, wsIndex.list.length - list.length)
   return jsxs('div', {
     className: 'hsw-ws-filter-bar',
     role: 'group',
@@ -1467,7 +1471,7 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
         },
         'all'
       ),
-      ...wsIndex.list.map(ws => {
+      ...list.map(ws => {
         const isOn = activeId === ws.id
         return jsxs(
           'button',
@@ -1485,7 +1489,22 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
           },
           ws.id
         )
-      })
+      }),
+      hidden > 0
+        ? jsx('button', {
+            type: 'button',
+            className: 'hsw-filter-pill hsw-ws-filter-more',
+            onClick: () => setShowAll(true),
+            children: `+${hidden} more`
+          }, 'more')
+        : wsIndex.list.length > cap
+          ? jsx('button', {
+              type: 'button',
+              className: 'hsw-filter-pill hsw-ws-filter-more',
+              onClick: () => setShowAll(false),
+              children: 'Less'
+            }, 'less')
+          : null
     ]
   })
 })

@@ -24,11 +24,11 @@ _SWARM_SKILL_MARKER_RE = re.compile(
 )
 _SLASH_SWARM_AT_START_RE = re.compile(r"^/swarm(?:\s|$)", re.IGNORECASE)
 _SWARM_STATUS_CMD_RE = re.compile(
-    r"^/swarm(?:-status|\s+(?:status|stop|off|disarm|suspend|resume)\b|\s+help(?:\s+\S+)?\s*$)",
+    r"^/swarm(?:-status|\s+(?:status|stop|cancel|kill|end|quit|close|pause|off|disarm|suspend|resume|undo|history|reply|packs?|hygiene|evolution|eval|open-ui)\b|\s+help(?:\s+\S+)?\s*$)",
     re.IGNORECASE,
 )
 _SWARM_STOP_CMD_RE = re.compile(
-    r"^/swarm(?:-status\s+(?:stop|off|disarm)|\s+(?:stop|off|disarm))\b",
+    r"^/swarm(?:-status\s+(?:stop|cancel|kill|off|disarm)|\s+(?:stop|cancel|kill|off|disarm))\b",
     re.IGNORECASE,
 )
 _SYNTHETIC_USER_FRAME_RE = re.compile(

@@ -476,6 +476,7 @@ const HiveCanvas = memo(function HiveCanvas({
     return out
   }, [graph.clusters, graph.center, replay.nodes, t])
   const clusters = useMemo(() => nonEmptyClusters.slice(0, 8), [nonEmptyClusters])
+  const hiddenClusterCount = Math.max(0, nonEmptyClusters.length - clusters.length)
 
   const clusterDepLinks = useMemo(() => {
     const deps = Array.isArray(graph.dep_edges) ? graph.dep_edges : []
@@ -738,7 +739,18 @@ const HiveCanvas = memo(function HiveCanvas({
             })
           },
           'grid'
-        )
+        ),
+        hiddenClusterCount > 0
+          ? jsx(
+              'div',
+              {
+                className: 'hsw-more-bar hsw-dim hsw-mono',
+                'data-hive-overflow': String(hiddenClusterCount),
+                children: `+${hiddenClusterCount} more teams`
+              },
+              'cl-overflow'
+            )
+          : null
       ]
     })
   }
@@ -1063,7 +1075,18 @@ const HiveCanvas = memo(function HiveCanvas({
           ]
         },
         'svg'
-      )
+      ),
+      hiddenClusterCount > 0
+        ? jsx(
+            'div',
+            {
+              className: 'hsw-more-bar hsw-dim hsw-mono',
+              'data-hive-overflow': String(hiddenClusterCount),
+              children: `+${hiddenClusterCount} more teams`
+            },
+            'cl-overflow'
+          )
+        : null
     ]
   })
 })
@@ -1186,14 +1209,14 @@ const MentionsCanvas = memo(function MentionsCanvas({
     return cl ? new Set(cl.member_ids || []) : null
   }, [graph.clusters, selectedClusterId])
 
-  const { nodePos, placedNodes, authorityNodes, ringGuides, stageW, stageH, stageCx, ringCy, isDenseRing } = useMemo(() => {
+  const { nodePos, placedNodes, ringTotalCount, authorityNodes, ringGuides, stageW, stageH, stageCx, ringCy, isDenseRing } = useMemo(() => {
     const pos = new Map()
     const auth = replay.nodes.filter(
       n => n.id !== graph.center.id && (n.is_authority || n.cluster_id === '__authority__')
     )
     const hasAuth = auth.length > 0
     const clusterOrder = new Map(graph.clusters.map((c, idx) => [c.id, idx]))
-    const ringNodes = replay.nodes
+    const allRingNodes = replay.nodes
       .filter(n => n.id !== graph.center.id && !n.is_authority && n.cluster_id !== '__authority__')
       .slice()
       .sort((a, b) => {
@@ -1202,7 +1225,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
         if (ca !== cb) return ca - cb
         return (a.started_ts || 0) - (b.started_ts || 0)
       })
-      .slice(0, 36)
+    const ringNodes = allRingNodes.slice(0, 36)
 
     const dense = ringNodes.length > 16
     const vW = dense ? 740 : 680
@@ -1271,6 +1294,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
     return {
       nodePos: pos,
       placedNodes: ringNodes,
+      ringTotalCount: allRingNodes.length,
       authorityNodes: auth,
       ringGuides: guides,
       stageW: vW,
@@ -1757,6 +1781,17 @@ const MentionsCanvas = memo(function MentionsCanvas({
         },
         'svg'
       ),
+      ringTotalCount > placedNodes.length
+        ? jsx(
+            'div',
+            {
+              className: 'hsw-more-bar hsw-dim hsw-mono',
+              'data-mentions-overflow': String(ringTotalCount - placedNodes.length),
+              children: `Top ${placedNodes.length} of ${ringTotalCount} agents by message volume`
+            },
+            'm-overflow'
+          )
+        : null,
       calloutNode
     ]
   })

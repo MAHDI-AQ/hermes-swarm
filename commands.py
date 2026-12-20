@@ -1258,7 +1258,7 @@ def _spaces_direct_rest(raw: str) -> tuple[str, str] | None:
         if all(w in ("--link", "link", "--non-interactive", "--yes", "-y") for w in rest_words):
             return "init", " ".join(words[1:]).strip()
         return None
-    if head == "pack":
+    if head in ("pack", "packs"):
         if len(words) > 1 and words[1].lower() in ("export", "import"):
             return "pack", " ".join(words[1:]).strip()
         return None
@@ -1805,9 +1805,12 @@ def _status_text(
     return head + ("\n\n" + detail if detail else "")
 
 
-def _stop_swarm(ctx: Any, session: str) -> str:
+def _stop_swarm(ctx: Any, session: str, *, verb: str = "stop") -> str:
+    # Unified cancel/stop contract (EL-03): /swarm stop|cancel|kill routes to action='cancel'
+    # so cancelled scopes never run integrate_scope_worktrees or fold verified=True.
+    payload: dict[str, Any] = {"action": "cancel", "reason": f"user /swarm {verb or 'stop'}"}
     try:
-        data = _dispatch_scope(ctx, {"action": "close", "force": True}, session)
+        data = _dispatch_scope(ctx, payload, session)
     except Exception as exc:
         return (
             f"hermes-swarm: could not stop the swarm ({exc}).\n"
@@ -1816,10 +1819,16 @@ def _stop_swarm(ctx: Any, session: str) -> str:
     if isinstance(data, Mapping) and data.get("ok"):
         if session:
             _rs.mark_swarm_opt_out(session)
+            sc_id = str(data.get("scope_id") or "")
+            if sc_id:
+                with contextlib.suppress(Exception):
+                    _rs.set_scope_suspended(sc_id, True)
+            with contextlib.suppress(Exception):
+                _rs._session_coords_pop(session)
         rich = _render_close_summary(data, fallback="")
         if rich:
             return rich
-        return "Swarm stopped — this chat is back to normal.\n  /swarm <goal> starts a new one."
+        return "Swarm cancelled — no merge was run, and this chat is back to normal.\n  /swarm <goal> starts a new one."
     err = _scope_error(data)
     if not err or "no active" in err.lower() or "not found" in err.lower():
         return "No swarm is running in this chat.\n  /swarm <goal> starts one."
@@ -1831,13 +1840,21 @@ def _stop_swarm(ctx: Any, session: str) -> str:
 
 def _pause_swarm(ctx: Any, session: str, *, via: str = "pause") -> str:
     if session:
-        _rs.mark_swarm_opt_out(session)
         try:
             data = _dispatch_scope(ctx, {"action": "suspend", "reason": f"user /swarm {via}"}, session)
-            if isinstance(data, Mapping) and data.get("scope_id"):
-                _rs.set_scope_suspended(str(data["scope_id"]), True)
-        except Exception:
-            pass
+            if isinstance(data, Mapping) and data.get("ok"):
+                _rs.mark_swarm_opt_out(session)
+                if data.get("scope_id"):
+                    _rs.set_scope_suspended(str(data["scope_id"]), True)
+                with contextlib.suppress(Exception):
+                    _rs._session_coords_pop(session)
+            else:
+                err = _scope_error(data)
+                if err and "no active" not in err.lower() and "not found" not in err.lower():
+                    return f"hermes-swarm: could not pause the swarm ({err})."
+                _rs.mark_swarm_opt_out(session)
+        except Exception as exc:
+            return f"hermes-swarm: could not pause the swarm ({exc})."
     return (
         "Swarm paused — swarm mode is disarmed for this session, so your own tools work again.\n"
         "  /swarm resume picks the work back up · /swarm stop ends it"
@@ -1850,16 +1867,20 @@ def _resume_swarm(ctx: Any, session: str) -> str:
             "hermes-swarm: cannot resume — this chat's session is not resolved yet.\n"
             "  /swarm <goal> starts a swarm here instead."
         )
-    _rs.mark_swarm_opt_in(session, slash_or_skill=True, user_armed=True)
-    _rs._clear_swarm_discovery(session)
     try:
         data = _dispatch_scope(ctx, {"action": "resume"}, session)
     except Exception as exc:
         return f"hermes-swarm: could not resume the swarm ({exc}). Try /swarm status."
     if isinstance(data, Mapping) and data.get("ok"):
+        _rs.mark_swarm_opt_in(session, slash_or_skill=True, user_armed=True)
+        _rs._clear_swarm_discovery(session)
         sc_id = str(data.get("scope_id") or "")
         if sc_id:
             _rs.set_scope_suspended(sc_id, False)
+        with contextlib.suppress(Exception):
+            sticky = getattr(_rs, "_STICKY_PROMPT_MODE", None)
+            if isinstance(sticky, dict):
+                sticky.pop(session, None)
         # LIFE2-03: the resume itself rebased clean warm worktrees onto the current HEAD; tell the
         # operator what moved, and which lanes were left alone because they hold uncommitted work.
         rebase = data.get("worktree_rebase") if isinstance(data.get("worktree_rebase"), Mapping) else {}

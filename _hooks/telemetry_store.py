@@ -49,7 +49,15 @@ def _resolve_telemetry_target(session_id: str) -> tuple[str, str, int, str]:
     canon = _tip_alias_get(sid) or sid
     cached = _session_coords_get(canon) or _session_coords_get(sid)
     if cached is not None:
-        return cached[0], cached[1], 0, canon
+        # B11: reuse any existing non-zero step_id bucket for (scope_id, canon) instead of
+        # splitting one worker's telemetry across (scope, step_id=N) and (scope, step_id=0).
+        existing_step = 0
+        with LIVE_TELEMETRY_LOCK:
+            for (sc_k, st_k, s_k) in LIVE_TELEMETRY:
+                if sc_k == cached[1] and s_k == canon and int(st_k or 0) > 0:
+                    existing_step = int(st_k)
+                    break
+        return cached[0], cached[1], existing_step, canon
     if not _is_in_ram_swarm_maps(sid) and (_is_known_cold_session(sid) or _is_non_swarm_seen(sid)):
         return "", "", 0, canon
     db_key = _db_conn._resolve_hook_db_path(sid) or ""

@@ -249,13 +249,15 @@ def test_life2_07_pause_failure_never_raises_and_never_loops(env, monkeypatch):
         raise RuntimeError("synthetic pause failure")
 
     monkeypatch.setattr(bus, "scope_pause", _boom)
-    shutil.rmtree(root)
     t0 = time.time()
-    actions = watchdog.run_once(conn, ctx=ctx, now=t0, runtime_snapshot={}, live_activity={}, budget_s=5.0)
+    # Observe the healthy root once (EL-01: LIFE2-07 only fires on a previously-seen vanished root).
+    watchdog.run_once(conn, ctx=ctx, now=t0, runtime_snapshot={}, live_activity={}, budget_s=5.0)
+    shutil.rmtree(root)
+    actions = watchdog.run_once(conn, ctx=ctx, now=t0 + 25.0, runtime_snapshot={}, live_activity={}, budget_s=5.0)
     paused = [a for a in actions if a.get("rule") == "workspace_missing"]
     assert paused and paused[0]["paused"] is False and "synthetic pause failure" in str(paused[0].get("error") or "")
     # The marker still latches, so the next sweep stays quiet instead of retrying every tick.
-    assert watchdog.run_once(conn, ctx=ctx, now=t0 + 30.0, runtime_snapshot={}, live_activity={}, budget_s=5.0) == []
+    assert watchdog.run_once(conn, ctx=ctx, now=t0 + 55.0, runtime_snapshot={}, live_activity={}, budget_s=5.0) == []
     assert len(_events(conn, sid, "scope.paused")) == 1
 
 
@@ -266,14 +268,17 @@ def test_life2_07_restored_root_clears_the_marker(env):
     root = tmp / "repo_restore"
     root.mkdir(parents=True, exist_ok=True)
     _open_scope(conn, sid, project_root=str(root))
+    t0 = time.time()
+    # Observe the healthy root once before deleting it (EL-01).
+    watchdog.run_once(conn, ctx=ctx, now=t0, runtime_snapshot={}, live_activity={}, budget_s=5.0)
     shutil.rmtree(root)
-    watchdog.run_once(conn, ctx=ctx, now=time.time(), runtime_snapshot={}, live_activity={}, budget_s=5.0)
+    watchdog.run_once(conn, ctx=ctx, now=t0 + 25.0, runtime_snapshot={}, live_activity={}, budget_s=5.0)
     assert bus.scope_watchdog_state_get(conn, sid)["workspace_missing"]
 
     # Operator restores the folder and resumes; the next sweep clears the stale marker.
     root.mkdir(parents=True, exist_ok=True)
     bus.scope_resume(conn, sid, reason="folder restored")
-    watchdog.run_once(conn, ctx=ctx, now=time.time() + 5.0, runtime_snapshot={}, live_activity={}, budget_s=5.0)
+    watchdog.run_once(conn, ctx=ctx, now=t0 + 30.0, runtime_snapshot={}, live_activity={}, budget_s=5.0)
     assert not (bus.scope_watchdog_state_get(conn, sid) or {}).get("workspace_missing")
 
 

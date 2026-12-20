@@ -278,6 +278,14 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
 
         # Wave 28.8 one-click [Land Workstream Now] partial harvest (returns before body checks).
         if action == "land_workstream":
+            if sc_row is not None and (sc_row["state"] == "closed" or sc_row["closed_ts"] is not None):
+                return _auth._error_payload(
+                    "scope_closed", "this scope is closed — cannot land workstream", response=response
+                )
+            if sc_row is None and root_row and (root_row["state"] == "closed" or root_row["closed_ts"] is not None):
+                return _auth._error_payload(
+                    "scope_closed", "this wave is closed — cannot land workstream", response=response
+                )
             slug = str(payload.get("workstream") or payload.get("slug") or "").strip()
             if not slug:
                 return _auth._error_payload(
@@ -308,8 +316,18 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 }
             )
             if isinstance(res, dict):
+                if not res.get("ok"):
+                    return _auth._error_payload(
+                        str(res.get("error_code") or "invalid_request"),
+                        str(res.get("error") or "workstream_land failed"),
+                        response=response,
+                        swarm=root_id,
+                        room=root_id,
+                        scope_id=target_scope,
+                        workstream=slug,
+                    )
                 return {**res, "swarm": root_id, "room": root_id, "scope_id": target_scope, "workstream": slug, "viewer": eff_viewer}
-            return {"ok": False, "error": "workstream_land returned no result"}
+            return _auth._error_payload("internal", "workstream_land returned no result", response=response)
 
         # Wave 28.20 — inline diff review comments + Visual Outbox actions (owner-authenticated above).
         if action in ("request_changes", "inline_comment", "inline_comments"):
@@ -547,6 +565,12 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 return {"ok": False, "error": "scope_cancel is unavailable in bus module"}
             clean_reason = body[:1000] if body else "cancelled by user from cockpit"
             res = cancel_fn(conn, target_scope, reason=clean_reason)
+            if not isinstance(res, dict) or not res.get("ok", True):
+                return _auth._error_payload(
+                    str((res or {}).get("error_code") or "internal"),
+                    str((res or {}).get("error") or "scope_cancel failed"),
+                    response=response,
+                )
             cancelled_scopes = list(res.get("scope_ids") or [target_scope])
             cancelled_sessions = list(res.get("session_ids") or [])
             ld = _auth._loop_driver()
@@ -747,7 +771,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
 
         if action == "retire":
             if target_session in root_owner_aliases:
-                return {"ok": False, "error": "cannot retire the primary root owner"}
+                return _auth._error_payload("forbidden", "cannot retire the primary root owner", response=response)
             ld = _auth._loop_driver()
             _cancel_member_runner(
                 ld,
@@ -1005,9 +1029,12 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
 
     try:
         board = _auth._board_state()
-        root_id = board.resolve_room(conn, str(body_in.get("swarm") or ""), eff_viewer, viewer_aliases=aliases)
+        camp_swarm_ref = str(body_in.get("swarm") or "").strip()
+        root_id = board.resolve_room(conn, camp_swarm_ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response)
+            return _auth._no_room_or_forbidden(
+                camp_swarm_ref, response=response, board=board, forbidden_msg="no swarm room for this viewer"
+            )
         _, _, root_owner_aliases = _auth._effective_root_owner(conn, board, root_id)
         if not _auth._viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
             return _auth._refused_payload(

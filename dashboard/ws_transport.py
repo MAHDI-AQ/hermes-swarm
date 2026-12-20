@@ -99,7 +99,7 @@ def _sidecar_dir_stat_sig(bus_dir: Path | None) -> tuple[Any, ...]:
                 if name.startswith("live_state.") and name.endswith(".json") and name != "live_state.json":
                     shard_paths.append(Path(entry.path))
         shard_paths.sort(key=lambda p: p.name)
-        for sp in shard_paths[:64]:
+        for sp in shard_paths:
             entries.append((sp.name, _stat_sig(sp)))
     except OSError:
         return ()
@@ -393,11 +393,28 @@ def _ws_compute_bundle(
         # API-02 residual: a requested scope must belong to the resolved room. Without this
         # guard ``payload_for`` silently painted the *root* board for an unknown/foreign
         # ?scope_id — the same wrong-scope rendering the HTTP routes answer with 404.
+        # Enforce foreign swarm= refusal (403) before falling back to empty no_room.
+        room_cand = board.resolve_room(
+            bus, swarm_ref=root_ref, viewer=eff_viewer, viewer_aliases=aliases
+        )
+        if not room_cand and str(root_ref or "").strip():
+            return (
+                {
+                    "ok": False,
+                    "refused": True,
+                    "v": board.API_VERSION,
+                    "generated_at": board.now_iso(),
+                    "error": "no swarm room for this viewer",
+                    "error_code": "forbidden",
+                    "http_status": 403,
+                    "swarms": [],
+                },
+                None,
+                None,
+                set(),
+            )
         scope_req = str(req_scope_id or "").strip()
         if scope_req and scope_req.lower() != "all":
-            room_cand = board.resolve_room(
-                bus, swarm_ref=root_ref, viewer=eff_viewer, viewer_aliases=aliases
-            )
             if room_cand:
                 resolved_scope, scope_ok = _auth._scope_in_room(bus, str(room_cand), scope_req)
                 if not scope_ok:
@@ -628,13 +645,15 @@ async def ws_events(
             # A scope that is not in the room is a client error, not a transport hiccup:
             # answer the typed 404 frame the HTTP routes use and end the stream instead of
             # quietly rendering the root board.
-            if str(st.get("error_code") or "") == "scope_not_found":
+            err_code = str(st.get("error_code") or "")
+            if err_code in ("scope_not_found", "forbidden"):
+                http_st = int(st.get("http_status") or (403 if err_code == "forbidden" else 404))
                 await websocket.send_json(
                     {
                         "type": "error",
-                        "error": str(st.get("error") or "scope does not belong to this swarm"),
-                        "error_code": "scope_not_found",
-                        "http_status": 404,
+                        "error": str(st.get("error") or ("forbidden" if err_code == "forbidden" else "scope does not belong to this swarm")),
+                        "error_code": err_code,
+                        "http_status": http_st,
                     }
                 )
                 await websocket.close(code=1008)

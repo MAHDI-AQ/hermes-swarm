@@ -94,7 +94,7 @@ def replay_state_at_seq(conn: sqlite3.Connection, scope_id: str, at_seq: int) ->
 
     # Same cut for events: everything at or before the instant the board reached.
     ev_rows = [
-        {k: v for k, v in ev.items() if k != "_room_seq"}
+        {k: v for k, v in ev.items() if k != "room_seq"}
         for ev in events_all
         if int(ev["room_seq"]) <= seq_cap or _event_ts(ev) <= cutoff_ts + _TS_EPS
     ]

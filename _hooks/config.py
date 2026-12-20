@@ -492,6 +492,14 @@ def _apply_config(ctx: Any) -> None:
     raw_sandbox = str(_cfg_get("sandbox_backend", "auto") or "auto").strip().lower()
     eff_sandbox = raw_sandbox if raw_sandbox in _policies.CONFIG_CHOICES.get("sandbox_backend", ()) else "auto"
     eff_repo_lock = _coerce_bool(_cfg_get("cross_profile_repo_lock", True), True)
+    raw_placement = str(_cfg_get("ui_placement", "sidecar") or "sidecar").strip().lower()
+    eff_ui_placement = raw_placement if raw_placement in _policies.CONFIG_CHOICES.get("ui_placement", ("sidecar", "composer", "chat")) else "sidecar"
+    raw_rsi_mode = str(_cfg_get("rsi_mode", "off") or "off").strip().lower()
+    eff_rsi_mode = raw_rsi_mode if raw_rsi_mode in _policies.CONFIG_CHOICES.get("rsi_mode", ("off", "shadow", "active")) else "off"
+    try:
+        eff_rsi_share = max(0.0, min(1.0, float(_cfg_get("rsi_max_budget_share", 0.03))))
+    except (TypeError, ValueError):
+        eff_rsi_share = 0.03
 
     with _CONFIG_LOCK:
         _rt.claims_enforce_override = eff_claims_enforce if eff_claims_enforce in ("off", "warn", "refuse") else None
@@ -533,6 +541,9 @@ def _apply_config(ctx: Any) -> None:
                 "record_globs": eff_record_globs,
                 "sandbox_backend": eff_sandbox,
                 "cross_profile_repo_lock": eff_repo_lock,
+                "ui_placement": eff_ui_placement,
+                "rsi_mode": eff_rsi_mode,
+                "rsi_max_budget_share": eff_rsi_share,
             }
         )
         _rt.config_last_refresh_ts = time.monotonic()

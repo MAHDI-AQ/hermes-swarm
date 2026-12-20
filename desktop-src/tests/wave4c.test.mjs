@@ -324,8 +324,8 @@ sidecarDefaultCtx.registerMany = cs => { sidecarDefaultReg.push(...cs); return (
 mod.default.register(sidecarDefaultCtx)
 const sidecarDefaultRender = renderToStaticMarkup(h(sidecarDefaultReg.find(c => c.area === 'composer.top').render, { ctx: sidecarDefaultCtx }))
 check(
-  'Pillar 5 default sidecar placement opens right pane and hides duplicate composer.top surface',
-  sidecarDefaultReg.some(c => c.area === 'panes') && sidecarDefaultRender === '',
+  'INV-B4 default sidecar placement does not auto-open empty pane on cold chat (renders companion pill for active room)',
+  !sidecarDefaultReg.some(c => c.area === 'panes') && sidecarDefaultRender.includes('data-hsw-companion="sidecar"'),
   JSON.stringify({ panes: sidecarDefaultReg.filter(c => c.area === 'panes').length, top: sidecarDefaultRender.slice(0, 80) })
 )
 

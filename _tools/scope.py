@@ -681,6 +681,12 @@ def _open_scope_impl(
                 inferred_root = sp_root
                 loop_spec["space_path"] = sp_root
     if inferred_root:
+        try:
+            _ir_p = Path(inferred_root)
+            if not _ir_p.exists() and _ir_p.parent.is_dir() and _t._is_safe_workspace_dir(_ir_p):
+                _ir_p.mkdir(parents=True, exist_ok=True)
+        except Exception as _mk_exc:
+            _t.logger.warning("greenfield subfolder mkdir failed for %r: %s", inferred_root, _mk_exc)
         loop_spec.setdefault("project_root", inferred_root)
         loop_spec.setdefault("cwd", inferred_root)
 
@@ -858,13 +864,16 @@ def generate_morning_digest(store: Any, campaign_id: str, *, conn: Any = None, c
                 art_id = int((art or {}).get("id") or 0)
         card_posted = False
         if ctx is not None and callable(getattr(ctx, "post_card", None)):
-            with contextlib.suppress(Exception):
-                ctx.post_card(
-                    title=f"Morning Brief — {str(camp.get('goal') or campaign_id)[:60]}",
-                    body=digest_md,
-                    metadata={"campaign_id": campaign_id, "artifact_id": art_id},
-                )
-                card_posted = True
+            card_text = f"**Morning Brief — {str(camp.get('goal') or campaign_id)[:60]}**\n\n{digest_md}"
+            try:
+                _card_res = ctx.post_card({"text": card_text})
+                if isinstance(_card_res, dict):
+                    card_posted = bool(_card_res.get("ok"))
+                else:
+                    card_posted = bool(_card_res)
+            except Exception as _card_exc:
+                _t.logger.debug("ctx.post_card failed: %s", _card_exc)
+                card_posted = False
         return {
             "ok": True,
             "campaign_id": campaign_id,
@@ -1937,6 +1946,38 @@ def _scope_action_launch(
     project_root = _scope_repo_root_from_args(args) or _t.resolve_agent_cwd(ctx)
     auto_team = _t._parse_bool(args.get("auto_team"), True)
 
+    # Iter 1D: validate explicit workflow / lean-direct steps BEFORE opening a scope so a
+    # bad launch call never leaks an empty open scope or wastes a 200ms preflight probe.
+    _pre_wf = _t._text(args.get("workflow"), "workflow", limit=64).strip()
+    if _pre_wf:
+        _known_wf = _tool_workflow_names(project_root)
+        if _pre_wf not in _known_wf and not (project_root and (Path(project_root) / ".swarm" / "workflows" / f"{_pre_wf}.yaml").is_file()):
+            return _t._fail(
+                f"unknown workflow {_pre_wf!r}",
+                error_code="unknown_workflow",
+                known_workflows=_known_wf,
+                next=(
+                    "Call hive_scope(action='launch', goal=..., workflow='"
+                    + (_known_wf[0] if _known_wf else "tdd")
+                    + "') with one of: "
+                    + ", ".join(_known_wf)
+                ),
+            )
+    _pre_needs_coord_raw = args.get("needs_coordinator")
+    _pre_steps_raw = args.get("steps")
+    if (
+        not _pre_wf
+        and auto_team
+        and _pre_needs_coord_raw is not None
+        and not bool(_t._parse_bool(_pre_needs_coord_raw, True))
+        and not _primary_steps_subtasks(_pre_steps_raw if isinstance(_pre_steps_raw, list) else [], goal=goal, paths=paths)
+    ):
+        return _t._fail(
+            "steps are required when needs_coordinator=False",
+            error_code="missing_steps",
+            next="Pass steps=[{role, persona, objective, paths, spec_sections, depends_on_indices, evidence_cmd}] or set needs_coordinator=True.",
+        )
+
     # 1. Open exactly as hive_scope(open) does: opt-in gate, repo guard, oracle preflight.
     scope = _open_scope_impl(
         conn,
@@ -2394,12 +2435,15 @@ def _scope_action_launch(
         next_txt = _ASYNC_TURN_PARK_NEXT
     else:
         next_txt = "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
+    _raw_goal_echo = str((va or {}).get("goal") or goal)
+    _goal_echo = _raw_goal_echo if len(_raw_goal_echo) <= 240 else (_raw_goal_echo[:237] + "...")
     launch_payload: dict[str, Any] = {
         "action": "launch",
         "scope_id": scope_id,
         **({"status": "launched", "mode": "async"} if not wait_flag else {}),
         "state": (scope or {}).get("state") or "open",
-        "goal": str((va or {}).get("goal") or goal),
+        "goal": _goal_echo,
+        **({"goal_chars": len(_raw_goal_echo)} if len(_raw_goal_echo) > 240 else {}),
         "domain": (scope or {}).get("domain_profile") or (lp or {}).get("domain_profile") or "auto",
         "profile": profile_record,
         "requested_profile": choice.get("requested"),
@@ -2693,7 +2737,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         return _scope_action_inspect_archive(args_u, session_id)
     is_root_open = action in ("open", "launch", "campaign_open") and not _t._text(args_u.get("parent_scope_id"), "parent_scope_id").strip()
     repo_decision: dict[str, Any] = {"repo": "", "mode": "", "holder_root": ""}
-    if action in ("open", "launch") and is_root_open:
+    if action in ("open", "launch", "campaign_open") and is_root_open:
         try:
             _t._check_opt_in_before_open(session_id, args_u)
             conflict = _t._check_scope_id_lineage_conflict(
@@ -3094,10 +3138,11 @@ def _hive_scope_body(
         if st_cur in ("closed", "cancelled"):
             return _t._fail(f"scope {scope_id!r} is {st_cur}; cannot {action}")
         canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
-        if session_id:
-            is_priv, _ = _t._is_task_owner_or_coord(conn, scope_id, scope, canon_caller)
-            if not is_priv:
-                return _t._fail(f"Only the swarm owner or @coordinator may {action} this swarm.", error_code="unauthorized")
+        if not canon_caller:
+            return _t._fail(f"caller session_id is required to {action} this swarm.", error_code="unauthorized")
+        is_priv, _ = _t._is_task_owner_or_coord(conn, scope_id, scope, canon_caller)
+        if not is_priv:
+            return _t._fail(f"Only the swarm owner or @coordinator may {action} this swarm.", error_code="unauthorized")
         is_susp = action == "suspend"
         lp_patch: dict[str, Any] = {
             "suspended": is_susp,
@@ -3331,16 +3376,17 @@ def _hive_scope_body(
             return _t._fail("fork_scope_from_seq unavailable in bus")
         scope_row = _t._bus.scope_get(conn, scope_id) or {}
         canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
-        if session_id:
-            cm = _t._bus.member_row(conn, scope_id, canon_caller)
-            c_role = str((cm or {}).get("role_profile") or "").strip().lower()
-            is_auth = bool(
-                canon_caller == str(scope_row.get("owner_session") or "")
-                or session_id == str(scope_row.get("owner_session") or "")
-                or _t._driver.is_coordinator_role(c_role)
-            )
-            if not is_auth:
-                return _t._fail("only the scope owner or coordinator may fork a scope", error_code="unauthorized")
+        if not canon_caller:
+            return _t._fail("caller session_id is required to fork a scope", error_code="unauthorized")
+        cm = _t._bus.member_row(conn, scope_id, canon_caller)
+        c_role = str((cm or {}).get("role_profile") or "").strip().lower()
+        is_auth = bool(
+            canon_caller == str(scope_row.get("owner_session") or "")
+            or session_id == str(scope_row.get("owner_session") or "")
+            or _t._driver.is_coordinator_role(c_role)
+        )
+        if not is_auth:
+            return _t._fail("only the scope owner or coordinator may fork a scope", error_code="unauthorized")
         from_seq = _t._int(args.get("from_seq"), 0, low=0)
         if from_seq <= 0:
             row_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE scope_id = ?", (scope_id,)).fetchone()
@@ -3357,16 +3403,17 @@ def _hive_scope_body(
     if action == "integrate":
         scope_row = _t._bus.scope_get(conn, scope_id) or {}
         canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
-        if session_id:
-            cm = _t._bus.member_row(conn, scope_id, canon_caller)
-            c_role = str((cm or {}).get("role_profile") or "").strip().lower()
-            is_auth = bool(
-                canon_caller == str(scope_row.get("owner_session") or "")
-                or session_id == str(scope_row.get("owner_session") or "")
-                or _t._driver.is_coordinator_role(c_role)
-            )
-            if not is_auth:
-                return _t._fail("only the scope owner or coordinator may integrate worktrees", error_code="unauthorized")
+        if not canon_caller:
+            return _t._fail("caller session_id is required to integrate worktrees", error_code="unauthorized")
+        cm = _t._bus.member_row(conn, scope_id, canon_caller)
+        c_role = str((cm or {}).get("role_profile") or "").strip().lower()
+        is_auth = bool(
+            canon_caller == str(scope_row.get("owner_session") or "")
+            or session_id == str(scope_row.get("owner_session") or "")
+            or _t._driver.is_coordinator_role(c_role)
+        )
+        if not is_auth:
+            return _t._fail("only the scope owner or coordinator may integrate worktrees", error_code="unauthorized")
         # TOPO-06: a child scope has no ``project_root`` integration of its own. Its lanes already
         # merged onto the parent's integrate branch, and the parent is the only scope allowed to
         # land that tree — integrating here would mutate project_root underneath sibling lanes.
@@ -3428,11 +3475,16 @@ def _hive_scope_body(
             else conn.execute(step_sql, (scope_id,)).fetchall()
         )
         counts = {"pending": 0, "active": 0, "waiting": 0, "done": 0, "failed": 0, "blocked": 0, "skipped": 0, "cancelled": 0}
+        for _cr in conn.execute(
+            "SELECT status, COUNT(*) FROM steps WHERE scope_id = ? GROUP BY status",
+            (scope_id,),
+        ).fetchall():
+            _cst = str(_cr[0] or "pending")
+            if _cst in counts:
+                counts[_cst] = int(_cr[1] or 0)
         steps_out = []
         for r in step_rows:
             st = str(r["status"] or "pending")
-            if st in counts:
-                counts[st] += 1
             if not compact:
                 steps_out.append({
                     "step_id": int(r["step_id"]),
@@ -3452,6 +3504,13 @@ def _hive_scope_body(
             else conn.execute(member_sql, (scope_id,)).fetchall()
         )
         member_counts = {"active": 0, "spawning": 0, "waiting": 0, "error": 0, "retired": 0}
+        for _mr in conn.execute(
+            "SELECT state, COUNT(*) FROM roster WHERE scope_id = ? GROUP BY state",
+            (scope_id,),
+        ).fetchall():
+            _mst_c = str(_mr[0] or "")
+            if _mst_c in member_counts:
+                member_counts[_mst_c] = int(_mr[1] or 0)
         session_labels: dict[str, str] = {}
         root_sc = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
         root_owner = str((root_sc or scope).get("owner_session") or "")
@@ -3467,8 +3526,6 @@ def _hive_scope_body(
         orphaned_count = 0
         for r in member_rows:
             mst = str(r["state"] or "")
-            if mst in member_counts:
-                member_counts[mst] += 1
             rn = str(r["role_name"] or "")
             cs = str(r["child_session"] or "")
             tip = str(r["tip_session_id"] or "")
@@ -3699,6 +3756,8 @@ def _hive_scope_body(
         return res_raw
 
     return _t._fail(
-        "action must be one of: open, launch, resize, status, suspend, resume, retire, cancel, close, reopen, "
-        "integrate, fork, ack_root_changes, history, inspect_archive, capabilities"
+        "action must be one of: status, list, retire, cancel, open, launch, resize, close, reopen, "
+        "suspend, resume, fork, integrate, campaign_open, campaign_status, campaign_next_epoch, "
+        "campaign_pause, campaign_resume, backlog_add, backlog_list, audit_verify, approvals_list, "
+        "approval_resolve, ack_root_changes, history, inspect_archive, capabilities"
     )

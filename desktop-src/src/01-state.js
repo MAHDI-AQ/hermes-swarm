@@ -93,7 +93,9 @@ const FEED_LIMIT = 100
 /** Hard ceiling for merged transcript items, enforced on live merges AND older pages. */
 const TRANSCRIPT_MAX_ITEMS = 1200
 /** Bounded member window: never mount more than this many member cells at once. */
-const MEMBERS_WINDOW = 120
+const MEMBERS_PAGE_CARDS = 10
+const MEMBERS_PAGE_MATRIX = 36
+const MEMBERS_WINDOW = MEMBERS_PAGE_CARDS
 /** Board API contract this bundle was built against (`state.v`, board_state.API_VERSION). */
 const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
@@ -180,6 +182,15 @@ const isNoRoomState = data => {
   const msg = String(data.error || data.message || '').toLowerCase()
   if (!msg) return true
   return /no\s+(swarm\s+)?room|room\s+not\s+found|not\s+found|no\s+active\s+swarm|not\s+in\s+a\s+swarm|no\s+swarm/.test(msg)
+}
+
+/** A rejected IPC/HTTP error that specifically means this local session has no swarm room yet. */
+const isNoRoomError = error => {
+  if (!error) return false
+  const msg = String(typeof error === 'string' ? error : error.message || error.error || '').toLowerCase()
+  if (!msg) return false
+  if (/foreign|unauthorized|invalid[_\s-]?token|csrf|permission\s+denied/.test(msg)) return false
+  return /no\s+(swarm\s+)?room\s+in\s+this\s+session|no\s+active\s+swarm|not\s+in\s+a\s+swarm|no_room/.test(msg)
 }
 
 /** Human-readable failure text from a query, whatever shape the SDK/route used. */
@@ -1581,19 +1592,28 @@ function useMemberLiveActivity(m, fallbackStream = null) {
     : ''
   const memKind = normalizeActivityKind((m && m.activity_kind) || (m && m.live_activity && m.live_activity.kind) || '')
 
+  const isCancelledMember =
+    isCancelledState(rawState) ||
+    isCancelledState(memberFinalStepState(m)) ||
+    (retired && isCancelledState(m && m.final_step_state)) ||
+    /^cancelled$|^canceled$|^stopped$/i.test(String((liveEv && liveEv.activity_detail) || (m && m.activity_detail) || '').trim())
+
   let activityKind = ''
-  if (retired || (settled && !working)) activityKind = 'done'
+  if (isCancelledMember && !working) activityKind = 'cancelled'
+  else if (retired || (settled && !working)) activityKind = 'done'
   else if (evKind) activityKind = evKind
   else if (strKind && (working || streamHasLiveActivity)) activityKind = strKind
   else if (memKind && (working || memKind === 'waiting_tool' || memKind === 'blocked' || memKind === 'done')) activityKind = memKind
   else if (waitingOnWorkers.length > 0) activityKind = 'waiting_tool'
 
   const phase = String((liveEv && liveEv.phase) || (liveStr && liveStr.phase) || '')
-  const animState = retired || (settled && !working)
-    ? 'done'
-    : waitingOnWorkers.length > 0 && !working && !evKind
-      ? 'waiting_tool'
-      : resolveAvatarAnimState({ state: rawState, phase, activityKind, retired })
+  const animState = isCancelledMember && !working
+    ? 'cancelled'
+    : retired || (settled && !working)
+      ? 'done'
+      : waitingOnWorkers.length > 0 && !working && !evKind
+        ? 'waiting_tool'
+        : resolveAvatarAnimState({ state: rawState, phase, activityKind, retired })
 
   const isStandby =
     !retired &&

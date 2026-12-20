@@ -137,7 +137,7 @@ def test_hermes_bridge_omits_full_schemas_for_restricted_seats():
     assert "Canonical hive_* tool schemas" in pref
 
 
-def test_hermes_bridge_keeps_schemas_for_full_manager_seat():
+def test_hermes_bridge_keeps_byte_identical_s0_across_manager_seat():
     mgr_kw = hermes_bridge._build_child_kwargs(
         goal="coordinate",
         context="Coordinate the team.",
@@ -146,7 +146,9 @@ def test_hermes_bridge_keeps_schemas_for_full_manager_seat():
         parent_agent=None,
         role="coordinator",
     )
-    assert "Canonical hive_* tool schemas" in mgr_kw["context"]
+    # Iteration 1D: include_schemas=False on ALL child seats so @coordinator and workers share byte-identical S0.
+    assert radix.RADIX_STRATUM0_MARKER in mgr_kw["context"]
+    assert "Canonical hive_* tool schemas" not in mgr_kw["context"]
 
 
 # ── 3. _tools/common.py: _NEXT_HINTS + image_handoff_blocks confinement ───────

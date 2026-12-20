@@ -1123,7 +1123,7 @@ def _run_references(spec: dict[str, Any], docs: list[dict[str, Any]], base: Path
         missing = sorted(n for n in markers if labels and n not in labels)
         if markers and labels and missing:
             marker_failures.append(f"{doc['rel']}: citation marker(s) {missing[:5]} have no reference entry")
-    ok_format = bool(passes)
+    ok_format = bool(passes) and not failures and not (require_section and sectionless)
     if ok_format:
         detail = passes[0]
     elif failures:
@@ -1472,9 +1472,10 @@ def run_plan(
     browser_bin = browser
     if not browser_bin and isinstance(entry, dict):
         brow = entry.get("browser")
-        browser_bin = str((brow or {}).get("path") or "") if isinstance(brow, dict) else ""
-    if not browser_bin and isinstance(entry, dict) and entry.get("browser"):
-        browser_bin = str(entry.get("browser") or "")
+        if isinstance(brow, dict):
+            browser_bin = str(brow.get("path") or "")
+        elif isinstance(brow, str):
+            browser_bin = brow.strip()
     required = [str(h) for h in (plan.get("required_headings") or [])]
     include_console = bool(plan.get("include_console", True))
     checks: list[dict[str, Any]] = []

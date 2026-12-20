@@ -102,7 +102,12 @@ def _parse_custom_rules(text: str) -> tuple[list[dict[str, Any]], bool]:
         if explicit_regex:
             compiled = _compile_rule(f"custom_{len(rules) + 1}", line, "", "custom rubric rule")
         else:
-            compiled = _compile_rule(f"custom_{len(rules) + 1}", re.escape(line), "", "custom rubric phrase")
+            pat = re.escape(line)
+            if line[0].isalnum() or line[0] == "_":
+                pat = r"\b" + pat
+            if line[-1].isalnum() or line[-1] == "_":
+                pat = pat + r"\b"
+            compiled = _compile_rule(f"custom_{len(rules) + 1}", pat, "", "custom rubric phrase")
         if compiled is not None:
             rules.append(compiled)
     return rules, replace_defaults
@@ -241,18 +246,17 @@ def strip_slop(
                 cleaned = regex.sub(lambda m, r=rule, rep=replacement: _sub(m, r, rep), cleaned)
             pieces.append(cleaned)
         cleaned_text = "".join(pieces)
-        # Preserve code fence and inline code chunks verbatim; tidy/capitalize
-        # only prose segments that were actually modified so untouched technical
-        # lines like ``- fps: 60`` are never mangled.
+        # Preserve code fence, inline code, and untouched prose segments verbatim;
+        # tidy/capitalize only prose segments that were actually modified.
         if tidy and findings:
             rebuilt: list[str] = []
-            for is_code, chunk in _segments(cleaned_text):
-                if is_code:
-                    rebuilt.append(chunk)
+            for (is_code, orig_chunk), mod_chunk in zip(_segments(source), pieces):
+                if is_code or mod_chunk == orig_chunk:
+                    rebuilt.append(mod_chunk)
                 else:
-                    chunk = _tidy_prose(chunk)
-                    chunk = _capitalize_sentence_starts(chunk)
-                    rebuilt.append(chunk)
+                    c = _tidy_prose(mod_chunk)
+                    c = _capitalize_sentence_starts(c)
+                    rebuilt.append(c)
             cleaned_text = "".join(rebuilt)
         return {
             "ok": True,

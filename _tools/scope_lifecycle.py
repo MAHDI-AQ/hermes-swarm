@@ -226,7 +226,7 @@ def _all_steps_done_and_verified(conn: Any, scope_id: str) -> bool:
             "SELECT meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND type = 'verdict' ORDER BY id DESC LIMIT 10",
             (scope_id, sid),
         ).fetchall():
-            if "PASS" in str(_t._driver._json_loads(vrow["meta_json"], {}).get("verdict") or "").upper():
+            if str(_t._driver._json_loads(vrow["meta_json"], {}).get("verdict") or "").strip().upper() == "PASS":
                 has_pass = True
                 break
         if has_pass:
@@ -482,16 +482,17 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
         return _t._fail("target (@name or 'all_settled') or targets=[...] is required for action='retire'")
     scope_row = _t._bus.scope_get(conn, scope_id) or {}
     canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
-    if session_id:
-        caller_member = _t._bus.member_row(conn, scope_id, canon_caller)
-        caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
-        is_owner_coord = bool(
-            canon_caller == str(scope_row.get("owner_session") or "")
-            or session_id == str(scope_row.get("owner_session") or "")
-            or _t._driver.is_coordinator_role(caller_role)
-        )
-        if not is_owner_coord:
-            return _t._fail(f"only the scope owner or coordinator may {action} teammates")
+    if not canon_caller:
+        return _t._fail(f"caller session_id is required to {action} teammates", error_code="unauthorized")
+    caller_member = _t._bus.member_row(conn, scope_id, canon_caller)
+    caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
+    is_owner_coord = bool(
+        canon_caller == str(scope_row.get("owner_session") or "")
+        or session_id == str(scope_row.get("owner_session") or "")
+        or _t._driver.is_coordinator_role(caller_role)
+    )
+    if not is_owner_coord:
+        return _t._fail(f"only the scope owner or coordinator may {action} teammates", error_code="unauthorized")
     reason = _t._text(args.get("summary") or args.get("message") or args.get("reason"), "summary", limit=8000).strip() or "cancelled"
     ctx = kwargs.get("ctx") or _t.get_ctx()
     if action == "retire" and (is_all_settled or bool(raw_targets)):
@@ -565,6 +566,18 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
         )
         for csid in affected_scopes:
             _cleanup_scope_headless_tabs(csid)
+            with contextlib.suppress(Exception):
+                _set_susp_fn = getattr(_t._driver, "set_scope_suspended", None)
+                if callable(_set_susp_fn):
+                    _set_susp_fn(csid, True)
+            with contextlib.suppress(Exception):
+                _cancel_scope_resumption_retries({"ok": True}, csid)
+            with contextlib.suppress(Exception):
+                if hasattr(_t._bus, "claim_release_all"):
+                    for _r_row in conn.execute("SELECT child_session FROM roster WHERE scope_id = ?", (csid,)).fetchall():
+                        _rcs = str(_r_row[0] or "").strip()
+                        if _rcs:
+                            _t._bus.claim_release_all(conn, csid, _rcs)
             if hasattr(_t._driver, "cleanup_scope_worktrees"):
                 wt_proj = _t._scope_project_root(conn, csid)
                 if wt_proj:
@@ -578,6 +591,10 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
                         (_csid,),
                     ),
                 )
+        with contextlib.suppress(Exception):
+            _reap_fn = getattr(_t, "reap_scope_dev_servers", None)
+            if callable(_reap_fn):
+                _reap_fn(scope_id, sessions=affected_sids)
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
         cancel_owner = _t._partition_owner_for_scope(conn, scope_row) or str(scope_row.get("owner_session") or "")
         with contextlib.suppress(Exception):
@@ -1072,6 +1089,10 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         tctx.checkpoint_db = tctx.db_file
     # Wave 3.3: a closed scope always emits its completion receipt (files, range, checks, verdicts,
     # cost, elapsed) and records the exact base→landed range that /swarm undo will revert.
+    res_d = res if isinstance(res, dict) else {}
+    skipped_w = [w for w in (res_d.get("skipped_writers") or []) if isinstance(w, dict)]
+    if skipped_w:
+        is_verified = False
     receipt_info: dict[str, Any] = {}
     with contextlib.suppress(Exception):
         promote_pb = False
@@ -1112,8 +1133,6 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     # Reporting integrity: a forced/partial close must name what it skipped, so an agent never
     # reads a bare {ok:true, verified:false} and guesses why. ``closed_by`` stays internal (the
     # v12 zero-slop contract forbids echoing it); the ``forced`` flag carries that signal.
-    res_d = res if isinstance(res, dict) else {}
-    skipped_w = [w for w in (res_d.get("skipped_writers") or []) if isinstance(w, dict)]
     if eff_force:
         out_res["forced"] = True
     if skipped_w:
@@ -1214,13 +1233,14 @@ def _scope_action_reopen(tctx: _ToolCtx, scope_id: str, *, session_id: str = "",
             scope_owner
             and (session_id == scope_owner or canon_caller == scope_owner or canon_root_caller == scope_owner)
         )
-        if session_id and not (is_root_owner or is_parent_or_root_coord or is_direct_scope_owner):
+        if not session_id or not (is_root_owner or is_parent_or_root_coord or is_direct_scope_owner):
             return _t._fail(
-                "Only the root @coordinator, parent coordinator, or root swarm owner may reopen a child pod."
+                "Only the root @coordinator, parent coordinator, or root swarm owner may reopen a child pod.",
+                error_code="unauthorized",
             )
     else:
-        if session_id and not is_root_owner:
-            return _t._fail("Only the root swarm owner may reopen this swarm.")
+        if not session_id or not is_root_owner:
+            return _t._fail("Only the root swarm owner may reopen this swarm.", error_code="unauthorized")
     if str(scope.get("closed_by") or "").strip().lower() == "cancelled":
         return _t._fail("Cancelled swarms cannot be reopened; start a new swarm instead.")
     reason = _t._text(args.get("reason") or args.get("summary") or args.get("message"), "reason", limit=4000).strip()
@@ -1831,11 +1851,14 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
         with contextlib.suppress(Exception):
             gold_plating = dict(gold_fn(conn, scope_id, changed_files=files, project_root=proj) or {})
             parked_followups = list(gold_plating.get("parked_followups") or [])
+    _va_raw = scope.get("vision_anchor_json") or ""
+    _va_obj = _t._driver._json_loads(_va_raw, {}) if _va_raw else {}
+    _va_goal = str(_va_obj.get("goal") or "") if isinstance(_va_obj, dict) else str(_va_raw)
     receipt: dict[str, Any] = {
         "v": 1,
         "scope_id": scope_id,
         "root_swarm_id": root_id,
-        "goal": _redact_secrets((scope.get("vision_anchor_json") and json.loads(scope.get("vision_anchor_json") or "{}").get("goal")) or "", 400),
+        "goal": _redact_secrets(_va_goal, 400),
         "state": str(scope.get("state") or ""),
         "summary": _redact_secrets(scope.get("summary") or "", 1200),
         "project_root": proj,
@@ -2852,7 +2875,14 @@ def build_proof_capsule(conn: Any, scope_id: str, *, project_root: str = "") -> 
         "goal": receipt.get("goal") or "",
         "summary": receipt.get("summary") or "",
         "state": receipt.get("state") or "",
-        "verified": bool((scope.get("state") or "") == "closed" and (receipt.get("verdicts") or [])),
+        "verified": bool(
+            (scope.get("state") or "") == "closed"
+            and any(
+                str(v.get("verdict") or "").strip().upper() == "PASS" and not v.get("self_verdict")
+                for v in (receipt.get("verdicts") or [])
+                if isinstance(v, dict)
+            )
+        ),
         "elapsed_s": receipt.get("elapsed_s") or 0.0,
         "cost": receipt.get("cost") or {},
         "git": receipt.get("git") or {},
@@ -2909,7 +2939,7 @@ def _capsule_html(c: dict[str, Any], data_json: str) -> str:
     verdicts = "".join(
         "<li><span class='pill %s'>%s</span> step #%s · judge %s%s</li>"
         % (
-            "pass" if str(v.get("verdict") or "").upper() == "PASS" else "fail",
+            "pass" if (str(v.get("verdict") or "").strip().upper() == "PASS" and not v.get("self_verdict")) else "fail",
             _esc(v.get("verdict"), 12),
             _esc(v.get("step_id"), 12),
             _esc(v.get("judge"), 80),

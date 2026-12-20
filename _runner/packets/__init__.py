@@ -344,7 +344,7 @@ def compile_active_seat_capsule(
 
     def _render(*, include_goal: bool = True, include_next: bool = True, include_paths: bool = True, wo_limit: int = 150) -> str:
         lines = [f"[ACTIVE SEAT CAPSULE] {label} · @{lane or kind}" + (f" · scope {scope_id}" if scope_id else "")]
-        if goal_txt:
+        if include_goal and goal_txt:
             lines.append(f"Goal: {_flat(goal_txt, 110)}")
         if objective_txt:
             lines.append(f"Assignment: {_flat(objective_txt, wo_limit)}")

@@ -169,7 +169,7 @@ def _read_project_config(project_root: Any) -> dict[str, Any]:
         return {}
     out: dict[str, Any] = {}
     base = Path(root_text)
-    for name in ("local.yaml", "project.yaml"):
+    for name in ("project.yaml", "local.yaml"):
         path = base / ".swarm" / name
         try:
             if not path.is_file():

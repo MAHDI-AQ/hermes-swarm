@@ -589,7 +589,52 @@ def _wt_slug(value: str, fallback: str = "scope") -> str:
 
 
 def _is_git_work_tree(cwd: str) -> bool:
-    return _git_out(cwd, ["rev-parse", "--is-inside-work-tree"], timeout=10).strip().lower() == "true"
+    """True only when *cwd* itself is a git repository root (never climb into a parent repo)."""
+    raw = str(cwd or "").strip()
+    if not raw or not os.path.isdir(raw):
+        return False
+    try:
+        if not (Path(raw) / ".git").exists():
+            return False
+    except OSError:
+        return False
+    return _git_out(raw, ["rev-parse", "--is-inside-work-tree"], timeout=10).strip().lower() == "true"
+
+
+def _shared_contract_block(conn: Any, scope_id: str, scope: dict[str, Any] | None = None, *, limit: int = 12000) -> str:
+    """Return coordinator's shared CONTRACT.md text once for Stratum-1 pinning (byte-identical)."""
+    if conn is None or not scope_id:
+        return ""
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT body FROM artifacts WHERE scope_id=? AND lower(name) IN ('contract.md', 'contract') "
+            "AND body IS NOT NULL AND length(trim(body)) > 0 ORDER BY id DESC LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        if row is not None and row[0]:
+            txt = str(row[0]).strip()
+            if txt:
+                return f"## Shared Contract (Stratum 1 — pinned once; do not re-read CONTRACT.md)\n{txt[:limit]}"
+    with contextlib.suppress(Exception):
+        loop_spec = _json_loads((scope or {}).get("loop_spec_json"), {})
+        if isinstance(loop_spec, dict):
+            s_root = str(loop_spec.get("scratch_root") or "").strip()
+            if s_root:
+                cand = Path(s_root) / "coordinator" / "CONTRACT.md"
+                if cand.is_file():
+                    txt = cand.read_text(encoding="utf-8", errors="replace").strip()
+                    if txt:
+                        return f"## Shared Contract (Stratum 1 — pinned once; do not re-read CONTRACT.md)\n{txt[:limit]}"
+    return ""
+
+
+def _seat_has_vision_tool(profile: Any, packet: dict[str, Any] | None = None) -> bool:
+    """True when the spawned seat actually has vision / vision_analyze tool access."""
+    pkt = packet or {}
+    if pkt.get("has_vision") is not None:
+        return bool(pkt.get("has_vision"))
+    tsets = pkt.get("toolsets") or getattr(profile, "allowed_toolsets", ()) or ()
+    return any(str(t or "").strip().lower() in ("vision", "vision_analyze") for t in tsets)
 
 
 def _rev_commit(cwd: str, ref: str) -> str:
@@ -2265,6 +2310,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         "allowed_paths": allowed_paths,
         "review_paths": review_paths,
         "can_write": bool(eff.can_write),
+        "allow_scratch_write": bool(getattr(profile, "allow_scratch_write", True)),
         "push_only": push_only_leaf,
         "is_non_code": is_non_code,
         "folderless": not has_folder,
@@ -2326,6 +2372,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             )
             if _pack_text:
                 _shared_pack_text = str(_pack_text)
+    _contract_s1 = _shared_contract_block(conn, scope_id, scope)
+    if _contract_s1:
+        _shared_pack_text = f"{_shared_pack_text}\n\n{_contract_s1}" if _shared_pack_text else _contract_s1
     if _shared_pack_text and "## Pinned Sources (verbatim — authoritative, never paraphrase)" in _shared_pack_text:
         lines.append(
             "- Pinned sources are mounted verbatim in Stratum 1 and are authoritative: quote, implement and "
@@ -2575,8 +2624,10 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         )
     if profile.name in ("verifier", "critic", "auditor") and _scope_has_python_toolchain(conn, scope, scope_id):
         lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")
-    if profile.name in ("auditor", "researcher"):
-        lines.append("- Read-only project tree: write reports/CSVs/scripts to your Scratch directory and publish via hive_artifact(action='publish', path=...) or hive_submit(attachments=[...]).")
+    if profile.name in ("verifier", "critic", "auditor", "researcher") and bool(getattr(profile, "allow_scratch_write", True)):
+        lines.append(
+            f"- Read-only project: write probes/reports ONLY in {scratch_dir or '<own_scratch>'}; publish via hive_artifact or attachments."
+        )
     if profile.name in ("synthesizer", "briefer", "documenter"):
         lines.append("- Editing docs: Use patch (not write_file) on existing files unless read in full.")
     tree_entries = _compact_workspace_tree(
@@ -2607,9 +2658,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         if isinstance(_ram_dead, list) and _ram_dead:
             lines.append("Ruled-Out Dead Ends (RAM): " + " | ".join(str(d)[:90] for d in _ram_dead[:4] if str(d).strip()))
     elif _lease_dir_pkt:
-        lines.append(f"COMPASS: {_lease_dir_pkt.rstrip('/')}/COMPASS.md · CHECKLIST.json")
+        lines.append(f"COMPASS: {_lease_dir_pkt.rstrip('/')}/COMPASS.md · CHECKLIST.json (brief is above; skip re-reading unless resuming).")
     elif project_root_pkt:
-        lines.append("COMPASS (objective, paths, checklist): $SWARM_LEASE_DIR/COMPASS.md")
+        lines.append("COMPASS: $SWARM_LEASE_DIR/COMPASS.md (brief is above; skip re-reading unless resuming).")
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
@@ -2624,10 +2675,16 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "- Retire finished teammates in one batch via hive_scope(action='retire', target='all_settled') (or targets=[...])."
         )
     elif profile.can_judge or profile.name in ("verifier", "critic", "breaker", "auditor"):
+        _has_vis = _seat_has_vision_tool(profile, packet)
+        _vis_line = (
+            "- Inspect screenshots with vision_analyze before judging."
+            if _has_vis
+            else "- No vision_analyze: use DOM/layout assertions + attach screenshot paths."
+        )
         lines.append(
             "Verification & inspection discipline:\n"
             "- Test fresh user-constructed edge cases and cross-module parity directly; do not trust preset fixtures alone.\n"
-            "- Inspect screenshot/image artifacts with vision_analyze before judging; no blind PASS without it."
+            + _vis_line
         )
     if is_coordinator_role(profile.name) or profile.can_judge:
         lines.append(

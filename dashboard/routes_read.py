@@ -565,7 +565,9 @@ def telemetry(
         board = _auth._board_state()
         root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response)
+            return _auth._no_room_or_forbidden(
+                ref, response=response, board=board, forbidden_msg="no swarm room for this viewer"
+            )
         target_scope, present = _auth._scope_in_room(bus, root_id, scope_id)
         if not present:
             return _auth._error_payload(
@@ -630,8 +632,8 @@ def state(
     try:
         root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return _auth._refused_payload(
-                "forbidden", "no swarm room in this session yet", response=response, board=board
+            return _auth._no_room_or_forbidden(
+                ref, response=response, board=board, forbidden_msg="no swarm room in this session yet"
             )
         req_scope = (scope_id or "").strip()
         target_scope, present = _auth._scope_in_room(conn, root_id, req_scope)
@@ -697,8 +699,8 @@ def brief(
     try:
         root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return _auth._refused_payload(
-                "forbidden", "no swarm room in this session yet", response=response, board=board
+            return _auth._no_room_or_forbidden(
+                ref, response=response, board=board, forbidden_msg="no swarm room in this session yet"
             )
         req_scope = (scope_id or "").strip()
         target_scope, present = _auth._scope_in_room(conn, root_id, req_scope)
@@ -801,7 +803,7 @@ def audit_verify_endpoint(
         bus_mod = _auth._bus_module()
         verify_fn = getattr(bus_mod, "audit_verify", None) if bus_mod is not None else None
         if callable(verify_fn):
-            res = verify_fn(conn, scope_id=None)
+            res = verify_fn(conn, scope_id=root_id)
             if isinstance(res, dict):
                 return {
                     "ok": True,
@@ -810,7 +812,10 @@ def audit_verify_endpoint(
                     "entries": int(res.get("entries") or 0),
                     "anomalies": [str(a)[:180] for a in (res.get("anomalies") or [])[:20]],
                 }
-        cnt_row = conn.execute("SELECT COUNT(*) FROM audit_chain").fetchone()
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) FROM audit_chain WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
+            (root_id,),
+        ).fetchone()
         return {
             "ok": True,
             "root_swarm_id": root_id,
@@ -888,7 +893,7 @@ def replay_endpoint(
             [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, namespace, key, value, kind, status FROM facts WHERE scope_id=? ORDER BY id ASC LIMIT 200",
+                    "SELECT id, namespace, key, value_json, kind, status FROM facts WHERE scope_id=? ORDER BY id ASC LIMIT 200",
                     (target_scope,),
                 ).fetchall()
             ]
@@ -899,8 +904,8 @@ def replay_endpoint(
             [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, scope_id, event_type, actor_session, payload_json, ts FROM events "
-                    "WHERE scope_id=? AND id<=? ORDER BY id ASC LIMIT 200",
+                    "SELECT seq, scope_id, event_type, actor, payload_json, ts FROM events "
+                    "WHERE scope_id=? AND seq<=? ORDER BY seq ASC LIMIT 200",
                     (target_scope, at_seq),
                 ).fetchall()
             ]
@@ -1542,8 +1547,8 @@ def _transcript_for_conn(
             if cut < 200:
                 truncated_by = "max_bytes"
                 break
-            text = text[:cut]
-            clipped_content = clipped_content[:cut]
+            text = text.encode("utf-8")[:cut].decode("utf-8", errors="ignore")
+            clipped_content = clipped_content.encode("utf-8")[:cut].decode("utf-8", errors="ignore")
             encoded_len = len(text.encode("utf-8"))
             truncated_by = "max_bytes"
         spent += encoded_len
@@ -1612,6 +1617,7 @@ def transcript(
     viewer: str = "",
     member: str = "",
     scope_id: str = "",
+    swarm: str = "",
     limit: Any = 100,
     after: Any = 0,
     before: Any = 0,
@@ -1651,7 +1657,8 @@ def transcript(
     if limited is not None:
         return limited
 
-    bus_path, _, _ = _auth._resolve_viewer_db(aliases)
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     state_path = _state_db_path()
     if bus_path is None or not bus_path.exists():
         return _auth._error_payload("no_room", "transcript unavailable: bus store not found")
@@ -1671,9 +1678,11 @@ def transcript(
 
     try:
         board = _auth._board_state()
-        root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
+        root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
-            return _auth._refused_payload("forbidden", "no swarm room for this viewer", response=response)
+            return _auth._no_room_or_forbidden(
+                ref, response=response, board=board, forbidden_msg="no swarm room for this viewer"
+            )
         out = _transcript_for_conn(
             bus,
             state_conn,

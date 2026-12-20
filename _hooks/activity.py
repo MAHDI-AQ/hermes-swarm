@@ -130,6 +130,17 @@ def _session_coords_get(session_id: str) -> tuple[str, str] | None:
         return _SESSION_COORDS.get(canon) or _SESSION_COORDS.get(sid)
 
 
+def _session_coords_pop(session_id: str) -> None:
+    """Remove stale ``_SESSION_COORDS`` entries for *session_id* and its canonical alias."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    canon = _tip_alias_get(sid) or sid
+    with _SESSION_COORDS_LOCK:
+        for target in dict.fromkeys((sid, canon)):
+            _SESSION_COORDS.pop(target, None)
+
+
 def _record_session_role_profile(session_id: str, role_profile: str) -> None:
     sid = str(session_id or "").strip()
     role = str(role_profile or "").strip().lower()

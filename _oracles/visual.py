@@ -69,6 +69,7 @@ _BINARY_PATHS = (
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 )
@@ -120,6 +121,33 @@ def _manifest_browser(manifest: Any) -> str:
     return ""
 
 
+def _ms_playwright_bins(env: Mapping[str, str]) -> list[Path]:
+    roots: list[Path] = []
+    local = str(env.get("LOCALAPPDATA") or "").strip()
+    if local:
+        roots.append(Path(local) / "ms-playwright")
+    roots.append(Path.home() / ".cache" / "ms-playwright")
+    found: list[Path] = []
+    for base in roots:
+        try:
+            if not base.is_dir():
+                continue
+            for pat in (
+                "chromium-*/chrome-win/chrome.exe",
+                "chromium-*/chrome-win64/chrome.exe",
+                "chromium-*/chrome-linux/chrome",
+                "chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+            ):
+                for cand in sorted(base.glob(pat), reverse=True)[:3]:
+                    if cand.is_file():
+                        found.append(cand)
+                        if len(found) >= 4:
+                            return found
+        except Exception:
+            continue
+    return found
+
+
 def _first_binary(manifest: Any, env: Mapping[str, str]) -> str:
     """An existing Chromium-family binary, preferring the detected toolchain entry."""
     for key in ("HERMES_SWARM_CHROME", "SWARM_CHROME", "CHROME_PATH", "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"):
@@ -134,8 +162,11 @@ def _first_binary(manifest: Any, env: Mapping[str, str]) -> str:
         if found:
             return found
     for cand in _BINARY_PATHS:
-        if Path(cand).exists():
-            return cand
+        expanded = os.path.expandvars(os.path.expanduser(cand))
+        if expanded and Path(expanded).exists():
+            return expanded
+    for cand_p in _ms_playwright_bins(env):
+        return str(cand_p)
     return ""
 
 
@@ -406,7 +437,7 @@ def _run_chrome_cli(binary: str, url: str, shot: Path, *, timeout_s: float) -> d
             "rc": int(res.returncode or 0), "dom": dom[:2000]}
 
 
-def _run_playwright(url: str, shot: Path, *, timeout_s: float) -> dict[str, Any]:
+def _run_playwright(url: str, shot: Path, *, timeout_s: float, executable_path: str = "") -> dict[str, Any]:
     """Playwright chromium: real console levels, page errors and failed requests."""
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
@@ -417,7 +448,15 @@ def _run_playwright(url: str, shot: Path, *, timeout_s: float) -> dict[str, Any]
     dom = ""
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            launch_kw: dict[str, Any] = {"args": ["--no-sandbox", "--disable-dev-shm-usage"]}
+            try:
+                browser = pw.chromium.launch(**launch_kw)
+            except Exception as first_exc:
+                if executable_path and Path(executable_path).is_file():
+                    launch_kw["executable_path"] = executable_path
+                    browser = pw.chromium.launch(**launch_kw)
+                else:
+                    raise first_exc
             try:
                 page = browser.new_page(viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]})
                 def _on_console(msg: Any) -> None:
@@ -452,7 +491,11 @@ def _render(target: dict[str, Any], shot: Path, backends: list[dict[str, str]], 
     for entry in backends:
         backend = str(entry.get("backend") or "")
         if backend == "playwright":
-            res = _run_playwright(str(target.get("url") or ""), shot, timeout_s=timeout_s)
+            exe_fallback = next(
+                (str(b.get("binary") or "") for b in backends if b.get("backend") == "chrome-cli" and b.get("binary")),
+                "",
+            )
+            res = _run_playwright(str(target.get("url") or ""), shot, timeout_s=timeout_s, executable_path=exe_fallback)
         elif backend == "chrome-cli":
             res = _run_chrome_cli(str(entry.get("binary") or ""), str(target.get("url") or ""), shot, timeout_s=timeout_s)
         else:

@@ -616,6 +616,10 @@ const Overview = memo(function Overview({
   const [escReplyDraft, setEscReplyDraft] = useState('')
   const [escSending, setEscSending] = useState(null)
   const [ovCompletedOpen, setOvCompletedOpen] = useState(null)
+  const [wsLimit, setWsLimit] = useState(0)
+  const [wsQuery, setWsQuery] = useState('')
+  const [teamLimit, setTeamLimit] = useState(0)
+  const [settledLimit, setSettledLimit] = useState(10)
 
   const overview = data.overview || {}
   const isClosed = Boolean((data.status || {}).closed)
@@ -660,7 +664,11 @@ const Overview = memo(function Overview({
   }, [overview.team_preview, data.members])
 
   const { uiPrefs } = useContext(PaneContext)
-  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 12) || 12)
+  const placement = useUiPlacement()
+  const isSidecar = placement === 'sidecar'
+  const wsDefaultCap = isSidecar ? 3 : 4
+  const teamDefaultCap = isSidecar ? 5 : 6
+  const collapseThreshold = Math.max(1, Math.min(6, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 6) || 6))
   const totalSwarmMembers = Math.max(teamPreview.length, Array.isArray(data.members) ? data.members.length : 0)
   const teamGrouped = useMemo(() => {
     const active = []
@@ -800,7 +808,11 @@ const Overview = memo(function Overview({
   const auditBase = data && data.audit_chain_status && typeof data.audit_chain_status === 'object' ? data.audit_chain_status : null
   const auditAnomaly = Boolean(auditBase && (auditBase.verified === false || Number(auditBase.anomalies) > 0))
   const fxTotals = (telemetry && telemetry.forensics && telemetry.forensics.totals) || null
-  const overheadPct = fxTotals ? Math.round(Math.max(0, Number(fxTotals.orchestration_overhead_ratio) || 0) * 1000) / 10 : null
+  const domainCalls = Number(fxTotals && fxTotals.domain_tool_calls) || 0
+  const overheadPct =
+    fxTotals && domainCalls > 0
+      ? Math.round(Math.max(0, Number(fxTotals.orchestration_overhead_ratio) || 0) * 1000) / 10
+      : null
   const drawerBits = []
   if (capacity && capacity.profile) drawerBits.push(String(capacity.profile))
   if (auditBase) drawerBits.push(auditAnomaly ? 'audit !' : 'audit ✓')
@@ -1234,47 +1246,134 @@ const Overview = memo(function Overview({
 
       jsx(FirstClassWorkstreamsPanel, { t, ctx, viewer, scopeId, data, onMutate }, 'ws-firstclass'),
 
-      workstreams.length
-        ? jsxs(
-            'section',
-            {
-              className: 'hsw-section',
-              children: [
-                jsx('div', { className: 'hsw-section-label', children: t('overview.threads') }, 'lbl'),
-                jsx(
-                  'div',
-                  {
-                    className: 'hsw-ws-grid',
-                    children: workstreams.map(ws =>
-                      jsx(
-                        WorkstreamCard,
-                        {
-                          t,
-                          ws,
-                          telFor,
-                          onSelectWorkstream,
-                          onSelectMember,
-                          onFilterBoard,
-                          onFilterMembers,
-                          ctx,
-                          viewer,
-                          scopeId,
-                          podPaused:
-                            Array.isArray(data.paused_pods) &&
-                            data.paused_pods.includes(String(ws.title || ws.id || '').trim()),
-                          onMutate
-                        },
-                        String(ws.id)
-                      )
+      (() => {
+        if (!workstreams.length) return null
+        const wsRank = ws => {
+          const st = String((ws && (ws.state || ws.status || (ws.disp && ws.disp.state))) || '').toLowerCase()
+          if (ws && ws.needs_you) return 0
+          if (/blocked|failed|error/.test(st)) return 0
+          if (/active|working|running/.test(st)) return 1
+          if (/review/.test(st)) return 2
+          if (/queued|pending|planned/.test(st)) return 3
+          if (/paused|waiting|suspended/.test(st)) return 4
+          if (/cancel|stop/.test(st)) return 5
+          return 6
+        }
+        const sortedWs = workstreams.slice().sort((a, b) => {
+          const d = wsRank(a) - wsRank(b)
+          return d !== 0 ? d : String(a.title || a.id || '').localeCompare(String(b.title || b.id || ''))
+        })
+        const wsCounts = { blocked: 0, active: 0, queued: 0, done: 0 }
+        for (const w of sortedWs) {
+          const r = wsRank(w)
+          if (r === 0) wsCounts.blocked++
+          else if (r <= 2) wsCounts.active++
+          else if (r <= 4) wsCounts.queued++
+          else if (r === 6) wsCounts.done++
+        }
+        const q = wsQuery.trim().toLowerCase()
+        const filteredWs = q
+          ? sortedWs.filter(w => `${w.title || ''} ${w.id || ''} ${w.objective || ''}`.toLowerCase().includes(q))
+          : sortedWs
+        const effWsCap = wsLimit > 0 ? wsLimit : wsDefaultCap
+        const shownWs = filteredWs.slice(0, effWsCap)
+        const hiddenWs = Math.max(0, filteredWs.length - shownWs.length)
+        const wsBits = []
+        if (wsCounts.blocked) wsBits.push(`${wsCounts.blocked} blocked`)
+        if (wsCounts.active) wsBits.push(`${wsCounts.active} active`)
+        if (wsCounts.queued) wsBits.push(`${wsCounts.queued} queued`)
+        if (wsCounts.done) wsBits.push(`${wsCounts.done} done`)
+        return jsxs(
+          'section',
+          {
+            className: 'hsw-section',
+            'data-ov-ws-total': String(sortedWs.length),
+            children: [
+              jsxs('div', {
+                className: 'hsw-section-head-row',
+                children: [
+                  jsx('div', { className: 'hsw-section-label', children: `${t('overview.threads')}${sortedWs.length > wsDefaultCap ? ` (${sortedWs.length})` : ''}` }, 'lbl'),
+                  sortedWs.length > wsDefaultCap && wsBits.length
+                    ? jsx('span', { className: 'hsw-scale-summary hsw-mono hsw-dim', children: wsBits.join(' · ') }, 'sum')
+                    : null
+                ]
+              }, 'hd'),
+              sortedWs.length > 8
+                ? jsx('input', {
+                    type: 'search',
+                    className: 'hsw-scale-search',
+                    value: wsQuery,
+                    placeholder: 'Filter workstreams…',
+                    'aria-label': 'Filter workstreams',
+                    onChange: e => setWsQuery(e.target.value)
+                  }, 'search')
+                : null,
+              jsx(
+                'div',
+                {
+                  className: 'hsw-ws-grid',
+                  children: shownWs.map(ws =>
+                    jsx(
+                      WorkstreamCard,
+                      {
+                        t,
+                        ws,
+                        telFor,
+                        onSelectWorkstream,
+                        onSelectMember,
+                        onFilterBoard,
+                        onFilterMembers,
+                        ctx,
+                        viewer,
+                        scopeId,
+                        podPaused:
+                          Array.isArray(data.paused_pods) &&
+                          data.paused_pods.includes(String(ws.title || ws.id || '').trim()),
+                        onMutate
+                      },
+                      String(ws.id)
                     )
-                  },
-                  'grid'
-                )
-              ]
-            },
-            'threads'
-          )
-        : null,
+                  )
+                },
+                'grid'
+              ),
+              hiddenWs > 0 || (wsLimit > wsDefaultCap && filteredWs.length > wsDefaultCap)
+                ? jsxs('div', {
+                    className: 'hsw-more-bar',
+                    'data-ov-ws-more': String(hiddenWs),
+                    children: [
+                      hiddenWs > 0
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn',
+                            onClick: () => setWsLimit(hiddenWs <= 10 ? filteredWs.length : effWsCap + 6),
+                            children: hiddenWs <= 10 ? `Show ${hiddenWs} more workstreams` : 'Show 6 more'
+                          }, 'more')
+                        : null,
+                      hiddenWs > 10
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn',
+                            onClick: () => setWsLimit(filteredWs.length),
+                            children: `Show all ${filteredWs.length}`
+                          }, 'all')
+                        : null,
+                      wsLimit > wsDefaultCap
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn',
+                            onClick: () => setWsLimit(0),
+                            children: 'Show less'
+                          }, 'less')
+                        : null
+                    ]
+                  }, 'ws-more')
+                : null
+            ]
+          },
+          'threads'
+        )
+      })(),
 
       jsx(
         BlackboardPanel,
@@ -1297,99 +1396,168 @@ const Overview = memo(function Overview({
         'blackboard'
       ),
 
-      teamPreview.length
-        ? jsxs(
-            'section',
-            {
-              className: 'hsw-section',
-              children: [
-                jsx('div', { className: 'hsw-section-label', children: t('overview.team') }, 'lbl'),
-                totalSwarmMembers <= collapseThreshold || teamGrouped.settled.length === 0
-                  ? jsx(
-                      'div',
-                      {
-                        className: cn('hsw-team-grid', `is-${ovTeamDensity}`),
-                        'data-mc-mode': ovTeamDensity,
-                        children: teamPreview.map(tm =>
-                          ovTeamDensity === 'matrix'
-                            ? jsx(
-                                MemberMatrixCell,
-                                { t, m: tm, tel: telFor[tm.session], active: false, onSelect: mem => mem.session && onSelectMember(mem.session) },
-                                String(tm.session || tm.name || tm.role || 'Coordinator')
-                              )
-                            : jsx(
-                                TeamCard,
-                                { t, tm, tel: telFor[tm.session], compact: ovTeamDensity === 'tiles', onSelectMember },
-                                String(tm.session || tm.name || tm.role || 'Coordinator')
-                              )
-                        )
-                      },
-                      'grid'
-                    )
-                  : [
-                      teamGrouped.active.length
-                        ? jsx(
-                            'div',
-                            {
-                              className: cn('hsw-team-grid', `is-${ovTeamDensity}`),
-                              'data-mc-mode': ovTeamDensity,
-                              children: teamGrouped.active.map(tm =>
-                                ovTeamDensity === 'matrix'
-                                  ? jsx(
-                                      MemberMatrixCell,
-                                      { t, m: tm, tel: telFor[tm.session], active: false, onSelect: mem => mem.session && onSelectMember(mem.session) },
-                                      String(tm.session || tm.name || tm.role || 'Coordinator')
-                                    )
-                                  : jsx(
-                                      TeamCard,
-                                      { t, tm, tel: telFor[tm.session], compact: ovTeamDensity === 'tiles', onSelectMember },
-                                      String(tm.session || tm.name || tm.role || 'Coordinator')
-                                    )
-                              )
-                            },
-                            'grid-act'
-                          )
+      (() => {
+        if (!teamPreview.length) return null
+        const memberRank = tm => {
+          const st = String((tm && (tm.display_state || tm.state)) || '').toLowerCase()
+          if (tm && (tm.needs_you || isOrphanedMember(tm))) return 0
+          if (/blocked|failed|error/.test(st)) return 1
+          if (isWorkingState(st)) return 2
+          if (isMonitoringMember(tm) || st === 'waiting_tool') return 3
+          if (isParkedState(st) || /queued|pending/.test(st)) return 4
+          if (isCancelledState(st) || isCancelledState(memberFinalStepState(tm))) return 5
+          return 6
+        }
+        const allTeamCount = Math.max(teamPreview.length, Array.isArray(data.members) ? data.members.length : 0)
+        const teamStats = { running: 0, queued: 0, done: 0, cancelled: 0 }
+        const statSrc = Array.isArray(data.members) && data.members.length ? data.members : teamPreview
+        for (const m of statSrc) {
+          const r = memberRank(m)
+          if (r <= 2) teamStats.running++
+          else if (r <= 4) teamStats.queued++
+          else if (r === 5) teamStats.cancelled++
+          else teamStats.done++
+        }
+        const teamBits = []
+        if (teamStats.running) teamBits.push(`${teamStats.running} running`)
+        if (teamStats.queued) teamBits.push(`${teamStats.queued} queued`)
+        if (teamStats.done) teamBits.push(`${teamStats.done} done`)
+        if (teamStats.cancelled) teamBits.push(`${teamStats.cancelled} cancelled`)
+        const effTeamCap = teamLimit > 0 ? teamLimit : teamDefaultCap
+        const useSplit = totalSwarmMembers > collapseThreshold && teamGrouped.settled.length > 0
+        const primaryList = (useSplit ? teamGrouped.active : teamPreview)
+          .slice()
+          .sort((a, b) => memberRank(a) - memberRank(b) || String(label(a)).localeCompare(String(label(b))))
+        const shownPrimary = primaryList.slice(0, effTeamCap)
+        const hiddenPrimary = Math.max(0, primaryList.length - shownPrimary.length)
+        const shownSettled = teamGrouped.settled.slice(0, settledLimit)
+        const hiddenSettled = Math.max(0, teamGrouped.settled.length - shownSettled.length)
+        const renderTeamCard = (tm, forceCompact) =>
+          ovTeamDensity === 'matrix'
+            ? jsx(
+                MemberMatrixCell,
+                { t, m: tm, tel: telFor[tm.session], active: false, onSelect: mem => mem.session && onSelectMember(mem.session) },
+                String(tm.session || tm.name || tm.role || 'Coordinator')
+              )
+            : jsx(
+                TeamCard,
+                { t, tm, tel: telFor[tm.session], compact: forceCompact, onSelectMember },
+                String(tm.session || tm.name || tm.role || 'Coordinator')
+              )
+        return jsxs(
+          'section',
+          {
+            className: 'hsw-section',
+            'data-ov-team-total': String(allTeamCount),
+            children: [
+              jsxs('div', {
+                className: 'hsw-section-head-row',
+                children: [
+                  jsx('div', { className: 'hsw-section-label', children: `${t('overview.team')}${allTeamCount > teamDefaultCap ? ` (${allTeamCount})` : ''}` }, 'lbl'),
+                  allTeamCount > teamDefaultCap && teamBits.length
+                    ? jsx('span', { className: 'hsw-scale-summary hsw-mono hsw-dim', children: teamBits.join(' · ') }, 'sum')
+                    : null
+                ]
+              }, 'hd'),
+              shownPrimary.length
+                ? jsx(
+                    'div',
+                    {
+                      className: cn('hsw-team-grid', `is-${ovTeamDensity}`),
+                      'data-mc-mode': ovTeamDensity,
+                      children: shownPrimary.map(tm => renderTeamCard(tm, ovTeamDensity === 'tiles'))
+                    },
+                    useSplit ? 'grid-act' : 'grid'
+                  )
+                : null,
+              hiddenPrimary > 0 || (teamLimit > teamDefaultCap && primaryList.length > teamDefaultCap)
+                ? jsxs('div', {
+                    className: 'hsw-more-bar',
+                    'data-ov-team-more': String(hiddenPrimary),
+                    children: [
+                      hiddenPrimary > 0
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn',
+                            onClick: () => setTeamLimit(v => (v > 0 ? v : teamDefaultCap) + 10),
+                            children: `Show more (+${Math.min(10, hiddenPrimary)})`
+                          }, 'more')
                         : null,
-                      jsxs(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'hsw-group-toggle',
-                          'data-ov-completed-toggle': '1',
-                          'data-completed-count': String(teamGrouped.settled.length),
-                          'aria-expanded': showOvCompleted,
-                          onClick: () => setOvCompletedOpen(!showOvCompleted),
-                          children: [
-                            jsx('span', { className: 'hsw-section-label-inline', children: t('overview.completedTeam') }, 'lbl'),
-                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${teamGrouped.settled.length})` }, 'cnt'),
-                            jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                            jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showOvCompleted ? '⌄' : '›' }, 'chv')
-                          ]
-                        },
-                        'ov-comp-tgl'
-                      ),
-                      showOvCompleted
-                        ? jsx(
-                            'div',
-                            {
-                              className: cn('hsw-team-grid', teamGrouped.settled.length >= 9 ? 'is-tiles' : 'is-cards'),
-                              children: teamGrouped.settled.map(tm =>
-                                jsx(
-                                  TeamCard,
-                                  { t, tm, tel: telFor[tm.session], compact: teamGrouped.settled.length >= 9, onSelectMember },
-                                  String(tm.session || tm.name || tm.role || 'Coordinator')
-                                )
-                              )
-                            },
-                            'grid-done'
-                          )
+                      allTeamCount <= 30 && hiddenPrimary > 0
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn',
+                            onClick: () => setTeamLimit(primaryList.length),
+                            children: `Show all ${primaryList.length} agents`
+                          }, 'all')
+                        : null,
+                      teamLimit > teamDefaultCap
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn',
+                            onClick: () => setTeamLimit(0),
+                            children: 'Show less'
+                          }, 'less')
+                        : null,
+                      typeof onFilterMembers === 'function' && allTeamCount > effTeamCap
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn hsw-more-link',
+                            onClick: () => onFilterMembers('all'),
+                            children: `View all ${allTeamCount} in Members →`
+                          }, 'jump')
                         : null
                     ]
-              ]
-            },
-            'team'
-          )
-        : null,
+                  }, 'team-more')
+                : null,
+              useSplit
+                ? [
+                    jsxs(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-group-toggle',
+                        'data-ov-completed-toggle': '1',
+                        'data-completed-count': String(teamGrouped.settled.length),
+                        'aria-expanded': showOvCompleted,
+                        onClick: () => setOvCompletedOpen(!showOvCompleted),
+                        children: [
+                          jsx('span', { className: 'hsw-section-label-inline', children: t('overview.completedTeam') }, 'lbl'),
+                          jsx('span', { className: 'hsw-mono hsw-dim', children: `(${teamGrouped.settled.length})` }, 'cnt'),
+                          jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                          jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showOvCompleted ? '⌄' : '›' }, 'chv')
+                        ]
+                      },
+                      'ov-comp-tgl'
+                    ),
+                    showOvCompleted
+                      ? jsx(
+                          'div',
+                          {
+                            className: cn('hsw-team-grid', teamGrouped.settled.length >= 9 ? 'is-tiles' : 'is-cards'),
+                            children: shownSettled.map(tm => renderTeamCard(tm, teamGrouped.settled.length >= 9))
+                          },
+                          'grid-done'
+                        )
+                      : null,
+                    showOvCompleted && hiddenSettled > 0
+                      ? jsx('div', {
+                          className: 'hsw-more-bar',
+                          children: jsx('button', {
+                            type: 'button',
+                            className: 'hsw-more-btn',
+                            onClick: () => setSettledLimit(v => v + 10),
+                            children: `Show more (+${Math.min(10, hiddenSettled)})`
+                          }, 'smore')
+                        }, 'settled-more')
+                      : null
+                  ]
+                : null
+            ]
+          },
+          'team'
+        )
+      })(),
 
       jsx(ReversibilityStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'rev-strip'),
       jsxs(

@@ -326,8 +326,15 @@ check('registers palette rows (incl. placement commands), one keybind, composer.
   !source.includes('/swarm-status ')
 )
 
-// Pillar 5: default placement is 'sidecar' (Portal openWorkspace with surface: 'tool-panel' beside Overview)
-check('default placement opens Portal sidecar via host.openWorkspace with surface=tool-panel',
+// INV-B4: default placement is 'sidecar', but MUST NOT auto-open on a cold/empty chat.
+check('INV-B4: default sidecar placement does NOT auto-open an empty pane on cold register',
+  recordedWorkspaceOpens.length === 0,
+  JSON.stringify(recordedWorkspaceOpens.map(w => ({ id: w.id, surface: w.opts && w.opts.surface })))
+)
+// Simulate scope.opened event -> auto-opens Portal tool-panel beside native Overview!
+const starEventEntry = recordedEventListeners.find(e => e.pattern === '*')
+if (starEventEntry) starEventEntry.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-init' } })
+check('default placement opens Portal sidecar via host.openWorkspace with surface=tool-panel when room appears',
   recordedWorkspaceOpens.length === 1 &&
   recordedWorkspaceOpens[0].id === 'hermes-swarm:cockpit' &&
   recordedWorkspaceOpens[0].opts.surface === 'tool-panel' &&
@@ -888,7 +895,7 @@ const pausedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check(
   'paused scope renders a Resume/Cancel card from loop_spec.suspended',
   pausedOverview.includes('data-paused-scope') &&
-    pausedOverview.includes('Swarm paused') &&
+    (pausedOverview.includes('Swarm paused') || pausedOverview.includes('Watchdog alert') || pausedOverview.includes('still running')) &&
     pausedOverview.includes('data-paused-action="resume"') &&
     pausedOverview.includes('data-paused-action="cancel"')
 )
@@ -2499,13 +2506,14 @@ const bigRosterHtml = renderToStaticMarkup(h(surface, { ctx }))
 const bigRosterCards = (bigRosterHtml.match(/hsw-member-card/g) || []).length
 const bigRosterMatrix = (bigRosterHtml.match(/hsw-matrix-cell/g) || []).length
 check(
-  'UI-06 200-member roster mounts a 120-cell window with an explicit Show more control',
-  bigRosterCards === 120 &&
-    bigRosterMatrix === 120 &&
+  'UI-06 200-member roster mounts a bounded 10-card / 36-matrix window with an explicit Show more control',
+  bigRosterCards <= 10 &&
+    bigRosterMatrix <= 36 &&
+    bigRosterMatrix > 0 &&
     bigRosterHtml.includes('data-window-more="1"') &&
-    bigRosterHtml.includes('Showing 120 of 200 members') &&
-    bigRosterHtml.includes('Show 80 more'),
-  `cards=${bigRosterCards} cells=${bigRosterMatrix} more=${bigRosterHtml.includes('data-window-more="1"')} label=${bigRosterHtml.includes('Showing 120 of 200 members')} btn=${bigRosterHtml.includes('Show 80 more')}`
+    bigRosterHtml.includes('of 200 members') &&
+    /Show \d+ more/.test(bigRosterHtml),
+  `cards=${bigRosterCards} cells=${bigRosterMatrix} more=${bigRosterHtml.includes('data-window-more="1"')}`
 )
 
 // UI-07: a zero-member room explains itself instead of rendering a blank pane.
@@ -2904,12 +2912,21 @@ check(
     diagHtml.includes('config.yaml is not valid YAML')
 )
 check(
-  'v31 ReversibilityStrip renders Undo merge and AttentionZoneReceipt from backend git_landed_sha + attention_zones',
+  'v31 ReversibilityStrip renders Undo merge and collapsed AttentionZoneReceipt summary pills by default',
   diagHtml.includes('data-rev-action="undo"') &&
     diagHtml.includes('data-attention-zones="1"') &&
-    diagHtml.includes('data-attention-zone="red"') &&
-    diagHtml.includes('data-hsw-momentum-chip="approve_all"')
+    diagHtml.includes('1 Red') &&
+    diagHtml.includes('1 Yellow') &&
+    diagHtml.includes('1 Green')
 )
+diagState.awaiting_approval = true
+const diagApprovalHtml = renderToStaticMarkup(h(surface, { ctx }))
+check(
+  'v31 AttentionZoneReceipt expands Red Zone & approval chips only when awaiting_approval is true',
+  diagApprovalHtml.includes('data-attention-zone="red"') &&
+    diagApprovalHtml.includes('data-hsw-momentum-chip="approve_all"')
+)
+delete diagState.awaiting_approval
 
 globalThis.__HSW_ATOM.current = {
   expanded: { 'stored-this-chat': true },
@@ -2981,8 +2998,9 @@ check('Pillar 5: cycle command wraps chat -> sidecar and reopens sidecar',
   recordedWorkspaceOpens[recordedWorkspaceOpens.length - 1].closed === false
 )
 
-// 5. Classic shell fallback (no host.openWorkspace -> registers PANES_AREA right)
+// 5. Classic shell fallback (no host.openWorkspace -> registers PANES_AREA right on scope.opened)
 const classicRegistered = []
+const classicListeners = []
 const savedOpenWs = sdk.host.openWorkspace
 delete sdk.host.openWorkspace
 portalShellFlag = false
@@ -2995,9 +3013,15 @@ const classicCtx = {
   registerMany: cs => {
     classicRegistered.push(...cs)
     return () => {}
+  },
+  onEvent: (pattern, handler) => {
+    classicListeners.push({ pattern, handler })
+    return () => {}
   }
 }
 plugin.register(classicCtx)
+const classicStar = classicListeners.find(e => e.pattern === '*')
+if (classicStar) classicStar.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-classic' } })
 sdk.host.openWorkspace = savedOpenWs
 portalShellFlag = true
 check('Pillar 5: Classic shell falls back to PANES_AREA (placement=right) when openWorkspace unavailable',
@@ -3008,6 +3032,242 @@ check('Pillar 5: Classic shell falls back to PANES_AREA (placement=right) when o
 const statusBarHtml = renderToStaticMarkup(h(statusBarRender))
 check('Pillar 5: STATUSBAR_AREAS.right renders cleanly without throwing',
   typeof statusBarHtml === 'string'
+)
+
+// ── Iteration 1D Zero-Regression Invariant Matrix (INV-B3, D2, D3, E1, E2, E4, F1..F3, S18) ──
+
+// INV-B3: fresh chat 200 no_room & legacy rejected 403 no-room render welcoming empty state;
+// real foreign-room 403 forbidden and 500 boom keep showing error banner!
+cmdSidecar.data.run()
+const invSidecar = recordedWorkspaceOpens[recordedWorkspaceOpens.length - 1]
+queryHandler = () => ({ data: { ok: false, error_code: 'no_room', error: 'no swarm room in this session yet' }, isError: false })
+const empty200Html = renderToStaticMarkup(h(invSidecar.opts.render))
+queryHandler = () => ({
+  data: undefined,
+  isError: true,
+  error: new Error("Error invoking remote method 'hermes:api': Error: 403: {\"ok\":false,\"error\":\"no swarm room in this session yet\"}")
+})
+const empty403LegacyHtml = renderToStaticMarkup(h(invSidecar.opts.render))
+queryHandler = () => ({
+  data: undefined,
+  isError: true,
+  error: new Error('403: {"ok":false,"error":"forbidden"}')
+})
+const foreign403Html = renderToStaticMarkup(h(invSidecar.opts.render))
+queryHandler = () => ({ data: undefined, isError: true, error: new Error('500: boom') })
+const err500Html = renderToStaticMarkup(h(invSidecar.opts.render))
+check('INV-B3: fresh chat 200 no_room & legacy 403 no-room render clean empty state; foreign 403 & 500 keep error banner',
+  empty200Html.includes('data-hsw-sidecar-empty="true"') &&
+  !empty200Html.includes('data-hsw-standby="error"') &&
+  empty403LegacyHtml.includes('data-hsw-sidecar-empty="true"') &&
+  !empty403LegacyHtml.includes('data-hsw-standby="error"') &&
+  !empty403LegacyHtml.includes('hermes:api') &&
+  foreign403Html.includes('data-hsw-standby="error"') &&
+  err500Html.includes('data-hsw-standby="error"'),
+  JSON.stringify({
+    e200: empty200Html.includes('data-hsw-sidecar-empty'),
+    e403: empty403LegacyHtml.includes('data-hsw-sidecar-empty'),
+    f403: foreign403Html.includes('data-hsw-standby="error"'),
+    e500: err500Html.includes('data-hsw-standby="error"')
+  })
+)
+
+// Switch back to composer for full Overview/Members/Files/Graph invariant tests
+cmdComposer.data.run()
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'overview' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
+
+// INV-D2: cancelled scope suppresses Approve & land / Request changes and strips raw shell dumps
+const cancelledScopeState = makeState('all', { closed: true })
+cancelledScopeState.status = { ...(cancelledScopeState.status || {}), run_status: 'cancelled', closed: true, closed_by: 'user_stop' }
+cancelledScopeState.active_scope = {
+  ...(cancelledScopeState.active_scope || {}),
+  state: 'cancelled',
+  closed_by: 'user_stop',
+  loop_spec: { user_stopped: true, suspended: false }
+}
+cancelledScopeState.overview = { ...(cancelledScopeState.overview || {}), scope_cancelled: true }
+cancelledScopeState.attention_zones = {
+  red: [{ id: 'r1', kind: 'verdict_fail', title: 'verifier failed', detail: 'FAIL check' }],
+  yellow: Array.from({ length: 10 }, (_, i) => ({
+    id: `y${i}`,
+    kind: 'warning',
+    title: `member-${i}`,
+    why: 'verified context before landing',
+    detail: `cd "C:/Users/example/repo" && node verify_${i}.js`
+  })),
+  green: Array.from({ length: 8 }, (_, i) => ({ id: `g${i}`, kind: 'evidence', title: `structured-output-${i}` })),
+  counts: { red: 1, yellow: 10, green: 8, total: 19 },
+  parked_followups: [],
+  momentum_chips: [{ id: 'approve_all', label: 'Approve & land' }, { id: 'request_changes', label: 'Request changes' }]
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: cancelledScopeState, isError: false }
+}
+const cancelledOvHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('INV-D2: cancelled scope suppresses Approve & land / Request changes and raw shell dumps',
+  !cancelledOvHtml.includes('Approve &amp; land') &&
+  !cancelledOvHtml.includes('Approve & land') &&
+  !cancelledOvHtml.includes('Request changes') &&
+  !cancelledOvHtml.includes('cd &quot;C:/Users/example/repo&quot;') &&
+  !cancelledOvHtml.includes('cd "C:/Users/example/repo"')
+)
+
+// INV-D3: neutral ⊘ Cancelled in EN & AR (NEVER green ✓ Cancelled / ✓ تم الإلغاء)
+check('INV-D3: cancelled strings use neutral ⊘ glyph in EN & AR (never green checkmark ✓)',
+  globalThis.__HSW_BUNDLES.en.overview.cancelled === '⊘ Cancelled' &&
+  globalThis.__HSW_BUNDLES.ar.overview.cancelled === '⊘ تم الإلغاء' &&
+  !/✓\s*(Cancelled|تم الإلغاء)/.test(cancelledOvHtml) &&
+  !/✓\s*(Cancelled|تم الإلغاء)/.test(JSON.stringify(globalThis.__HSW_BUNDLES))
+)
+
+// INV-E1: poisoned badges (zero_error, architect, deep_researcher) at 0/7 done must NOT render!
+const poisonedBadgeState = makeState('all')
+poisonedBadgeState.steps = Array.from({ length: 7 }, (_, i) => ({
+  id: 200 + i, step_id: 200 + i, name: `step-${i}`, role_profile: 'coder', status: 'pending', state: 'pending'
+}))
+poisonedBadgeState.overview = {
+  ...poisonedBadgeState.overview,
+  summary_progress: { done: 0, total: 7, active: 1, review: 0, waiting: 0, blocked: 0, queued: 6 },
+  swarm_badges: [
+    { id: 'zero_error', label: 'Zero Error', tone: 'good' },
+    { id: 'architect', label: 'Architect', tone: 'accent' }
+  ],
+  team_preview: poisonedBadgeState.overview.team_preview.map(tm => ({
+    ...tm,
+    tasks_done: 0,
+    badges: [
+      { id: 'zero_error', label: 'Zero Error', tone: 'good' },
+      { id: 'architect', label: 'Architect', tone: 'accent' },
+      { id: 'deep_researcher', label: 'Deep Researcher', tone: 'info' }
+    ]
+  }))
+}
+poisonedBadgeState.members = poisonedBadgeState.members.map(m => ({
+  ...m,
+  tasks_done: 0,
+  badges: [
+    { id: 'zero_error', label: 'Zero Error', tone: 'good' },
+    { id: 'architect', label: 'Architect', tone: 'accent' },
+    { id: 'deep_researcher', label: 'Deep Researcher', tone: 'info' }
+  ]
+}))
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') {
+    return {
+      data: {
+        ...telemetryFixture,
+        forensics: {
+          ok: true,
+          found: true,
+          totals: { domain_tool_calls: 0, protocol_tool_calls: 4, orchestration_overhead_ratio: 1.0, total_tokens: 1200 },
+          seats: []
+        }
+      },
+      isError: false
+    }
+  }
+  return { data: poisonedBadgeState, isError: false }
+}
+const poisonedOvHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('INV-E1: Zero Error / Architect / Deep Researcher badges stay hidden at 0/7 done on Overview',
+  !poisonedOvHtml.includes('Zero Error') &&
+  !poisonedOvHtml.includes('Architect') &&
+  !poisonedOvHtml.includes('Deep Researcher')
+)
+// INV-E2: 100% overhead must stay hidden in Details summary when domain_tool_calls === 0
+check('INV-E2: Details summary omits 100% overhead when domain_tool_calls === 0',
+  !poisonedOvHtml.includes('100% overhead')
+)
+
+// INV-E4: PausedScopeCard honesty when active > 0 & suspended_by=watchdog vs active=0 & suspended_by=user
+const watchdogPausedState = makeState('all', { paused: true })
+watchdogPausedState.counts = { ...watchdogPausedState.counts, active: 2 }
+watchdogPausedState.tree_counts = { ...watchdogPausedState.tree_counts, active: 2 }
+watchdogPausedState.active_scope = {
+  ...watchdogPausedState.active_scope,
+  loop_spec: { suspended: true, suspended_by: 'watchdog', suspend_reason: 'paused_workspace_missing' }
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: watchdogPausedState, isError: false }
+}
+const wdPausedHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('INV-E4: PausedScopeCard never claims Work is frozen when active > 0 (watchdog pause)',
+  wdPausedHtml.includes('data-paused-scope=') &&
+  !wdPausedHtml.includes('Work is frozen') &&
+  (wdPausedHtml.includes('Watchdog alert') || wdPausedHtml.includes('still running'))
+)
+
+// INV-F1..F3: 100-worker + 20-workstream mega-scale fixture pagination caps
+const makeMegaScaleState = () => {
+  const members = Array.from({ length: 100 }, (_, i) => {
+    const isCoord = i === 0
+    const status = isCoord ? 'active' : i <= 12 ? 'active' : i <= 20 ? 'blocked' : i <= 35 ? 'queued' : i <= 70 ? 'done' : i <= 75 ? 'cancelled' : 'waiting'
+    return {
+      session: `mega-m-${i}`,
+      name: isCoord ? 'coordinator' : `worker-${String(i).padStart(3, '0')}`,
+      role_profile: isCoord ? 'coordinator' : i > 75 ? 'verifier' : 'coder',
+      state: status === 'done' || status === 'cancelled' ? 'retired' : status,
+      display_state: status === 'done' ? 'retired' : status === 'cancelled' ? 'cancelled' : status,
+      final_step_state: status,
+      group: status === 'done' || status === 'cancelled' ? 'retired' : 'team',
+      tasks_done: status === 'done' ? 1 : 0,
+      tasks_total: 1,
+      scope_id: 'local-abc'
+    }
+  })
+  const workstreams = Array.from({ length: 20 }, (_, i) => ({
+    id: `ws-mega-${i}`,
+    title: `Workstream ${String(i + 1).padStart(2, '0')}`,
+    state: i < 3 ? 'blocked' : i < 9 ? 'active' : i < 13 ? 'queued' : 'done',
+    done: i >= 13 ? 2 : 0,
+    total: 2,
+    progress: i >= 13 ? 1 : 0.2,
+    member_sessions: [`mega-m-${(i * 4) % 90 + 1}`],
+    members: [members[(i * 4) % 90 + 1]],
+    step_ids: [i + 1]
+  }))
+  const st = makeState('all')
+  st.members = members
+  st.counts = { active: 13, members: 100, steps: 100, messages: 500, claims: 12, artifacts: 200 }
+  st.tree_counts = { scopes: 1, active: 13, members: 100, steps: 100, messages: 500, claims: 12, artifacts: 200 }
+  st.overview = { ...st.overview, workstreams, team_preview: members.slice(0, 100) }
+  st.graph = {
+    ...st.graph,
+    clusters: workstreams.map(ws => ({ id: ws.id, title: ws.title, state: ws.state, done: ws.done, total: ws.total, member_ids: ws.member_sessions, step_ids: ws.step_ids })),
+    nodes: members.slice(0, 100).map(m => ({ id: m.session, session: m.session, label: m.name, role_profile: m.role_profile, state: m.state, cluster_id: 'ws-mega-0' }))
+  }
+  return st
+}
+const megaState = makeMegaScaleState()
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: megaState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'members' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
+const megaMembersHtml = renderToStaticMarkup(h(surface, { ctx }))
+const megaCardCount = (megaMembersHtml.match(/class="hsw-card hsw-member-card/g) || []).length
+const megaMatrixCount = (megaMembersHtml.match(/class="hsw-matrix-cell/g) || []).length
+check('INV-F2: 100-worker Members tab stays bounded (<= 10 cards or <= 36 matrix cells)',
+  megaCardCount <= 10 && megaMatrixCount <= 36,
+  `cards=${megaCardCount}, matrix=${megaMatrixCount}`
+)
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'overview' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
+const megaOvHtml = renderToStaticMarkup(h(surface, { ctx }))
+const megaWsCards = (megaOvHtml.match(/class="hsw-card hsw-ws-card/g) || []).length
+const megaTeamCards = (megaOvHtml.match(/class="hsw-card hsw-team-card/g) || []).length
+check('INV-F1: 100-worker + 20-WS Overview stays bounded (<= 6 WS cards, <= 10 team cards)',
+  megaWsCards <= 6 && megaTeamCards <= 10,
+  `ws=${megaWsCards}, team=${megaTeamCards}`
+)
+
+// INV-S18: static CSS class existence gate for dark-theme buttons & Attention Zones in 12-styles.js
+const requiredClasses = ['.hsw-btn', '.hsw-btn-primary', '.hsw-btn-danger', '.hsw-attn-zones', '.hsw-attn-zone', '.hsw-attn-item', '.hsw-outbox']
+const missingClasses = requiredClasses.filter(cls => !css.includes(cls))
+check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero unstyled native buttons)',
+  missingClasses.length === 0,
+  `missing=${missingClasses.join(',')}`
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

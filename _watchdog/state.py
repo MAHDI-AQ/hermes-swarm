@@ -589,7 +589,11 @@ def _budget_save(conn: sqlite3.Connection, scope_id: str, epoch: Any, target: st
         tok = _epoch_token(epoch)
         st = dict(wd_get(conn, scope_id) or {})
         if st.get("epoch") != tok:
-            st = {"epoch": tok, "targets": {}, "muted": bool(st.get("muted"))}
+            # Preserve unrelated watchdog markers (root_ever_seen_ts, workspace_missing,
+            # frozen_notified, campaign_epoch, boot_recovery_prompt, paused_msg_id) across rollover.
+            st["epoch"] = tok
+            st["targets"] = {}
+            st["muted"] = bool(st.get("muted"))
         targets = dict(st.get("targets") or {})
         targets[str(target)] = dict(data)
         st["targets"] = targets

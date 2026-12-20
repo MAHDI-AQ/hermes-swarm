@@ -147,6 +147,63 @@ def _expand(path: str) -> str:
     return os.path.expandvars(os.path.expanduser(path))
 
 
+def _ms_playwright_binaries() -> list[Path]:
+    """Discover Chromium executables inside Playwright cache dirs (bounded glob)."""
+    roots: list[Path] = []
+    local = os.environ.get("LOCALAPPDATA") or ""
+    if local:
+        roots.append(Path(local) / "ms-playwright")
+    roots.append(Path.home() / ".cache" / "ms-playwright")
+    found: list[Path] = []
+    patterns = (
+        "chromium-*/chrome-win/chrome.exe",
+        "chromium-*/chrome-win64/chrome.exe",
+        "chromium_headless_shell-*/chrome-win/headless_shell.exe",
+        "chromium-*/chrome-linux/chrome",
+        "chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+    )
+    for base in roots:
+        try:
+            if not base.is_dir():
+                continue
+            for pat in patterns:
+                for cand in sorted(base.glob(pat), reverse=True)[:3]:
+                    if cand.is_file():
+                        found.append(cand)
+                        if len(found) >= 4:
+                            return found
+        except Exception:
+            continue
+    return found
+
+
+def _find_npx_playwright() -> str:
+    """Best-effort discovery of cached npx / global npm Playwright CLI."""
+    bases: list[Path] = []
+    local = os.environ.get("LOCALAPPDATA") or ""
+    if local:
+        bases.append(Path(local) / "npm-cache" / "_npx")
+    bases.append(Path.home() / ".npm" / "_npx")
+    for base in bases:
+        try:
+            if not base.is_dir():
+                continue
+            with os.scandir(base) as it:
+                for idx, entry in enumerate(it):
+                    if idx >= 32 or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    for cand in (
+                        Path(entry.path) / "node_modules" / "playwright" / "cli.js",
+                        Path(entry.path) / "node_modules" / ".bin" / "playwright.cmd",
+                        Path(entry.path) / "node_modules" / ".bin" / "playwright",
+                    ):
+                        if cand.is_file():
+                            return str(cand)
+        except Exception:
+            continue
+    return ""
+
+
 def _find_browser(skipped: list[str], due: Callable[[], bool], which: Callable[[str], str]) -> dict[str, str]:
     for raw in _BROWSER_PATHS:
         if not due():
@@ -158,6 +215,9 @@ def _find_browser(skipped: list[str], due: Callable[[], bool], which: Callable[[
                 return {"name": cand.stem.lower(), "path": str(cand), "source": "install"}
         except Exception:
             continue
+    if due():
+        for cand in _ms_playwright_binaries():
+            return {"name": "chromium", "path": str(cand), "source": "ms-playwright"}
     for name in BROWSER_NAMES:
         if not due():
             skipped.append(f"browser:{name}")
@@ -269,16 +329,18 @@ def run_preflight(
             if pytest_bin:
                 binaries["pytest"] = pytest_bin
             if pytest_mod or pytest_bin:
+                py_cmd_exe = f'"{sys.executable}"' if (" " in str(sys.executable or "")) else (sys.executable or "python")
                 runners["pytest"] = {
                     "available": True,
-                    "command": "python -m pytest -q" if pytest_mod else "pytest -q",
+                    "command": f"{py_cmd_exe} -m pytest -q" if pytest_mod else "pytest -q",
                     "source": "module:pytest" if pytest_mod else "binary:pytest",
                     "configured": bool(py_cfg),
                 }
             elif py_cfg:
+                py_cmd_exe = f'"{sys.executable}"' if (" " in str(sys.executable or "")) else (sys.executable or "python")
                 runners["pytest"] = {
                     "available": False,
-                    "command": "python -m pytest -q",
+                    "command": f"{py_cmd_exe} -m pytest -q",
                     "source": f"config:{py_cfg[0]}",
                     "configured": True,
                     "detail": "pytest config found but the pytest module/binary is not importable here",
@@ -332,12 +394,22 @@ def run_preflight(
 
     if pw_cfg or "playwright" in all_deps or "playwright-core" in all_deps:
         local_pw = _bin_dir(root, "playwright") if due() else ""
-        if local_pw and node_ok:
-            binaries.setdefault("playwright", local_pw)
+        pw_bin = local_pw or (which("playwright") if due() else "") or (_find_npx_playwright() if due() else "")
+        py_pw = (not pw_bin and due() and _module_available("playwright"))
+        if pw_bin and node_ok:
+            binaries.setdefault("playwright", pw_bin)
             runners["playwright"] = {
                 "available": True,
                 "command": "npx playwright test",
-                "source": f"binary:{local_pw}",
+                "source": f"binary:{pw_bin}",
+                "configured": True,
+            }
+        elif py_pw:
+            py_cmd_exe = f'"{sys.executable}"' if (" " in str(sys.executable or "")) else (sys.executable or "python")
+            runners["playwright"] = {
+                "available": True,
+                "command": f"{py_cmd_exe} -m pytest -q",
+                "source": "module:playwright",
                 "configured": True,
             }
         else:
@@ -346,7 +418,7 @@ def run_preflight(
                 "command": "npx playwright test",
                 "source": f"config:{pw_cfg[0]}" if pw_cfg else "package.json:playwright",
                 "configured": True,
-                "detail": "playwright config/dependency found but local node_modules/.bin/playwright is missing",
+                "detail": "playwright config/dependency found but neither local/global/npx playwright nor Python playwright was found",
             }
 
     # -- rust / go --------------------------------------------------------
@@ -473,7 +545,7 @@ def manifest_fresh(entry: Any, project_root: str = "", *, ttl_s: float = TTL_S, 
         return True
     got = _norm_root(entry.get("project_root") or "")
     if not got:
-        return True
+        return False
     try:
         return os.path.normcase(got) == os.path.normcase(want)
     except Exception:

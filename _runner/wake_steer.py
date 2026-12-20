@@ -2629,6 +2629,10 @@ class ClaimWaitDispatcher:
         waiter = str(rec.get("waiter_session") or "").strip()
         if not waiter:
             return
+        if _is_scope_stopped_by_user(conn, scope_id):
+            with contextlib.suppress(Exception):
+                _bus.claim_release_all_for_session(conn, scope_id, waiter)
+            return
         scope_row = {}
         with contextlib.suppress(Exception):
             scope_row = _bus.scope_get(conn, scope_id) or {}

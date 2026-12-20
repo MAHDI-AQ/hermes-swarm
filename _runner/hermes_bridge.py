@@ -1766,14 +1766,10 @@ def _build_child_kwargs(
     iterations = int(max_iterations) if max_iterations else _resolve_child_max_iterations(parent_agent)
     if max_step_turns and int(max_step_turns) > 0:
         iterations = min(iterations, int(max_step_turns))
-    # Wave 28.19 / Wave 31: Stratum-0 base contract stays intact, but restricted leaf/judge/helper
-    # seats do NOT receive excluded hive_* tool JSON schemas dumped as text inside Stratum 0.
-    include_s0_schemas = not _child_has_restricted_hive_tools(
-        role=role,
-        toolsets=toolsets,
-        disabled_toolsets=disabled_toolsets,
-    )
-    context = _radix_context_prefix(context, include_schemas=include_s0_schemas)
+    # Iteration 1 / Wave 31: Stratum-0 must stay byte-identical across ALL child seats
+    # (@coordinator, coders, judges, helpers) when the host already passes native tools=[].
+    # Dumping all 9 hive_* JSON schemas into @coordinator broke KV-cache sharing at byte ~2.5K!
+    context = _radix_context_prefix(context, include_schemas=False)
     kw: dict[str, Any] = {
         "task_index": 0,
         "goal": goal,

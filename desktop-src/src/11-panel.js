@@ -140,10 +140,22 @@ const COCKPIT_RECIPES = CAPABILITY_INTENTS.reduce((acc, intent) => {
   return acc
 }, [])
 
+const FILES_LOCKS_CAP = 6
+const FILES_IMAGES_PAGE = 8
+const FILES_LIST_PAGE = 15
+
 const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
   const [filter, setFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [openKey, setOpenKey] = useState('')
+  const [locksExpanded, setLocksExpanded] = useState(false)
+  const [imagesCap, setImagesCap] = useState(FILES_IMAGES_PAGE)
+  const [listCap, setListCap] = useState(FILES_LIST_PAGE)
+
+  useEffect(() => {
+    setImagesCap(FILES_IMAGES_PAGE)
+    setListCap(FILES_LIST_PAGE)
+  }, [scopeId, filter, query])
 
   const files = useMemo(() => normalizeFilesData(data), [data])
   const members = data.members || []
@@ -212,6 +224,12 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   ]
 
   const shownAny = filteredImages.length > 0 || filteredList.length > 0 || (filter === 'all' && files.locks.length > 0 && !q)
+  const visibleLocks = locksExpanded || files.locks.length <= FILES_LOCKS_CAP ? files.locks : files.locks.slice(0, FILES_LOCKS_CAP)
+  const hiddenLocks = files.locks.length - visibleLocks.length
+  const visibleImages = filteredImages.length > imagesCap ? filteredImages.slice(0, imagesCap) : filteredImages
+  const hiddenImages = filteredImages.length - visibleImages.length
+  const visibleList = filteredList.length > listCap ? filteredList.slice(0, listCap) : filteredList
+  const hiddenList = filteredList.length - visibleList.length
 
   return jsxs('div', {
     className: 'hsw-files',
@@ -281,7 +299,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                     className: 'hsw-locks-strip hsw-card',
                     children: [
                       jsx('span', { className: 'hsw-section-label-inline', children: t('files.locksTitle', files.locks.length) }, 'lbl'),
-                      ...files.locks.map((lk, idx) => {
+                      ...visibleLocks.map((lk, idx) => {
                         const holder = cleanHandle(lk.holder_label || lk.owner_label || '')
                         const sid = resolveProducerSession({ producer_session: lk.holder_session, producer_label: holder })
                         const rawLockPath = String(lk.item || lk.path || '')
@@ -312,7 +330,30 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                           },
                           `lk-${lk.item || idx}`
                         )
-                      })
+                      }),
+                      hiddenLocks > 0
+                        ? jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-btn hsw-more-btn',
+                              onClick: () => setLocksExpanded(true),
+                              children: `+${hiddenLocks} more`
+                            },
+                            'lk-more'
+                          )
+                        : locksExpanded && files.locks.length > FILES_LOCKS_CAP
+                          ? jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'hsw-btn hsw-more-btn',
+                                onClick: () => setLocksExpanded(false),
+                                children: 'Show less'
+                              },
+                              'lk-less'
+                            )
+                          : null
                     ]
                   },
                   'locks'
@@ -329,7 +370,8 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                         'div',
                         {
                           className: 'hsw-files-gallery',
-                          children: filteredImages.map((img, idx) => {
+                          'data-files-images-window': String(visibleImages.length),
+                          children: visibleImages.map((img, idx) => {
                             const key = String(img.sha256 || img.artifact_id || img.id || img.name || idx)
                             const artScope = img.scope_id || (scopeId === 'all' ? '' : scopeId || '')
                             const sid = resolveProducerSession(img)
@@ -370,18 +412,39 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                           })
                         },
                         'gal'
-                      )
+                      ),
+                      hiddenImages > 0
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-more-bar',
+                              children: jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-btn hsw-more-btn',
+                                  onClick: () => setImagesCap(c => c + FILES_IMAGES_PAGE),
+                                  children: `Show ${Math.min(FILES_IMAGES_PAGE, hiddenImages)} more images (${filteredImages.length} total)`
+                                },
+                                'im-more'
+                              )
+                            },
+                            'img-more'
+                          )
+                        : null
                     ]
                   },
                   'img-sec'
                 )
               : null,
             filteredList.length > 0
-              ? jsx(
+              ? jsxs(
                   'div',
                   {
                     className: 'hsw-files-list',
-                    children: filteredList.map((item, idx) => {
+                    'data-files-list-window': String(visibleList.length),
+                    children: [
+                      ...visibleList.map((item, idx) => {
                       const key = String(item.sha256 || item.artifact_id || item.id || `${item.name || 'f'}-${idx}`)
                       const artScope = item.scope_id || (scopeId === 'all' ? '' : scopeId || '')
                       const binary = isBinaryArtifact(item)
@@ -564,7 +627,27 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                         },
                         `fl-${key}`
                       )
-                    })
+                    }),
+                      hiddenList > 0
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-more-bar',
+                              children: jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-btn hsw-more-btn',
+                                  onClick: () => setListCap(c => c + FILES_LIST_PAGE),
+                                  children: `Show ${Math.min(FILES_LIST_PAGE, hiddenList)} more files (${filteredList.length} total)`
+                                },
+                                'fl-more'
+                              )
+                            },
+                            'list-more'
+                          )
+                        : null
+                    ]
                   },
                   'list-sec'
                 )
@@ -992,16 +1075,18 @@ const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
   const projectDir = String(b.project_dir || b.project_brain_dir || '')
   const missionDir = String(b.mission_root || b.mission_dir || '')
   const leases = Array.isArray(b.leases) ? b.leases : []
-  const leaseCount = Number(b.lease_count || leases.length || 0)
-  const onDisk = Number(b.leases_on_disk || 0)
-  if (!projectDir && !missionDir && !leaseCount) return null
+  const activeLeases = leases.filter(ls => ls && !ls.released && !ls.closed && ls.active !== false).length
+  const onDisk = Number(b.leases_on_disk ?? activeLeases) || 0
+  const closedScope = Boolean(data && data.status && data.status.closed)
+  const displayLeases = closedScope ? 0 : (b.leases_on_disk != null ? onDisk : activeLeases)
+  if (!projectDir && !missionDir && !displayLeases) return null
   const ledger = b.ledger && typeof b.ledger === 'object' ? b.ledger : {}
   const ledgerTotal = Number(ledger.total || 0)
   const ledgerPassed = Number(ledger.passed || 0)
   return jsxs('div', {
     className: 'hsw-brain-row hsw-mono',
     'data-hsw-brain': 'row',
-    'data-hsw-brain-leases': String(onDisk),
+    'data-hsw-brain-leases': String(displayLeases),
     'aria-label': 'Project brain and leases',
     style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
     children: [
@@ -1009,15 +1094,17 @@ const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
       projectDir
         ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: `brain: ${shortPath(projectDir)}` }, 'pd')
         : null,
-      jsx(
-        'span',
-        {
-          className: cn('hsw-chip', onDisk > 0 ? 'is-on' : 'is-off'),
-          title: `${onDisk} lease folder(s) on disk of ${leaseCount}`,
-          children: `leases ${onDisk || leaseCount}`
-        },
-        'ls'
-      ),
+      displayLeases > 0
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-chip is-on',
+              title: `${displayLeases} active lease(s) on disk`,
+              children: `leases ${displayLeases}`
+            },
+            'ls'
+          )
+        : null,
       ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
       missionDir
         ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: `mission: ${shortPath(missionDir)}` }, 'ms')
@@ -2117,7 +2204,13 @@ function SwarmSurface({ ctx }) {
     // swarm must never grow a chip), but a slow first fetch or a failing gateway now says so in the
     // composer band with the server's own error text and a Retry — it used to render 0 bytes.
     const resolved = query.data
-    if (isNoRoomState(resolved)) return null
+    const noRoomErr =
+      typeof isNoRoomError === 'function'
+        ? isNoRoomError(query.error)
+        : /no\s+(swarm\s+)?room|not\s+in\s+a\s+swarm|no\s+active\s+swarm|no\s+swarm\s+room\s+in\s+this\s+session/i.test(
+            String((query.error && (query.error.message || query.error)) || '')
+          )
+    if (isNoRoomState(resolved) || noRoomErr) return null
     const failed = Boolean(query.isError) || Boolean(resolved && resolved.ok === false)
     return jsx(SwarmBandStandby, {
       t,

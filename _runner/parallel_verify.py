@@ -710,7 +710,7 @@ def _spec_test_author_brief(
     spec_block = specs or "(No standalone spec file was found; derive every obligation from the contract below.)"
     contract_block = ("\n\nConcrete requirements/interfaces:\n" + notes) if notes else ""
     return (
-        "Read-only @spec_test_author burst — run concurrently with @coder at t=0.\n"
+        "Scratch-write-only @spec_test_author burst — run concurrently with @coder at t=0.\n"
         f"Author a standalone black-box Obligation & Precedence Probe at: {probe_path}\n"
         f"Work only inside your isolated scratch workspace ({scratch_dir}); never read from or edit the project source tree.\n\n"
         "Tool budget: at most 6 tool calls (target 4-6). Do not explore the repo, do not read project source, "
@@ -984,6 +984,13 @@ def _candidate_context(
     return target, cand_dir, project_root
 
 
+def _quote_exe(exe: str) -> str:
+    """Platform-safe executable quoting (list2cmdline on Windows cmd.exe, shlex.quote on POSIX)."""
+    if os.name == "nt":
+        return subprocess.list2cmdline([exe])
+    return shlex.quote(exe)
+
+
 def _run_builder_tests(cmd: str, candidate_dir: str, timeout_s: float) -> tuple[int, str]:
     if not cmd:
         return -1, ""
@@ -991,19 +998,21 @@ def _run_builder_tests(cmd: str, candidate_dir: str, timeout_s: float) -> tuple[
         return -1, f"candidate directory not found: {candidate_dir}"
     exec_cmd = str(cmd)
     if shutil.which("python") is None:
-        repl = shlex.quote(sys.executable) if sys.executable else "python3"
+        repl = _quote_exe(sys.executable) if sys.executable else "python3"
         exec_cmd = re.sub(r"(^|[;&|]\s*)python(?=\s|$)", lambda m: f"{m.group(1)}{repl}", exec_cmd)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CI": "1", "PYTHONUNBUFFERED": "1"}
+    run_kw: dict[str, Any] = {
+        "shell": True,
+        "cwd": str(candidate_dir),
+        "capture_output": True,
+        "text": True,
+        "timeout": max(1.0, float(timeout_s)),
+        "env": env,
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        proc = subprocess.run(
-            exec_cmd,
-            shell=True,
-            cwd=str(candidate_dir),
-            capture_output=True,
-            text=True,
-            timeout=max(1.0, float(timeout_s)),
-            env=env,
-        )
+        proc = subprocess.run(exec_cmd, **run_kw)
         out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
         return int(proc.returncode), _bounded_output(out, MAX_TEST_OUTPUT_CHARS)
     except subprocess.TimeoutExpired as exc:
@@ -1247,7 +1256,7 @@ def _resolve_test_cmd(conn: Any, scope_id: str, scope: dict[str, Any], target: d
             else:
                 has_tests = any(root.glob("test_*.py")) or any(root.glob("**/test_*.py"))
         if has_tests and importlib.util.find_spec("pytest") is not None:
-            return f"{shlex.quote(sys.executable)} -m pytest -q --tb=short -p no:cacheprovider"
+            return f"{_quote_exe(sys.executable)} -m pytest -q --tb=short -p no:cacheprovider"
     return ""
 
 

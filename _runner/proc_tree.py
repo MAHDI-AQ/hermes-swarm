@@ -72,6 +72,10 @@ def pid_alive(pid: int) -> bool:
             import ctypes
 
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
             handle = k32.OpenProcess(0x1000, False, p)
             if not handle:
                 return ctypes.get_last_error() == 5
@@ -1308,6 +1312,8 @@ def _win_assign_lane_job(lane: tuple[str, str], pid: int) -> bool:
         if not handle:
             return False
         k32 = _win_kernel32()
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k32.OpenProcess.restype = ctypes.c_void_p
         proc_handle = k32.OpenProcess(0x0100 | 0x0001, False, int(pid))  # SET_QUOTA | TERMINATE
         if not proc_handle:
             return False
@@ -1349,6 +1355,8 @@ def _win_read_process_memory(handle: int, address: int, size: int) -> bytes:
     import ctypes
 
     k32 = _win_kernel32()
+    k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    k32.OpenProcess.restype = ctypes.c_void_p
     try:
         rpm = k32.ReadProcessMemory
         rpm.argtypes = [
@@ -1426,6 +1434,8 @@ def _win_lane_env_blocks(pid: int) -> list[bytes]:
         ]
 
     k32 = _win_kernel32()
+    k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    k32.OpenProcess.restype = ctypes.c_void_p
     try:
         ntdll = ctypes.WinDLL("ntdll")
     except Exception:

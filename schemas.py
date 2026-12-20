@@ -154,7 +154,7 @@ HIVE_MEMORY = {
             "action": {
                 "type": "string",
                 "enum": [
-                    "query", "put", "verify", "retract",
+                    "query", "put", "verify", "dispute", "retract",
                     "list", "get", "read", "search", "set", "add", "store", "write", "delete", "remove",
                 ],
             },
@@ -249,7 +249,7 @@ HIVE_TASK = {
             "action": {
                 "type": "string",
                 "enum": [
-                    "dag", "claim", "split", "plan_steps", "cancel", "reparent",
+                    "dag", "claim", "split", "plan_steps", "request_helper", "cancel", "reparent",
                     "skip", "requeue", "lease", "checkpoint", "adopt_winner",
                     "pause_step", "resume_step",
                 ],
@@ -348,7 +348,7 @@ HIVE_SCOPE = {
                 "enum": ["bounded", "metric", "overnight"],
                 "description": "Campaign mode; coordinator opt-in uses coordinator_opt_in=true.",
             },
-            "wait": {"type": "boolean", "default": True, "description": "launch/resume: block until the verified receipt (default true)."},
+            "wait": {"type": "boolean", "default": False, "description": "launch/resume: block until the verified receipt (defaults false in interactive sessions, true in oneshot)."},
             "force": _b(),
         },
         "required": ["action"],
@@ -504,7 +504,7 @@ MICRO_TASK = _micro(
 MICRO_REVIEW = _micro(
     "hive_review",
     "Peer reviews: blinded voting, change requests, quorum convergence.",
-    {"action": {"type": "string", "enum": ["open", "critique", "vote", "resolve", "status"]}, "review_id": _i(), "artifact_ref": _s(), "decision": {"type": "string", "enum": ["approve", "request_changes", "abstain"]}, "target": _s(), "body": _s(), "verdict_data": _o()},
+    {"action": {"type": "string", "enum": ["open", "commit", "critique", "vote", "resolve", "status"]}, "review_id": _i(), "artifact_ref": _s(), "decision": {"type": "string", "enum": ["approve", "request_changes", "abstain"]}, "target": _s(), "body": _s(), "verdict_data": _o()},
     ("action",),
 )
 MICRO_SCOPE = _micro(
@@ -709,11 +709,11 @@ def micro_schemas_for_seat(seat: str, *, push_only: bool = False, judge_projecte
     return tuple(MICRO_SCHEMAS[name] for name in names if name in MICRO_SCHEMAS)
 
 
-def seat_schemas(seat: str, *, radix_shared_prefix: bool = True, push_only: bool = False) -> tuple[dict, ...]:
+def seat_schemas(seat: str, *, radix_shared_prefix: bool = True, push_only: bool = False, judge_projected: bool = False) -> tuple[dict, ...]:
     """Full Radix-identical schemas by default; seat micro-schemas only when prefix sharing is off."""
     if radix_shared_prefix:
         return PUBLIC_SCHEMAS
-    return micro_schemas_for_seat(seat, push_only=push_only)
+    return micro_schemas_for_seat(seat, push_only=push_only, judge_projected=judge_projected)
 
 
 # â”€â”€ Wave 28.19 â€” canonical Radix Stratum-0 tool schema â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

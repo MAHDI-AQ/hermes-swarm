@@ -5,7 +5,7 @@ those launch options are handled by ``_tools.scope`` / the sync baton seam.
 """
 from __future__ import annotations
 
-import contextlib, fnmatch, json, os, time
+import contextlib, fnmatch, json, os, re, time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -172,13 +172,12 @@ def _task_paths_within_globs(requested: list[str], auth_globs: list[str], projec
                         covered = True
                         break
                 elif any(c in ag_l for c in "*?["):
-                    if fnmatch.fnmatch(rp_l, ag_l):
+                    # Segment-aware glob match: single '*'/'?' must not cross '/'.
+                    _seg_pat = re.escape(ag_l).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+                    _seg_pat = re.sub(r"\\\[([^\]]+)\\\]", r"[\1]", _seg_pat)
+                    if re.fullmatch(_seg_pat, rp_l):
                         covered = True
                         break
-                    with contextlib.suppress(Exception):
-                        if PurePosixPath(rp_l).match(ag_l):
-                            covered = True
-                            break
                 else:
                     p_clean = ag_l.rstrip("/")
                     if p_clean and (rp_l == p_clean or rp_l.startswith(p_clean + "/")):
@@ -681,6 +680,21 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
 
     if action == "request_helper":
         # Wave 28.18 — spawn a stateless helper (toolsmith | briefer | chore) for this scope in one call.
+        # Iter 1D auth gate: require a real caller session and forbid read-only judges from spawning helpers.
+        if not (canon_caller or session_id):
+            return _t._fail("caller session_id is required for action='request_helper'", error_code="unauthorized")
+        is_owner_or_coord_rh, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+        if not is_owner_or_coord_rh:
+            caller_m_rh = _t._bus.member_row(conn, scope_id, canon_caller or session_id)
+            if caller_m_rh is None:
+                return _t._fail("Caller is not an active member of this scope.", error_code="unauthorized")
+            c_role_rh = str(caller_m_rh.get("role_profile") or "").strip().lower()
+            c_prof_rh = _t._driver.get_role_profile(c_role_rh) if c_role_rh else None
+            if c_prof_rh is not None and bool(getattr(c_prof_rh, "can_judge", False)):
+                return _t._fail(
+                    "Read-only judge/verifier seats may not spawn helpers directly; escalate via hive_post(to='@coordinator').",
+                    error_code="unauthorized",
+                )
         raw_helper = _t._text(
             args.get("helper")
             if args.get("helper") is not None
@@ -960,17 +974,32 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             return _t._ok(scope_id=scope_id, op="renew", renewed=renewed, **({"conflicts": conflicts} if conflicts else {}))
         if op == "release":
             rel_holders = [h for h in dict.fromkeys((canon_caller, session_id)) if h]
-            if not rel_holders and not (task_rel_ref is not None and str(task_rel_ref).strip()):
-                return _t._fail("caller session_id is required for op='release'")
+            if not rel_holders:
+                return _t._fail("caller session_id is required for op='release'", error_code="unauthorized")
             if not paths and (release_all or (task_rel_ref is not None and str(task_rel_ref).strip())):
                 rel_targets: list[str] = []
                 if task_rel_ref is not None and str(task_rel_ref).strip():
                     rel_sid = _t._resolve_step_id_ref(conn, scope_id, task_rel_ref)
                     if rel_sid > 0:
-                        rel_targets.append(f"step:{rel_sid}")
                         st_r = _t._driver._step_fetch(conn, scope_id, rel_sid) or {}
-                        if st_r.get("child_session"):
-                            rel_targets.append(str(st_r["child_session"]))
+                        step_owner_cs = str(st_r.get("child_session") or "").strip()
+                        is_owner_or_coord_rel, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+                        if not is_owner_or_coord_rel and step_owner_cs and step_owner_cs not in rel_holders:
+                            return _t._fail(
+                                "Cannot release another member's lease unless you are @coordinator or scope owner.",
+                                error_code="unauthorized",
+                            )
+                        rel_targets.append(f"step:{rel_sid}")
+                        if step_owner_cs:
+                            rel_targets.append(step_owner_cs)
+                    else:
+                        is_owner_or_coord_rel, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+                        target_tok = str(task_rel_ref).strip().lstrip("@")
+                        if not is_owner_or_coord_rel and target_tok not in rel_holders:
+                            return _t._fail(
+                                "Cannot release another member's lease unless you are @coordinator or scope owner.",
+                                error_code="unauthorized",
+                            )
                 else:
                     rel_targets.extend(rel_holders)
                 released_bulk: list[str] = []
@@ -1092,6 +1121,11 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         )
         if not st:
             return _t._fail("no matching task found for checkpoint", next="Claim or check your task via hive_task(action='dag').")
+        if task_ref is not None and str(task_ref).strip():
+            is_owner_or_coord_cp, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+            cp_owner = str(st.get("child_session") or "").strip()
+            if not is_owner_or_coord_cp and cp_owner and cp_owner not in {canon_caller, session_id}:
+                return _t._fail("Only the step owner, @coordinator, or scope owner may checkpoint this task.", error_code="unauthorized")
         summary = _t._text(args.get("summary"), "summary", limit=8000).strip()
         if not summary:
             return _t._fail("summary is required for action='checkpoint'")
@@ -1115,7 +1149,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
 
     if action == "adopt_winner":
         is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
-        if session_id and not is_owner_or_coord:
+        if not (canon_caller or session_id) or not is_owner_or_coord:
             return _t._fail("Only @coordinator or scope owner may adopt a race_group winner.", error_code="unauthorized")
         race_group = _t._text(args.get("race_group"), "race_group", limit=64).strip()
         win_ref = args.get("winner_step_id") if args.get("winner_step_id") is not None else args.get("task")
@@ -1168,7 +1202,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
 
     if action == "plan_steps":
         is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
-        if session_id and not is_owner_or_coord:
+        if not (canon_caller or session_id) or not is_owner_or_coord:
             return _t._fail("Only @coordinator or scope owner may plan_steps.", error_code="unauthorized")
         raw_steps = args.get("steps") if args.get("steps") is not None else args.get("subtasks")
         if isinstance(raw_steps, str):
@@ -1285,7 +1319,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         # work_packet_json.pause), so a pause survives a restart and the runner/watchdog skip
         # the lane instead of reviving or retrying it.
         is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
-        if session_id and not is_owner_or_coord:
+        if not (canon_caller or session_id) or not is_owner_or_coord:
             return _t._fail(f"Only @coordinator or scope owner may {action} tasks.", error_code="unauthorized")
         task_ref = args.get("task") if args.get("task") is not None else args.get("step_id")
         target_sid = _t._resolve_step_id_ref(conn, scope_id, task_ref)
@@ -1345,7 +1379,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
 
     if action in ("cancel", "reparent", "skip", "requeue"):
         is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
-        if session_id and not is_owner_or_coord:
+        if not (canon_caller or session_id) or not is_owner_or_coord:
             return _t._fail(f"Only @coordinator or scope owner may {action} tasks.", error_code="unauthorized")
         task_ref = args.get("task") if args.get("task") is not None else args.get("step_id")
         target_sid = _t._resolve_step_id_ref(conn, scope_id, task_ref)
@@ -1392,6 +1426,9 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             if hasattr(_t._bus, "claim_release_all"):
                 with contextlib.suppress(Exception):
                     _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
+                if active_child_sid:
+                    with contextlib.suppress(Exception):
+                        _t._bus.claim_release_all(conn, scope_id, active_child_sid)
             _cancel_claim_waits(conn, scope_id, "", step_id=target_sid, reason="task_cancelled")
             _t._driver.signal_board_event()
             return _t._ok(
@@ -1413,9 +1450,13 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                 skip_res = s_res if isinstance(s_res, dict) else {}
             else:
                 _t._driver._mark_step_terminal(conn, scope_id, target_sid, "skipped")
+            skip_child_sid = str(target_step.get("child_session") or "").strip()
             if hasattr(_t._bus, "claim_release_all"):
                 with contextlib.suppress(Exception):
                     _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
+                if skip_child_sid:
+                    with contextlib.suppress(Exception):
+                        _t._bus.claim_release_all(conn, scope_id, skip_child_sid)
             _cancel_claim_waits(conn, scope_id, "", step_id=target_sid, reason="task_skipped")
             _t._driver.signal_board_event()
             # Skip honesty: skipping an already-terminal step changes nothing, so it must not
@@ -1483,6 +1524,12 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                         is_step_orphaned = True
         if cur_st == "active" and not is_step_orphaned:
             return _t._fail(f"task #{target_sid} is currently active; cancel or wait for submission before requeuing.")
+        if cur_st in ("done", "skipped", "cancelled") and not bool(_t._parse_bool(args.get("force"), False)):
+            return _t._fail(
+                f"task #{target_sid} is already terminal ({cur_st}); pass force=true to requeue explicitly.",
+                error_code="conflict",
+            )
+        old_child_rq = str(target_step.get("child_session") or "").strip()
         cur_att = max(0, int(target_step.get("attempt") or 0))
         cur_max = max(1, int(target_step.get("max_attempts") or 2))
         new_max = max(cur_max, cur_att + 1)
@@ -1498,6 +1545,12 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             )
 
         _t._driver._db_write(conn, _requeue_tx)
+        if hasattr(_t._bus, "claim_release_all"):
+            with contextlib.suppress(Exception):
+                _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
+            if old_child_rq:
+                with contextlib.suppress(Exception):
+                    _t._bus.claim_release_all(conn, scope_id, old_child_rq)
         _cancel_claim_waits(conn, scope_id, "", step_id=target_sid, reason="task_requeued")
         _t._driver.signal_board_event()
         return _t._ok(scope_id=scope_id, action="requeue", step_id=target_sid, status="pending", max_attempts=new_max, recovered_orphan=is_step_orphaned)

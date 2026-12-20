@@ -205,14 +205,21 @@ def _auto_run_prior(conn: Any, bus: Any, scope_id: str, step_id: int, attempt: i
         return None
     want = str(tree_sha or "").strip()
     want_fp = str(fingerprint or "").strip()
+    # Greenfield / non-git dirs without a tree SHA or file fingerprint must never
+    # permanently lock retries by replaying an unanchored prior failure forever.
+    if not want and not want_fp:
+        return None
     for r in rows:
         meta = bus._parse_meta(r["meta_json"])
         if not meta.get("auto_run"):
             continue
-        if want and str(r["git_tree_sha"] or "").strip() != want:
+        got_sha = str(r["git_tree_sha"] or "").strip()
+        if want and got_sha != want:
             continue
         got_fp = str(meta.get("files_fingerprint") or "").strip()
-        if want_fp and got_fp and got_fp != want_fp:
+        if want_fp and got_fp != want_fp:
+            continue
+        if not want and not got_fp:
             continue
         return {
             "artifact_id": int(r["id"]),

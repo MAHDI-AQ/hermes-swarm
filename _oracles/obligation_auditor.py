@@ -984,7 +984,10 @@ def _first_line_matching(path: Path, pattern: str) -> int:
 
 _SENTINEL_FORBIDDEN = frozenset(
     {"HTML", "JSON", "HTTP", "HTTPS", "SQL", "URL", "URI", "CLI", "README", "SIGTERM", "SIGINT",
-     "PRAGMA", "ON", "OFF", "TRUE", "FALSE", "UTF", "API", "DB", "ID", "OK", "TEXT", "TODO"}
+     "PRAGMA", "ON", "OFF", "TRUE", "FALSE", "UTF", "API", "DB", "ID", "OK", "TEXT", "TODO",
+     "ERROR", "WARN", "WARNING", "INFO", "NOTE", "DEBUG", "MUST", "SHOULD", "ONLY", "PATH",
+     "PORT", "HOST", "USER", "NONE", "NULL", "ARGS", "DATA", "CODE", "TEST", "FILE", "NAME",
+     "TYPE", "SIZE", "MODE", "TIME", "DATE", "EXIT", "PASS", "FAIL", "SKIP"}
 )
 _ESCAPE_CALL_RE = re.compile(
     r"html\.escape|markupsafe\.escape|from\s+html\s+import\s+escape|saxutils\.escape|escapeHtml|"
@@ -1837,18 +1840,23 @@ def verify_readme_commands(candidate_dir: str | Path, commands: Any = None, *, t
             import shlex as _shlex
             import shutil as _shutil
             if _shutil.which("python") is None:
-                _py = _shlex.quote(sys.executable) if sys.executable else "python3"
+                if os.name == "nt":
+                    _py = subprocess.list2cmdline([sys.executable]) if sys.executable else "python3"
+                else:
+                    _py = _shlex.quote(sys.executable) if sys.executable else "python3"
                 exec_cmd = re.sub(r"(^|[;&|]\s*)python(?=\s|$)", lambda m: f"{m.group(1)}{_py}", exec_cmd)
             try:
-                proc = subprocess.run(
-                    exec_cmd,
-                    shell=True,
-                    cwd=str(root),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=max(1.0, float(timeout_s)),
-                )
+                _run_kw: dict[str, Any] = {
+                    "shell": True,
+                    "cwd": str(root),
+                    "env": env,
+                    "capture_output": True,
+                    "text": True,
+                    "timeout": max(1.0, float(timeout_s)),
+                }
+                if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                    _run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                proc = subprocess.run(exec_cmd, **_run_kw)
                 rec = {
                     "command": cmd,
                     "line": line,

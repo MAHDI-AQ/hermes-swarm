@@ -1271,12 +1271,29 @@ def _scope_row_and_steps_from_db(
         if db_env.is_file():
             roots.append(db_env)
     base = Path(bus_root).expanduser() if bus_root is not None else default_bus_root()
+    bus_dir = base if (base.is_dir() or base.suffix.lower() != ".db") else base.parent
     roots.append(base / "swarm_bus.db" if base.is_dir() or base.suffix.lower() != ".db" else base)
+    # Also scan sharded session DBs under <bus_dir>/sessions/<id>/swarm.db (bounded).
+    sessions_dir = bus_dir / "sessions"
+    if sessions_dir.is_dir():
+        try:
+            with os.scandir(sessions_dir) as it:
+                for idx, entry in enumerate(it):
+                    if idx >= 128 or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    shard = Path(entry.path) / "swarm.db"
+                    if shard.is_file():
+                        roots.append(shard)
+                    shard_alt = Path(entry.path) / "swarm_bus.db"
+                    if shard_alt.is_file():
+                        roots.append(shard_alt)
+        except OSError:
+            pass
     for db_path in roots:
         if not db_path.is_file():
             continue
         try:
-            uri = "file:" + db_path.as_posix().replace("?", "%3F") + "?mode=ro"
+            uri = db_path.resolve().as_uri() + "?mode=ro"
             c = sqlite3.connect(uri, uri=True, timeout=0.25)
             c.row_factory = sqlite3.Row
             try:
@@ -1658,8 +1675,14 @@ def ram_brain_evidence(scope_id: Any) -> list[str]:
 
 
 def clear_ram_brain(scope_id: Any) -> None:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
     with _RAM_LOCK:
-        _RAM_BRAIN.pop(str(scope_id or "").strip(), None)
+        _RAM_BRAIN.pop(sid, None)
+        _SCOPE_MODE_OVERRIDES.pop(sid, None)
+        _COMPACTED_SCOPES.discard(sid)
+        _PROMOTED_SCOPES.discard(sid)
 
 
 def reset_ram_brain_for_tests() -> None:
@@ -1716,7 +1739,11 @@ def flush_ram_brain_to_disk(
         goal_txt = "" if is_boilerplate_handover_text(raw_goal) else raw_goal
         dead = [d for d in _dedupe_strs(st.get("dead_ends")) if not is_placeholder_text(d)]
         findings = [f for f in _dedupe_strs(st.get("findings")) if not is_placeholder_text(f)]
-        if goal_txt or dead or findings:
+        # On scope_close/cancel/stop, require real substantive output (findings or dead ends)
+        # before emitting a Handover entry — never write a goal-only placeholder handover.
+        is_closing_flush = str(reason or "").strip().lower() in ("scope_close", "cancel", "cancelled", "stop", "stopped")
+        has_handover_body = bool(findings or dead or (goal_txt and not is_closing_flush))
+        if has_handover_body:
             iso = now_iso()
             lines = [f"## Handover — {iso} — scope {sid} (RAM flush: {reason or 'promotion'})"]
             if goal_txt:

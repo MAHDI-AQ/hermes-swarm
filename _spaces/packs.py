@@ -616,6 +616,7 @@ def import_pack(
     human_diff_signoff: bool = False,
     owner_approved: bool = False,
     allow_flagged: bool = False,
+    allow_asi04_override: bool = False,
 ) -> dict[str, Any]:
     """Validate and import a ``.swarm.yaml`` pack into the workspace's ``.swarm`` tree."""
     src = Path(str(src_path or "")).expanduser()
@@ -656,7 +657,13 @@ def import_pack(
     )
     if sdir is None:
         return {"ok": False, "error": "no workspace to import into", "manifest": manifest, "scan": scan_res}
-    if scan_res.get("blocked") and not (signoff or allow_flagged):
+    high_severity = any(
+        str(f.get("severity") or "").strip().lower() in ("high", "critical")
+        for f in (scan_res.get("findings") or [])
+        if isinstance(f, dict)
+    )
+    override_allowed = bool(allow_asi04_override) if high_severity else bool(signoff or allow_flagged)
+    if scan_res.get("blocked") and not override_allowed:
         quarantine_path = ""
         try:
             qdir = sdir / "quarantine" / "packs"
@@ -748,15 +755,13 @@ def import_pack(
         except Exception:
             skipped.append(str(rel_raw))
             continue
-        if is_tool and not (signoff or owner_approved):
-            # Tools are always imported non-executable and quarantined until owner-approved.
-            pass
         if write_text_safe(dest, body):
             written.append(rel)
-            if is_tool:
+            if is_tool or (scan_res.get("blocked") and high_severity):
                 with contextlib.suppress(OSError):
                     os.chmod(dest, 0o644)
-                tool_entries.append(_record_quarantined_tool(sdir, rel, body, trust_origin=origin))
+                if is_tool:
+                    tool_entries.append(_record_quarantined_tool(sdir, rel, body, trust_origin=origin))
         else:
             skipped.append(str(rel_raw))
     return {

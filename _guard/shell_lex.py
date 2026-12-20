@@ -322,7 +322,7 @@ def _tokenize_shell_segment(seg: str, *, windows_paths: bool | None = None) -> l
                     cur.append(ch)
                 i += 1
                 continue
-            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "\\"):
+            if os.name != "nt" and ch == "\\" and i + 1 < n and text[i + 1] in ('"', "\\"):
                 cur.append(text[i + 1])
                 i += 2
                 continue
@@ -395,7 +395,7 @@ def _read_shell_word(s: str, pos: int) -> tuple[str, int]:
         buf: list[str] = []
         while i < n:
             c = s[i]
-            if q == '"' and c == "\\" and i + 1 < n and s[i + 1] in ('"', "\\"):
+            if os.name != "nt" and q == '"' and c == "\\" and i + 1 < n and s[i + 1] in ('"', "\\"):
                 buf.append(s[i + 1])
                 i += 2
                 continue
@@ -1948,7 +1948,7 @@ def _shell_mask_quoted(text: str) -> str:
             out[i] = " "
             i += 1
             continue
-        if ch == "\\" and i + 1 < n:
+        if os.name != "nt" and ch == "\\" and i + 1 < n:
             out[i] = " "
             out[i + 1] = " "
             i += 2
@@ -1962,6 +1962,7 @@ def _opaque_backtick(text: str) -> bool:
     quote: str | None = None
     i = 0
     n = len(text)
+    is_win = os.name == "nt"
     while i < n:
         ch = text[i]
         if quote == "'":
@@ -1970,16 +1971,21 @@ def _opaque_backtick(text: str) -> bool:
             i += 1
             continue
         if quote == '"':
-            if ch == "\\" and i + 1 < n:
+            if not is_win and ch == "\\" and i + 1 < n:
                 i += 2
                 continue
             if ch == '"':
                 quote = None
             elif ch == "`":
+                # PowerShell backtick escapes (`n, `r, `t, `", ``, `0, `a, `b, `f, `v) are not command substitutions.
+                nxt = text[i + 1 : i + 2]
+                if is_win and nxt in ('n', 'r', 't', '"', "'", '`', '0', 'a', 'b', 'f', 'v', '\\'):
+                    i += 2
+                    continue
                 return True
             i += 1
             continue
-        if ch == "\\" and i + 1 < n:
+        if not is_win and ch == "\\" and i + 1 < n:
             i += 2
             continue
         if ch == "'":
@@ -1987,6 +1993,10 @@ def _opaque_backtick(text: str) -> bool:
         elif ch == '"':
             quote = '"'
         elif ch == "`":
+            nxt = text[i + 1 : i + 2]
+            if is_win and nxt in ('n', 'r', 't', '"', "'", '`', '0', 'a', 'b', 'f', 'v', '\\'):
+                i += 2
+                continue
             return True
         i += 1
     return False
@@ -2137,7 +2147,7 @@ def _split_shell_commands_with_seps(cmd: str) -> list[tuple[str, str]] | None:
         ch = text[i]
         if quote is not None:
             cur.append(ch)
-            if quote == '"' and ch == "\\" and i + 1 < n:
+            if os.name != "nt" and quote == '"' and ch == "\\" and i + 1 < n:
                 cur.append(text[i + 1])
                 i += 2
                 continue
@@ -2150,7 +2160,7 @@ def _split_shell_commands_with_seps(cmd: str) -> list[tuple[str, str]] | None:
             cur.append(ch)
             i += 1
             continue
-        if ch == "\\" and i + 1 < n:
+        if os.name != "nt" and ch == "\\" and i + 1 < n:
             cur.append(ch)
             cur.append(text[i + 1])
             i += 2
@@ -2278,7 +2288,7 @@ def _split_shell_segments_outside_quotes(cmd: str) -> list[str] | None:
         ch = cmd[i]
         if quote is not None:
             cur.append(ch)
-            if quote == '"' and ch == "\\" and i + 1 < n:
+            if os.name != "nt" and quote == '"' and ch == "\\" and i + 1 < n:
                 cur.append(cmd[i + 1])
                 i += 2
                 continue
@@ -2291,7 +2301,7 @@ def _split_shell_segments_outside_quotes(cmd: str) -> list[str] | None:
             cur.append(ch)
             i += 1
             continue
-        if ch == "\\" and i + 1 < n:
+        if os.name != "nt" and ch == "\\" and i + 1 < n:
             cur.append(ch)
             cur.append(cmd[i + 1])
             i += 2

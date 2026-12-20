@@ -104,15 +104,27 @@ def _verify(home: Path) -> subprocess.CompletedProcess[str]:
     return _run(DEV_LINK, "--verify", "--hermes-home", str(home))
 
 
+_SKIP_HASH_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", ".venv311", ".venv-check", "node_modules"})
+
+
 def _tree_hashes(root: Path) -> dict[str, str]:
     import hashlib
+    import os
 
     out: dict[str, str] = {}
     if not root.exists():
         return out
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
-            out[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _SKIP_HASH_DIRS and not d.startswith("pytest-of-") and not d.startswith("swarm-golden-repo-")
+        )
+        dp = Path(dirpath)
+        for fname in sorted(filenames):
+            path = dp / fname
+            if path.is_file():
+                out[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     return out
 
 

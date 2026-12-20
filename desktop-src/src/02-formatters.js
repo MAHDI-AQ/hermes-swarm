@@ -66,10 +66,10 @@ const TONE = {
   idle: 'parked',
   sleeping: 'parked',
   waiting_escalation: 'warn',
-  cancelled: 'warn',
-  canceled: 'warn',
-  stopped: 'warn',
-  skipped: 'warn',
+  cancelled: 'cancelled',
+  canceled: 'cancelled',
+  stopped: 'cancelled',
+  skipped: 'cancelled',
   pending: 'muted',
   queued: 'muted',
   blocked: 'bad',
@@ -133,7 +133,7 @@ const isMonitoringMember = m =>
 
 const toneOf = m => {
   if (isRetiredMember(m)) {
-    return isCancelledState(memberFinalStepState(m)) ? 'warn' : 'muted'
+    return isCancelledState(memberFinalStepState(m)) ? 'cancelled' : 'muted'
   }
   if (isDormantMember(m)) return 'good'
   if (isOrphanedMember(m)) return 'warn'
@@ -148,7 +148,7 @@ function StateDot({ m, state, className = '', title = '' }) {
   const effective = state || (m && (m.display_state || m.state || m.status)) || ''
   const tone =
     !state && isRetiredMember(m) && isCancelledState(memberFinalStepState(m))
-      ? 'warn'
+      ? 'cancelled'
       : !state && isDormantMember(m)
         ? 'good'
         : !state && isOrphanedMember(m)
@@ -156,6 +156,14 @@ function StateDot({ m, state, className = '', title = '' }) {
           : !state && isMonitoringMember(m)
             ? 'warn'
             : TONE[String(effective).toLowerCase()] || 'muted'
+  if (tone === 'cancelled') {
+    return jsx('span', {
+      className: cn('hsw-dot-cancelled', className),
+      title: title || 'Cancelled',
+      'aria-hidden': 'true',
+      children: '⊘'
+    })
+  }
   if (tone === 'parked') {
     return jsx('span', {
       className: cn('hsw-dot-parked', className),

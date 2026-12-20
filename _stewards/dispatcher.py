@@ -56,7 +56,7 @@ STEWARD_TRIGGER_NAMES: dict[str, tuple[str, ...]] = {
     "warden": ("proposal_review",),
 }
 
-_CLEAN_STATUSES = frozenset({"done", "passed", "success", "verified", "skipped", "cancelled"})
+_CLEAN_STATUSES = frozenset({"done", "passed", "success", "verified"})
 _FAIL_STATUSES = frozenset({"failed", "error", "blocked", "rejected", "stalled", "regressed"})
 
 
@@ -457,13 +457,28 @@ def hydrate_steward_event(
     if not eff_undo_after_pass and conn is not None and scope_id:
         try:
             pass_row = conn.execute(
-                "SELECT id FROM messages WHERE scope_id=? AND LOWER(kind) IN ('verdict_pass', 'pass') LIMIT 1",
+                "SELECT id, ts FROM messages WHERE scope_id=? AND LOWER(kind) IN ('verdict_pass', 'pass') "
+                "ORDER BY id DESC LIMIT 1",
                 (scope_id,),
             ).fetchone()
-            undo_row = conn.execute(
-                "SELECT payload_json FROM events WHERE scope_id=? AND LOWER(event_type) LIKE '%undo%' ORDER BY seq DESC LIMIT 1",
-                (scope_id,),
-            ).fetchone()
+            if pass_row is not None:
+                pass_ts = pass_row[1] if len(pass_row) > 1 else None
+                if pass_ts is not None:
+                    undo_row = conn.execute(
+                        "SELECT payload_json FROM events WHERE scope_id=? "
+                        "AND LOWER(event_type) IN ('swarm_undo', 'scope_undo', 'undo', 'worktree_undo', 'git_undo') "
+                        "AND ts >= ? ORDER BY seq DESC LIMIT 1",
+                        (scope_id, pass_ts),
+                    ).fetchone()
+                else:
+                    undo_row = conn.execute(
+                        "SELECT payload_json FROM events WHERE scope_id=? "
+                        "AND LOWER(event_type) IN ('swarm_undo', 'scope_undo', 'undo', 'worktree_undo', 'git_undo') "
+                        "ORDER BY seq DESC LIMIT 1",
+                        (scope_id,),
+                    ).fetchone()
+            else:
+                undo_row = None
             if pass_row is not None and undo_row is not None:
                 eff_undo_after_pass = True
                 eff_verdict = eff_verdict or "PASS"
@@ -475,17 +490,26 @@ def hydrate_steward_event(
 
     # 5. @alchemist — closed_runs count & real closed_run_history tool sequences.
     eff_closed_runs = _int(closed_runs)
+    _nonempty_scope_sql = (
+        "COALESCE(closed_by, '') NOT IN ('user_stop', 'cancelled', 'cancel') "
+        "AND (EXISTS (SELECT 1 FROM steps st WHERE st.scope_id=scopes.scope_id "
+        "AND LOWER(st.status) IN ('done', 'passed', 'success', 'verified')) "
+        "OR EXISTS (SELECT 1 FROM events ev WHERE ev.scope_id=scopes.scope_id "
+        "AND LOWER(ev.event_type) IN ('tool_call', 'tool', 'post_tool')))"
+    )
     if not eff_closed_runs and conn is not None:
         try:
             owner = str(sc.get("owner_session") or "")
             if owner:
                 c_row = conn.execute(
-                    "SELECT COUNT(*) FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL AND owner_session=?",
+                    f"SELECT COUNT(*) FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
+                    f"AND {_nonempty_scope_sql} AND owner_session=?",
                     (owner,),
                 ).fetchone()
             else:
                 c_row = conn.execute(
-                    "SELECT COUNT(*) FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL"
+                    f"SELECT COUNT(*) FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
+                    f"AND {_nonempty_scope_sql}"
                 ).fetchone()
             eff_closed_runs = _int(c_row[0] if c_row is not None else 0)
         except Exception:
@@ -497,14 +521,14 @@ def hydrate_steward_event(
             owner = str(sc.get("owner_session") or "")
             if owner:
                 sc_rows = conn.execute(
-                    "SELECT scope_id FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
-                    "AND owner_session=? ORDER BY closed_ts DESC LIMIT 20",
+                    f"SELECT scope_id FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
+                    f"AND {_nonempty_scope_sql} AND owner_session=? ORDER BY closed_ts DESC LIMIT 20",
                     (owner,),
                 ).fetchall()
             else:
                 sc_rows = conn.execute(
-                    "SELECT scope_id FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
-                    "ORDER BY closed_ts DESC LIMIT 20"
+                    f"SELECT scope_id FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
+                    f"AND {_nonempty_scope_sql} ORDER BY closed_ts DESC LIMIT 20"
                 ).fetchall()
             for srow in sc_rows:
                 hist_sid = str(srow[0] or "")

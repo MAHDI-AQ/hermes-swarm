@@ -266,6 +266,7 @@ def _fetch_room_watermarks(
     sc_pp = "COALESCE(paused_pods_json,'[]')" if "paused_pods_json" in sc_cols else "'[]'"
     sc_bg = "COALESCE(budget_json,'')" if "budget_json" in sc_cols else "''"
     sc_dp = "COALESCE(domain_profile,'')" if "domain_profile" in sc_cols else "''"
+    sc_ls = "COALESCE(loop_spec_json,'')" if "loop_spec_json" in sc_cols else "''"
 
     st_rg = "COALESCE(race_group,'')" if "race_group" in st_cols else "''"
     st_dep = "COALESCE(depends_on_json,'')" if "depends_on_json" in st_cols else "''"
@@ -293,8 +294,8 @@ def _fetch_room_watermarks(
     selects.append(
         f"(SELECT COUNT(*) || '|' || COALESCE(MAX(COALESCE(closed_ts, created_ts)),0) || '|' || "
         f"COALESCE(SUM(LENGTH(COALESCE(plan_json,''))+LENGTH(COALESCE(summary,''))+"
-        f"LENGTH(COALESCE(vision_anchor_json,''))+LENGTH({sc_pp})+LENGTH({sc_bg})+{sc_wd}),0) || '|' || "
-        f"COALESCE(GROUP_CONCAT(scope_id || ':' || state || ':' || COALESCE(closed_by,'') || ':' || {sc_wd} || ':' || {sc_pp} || ':' || {sc_dp}, ';'),'') "
+        f"LENGTH(COALESCE(vision_anchor_json,''))+LENGTH({sc_pp})+LENGTH({sc_bg})+LENGTH({sc_ls})+{sc_wd}),0) || '|' || "
+        f"COALESCE(GROUP_CONCAT(scope_id || ':' || state || ':' || COALESCE(closed_by,'') || ':' || {sc_wd} || ':' || {sc_pp} || ':' || {sc_dp} || ':' || {sc_ls}, ';'),'') "
         f"FROM scopes WHERE root_swarm_id=?)"
     )
     params.append(root_id)
@@ -398,9 +399,14 @@ def _fetch_room_watermarks(
     else:
         selects.append("'0|0|0|0|0'")
 
-    # 8. governance (audit_chain, pending_external_actions, merge_queue, campaigns, epochs, backlog_items)
+    # 8. governance (audit_chain, pending_external_actions, merge_queue, campaigns, epochs, backlog_items) — tenant-scoped!
     if "audit_chain" in tables:
-        selects.append("(SELECT COUNT(*) || '|' || COALESCE(MAX(seq),0) FROM audit_chain)")
+        ac_cols = cols_map.get("audit_chain", set())
+        if "scope_id" in ac_cols:
+            selects.append(f"(SELECT COUNT(*) || '|' || COALESCE(MAX(seq),0) FROM audit_chain WHERE {in_clause})")
+            params.extend(in_params)
+        else:
+            selects.append("(SELECT COUNT(*) || '|' || COALESCE(MAX(seq),0) FROM audit_chain)")
     else:
         selects.append("'0|0'")
     if "pending_external_actions" in tables:
@@ -441,13 +447,36 @@ def _fetch_room_watermarks(
     else:
         selects.append("'0|0'")
     if "epochs" in tables:
-        selects.append("(SELECT COUNT(*) || '|' || COALESCE(MAX(rowid),0) FROM epochs)")
+        ep_cols = cols_map.get("epochs", set())
+        if "scope_id" in ep_cols:
+            selects.append(f"(SELECT COUNT(*) || '|' || COALESCE(MAX(rowid),0) FROM epochs WHERE {in_clause})")
+            params.extend(in_params)
+        elif "campaign_id" in ep_cols and "campaigns" in tables:
+            camp_cols_e = cols_map.get("campaigns", set())
+            if "root_swarm_id" in camp_cols_e:
+                selects.append(
+                    "(SELECT COUNT(*) || '|' || COALESCE(MAX(e.rowid),0) FROM epochs e "
+                    "JOIN campaigns c ON c.campaign_id=e.campaign_id WHERE c.root_swarm_id=?)"
+                )
+                params.append(root_id)
+            else:
+                selects.append("(SELECT COUNT(*) || '|' || COALESCE(MAX(rowid),0) FROM epochs)")
+        else:
+            selects.append("(SELECT COUNT(*) || '|' || COALESCE(MAX(rowid),0) FROM epochs)")
     else:
         selects.append("'0|0'")
     if "backlog_items" in tables:
         bi_cols = cols_map.get("backlog_items", set())
-        bi_upd = "COALESCE(MAX(updated_ts),0)" if "updated_ts" in bi_cols else "0"
-        selects.append(f"(SELECT COUNT(*) || '|' || {bi_upd} FROM backlog_items)")
+        bi_upd = "COALESCE(MAX(b.updated_ts),0)" if "updated_ts" in bi_cols else "0"
+        bi_upd_plain = "COALESCE(MAX(updated_ts),0)" if "updated_ts" in bi_cols else "0"
+        if "campaign_id" in bi_cols and "campaigns" in tables and "root_swarm_id" in cols_map.get("campaigns", set()):
+            selects.append(
+                f"(SELECT COUNT(*) || '|' || {bi_upd} FROM backlog_items b "
+                f"JOIN campaigns c ON c.campaign_id=b.campaign_id WHERE c.root_swarm_id=?)"
+            )
+            params.append(root_id)
+        else:
+            selects.append(f"(SELECT COUNT(*) || '|' || {bi_upd_plain} FROM backlog_items)")
     else:
         selects.append("'0|0'")
     if "workstreams" in tables:

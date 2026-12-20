@@ -61,7 +61,7 @@ _SIGNAL_CRITERIA: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
         "A required heading is missing, a table row has a ragged cell count, or [TODO]/Lorem ipsum remains",
     ),
     (
-        re.compile(r"\b(?:pptx|slide\s+deck|slide\s+count|slides?\s+(?:deck|outline|presentation)|presentation\s+deck|keynote|powerpoint|deck)\b", re.IGNORECASE),
+        re.compile(r"\b(?:pptx|slide\s+deck|slide\s+count|slides?\s+(?:deck|outline|presentation)|presentation\s+deck|keynote|powerpoint)\b", re.IGNORECASE),
         "slide_density",
         "Slides match the outline, contain no blank template slides, and stay within readable word density",
         "Slide count differs from the outline, a slide is blank/template-only, or a slide exceeds 400 words",
@@ -78,7 +78,12 @@ _SIGNAL_CRITERIA: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
         "Anti-slop patterns remain, a percentage/total sums past 100%, or an equation in prose evaluates false",
     ),
     (
-        re.compile(r"\b(?:tests?|pytest|code|implement|refactor|bug|fix|api|function|script)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:tests?|pytest|implement|refactor|bug|api|function|script)\b"
+            r"|\bfix\s+(?:the\s+)?(?:bug|crash|error|test|build|regression|issue|code|handler|parser)\b"
+            r"|\bcode\b(?!\s+of\s+conduct\b)",
+            re.IGNORECASE,
+        ),
         "executable_proof",
         "The implementation compiles and the targeted automated check exits 0 on the final tree",
         "Compilation fails, a targeted test fails, or the verification command reports a non-zero exit",
@@ -306,7 +311,14 @@ def evolve_rubric(
             if not flat or _CLEAN_NOOP_RE.match(flat):
                 continue
             lower = flat.lower()
-            if lower in known_falsifiers or lower in known_criteria:
+            if len(lower) >= 12 and (lower in known_falsifiers or lower in known_criteria):
+                continue
+            elif any(
+                lower == str(c.get("falsifier") or "").strip().lower()
+                or lower == str(c.get("criterion") or "").strip().lower()
+                or lower == f"the {source} recurs in the next verification pass: {lower}"
+                for c in criteria
+            ):
                 continue
             cid = _next_cid(criteria)
             item = _criterion(
@@ -378,8 +390,19 @@ def write_rubric(project_root: Any, rubric: dict[str, Any], *, filename: str = "
         if not root_text:
             return {"ok": False, "error": "project_root is required"}
         doc = rubric if isinstance(rubric, dict) else {}
-        base = Path(root_text)
-        target = base / ".swarm" / "rubrics" / (filename or f"{doc.get('slug') or 'task'}.md")
+        base = Path(root_text).resolve()
+        rubrics_dir = (base / ".swarm" / "rubrics").resolve()
+        raw_name = str(filename or "").strip()
+        if raw_name:
+            safe_name = Path(raw_name).name
+            if not safe_name or safe_name in (".", "..") or safe_name != raw_name.replace("\\", "/").split("/")[-1]:
+                return {"ok": False, "error": "invalid rubric filename"}
+            if ".." in raw_name.replace("\\", "/").split("/") or "/" in raw_name or "\\" in raw_name:
+                return {"ok": False, "error": "rubric filename must not contain path traversal"}
+        else:
+            safe_name = f"{_slug(doc.get('slug') or 'task')}.md"
+        target = (rubrics_dir / safe_name).resolve()
+        target.relative_to(rubrics_dir)
         target.parent.mkdir(parents=True, exist_ok=True)
         text = render_rubric_markdown(doc)
         target.write_text(text, encoding="utf-8")
@@ -389,24 +412,89 @@ def write_rubric(project_root: Any, rubric: dict[str, Any], *, filename: str = "
 
 
 def evaluate_rubric(rubric: dict[str, Any], evidence: Iterable[Any] = (), failures: Iterable[Any] = ()) -> dict[str, Any]:
-    """Lightweight evidence map: mark criteria with matching failure text failed."""
+    """Map failures and evidence strictly per-criterion (never global pass on 1 string)."""
     doc = rubric if isinstance(rubric, dict) else {}
     fail_items = [
-        str(f.get("detail") or f.get("message") or f.get("check") or "") if isinstance(f, dict) else str(f or "")
+        f if isinstance(f, dict) else {"message": str(f or "")}
         for f in (failures or ())
     ]
-    fail_text = " ".join(fail_items).lower()
-    evidence_list = [str(e).strip() for e in (evidence or ()) if str(e or "").strip()]
+    fail_text = " ".join(
+        str(f.get("detail") or f.get("message") or f.get("check") or "").lower()
+        for f in fail_items
+    )
+    ev_by_id: dict[str, str] = {}
+    ev_by_key: dict[str, str] = {}
+    ev_texts: list[str] = []
+    if isinstance(evidence, dict):
+        for k, v in evidence.items():
+            txt = str(v or "").strip()
+            if not txt:
+                continue
+            lk = str(k or "").strip().lower()
+            if re.fullmatch(r"c\d+", lk):
+                ev_by_id[lk] = txt
+            else:
+                ev_by_key[lk] = txt
+    else:
+        for raw in evidence or ():
+            if isinstance(raw, dict):
+                cid = str(raw.get("criterion_id") or raw.get("id") or "").strip().lower()
+                ckey = str(raw.get("key") or raw.get("check") or "").strip().lower()
+                status_raw = raw.get("status")
+                ok_raw = raw.get("ok")
+                detail = str(raw.get("evidence") or raw.get("detail") or raw.get("message") or "").strip()
+                if status_raw in ("failed", "fail") or ok_raw is False:
+                    fail_items.append({"criterion_id": cid, "key": ckey, "message": detail or ckey or cid})
+                    continue
+                if status_raw in ("satisfied", "pass", "passed") or ok_raw is True or detail:
+                    if cid:
+                        ev_by_id[cid] = detail or "passed"
+                    if ckey:
+                        ev_by_key[ckey] = detail or "passed"
+            else:
+                txt = str(raw or "").strip()
+                if txt:
+                    ev_texts.append(txt.lower())
+
     results: list[dict[str, Any]] = []
     for item in doc.get("criteria") or []:
-        key = str(item.get("key") or "").lower()
+        cid_raw = str(item.get("id") or "")
+        cid = cid_raw.strip().lower()
+        key_raw = str(item.get("key") or "")
+        key = key_raw.strip().lower()
+        key_phrase = key.replace("_", " ")
         item_ev = str(item.get("evidence") or "").strip()
-        status = "unverified"
-        if key and key.replace("_", " ") in fail_text:
+
+        matched_fail = any(
+            (cid and str(f.get("criterion_id") or f.get("id") or "").strip().lower() == cid)
+            or (key and str(f.get("key") or f.get("check") or "").strip().lower() == key)
+            for f in fail_items
+        )
+        if not matched_fail and (
+            (cid and re.search(rf"\b{re.escape(cid)}\b", fail_text))
+            or (key_phrase and key_phrase in fail_text)
+        ):
+            matched_fail = True
+
+        matched_ev = bool(item_ev)
+        if not matched_ev and cid and cid in ev_by_id:
+            matched_ev = True
+        if not matched_ev and key and (key in ev_by_key or key_phrase in ev_by_key):
+            matched_ev = True
+        if not matched_ev and ev_texts:
+            matched_ev = any(
+                (cid and re.search(rf"\b{re.escape(cid)}\b", txt))
+                or (key_phrase and key_phrase in txt)
+                for txt in ev_texts
+            )
+
+        if matched_fail:
             status = "failed"
-        elif item_ev or evidence_list:
+        elif matched_ev:
             status = "satisfied"
-        results.append({"id": item.get("id"), "key": item.get("key"), "status": status})
+        else:
+            status = "unverified"
+        results.append({"id": cid_raw or None, "key": key_raw or None, "status": status})
     return {
         "ok": all(r["status"] != "failed" for r in results),
         "results": results,

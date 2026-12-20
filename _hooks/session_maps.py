@@ -798,19 +798,34 @@ def _forget_session_bindings(*session_ids: str, conversation_id: str = "") -> di
     return out
 
 
-def _on_session_delete(*, session_id: str = "", conversation_id: str = "", **_: Mapping) -> None:
-    """``on_session_delete``: an instant tombstone, so a deleted chat leaves nothing live."""
+def _on_session_delete(
+    *,
+    session_id: str = "",
+    conversation_id: str = "",
+    deleted_ids: Any = None,
+    **_: Mapping,
+) -> None:
+    """``on_session_delete``: instant tombstone for single or bulk ``deleted_ids`` deletes."""
     try:
-        sid = str(session_id or "").strip()
-        if not sid:
+        ids: list[str] = []
+        primary = str(session_id or "").strip()
+        if primary:
+            ids.append(primary)
+        if isinstance(deleted_ids, (list, tuple, set)):
+            for item in deleted_ids:
+                s = str(item or "").strip()
+                if s and s not in ids:
+                    ids.append(s)
+        if not ids:
             return
-        _clear_opt_in(sid)
-        _clear_seen_steers(sid)
-        _clear_rearm(sid)
-        _clear_non_swarm_seen(sid)
-        _nudged_turn_clear(sid)
-        _turn_mut_clear(sid)
-        _forget_session_bindings(sid, conversation_id=conversation_id)
+        for sid in ids:
+            _clear_opt_in(sid)
+            _clear_seen_steers(sid)
+            _clear_rearm(sid)
+            _clear_non_swarm_seen(sid)
+            _nudged_turn_clear(sid)
+            _turn_mut_clear(sid)
+            _forget_session_bindings(sid, conversation_id=conversation_id if sid == primary else "")
     except Exception:
         return
 
@@ -828,11 +843,10 @@ def _on_session_finalize(*, session_id: str = "", conversation_id: str = "", **_
 
 
 def _deliver_to_session(ctx: Any, session_id: str, text: str) -> dict[str, Any]:
-    """Deliver one message to a chat in either isolation mode.
+    """Deliver one agent turn to a session via ``ctx.inject_message``.
 
-    ``plugins.isolation: host`` runs the plugin out of process: ``ctx.emit_to_session`` is the
-    only delivery path (``inject_message`` needs the in-process agent). ``in_process`` keeps
-    ``inject_message``, which schedules the turn. Never raises; the outcome is reported.
+    Note: Hermes v1.0.8 ``ctx.emit_to_session(session_id, event, payload=None)`` pushes
+    a viewer UI event (NOT a chat turn), so passing prompt text as ``event`` was invalid.
     """
     out: dict[str, Any] = {"ok": False, "mode": "", "session_id": str(session_id or "")}
     sid = str(session_id or "").strip()
@@ -841,16 +855,6 @@ def _deliver_to_session(ctx: Any, session_id: str, text: str) -> dict[str, Any]:
         out["error"] = "no session or no text"
         return out
     room = _room_key_for_session(sid)
-    emit = getattr(ctx, "emit_to_session", None) if ctx is not None else None
-    if callable(emit):
-        targets = [sid, room] if room and room != sid else [sid]
-        for target in targets:
-            try:
-                if emit(target, body) is not False:
-                    out.update({"ok": True, "mode": "emit_to_session", "target": target})
-                    return out
-            except Exception:
-                continue
     inject = getattr(ctx, "inject_message", None) if ctx is not None else None
     if callable(inject):
         for target in [room or sid, sid]:
@@ -860,5 +864,5 @@ def _deliver_to_session(ctx: Any, session_id: str, text: str) -> dict[str, Any]:
                     return out
             except Exception:
                 continue
-    out["error"] = "host has no delivery path for this session"
+    out["error"] = "host has no inject_message delivery path for this session"
     return out

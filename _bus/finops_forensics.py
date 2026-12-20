@@ -311,8 +311,11 @@ def finops_token_role_sums(seats: Any, total_tokens: Any = None) -> dict[str, in
     return buckets
 
 
-def _ff_overhead_ratio(totals: Mapping[str, Any]) -> float:
+def _ff_overhead_ratio(totals: Mapping[str, Any]) -> float | None:
     total = _ff_tokens_total(totals)
+    domain_calls = int(totals.get("domain_tool_calls") or 0)
+    if total <= 0 or domain_calls <= 0:
+        return None
     overhead = int(totals.get("orchestrator_seat_tokens") or 0) + int(totals.get("protocol_turn_tokens") or 0)
     return round(overhead / max(1, total), 6)
 
@@ -1206,7 +1209,7 @@ def finops_compute_bounded_idle_gap(
             # lacked timestamps or ended before its stop event.
             with contextlib.suppress(Exception):
                 srows = conn.execute(
-                    "SELECT COALESCE(started_ts, 0.0) AS start_ts, COALESCE(completed_ts, 0.0) AS done_ts"
+                    "SELECT COALESCE(started_ts, 0.0) AS start_ts, COALESCE(ended_ts, 0.0) AS done_ts"
                     " FROM steps WHERE scope_id = ?",
                     (sid,),
                 ).fetchall()

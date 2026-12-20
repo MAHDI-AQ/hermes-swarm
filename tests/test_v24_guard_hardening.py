@@ -318,8 +318,9 @@ def test_nc3_b07_oracle_real_schema_roles_and_scoped_judge_scratch(guard_env):
             args={"path": str(scratch_d / "repro.py"), "content": "print('ok')"},
             session_id=ver_sid,
         )
-        # v0.31.0 Cut 3: read-only verifier cannot invoke mutating write_file tools.
-        assert isinstance(blk_scratch, dict) and blk_scratch.get("action") == "block"
+        # EL-02 (v0.31.1): verifier may write probes/reports inside its own scratch_dir
+        # (never inside project_root, checked right below).
+        assert blk_scratch is None or (isinstance(blk_scratch, dict) and blk_scratch.get("action") != "block"), blk_scratch
         blocked_proj = ctx.hooks["pre_tool_call"](
             tool_name="write_file",
             args={"path": str(proj / "src" / "app.py"), "content": "x = 1"},

@@ -862,7 +862,7 @@ def wake_member(
             _db_write(
                 conn,
                 lambda: conn.execute(
-                    "UPDATE roster SET state = 'waiting', pending_wake = 0, stopped_ts = ? "
+                    "UPDATE roster SET state = 'cancelled', pending_wake = 0, stopped_ts = ? "
                     "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
                     (time.time(), scope_id, canon_child),
                 ),
@@ -871,26 +871,26 @@ def wake_member(
         target_step_id = int(info.get("step_id") or 0)
         if target_step_id:
             st_row = _step_fetch(conn, scope_id, target_step_id)
-            if st_row and str(st_row.get("status") or "") in ("pending", "active", "waiting", "failed", "blocked"):
-                _mark_step_terminal(conn, scope_id, target_step_id, "skipped")
+            if st_row and str(st_row.get("status") or "") in ("pending", "active", "waiting"):
+                _mark_step_terminal(conn, scope_id, target_step_id, "cancelled")
                 _release_holder_claims(conn, scope_id, f"step:{target_step_id}")
                 if not cancelled:
                     cancelled = True
-                    method = "step_skipped"
+                    method = "step_cancelled"
         clean_lbl = (target or "").lstrip("@").strip()
         if clean_lbl:
             stale_lane_rows = conn.execute(
                 "SELECT step_id FROM steps WHERE scope_id = ? AND (LOWER(lane_key) = LOWER(?) OR LOWER(name) = LOWER(?)) "
-                "AND status IN ('pending', 'active', 'waiting', 'failed', 'blocked')",
+                "AND status IN ('pending', 'active', 'waiting')",
                 (scope_id, clean_lbl, clean_lbl),
             ).fetchall()
             for slr in stale_lane_rows:
                 sl_id = int(slr["step_id"])
-                _mark_step_terminal(conn, scope_id, sl_id, "skipped")
+                _mark_step_terminal(conn, scope_id, sl_id, "cancelled")
                 _release_holder_claims(conn, scope_id, f"step:{sl_id}")
                 cancelled = True
                 if method == "none":
-                    method = "step_skipped"
+                    method = "step_cancelled"
         signal_board_event()
         return {
             "ok": True,

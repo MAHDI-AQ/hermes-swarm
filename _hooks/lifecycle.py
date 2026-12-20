@@ -1566,6 +1566,10 @@ def _on_session_reset(*, session_id: str = "", old_session_id: str = "", session
             canon = _rs._tip_alias_get(sid) or sid
             coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
             _rs._clear_live_activity(canon, sid, reason="session_reset")
+            with contextlib.suppress(Exception):
+                _rs._session_coords_pop(canon)
+                if sid != canon:
+                    _rs._session_coords_pop(sid)
             cap = _capacity_module()
             if cap is not None:
                 bound = cap.REGISTRY.agent_for(canon) or cap.REGISTRY.agent_for(sid)
@@ -2356,11 +2360,18 @@ def _brain_fold_member_on_stop(
                 summary=summary,
             )
         scope_state = str((scope or {}).get("state") or "").strip().lower() if isinstance(scope, Mapping) else ""
-        if scope_closing_or_closed and (scope_state == "closed" or (isinstance(scope, Mapping) and scope.get("closed_ts"))):
+        closed_by = str((scope or {}).get("closed_by") or "").strip().lower() if isinstance(scope, Mapping) else ""
+        is_cancelled_scope = scope_state == "cancelled" or closed_by in ("user_stop", "cancelled", "cancel", "force_stop")
+        if (
+            scope_closing_or_closed
+            and not is_cancelled_scope
+            and (scope_state == "closed" or (isinstance(scope, Mapping) and scope.get("closed_ts")))
+        ):
+            # EL-03: never default missing `verified` column to True; cancelled scopes never fold verified=True.
             brain_on_scope_close(
                 conn,
                 scope_id,
-                result={"verified": bool((scope or {}).get("verified", True)), "summary": summary} if isinstance(scope, Mapping) else {},
+                result={"verified": bool((scope or {}).get("verified") is True), "summary": summary} if isinstance(scope, Mapping) else {"verified": False},
                 summary=summary,
             )
     except Exception as exc:

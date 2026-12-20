@@ -35,16 +35,25 @@ def _batch_primary_gate(args: dict[str, Any], session_id: str, profiles: list[An
             root_owner = str((root_sc or sc).get("owner_session") or "")
             scope_owner = str(sc.get("owner_session") or "")
             canon = _t._canonical_session(conn, sid, session_id) if session_id else ""
-            if canon and canon not in {root_owner, scope_owner}:
+            if not canon:
+                return (
+                    "Caller session_id is required to spawn teammates.",
+                    "unauthorized",
+                )
+            if canon not in {root_owner, scope_owner}:
                 caller_m = _t._bus.member_row(conn, sid, canon) or _t._bus.roster_find_in_tree(conn, root_id, canon)
-                if caller_m is not None:
-                    c_role = str(caller_m.get("role_profile") or "").strip().lower()
-                    if not _t._driver.is_coordinator_role(c_role):
-                        return (
-                            f"Only @coordinator or @lead may spawn teammates (your role is {c_role or 'worker'!r}). "
-                            "Post spawn requests to @coordinator via hive_post.",
-                            "unauthorized",
-                        )
+                if caller_m is None:
+                    return (
+                        "Caller is not authorized to spawn teammates in this scope.",
+                        "unauthorized",
+                    )
+                c_role = str(caller_m.get("role_profile") or "").strip().lower()
+                if not _t._driver.is_coordinator_role(c_role):
+                    return (
+                        f"Only @coordinator or @lead may spawn teammates (your role is {c_role or 'worker'!r}). "
+                        "Post spawn requests to @coordinator via hive_post.",
+                        "unauthorized",
+                    )
             if all_coord or has_parent_arg or sc.get("parent_scope_id"):
                 return "", ""
             if not (canon and root_owner and canon == root_owner):

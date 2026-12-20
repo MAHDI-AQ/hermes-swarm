@@ -97,6 +97,26 @@ substitute. Follow the full runbook and report template in
 
 Any convention meant to survive sessions must be written here, not just stated in chat. A rule that lives only in a conversation is not durable.
 
+## Engineering Lessons & Meta-RSI Loop
+
+Full catalog, root-cause analyses, and CI gates live in [`docs/ENGINEERING-LESSONS.md`](docs/ENGINEERING-LESSONS.md) (`EL-01`–`EL-12`). Every mistake or audit finding runs through our Recursive Self-Improvement loop: **Observe (exact `file:line`) → Classify (`EL-XX`) → Generalize (systemic rule) → Codify (here if durable) → Gate (automated test/static check) → Re-Audit**.
+
+Before modifying or shipping code, enforce these durable rules:
+
+1. **Greenfield vs. vanished watchdogs (`EL-01`):** Never pause/alert on absence of a path never observed on disk (`root_ever_seen_ts > 0`); respect grace periods, ensure watchdog-owned pauses auto-recover on restore, and never climb from a greenfield subfolder into a parent git repo.
+2. **Role capability = prompt SSOT (`EL-02`):** Never instruct a seat to do what `pre_tool` or the handler blocks. Judges are read-only on `project_root`, may write probes/reports inside their own `scratch_dir` (unless disabled by policy), and may submit `outcome="blocked"`. Never silently downgrade caller arguments (`paths=` on judges, `steps=` with `needs_coordinator=True`, or judges batched with writers lacking `depends_on`).
+3. **Terminal state hygiene (`EL-03`):** `stop`/`cancel` ≠ `close`. User cancel sets `state="cancelled"`, `user_stopped=True`, `closed_by="user_stop"`, never runs merge/integration, never folds `verified=True`, fences `_LAUNCHING` + timers/retries, releases claims even when `keys` is empty, never reopens `closing`/`cancelled` scopes, suppresses `Approve & land` CTAs, and renders neutral `⊘ Cancelled` (never green `✓`).
+4. **Live host contract verification (`EL-04`):** Declare only actively used capabilities in `plugin.yaml`, signature-check every `ctx.*` call and hook handler against the installed host SDK/API (handle `deleted_ids`), never swallow `TypeError`/denials silently or fake `*_posted=True`, and never auto-open the Sidecar on blank chats.
+5. **Empty state vs. auth error (`EL-05`):** On read routes, `not ref` returns `200 no_room`; reserve `403 forbidden` strictly for unauthorized explicit foreign `swarm=` / `/ws`. Clients must handle both `isNoRoomState(data)` and `isNoRoomError(error)` cleanly.
+6. **Completion vs. planning metrics (`EL-06`):** Gate badges (`zero_error`, `architect`, `deep_researcher`) on *completed* work (`done_tasks >= 1`, never planned `steps.length` or `cancelled`), gate overhead ratios on `domain_tool_calls > 0`, and never show *"frozen"* when `counts.active > 0`.
+7. **Bounded UI & CSS discipline (`EL-07`):** Bound every list/zone/canvas lane with priority sort, viewport cap, overflow count, and `"Show more"` pagination for 100-agent / 20-WS scale (never silently drop items). Every emitted `.hsw-*` class must have a rule in `desktop-src/src/12-styles.js` (enforced by a static gate) and stay crisp at `22rem` (`352px`).
+8. **Cross-seat KV-cache & echo discipline (`EL-08`):** Keep Stratum-0 byte-identical across all seats (`include_schemas=False` when host sends native `tools=[]`), compact `hive_submit`/`hive_scope(launch)` echoes (`<= 1.5 KB` target), pin shared contracts once in Stratum 1, and avoid redundant `COMPASS.md`/`CHECKLIST.json` re-reads.
+9. **Windows-first process, shell & path safety (`EL-09`):** Guard every `os.kill(pid, 0)` behind `if os.name == "nt":`, set `OpenProcess.restype = ctypes.c_void_p`, pass `CREATE_NO_WINDOW` on Windows helpers, never pass POSIX `shlex.quote` into `cmd.exe`, reject WSL `System32\bash.exe`, reap child trees/hardcoded-port servers via Job Objects, escape SQLite URIs via `as_uri()`, and unlink deep junctions + clear readonly bits on worktree cleanup.
+10. **Adversarial audit before live testing (`EL-10`):** Before live runs or release cuts, execute **Registry → Parallel Adversarial Interrogation (Chaos, Security, Windows/Scale, UI/UX, Prompt/Tokens, Host Contract) → Disjoint Fix & CI Gates → Re-Audit**.
+11. **Bounded scale, concurrency & exact enums (`EL-11`, `EL-12`):** Never mutate live executor `_max_workers`, hold SQLite conns across semaphore waits, or slice shard lists (`[:64]`); validate args before creating scopes; enforce tenant `WHERE scope_id IN (...)` on every read; align token accounting across stores; match verdicts by exact canonical enum (never `"PASS" in s.upper()`); never turn `self_verdict: true` / `FAIL` green.
+
+When a new failure class occurs, append `EL-XX` to `docs/ENGINEERING-LESSONS.md`, add/tighten its durable rule above, and pair it with a failing-first test or static CI gate.
+
 ## Invariants
 
 - **100% Plugin-Only**: Zero edits to `hermes-agent` core. A plugin loads once per session: code changes require a new chat, config changes require a gateway restart.

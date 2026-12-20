@@ -1769,10 +1769,26 @@ def _ensure_submodules(repo_root: str | os.PathLike[str], *, timeout: int = 180)
     return {"ok": True, "submodules": True, "initialised": missing}
 
 
+def _rmtree_clear_readonly(wt_dir: str) -> None:
+    """Remove a directory tree on Windows/POSIX, clearing read-only bits safely."""
+    import stat
+    import sys
+
+    def _on_exc(func: Any, path: str, _exc: BaseException) -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(wt_dir, onexc=_on_exc)
+    else:
+        shutil.rmtree(wt_dir, onerror=lambda fn, p, _ei: _on_exc(fn, p, OSError()))
+
+
 def _remove_worktree_dir_force(wt_dir: str) -> None:
     _unlink_worktree_junctions(wt_dir)
     with contextlib.suppress(OSError):
-        shutil.rmtree(wt_dir)
+        _rmtree_clear_readonly(wt_dir)
 
 
 def _add_worktree_native(project_root: str, wt_dir: str, *args: str) -> subprocess.CompletedProcess[Any]:
@@ -1819,7 +1835,7 @@ def _remove_single_worktree(project_root: str, wt_dir: str, branch_name: str = "
                     rm = _run_git(project_root, ["worktree", "remove", "--force", wt_dir])
             _unlink_worktree_junctions(wt_dir)
             with contextlib.suppress(OSError):
-                shutil.rmtree(wt_dir, ignore_errors=True)
+                _rmtree_clear_readonly(wt_dir)
             prune = _run_git(project_root, ["worktree", "prune"])
             result["pruned"] = prune.returncode == 0
             if os.path.isdir(wt_dir):
@@ -1839,7 +1855,7 @@ def _remove_single_worktree(project_root: str, wt_dir: str, branch_name: str = "
         return result
     _unlink_worktree_junctions(wt_dir)
     with contextlib.suppress(OSError):
-        shutil.rmtree(wt_dir, ignore_errors=True)
+        _rmtree_clear_readonly(wt_dir)
     sidecar = f"{os.path.abspath(wt_dir)}.meta.json"
     if os.path.isfile(sidecar):
         with contextlib.suppress(OSError):

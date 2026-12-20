@@ -161,7 +161,7 @@ def render_memory(existing: Any, lesson: str, *, role: Any = "coder") -> tuple[s
         text = f"{header}\n\n{line}\n"
     else:
         base = current.rstrip("\n")
-        if header not in existing_lines and role_slug(role) not in current:
+        if header not in existing_lines:
             base = f"{header}\n\n{base}"
         text = f"{base}\n{line}\n"
     return text, True

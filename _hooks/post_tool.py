@@ -1095,17 +1095,24 @@ def _on_post_tool_call_inner(
                             target_arg = str(_rs._args_dict(em_args).get("target") or "").strip().lstrip("@*")
                             if target_arg.lower() in ("", "scope", "all"):
                                 _rs.mark_swarm_opt_out(session_id)
+                                with contextlib.suppress(Exception):
+                                    _rs._session_coords_pop(session_id)
                             _rs._mark_recent_swarm_session(session_id)
                         elif em_name == "hive_scope" and act_arg == "close":
                             sc_id = str(res_map.get("scope_id") or (coords[1] if coords else "")).strip()
                             if sc_id:
                                 _rs.flush_scope_usage_buffer(sc_id, session_id=session_id, force=True)
                             _rs._clear_swarm_discovery(session_id)
+                            with contextlib.suppress(Exception):
+                                _rs._session_coords_pop(session_id)
                             _rs._mark_recent_swarm_session(session_id)
                         elif em_name == "hive_scope" and act_arg in ("suspend", "resume"):
                             sc_id = str(res_map.get("scope_id") or (coords[1] if coords else "")).strip()
                             if sc_id:
                                 _rs.set_scope_suspended(sc_id, act_arg == "suspend")
+                            if act_arg == "suspend":
+                                with contextlib.suppress(Exception):
+                                    _rs._session_coords_pop(session_id)
                 elif (
                     em_name in _rs._DISCOVERY_TOOL_NAMES
                     and str(kwargs.get("platform") or "").strip().lower() != "subagent"

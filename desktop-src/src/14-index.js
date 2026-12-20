@@ -92,6 +92,13 @@ const HermesSwarmPlugin = {
           }
         }
         if (
+          evtName === 'scope.opened' ||
+          evtName === 'scope_opened' ||
+          (typeof isScopeReopenEvent === 'function' && isScopeReopenEvent(evtName))
+        ) {
+          placementController.notifyRoomAvailable()
+        }
+        if (
           evtName.startsWith('board.') ||
           evtName.startsWith('lifecycle.') ||
           evtName.startsWith('scope.') ||
@@ -275,11 +282,10 @@ const HermesSwarmPlugin = {
       if (typeof stopSet === 'function') ctx.onDispose(stopSet)
     }
 
-    // Initial placement sync: if default/saved placement is 'sidecar', open the right tool-panel
-    // tab beside native Overview (keeping native Overview untouched).
-    if (resolveEffectivePlacement(getCurrentPlacement()) === 'sidecar') {
-      placementController.openSidecar()
-    } else {
+    // INV-B4: never auto-open an empty Sidecar pane on a cold chat with no active swarm.
+    // The Sidecar opens automatically when a room appears (`scope.opened` / `notifyRoomAvailable`),
+    // or on demand via StatusBar pill, companion pill, `mod+alt+s`, Settings, or `⌘K`.
+    if (resolveEffectivePlacement(getCurrentPlacement()) !== 'sidecar') {
       placementController.closeSidecar()
     }
 

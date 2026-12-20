@@ -1223,6 +1223,12 @@ def _submit_persistent_child_turn(
                         ):
                             is_unblocker = True
             if not (is_coord_worker or is_unblocker):
+                # Never hold an open SQLite connection across blocking semaphore waits (100-worker scaling).
+                if worker_close and worker_conn is not None:
+                    with contextlib.suppress(Exception):
+                        worker_conn.close()
+                worker_conn = None
+                conn = None
                 cd_rem = _aimd_cooldown_remaining_s()
                 if cd_rem > 0.0:
                     time.sleep(min(cd_rem, 5.0))
@@ -1232,6 +1238,9 @@ def _submit_persistent_child_turn(
                 leaf_acq = True
             sem_scope.acquire(0 if (is_coord_worker or is_unblocker) else _max_scope_active_workers_cap(ctx))
             scope_acq = True
+            if worker_conn is None:
+                worker_conn, worker_close = _connect_for_scope(worker_db)
+                conn = worker_conn
 
             extra_queued_texts: list[str] = []
             with _RUNNERS_LOCK:
@@ -1279,10 +1288,12 @@ def _submit_persistent_child_turn(
             sc_now = sc_now or _bus.scope_get(conn, scope_id)
             m_now = m_now or _bus.member_row(conn, scope_id, canon_sid)
             if not sc_now or sc_now.get("state") != "open" or sc_now.get("closed_ts"):
+                sc_state_low = str((sc_now or {}).get("state") or "").strip().lower()
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if callable(rollback_fn) and m_now and m_now.get("state") == "active":
+                    next_st = "cancelled" if sc_state_low in ("cancelled", "canceled", "retired") else "waiting"
                     with contextlib.suppress(Exception):
-                        rollback_fn(conn, scope_id, canon_sid, next_state="waiting", summary="scope closed/closing before start")
+                        rollback_fn(conn, scope_id, canon_sid, next_state=next_st, summary="scope closed/cancelled before start")
                 return
             if not m_now or m_now.get("state") != "active":
                 return

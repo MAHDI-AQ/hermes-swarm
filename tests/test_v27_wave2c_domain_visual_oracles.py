@@ -285,6 +285,8 @@ def test_visual_gate_reads_the_live_runtime_config(monkeypatch):
 def _no_browser(monkeypatch) -> None:
     monkeypatch.setattr(visual, "_playwright_ready", lambda: False)
     monkeypatch.setattr(visual, "_BINARY_PATHS", ())
+    if hasattr(visual, "_ms_playwright_bins"):
+        monkeypatch.setattr(visual, "_ms_playwright_bins", lambda _env=None: [])
     monkeypatch.setattr(visual.shutil, "which", lambda *_a, **_kw: None)
 
 

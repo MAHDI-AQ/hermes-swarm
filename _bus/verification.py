@@ -1995,6 +1995,9 @@ _DOCS_PATH_RE = re.compile(r"(\.(?:md|mdx|rst|txt|adoc)$|(?:^|/)(?:docs?|prose|c
 _GREEN_STATUS = frozenset({"pass", "passed", "ok", "verified", "done", "approved", "green", "success", "succeeded", "exit=0"})
 _RED_STATUS = frozenset({"fail", "failed", "error", "rejected", "blocked", "changes_requested", "critical", "red", "denied", "exit!=0"})
 _YELLOW_STATUS = frozenset({"pending", "open", "needs_review", "in_progress", "running", "review", "warn", "warning", "yellow"})
+_CANCELLED_STATUS = frozenset({"cancelled", "canceled", "skipped"})
+_AZ_ITEM_CAP_PER_ZONE = 20
+_AZ_CD_PREFIX_RE = re.compile(r"^\s*(?:\$\s*)?(?:cd\s+[^&;\n]+?&&\s*)+", re.IGNORECASE)
 
 _DEFAULT_MOMENTUM_CHIPS = (
     {"id": "approve_all", "label": "Approve & land", "action": "approve_all", "tone": "primary"},
@@ -2269,6 +2272,10 @@ def _az_zone_for(item: dict[str, Any]) -> str:
             return "red"
     if kind in ("parked_followup", "out_of_scope_file", "prose_bloat", "deletion", "deleted_file", "auth", "security", "money", "math", "legal", "risk", "blocker", "failed_check"):
         return "red"
+    if item.get("self_verdict") is True and str(item.get("verdict") or item.get("status") or "").strip().lower() in _RED_STATUS:
+        return "red"
+    if item.get("verifies") is False and status not in _GREEN_STATUS:
+        return "red" if status in _RED_STATUS else "yellow"
     if status in _RED_STATUS:
         return "red"
     if int(item.get("deleted") or item.get("deletions") or 0) > 0:
@@ -2294,16 +2301,24 @@ def _az_zone_for(item: dict[str, Any]) -> str:
     return "yellow"
 
 
+def _az_clean_shell_preview(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = _AZ_CD_PREFIX_RE.sub("", s).strip()
+    return s[:220]
+
+
 def _az_normalize_item(raw: Any, idx: int, zone: str) -> dict[str, Any]:
     item = dict(raw) if isinstance(raw, dict) else {"title": str(raw or ""), "detail": str(raw or "")}
-    title = str(item.get("title") or item.get("label") or item.get("name") or item.get("path") or item.get("file") or item.get("kind") or f"Item {idx}").strip() or f"Item {idx}"
-    detail = str(item.get("detail") or item.get("body") or item.get("summary") or item.get("message") or item.get("reason") or "").strip()
+    title = _az_clean_shell_preview(str(item.get("title") or item.get("label") or item.get("name") or item.get("path") or item.get("file") or item.get("kind") or f"Item {idx}").strip()) or f"Item {idx}"
+    detail = _az_clean_shell_preview(str(item.get("detail") or item.get("body") or item.get("summary") or item.get("message") or item.get("reason") or "").strip())
     why = str(item.get("why") or "").strip()
     if not why:
         if zone == "red":
             why = detail or "Needs your eyes first: high-risk or assumption-bearing change."
         elif zone == "yellow":
-            why = detail or f"Why: {title} — verified context before landing."
+            why = detail or title
         else:
             why = "Verified boilerplate — safe to collapse."
     emoji = {"red": "🔴", "yellow": "🟡", "green": "🟢"}[zone]
@@ -2382,13 +2397,19 @@ def _az_items_from_receipt(receipt: Any) -> list[dict[str, Any]]:
                 st = d.get("status") or d.get("state") or d.get("verdict") or d.get("decision") or ""
                 if st and not d.get("status"):
                     d["status"] = st
+                st_low = str(d.get("status") or "").strip().lower()
+                raw_name = str(d.get("name") or d.get("title") or d.get("check") or "").strip()
+                if raw_name.lower().startswith("structured-output-"):
+                    continue
+                if st_low in _CANCELLED_STATUS:
+                    continue
                 if key == "checks" and d.get("ok") is True and not d.get("status"):
                     d["status"] = "passed"
                 if key == "checks" and d.get("ok") is False and not d.get("status"):
                     d["status"] = "failed"
-                title = str(d.get("name") or d.get("title") or d.get("check") or d.get("command") or f"{key[:-1]}")
+                title = _az_clean_shell_preview(str(d.get("name") or d.get("title") or d.get("check") or d.get("command") or f"{key[:-1]}"))
                 d.setdefault("title", title)
-                d.setdefault("detail", str(d.get("reason") or d.get("summary") or d.get("command") or ""))
+                d.setdefault("detail", _az_clean_shell_preview(str(d.get("reason") or d.get("summary") or d.get("command") or "")))
                 items.append(d)
             elif isinstance(r, str):
                 items.append({"kind": key[:-1], "title": r, "detail": r})
@@ -2461,7 +2482,7 @@ def attention_zone_receipt(
     seen_ids: set[str] = set()
     for idx, raw in enumerate(items):
         zone = _az_zone_for(raw)
-        if verified and zone == "yellow" and not _RED_TEXT_RE.search(_az_item_text(raw)):
+        if verified and zone == "yellow" and not raw.get("self_verdict") and raw.get("verifies") is not False and not _RED_TEXT_RE.search(_az_item_text(raw)):
             kind = str(raw.get("kind") or "").lower()
             if kind in ("check", "evidence", "verdict", "test", "file", "deliverable"):
                 zone = "green"
@@ -2479,23 +2500,36 @@ def attention_zone_receipt(
         "green": {"id": "green", "emoji": "🟢", "label": "🟢 Green Zone", "title": "Green Zone", "collapsed": True, "first": False},
     }
     zones = {
-        z: {**labels[z], "items": bucket[z], "count": len(bucket[z])}
+        z: {**labels[z], "items": bucket[z][:_AZ_ITEM_CAP_PER_ZONE], "count": len(bucket[z]), "truncated": max(0, len(bucket[z]) - _AZ_ITEM_CAP_PER_ZONE)}
         for z in ("red", "yellow", "green")
     }
-    chips = [dict(c) for c in (momentum_chips or [])]
-    if not chips:
-        chips = [dict(c) for c in _DEFAULT_MOMENTUM_CHIPS]
-        if parked_followups or any(it.get("kind") == "parked_followup" for it in bucket["red"]):
-            chips.insert(2, {"id": "park_followups", "label": "Park follow-ups", "action": "park_followups", "tone": "primary"})
+    receipt_cancelled = bool(
+        isinstance(receipt, dict)
+        and (
+            str(receipt.get("state") or "").strip().lower() in _CANCELLED_STATUS
+            or str(receipt.get("closed_by") or "").strip().lower() in ("cancelled", "canceled", "user_stop", "user_cancel", "aborted")
+            or receipt.get("cancelled") is True
+            or receipt.get("read_only") is True
+        )
+    )
+    if receipt_cancelled:
+        chips: list[dict[str, Any]] = []
+    else:
+        chips = [dict(c) for c in (momentum_chips or [])]
+        if not chips:
+            chips = [dict(c) for c in _DEFAULT_MOMENTUM_CHIPS]
+            if parked_followups or any(it.get("kind") == "parked_followup" for it in bucket["red"]):
+                chips.insert(2, {"id": "park_followups", "label": "Park follow-ups", "action": "park_followups", "tone": "primary"})
     return {
         "ok": True,
         "scope_id": str(scope_id or ""),
-        "verified": bool(verified),
+        "verified": bool(verified and not receipt_cancelled),
+        "read_only": receipt_cancelled,
         "order": ["red", "yellow", "green"],
         "show_first": "red",
-        "red": bucket["red"],
-        "yellow": bucket["yellow"],
-        "green": bucket["green"],
+        "red": bucket["red"][:_AZ_ITEM_CAP_PER_ZONE],
+        "yellow": bucket["yellow"][:_AZ_ITEM_CAP_PER_ZONE],
+        "green": bucket["green"][:_AZ_ITEM_CAP_PER_ZONE],
         "zones": zones,
         "counts": {"red": len(bucket["red"]), "yellow": len(bucket["yellow"]), "green": len(bucket["green"]), "total": sum(len(v) for v in bucket.values())},
         "parked_followups": list(parked_followups or []),

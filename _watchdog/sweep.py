@@ -161,6 +161,16 @@ def _run_scope(
         return []
     if int(scope.get("watchdog_muted") or 0) == 1 or int(root_scope.get("watchdog_muted") or 0) == 1:
         return []
+    # Allow auto-recovery strictly for watchdog-owned paused_workspace_missing scopes
+    # (never for user_stopped or user-paused scopes).
+    is_wd_ws_paused = _discovery._is_watchdog_workspace_pause(scope)
+    if is_wd_ws_paused:
+        ws_recover = _discovery.enforce_workspace_present(
+            conn, scope, root_scope, scope_id=scope_id, root_id=root_id, now_ts=now_ts
+        )
+        if ws_recover is not None and ws_recover.get("restored"):
+            return [ws_recover["action"]] if ws_recover.get("action") else []
+        return []
     # TOPO-07: a suspended scope (or one under a suspended root) is deliberately parked by the
     # operator. Nudging, requeueing or abandoning lanes there would fight the pause, so the
     # watchdog stays out of the whole tree until a resume lands in SQLite.
@@ -196,14 +206,13 @@ def _run_scope(
 
     if not b.is_explicit_swarm_scope_row(scope_id, scope.get("loop_spec_json"), root_id):
         return []
-    # LIFE2-07: a project root that moved or vanished cannot verify or land any work, so the
-    # scope is paused (never closed) once and the normal rules stay out of it. Checked before
-    # the grace window: a misconfigured open is reported immediately, not 20s later.
-    ws_guard = _discovery.enforce_workspace_present(conn, scope, root_scope, scope_id=scope_id, root_id=root_id, now_ts=now_ts)
-    if ws_guard is not None:
-        return [ws_guard["action"]] if ws_guard.get("action") else []
     if float(scope.get("created_ts") or 0.0) > now_ts - scope_grace_s:
         return []
+    # LIFE2-07: checked AFTER scope_grace_s and only pauses roots previously observed on disk
+    # (root_ever_seen_ts > 0), so greenfield subfolders never self-pause at launch.
+    ws_guard = _discovery.enforce_workspace_present(conn, scope, root_scope, scope_id=scope_id, root_id=root_id, now_ts=now_ts)
+    if ws_guard is not None and ws_guard.get("skip"):
+        return [ws_guard["action"]] if ws_guard.get("action") else []
     if b.scope_has_open_human_escalation(conn, scope_id):
         return []
     if root_id != scope_id and (root_scope.get("state") != "open" or root_scope.get("closed_ts") or b.scope_has_open_human_escalation(conn, root_id)):
@@ -415,6 +424,8 @@ def _run_scope(
     for st in steps:
         if st.get("status") != "active":
             continue
+        if _is_superseded_step(st, steps):
+            continue
         esc = _state._parse_json_obj(st.get("escalation_json"))
         if esc.get("state") == "open":
             continue
@@ -427,6 +438,14 @@ def _run_scope(
             # Coordinator is intentionally parked waiting on active worker steps / child scopes.
             continue
         cs = str(m["child_session"])
+        # Parked worker awaiting its own active/waiting child helper is not stalled.
+        has_open_helper = any(
+            str(rm.get("parent_session") or "") == cs
+            and str(rm.get("state") or "").lower() not in ("retired", "done", "error", "cancelled")
+            for rm in roster_rows
+        )
+        if has_open_helper:
+            continue
         if _discovery._session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx, root_swarm_id=root_id) or _discovery._has_queued_or_cooldown(scope_id, m, cs, rt):
             continue
         turn_end = float(m.get("last_turn_end_ts") or m.get("stopped_ts") or m.get("last_seen_ts") or 0.0)
@@ -723,8 +742,14 @@ def _run_scope(
                     stranded.append(s)
             u_target, u_scope, u_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope)
             if u_target:
+                spec_s2 = _state._parse_json_obj(scope.get("loop_spec_json"))
+                async_parked_primary = (
+                    u_tier == "primary"
+                    and bool(spec_s2.get("primary_parked_async") or spec_s2.get("user_stopped"))
+                )
                 if u_tier == "primary" and (
-                    _discovery._sync_wait_active(scope_id)
+                    async_parked_primary
+                    or _discovery._sync_wait_active(scope_id)
                     or (root_id != scope_id and _discovery._sync_wait_active(root_id))
                 ):
                     _discovery._notify_sync_baton(scope_id, reason="watchdog_s2_primary_gated")

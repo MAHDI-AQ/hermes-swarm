@@ -190,6 +190,23 @@ function BadgeIcon({ id }) {
   return jsx('svg', { ...p, children: jsx('path', { d: 'M6 1.6l1.3 2.7 3 .4-2.2 2.1.5 3-2.6-1.4-2.6 1.4.5-3-2.2-2.1 3-.4L6 1.6z' }, 'st') })
 }
 
+const filterEarnedBadges = (badges, { doneTasks = 0, memberDone = 0, role = '', toolCalls = 0, isSwarm = false } = {}) => {
+  void toolCalls
+  const list = Array.isArray(badges) ? badges.filter(b => b && (b.label || b.id)) : []
+  if (!list.length) return []
+  const completed = isSwarm ? Number(doneTasks) || 0 : Number(memberDone ?? doneTasks) || 0
+  const roleLc = String(role || '').toLowerCase()
+  const isArchitectRole = /coordinator|lead|primary|architect|planner|orchestrator/.test(roleLc)
+  const isResearchRole = /research|analyst|scout|review|judge|verify|audit/.test(roleLc)
+  return list.filter(b => {
+    const bid = String(b.id || '').toLowerCase()
+    if (bid === 'zero_error') return completed >= 1
+    if (bid === 'architect') return isSwarm ? completed >= 2 : (completed >= 2 && isArchitectRole)
+    if (bid === 'deep_researcher') return isSwarm ? completed >= 1 : (completed >= 1 && isResearchRole)
+    return true
+  })
+}
+
 const BadgeRow = memo(function BadgeRow({ badges, max = 2, showProof = false, className = '' }) {
   const list = Array.isArray(badges) ? badges.filter(b => b && (b.label || b.id)) : []
   if (!list.length) return null
@@ -258,17 +275,19 @@ const MascotActivityBubble = memo(function MascotActivityBubble({
     : t(`mascot.state.${animState}`)
   const text = clipText(detail || toolName || fallbackLabel, 44) || fallbackLabel
   const glyph =
-    animState === 'done'
-      ? '✓'
-      : animState === 'blocked'
-        ? '!'
-        : isStandby
-          ? idleVariant === 'music'
-            ? '♪'
-            : idleVariant === 'phone'
-              ? '▢'
-              : '☕'
-          : null
+    animState === 'cancelled' || animState === 'stopped'
+      ? '⊘'
+      : animState === 'done'
+        ? '✓'
+        : animState === 'blocked'
+          ? '!'
+          : isStandby
+            ? idleVariant === 'music'
+              ? '♪'
+              : idleVariant === 'phone'
+                ? '▢'
+                : '☕'
+            : null
 
   return jsxs('span', {
     className: cn('hsw-av-bubble', `is-st-${animState}`, className),
@@ -300,13 +319,17 @@ const MissionPhaseHud = memo(function MissionPhaseHud({ t, data, className = '' 
   const mp = overview.mission_phase && typeof overview.mission_phase === 'object' ? overview.mission_phase : null
   const status = (data && data.status) || {}
   const steps = Array.isArray(data && data.steps) ? data.steps : []
+  const summaryProg = overview.summary_progress || {}
+  const doneTasks =
+    Number(
+      summaryProg.done_only ??
+        summaryProg.done ??
+        steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
+    ) || 0
   const rawBadges = Array.isArray(overview.swarm_badges) ? overview.swarm_badges : []
-  const swarmBadges = steps.length >= 3
-    ? rawBadges
-    : rawBadges.filter(b => {
-        const bid = String((b && b.id) || '').toLowerCase()
-        return bid !== 'zero_error' && bid !== 'architect'
-      })
+  const swarmBadges = isSwarmCancelled(data)
+    ? []
+    : filterEarnedBadges(rawBadges, { doneTasks, isSwarm: true })
 
   const rawPhase = String(
     (mp && (mp.phase || mp.current)) ||
@@ -903,7 +926,9 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
       k => Number(totals[k]) > 0
     )
   if (!hasAny) return null
-  const ratioPct = Math.round(Math.max(0, Number(totals.orchestration_overhead_ratio) || 0) * 1000) / 10
+  const domainCalls = Number(totals.domain_tool_calls) || 0
+  const showRatio = domainCalls > 0
+  const ratioPct = showRatio ? Math.round(Math.max(0, Number(totals.orchestration_overhead_ratio) || 0) * 1000) / 10 : null
   const reported = Number(totals.reported_cost_usd) || 0
   const estimated = Number(totals.estimated_api_equiv_usd) || 0
   const active = Number(totals.wall_active_s) || 0
@@ -920,7 +945,7 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
   return jsxs('section', {
     className: 'hsw-finops-hud',
     'data-finops-hud': '1',
-    'data-overhead-pct': String(ratioPct),
+    'data-overhead-pct': showRatio ? String(ratioPct) : '',
     children: [
       jsxs(
         'div',
@@ -928,7 +953,11 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
           className: 'hsw-finops-head',
           children: [
             jsx('span', { className: 'hsw-section-label-inline', children: title }, 'lbl'),
-            jsx('span', { className: 'hsw-chip hsw-mono', title: 'orchestration overhead ratio', children: `${ratioPct}% overhead` }, 'ratio'),
+            jsx('span', {
+              className: 'hsw-chip hsw-mono',
+              title: showRatio ? 'orchestration overhead ratio' : 'Overhead ratio appears once workers run domain tools',
+              children: showRatio ? `${ratioPct}% overhead` : '—'
+            }, 'ratio'),
             jsx('span', { className: 'hsw-mono hsw-dim', children: `${num(totals.total_tokens)} tok` }, 'toks')
           ]
         },

@@ -56,6 +56,7 @@ const OutboxTray = memo(function OutboxTray({
   const [busy, setBusy] = useState('')
   const [note, setNote] = useState('')
   const [loaded, setLoaded] = useState(false)
+  const [outboxLimit, setOutboxLimit] = useState(5)
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
   const targetScope = String(scopeId && scopeId !== 'all' ? scopeId : (data && data.active_scope && data.active_scope.scope_id) || '')
 
@@ -276,7 +277,7 @@ const OutboxTray = memo(function OutboxTray({
       }, 'head'),
       jsx('div', {
         className: 'hsw-outbox-cards',
-        children: cards.map(card => {
+        children: cards.slice(0, outboxLimit).map(card => {
           const key = outboxCardKey(card)
           const kind = outboxCardKind(card)
           const pending = outboxIsPending(card)
@@ -388,7 +389,30 @@ const OutboxTray = memo(function OutboxTray({
           )
         ]
       }, 'actions'),
-      note ? jsx('div', { className: 'hsw-dim hsw-mono hsw-outbox-note', 'data-outbox-note': note, role: 'status', children: note }, 'note') : null
+      note ? jsx('div', { className: 'hsw-dim hsw-mono hsw-outbox-note', 'data-outbox-note': note, role: 'status', children: note }, 'note') : null,
+      cards.length > outboxLimit || outboxLimit > 5
+        ? jsxs('div', {
+            className: 'hsw-more-bar',
+            children: [
+              cards.length > outboxLimit
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-more-btn',
+                    onClick: () => setOutboxLimit(v => v + 5),
+                    children: `Show ${cards.length - outboxLimit} more`
+                  }, 'more')
+                : null,
+              outboxLimit > 5
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-more-btn',
+                    onClick: () => setOutboxLimit(5),
+                    children: 'Show less'
+                  }, 'less')
+                : null
+            ]
+          }, 'ob-more')
+        : null
     ]
   })
 })

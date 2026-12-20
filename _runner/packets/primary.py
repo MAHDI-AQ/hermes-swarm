@@ -33,7 +33,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "Omit steps on standard single-module tasks so Python runs [maker -> verifier]; for multi-subsystem or "
         "greenfield builds pass disjoint steps=[{role, objective, paths, depends_on_indices}] or needs_coordinator=True.",
         "- If a blocking launch returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
-        "Do NOT poll hive_scope(action='status') or close, and send no hive_post/hive_inbox chatter.",
+        "Call ONLY hive_scope(action='launch', ...) on Turn 1 — never batch hive_scope(action='status') in the same turn. "
+        "Do NOT poll status or close, and send no hive_post/hive_inbox chatter.",
         "- List spec/contract files in pin_sources.",
         "- If it returns status='awaiting_human' or needs_you=[...], ask the user, then resume.",
     ]

@@ -1948,7 +1948,8 @@ def _baton_required_items_status(scope: dict, scope_id: str, steps: list[dict]) 
     ledger_path = os.path.join(bdir, "ledger.json")
     if os.path.isfile(ledger_path):
         with contextlib.suppress(Exception):
-            data = json.loads(open(ledger_path, encoding="utf-8", errors="replace").read())
+            with open(ledger_path, encoding="utf-8", errors="replace") as _lf:
+                data = json.loads(_lf.read())
             items = data.get("items") if isinstance(data, dict) else data
             if isinstance(items, list):
                 for raw in items:
@@ -1981,7 +1982,8 @@ def _baton_required_items_status(scope: dict, scope_id: str, steps: list[dict]) 
         if not os.path.isfile(ppath):
             continue
         with contextlib.suppress(Exception):
-            plan = json.loads(open(ppath, encoding="utf-8", errors="replace").read())
+            with open(ppath, encoding="utf-8", errors="replace") as _pf:
+                plan = json.loads(_pf.read())
             if isinstance(plan, dict):
                 req = plan.get("required_items")
                 if isinstance(req, list):
@@ -2345,11 +2347,14 @@ def _baton_verified_close(
         if digest_txt and not scope_after.get("parent_scope_id"):
             now_dig = time.time()
             dig_producer = str(scope_after.get("owner_session") or closed_by)
-            conn.execute(
-                "UPDATE artifacts SET body=?, producer_session=?, created_ts=? "
-                "WHERE scope_id=? AND step_id=0 AND attempt=1 AND name=? AND type='scope_digest'",
-                (digest_txt, dig_producer, now_dig, scope_id, f"scope_digest:{scope_id}"),
-            )
+            def _upd_dig() -> None:
+                conn.execute(
+                    "UPDATE artifacts SET body=?, producer_session=?, created_ts=? "
+                    "WHERE scope_id=? AND step_id=0 AND attempt=1 AND name=? AND type='scope_digest'",
+                    (digest_txt, dig_producer, now_dig, scope_id, f"scope_digest:{scope_id}"),
+                )
+
+            _db_write(conn, _upd_dig)
             exists = conn.execute(
                 "SELECT 1 FROM artifacts WHERE scope_id=? AND name=? AND type='scope_digest' LIMIT 1",
                 (scope_id, f"scope_digest:{scope_id}"),
@@ -2813,8 +2818,9 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
     scope = _bus.scope_get(conn, scope_id)
     if not scope:
         return {"ok": False, "error": f"scope {scope_id!r} not found"}
-    if scope.get("state") in ("closed", "closing") or scope.get("closed_ts"):
-        return {"ok": True, "action": "noop", "reason": "scope_closed"}
+    sc_state = str(scope.get("state") or "").strip().lower()
+    if sc_state in ("closed", "closing", "cancelled", "canceled", "retired") or scope.get("closed_ts"):
+        return {"ok": True, "action": "noop", "reason": "scope_cancelled" if sc_state in ("cancelled", "canceled", "retired") else "scope_closed"}
 
     step = _step_fetch(conn, scope_id, step_id)
     if not step:
@@ -2882,8 +2888,8 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
     if promo is not None:
         return _with_topology_result(promo, topo_state)
 
-    # Harvest worktree deliverables across ALL outcomes (done, failed, blocked, waiting, skipped, cancelled)
-    if status in ("done", "failed", "blocked", "waiting", "skipped", "cancelled"):
+    # Harvest worktree deliverables (skip cancelled steps so user stops never trigger post-stop integration).
+    if status in ("done", "failed", "blocked", "waiting", "skipped"):
         wt_p = str(packet.get("worktree_path") or "").strip()
         if not wt_p and step.get("child_session"):
             m_wt = _bus.member_row(conn, scope_id, str(step["child_session"]))
@@ -3427,7 +3433,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
 
     # 3. Check if all steps in scope are terminal (done/skipped) using atomic CAS helpers
     steps = _steps_in_scope(conn, scope_id)
-    open_steps = [s for s in steps if s.get("status") not in ("done", "skipped")]
+    open_steps = [s for s in steps if str(s.get("status") or "").lower() not in ("done", "skipped", "cancelled", "canceled")]
     if open_steps and steps and scope.get("state") == "open" and not scope.get("closed_ts"):
         worker_steps = [
             s for s in steps if not is_coordinator_role(s.get("role_profile"))
@@ -3448,7 +3454,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
             if str(s.get("status") or "").lower() == "pending" and not s.get("child_session")
         )
         if worker_steps and no_live_workers and (
-            all(str(s.get("status") or "").lower() in ("done", "skipped", "failed", "blocked") for s in worker_steps)
+            all(str(s.get("status") or "").lower() in ("done", "skipped", "failed", "blocked", "cancelled", "canceled") for s in worker_steps)
             or (all_pending_blocked and any(str(s.get("status") or "").lower() in ("failed", "blocked") for s in worker_steps))
         ):
             blockers: list[str] = []
@@ -3513,7 +3519,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                         audience=olabel,
                         by_session=str(step.get("child_session") or ""),
                     )
-    if not open_steps and steps:
+    if not open_steps and steps and str(scope.get("state") or "").strip().lower() == "open" and not scope.get("closed_ts"):
         if tier in ("B", "C") and _scope_needs_refinery(conn, scope_id):
             claim_ref_fn = getattr(_bus, "scope_claim_refinery", None)
             if callable(claim_ref_fn):
@@ -3523,7 +3529,8 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                     if resolve_role_profile(str(s.get("role_profile") or "")).needs_refinery
                     and str(s.get("evidence_cmd") or "").strip()
                 ]
-                ref_cmd = " && ".join(dict.fromkeys(coder_cmds)) if coder_cmds else ""
+                _cmd_sep = "; " if os.name == "nt" else " && "
+                ref_cmd = _cmd_sep.join(dict.fromkeys(coder_cmds)) if coder_cmds else ""
                 ref_kwargs: dict[str, Any] = {
                     "work_packet": {
                         "objective": f"Integrate verified changes for scope {scope_id} and run final suite.",

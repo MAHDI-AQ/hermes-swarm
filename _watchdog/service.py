@@ -622,7 +622,7 @@ def _scan_gateway_lease_scopes(db_paths: list[str]) -> list[dict[str, Any]]:
     for db_path in db_paths:
         conn: sqlite3.Connection | None = None
         try:
-            uri = f"file:{Path(db_path).as_posix()}?mode=ro"
+            uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=2000")

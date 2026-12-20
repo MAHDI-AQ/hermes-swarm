@@ -590,9 +590,10 @@ def _sweep_once_from_disk(
     if not targets:
         _retention._maybe_idle_retention_pass(db_path)
         return None
+    # Strictly above supervisor wedge-restart threshold (poll_s * 6 = 60s) so slow sweeps never overlap.
     stale_after = max(
-        30.0,
-        float(_state.sweep_budget_s()) * 6.0,
+        75.0,
+        float(_state.sweep_budget_s()) * 13.0,
     )
     lock_token = _state.sweep_lock_acquire(stale_after_s=stale_after)
     if not lock_token:
@@ -757,6 +758,65 @@ def _pause_missing_workspace(conn: sqlite3.Connection, scope: dict[str, Any], sc
         return {"ok": False, "error": str(exc)}
 
 
+def _is_watchdog_workspace_pause(scope: dict[str, Any]) -> bool:
+    spec = _state._parse_json_obj(scope.get("loop_spec_json"))
+    return (
+        not spec.get("user_stopped")
+        and bool(spec.get("suspended"))
+        and str(spec.get("suspend_reason") or "") == WORKSPACE_MISSING_REASON
+        and str(spec.get("suspended_by") or "") == "watchdog"
+    )
+
+
+def _write_sql(conn: sqlite3.Connection, fn: Any) -> None:
+    b = _state._bus()
+    run_imm = getattr(b, "_run_immediate", None) if b is not None else None
+    if callable(run_imm):
+        run_imm(conn, fn)
+    else:
+        fn()
+        conn.commit()
+
+
+def _resume_restored_workspace(
+    conn: sqlite3.Connection, scope: dict[str, Any], scope_id: str, paused_step_ids: list[int],
+) -> dict[str, Any]:
+    """Auto-clear ONLY a watchdog-owned ``paused_workspace_missing`` pause when the folder reappears."""
+    if not _is_watchdog_workspace_pause(scope):
+        return {"ok": False, "reason": "not_watchdog_workspace_pause"}
+    b = _state._bus()
+    resume_fn = getattr(b, "scope_resume", None) if b is not None else None
+    if callable(resume_fn):
+        with contextlib.suppress(Exception):
+            res = resume_fn(conn, scope_id, actor_session="watchdog", resume_steps=True)
+            if isinstance(res, dict) and res.get("ok"):
+                _notify_sync_baton(scope_id, reason="resume_workspace_restored")
+                return res
+    try:
+        patch = {"suspended": False, "suspend_reason": "", "suspended_by": "", "suspended_ts": 0.0}
+        patch_fn = getattr(b, "scope_patch_loop_spec", None) if b is not None else None
+        if callable(patch_fn):
+            patch_fn(conn, scope_id, patch)
+        else:
+            spec = _state._parse_json_obj(scope.get("loop_spec_json"))
+            spec.update(patch)
+            _write_sql(conn, lambda: conn.execute(
+                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id),
+            ))
+        clean_ids = [int(i) for i in paused_step_ids if int(i) > 0]
+        if clean_ids:
+            marks = ",".join("?" * len(clean_ids))
+            _write_sql(conn, lambda: conn.execute(
+                f"UPDATE steps SET status='pending' WHERE scope_id=? AND status='paused' AND step_id IN ({marks})",
+                (scope_id, *clean_ids),
+            ))
+        _notify_sync_baton(scope_id, reason="resume_workspace_restored")
+        return {"ok": True, "scope_id": scope_id, "resumed": True, "resumed_step_ids": list(paused_step_ids)}
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        _state._log.debug("watchdog workspace auto-resume failed (%s): %s", scope_id, exc)
+        return {"ok": False, "error": str(exc)}
+
+
 def enforce_workspace_present(
     conn: sqlite3.Connection,
     scope: dict[str, Any],
@@ -766,27 +826,55 @@ def enforce_workspace_present(
     root_id: str,
     now_ts: float,
 ) -> dict[str, Any] | None:
-    """LIFE2-07: pause (never close) a scope whose project root is gone from disk.
+    """LIFE2-07: pause (never close) a scope whose previously observed project root vanished.
 
-    Returns ``None`` when the guard does not apply (no recorded root, or the folder is still
-    there), else a dict with ``skip=True`` so the caller stops the normal rules for this scope.
-    ``action`` is set only on the pass that actually pauses, which keeps the event idempotent:
-    the ``workspace_missing`` watchdog-state flag doubles as the "already reported" marker.
+    Greenfield subfolders that have never been observed on disk (``root_ever_seen_ts <= 0``)
+    are NOT paused. When a watchdog-owned ``paused_workspace_missing`` folder reappears (and
+    the scope is not ``user_stopped``), the pause is automatically cleared.
     """
     root = _project_root_of(scope) or _project_root_of(root_scope)
-    if not root or _dir_exists(root):
-        # A restored folder clears the old marker so a *later* vanish reports again.
-        if root:
-            st_now = None
-            try:
-                st_now = _watchdog_state(conn, scope_id) if scope.get("state") == "open" else None
-            except Exception:  # noqa: BLE001
-                st_now = None
-            if isinstance(st_now, dict) and st_now.get("workspace_missing"):
-                st_now.pop("workspace_missing", None)
-                _watchdog_state_put(conn, scope_id, st_now)
+    if not root:
         return None
-    st = _watchdog_state(conn, scope_id)
+    if _dir_exists(root):
+        st_now: dict[str, Any] = {}
+        try:
+            st_now = dict(_watchdog_state(conn, scope_id) or {}) if scope.get("state") == "open" else {}
+        except Exception:  # noqa: BLE001
+            st_now = {}
+        changed = False
+        if float(st_now.get("root_ever_seen_ts") or 0.0) <= 0.0 and scope.get("state") == "open":
+            st_now["root_ever_seen_ts"] = float(now_ts)
+            changed = True
+        wm = st_now.get("workspace_missing")
+        if wm:
+            st_now.pop("workspace_missing", None)
+            changed = True
+        if changed:
+            with contextlib.suppress(Exception):
+                _watchdog_state_put(conn, scope_id, st_now)
+        if _is_watchdog_workspace_pause(scope):
+            paused_ids = [
+                int(x) for x in ((wm or {}).get("paused_step_ids") or [])
+                if str(x).isdigit() or isinstance(x, int)
+            ] if isinstance(wm, dict) else []
+            if _resume_restored_workspace(conn, scope, scope_id, paused_ids).get("ok"):
+                action: dict[str, Any] = {
+                    "rule": WORKSPACE_MISSING_RULE, "scope_id": scope_id, "root_swarm_id": root_id,
+                    "project_root": root, "reason": "workspace_restored", "resumed": True,
+                    "resumed_step_ids": paused_ids, "ts": float(now_ts),
+                }
+                _emit_scope_event(
+                    conn, scope_id, "scope.resumed",
+                    {"reason": "workspace_restored", "project_root": root, "resumed_step_ids": paused_ids,
+                     "root_owner_session": str(root_scope.get("owner_session") or scope.get("owner_session") or "")},
+                    root_id=root_id,
+                )
+                return {"skip": False, "restored": True, "project_root": root, "action": action}
+        return None
+    st = dict(_watchdog_state(conn, scope_id) or {})
+    if float(st.get("root_ever_seen_ts") or 0.0) <= 0.0:
+        # Greenfield subfolder never observed on disk — do not self-pause.
+        return None
     if st.get("workspace_missing"):
         # Already paused and reported for this root: stay out of the rules, emit nothing.
         return {"skip": True, "already": True, "project_root": root}
@@ -795,7 +883,7 @@ def enforce_workspace_present(
     for raw_id in (pause_res.get("paused_step_ids") or []):
         with contextlib.suppress(TypeError, ValueError):
             paused_ids.append(int(raw_id))
-    action: dict[str, Any] = {
+    action = {
         "rule": WORKSPACE_MISSING_RULE,
         "scope_id": scope_id,
         "root_swarm_id": root_id,
@@ -807,7 +895,6 @@ def enforce_workspace_present(
     }
     if not pause_res.get("ok") and pause_res.get("error"):
         action["error"] = str(pause_res.get("error"))[:240]
-    st = dict(st)
     st["workspace_missing"] = {
         "root": root,
         "ts": float(now_ts),

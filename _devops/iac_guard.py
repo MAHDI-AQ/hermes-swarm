@@ -104,13 +104,30 @@ _CLOUD_MUTATE_VERBS = {
 }
 
 
+_VALID_DRY_RUN_VALUES: frozenset[str] = frozenset({"client", "server", "true", "1", "yes"})
+
+
+def _has_effective_dry_run(args: list[str], *, allow_bare_flags: tuple[str, ...] = ("--dry-run",)) -> bool:
+    """True only when a dry-run flag enables preview mode (never ``--dry-run=none`` / ``false``)."""
+    for a in args:
+        low = str(a or "").strip().lower()
+        if low in allow_bare_flags:
+            return True
+        if low.startswith("--dry-run="):
+            val = low.split("=", 1)[1].strip()
+            if val in _VALID_DRY_RUN_VALUES:
+                return True
+    return False
+
+
 def split_command_segments(command: str) -> list[str]:
-    """Split a compound shell command on ``&&``/``||``/``;``/``|`` outside quotes."""
+    """Split a compound shell command on ``&&``/``||``/``&``/``;``/``|`` outside quotes."""
     text = str(command or "")
     segs: list[str] = []
     buf: list[str] = []
     quote = ""
     esc = False
+    is_win = os.name == "nt"
     i = 0
     while i < len(text):
         ch = text[i]
@@ -119,7 +136,7 @@ def split_command_segments(command: str) -> list[str]:
             esc = False
             i += 1
             continue
-        if ch == "\\" and quote != "'":
+        if not is_win and ch == "\\" and quote != "'":
             buf.append(ch)
             esc = True
             i += 1
@@ -140,6 +157,16 @@ def split_command_segments(command: str) -> list[str]:
             segs.append("".join(buf))
             buf = []
             i += 2
+            continue
+        if ch == "&":
+            # Keep shell redirections (`2>&1`, `>&2`, `<&`, `&>`) intact; split bare `&`.
+            if text[i + 1 : i + 2] == ">" or "".join(buf).rstrip().endswith((">", "<")):
+                buf.append(ch)
+                i += 1
+                continue
+            segs.append("".join(buf))
+            buf = []
+            i += 1
             continue
         if ch in (";", "|", "\n"):
             segs.append("".join(buf))
@@ -175,14 +202,20 @@ def _strip_wrappers(tokens: list[str]) -> list[str]:
 
 def _split_tokens(segment: str) -> list[str]:
     try:
-        return shlex.split(segment, posix=True)
+        toks = shlex.split(segment, posix=(os.name != "nt"))
+        if os.name == "nt":
+            toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in toks]
+        return toks
     except ValueError:
         return segment.split()
 
 
 def _basename(token: str) -> str:
     name = os.path.basename(str(token or "").replace("\\", "/")).lower()
-    return name[:-4] if name.endswith(".exe") else name
+    for ext in (".exe", ".cmd", ".bat", ".ps1"):
+        if name.endswith(ext):
+            return name[: -len(ext)]
+    return name
 
 
 def _terraform_like(tokens: list[str], tool: str) -> dict[str, Any]:
@@ -229,7 +262,7 @@ def _terraform_like(tokens: list[str], tool: str) -> dict[str, Any]:
 def _kubectl_like(tokens: list[str], tool: str) -> dict[str, Any]:
     rules = _TOOL_RULES[tool]
     args = tokens[1:]
-    dry_run = any(_DRY_RUN_RE.match(a) or a.lower().startswith("--dry-run") for a in args)
+    dry_run = _has_effective_dry_run(args)
     verb = ""
     subverb = ""
     idx = 0
@@ -273,7 +306,7 @@ def _kubectl_like(tokens: list[str], tool: str) -> dict[str, Any]:
 def _helm_like(tokens: list[str]) -> dict[str, Any]:
     rules = _TOOL_RULES["helm"]
     args = tokens[1:]
-    dry_run = any(a.lower().startswith("--dry-run") for a in args)
+    dry_run = _has_effective_dry_run(args)
     idx = 0
     while idx < len(args):
         t = args[idx]
@@ -302,9 +335,10 @@ def _helm_like(tokens: list[str]) -> dict[str, Any]:
 
 
 def _ansible_like(tokens: list[str], tool: str) -> dict[str, Any]:
-    args = [a.lower() for a in tokens[1:]]
-    check_flags = ("--check", "--check-mode", "-c", "--syntax-check", "--list-tasks", "--list-hosts", "--list-tags")
-    is_check = any(a in check_flags for a in args)
+    # Preserve case: `-C` (uppercase) is `--check` (dry-run); `-c` (lowercase) is `--connection` (MUTATING!).
+    raw_args = list(tokens[1:])
+    check_flags_ci = ("--check", "--check-mode", "--syntax-check", "--list-tasks", "--list-hosts", "--list-tags")
+    is_check = any((a == "-C") or (a.lower() in check_flags_ci) for a in raw_args)
     if tool == "ansible-playbook":
         decision = _ALLOW if is_check else _MUTATE
         reason = "ansible-playbook --check/--syntax-check/--list-* is a dry run" if is_check else "ansible-playbook without --check would mutate hosts"
@@ -316,7 +350,7 @@ def _ansible_like(tokens: list[str], tool: str) -> dict[str, Any]:
 
 def _classify_aws(tokens: list[str]) -> dict[str, Any]:
     args = tokens[1:]
-    dry_run = any(a.lower() in ("--dry-run", "--dry-run=true") or a.lower().startswith("--dry-run=") for a in args)
+    dry_run = _has_effective_dry_run(args)
     words = [a.lower() for a in args if not a.startswith("-")]
     if not words:
         return {"tool": "aws", "verb": "", "subverb": "", "decision": _MUTATE, "reason": "aws invocation without service/operation"}
@@ -343,7 +377,7 @@ def _classify_aws(tokens: list[str]) -> dict[str, Any]:
 
 def _classify_cloud(tokens: list[str], tool: str) -> dict[str, Any]:
     args = tokens[1:]
-    dry_run = any(a.lower() in ("--dry-run", "--what-if", "--validate-only") or a.lower().startswith("--dry-run") for a in args)
+    dry_run = _has_effective_dry_run(args, allow_bare_flags=("--dry-run", "--what-if", "--validate-only"))
     words = [a.lower() for a in args if not a.startswith("-")]
     verb = ""
     for w in words:

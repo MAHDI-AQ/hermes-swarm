@@ -773,6 +773,8 @@ MUTATING_TOOL_VERB_SEGMENTS: frozenset[str] = frozenset(
         "send", "run", "exec", "execute", "apply", "merge", "commit", "push", "deploy",
         "trigger", "drop", "clear", "purge", "revoke", "grant", "install", "uninstall",
         "save", "append", "mkdir", "touch", "replace",
+        "destroy", "terminate", "kill", "wipe", "reset", "rollback", "restart",
+        "stop", "start", "scale", "drain", "rm", "mv", "cp", "unlink", "chmod", "chown", "truncate",
     }
 )
 
@@ -800,16 +802,25 @@ def tool_name_segments(tool_name: str) -> tuple[str, ...]:
 def tool_verb_verdict(tool_name: str) -> tuple[str, str]:
     """Classify a name by its strongest token segment: ``("read"|"mutating"|"", token)``.
 
-    A mutating token vetoes the whole name (``get_or_create_issue`` is a write); a runner token
-    followed by a read noun is a read (``run_query``, ``run_tests``). An empty verdict means the
-    name proves nothing either way and the caller may fall back to its own prefix allowlist.
+    A mutating token anywhere in the name vetoes the whole name (``get_or_create_issue`` and
+    ``run_tests_and_delete`` are mutating); a runner token followed by a read noun is a read
+    ONLY when no other mutating segment appears (``run_query``, ``run_tests``).
     """
     segs = tool_name_segments(tool_name)
-    for i, seg in enumerate(segs):
+    runner_read: tuple[str, str] | None = None
+    i = 0
+    while i < len(segs):
+        seg = segs[i]
         if seg in _TOOL_RUNNER_SEGMENTS and i + 1 < len(segs) and segs[i + 1] in _TOOL_RUNNER_READ_NOUNS:
-            return "read", segs[i + 1]
+            if runner_read is None:
+                runner_read = ("read", segs[i + 1])
+            i += 2
+            continue
         if seg in MUTATING_TOOL_VERB_SEGMENTS:
             return "mutating", seg
+        i += 1
+    if runner_read is not None:
+        return runner_read
     for seg in segs:
         if seg in READ_ONLY_TOOL_VERB_SEGMENTS:
             return "read", seg
@@ -1092,12 +1103,13 @@ def is_workspace_write_entry(
         return True
     if low in WORKSPACE_SHELL_TOOL_NAMES or low.startswith("hive_") or low == "tool_call":
         return False
-    if not isinstance(args, Mapping):
+    coerced = _coerce_args_mapping(args)
+    if not isinstance(coerced, Mapping):
         return False
     posture = classify_tool_posture(name, metadata=metadata, known_names=known_names)
     if posture.kind == "known" or posture.read_only:
         return False
-    return bool(workspace_write_targets(name, args))
+    return bool(workspace_write_targets(name, coerced))
 
 
 # ── Wave 2.3: dynamic packet context budget ───────────────────────────────────

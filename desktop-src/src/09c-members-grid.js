@@ -67,14 +67,22 @@ const MemberSparkline = memo(function MemberSparkline({ bins, tone = 'info' }) {
   )
 })
 
+const resolveMemberIsCancelled = m => {
+  if (!m || typeof m !== 'object') return false
+  return Boolean(
+    isCancelledState(m.display_state || m.state || '') ||
+      isCancelledState(m.final_step_state || '')
+  )
+}
+
 const resolveAdaptiveDensity = (pref, count) => {
   const p = String(pref || 'auto').toLowerCase()
   if (p === 'cards') return 'cards'
   if (p === 'matrix') return 'matrix'
   if (p === 'tiles') return 'tiles'
   const n = Number(count) || 0
-  if (n >= 25) return 'matrix'
-  if (n >= 9) return 'tiles'
+  if (n >= 20) return 'matrix'
+  if (n >= 8) return 'tiles'
   return 'cards'
 }
 
@@ -87,12 +95,13 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
   const settled = actInfo.settled
   const working = actInfo.working
   const isStandby = actInfo.isStandby
-  const stateTone = toneOf(m)
+  const isCancelled = resolveMemberIsCancelled(m) || actInfo.animState === 'cancelled'
+  const stateTone = isCancelled ? 'cancelled' : toneOf(m)
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
   const mTel = tel || m.telemetry || {}
   const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
-  const statusTxt = stateWord(t, m)
+  const statusTxt = isCancelled ? t('state.cancelled') : stateWord(t, m)
   const tipParts = [`@${name}`, m.role_profile || avatarRole, statusTxt]
   if (actInfo.activityDetail) tipParts.push(actInfo.activityDetail)
   if (callsCount > 0) tipParts.push(t('panel.callsCompact', num(callsCount)))
@@ -102,6 +111,7 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
     className: cn(
       'hsw-member-card hsw-matrix-cell is-matrix',
       retired && 'is-retired',
+      isCancelled && 'is-cancelled',
       working && 'is-live',
       isStandby && 'is-standby',
       active && 'is-selected',
@@ -110,6 +120,7 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
     'data-standby': isStandby ? '1' : '0',
     'data-dormant': dormant ? '1' : '0',
     'data-settled': settled ? '1' : '0',
+    'data-cancelled': isCancelled ? '1' : '0',
     title: tipParts.join(' · '),
     onClick: () => onSelect(m),
     children: [
@@ -216,7 +227,23 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const unreadCnt = Number(m.unread) || 0
   const waitClean = cleanHandle(m.waiting_on_label)
-  const badges = Array.isArray(m.badges) ? m.badges : []
+  const isCancelled = resolveMemberIsCancelled(m) || actInfo.animState === 'cancelled'
+  const rawBadges = Array.isArray(m.badges) ? m.badges : []
+  const badges =
+    typeof filterEarnedBadges === 'function'
+      ? filterEarnedBadges(rawBadges, {
+          doneTasks: tasksDone,
+          memberDone: tasksDone,
+          role: String(m.role_profile || m.role || avatarRole || ''),
+          toolCalls: callsCount,
+          isSwarm: false
+        })
+      : rawBadges.filter(b => {
+          const bid = String((b && (b.id || b.key || b)) || '').toLowerCase()
+          if (bid === 'zero_error' || bid === 'deep_researcher') return tasksDone >= 1
+          if (bid === 'architect') return tasksDone >= 2
+          return true
+        })
 
   const callsOrigin = useZeroOrigin(callsCount)
   const tokOrigin = useZeroOrigin(tokCount)
@@ -323,6 +350,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
       compact && 'is-compact',
       tile && 'is-tile',
       retired && 'is-retired',
+      isCancelled && 'is-cancelled',
       working && 'is-live',
       isStandby && 'is-standby',
       active && 'is-selected'
@@ -330,6 +358,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
     'data-standby': isStandby ? '1' : '0',
     'data-dormant': dormant ? '1' : '0',
     'data-settled': settled ? '1' : '0',
+    'data-cancelled': isCancelled ? '1' : '0',
     onClick: () => onSelect(m),
     children: [
       isStandby ? jsx('span', { className: 'hsw-standby-veil', 'aria-hidden': 'true' }, 'veil') : null,
@@ -447,7 +476,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                         'orphan'
                       )
                     : null,
-                  !isStandby && !retired && !settled && !(actInfo.waitingOnWorkers.length > 0 && !working)
+                  !isStandby && !retired && !settled && !isCancelled && !(actInfo.waitingOnWorkers.length > 0 && !working)
                     ? jsx(
                         MascotActivityBubble,
                         {
@@ -578,24 +607,30 @@ const Members = memo(function Members({
   onWorkstreamFilter = null
 }) {
   const { uiPrefs } = useContext(PaneContext)
-  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 12) || 12)
+  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 6) || 6)
   const defaultDensity = String((uiPrefs && uiPrefs.default_members_density) || 'auto').toLowerCase()
+  const memPageCards = typeof MEMBERS_PAGE_CARDS === 'number' && MEMBERS_PAGE_CARDS > 0 ? MEMBERS_PAGE_CARDS : 10
+  const memPageMatrix = typeof MEMBERS_PAGE_MATRIX === 'number' && MEMBERS_PAGE_MATRIX > 0 ? MEMBERS_PAGE_MATRIX : 36
   const [query, setQuery] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
   const [triageFilter, setTriageFilter] = useState('all')
   const [densityPref, setDensityPref] = useState(null)
   const [collapsedPods, setCollapsedPods] = useState({})
   const [cursorSession, setCursorSession] = useState(null)
   const [retiredOpen, setRetiredOpen] = useState(null)
+  const [cancelledOpen, setCancelledOpen] = useState(null)
   const [isWide, setIsWide] = useState(false)
-  // Bounded window: a 1000-member pod used to mount 1000 cards (~31MB / ~1.1s of markup).
-  // The grid now mounts at most MEMBERS_WINDOW cells and grows only on explicit "Show more".
-  const [windowCap, setWindowCap] = useState(MEMBERS_WINDOW)
+  // Bounded dynamic window: 10 full cards or 36 compact matrix cells, growing on explicit "Show more".
+  const [windowCap, setWindowCap] = useState(memPageCards)
   const membersRootRef = useRef(null)
   const searchWrapRef = useRef(null)
   const membersClosed = Boolean((data.status || {}).closed)
   const prevClosedMemRef = useRef(membersClosed)
   useEffect(() => {
-    if (prevClosedMemRef.current && !membersClosed) setRetiredOpen(null)
+    if (prevClosedMemRef.current && !membersClosed) {
+      setRetiredOpen(null)
+      setCancelledOpen(null)
+    }
     prevClosedMemRef.current = membersClosed
   }, [membersClosed])
 
@@ -640,9 +675,17 @@ const Members = memo(function Members({
   }, [members, effWsFilter, wsIndex, q])
 
   const triageCounts = useMemo(() => {
-    const counts = { attention: 0, active: 0, standby: 0 }
+    const counts = { all: 0, attention: 0, active: 0, standby: 0, done: 0, cancelled: 0 }
     for (const m of searchMatched) {
-      if (isSettledMember(m)) continue
+      counts.all++
+      if (resolveMemberIsCancelled(m)) {
+        counts.cancelled++
+        continue
+      }
+      if (isSettledMember(m)) {
+        counts.done++
+        continue
+      }
       const tier = resolveMemberTriageTier(m)
       if (counts[tier] != null) counts[tier]++
     }
@@ -650,7 +693,8 @@ const Members = memo(function Members({
   }, [searchMatched])
 
   const teamRows = useMemo(() => {
-    const activeList = searchMatched.filter(m => !isSettledMember(m))
+    if (triageFilter === 'done' || triageFilter === 'cancelled') return []
+    const activeList = searchMatched.filter(m => !isSettledMember(m) && !resolveMemberIsCancelled(m))
     const byTier =
       triageFilter === 'all' ? activeList : activeList.filter(m => resolveMemberTriageTier(m) === triageFilter)
     if (byTier.length <= 8 && searchMatched.length <= 8) return byTier
@@ -662,26 +706,43 @@ const Members = memo(function Members({
     })
   }, [searchMatched, triageFilter])
 
-  const retiredRows = useMemo(() => {
-    if (triageFilter !== 'all') return []
-    return searchMatched.filter(m => isSettledMember(m))
+  const doneRows = useMemo(() => {
+    if (triageFilter !== 'all' && triageFilter !== 'done') return []
+    return searchMatched.filter(m => isSettledMember(m) && !resolveMemberIsCancelled(m))
   }, [searchMatched, triageFilter])
+
+  const cancelledRows = useMemo(() => {
+    if (triageFilter !== 'all' && triageFilter !== 'cancelled') return []
+    return searchMatched.filter(m => resolveMemberIsCancelled(m))
+  }, [searchMatched, triageFilter])
+
+  const retiredRows = useMemo(() => [...doneRows, ...cancelledRows], [doneRows, cancelledRows])
+
+  const denseMode = teamRows.length > 8
+  const activeDensityPref = densityPref || defaultDensity || 'auto'
+  const effectiveDensity = resolveAdaptiveDensity(activeDensityPref, teamRows.length || searchMatched.length)
+  const pageSize = effectiveDensity === 'matrix' ? memPageMatrix : memPageCards
 
   // Reset the window whenever the roster view changes, so a filter switch never hides rows silently.
   useEffect(() => {
-    setWindowCap(MEMBERS_WINDOW)
-  }, [scopeId, query, triageFilter, workstreamFilter, densityPref])
+    setWindowCap(pageSize)
+  }, [scopeId, query, triageFilter, workstreamFilter, effectiveDensity, pageSize])
 
   const visibleTeam = useMemo(
     () => (teamRows.length > windowCap ? teamRows.slice(0, windowCap) : teamRows),
     [teamRows, windowCap]
   )
-  const visibleRetired = useMemo(
-    () => (retiredRows.length > windowCap ? retiredRows.slice(0, windowCap) : retiredRows),
-    [retiredRows, windowCap]
+  const visibleDone = useMemo(
+    () => (doneRows.length > windowCap ? doneRows.slice(0, windowCap) : doneRows),
+    [doneRows, windowCap]
+  )
+  const visibleCancelled = useMemo(
+    () => (cancelledRows.length > windowCap ? cancelledRows.slice(0, windowCap) : cancelledRows),
+    [cancelledRows, windowCap]
   )
   const hiddenTeam = teamRows.length - visibleTeam.length
-  const hiddenRetired = retiredRows.length - visibleRetired.length
+  const hiddenDone = doneRows.length - visibleDone.length
+  const hiddenCancelled = cancelledRows.length - visibleCancelled.length
   // Pod headers must keep reporting the true group size, even when the window truncates the grid.
   const podTotals = useMemo(() => {
     const totals = new Map()
@@ -692,33 +753,68 @@ const Members = memo(function Members({
     return totals
   }, [teamRows])
   const renderWindowMore = (hidden, total, key) =>
-    hidden > 0
+    hidden > 0 || total > pageSize
       ? jsxs(
           'div',
           {
-            className: 'hsw-window-more',
-            'data-window-more': '1',
-            'data-window-hidden': String(hidden),
+            className: 'hsw-window-more hsw-more-bar',
+            'data-window-more': hidden > 0 ? '1' : '0',
+            'data-window-hidden': String(Math.max(0, hidden)),
             children: [
               jsx('span', { className: 'hsw-dim hsw-mono', children: t('members.windowed', total - hidden, total) }, 'lbl'),
-              jsx(
-                'button',
-                {
-                  type: 'button',
-                  className: 'hsw-window-more-btn',
-                  onClick: () => setWindowCap(cap => cap + MEMBERS_WINDOW),
-                  children: t('members.showMore', Math.min(MEMBERS_WINDOW, hidden))
-                },
-                'btn'
-              )
+              hidden > 0
+                ? jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-window-more-btn hsw-btn hsw-more-btn',
+                      onClick: () => setWindowCap(cap => cap + pageSize),
+                      children: t('members.showMore', Math.min(pageSize, hidden))
+                    },
+                    'btn'
+                  )
+                : null,
+              hidden > 0 && hidden <= 40
+                ? jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-btn hsw-btn-ghost hsw-more-btn',
+                      onClick: () => setWindowCap(total),
+                      children: `Show all ${total}`
+                    },
+                    'all'
+                  )
+                : null,
+              hidden > 0 && effectiveDensity !== 'matrix' && total >= 25
+                ? jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-btn hsw-btn-ghost hsw-more-btn',
+                      onClick: () => setDensityPref('matrix'),
+                      children: 'Switch to Matrix'
+                    },
+                    'mx'
+                  )
+                : null,
+              hidden === 0 && total > pageSize
+                ? jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-btn hsw-btn-ghost hsw-more-btn',
+                      onClick: () => setWindowCap(pageSize),
+                      children: 'Show less'
+                    },
+                    'less'
+                  )
+                : null
             ]
           },
           key
         )
       : null
-  const denseMode = teamRows.length > 8
-  const activeDensityPref = densityPref || defaultDensity || 'auto'
-  const effectiveDensity = resolveAdaptiveDensity(activeDensityPref, teamRows.length)
   const podGroups = useMemo(() => {
     if (effectiveDensity !== 'matrix') return []
     const byPod = new Map()
@@ -741,9 +837,27 @@ const Members = memo(function Members({
     return [...byPod.values()]
   }, [effectiveDensity, visibleTeam, wsIndex, t])
   const filtered = useMemo(() => [...teamRows, ...retiredRows], [teamRows, retiredRows])
-  const showRetired =
-    retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q) || searchMatched.length <= collapseThreshold
-  const navRows = useMemo(() => (showRetired ? [...teamRows, ...retiredRows] : teamRows), [teamRows, retiredRows, showRetired])
+  const showDone =
+    triageFilter === 'done'
+      ? true
+      : retiredOpen !== null
+        ? retiredOpen
+        : teamRows.length === 0 || Boolean(q) || searchMatched.length <= collapseThreshold
+  const showCancelled =
+    triageFilter === 'cancelled'
+      ? true
+      : cancelledOpen !== null
+        ? cancelledOpen
+        : teamRows.length === 0 || Boolean(q) || searchMatched.length <= collapseThreshold
+  const showSearchInput = members.length >= 10 || searchOpen || Boolean(q)
+  const navRows = useMemo(
+    () => [
+      ...teamRows,
+      ...(showDone ? doneRows : []),
+      ...(showCancelled ? cancelledRows : [])
+    ],
+    [teamRows, doneRows, cancelledRows, showDone, showCancelled]
+  )
 
   useEffect(() => {
     const splitOpen = Boolean(selected && isWide)
@@ -760,11 +874,10 @@ const Members = memo(function Members({
       )
       if (!focusInside) return
       if (event.key === '/' && !inField) {
+        event.preventDefault()
+        setSearchOpen(true)
         const input = searchWrapRef.current && searchWrapRef.current.querySelector('input')
-        if (input) {
-          event.preventDefault()
-          input.focus()
-        }
+        if (input) input.focus()
         return
       }
       if (inField) return
@@ -867,22 +980,35 @@ const Members = memo(function Members({
         {
           className: 'hsw-toolbar',
           children: [
-            jsx(
-              'div',
-              {
-                ref: searchWrapRef,
-                className: 'hsw-search-wrap',
-                children: jsx(SearchField, {
-                  value: query,
-                  onChange: setQuery,
-                  variant: 'box',
-                  placeholder: t('agents.search'),
-                  'aria-label': t('agents.search'),
-                  containerClassName: 'hsw-search'
-                })
-              },
-              'search'
-            ),
+            showSearchInput
+              ? jsx(
+                  'div',
+                  {
+                    ref: searchWrapRef,
+                    className: 'hsw-search-wrap',
+                    children: jsx(SearchField, {
+                      value: query,
+                      onChange: setQuery,
+                      variant: 'box',
+                      placeholder: t('agents.search'),
+                      'aria-label': t('agents.search'),
+                      containerClassName: 'hsw-search'
+                    })
+                  },
+                  'search'
+                )
+              : jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-icon-btn hsw-search-toggle-btn',
+                    title: t('agents.search'),
+                    'aria-label': t('agents.search'),
+                    onClick: () => setSearchOpen(true),
+                    children: '⌕'
+                  },
+                  'search-tgl'
+                ),
             jsx(
               'div',
               {
@@ -890,6 +1016,7 @@ const Members = memo(function Members({
                 role: 'group',
                 'aria-label': t('members.triageLabel'),
                 children: [
+                  { id: 'all', label: 'All', count: triageCounts.all, cls: 'is-all', gainTone: 'info', dropTone: 'standby' },
                   {
                     id: 'attention',
                     label: t('members.triageAttention'),
@@ -913,41 +1040,58 @@ const Members = memo(function Members({
                     cls: 'is-std',
                     gainTone: 'standby',
                     dropTone: 'activated'
+                  },
+                  {
+                    id: 'done',
+                    label: 'Done',
+                    count: triageCounts.done,
+                    cls: 'is-done',
+                    gainTone: 'good',
+                    dropTone: 'standby'
+                  },
+                  {
+                    id: 'cancelled',
+                    label: '⊘ Cancelled',
+                    count: triageCounts.cancelled,
+                    cls: 'is-cancelled',
+                    gainTone: 'standby',
+                    dropTone: 'standby'
                   }
-                ].map(tier => {
-                  const isEmpty = tier.count === 0 && triageFilter !== tier.id
-                  return jsxs(
-                    'button',
-                    {
-                      type: 'button',
-                      disabled: isEmpty,
-                      'aria-disabled': isEmpty ? 'true' : undefined,
-                      className: cn('hsw-triage-pill', tier.cls, triageFilter === tier.id && 'is-on', isEmpty && 'is-disabled'),
-                      'aria-pressed': triageFilter === tier.id,
-                      onClick: isEmpty ? undefined : () => setTriageFilter(cur => (cur === tier.id ? 'all' : tier.id)),
-                      children: [
-                        jsx('span', { children: tier.label }, 'lbl'),
-                        jsx(
-                          AbsorbMetric,
-                          {
-                            rawValue: tier.count,
-                            format: v => String(Math.round(v)),
-                            deltaFormat: d => Math.round(d),
-                            tone: 'dim',
-                            gainTone: tier.gainTone,
-                            dropTone: tier.dropTone,
-                            bidirectional: true,
-                            placement: 'compact',
-                            metricKey: scopeMetricKey(data, `triage-${tier.id}`),
-                            className: 'hsw-triage-cnt hsw-mono'
-                          },
-                          'cnt'
-                        )
-                      ]
-                    },
-                    tier.id
+                ]
+                  .filter(tier => tier.id === 'all' || tier.count > 0 || triageFilter === tier.id)
+                  .map(tier =>
+                    jsxs(
+                      'button',
+                      {
+                        type: 'button',
+                        'data-status-filter': tier.id,
+                        className: cn('hsw-triage-pill', tier.cls, triageFilter === tier.id && 'is-on'),
+                        'aria-pressed': triageFilter === tier.id,
+                        onClick: () =>
+                          setTriageFilter(cur => (tier.id === 'all' ? 'all' : cur === tier.id ? 'all' : tier.id)),
+                        children: [
+                          jsx('span', { children: tier.label }, 'lbl'),
+                          jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: tier.count,
+                              format: v => String(Math.round(v)),
+                              deltaFormat: d => Math.round(d),
+                              tone: 'dim',
+                              gainTone: tier.gainTone,
+                              dropTone: tier.dropTone,
+                              bidirectional: true,
+                              placement: 'compact',
+                              metricKey: scopeMetricKey(data, `triage-${tier.id}`),
+                              className: 'hsw-triage-cnt hsw-mono'
+                            },
+                            'cnt'
+                          )
+                        ]
+                      },
+                      tier.id
+                    )
                   )
-                })
               },
               'triage'
             ),
@@ -1116,7 +1260,7 @@ const Members = memo(function Members({
                       'team-sec'
                     )
                   : null,
-                retiredRows.length
+                doneRows.length
                   ? jsxs(
                       'section',
                       {
@@ -1128,15 +1272,15 @@ const Members = memo(function Members({
                               type: 'button',
                               className: 'hsw-group-toggle',
                               'data-completed-toggle': '1',
-                              'data-completed-count': String(retiredRows.length),
-                              'aria-expanded': showRetired,
-                              onClick: () => setRetiredOpen(!showRetired),
+                              'data-completed-count': String(doneRows.length),
+                              'aria-expanded': showDone,
+                              onClick: () => setRetiredOpen(!showDone),
                               children: [
                                 jsx('span', { className: 'hsw-section-label-inline', children: t('members.retired') }, 'lbl'),
                                 jsx(
                                   AbsorbMetric,
                                   {
-                                    rawValue: retiredRows.length,
+                                    rawValue: doneRows.length,
                                     format: v => String(Math.round(v)),
                                     deltaFormat: d => Math.round(d),
                                     tone: 'dim',
@@ -1148,13 +1292,13 @@ const Members = memo(function Members({
                                   'cnt'
                                 ),
                                 jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                                jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showRetired ? '⌄' : '›' }, 'chv')
+                                jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showDone ? '⌄' : '›' }, 'chv')
                               ]
                             },
                             'tgl'
                           ),
-                          showRetired
-                            ? visibleRetired.map(m =>
+                          showDone
+                            ? visibleDone.map(m =>
                                 jsx(
                                   MemberCard,
                                   {
@@ -1170,10 +1314,58 @@ const Members = memo(function Members({
                                 )
                               )
                             : null,
-                          showRetired ? renderWindowMore(hiddenRetired, retiredRows.length, 'retired-more') : null
+                          showDone ? renderWindowMore(hiddenDone, doneRows.length, 'done-more') : null
                         ]
                       },
-                      'retired-sec'
+                      'done-sec'
+                    )
+                  : null,
+                cancelledRows.length
+                  ? jsxs(
+                      'section',
+                      {
+                        className: cn('hsw-section is-cancelled', denseMode && 'is-dense'),
+                        'data-cancelled-sec': '1',
+                        children: [
+                          jsxs(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-group-toggle is-cancelled',
+                              'data-cancelled-toggle': '1',
+                              'data-cancelled-count': String(cancelledRows.length),
+                              'aria-expanded': showCancelled,
+                              onClick: () => setCancelledOpen(!showCancelled),
+                              children: [
+                                jsx('span', { className: 'hsw-section-label-inline', children: t('state.cancelled') }, 'lbl'),
+                                jsx('span', { className: 'hsw-mono hsw-dim', children: String(cancelledRows.length) }, 'cnt'),
+                                jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showCancelled ? '⌄' : '›' }, 'chv')
+                              ]
+                            },
+                            'ctgl'
+                          ),
+                          showCancelled
+                            ? visibleCancelled.map(m =>
+                                jsx(
+                                  MemberCard,
+                                  {
+                                    t,
+                                    m,
+                                    tel: telFor[m.session],
+                                    isAllView,
+                                    active: m.session === highlightedSession,
+                                    onSelect,
+                                    onSelectScope
+                                  },
+                                  m.session
+                                )
+                              )
+                            : null,
+                          showCancelled ? renderWindowMore(hiddenCancelled, cancelledRows.length, 'cancelled-more') : null
+                        ]
+                      },
+                      'cancelled-sec'
                     )
                   : null
               ]

@@ -1127,6 +1127,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             pkt_updates["allowed_paths"] = []
             packet["review_paths"] = raw_allowed
             packet["allowed_paths"] = []
+            # Surface explicit downgrade notice so callers know judge paths= are read-only review_paths.
+            _judge_warn = (
+                f"role '{profile.name}' is read-only on project_root; paths moved to review_paths "
+                "(write temporary probes/reports strictly in scratch_dir)."
+            )
+            pkt_updates["judge_paths_warning"] = _judge_warn
+            packet["judge_paths_warning"] = _judge_warn
+            logger.info("spawn_step(%s): %s", lane_key, _judge_warn)
         allowed_paths: list[str] = []
     else:
         effective_allowed = list(raw_allowed)

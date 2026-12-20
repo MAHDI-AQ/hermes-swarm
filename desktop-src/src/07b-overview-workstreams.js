@@ -898,7 +898,18 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectM
   const callsOrigin = useZeroOrigin(callsCount)
   const tokOrigin = useZeroOrigin(tokCount)
   const seqOrigin = useZeroOrigin(lastSeq)
-  const badges = Array.isArray(tm.badges) ? tm.badges : []
+  const memberDoneCount = Number(
+    tm.steps_done ??
+      tm.tasks_done ??
+      (Array.isArray(tm.task_history)
+        ? tm.task_history.filter(h => String((h && (h.status || h.state)) || '').toLowerCase() === 'done').length
+        : 0)
+  ) || 0
+  const badges = filterEarnedBadges(Array.isArray(tm.badges) ? tm.badges : [], {
+    memberDone: memberDoneCount,
+    role: tm.role_profile || tm.avatar_role || tm.role || name,
+    toolCalls: callsCount
+  })
   const avatarRole = normalizeAvatarRole(tm.avatar_role, tm.role_profile, name)
 
   return jsxs('button', {
@@ -944,7 +955,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectM
                 children: [
                   jsx('span', { className: 'hsw-team-name', children: name }, 'name'),
                   tm.state || tm.display_state ? jsx(StateDot, { m: tm }, 'dot') : null,
-                  !isStandby && !retired
+                  !isStandby && !retired && !settled
                     ? jsx(
                         MascotActivityBubble,
                         {
@@ -955,7 +966,9 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectM
                         },
                         'bub'
                       )
-                    : null,
+                    : isCancelledState(tm.display_state || tm.state) || (retired && isCancelledState(memberFinalStepState(tm)))
+                      ? jsx('span', { className: 'hsw-chip is-cancelled', children: t('state.cancelled') }, 'canc')
+                      : null,
                   parked && !liveAct && actInfo.waitingOnWorkers.length === 0
                     ? jsx('span', { className: 'hsw-parked-chip', title: t('members.parkedHint'), children: t('members.parkedBadge') }, 'pk')
                     : null,
@@ -1705,7 +1718,12 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
   const records = useMemo(() => wsFirstClassRecords(data), [data])
   const [busySlug, setBusySlug] = useState('')
   const [note, setNote] = useState('')
+  const [fcLimit, setFcLimit] = useState(4)
   if (!records.length) return null
+  const activeRecords = records.filter(r => String((r && r.state) || '').toLowerCase() !== 'landed')
+  const landedRecords = records.filter(r => String((r && r.state) || '').toLowerCase() === 'landed')
+  const visibleRecords = activeRecords.slice(0, fcLimit)
+  const hiddenCount = Math.max(0, activeRecords.length - visibleRecords.length)
   const fallbackScope = wsFirstClassScope(data, scopeId)
   const landNow = async rec => {
     const slug = String((rec && (rec.slug || rec.workstream)) || '').trim()
@@ -1746,7 +1764,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
         'div',
         {
           className: 'hsw-ws-fc-grid',
-          children: records.map(rec => {
+          children: visibleRecords.map(rec => {
             const slug = String((rec && (rec.slug || rec.workstream)) || '').trim()
             const gate = (rec && rec.contract_gate) || {}
             const unlocked = rec && rec.contracts_unlocked !== undefined ? Boolean(rec.contracts_unlocked) : gate.unlocked !== false
@@ -1842,7 +1860,39 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
           })
         },
         'grid'
-      )
+      ),
+      hiddenCount > 0 || (fcLimit > 4 && activeRecords.length > 4)
+        ? jsxs('div', {
+            className: 'hsw-more-bar',
+            children: [
+              hiddenCount > 0
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-more-btn',
+                    onClick: () => setFcLimit(v => v + 6),
+                    children: `Show ${Math.min(6, hiddenCount)} more`
+                  }, 'more')
+                : null,
+              fcLimit > 4
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-more-btn',
+                    onClick: () => setFcLimit(4),
+                    children: 'Show less'
+                  }, 'less')
+                : null
+            ]
+          }, 'fc-more')
+        : null,
+      landedRecords.length > 0
+        ? jsxs('details', {
+            className: 'hsw-ws-fc-landed',
+            children: [
+              jsx('summary', { className: 'hsw-dim', children: `${landedRecords.length} landed workstream${landedRecords.length === 1 ? '' : 's'}` }, 'sum'),
+              jsx('div', { className: 'hsw-dim hsw-mono', children: landedRecords.map(r => String(r.title || r.slug || '')).join(' · ') }, 'list')
+            ]
+          }, 'fc-landed')
+        : null
     ]
   })
 })

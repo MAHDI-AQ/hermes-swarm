@@ -112,12 +112,14 @@ def _normalize_changes(raw: Any) -> list[dict[str, str]]:
     elif isinstance(raw, str) and raw.strip():
         out.append({"path": raw.strip(), "kind": "changed"})
     seen: set[tuple[str, str]] = set()
+    deduped: list[dict[str, str]] = []
     for item in out:
         key = (item["path"], item["kind"])
         if key in seen:
             continue
         seen.add(key)
-    return out
+        deduped.append(item)
+    return deduped
 
 
 def _normalize_traps(raw: Any) -> list[dict[str, str]]:

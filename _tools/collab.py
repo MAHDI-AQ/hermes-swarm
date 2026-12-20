@@ -154,10 +154,10 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 else:
                     action = "query"
             action = _t._MEMORY_ACTION_ALIASES.get(action, action)
-            if action not in ("put", "query", "verify", "retract"):
+            if action not in ("put", "query", "verify", "dispute", "retract"):
                 return _t._fail(
                     f"unknown action {action!r} for hive_memory",
-                    valid_values=["query", "put", "verify", "retract"],
+                    valid_values=["query", "put", "verify", "dispute", "retract"],
                     next="Use hive_memory(action='query') to read facts or action='put' with key+value to record one.",
                 )
             project_key = _t._text(args.get("project_key"), "project_key", limit=160).strip()
@@ -285,11 +285,12 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     last_id=int(res.get("last_id") or since_id),
                 )
 
-            if action == "verify":
+            if action in ("verify", "dispute"):
                 fact_id = _t._int(args.get("fact_id"), 0, low=0)
                 if fact_id <= 0:
-                    return _t._fail("fact_id is required for action='verify'", next="Pass fact_id from hive_memory(action='query').")
-                verdict = _t._text(args.get("verdict"), "verdict", limit=32).strip().lower() or "confirmed"
+                    return _t._fail(f"fact_id is required for action={action!r}", next="Pass fact_id from hive_memory(action='query').")
+                raw_verdict = _t._text(args.get("verdict"), "verdict", limit=32).strip().lower()
+                verdict = "disputed" if action == "dispute" else (raw_verdict or "confirmed")
                 evidence_ref = _t._text(args.get("evidence_ref"), "evidence_ref", limit=512).strip()
                 res = _t._bus.fact_verify(
                     conn,
@@ -300,6 +301,11 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     author_session=canon_caller or session_id,
                     author_name=caller_name,
                 )
+                if not isinstance(res, dict) or res.get("ok") is False or "id" not in res:
+                    return _t._fail(
+                        str((res or {}).get("error") or f"fact_id {fact_id} not found"),
+                        error_code="not_found",
+                    )
                 _t._driver.signal_board_event()
                 return _t._ok(
                     scope_id=scope_id,
@@ -315,10 +321,15 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     return _t._fail("fact_id is required for action='retract'", next="Pass fact_id from hive_memory(action='query').")
                 reason = _t._text(args.get("reason") or args.get("body"), "reason", limit=512).strip()
                 res = _t._bus.fact_retract(conn, scope_id, fact_id, reason=reason, author_session=canon_caller or session_id)
+                if not isinstance(res, dict) or res.get("ok") is False or "id" not in res:
+                    return _t._fail(
+                        str((res or {}).get("error") or f"fact_id {fact_id} not found"),
+                        error_code="not_found",
+                    )
                 _t._driver.signal_board_event()
                 return _t._ok(scope_id=scope_id, fact_id=res["id"], key=res["key"], status=res["status"])
 
-            return _t._fail("action must be one of: put, query, verify, retract")
+            return _t._fail("action must be one of: put, query, verify, dispute, retract")
         except ValueError as exc:
             return _t._fail(str(exc))
         except Exception as exc:
@@ -504,6 +515,9 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         ctx=ctx,
                     )
                     if raw_bytes is not None:
+                        _SLICE_MAX_BYTES = 2 * 1024 * 1024
+                        if len(raw_bytes) > _SLICE_MAX_BYTES:
+                            raw_bytes = raw_bytes[:_SLICE_MAX_BYTES]
                         if _t._is_binary_artifact_bytes(raw_bytes, mime=mime):
                             return _t._fail("Cannot line-slice a binary artifact.")
                         txt = raw_bytes.decode("utf-8", errors="replace")
@@ -776,7 +790,39 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 reviewers = _t._str_list(args.get("reviewers"))
                 rubric = _t._str_list(args.get("rubric"))
                 q_mode = _t._text(args.get("quorum_mode"), "quorum_mode", limit=24).strip().lower() or "majority"
+                if q_mode not in ("majority", "unanimous", "super"):
+                    return _t._fail(
+                        f"quorum_mode must be one of: majority, unanimous, super (got {q_mode!r})",
+                        error_code="invalid_param",
+                    )
                 min_v = _t._int(args.get("min_votes"), 0, low=0)
+                ab_swap = bool(_t._parse_bool(args.get("ab_swap"), False))
+                if ab_swap and len(reviewers) >= 2:
+                    reviewers = list(reversed(reviewers))
+                cross_family_judge = ""
+                if _t._policies is not None and callable(getattr(_t._policies, "infer_model_family", None)):
+                    author_row = _t._bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
+                    author_fam = _t._policies.infer_model_family(str((author_row or {}).get("model") or ""))
+                    if author_fam != "unknown" and not reviewers:
+                        roster_cands = conn.execute(
+                            "SELECT role_name, role_profile, child_session, model FROM roster WHERE scope_id = ? AND state != 'retired'",
+                            (scope_id,),
+                        ).fetchall()
+                        for rc in roster_cands:
+                            rc_cs = str(rc["child_session"] or "")
+                            rc_prof = _t._driver.get_role_profile(str(rc["role_profile"] or "")) if rc["role_profile"] else None
+                            if rc_prof is not None and not bool(getattr(rc_prof, "can_judge", False)):
+                                continue
+                            if rc_cs and rc_cs not in {canon_caller, session_id}:
+                                if _t._policies.infer_model_family(str(rc["model"] or "")) not in ("unknown", author_fam):
+                                    cross_family_judge = str(rc["role_name"] or rc_cs)
+                                    reviewers = [cross_family_judge]
+                                    break
+                if reviewers and min_v > len(reviewers):
+                    return _t._fail(
+                        f"min_votes ({min_v}) cannot exceed number of reviewers ({len(reviewers)})",
+                        error_code="invalid_param",
+                    )
                 of_n = max(1, min_v, len(reviewers))
                 if min_v > 0:
                     need_app = min_v
@@ -787,7 +833,6 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 else:
                     need_app = (of_n // 2) + 1 if of_n > 1 else 1
                 blind = bool(_t._parse_bool(args.get("blind"), True))
-                ab_swap = bool(_t._parse_bool(args.get("ab_swap"), False))
                 max_rounds = _t._int(args.get("max_rounds"), 2, low=1)
                 blind_round = bool(_t._parse_bool(args.get("blind_round"), False))
                 protected_dissent_raw = args.get("protected_dissent")
@@ -796,22 +841,6 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     if protected_dissent_raw is not None
                     else None
                 )
-                cross_family_judge = ""
-                if _t._policies is not None and callable(getattr(_t._policies, "infer_model_family", None)):
-                    author_row = _t._bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
-                    author_fam = _t._policies.infer_model_family(str((author_row or {}).get("model") or ""))
-                    if author_fam != "unknown" and not reviewers:
-                        roster_cands = conn.execute(
-                            "SELECT role_name, child_session, model FROM roster WHERE scope_id = ? AND state != 'retired'",
-                            (scope_id,),
-                        ).fetchall()
-                        for rc in roster_cands:
-                            rc_cs = str(rc["child_session"] or "")
-                            if rc_cs and rc_cs not in {canon_caller, session_id}:
-                                if _t._policies.infer_model_family(str(rc["model"] or "")) not in ("unknown", author_fam):
-                                    cross_family_judge = str(rc["role_name"] or rc_cs)
-                                    reviewers = [cross_family_judge]
-                                    break
                 res = _t._bus.review_open(
                     conn,
                     scope_id,

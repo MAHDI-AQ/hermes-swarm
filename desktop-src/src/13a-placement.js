@@ -78,6 +78,13 @@ const applyPlacementChoice = (next, ctx, { persist = true, syncGateway = false }
   return normalized
 }
 
+const isNoRoomQuery = query => {
+  const q = query || {}
+  if (typeof isNoRoomState === 'function' && isNoRoomState(q.data)) return true
+  if (typeof isNoRoomError === 'function' && isNoRoomError(q.error)) return true
+  return false
+}
+
 export const hasChatOverlayArea = () =>
   Boolean(
     typeof SdkNs !== 'undefined' &&
@@ -631,16 +638,23 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
     retry: 0
   })
 
-  if (!viewer) return null
   const pData = probe && probe.data && probe.data.ok === true ? probe.data : null
   const pCounts = (pData && (pData.tree_counts || pData.counts)) || {}
   const active = knownSummary ? Number(knownSummary.active) || 0 : Number(pCounts.active) || 0
   const total = knownSummary ? Number(knownSummary.total) || 0 : Number(pCounts.members) || 0
   const hasRoom = Boolean(
-    (knownSummary && knownSummary.open) ||
-      (knownStatus && knownStatus.open) ||
-      (pData && !(pData.status || {}).closed)
+    viewer &&
+      ((knownSummary && knownSummary.open) ||
+        (knownStatus && knownStatus.open) ||
+        (pData && !(pData.status || {}).closed))
   )
+
+  // INV-B4: auto-open sidecar once an active room actually appears (unless user explicitly closed it).
+  useEffect(() => {
+    if (!hasRoom || !controller) return
+    if (typeof controller.notifyRoomAvailable === 'function') controller.notifyRoomAvailable()
+  }, [hasRoom, controller])
+
   if (!hasRoom) return null
 
   const reopen = () => {
@@ -709,7 +723,7 @@ export function SwarmSidecarSurface({ ctx, controller = null }) {
   }, [s.refetchRef])
 
   const handleClose = useCallback(() => {
-    if (controller && typeof controller.closeSidecar === 'function') controller.closeSidecar()
+    if (controller && typeof controller.closeSidecar === 'function') controller.closeSidecar({ userInitiated: true })
     else writeSidecarOpen(false)
   }, [controller])
 
@@ -723,18 +737,20 @@ export function SwarmSidecarSurface({ ctx, controller = null }) {
     overflow: 'hidden'
   }
 
-  if (!viewer || (!s.data && isNoRoomState(s.query.data))) {
-    return jsx('div', {
+  if (!viewer || (!s.data && isNoRoomQuery(s.query))) {
+    return jsxs('div', {
       className: 'hsw-root hsw-sidecar-root',
       dir,
       lang: locale,
       'data-hsw-placement': 'sidecar',
       'data-hsw-sidecar-empty': 'true',
       style: rootStyle,
-      children: jsx(PanelEmpty, {
-        title: t('placement.emptyTitle'),
-        description: t('placement.emptyDesc')
-      })
+      children: [
+        jsx(PanelEmpty, {
+          title: t('placement.emptyTitle'),
+          description: t('placement.emptyDesc')
+        }, 'empty')
+      ]
     })
   }
 
@@ -858,7 +874,7 @@ function SwarmChatOverlayInner({ ctx }) {
 
   if (!active || !viewer) return null
   if (!s.data) {
-    if (isNoRoomState(s.query.data)) return null
+    if (isNoRoomQuery(s.query)) return null
     return null
   }
 
@@ -1001,9 +1017,11 @@ export function SwarmStatusBarControl({ ctx, controller = null }) {
 export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
   let paneDisposer = null
   let closingByController = false
+  let userClosed = false
   let disposed = false
 
-  const closeSidecar = ({ fromExternal = false } = {}) => {
+  const closeSidecar = ({ fromExternal = false, userInitiated = false } = {}) => {
+    if (userInitiated) userClosed = true
     const d = paneDisposer
     paneDisposer = null
     if (!fromExternal && typeof d === 'function') {
@@ -1021,6 +1039,7 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
 
   const openSidecar = () => {
     if (disposed) return false
+    userClosed = false
     if (typeof paneDisposer === 'function') {
       writeSidecarOpen(true)
       return true
@@ -1039,6 +1058,7 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
           render,
           onClose: () => {
             if (closingByController) return
+            userClosed = true
             paneDisposer = null
             writeSidecarOpen(false)
           }
@@ -1129,6 +1149,13 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
         })
       : () => {}
 
+  const notifyRoomAvailable = () => {
+    if (disposed || userClosed) return false
+    const eff = resolveEffectivePlacement(getCurrentPlacement())
+    if (eff !== 'sidecar' || paneDisposer) return false
+    return openSidecar()
+  }
+
   // Expose live controller safely for cross-module calls without import cycles.
   const controller = {
     openSidecar,
@@ -1137,6 +1164,8 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
     setPlacement,
     cyclePlacement,
     sync,
+    notifyRoomAvailable,
+    isUserClosed: () => userClosed,
     isOpen: () => Boolean(paneDisposer),
     dispose: () => {
       disposed = true

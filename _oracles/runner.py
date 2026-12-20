@@ -60,34 +60,71 @@ def _strip_masking_sink(command: str) -> str:
     return stripped or str(command or "").strip()
 
 
-def _resolve_python_cmd(command: str) -> str:
+def _is_wsl_bash(path: str) -> bool:
+    norm = str(path or "").replace("/", "\\").lower()
+    return norm.endswith("\\system32\\bash.exe") or norm.endswith("\\sysnative\\bash.exe") or norm.endswith("\\syswow64\\bash.exe")
+
+
+def _find_bash() -> str:
+    """Resolve a usable POSIX bash on host; on Windows explicitly skip WSL ``System32\\bash.exe``."""
+    if os.name != "nt":
+        return str(shutil.which("bash") or "")
+    candidates: list[str] = []
+    for base in (
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+        os.path.join(os.environ.get("LOCALAPPDATA") or "", "Programs"),
+    ):
+        if base:
+            candidates.append(os.path.join(base, "Git", "bin", "bash.exe"))
+            candidates.append(os.path.join(base, "Git", "usr", "bin", "bash.exe"))
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    found = str(shutil.which("bash") or "")
+    if found and not _is_wsl_bash(found):
+        return found
+    return ""
+
+
+def _resolve_python_cmd(command: str, *, for_cmd: bool = False) -> str:
     """Rewrite a bare leading ``python`` token when only ``python3``/``sys.executable`` exists."""
     cmd = str(command or "")
     if not cmd or shutil.which("python") is not None:
         return cmd
-    repl = shlex.quote(sys.executable) if sys.executable else "python3"
+    if for_cmd:
+        repl = subprocess.list2cmdline([sys.executable]) if sys.executable else "python3"
+    else:
+        repl = shlex.quote(sys.executable) if sys.executable else "python3"
     return re.sub(r"(^|[;&|]\s*)python(?=\s|$)", lambda m: f"{m.group(1)}{repl}", cmd)
+
+
+def _has_pipefail_set(cmd: str) -> bool:
+    return bool(re.search(r"\bset\s+(?:-[A-Za-z]*o\s+pipefail|-[A-Za-z]*pipefail)\b", str(cmd or ""), re.IGNORECASE))
 
 
 def shell_plan(command: str) -> dict[str, Any]:
     """Decide the argv (and the recorded command string) for ``command``."""
     cmd = str(command or "").strip()
-    bash = shutil.which("bash")
     if not cmd:
         return {"argv": [], "recorded": "", "shell": "", "pipefail": False, "stripped_sink": False}
-    exec_cmd = _resolve_python_cmd(cmd)
+    bash = _find_bash()
     if bash:
-        prefix = "" if "pipefail" in cmd.lower() else "set -o pipefail; "
+        exec_cmd = _resolve_python_cmd(cmd, for_cmd=False)
+        prefix = "" if _has_pipefail_set(cmd) else "set -o pipefail; "
         recorded = prefix + cmd
         exec_recorded = prefix + exec_cmd
         return {"argv": [bash, "-c", exec_recorded], "recorded": recorded, "shell": "bash",
                 "pipefail": True, "stripped_sink": False}
     stripped = _strip_masking_sink(cmd)
-    exec_stripped = _strip_masking_sink(exec_cmd)
     if os.name == "nt":
+        exec_cmd = _resolve_python_cmd(cmd, for_cmd=True)
+        exec_stripped = _strip_masking_sink(exec_cmd)
         comspec = os.environ.get("COMSPEC") or "cmd.exe"
         return {"argv": [comspec, "/d", "/s", "/c", exec_stripped], "recorded": stripped, "shell": "cmd",
                 "pipefail": False, "stripped_sink": stripped != cmd}
+    exec_cmd = _resolve_python_cmd(cmd, for_cmd=False)
+    exec_stripped = _strip_masking_sink(exec_cmd)
     return {"argv": ["/bin/sh", "-c", exec_stripped], "recorded": stripped, "shell": "sh",
             "pipefail": False, "stripped_sink": stripped != cmd}
 
@@ -130,12 +167,37 @@ def run_command(
     started = time.monotonic()
     timed_out = False
     try:
-        res = subprocess.run(plan["argv"], **kwargs)
-        rc, out, err = int(res.returncode or 0), _as_text(res.stdout), _as_text(res.stderr)
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        rc = 124
-        out, err = _as_text(exc.stdout), _as_text(exc.stderr) + f"\n[oracle] timed out after {timeout:g}s"
+        proc = subprocess.Popen(
+            plan["argv"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **{k: v for k, v in kwargs.items() if k not in ("capture_output", "timeout")},
+        )
+        try:
+            out_raw, err_raw = proc.communicate(timeout=timeout)
+            rc, out, err = int(proc.returncode or 0), _as_text(out_raw), _as_text(err_raw)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            rc = 124
+            try:
+                if os.name == "nt":
+                    tk_kw: dict[str, Any] = {"capture_output": True, "timeout": 5}
+                    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                        tk_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], **tk_kw)
+                else:
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                out_tail, err_tail = proc.communicate(timeout=3)
+            except Exception:
+                out_tail, err_tail = exc.stdout, exc.stderr
+            out = _as_text(out_tail or exc.stdout)
+            err = _as_text(err_tail or exc.stderr) + f"\n[oracle] timed out after {timeout:g}s"
     except Exception as exc:
         rc, out, err = 126, "", f"[oracle] could not execute: {exc}"
     elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)

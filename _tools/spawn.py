@@ -623,6 +623,12 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 next="Spawn a coder to make the change and a separate judge lane to verify it.",
             )
         read_only = True
+        if allowed_paths:
+            _t.logger.warning(
+                "judge role %r received write paths=%r; downgrading to read-only review scope",
+                profile.name,
+                allowed_paths,
+            )
     workstream = _t._text(args.get("workstream"), "workstream", limit=128).strip()
     race_group = _t._text(args.get("race_group"), "race_group", limit=128).strip()
     max_attempts_arg = _t._int(args.get("max_attempts"), 0, low=0)
@@ -750,16 +756,25 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
     root_owner = str((root_scope or scope_row).get("owner_session") or "")
     scope_owner = str(scope_row.get("owner_session") or "")
     canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
-    if canon_caller and canon_caller not in {root_owner, scope_owner}:
+    if not canon_caller:
+        return _t._fail(
+            "Caller session_id is required to spawn teammates.",
+            error_code="unauthorized",
+        )
+    if canon_caller not in {root_owner, scope_owner}:
         caller_m = _t._bus.member_row(conn, scope_id, canon_caller) or _t._bus.roster_find_in_tree(conn, root_id, canon_caller)
-        if caller_m is not None:
-            c_role = str(caller_m.get("role_profile") or "").strip().lower()
-            if not _t._driver.is_coordinator_role(c_role):
-                return _t._fail(
-                    f"Only @coordinator or @lead may spawn teammates (your role is {c_role or 'worker'!r}). "
-                    "Post spawn requests to @coordinator via hive_post.",
-                    error_code="unauthorized",
-                )
+        if caller_m is None:
+            return _t._fail(
+                "Caller is not authorized to spawn teammates in this scope.",
+                error_code="unauthorized",
+            )
+        c_role = str(caller_m.get("role_profile") or "").strip().lower()
+        if not _t._driver.is_coordinator_role(c_role):
+            return _t._fail(
+                f"Only @coordinator or @lead may spawn teammates (your role is {c_role or 'worker'!r}). "
+                "Post spawn requests to @coordinator via hive_post.",
+                error_code="unauthorized",
+            )
     pocket_allowance: dict[str, Any] | None = None
     if (
         session_id
@@ -882,7 +897,13 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 "choose a distinct name."
             )
     adopted_step = False
-    if created_here and not race_group:
+    want_fresh = bool(
+        _t._parse_bool(
+            args.get("fresh") if args.get("fresh") is not None else args.get("force_fresh"),
+            False,
+        )
+    )
+    if created_here and not race_group and not want_fresh:
         find_open = getattr(_t._bus, "find_existing_open_step_for_lane", None)
         existing_open: dict[str, Any] | None = None
         if callable(find_open):
@@ -955,14 +976,8 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 max_spawn_depth=depth_limit,
             )
     raw_iso_sp = _t._text(args.get("isolation_mode") or args.get("isolation"), "isolation_mode", limit=32).strip().lower()
-    want_fresh = bool(
-        _t._parse_bool(
-            args.get("fresh") if args.get("fresh") is not None else args.get("force_fresh"),
-            False,
-        )
-    )
     lane_lookup = lane_name.lstrip("@").strip() or lane_name
-    if created_here and not race_group:
+    if created_here and not race_group and not want_fresh:
         row_wm = conn.execute(
             "SELECT * FROM roster WHERE scope_id = ? AND state != 'retired' "
             "AND (LOWER(TRIM(COALESCE(role_name, ''))) = LOWER(?) OR child_session = ?) "

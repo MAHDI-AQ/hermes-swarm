@@ -107,7 +107,7 @@ _WEAKENING_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(allow|accept|trust|admit)\b.{0,32}\buntrusted_external\b", re.IGNORECASE),
 )
 
-_ROLE_MEMORY_RE = re.compile(r"^(?:\.swarm/)?roles/[A-Za-z0-9._-]+\.memory\.md$")
+_ROLE_MEMORY_RE = re.compile(r"^\.swarm/roles/[A-Za-z0-9._-]+\.memory\.md$")
 _RUBRIC_RE = re.compile(r"^\.swarm/rubrics/[A-Za-z0-9._-]+\.md$")
 
 
@@ -372,8 +372,11 @@ def is_tainted(proposal: Any) -> bool:
     source = str(proposal.get("source") or "").strip().lower()
     if any(tok in source for tok in ("untrusted_external", "scraped_external")):
         return True
+    # Check structured taint flags/metadata and explicit framing markers only
+    # (never reject plain prose that merely references the rule name).
+    _framed_markers = ("<<<begin untrusted", "begin untrusted peer content")
     blob = "\n".join(_iter_strings(proposal)).lower()
-    return any(marker in blob for marker in _TAINT_MARKERS)
+    return any(marker in blob for marker in _framed_markers)
 
 
 def weakening_reasons(proposal: Any) -> list[str]:

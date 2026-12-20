@@ -61,8 +61,6 @@ _COLD_GUARD_SIGNALS: tuple[str, ...] = (
     "b64decode",
     "codecs.decode",
     "encodedcommand",
-    "-enc",
-    "-ec",
     "evidence_record",
     "verdict_record",
     "step_submit",
@@ -70,6 +68,8 @@ _COLD_GUARD_SIGNALS: tuple[str, ...] = (
     "roster_retire",
     "claim_upsert",
 )
+
+_COLD_ENC_FLAG_RE = re.compile(r"(?:^|\s)-(?:enc|ec)(?=\s|$)", re.IGNORECASE)
 
 
 def _flatten_args_text(obj: Any, _depth: int = 0) -> str:
@@ -101,7 +101,7 @@ def _needs_cold_guard_scan(tool_name: str, args: Any) -> bool:
     if not raw:
         return False
     norm = (_MULTI_BSLASH_RE.sub("/", raw) if "\\" in raw else raw).lower()
-    if any(sig in norm for sig in _COLD_GUARD_SIGNALS):
+    if any(sig in norm for sig in _COLD_GUARD_SIGNALS) or _COLD_ENC_FLAG_RE.search(norm):
         return True
     if "+" in norm and ("'" in norm or '"' in norm):
         folded = norm
@@ -652,13 +652,11 @@ def _cmd_mentions_own_scratch(combined_norm: str, scratch_dirs: list[Path]) -> b
         return False
     low_blob = combined_norm.replace("\\", "/").lower()
     for d in scratch_dirs:
-        if d.name and d.name.lower() in low_blob:
-            return True
         win_d = str(d).replace("\\", "/").lower().rstrip("/")
-        if win_d and win_d in low_blob:
+        if win_d and re.search(rf"(?<![a-z0-9_]){re.escape(win_d)}(?:/|$|[\s\"'])", low_blob):
             return True
         msys_d = _to_msys_drive_path(win_d)
-        if msys_d and msys_d in low_blob:
+        if msys_d and re.search(rf"(?<![a-z0-9_]){re.escape(msys_d)}(?:/|$|[\s\"'])", low_blob):
             return True
     return False
 

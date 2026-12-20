@@ -23,6 +23,18 @@ python scripts/dev-link.py --link    # symlink / Windows junction into $HERMES_H
 Both install the unified root package (Python runtime, dashboard API, bundled skills, and Desktop
 cockpit `desktop/plugin.js`) and enable it in `$HERMES_HOME/config.yaml`.
 
+> **Gateway async wakes:** In Hermes gateway mode, automatic turn wake-ups (`ctx.inject_message()`)
+> require `plugins.entries.hermes-swarm.allow_gateway_injection: true` in
+> `$HERMES_HOME/config.yaml`. Enable it once if you want background swarms to automatically wake
+> Primary on completion or escalation:
+>
+> ```yaml
+> plugins:
+>   entries:
+>     hermes-swarm:
+>       allow_gateway_injection: true
+> ```
+
 ## 0:30 — Open a new chat
 
 Plugin tools and hooks load at session start, so an already-open chat will not see them. If you

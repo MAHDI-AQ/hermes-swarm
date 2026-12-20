@@ -2929,14 +2929,14 @@ try {
   await page.waitForTimeout(40)
   const cntAll = await page.locator('.hsw-member-card.is-compact').count()
   assertCheck(
-    'v10 Members 16-agent TriageBar (Attention/Active/Standby), compact cards & sparklines filter accurately',
-    triageInit.pills === 3 &&
-      triageInit.compactCards === 16 &&
-      triageInit.sparklines >= 16 &&
+    'v10 Members 16-agent TriageBar (bounded 10-card page + status filter pills), compact cards & sparklines filter accurately',
+    triageInit.pills >= 4 &&
+      triageInit.compactCards === 10 &&
+      triageInit.sparklines >= 10 &&
       cntAtt === 4 &&
       cntAct === 6 &&
       cntStd === 6 &&
-      cntAll === 16,
+      cntAll === 10,
     JSON.stringify({ triageInit, cntAtt, cntAct, cntStd, cntAll })
   )
 
@@ -3378,7 +3378,7 @@ try {
   await page.waitForTimeout(350)
 
   // ── SUITE 9: Chronological Sticky-Bottom Members -> Live Session + Inline Diffs + NormToolSig Dedup + Lazy-100 Scroll-Up ──
-  await page.locator('.hsw-member-card').filter({ has: page.locator('.hsw-member-name', { hasText: /^@coder$/ }) }).click()
+  await page.locator('.hsw-member-card').filter({ has: page.locator('.hsw-member-name', { hasText: /^@coder$/ }) }).locator('.hsw-member-name-btn, .hsw-member-name').first().click()
   await page.waitForSelector('.hsw-drawer')
   await page.waitForSelector('.hsw-drawer .hsw-thinking-block')
   await page.waitForSelector('.hsw-drawer .hsw-tool-card-head', { timeout: 5000 })
@@ -5065,6 +5065,108 @@ try {
     'Pillar 5: live switch back to composer keeps WS lease alive (<=1 extra connect across 3 switches)',
     wsAfterSwitch.connects <= wsBeforeSwitch.connects + 1,
     JSON.stringify({ wsBeforeSwitch, wsAfterSwitch })
+  )
+
+  // ── INV-F4: 100-worker + 20-workstream Chromium scale & 22rem overflow gate ──
+  const megaErrStart = consoleErrors.length
+  const megaPageErrStart = pageErrors.length
+  const megaScaleState = (() => {
+    const members = Array.from({ length: 100 }, (_, i) => {
+      const isCoord = i === 0
+      const st = isCoord ? 'active' : i <= 12 ? 'active' : i <= 20 ? 'blocked' : i <= 35 ? 'queued' : i <= 70 ? 'done' : i <= 75 ? 'cancelled' : 'waiting'
+      return {
+        session: `mega-m-${i}`,
+        name: isCoord ? 'coordinator' : `worker-${String(i).padStart(3, '0')}`,
+        role_profile: isCoord ? 'coordinator' : i > 75 ? 'verifier' : 'coder',
+        avatar_role: isCoord ? 'coordinator' : i > 75 ? 'verifier' : 'coder',
+        state: st === 'done' || st === 'cancelled' ? 'retired' : st,
+        display_state: st === 'done' ? 'retired' : st === 'cancelled' ? 'cancelled' : st,
+        final_step_state: st,
+        group: st === 'done' || st === 'cancelled' ? 'retired' : 'team',
+        tasks_done: st === 'done' ? 1 : 0,
+        tasks_total: 1,
+        scope_id: 's-viewer'
+      }
+    })
+    const workstreams = Array.from({ length: 20 }, (_, i) => ({
+      id: `ws-mega-${i}`,
+      title: `Workstream ${String(i + 1).padStart(2, '0')}`,
+      state: i < 3 ? 'blocked' : i < 9 ? 'active' : i < 13 ? 'queued' : 'done',
+      done: i >= 13 ? 2 : 0,
+      total: 2,
+      progress: i >= 13 ? 1 : 0.2,
+      member_sessions: [`mega-m-${(i * 4) % 90 + 1}`],
+      members: [members[(i * 4) % 90 + 1]],
+      step_ids: [i + 1]
+    }))
+    const base = makeStressState()
+    return {
+      ...base,
+      v: 3,
+      rev: 901,
+      live_rev: 901,
+      members,
+      counts: { active: 13, members: 100, steps: 100, messages: 500, claims: 12, artifacts: 200 },
+      tree_counts: { scopes: 1, active: 13, members: 100, steps: 100, messages: 500, claims: 12, artifacts: 200 },
+      overview: { ...base.overview, workstreams, team_preview: members.slice(0, 100) },
+      graph: {
+        ...base.graph,
+        clusters: workstreams.map(ws => ({ id: ws.id, title: ws.title, state: ws.state, done: ws.done, total: ws.total, member_ids: ws.member_sessions, step_ids: ws.step_ids })),
+        nodes: members.slice(0, 100).map(m => ({ id: m.session, session: m.session, label: m.name, role_profile: m.role_profile, state: m.state, cluster_id: 'ws-mega-0' }))
+      }
+    }
+  })()
+  await page.evaluate(st => {
+    window.__HSW_TEST.setLocale('en', 'ltr')
+    window.__HSW_TEST.setWidth(352)
+    window.__HSW_TEST.setScenario(st)
+  }, megaScaleState)
+  await page.waitForSelector('.hsw-band', { timeout: 5000 })
+  if ((await page.locator('.hsw-panel').count()) === 0) {
+    await page.click('.hsw-band')
+  }
+  await page.waitForSelector('.hsw-panel', { timeout: 5000 })
+  const ovTab = page.getByRole('tab', { name: /Overview/i })
+  if ((await ovTab.count()) > 0) await ovTab.click()
+  await page.waitForTimeout(100)
+  const megaStats352 = await page.evaluate(() => ({
+    domNodes: document.querySelectorAll('.hsw-panel *:not(svg *)').length,
+    totalDomNodes: document.querySelectorAll('.hsw-panel *').length,
+    wsCards: document.querySelectorAll('.hsw-ws-card').length,
+    teamCards: document.querySelectorAll('.hsw-team-card').length,
+    scrollW: document.querySelector('.hsw-panel')?.scrollWidth || 0,
+    clientW: document.querySelector('.hsw-panel')?.clientWidth || 0
+  }))
+  assertCheck(
+    'INV-F4: 100-worker + 20-WS Overview at 352px stays bounded (<2500 HTML nodes, zero overflow)',
+    megaStats352.domNodes < 2500 &&
+      megaStats352.wsCards <= 6 &&
+      megaStats352.teamCards <= 10 &&
+      megaStats352.scrollW <= megaStats352.clientW + 2,
+    JSON.stringify(megaStats352)
+  )
+  await page.getByRole('tab', { name: /Members/i }).click()
+  await page.waitForTimeout(100)
+  const megaMembersStats = await page.evaluate(() => ({
+    domNodes: document.querySelectorAll('.hsw-panel *:not(svg *)').length,
+    totalDomNodes: document.querySelectorAll('.hsw-panel *').length,
+    memberCards: document.querySelectorAll('.hsw-member-card:not(.hsw-matrix-cell)').length,
+    matrixCells: document.querySelectorAll('.hsw-matrix-cell').length,
+    scrollW: document.querySelector('.hsw-panel')?.scrollWidth || 0,
+    clientW: document.querySelector('.hsw-panel')?.clientWidth || 0
+  }))
+  assertCheck(
+    'INV-F4: 100-worker Members tab at 352px stays bounded (<=10 cards or <=36 matrix, <2500 HTML nodes, zero overflow)',
+    megaMembersStats.domNodes < 2500 &&
+      megaMembersStats.memberCards <= 10 &&
+      megaMembersStats.matrixCells <= 36 &&
+      megaMembersStats.scrollW <= megaMembersStats.clientW + 2,
+    JSON.stringify(megaMembersStats)
+  )
+  assertCheck(
+    'INV-F4: zero console/page errors during 100-worker Chromium stress test',
+    consoleErrors.length === megaErrStart && pageErrors.length === megaPageErrStart,
+    [...consoleErrors.slice(megaErrStart), ...pageErrors.slice(megaPageErrStart)].join(' | ')
   )
 } finally {
   await closeBrowserSafely(browser, browserPid)

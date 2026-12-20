@@ -562,8 +562,9 @@ def _apply_escalations_cadence_and_mascot(
         m_av = str(mem.get("avatar_role") or "")
         m_is_coord = m_av in ("coordinator", "lead") or _is_coordinator_role(m_prof)
         if m_state == "dormant":
-            mem["activity_kind"] = "done"
-            mem["activity_detail"] = "Cancelled" if mem.get("final_step_state") == "cancelled" else "Completed"
+            is_cancelled_m = mem.get("final_step_state") == "cancelled" or scope_cancelled
+            mem["activity_kind"] = "cancelled" if is_cancelled_m else "done"
+            mem["activity_detail"] = "Cancelled" if is_cancelled_m else "Completed"
             mem["tool_name"] = ""
             mem["thinking_since_ts"] = None
             mem["waiting_on_workers"] = []
@@ -572,8 +573,9 @@ def _apply_escalations_cadence_and_mascot(
                 mem["activity_kind"] = "blocked"
                 mem["activity_detail"] = "Stopped with error"
             else:
-                mem["activity_kind"] = "done"
-                mem["activity_detail"] = "Cancelled" if mem.get("final_step_state") == "cancelled" else "Completed"
+                is_cancelled_m = mem.get("final_step_state") == "cancelled" or scope_cancelled
+                mem["activity_kind"] = "cancelled" if is_cancelled_m else "done"
+                mem["activity_detail"] = "Cancelled" if is_cancelled_m else "Completed"
             mem["tool_name"] = ""
             mem["thinking_since_ts"] = None
             mem["waiting_on_workers"] = []
@@ -748,8 +750,12 @@ def _build_viewer_and_badges(
     members_active = sum(1 for m in members if m["state"] == "active")
     members_pending = sum(1 for s in steps if s["status"] == "pending")
     steps_done_cnt, steps_cancelled_cnt, steps_live_total = _step_counts_honest(steps, scope_cancelled=scope_cancelled)
+    active_ls = active_row.get("loop_spec") if isinstance(active_row.get("loop_spec"), dict) else {}
+    is_suspended = bool(active_row.get("suspended") or active_ls.get("suspended"))
     if closed:
         run_status = "cancelled" if scope_cancelled else "closed"
+    elif is_suspended and members_active == 0:
+        run_status = "paused"
     elif not members and not steps:
         run_status = "empty"
     elif members_active > 0 or any(s["status"] == "active" for s in steps):

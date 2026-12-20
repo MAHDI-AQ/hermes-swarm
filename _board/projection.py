@@ -328,7 +328,18 @@ def _extract_reversibility_slice(
     root_scope: dict[str, Any],
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
     """Return ``(git_landed_sha, review_receipt, attention_zones)`` for the active scope."""
-    receipt_wm_key = (wm["scopes"], wm["artifacts"], tuple(target_scope_ids))
+    # Cancel/closed check: never surface actionable Approve & land chips or stale Yellow boilerplate on cancelled/closed runs.
+    active_ls = active_row.get("loop_spec") if isinstance(active_row.get("loop_spec"), dict) else {}
+    root_ls = root_scope.get("loop_spec") if isinstance(root_scope.get("loop_spec"), dict) else {}
+    scope_cb = str(active_row.get("closed_by") or "").strip().lower()
+    root_cb = str(root_scope.get("closed_by") or "").strip().lower()
+    is_cancelled_rev = (
+        scope_cb in ("cancelled", "canceled", "user_cancel", "aborted", "user_stop")
+        or root_cb in ("cancelled", "canceled", "user_cancel", "aborted", "user_stop")
+        or str(active_row.get("state") or "").strip().lower() in ("cancelled", "canceled")
+        or bool(active_ls.get("user_stopped") or root_ls.get("user_stopped"))
+    )
+    receipt_wm_key = (wm["scopes"], wm["artifacts"], tuple(target_scope_ids), is_cancelled_rev)
     receipt_slot = sc_cache.get("reversibility_receipt_slot") if sc_cache is not None else None
     if receipt_slot is not None and receipt_slot[0] == receipt_wm_key:
         receipt_landed, review_receipt, attention_zones = receipt_slot[1]
@@ -336,7 +347,7 @@ def _extract_reversibility_slice(
         receipt_landed = ""
         review_receipt = None
         attention_zones = None
-        if "artifacts" in existing_tables and target_scope_ids:
+        if not is_cancelled_rev and "artifacts" in existing_tables and target_scope_ids:
             try:
                 row = conn.execute(
                     f"SELECT body, meta_json FROM artifacts "
@@ -570,6 +581,8 @@ def _build_brain_slice(
             scope_steps = steps_list
         ws_dirs: dict[str, str] = {}
         leases: list[dict[str, Any]] = []
+        seen_lease_dirs: set[str] = set()
+        _non_active_lease_statuses = frozenset({"paused", "done", "skipped", "cancelled", "canceled", "failed", "blocked"})
         for st in scope_steps:
             pkt_raw = st.get("work_packet_json")
             pkt: dict[str, Any] = {}
@@ -594,6 +607,7 @@ def _build_brain_slice(
                 if not ws_dir and out["workstreams_dir"]:
                     ws_dir = os.path.join(out["workstreams_dir"], ws_name)
                 ws_dirs[ws_name] = ws_dir
+            step_status = str(st.get("status") or "").strip().lower()
             step_id = int(st.get("step_id") or 0)
             role = str(st.get("role_profile") or pkt.get("brain_requested_role") or pkt.get("role_profile") or "worker").strip().lower()
             if str(pkt.get("brain_seat_tier") or "").strip().lower() in ("helper", "coordinator"):
@@ -607,9 +621,12 @@ def _build_brain_slice(
                         lease_fn(None, str(scope_id or ""), step_id, role),
                         ("lease_dir", "lease_path", "path", "dir"),
                     )
-            if not lease_path:
+            if not lease_path or lease_path in seen_lease_dirs:
                 continue
             exists = os.path.isdir(lease_path)
+            if not exists or step_status in _non_active_lease_statuses:
+                continue
+            seen_lease_dirs.add(lease_path)
             leases.append(
                 {
                     "step_id": step_id,
@@ -744,7 +761,11 @@ def _compute_waiting_reason(
         except Exception:
             pass
         return {"code": "workspace_missing", "label": "Project folder is missing", "detail": detail}
-    if scope_row.get("state") in ("paused", "suspended") or scope_row.get("suspended"):
+    scope_ls = scope_row.get("loop_spec") if isinstance(scope_row.get("loop_spec"), dict) else {}
+    if scope_row.get("state") in ("paused", "suspended") or scope_row.get("suspended") or scope_ls.get("suspended"):
+        s_reason = str(scope_row.get("suspend_reason") or scope_ls.get("suspend_reason") or "").strip()
+        if s_reason:
+            detail["suspend_reason"] = s_reason
         return {"code": "pod_paused", "label": "Swarm is paused", "detail": detail}
     # 2. a human decision is the only thing that can unblock the room.
     if decisions:
@@ -1457,6 +1478,7 @@ def state_payload(
     slice_revs["workstreams"] = _slice_hash(registered_workstreams)
     slice_revs["reversibility"] = _slice_hash((git_landed_sha, review_receipt, attention_zones))
     slice_revs["interaction_mode"] = _slice_hash(interaction_mode)
+    rev = _slice_hash((rev, tuple(sorted(slice_revs.items()))))
 
     payload_out = {
         "ok": True,

@@ -1983,13 +1983,18 @@ def _on_post_api_request_inner(
         cr_tok = max(0, int(u.get("cache_read_tokens") or 0))
         cw_tok = max(0, int(u.get("cache_write_tokens") or 0))
         rs_tok = max(0, int(u.get("reasoning_tokens") or 0))
+        prov_low = str(provider or "").strip().lower()
+        mode_low = str(kwargs.get("api_mode") or "").strip().lower()
+        is_anthropic_usage = "anthropic" in prov_low or "anthropic" in mode_low or "claude" in str(model or "").strip().lower()
         if u.get("uncached_tokens") is not None:
             try:
                 uncached_tok = max(0, int(u.get("uncached_tokens") or 0))
             except (TypeError, ValueError):
-                uncached_tok = max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok) + out_tok + cw_tok
+                base_in = in_tok if is_anthropic_usage else max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok)
+                uncached_tok = base_in + out_tok + cw_tok
         else:
-            uncached_tok = max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok) + out_tok + cw_tok
+            base_in = in_tok if is_anthropic_usage else max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok)
+            uncached_tok = base_in + out_tok + cw_tok
 
         cost_delta = 0.0
         with _rs.LIVE_TELEMETRY_LOCK:

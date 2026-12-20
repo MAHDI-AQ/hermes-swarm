@@ -3410,6 +3410,7 @@ _JUDGE_REPORT_EXTS = frozenset(
     {
         ".md", ".markdown", ".txt", ".rst", ".json", ".html", ".htm", ".csv",
         ".log", ".xml", ".yaml", ".yml", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".pdf",
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".sh",
     }
 )
 _REPO_MANIFEST_BASENAMES = frozenset(
@@ -3626,6 +3627,11 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
         is_spec_author = True
     is_verifier = _policies.is_judge_role(role_profile) and not is_owner
     is_readonly_judge = (is_verifier or is_spec_author) and not is_owner
+    _allow_scratch = True
+    with contextlib.suppress(Exception):
+        _rp_obj = _policies.resolve_role_profile(role_profile, strict=False) if role_profile else None
+        if _rp_obj is not None and getattr(_rp_obj, "allow_scratch_write", True) is False:
+            _allow_scratch = False
     is_coordinator = (
         not is_owner
         and (
@@ -3648,6 +3654,7 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
         "is_verifier": is_verifier,
         "is_spec_test_author": is_spec_author,
         "is_readonly_judge": is_readonly_judge,
+        "allow_scratch_write": _allow_scratch,
         "is_coordinator": is_coordinator,
         "is_maker": is_maker,
         "is_tier1": is_tier1,
@@ -3747,12 +3754,15 @@ def _spec_test_author_write_allowed(tool_name: str, raw_args: Any, ctx_info: Map
 
 
 def _judge_report_write_eligible(tool_name: str, raw_args: Any, ctx_info: Mapping[str, Any]) -> bool:
-    """V2: allow read-only judge whole-file report writes eligible for :4318-4444 scratch routing.
+    """V2/EL-02: allow read-only judge report & probe writes strictly routed to ``scratch_dir``.
 
-    Source files, repo manifests, relative/escape paths, and all patch/edit/delete tools remain
-    hard-blocked here so judges can never mutate repository source files.
+    Covers all non-spec_test_author judge roles (respecting ``warden.allow_scratch_write=False``),
+    supports probe scripts (``.js/.mjs/.ts/.py/.sh``) and relative report/probe paths, while
+    still blocking repo manifests, path escapes, and patch/edit/delete tools.
     """
-    if not ctx_info.get("is_verifier") or ctx_info.get("is_spec_test_author"):
+    if not (ctx_info.get("is_verifier") or ctx_info.get("is_readonly_judge")) or ctx_info.get("is_spec_test_author"):
+        return False
+    if ctx_info.get("allow_scratch_write") is False:
         return False
     if tool_name not in _VIRTUAL_CONTENT_TOOLS:
         return False
@@ -3773,8 +3783,17 @@ def _judge_report_write_eligible(tool_name: str, raw_args: Any, ctx_info: Mappin
             return False
         if p.name.lower() in _REPO_MANIFEST_BASENAMES:
             return False
+        if not p.is_absolute():
+            # Relative report/probe path (e.g. "REPORT.md", "verification/verify.js") -> eligible for scratch routing.
+            # Reject Windows drive-relative ("C:evil.js") and NTFS ADS colon paths ("a:b.js").
+            if p.drive or ":" in clean:
+                return False
+            parts = p.parts
+            if any(part == ".." for part in parts):
+                return False
+            continue
         in_project = bool(project_root) and (_virtual_rel_inside(clean, project_root) is not None)
-        in_scratch = bool(scratch_dirs) and p.is_absolute() and _ig._is_target_in_dirs(
+        in_scratch = bool(scratch_dirs) and _ig._is_target_in_dirs(
             clean, scratch_dirs, project_root=project_root
         )
         if not (in_project or in_scratch):

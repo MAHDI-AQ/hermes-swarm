@@ -597,7 +597,8 @@ def _on_pre_llm_call(
         slash_rearm_after_off = False
         if not is_subagent and "user_message" in kwargs and not has_notice:
             hist = kwargs.get("conversation_history")
-            if isinstance(hist, (list, tuple)) and not (_rs._is_opted_in_ram(session_id) or _rs._is_opted_out_ram(session_id)):
+            # B9: check durable opt-out (not just RAM) so a gateway restart never wipes /swarm off.
+            if isinstance(hist, (list, tuple)) and not (_rs._is_opted_in_ram(session_id) or _rs._is_opted_out(session_id)):
                 for msg in hist[-120:]:
                     if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
                         h_txt = msg.get("content")
@@ -607,7 +608,12 @@ def _on_pre_llm_call(
                         if h_hard_out:
                             _rs.mark_swarm_opt_out(session_id, persist=False)
                         elif _is_explicit_swarm_opt_in_message(h_txt):
-                            _rs.mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(h_txt), user_armed=True)
+                            _rs.mark_swarm_opt_in(
+                                session_id,
+                                slash_or_skill=_is_slash_or_skill_opt_in_message(h_txt),
+                                user_armed=True,
+                                durable_clear=False,
+                            )
                             explicit_opt_in = True
 
             hard_opt_out, status_only = _classify_opt_out_message(user_msg)

@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "0.31.0"
+version: "0.31.1"
 # Manifest v2 (Wave 28.1A). ``manifest_version`` versions this file's format; ``api_version`` is
 # the runtime plugin-API generation the code targets. Both are additive: a v1 host ignores them.
 manifest_version: 2
@@ -10,13 +10,10 @@ license: MIT
 homepage: https://github.com/MAHDI-AQ/hermes-swarm
 kind: standalone
 requires_hermes: ">=0.21.4"
-# Optional capabilities (manifest v2): declared so the host can show a consent screen and so a
-# granted build may use them. Every call site degrades cleanly when ungranted — no capability is
-# required for the 9 hive_* tools, the 21 hooks, 1 middleware, or the 6 commands.
+# Optional capabilities (manifest v2): declare only actively used capabilities so the host consent
+# screen matches runtime reality. Every call site degrades cleanly when ungranted.
 capabilities:
-  - llm.side_question
-  - llm.session_fork
-  - gateway.platform_actions
+  - conversation.cards
 # Host config this plugin reads (dotted paths, two or more segments). Advisory: it only tells the
 # host which config keys this plugin understands.
 config_keys:

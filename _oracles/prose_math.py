@@ -123,14 +123,28 @@ def _normalize_word_ops(sentence: str) -> str:
     return out
 
 
+_TEMPORAL_COMPARE_RE = re.compile(
+    r"\b(?:from\s+\d[\d.]*\s*%|grew\s+(?:from|by|to)|rose\s+(?:from|by|to)|"
+    r"fell\s+(?:from|by|to)|dropped\s+(?:from|by|to)|increased\s+(?:from|by|to)|"
+    r"decreased\s+(?:from|by|to)|up\s+from|down\s+from|compared\s+(?:to|with)|"
+    r"q[1-4]\b|yoy\b|mom\b|year[- ]over[- ]year|month[- ]over[- ]month)\b",
+    re.IGNORECASE,
+)
+
+
 def _sentence_equations(sentence: str) -> list[dict[str, Any]]:
     normalized = _normalize_word_ops(_mask_dates(sentence))
     findings: list[dict[str, Any]] = []
     for match in _EQ_RE.finditer(normalized):
         lhs = match.group("lhs")
         rhs_raw = match.group("rhs")
-        # Strip percent signs inside the expression; compare bare numeric values.
-        expr = re.sub(r"\s*%", "", lhs)
+        rhs_pct = bool(match.group("rhs_pct"))
+        lhs_has_pct = "%" in lhs
+        if lhs_has_pct and not rhs_pct:
+            # Convert percentage tokens on LHS to fractions (e.g. ``50% * 2 = 1``).
+            expr = re.sub(r"(\d[\d,]*(?:\.\d+)?)\s*%", lambda m: f"({_to_number(m.group(1))} / 100.0)", lhs)
+        else:
+            expr = re.sub(r"\s*%", "", lhs)
         expected = _to_number(rhs_raw)
         got = _safe_eval(expr)
         if got is None:
@@ -188,7 +202,7 @@ def _percentage_findings(sentence: str) -> list[dict[str, Any]]:
             })
         return findings
 
-    if strong_cue:
+    if strong_cue and not _TEMPORAL_COMPARE_RE.search(sentence):
         total = round(sum(v for _, _, v in pcts), 6)
         if total > 100 + _PCT_TOL:
             findings.append({
@@ -245,9 +259,6 @@ def _list_block_findings(text: str) -> list[dict[str, Any]]:
             continue
         else:
             block.append((line_no, pcts[-1]))
-            if sum(v for _, v in block) > 100 + _PCT_TOL and len(block) >= 2:
-                # Defer reporting to the total line when one exists; report now otherwise.
-                pass
     return findings
 
 

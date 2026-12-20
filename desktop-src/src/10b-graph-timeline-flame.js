@@ -261,6 +261,17 @@ function buildTimelineModel(graph, state, replay, criticalOnly, t) {
   return { lanes, minTs, maxTs, totalSpan, hasAnyCritical }
 }
 
+const TIMELINE_LANE_PAGE = 15
+
+const timelineLanePriority = ln => {
+  const st = String((ln && ln.state) || 'idle').toLowerCase()
+  if (st === 'blocked' || st === 'error' || st === 'failed' || st === 'waiting_escalation') return 0
+  if (isWorkingState(st) || st === 'active') return 1
+  if (st === 'waiting' || st === 'queued' || st === 'pending' || st === 'standby') return 2
+  if (isCancelledState(st)) return 3
+  return 4
+}
+
 const TimelineCanvas = memo(function TimelineCanvas({
   graph,
   state,
@@ -271,8 +282,18 @@ const TimelineCanvas = memo(function TimelineCanvas({
   onHoverNode,
   t
 }) {
+  const [laneCap, setLaneCap] = useState(TIMELINE_LANE_PAGE)
   const model = useMemo(() => buildTimelineModel(graph, state, replay, criticalOnly, t), [graph, state, replay, criticalOnly, t])
   const { lanes, minTs, totalSpan, hasAnyCritical } = model
+  const sortedLanes = useMemo(() => {
+    if (lanes.length <= TIMELINE_LANE_PAGE) return lanes
+    return lanes.slice().sort((a, b) => timelineLanePriority(a) - timelineLanePriority(b))
+  }, [lanes])
+  const visibleLanes = useMemo(
+    () => (sortedLanes.length > laneCap ? sortedLanes.slice(0, laneCap) : sortedLanes),
+    [sortedLanes, laneCap]
+  )
+  const hiddenLanes = sortedLanes.length - visibleLanes.length
 
   if (!lanes.length) {
     return jsx(
@@ -303,7 +324,9 @@ const TimelineCanvas = memo(function TimelineCanvas({
         'div',
         {
           className: 'hsw-tl-list',
-          children: lanes.map(ln => {
+          'data-tl-window': String(visibleLanes.length),
+          'data-tl-total': String(sortedLanes.length),
+          children: visibleLanes.map(ln => {
             const st = String(ln.state || 'idle').toLowerCase()
             const stCls = isWorkingState(st)
               ? 'is-working'
@@ -430,7 +453,41 @@ const TimelineCanvas = memo(function TimelineCanvas({
           })
         },
         'list'
-      )
+      ),
+      sortedLanes.length > TIMELINE_LANE_PAGE
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-more-bar',
+              'data-tl-more': '1',
+              children: [
+                jsx('span', { className: 'hsw-dim hsw-mono', children: `${visibleLanes.length}/${sortedLanes.length} lanes` }, 'cnt'),
+                hiddenLanes > 0
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-btn hsw-more-btn',
+                        onClick: () => setLaneCap(c => c + TIMELINE_LANE_PAGE),
+                        children: `Show ${Math.min(TIMELINE_LANE_PAGE, hiddenLanes)} more lanes`
+                      },
+                      'more'
+                    )
+                  : jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-btn hsw-more-btn',
+                        onClick: () => setLaneCap(TIMELINE_LANE_PAGE),
+                        children: 'Show less'
+                      },
+                      'less'
+                    )
+              ]
+            },
+            'tl-more'
+          )
+        : null
     ]
   })
 })

@@ -123,6 +123,7 @@ _CANONICAL_ACTIVITY_KINDS = frozenset({
     "reviewing",
     "standby",
     "done",
+    "cancelled",
     "blocked",
 })
 
@@ -183,8 +184,8 @@ _RAW_ACTIVITY_KIND_MAP: dict[str, str] = {
     "completed": "done",
     "finished": "done",
     "retired": "done",
-    "cancelled": "done",
-    "canceled": "done",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
     "blocked": "blocked",
     "block": "blocked",
     "error": "blocked",
@@ -381,7 +382,8 @@ def _compute_member_badges(
             "proof": f"{tasks_done}/{tasks_total} steps 1st pass",
         })
 
-    if tool_calls >= 1 and tool_errors == 0 and mem.get("state") != "error" and not has_retry_or_fail and chk_failed == 0:
+    mem_is_cancelled = str(mem.get("final_step_state") or "").lower() in ("cancelled", "canceled") or str(mem.get("activity_kind") or "").lower() == "cancelled"
+    if tasks_done >= 1 and not mem_is_cancelled and tool_calls >= 1 and tool_errors == 0 and mem.get("state") != "error" and not has_retry_or_fail and chk_failed == 0:
         badges.append({
             "id": "zero_error",
             "label": "Zero Error",
@@ -418,7 +420,7 @@ def _compute_member_badges(
             })
 
     if (av_role in ("coordinator", "lead", "architect", "strategist", "planner") or _is_coordinator_role(prof)) and (
-        team_steps_total >= 2 or contract_cnt >= 1
+        not mem_is_cancelled and tasks_done >= 1 and (team_steps_total >= 2 or contract_cnt >= 1)
     ):
         badges.append({
             "id": "architect",
@@ -428,8 +430,9 @@ def _compute_member_badges(
         })
 
     is_research_role = av_role in ("researcher", "briefer", "librarian", "analyst", "synthesizer")
-    if read_search_cnt >= 10 or research_notes_cnt >= 2 or (
-        is_research_role and (tasks_done >= 1 or research_notes_cnt >= 1 or read_search_cnt >= 3)
+    if not mem_is_cancelled and (
+        (is_research_role and (tasks_done >= 1 or research_notes_cnt >= 1))
+        or (research_notes_cnt >= 2 and tasks_done >= 1)
     ):
         proof_dr = (
             f"{read_search_cnt} reads/searches"
@@ -510,7 +513,7 @@ def _compute_swarm_badges(
 
     tot_tools = sum(int((m.get("telemetry") or {}).get("tool_calls") or 0) for m in members)
     tot_errors = sum(int((v or {}).get("tool_errors") or 0) for v in live_tool_stats.values())
-    if tot_tools >= 3 and tot_errors == 0 and chk_failed == 0 and not any(m.get("state") == "error" for m in members):
+    if not scope_cancelled and steps_done >= 1 and tot_tools >= 3 and tot_errors == 0 and chk_failed == 0 and not any(m.get("state") == "error" for m in members):
         badges.append({
             "id": "zero_error",
             "label": "Zero Error",
@@ -546,7 +549,7 @@ def _compute_swarm_badges(
                 "proof": f"Avg {int(round(avg_s))}s/step",
             })
 
-    if len(workstreams) >= 2 or len(bb_contracts) >= 1:
+    if not scope_cancelled and steps_done >= 1 and (len(workstreams) >= 2 or len(bb_contracts) >= 1):
         badges.append({
             "id": "architect",
             "label": "Architect",

@@ -498,6 +498,7 @@ def _load_base_room_slices(
     root_cancelled = _is_scope_cancelled(root_scope)
     scope_cancelled = _is_scope_cancelled(active_row) or (is_all_scopes and root_cancelled)
 
+    active_ls = active_row["loop_spec"] if isinstance(active_row.get("loop_spec"), dict) else {}
     active_scope = {
         "scope_id": active_scope_id,
         "root_swarm_id": str(active_row["root_swarm_id"]),
@@ -509,6 +510,11 @@ def _load_base_room_slices(
         "owner_session": active_row.get("owner_session") or "",
         "tier": active_row.get("tier") or "B",
         "state": active_row.get("state") or "open",
+        "suspended": bool(active_ls.get("suspended")),
+        "suspended_ts": active_ls.get("suspended_ts"),
+        "suspend_reason": str(active_ls.get("suspend_reason") or ""),
+        "suspended_by": str(active_ls.get("suspended_by") or ""),
+        "user_stopped": bool(active_ls.get("user_stopped")),
         "scope_cancelled": scope_cancelled,
         "vision_anchor": active_row["vision_anchor"],
         "plan": active_row["plan"],

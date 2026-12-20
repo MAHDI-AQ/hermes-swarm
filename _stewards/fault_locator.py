@@ -27,7 +27,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-FAIL_STATUSES = frozenset({"failed", "error", "blocked", "rejected", "stalled", "regressed", "cancelled"})
+FAIL_STATUSES = frozenset({"failed", "error", "blocked", "rejected", "stalled", "regressed"})
 RETRY_STATUSES = frozenset({"retry", "retrying", "restarted", "reopened"})
 
 

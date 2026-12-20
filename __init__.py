@@ -224,7 +224,7 @@ def _rpc_surfaces(params: Any = None, *, session_id: str = "", **_: Any) -> dict
     except Exception:
         pass
     try:
-        root = Path(__file__).resolve().parent / "locales"
+        root = Path(__file__).resolve().parent / "i18n"
         locales = sorted(p.stem for p in root.glob("*.yaml")) if root.is_dir() else []
     except Exception:
         pass

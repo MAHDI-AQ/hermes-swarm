@@ -1041,7 +1041,7 @@ def _drive_ready_pending(
         if _step_frozen(st):
             continue
         deps = _step_dep_ids(st)
-        if deps and not all(status_by_id.get(int(d)) in ("done", "skipped") for d in deps):
+        if deps and not all(status_by_id.get(int(d)) in ("done", "skipped", "cancelled", "canceled") for d in deps):
             continue
         sid_i = int(st.get("step_id") or 0)
         if sid_i <= 0:
@@ -1511,7 +1511,9 @@ def _evaluate(
     if outer_step_active(scope_id):
         return None
 
-    if scope.get("closed_ts") or scope_state in ("closed", "cancelled", "canceled", "retired"):
+    if scope_state in ("cancelled", "canceled", "retired"):
+        return _stopped_payload(conn, scope_id, scope, reason=f"scope_{scope_state}", state=state)
+    if scope.get("closed_ts") or scope_state == "closed":
         steps = _steps_for(conn, scope_id)
         return _closed_payload(conn, scope_id, scope, steps, state)
 
@@ -1610,7 +1612,8 @@ def _evaluate(
     # All steps are terminal (done/skipped/cancelled) and no coordinator is replanning.
     # Attempt a strict, gate-respecting close (force=False) so a verified scope never
     # reports "scope stalled with no active lane able to progress".
-    if all(_step_status(s) in ("done", "skipped", "cancelled", "canceled") for s in steps):
+    # Only auto-close when all steps are done/skipped — NEVER convert a cancelled scope into closed!
+    if all(_step_status(s) in ("done", "skipped") for s in steps):
         bus_mod = _bus_module()
         close_fn = getattr(bus_mod, "scope_close", None) if bus_mod is not None else None
         if callable(close_fn):

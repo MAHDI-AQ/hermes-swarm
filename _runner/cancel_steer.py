@@ -190,7 +190,8 @@ def detach_stuck_runner_threads(
                 "roster_released": False,
             }
             _ABANDONED_THREADS[key] = record
-        if release_slot:
+        if release_slot and rec.get("leaf_sem_held") is True:
+            rec["leaf_sem_held"] = False
             with contextlib.suppress(Exception):
                 _LEAF_CONCURRENCY_SEM.release()
             record["slot_released"] = True
@@ -227,7 +228,7 @@ def _release_abandoned_roster(scope_id: str, child_session: str) -> bool:
                 scope_id,
                 child_session,
                 release_claims=True,
-                next_state=str(getattr(_bus, "STATE_ERROR", "error")),
+                next_state=str(getattr(_bus, "STATE_CANCELLED", "cancelled")),
                 summary="runner thread detached after cancel (stuck in blocking I/O)",
             )
         row_fn = getattr(_bus, "member_row", None)
@@ -948,7 +949,17 @@ def cancel_scope_runners(
     with _RUNNERS_LOCK:
         for rk in [k for k in _RECENT_WAKE_DISPATCH if k[0] == scope_id]:
             _RECENT_WAKE_DISPATCH.pop(rk, None)
-        raw_keys = {k for k in _ACTIVE_RUNNERS if k[0] == scope_id} | {k for k in _QUEUED_WAKES if k[0] == scope_id}
+        for tk in [k for k in _REDELIVERY_TIMERS if k[0] == scope_id and k[1] not in excluded]:
+            tm_r = _REDELIVERY_TIMERS.pop(tk, None)
+            if tm_r is not None:
+                with contextlib.suppress(Exception):
+                    tm_r.cancel()
+        launching_keys = {k for k in _LAUNCHING if k[0] == scope_id and k[1] not in excluded}
+        raw_keys = (
+            {k for k in _ACTIVE_RUNNERS if k[0] == scope_id}
+            | {k for k in _QUEUED_WAKES if k[0] == scope_id}
+            | launching_keys
+        )
         keys: set[tuple[str, str]] = set()
         for sc, cs in raw_keys:
             rec = _ACTIVE_RUNNERS.get((sc, cs)) or {}
@@ -1038,14 +1049,22 @@ def cancel_scope_runners(
             "cancel_scope_runners: %d runner(s) still registered in %s after %.1fs drain (%s)",
             len(still_registered), scope_id, float(drain_s or 0.0), reason,
         )
-    # A stopped lane must not keep holding path leases: the next owner would collide with
-    # claims nobody is working under (R-07 "release claims/slots").
-    if release_claims and keys:
+    # A stopped lane must not keep holding path leases: even when active/queued `keys` is empty,
+    # sweep all non-excluded scope sessions so parked members never keep stale claims locked.
+    if release_claims:
         rc_conn = None
         rc_close = False
         try:
             rc_conn, rc_close = _connect_for_scope(_db_for_scope_or_conn(scope_id=scope_id))
-            for sc, cs in keys:
+            target_sessions = {(sc, cs) for sc, cs in keys}
+            with contextlib.suppress(Exception):
+                for m in _bus.roster_list(rc_conn, scope_id):
+                    mcs = str(m.get("child_session") or "").strip()
+                    mtip = str(m.get("tip_session_id") or "").strip()
+                    if not mcs or mcs in excluded or (mtip and mtip in excluded):
+                        continue
+                    target_sessions.add((str(scope_id), mcs))
+            for sc, cs in target_sessions:
                 with contextlib.suppress(Exception):
                     _bus.claim_release_all_for_session(rc_conn, sc, cs)
         except Exception as exc:

@@ -100,7 +100,7 @@ resolve_role_profile = _policies.resolve_role_profile
 
 logger = logging.getLogger("hermes_swarm.loop_driver")
 
-WORK_PACKET_MAX_CHARS = 131072  # preserve huge full-repo specs without truncation
+WORK_PACKET_MAX_CHARS = 48000  # bounded packet ceiling with explicit truncation notice
 SCOPE_DIGEST_MAX_CHARS = 8000
 MIN_WAKE_COOLDOWN_S = 1.0
 MAX_PAIR_BOUNCES = 6

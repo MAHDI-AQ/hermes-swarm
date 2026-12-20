@@ -240,8 +240,12 @@ def _loop_driver():
 
 
 def _open_ro(path: Path) -> sqlite3.Connection:
-    """Open an existing SQLite DB read-only with ``PRAGMA busy_timeout=5000``."""
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    """Open an existing SQLite DB read-only with ``PRAGMA busy_timeout=5000`` and URI escaping."""
+    try:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+    except Exception:
+        uri = f"file:{urllib.parse.quote(path.as_posix(), safe='/:')}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
@@ -905,29 +909,53 @@ def _scope_in_room(conn: sqlite3.Connection, root_id: str, requested: Any) -> tu
 #: Buckets are keyed by authenticated identity (host-attested session) or by peer
 #: address when the caller is unauthenticated. A claimed ``?viewer=`` is never the
 #: key, so rotating member ids cannot multiply a caller's budget.
+def _no_room_or_forbidden(
+    swarm_ref: Any,
+    *,
+    response: Any = None,
+    board: Any = None,
+    forbidden_msg: str = "no swarm room for this viewer",
+) -> dict[str, Any]:
+    """Return ``200 no_room`` when ``swarm_ref`` is blank, or ``403 forbidden`` for explicit foreign refs."""
+    if not str(swarm_ref or "").strip():
+        payload = _error_payload("no_room", "no swarm room in this session yet", response=response, status=200)
+        if board is not None:
+            payload["v"] = getattr(board, "API_VERSION", 3)
+            payload.setdefault("swarms", [])
+            try:
+                payload["generated_at"] = board.now_iso()
+            except Exception:
+                pass
+        return payload
+    return _refused_payload("forbidden", forbidden_msg, response=response, board=board)
+
+
+_RATE_LOCK = __import__("threading").Lock()
 _SAY_SEEN: dict[str, list[float]] = {}
 _RATE_SEEN = _SAY_SEEN
 
 
 def _rate_reset() -> None:
     """Drop every bucket. Tests (and auth-mode changes) start from a clean slate."""
-    _RATE_SEEN.clear()
+    with _RATE_LOCK:
+        _RATE_SEEN.clear()
 
 
 def _rate_ok(key: str, limit: int = SAY_PER_MINUTE) -> bool:
     """False when ``key`` already spent ``limit`` hits inside the rolling window."""
     now = time.time()
-    window = [t for t in _RATE_SEEN.get(key, []) if now - t < RATE_WINDOW_S]
     cap = max(1, int(limit))
-    if len(window) >= cap:
+    with _RATE_LOCK:
+        window = [t for t in _RATE_SEEN.get(key, []) if now - t < RATE_WINDOW_S]
+        if len(window) >= cap:
+            _RATE_SEEN[key] = window
+            return False
+        window.append(now)
         _RATE_SEEN[key] = window
-        return False
-    window.append(now)
-    _RATE_SEEN[key] = window
-    if len(_RATE_SEEN) > 4096:
-        for gone in [k for k, v in _RATE_SEEN.items() if not v or now - v[-1] >= RATE_WINDOW_S]:
-            _RATE_SEEN.pop(gone, None)
-    return True
+        if len(_RATE_SEEN) > 4096:
+            for gone in [k for k, v in _RATE_SEEN.items() if not v or now - v[-1] >= RATE_WINDOW_S]:
+                _RATE_SEEN.pop(gone, None)
+        return True
 
 
 def _peer_host(request: Any) -> str:
@@ -1246,8 +1274,8 @@ def _open_ro_board_room(
         root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:
             _close_quietly(conn)
-            return None, _refused_payload(
-                "forbidden", "viewer is not a member of any room", response=response, board=board
+            return None, _no_room_or_forbidden(
+                ref, response=response, board=board, forbidden_msg="viewer is not a member of any room"
             )
         root_id = str(root_id)
         target_scope = root_id

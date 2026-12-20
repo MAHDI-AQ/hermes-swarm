@@ -801,30 +801,32 @@ def test_v23_needs_you_sse_config_parity_and_install_uninstall(v23_env, monkeypa
             for c in spec["choices"]:
                 assert c in policies.CONFIG_CHOICES[key], f"choice {c!r} missing in policies.CONFIG_CHOICES[{key!r}]"
 
-    # scripts/install.py --verify & scripts/uninstall.py on a clean temp dir with minimal config.yaml
+    # scripts/dev-link.py --link / --verify / --unlink on a clean temp dir with minimal config.yaml
     inst_tmp = Path(tempfile.mkdtemp(prefix="v23_inst_"))
     try:
         (inst_tmp / "config.yaml").write_text("plugins:\n  enabled: []\n", encoding="utf-8")
         subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / "install.py"), "--verify", "--hermes-home", str(inst_tmp)],
+            [sys.executable, str(REPO_ROOT / "scripts" / "dev-link.py"), "--link", "--no-enable", "--hermes-home", str(inst_tmp)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "dev-link.py"), "--verify", "--hermes-home", str(inst_tmp)],
             check=True,
             capture_output=True,
             text=True,
         )
         assert (inst_tmp / "plugins" / "hermes-swarm" / "plugin.yaml").is_file()
-        assert (inst_tmp / "desktop-plugins" / "hermes-swarm" / "plugin.js").is_file()
-        cfg1 = yaml.safe_load((inst_tmp / "config.yaml").read_text(encoding="utf-8"))
-        assert "hermes-swarm" in ((cfg1.get("plugins") or {}).get("enabled") or [])
+        assert (inst_tmp / "plugins" / "hermes-swarm" / "desktop" / "plugin.js").is_file()
 
         subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / "uninstall.py"), "--hermes-home", str(inst_tmp)],
+            [sys.executable, str(REPO_ROOT / "scripts" / "dev-link.py"), "--unlink", "--hermes-home", str(inst_tmp)],
             check=True,
             capture_output=True,
             text=True,
         )
         assert not (inst_tmp / "plugins" / "hermes-swarm").exists()
-        assert not (inst_tmp / "desktop-plugins" / "hermes-swarm").exists()
-        cfg2 = yaml.safe_load((inst_tmp / "config.yaml").read_text(encoding="utf-8"))
-        assert "hermes-swarm" not in ((cfg2.get("plugins") or {}).get("enabled") or [])
+        assert (REPO_ROOT / "plugin.yaml").is_file()
     finally:
         shutil.rmtree(inst_tmp, ignore_errors=True)

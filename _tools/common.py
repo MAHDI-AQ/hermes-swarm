@@ -245,8 +245,6 @@ def _cmd_satisfies_compat(need_cmd: str, ran_cmd: str) -> bool:
     need = (need_cmd or "").strip()
     if not need:
         return True
-    if _is_verification_probe_cmd(ran_cmd):
-        return True
     fn = getattr(_bus, "_cmd_satisfies", None)
     if callable(fn):
         try:
@@ -632,6 +630,10 @@ def _ok(**fields: Any) -> str:
 _ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
     ("already belongs to another session", "scope_id_conflict", False),
     ("depends_on cycle detected", "invalid_param", False),
+    ("independent verification required", "verification_required", False),
+    ("run verification checks", "evidence_required", False),
+    ("spawn @coordinator first", "coordinator_required", False),
+    ("vision-only", "coordinator_required", False),
     ("only an active @coordinator", "unauthorized", False),
     ("only @coordinator or @lead", "unauthorized", False),
     ("not authorized", "unauthorized", False),
@@ -653,10 +655,6 @@ _ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
     ("already closed", "scope_closed", False),
     ("is closed", "scope_closed", False),
     ("cancelled", "scope_closed", False),
-    ("spawn @coordinator first", "coordinator_required", False),
-    ("vision-only", "coordinator_required", False),
-    ("independent verification required", "verification_required", False),
-    ("run verification checks", "evidence_required", False),
     ("already active", "conflict", False),
     ("held by", "conflict", False),
     ("conflict", "conflict", False),
@@ -674,8 +672,8 @@ def _classify_error(error: str) -> tuple[str, bool]:
 #: typed ``error_code`` so a caller (or a model) never has to guess how to unblock itself; an
 #: explicit ``next=`` in ``_fail(...)`` always wins over these defaults.
 _NEXT_HINTS: dict[str, str] = {
-    "no_scope": "Call hive_spawn(name='coordinator', role='coordinator', brief=...) or /swarm <goal> to open a scope first.",
-    "coordinator_required": "Spawn @coordinator first: hive_spawn(name='coordinator', role='coordinator', brief=...).",
+    "no_scope": "Call hive_scope(action='launch', goal=...) or /swarm <goal> to open a scope first.",
+    "coordinator_required": "Launch via hive_scope(action='launch', goal=...) or spawn @coordinator first: hive_spawn(name='coordinator', role='coordinator', brief=...).",
     "unauthorized": "Post the request to your @coordinator via hive_post(to='coordinator', message=...).",
     "missing_param": "Resend the call with every required field filled in (see the tool schema).",
     "invalid_param": "Correct the named field and resend the same call.",
@@ -715,22 +713,40 @@ _FIX_EXAMPLES: dict[str, dict[str, Any]] = {
 }
 
 
+_FIX_EXAMPLES_BY_CODE: dict[str, dict[str, Any]] = {
+    "no_scope": {"action": "launch", "goal": "describe the goal"},
+    "coordinator_required": {"action": "launch", "goal": "describe the goal"},
+    "unauthorized": {"to": "@coordinator", "message": "requesting action"},
+    "conflict": {"action": "lease", "op": "release"},
+    "scope_closed": {"action": "reopen", "reason": "continuing work"},
+    "not_found": {"action": "dag"},
+    "verification_required": {"action": "status"},
+    "budget_exceeded": {"action": "status"},
+    "evidence_required": {"outcome": "done", "summary": "verified result", "evidence": ["<verify_cmd> (exit 0)"]},
+}
+
+
 def _fix_example_for(error: str, code: str, extra: dict[str, Any]) -> str:
-    """Concrete JSON call example for every error payload (Loose-In v2 convenience)."""
+    """Concrete JSON call example for every error payload (role/code-aware)."""
     explicit = extra.get("fix_example")
     if isinstance(explicit, str) and explicit.strip():
         return _scrub(explicit.strip())
     low = str(error or "").lower()
+    if str(extra.get("role") or "").strip().lower() in ("verifier", "judge", "reviewer", "qa", "security_auditor"):
+        return json.dumps({"outcome": "pass", "summary": "verification findings and evidence"}, ensure_ascii=False)
     match = re.search(r"\b([a-z][a-z0-9_]{1,40})\b\s+(?:is required|must be|not found|not provided|is invalid)", low)
     if match:
         example = _FIX_EXAMPLES.get(match.group(1))
         if example is not None:
             return json.dumps(example, ensure_ascii=False)
-    if code == "no_scope":
-        return json.dumps({"name": "coordinator", "role": "coordinator", "brief": "coordinate this task"})
-    if code in ("missing_param", "invalid_param"):
-        return json.dumps({"outcome": "done", "summary": "what changed and how it was verified"})
-    return json.dumps({"outcome": "done", "summary": "what changed and how it was verified"})
+    code_example = _FIX_EXAMPLES_BY_CODE.get(code)
+    if code_example is not None:
+        return json.dumps(code_example, ensure_ascii=False)
+    if code == "missing_param":
+        return json.dumps({"action": "status"}, ensure_ascii=False)
+    if code == "invalid_param":
+        return json.dumps({"action": "status"}, ensure_ascii=False)
+    return json.dumps({"action": "status"}, ensure_ascii=False)
 
 
 def _fail(error: str, **extra: Any) -> str:
@@ -827,6 +843,9 @@ _LOOSE_LIST_FIELDS: frozenset[str] = frozenset(
     {
         "artifacts", "facts", "checklist_completed", "claims", "artifacts_produced",
         "reviewers", "rubric", "workers", "backlog_items",
+        "steps", "subtasks", "paths", "files", "evidence", "attachments",
+        "depends_on", "targets", "checks", "grant_paths", "pin_sources",
+        "spec_sections", "required_fields", "edges", "subscribe_facts", "kinds",
     }
 )
 
@@ -1561,7 +1580,7 @@ def allocate_lane_port(
             candidates.append(_PORT_LEASE_BASE + ((start - _PORT_LEASE_BASE + offset) % max(1, span)))
         chosen = 0
         for cand in candidates:
-            if _port_in_use_by_lease(cand):
+            if _port_in_use_by_lease(cand) or _port_in_use_by_lease(cand + 1):
                 continue
             if _port_is_free(cand, host=host) and _port_is_free(cand + 1, host=host):
                 chosen = cand
@@ -1802,7 +1821,10 @@ def _dev_server_kill_one(pid: int, *, grace_s: float = _DEV_SERVER_REAP_GRACE_S)
     try:
         if os.name == "nt":
             subprocess.run(
-                ["taskkill", "/PID", str(target), "/T", "/F"], capture_output=True, timeout=10.0
+                ["taskkill", "/PID", str(target), "/T", "/F"],
+                capture_output=True,
+                timeout=10.0,
+                creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0),
             )
         else:
             os.kill(target, 15)
@@ -1938,6 +1960,36 @@ def reap_lane_dev_servers(
     return out
 
 
+_SCOPE_DEV_SERVER_PIDS: dict[str, set[int]] = {}
+
+
+def register_scope_dev_server_pid(scope_id: str, pid: int) -> None:
+    """Track a spawned dev-server PID under *scope_id* (enables Windows reaping)."""
+    sc = str(scope_id or "").strip()
+    try:
+        p = int(pid or 0)
+    except (TypeError, ValueError):
+        return
+    if not sc or p <= 0 or p in _dev_server_own_pids():
+        return
+    with _PORT_LEASE_LOCK:
+        _SCOPE_DEV_SERVER_PIDS.setdefault(sc, set()).add(p)
+
+
+def unregister_scope_dev_server_pid(scope_id: str, pid: int) -> None:
+    sc = str(scope_id or "").strip()
+    try:
+        p = int(pid or 0)
+    except (TypeError, ValueError):
+        return
+    with _PORT_LEASE_LOCK:
+        pids = _SCOPE_DEV_SERVER_PIDS.get(sc)
+        if pids is not None:
+            pids.discard(p)
+            if not pids:
+                _SCOPE_DEV_SERVER_PIDS.pop(sc, None)
+
+
 def reap_scope_dev_servers(
     scope_id: str,
     *,
@@ -1953,8 +2005,10 @@ def reap_scope_dev_servers(
         return out
     with _PORT_LEASE_LOCK:
         leased = [dict(v) for k, v in _LANE_PORT_LEASES.items() if k[0] == sc]
+        tracked_pids = sorted(_SCOPE_DEV_SERVER_PIDS.pop(sc, set()))
     lanes = {str(v or "").strip().lstrip("@").lower() for v in (lane_keys or ()) if str(v or "").strip()}
     lanes |= {str(v.get("lane_key") or "") for v in leased if str(v.get("lane_key") or "").strip()}
+    seen_pids: set[int] = set()
     for lane in sorted(l for l in lanes if l):
         try:
             res = reap_lane_dev_servers(sc, lane, sessions=sessions, grace_s=grace_s)
@@ -1964,8 +2018,17 @@ def reap_scope_dev_servers(
         reaped_rows = res.get("reaped")
         pids_hit = res.get("pids")
         out["reaped"].extend(list(reaped_rows) if isinstance(reaped_rows, list) else [])
-        out["pids"].extend(list(pids_hit) if isinstance(pids_hit, list) else [])
-    if not lanes:
+        for p in (pids_hit if isinstance(pids_hit, list) else []):
+            seen_pids.add(int(p))
+            out["pids"].append(p)
+    for pid in tracked_pids:
+        if pid in seen_pids or pid in _dev_server_own_pids():
+            continue
+        with contextlib.suppress(Exception):
+            out["reaped"].append(dict(_dev_server_kill_one(pid, grace_s=grace_s if grace_s is not None else _DEV_SERVER_REAP_GRACE_S) or {"pid": pid}))
+        seen_pids.add(pid)
+        out["pids"].append(pid)
+    if not lanes and not tracked_pids:
         # No lease map entry (e.g. a restarted process): still sweep by session marker.
         markers = _dev_server_markers(sc, sessions=sessions)
         pids = sorted(set(_dev_server_env_pids(markers))) if markers else []
@@ -1974,6 +2037,8 @@ def reap_scope_dev_servers(
                 out["reaped"].append(dict(_dev_server_kill_one(pid) or {"pid": pid}))
             out["pids"].append(pid)
         out["reason"] = "session_marker_sweep" if pids else "no_lease"
+    elif tracked_pids and not lanes:
+        out["reason"] = "tracked_pid_sweep"
     out["ok"] = not any(not r.get("ok") for r in out["reaped"])
     return out
 
@@ -2182,7 +2247,7 @@ _MEMORY_ACTION_ALIASES: dict[str, str] = {
     "record": "put",
     "update": "put",
     "confirm": "verify",
-    "dispute": "verify",
+    "dispute": "dispute",
     "delete": "retract",
     "remove": "retract",
     "forget": "retract",

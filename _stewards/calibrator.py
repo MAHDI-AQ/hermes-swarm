@@ -150,7 +150,7 @@ def sharpen_rubric_report(rubric_text: Any, disagreement: Mapping[str, Any]) -> 
         if end < len(lines):
             section.append("")
         new_lines = lines[:start] + section + lines[end:]
-        text = "\n".join(new_lines) + ("\n" if current.endswith("\n") or not current.endswith("\n") else "")
+        text = "\n".join(new_lines) + "\n"
     else:
         base = current.rstrip("\n")
         text = f"{base}\n\n{FALSIFIER_HEADING}\n\n{line}\n"

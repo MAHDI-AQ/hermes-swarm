@@ -1499,7 +1499,7 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
             _b._log_claim_history(conn, str(rr["scope_id"]), str(rr["item"]), holder_session=str(rr["holder_session"] or ""), action="release", actor_session="scope_cancelled", lease_gen=int(rr["lease_gen"] or 1), ts=now, expires_ts=float(rr["expires_ts"] or 0.0))
         conn.execute(
             f"UPDATE scopes SET state='closed', closed_ts=COALESCE(closed_ts, ?),"
-            f" closed_by=CASE WHEN COALESCE(closed_by, '')='' THEN 'cancelled' ELSE closed_by END,"
+            f" closed_by='cancelled',"
             f" watchdog_muted=1, summary=CASE WHEN summary='' THEN ? ELSE summary END"
             f" WHERE scope_id IN ({ph})",
             (now, clean_reason, *target_scopes),
@@ -1528,7 +1528,7 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
     )
     if not conn.in_transaction:
         try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         except Exception:
             pass
     return res

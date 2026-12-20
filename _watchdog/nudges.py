@@ -162,12 +162,19 @@ def _delivery_ok(res: Any) -> tuple[bool, str]:
     skipped = str(res.get("skipped") or "").strip()
     if skipped:
         return False, f"skipped:{skipped}"
+    if (res.get("deferred_cooldown") or res.get("deduped") or res.get("queued")) and not (
+        res.get("woke") is True or res.get("steered") or res.get("injected")
+    ):
+        # Suppressed/deferred wakes never ran; do NOT burn nudge budget or latch human mute.
+        sup_reason = (
+            "deferred_cooldown"
+            if res.get("deferred_cooldown")
+            else ("deduped" if res.get("deduped") else "queued")
+        )
+        return False, f"suppressed:{sup_reason}"
     if res.get("woke") is False and not (
-        res.get("deferred_cooldown")
-        or res.get("steered")
-        or res.get("deduped")
+        res.get("steered")
         or res.get("injected")
-        or res.get("queued")
         or res.get("audience")
         or res.get("method")
     ):
@@ -311,7 +318,7 @@ def _dispatch_with_ladder(
             if not b.scope_has_open_human_escalation(conn, scope_id):
                 q = "[Watchdog Pause] The team stopped making progress after automated nudges across all levels. User guidance is needed to continue."
                 esc = b.escalation_open(conn, scope_id, asked_by=root_owner, question=q, audience="human")
-                esc_mid = int(esc.get("message_id") or 0)
+                esc_mid = int(esc.get("msg_id") or esc.get("message_id") or 0)
                 wd_get = getattr(b, "scope_watchdog_state_get", None)
                 wd_set = getattr(b, "scope_watchdog_state_set", None)
                 if callable(wd_get) and callable(wd_set):

@@ -210,9 +210,11 @@ def _build_blackboard_slice(
                 if canon_v:
                     viewer_rev_aliases.add(canon_v)
                     viewer_rev_aliases.update(roster_aliases_map.get(canon_v, set()))
+            rev_cols_set = {str(c[1]) for c in conn.execute("PRAGMA table_info(reviews)").fetchall()}
+            br_sel = "blind_round" if "blind_round" in rev_cols_set else "0 AS blind_round"
             for rr_v in conn.execute(
                 f"SELECT id, scope_id, artifact_ref, author_session, author_name, rubric_json, reviewers_json, "
-                f"quorum_json, blind, round, max_rounds, state, votes_json, crs_json, created_ts, updated_ts "
+                f"quorum_json, blind, {br_sel}, round, max_rounds, state, votes_json, crs_json, created_ts, updated_ts "
                 f"FROM reviews WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 50",
                 target_scope_ids,
             ).fetchall():
@@ -229,8 +231,10 @@ def _build_blackboard_slice(
                 cur_round_votes = [v for v in raw_votes if isinstance(v, dict) and int(v.get("round") or 1) == cur_round]
                 _blind_raw = rd.get("blind")
                 is_blind = bool(int(_blind_raw) if _blind_raw is not None else 1)
+                is_blind_round = bool(int(rd.get("blind_round") or 0))
                 r_state = str(rd.get("state") or "open").lower()
-                is_sealed = is_blind and r_state == "open"
+                # Match _bus/reviews.py:237: blind_round unseals at round >= 2.
+                is_sealed = is_blind and r_state == "open" and (not is_blind_round or cur_round < 2)
                 vis_votes, vis_crs = _redact_sealed_review_data(
                     raw_votes,
                     raw_crs,

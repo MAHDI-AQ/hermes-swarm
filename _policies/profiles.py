@@ -90,7 +90,9 @@ class RoleProfile:
 
     @property
     def can_write_scratch(self) -> bool:
-        return bool((not self.can_manage) and (self.allow_scratch_write or self.can_judge or self.allow_write_by_default))
+        if self.can_manage or not self.allow_scratch_write:
+            return False
+        return bool(self.allow_scratch_write or self.can_judge or self.allow_write_by_default)
 
     # Backward-compatible attribute aliases for v7 callers
     @property
@@ -770,7 +772,8 @@ def resolve_role_profile(name: str, *, strict: bool = False) -> RoleProfile:
     if strict:
         valid = ", ".join(sorted(ROLE_PROFILES))
         raise ValueError(f"unknown role_profile {name!r} (expected one of: {valid})")
-    return ROLE_PROFILES["coder"]
+    # Fail closed to read-only researcher profile on unknown role typos instead of full-write coder.
+    return ROLE_PROFILES["researcher"]
 
 
 get_role_profile = resolve_role_profile

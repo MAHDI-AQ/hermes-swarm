@@ -682,7 +682,7 @@ def _render_handover_entry(
         for it in flipped
     ]
     if not completed_lines:
-        completed_lines = verified_lines or [f"Workstream folded: {w}" for w in ws_names]
+        completed_lines = verified_lines
     elif verified_lines:
         completed_lines = _dedupe(verified_lines + completed_lines)
     summary_clean = str(summary or "").strip()
@@ -765,8 +765,6 @@ def close_scope_fold(
     all_evidence = _dedupe([x for s in ws_summaries for x in s["evidence"]] + layout.ram_brain_evidence(scope_id))
     explicit_dead = _as_lines(dead_ends)
     all_dead = _dedupe([x for s in ws_summaries for x in s["dead_ends"]] + explicit_dead + ram_dead)
-    with contextlib.suppress(Exception):
-        layout.flush_ram_brain_to_disk(scope_id, bus_root=bus_root, reason="scope_close")
 
     flips = _collect_verified(
         verified_items, verified, verified_ids, passed, ledger_updates, default_by=verified_by or "scope_close"
@@ -831,8 +829,6 @@ def close_scope_fold(
         or _as_lines(state)
         or explicit_dead
         or str(next_priority or "").strip()
-        or str(domain or "").strip()
-        or domains is not None
     )
     if not was_open and not flipped_ids and not handover_requested:
         return {
@@ -852,6 +848,10 @@ def close_scope_fold(
             "domain_briefs": {},
             "pending_cartographer": [],
         }
+
+    if ram_findings or ram_dead:
+        with contextlib.suppress(Exception):
+            layout.flush_ram_brain_to_disk(scope_id, bus_root=bus_root, reason="scope_close")
 
     ledger_items = ledger.read_ledger(bd)
     domain_slugs: list[str] = []

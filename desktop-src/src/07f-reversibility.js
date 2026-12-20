@@ -85,6 +85,33 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
   if (!suspended || closed) return null
 
+  const activeScope = (data && data.active_scope) || {}
+  const spec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || {}
+  const counts = (data && (data.tree_counts || data.counts)) || {}
+  const activeCount = Number(counts.active) || 0
+  const suspendReason = String(spec.suspend_reason || (data && data.suspend_reason) || '').trim()
+  const suspendedBy = String(spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
+  const humanReason = suspendReason
+    ? suspendReason
+        .replace(/^paused_/i, '')
+        .replace(/_/g, ' ')
+    : ''
+  const isWatchdogActive = activeCount > 0 && suspendedBy === 'watchdog'
+  const cardTitle = isWatchdogActive
+    ? `${t('overview.rev.pausedByWatchdogTitle')}${humanReason ? ` · ${humanReason}` : ''}`
+    : suspendedBy === 'user'
+      ? t('overview.rev.pausedByUserTitle')
+      : activeCount > 0
+        ? `${t('overview.rev.pausedTitle')}${humanReason ? ` · ${humanReason}` : ''}`
+        : t('overview.rev.pausedTitle')
+  const cardHint = activeCount > 0
+    ? t('overview.rev.pausedActiveRunning', activeCount)
+    : suspendedBy === 'user'
+      ? t('overview.rev.pausedHint')
+      : humanReason
+        ? `${humanReason}${suspendedBy ? ` (${suspendedBy})` : ''} — ${t('overview.rev.pausedHint')}`
+        : t('overview.rev.pausedHint')
+
   const act = async action => {
     if (!canAct || busy) return
     if (action === 'cancel_scope' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
@@ -111,22 +138,25 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   }
 
   return jsxs('section', {
-    className: 'hsw-card hsw-paused-scope',
+    className: cn('hsw-card hsw-paused-scope', isWatchdogActive && 'is-watchdog-active'),
     'data-paused-scope': target || '1',
     'data-paused-suspended': '1',
+    'data-suspended-by': suspendedBy || '',
+    'data-suspend-reason': suspendReason || '',
     role: 'status',
-    'aria-label': t('overview.rev.pausedTitle'),
+    'aria-label': cardTitle,
     children: [
       jsxs('div', {
         className: 'hsw-paused-head',
         children: [
-          jsx('span', { className: 'hsw-pill hsw-pill-wait', children: '❚❚' }, 'glyph'),
-          jsx('strong', { children: t('overview.rev.pausedTitle') }, 'title'),
+          jsx('span', { className: 'hsw-pill hsw-pill-wait', children: isWatchdogActive ? '⚠' : '❚❚' }, 'glyph'),
+          jsx('strong', { children: cardTitle }, 'title'),
+          suspendedBy ? jsx('span', { className: 'hsw-chip hsw-mono', children: `by ${suspendedBy}` }, 'by') : null,
           jsx('span', { className: 'hsw-spacer' }, 'sp'),
           note ? jsx('span', { className: 'hsw-dim hsw-mono', 'data-paused-note': note, children: note }, 'note') : null
         ]
       }, 'head'),
-      jsx('p', { className: 'hsw-dim', children: t('overview.rev.pausedHint') }, 'hint'),
+      jsx('p', { className: 'hsw-dim', children: cardHint }, 'hint'),
       jsxs('div', {
         className: 'hsw-paused-actions',
         children: [
@@ -134,7 +164,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
             'button',
             {
               type: 'button',
-              className: 'hsw-esc-btn is-approve',
+              className: 'hsw-btn hsw-btn-primary',
               'data-paused-action': 'resume',
               disabled: !canAct || Boolean(busy),
               onClick: () => act('resume_scope'),
@@ -146,7 +176,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
             'button',
             {
               type: 'button',
-              className: 'hsw-esc-btn is-cancel',
+              className: 'hsw-btn hsw-btn-danger',
               'data-paused-action': 'cancel',
               disabled: !canAct || Boolean(busy),
               onClick: () => act('cancel_scope'),
@@ -347,6 +377,49 @@ const revMomentumChips = (zones, t) => {
   ]
 }
 
+const ATTN_BOILERPLATE_RE = /^\s*(?:verified context before landing|auto-generated check)\s*$/i
+const ATTN_RAW_CMD_RE = /^\s*(?:\$\s*)?(?:cd\s+["']?[^"'&|;]+["']?\s*(?:&&|;)\s*)?/i
+const ATTN_ZONE_CAP = 3
+
+const isAttnApprovalChip = chip => {
+  const act = String((chip && (chip.action || chip.id)) || '').toLowerCase()
+  const lbl = String((chip && chip.label) || '').toLowerCase()
+  return /approve|land|request_changes|review_red/.test(act) || /approve|land|request changes/.test(lbl)
+}
+
+const sanitizeAttnText = raw => {
+  const s = String(raw || '').trim()
+  if (!s || ATTN_BOILERPLATE_RE.test(s)) return ''
+  if (/^\s*\$?\s*cd\s+/i.test(s) && typeof cleanCmdPreview === 'function') {
+    return cleanCmdPreview(s.replace(ATTN_RAW_CMD_RE, ''), 72)
+  }
+  return s.length > 120 ? `${s.slice(0, 118).trim()}…` : s
+}
+
+const dedupeAttnItems = items => {
+  const out = []
+  const byWhy = new Map()
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue
+    const rawWhy = String(it.why || '').trim()
+    const rawTitle = String(it.title || it.path || '').trim()
+    if (!rawTitle && ATTN_BOILERPLATE_RE.test(rawWhy)) continue
+    if (rawWhy && ATTN_BOILERPLATE_RE.test(rawWhy)) {
+      const k = 'boilerplate'
+      if (byWhy.has(k)) {
+        byWhy.get(k)._count += 1
+        continue
+      }
+      const grp = { ...it, title: rawTitle || 'Context checked', why: 'verified context before landing', _count: 1 }
+      byWhy.set(k, grp)
+      out.push(grp)
+      continue
+    }
+    out.push(it)
+  }
+  return out.map(it => (it._count > 1 ? { ...it, title: `${it._count} items`, detail: it.why || '' } : it))
+}
+
 const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
   t,
   ctx,
@@ -358,11 +431,42 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
 }) {
   const [busyChip, setBusyChip] = useState('')
   const [chipNote, setChipNote] = useState('')
+  const [zoneLimits, setZoneLimits] = useState({})
   const src = revAttentionSource(data, t)
   if (!src) return null
   const { zones, parked } = src
+  const isCancelled = isSwarmCancelled(data)
+  const isClosed = revClosed(data)
+  const isAwaitingApproval = Boolean(
+    !isCancelled &&
+      !isClosed &&
+      ((data && data.awaiting_approval) ||
+        (zones && zones.awaiting_approval) ||
+        (data && data.status && data.status.awaiting_approval))
+  )
   const parkedList = revParkedFollowups(zones, parked)
-  const chips = revMomentumChips(zones, t)
+  const redCount = Math.max(revZoneList(zones, 'red').length, revZoneCount(zones, 'red'))
+  const yellowCount = Math.max(revZoneList(zones, 'yellow').length, revZoneCount(zones, 'yellow'))
+  const greenCount = Math.max(revZoneList(zones, 'green').length, revZoneCount(zones, 'green'))
+
+  if (isCancelled) {
+    const touched = redCount + yellowCount + greenCount
+    if (!touched && !parkedList.length) return null
+    return jsxs('div', {
+      className: 'hsw-attn-stopped-bar',
+      'data-attention-zones': '1',
+      'data-attention-cancelled': '1',
+      children: [
+        jsx('span', { className: 'hsw-dim', children: `Stopped summary · ${touched} item${touched === 1 ? '' : 's'}` }, 'txt'),
+        parkedList.length
+          ? jsx('span', { className: 'hsw-chip hsw-mono', children: `${parkedList.length} follow-up${parkedList.length === 1 ? '' : 's'}` }, 'pf')
+          : null
+      ]
+    })
+  }
+
+  const rawChips = revMomentumChips(zones, t)
+  const chips = isClosed || !isAwaitingApproval ? rawChips.filter(c => !isAttnApprovalChip(c)) : rawChips
   const canPost = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
   const sendChip = async chip => {
     if (!chip || busyChip) return
@@ -431,11 +535,14 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
       setBusyChip('')
     }
   }
-  const zoneBlock = (key, emoji, label, node, collapsed) => {
-    const items = revZoneList(zones, key)
-    const count = Math.max(items.length, revZoneCount(zones, key))
-    if (!count && !items.length) return null
-    const summary = `${emoji} ${label}`
+  const zoneBlock = (key, emoji, label, collapsed) => {
+    const rawItems = dedupeAttnItems(revZoneList(zones, key))
+    const count = Math.max(rawItems.length, revZoneCount(zones, key))
+    if (!count && !rawItems.length) return null
+    const limit = zoneLimits[key] || ATTN_ZONE_CAP
+    const shown = rawItems.slice(0, limit)
+    const remaining = Math.max(0, rawItems.length - shown.length)
+    const summary = `${emoji} ${label} (${count})`
     const row = jsxs(
       'div',
       {
@@ -444,34 +551,41 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
         'data-attention-count': String(count),
         children: [
           jsx('div', { className: 'hsw-attn-zone-head', children: summary }, 'hd'),
-          items.length
+          shown.length
             ? jsx(
                 'ul',
                 {
                   className: 'hsw-attn-zone-list',
-                  children: items.map((it, idx) =>
-                    jsx(
+                  children: shown.map((it, idx) => {
+                    const cleanTitle = sanitizeAttnText((it && (it.title || it.path)) || t('overview.rev.itemFallback', idx + 1)) || t('overview.rev.itemFallback', idx + 1)
+                    const cleanNote = sanitizeAttnText(key === 'yellow' ? (it && (it.why || it.detail)) : (it && it.detail))
+                    return jsx(
                       'li',
                       {
                         className: 'hsw-attn-item',
                         'data-attn-kind': String((it && it.kind) || 'item'),
+                        title: String((it && (it.detail || it.why || it.title)) || ''),
                         children: jsxs('span', {
                           children: [
-                            jsx('strong', { children: String((it && (it.title || it.path)) || t('overview.rev.itemFallback', idx + 1)) }, 't'),
-                            key === 'yellow' && it && it.why
-                              ? jsx('span', { className: 'hsw-dim', children: ` — ${String(it.why)}` }, 'w')
-                              : it && it.detail
-                                ? jsx('span', { className: 'hsw-dim', children: ` — ${String(it.detail)}` }, 'd')
-                                : null
+                            jsx('strong', { children: cleanTitle }, 't'),
+                            cleanNote ? jsx('span', { className: 'hsw-dim', children: ` — ${cleanNote}` }, 'w') : null
                           ]
                         })
                       },
                       String((it && it.id) || `${key}-${idx}`)
                     )
-                  )
+                  })
                 },
                 'list'
               )
+            : null,
+          remaining > 0
+            ? jsx('button', {
+                type: 'button',
+                className: 'hsw-more-btn',
+                onClick: () => setZoneLimits(prev => ({ ...prev, [key]: (prev[key] || ATTN_ZONE_CAP) + 5 })),
+                children: `Show ${remaining} more`
+              }, 'more')
             : null
         ]
       },
@@ -480,53 +594,89 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
     if (!collapsed) return row
     return jsxs('details', { className: 'hsw-attn-zone-details', 'data-attention-zone-details': key, children: [jsx('summary', { children: summary }, 'sum'), row] }, key)
   }
+
+  const bodyNodes = [
+    zoneBlock('red', '🔴', t('overview.rev.redZone'), !isAwaitingApproval),
+    zoneBlock('yellow', '🟡', t('overview.rev.yellowZone'), true),
+    zoneBlock('green', '🟢', t('overview.rev.greenZone'), true),
+    parkedList.length
+      ? jsxs('details', {
+          className: 'hsw-attn-zone-details hsw-attn-parked',
+          'data-parked-followups': String(parkedList.length),
+          children: [
+            jsx('summary', { children: t('overview.rev.parkedTitle', parkedList.length) }, 'h'),
+            jsx('ul', {
+              className: 'hsw-attn-parked-list',
+              children: parkedList.slice(0, zoneLimits.parked || ATTN_ZONE_CAP).map((p, idx) =>
+                jsx('li', { children: `${sanitizeAttnText((p && (p.path || p.title)) || p)} — ${sanitizeAttnText((p && (p.reason || p.detail)) || t('overview.rev.outOfScope'))}` }, `pf-${idx}`)
+              )
+            }, 'list'),
+            parkedList.length > (zoneLimits.parked || ATTN_ZONE_CAP)
+              ? jsx('button', {
+                  type: 'button',
+                  className: 'hsw-more-btn',
+                  onClick: () => setZoneLimits(prev => ({ ...prev, parked: (prev.parked || ATTN_ZONE_CAP) + 5 })),
+                  children: `Show ${parkedList.length - (zoneLimits.parked || ATTN_ZONE_CAP)} more`
+                }, 'pmore')
+              : null
+          ]
+        }, 'parked')
+      : null,
+    chips.length
+      ? jsx('div', {
+          className: 'hsw-attn-chips',
+          'data-momentum-chips': String(chips.length),
+          children: chips.map(chip => {
+            const chipKey = String(chip.id || chip.action || chip.label)
+            const isBusy = busyChip === chipKey
+            const isPrimary = chip.tone === 'primary' || String(chip.action || '') === 'approve_all'
+            return jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-btn hsw-attn-chip', isPrimary && 'hsw-btn-primary'),
+                disabled: Boolean(busyChip),
+                'data-hsw-momentum-chip': String(chip.action || chip.id || 'chip'),
+                onClick: () => sendChip(chip),
+                children: isBusy ? t('overview.rev.chipSending') : String(chip.label || chip.action || t('overview.rev.chipNext'))
+              },
+              chipKey
+            )
+          })
+        }, 'chips')
+      : null,
+    chipNote ? jsx('div', { className: 'hsw-dim hsw-mono hsw-rev-note', role: 'status', 'data-hsw-chip-note': chipNote, children: chipNote }, 'cnote') : null
+  ]
+
+  const summaryBar = jsxs('div', {
+    className: 'hsw-attn-summary-bar',
+    children: [
+      jsx('span', { className: 'hsw-attn-title', children: t('overview.rev.attnTitle') }, 'title'),
+      redCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-red', children: `● ${redCount} Red` }, 'rc') : null,
+      yellowCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-yellow', children: `● ${yellowCount} Yellow` }, 'yc') : null,
+      greenCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-green', children: `● ${greenCount} Green` }, 'gc') : null
+    ]
+  }, 'sbar')
+
+  if (!isAwaitingApproval) {
+    return jsxs('details', {
+      className: 'hsw-attn-zones is-collapsible',
+      'data-attention-zones': '1',
+      'data-attention-show-first': String((zones && zones.show_first) || 'red'),
+      'aria-label': t('overview.rev.attnAria'),
+      children: [
+        jsx('summary', { className: 'hsw-attn-summary', children: summaryBar }, 'sum'),
+        jsxs('div', { className: 'hsw-attn-body', children: bodyNodes }, 'body')
+      ]
+    })
+  }
+
   return jsxs('section', {
     className: 'hsw-attn-zones',
     'data-attention-zones': '1',
     'data-attention-show-first': String((zones && zones.show_first) || 'red'),
     'aria-label': t('overview.rev.attnAria'),
-    children: [
-      jsx('div', { className: 'hsw-attn-title', children: t('overview.rev.attnTitle') }, 'title'),
-      zoneBlock('red', '🔴', t('overview.rev.redZone'), zones, false),
-      zoneBlock('yellow', '🟡', t('overview.rev.yellowZone'), zones, false),
-      zoneBlock('green', '🟢', t('overview.rev.greenZone'), zones, true),
-      parkedList.length
-        ? jsxs('div', {
-            className: 'hsw-attn-parked',
-            'data-parked-followups': String(parkedList.length),
-            children: [
-              jsx('strong', { children: t('overview.rev.parkedTitle', parkedList.length) }, 'h'),
-              jsx('ul', {
-                className: 'hsw-attn-parked-list',
-                children: parkedList.map((p, idx) =>
-                  jsx('li', { children: `${(p && (p.path || p.title)) || p} — ${(p && (p.reason || p.detail)) || t('overview.rev.outOfScope')}` }, `pf-${idx}`)
-                )
-              }, 'list')
-            ]
-          }, 'parked')
-        : null,
-      jsx('div', {
-        className: 'hsw-attn-chips',
-        'data-momentum-chips': String(chips.length),
-        children: chips.map(chip => {
-          const chipKey = String(chip.id || chip.action || chip.label)
-          const isBusy = busyChip === chipKey
-          return jsx(
-            'button',
-            {
-              type: 'button',
-              className: 'hsw-pill hsw-attn-chip',
-              disabled: Boolean(busyChip),
-              'data-hsw-momentum-chip': String(chip.action || chip.id || 'chip'),
-              onClick: () => sendChip(chip),
-              children: isBusy ? t('overview.rev.chipSending') : String(chip.label || chip.action || t('overview.rev.chipNext'))
-            },
-            chipKey
-          )
-        })
-      }, 'chips'),
-      chipNote ? jsx('div', { className: 'hsw-dim hsw-mono hsw-rev-note', role: 'status', 'data-hsw-chip-note': chipNote, children: chipNote }, 'cnote') : null
-    ]
+    children: [summaryBar, ...bodyNodes]
   })
 })
 

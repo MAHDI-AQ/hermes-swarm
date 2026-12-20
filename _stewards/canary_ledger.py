@@ -160,10 +160,31 @@ def _open(conn: Any = None) -> tuple[sqlite3.Connection | None, bool]:
     return c, True
 
 
-def _begin(conn: sqlite3.Connection) -> None:
+def _begin(conn: sqlite3.Connection) -> str:
+    """Start an atomic block without committing a caller's already-open transaction."""
     if conn.in_transaction:
-        conn.commit()
+        sp = "rsi_canary_sp"
+        conn.execute(f"SAVEPOINT {sp}")
+        return sp
     conn.execute("BEGIN IMMEDIATE")
+    return ""
+
+
+def _end_commit(conn: sqlite3.Connection, sp: str) -> None:
+    if sp:
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+    else:
+        conn.commit()
+
+
+def _end_rollback(conn: sqlite3.Connection, sp: str) -> None:
+    if sp:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        finally:
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+    else:
+        conn.rollback()
 
 
 def _json(value: Any, default: Any) -> str:
@@ -233,6 +254,15 @@ def _target_file(project_root: Any, rel: Any) -> Path | None:
             return None
         base = _resolve_swarm_dir(root)
         target = (base / suffix).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            return None
+        return target
+    # Defense-in-depth: never resolve bare ``roles/...`` into ``<project_root>/roles/``.
+    if rel_s.startswith("roles/"):
+        base = _resolve_swarm_dir(root)
+        target = (base / rel_s).resolve()
         try:
             target.relative_to(base)
         except ValueError:
@@ -612,21 +642,22 @@ def begin_canary(
         now=ts,
     )
     wrote_file = False
+    sp = ""
     try:
-        _begin(c)
+        sp = _begin(c)
         mutation_id = _insert(c, values=values)
         if mode_s == "canary_auto":
             try:
                 _atomic_write(target, content)
                 wrote_file = True
             except OSError as exc:
-                c.rollback()
+                _end_rollback(c, sp)
                 return {"ok": False, "applied": False, "error": f"write_failed:{exc}", "status": "rejected"}
-        c.commit()
+        _end_commit(c, sp)
         row = _row_dict(_fetch(c, mutation_id))
     except sqlite3.Error as exc:
         try:
-            c.rollback()
+            _end_rollback(c, sp)
         except sqlite3.Error:
             pass
         if wrote_file:
@@ -705,13 +736,14 @@ def record_rejected(
         now=ts,
     )
     values["decided_ts"] = ts
+    sp = ""
     try:
-        _begin(c)
+        sp = _begin(c)
         mutation_id = _insert(c, values=values)
-        c.commit()
+        _end_commit(c, sp)
     except sqlite3.Error as exc:
         try:
-            c.rollback()
+            _end_rollback(c, sp)
         except sqlite3.Error:
             pass
         return {"ok": False, "mutation_id": 0, "status": "rejected", "error": str(exc)}
@@ -807,20 +839,26 @@ def auto_revert(
     c, close_after = _open(conn)
     if c is None:
         return {"ok": False, "changed": False, "error": "store_unavailable"}
+    sp = ""
     try:
-        _begin(c)
+        sp = _begin(c)
         row = _fetch(c, mutation_id)
         if row is None:
-            c.rollback()
+            _end_rollback(c, sp)
             return {"ok": False, "changed": False, "error": "mutation_not_found"}
         if row["status"] not in ("canary", "proposed"):
-            c.rollback()
+            _end_rollback(c, sp)
             return {"ok": True, "changed": False, "status": row["status"], "mutation_id": int(row["id"])}
         result = _apply_revert(c, row, status=status, reason=reason, ts=_now(now))
+        if sp:
+            try:
+                _end_commit(c, sp)
+            except sqlite3.Error:
+                pass
         return result
     except sqlite3.Error as exc:
         try:
-            c.rollback()
+            _end_rollback(c, sp)
         except sqlite3.Error:
             pass
         return {"ok": False, "changed": False, "error": str(exc)}
@@ -838,24 +876,25 @@ def promote(conn: Any, mutation_id: Any, *, reason: str = "manual_promotion", no
     if c is None:
         return {"ok": False, "changed": False, "error": "store_unavailable"}
     ts = _now(now)
+    sp = ""
     try:
-        _begin(c)
+        sp = _begin(c)
         row = _fetch(c, mutation_id)
         if row is None:
-            c.rollback()
+            _end_rollback(c, sp)
             return {"ok": False, "changed": False, "error": "mutation_not_found"}
         if row["status"] not in ("canary", "proposed"):
-            c.rollback()
+            _end_rollback(c, sp)
             return {"ok": True, "changed": False, "status": row["status"], "mutation_id": int(row["id"])}
         c.execute(
             "UPDATE rsi_mutations SET status='promoted', reason=?, updated_ts=?, decided_ts=? WHERE id=?",
             (reason, ts, ts, int(row["id"])),
         )
-        c.commit()
+        _end_commit(c, sp)
         fresh = _row_dict(_fetch(c, mutation_id))
     except sqlite3.Error as exc:
         try:
-            c.rollback()
+            _end_rollback(c, sp)
         except sqlite3.Error:
             pass
         return {"ok": False, "changed": False, "error": str(exc)}
@@ -899,15 +938,16 @@ def observe_run(
         return {"ok": False, "changed": False, "error": "store_unavailable"}
     obs_in = dict(metrics) if isinstance(metrics, Mapping) else {}
     ts = _now(now)
+    sp = ""
     try:
-        _begin(c)
+        sp = _begin(c)
         row = _fetch(c, mutation_id)
         if row is None:
-            c.rollback()
+            _end_rollback(c, sp)
             return {"ok": False, "changed": False, "error": "mutation_not_found"}
         mid = int(row["id"])
         if row["status"] != "canary":
-            c.rollback()
+            _end_rollback(c, sp)
             return {
                 "ok": True,
                 "changed": False,
@@ -918,7 +958,7 @@ def observe_run(
             }
         if project_root and row["project_root"]:
             if _norm_project_root(project_root) != _norm_project_root(row["project_root"]):
-                c.rollback()
+                _end_rollback(c, sp)
                 return {
                     "ok": True,
                     "changed": False,
@@ -933,7 +973,7 @@ def observe_run(
         observed_scopes = list(row_meta.get("observed_scopes") or [])
         if obs_scope and not undo:
             if skip_creating_scope and row["scope_id"] and obs_scope == str(row["scope_id"]):
-                c.rollback()
+                _end_rollback(c, sp)
                 return {
                     "ok": True,
                     "changed": False,
@@ -942,7 +982,7 @@ def observe_run(
                     "reason": "creating_scope_skipped",
                 }
             if obs_scope in observed_scopes:
-                c.rollback()
+                _end_rollback(c, sp)
                 return {
                     "ok": True,
                     "changed": False,
@@ -952,7 +992,7 @@ def observe_run(
                     "matching_runs": int(row["matching_runs"] or 0),
                 }
         if signature and row["signature_hash"] and str(signature) != str(row["signature_hash"]):
-            c.rollback()
+            _end_rollback(c, sp)
             return {"ok": True, "changed": False, "mutation_id": mid, "status": "canary", "reason": "signature_mismatch"}
 
         undo_delta = 0
@@ -1041,11 +1081,11 @@ def observe_run(
                 "UPDATE rsi_mutations SET matching_runs=?, observed_metrics_json=?, meta_json=?, updated_ts=? WHERE id=?",
                 (matching, _json(obs_in, {}), meta_json_new, ts, mid),
             )
-        c.commit()
+        _end_commit(c, sp)
         fresh = _row_dict(_fetch(c, mid))
     except sqlite3.Error as exc:
         try:
-            c.rollback()
+            _end_rollback(c, sp)
         except sqlite3.Error:
             pass
         return {"ok": False, "changed": False, "error": str(exc)}

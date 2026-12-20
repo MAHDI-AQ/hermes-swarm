@@ -98,7 +98,7 @@ def _open_decision_escalation_impl(
     root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
     root_owner = str((root_scope or scope).get("owner_session") or "")
     canon_caller = _t._canonical_session(conn, scope_id, session_id)
-    is_root_owner = (not canon_caller) or (canon_caller == root_owner)
+    is_root_owner = bool(canon_caller) and (canon_caller == root_owner)
     if not is_root_owner and (to_ref.lower() == "human" or req_aud == "human"):
         to_ref = ""
         req_aud = ""
@@ -112,7 +112,11 @@ def _open_decision_escalation_impl(
             "to": to_ref,
         }
         if _t._BUS_CAPS.has(esc_fn, "audience"):
-            esc_kw["audience"] = req_aud or ("human" if (is_root_owner and to_ref.lower() == "human") else "")
+            esc_kw["audience"] = req_aud or (
+                "human"
+                if (is_root_owner and to_ref.lower() in ("human", "all", ""))
+                else ""
+            )
         res = esc_fn(conn, scope_id, **esc_kw)
         res_d = res if isinstance(res, dict) else {}
         holder = str(res_d.get("holder") or "")
@@ -1050,7 +1054,12 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             if not body and not (str(args.get("reaction") or "").strip() and (args.get("react_to") or args.get("reaction_to") or args.get("message_id"))):
                 return _t._fail("message is required", next="Pass message text to post on the board.")
             resolves_ref = _t._int(args.get("resolves"), 0, low=0)
-            is_decision = (bool(_t._parse_bool(args.get("decision"), False)) or explicit_to.lower() == "human") and not bool(resolves_ref)
+            raw_kind_pre = _t._text(args.get("kind"), "kind").strip().lower()
+            is_decision = (
+                bool(_t._parse_bool(args.get("decision"), False))
+                or explicit_to.lower() == "human"
+                or raw_kind_pre == "need_decision"
+            ) and not bool(resolves_ref)
             grant_paths = _t._str_list(args.get("grant_paths"))
             thread_id = _t._text(args.get("thread_id"), "thread_id", limit=128).strip()
             thread_kind_arg = _t._text(args.get("thread_kind"), "thread_kind", limit=32).strip().lower()

@@ -306,7 +306,7 @@ def record_tool_call(session_id: str, tool_call_id: str = "") -> int:
         return int(st["count"])
 
 
-def note_compaction(session_id: str) -> None:
+def note_compaction(session_id: str, *, bus_root: Any = None) -> None:
     sid = str(session_id or "").strip()
     if not sid:
         return
@@ -319,7 +319,7 @@ def note_compaction(session_id: str) -> None:
     if scope_id:
         # Wave 30.1C: compaction is a disk-durable promotion point; flush the RAM brain.
         try:
-            layout.note_scope_compaction(scope_id)
+            layout.note_scope_compaction(scope_id, bus_root=bus_root)
         except Exception:
             pass
 

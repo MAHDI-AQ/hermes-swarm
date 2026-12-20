@@ -56,14 +56,30 @@ export function LaneDetail({
   const actInfo = useMemberLiveActivity(member, liveStream)
   const working = actInfo.working
   const liveAct = actInfo.liveAct
-  const memberBadges = Array.isArray(member.badges) ? member.badges : []
-  const claims = member.active_claims || []
-  const modelName = shortModel(member.model)
+  const isCancelledMem = isCancelledState(member.display_state || member.state || '') || actInfo.animState === 'cancelled'
+  const rawBadges = Array.isArray(member.badges) ? member.badges : []
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
   const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
   const tasksDone = Number(member.tasks_done ?? taskHistory.filter(x => x.status === 'done').length) || 0
-  const apiError = q.data && q.data.ok === false ? String(q.data.error || t('lane.errorHint')) : ''
   const laneCalls = Number(tel.tool_calls || tel.calls) || 0
+  const memberBadges =
+    typeof filterEarnedBadges === 'function'
+      ? filterEarnedBadges(rawBadges, {
+          doneTasks: tasksDone,
+          memberDone: tasksDone,
+          role: String(member.role_profile || member.role || avatarRole || ''),
+          toolCalls: laneCalls,
+          isSwarm: false
+        })
+      : rawBadges.filter(b => {
+          const bid = String((b && (b.id || b.key || b)) || '').toLowerCase()
+          if (bid === 'zero_error' || bid === 'deep_researcher') return tasksDone >= 1
+          if (bid === 'architect') return tasksDone >= 2
+          return true
+        })
+  const claims = member.active_claims || []
+  const modelName = shortModel(member.model)
+  const apiError = q.data && q.data.ok === false ? String(q.data.error || t('lane.errorHint')) : ''
   const laneTokens = Number(tel.proc || tel.tokens) || 0
   const callsOrigin = useZeroOrigin(laneCalls)
   const tokOrigin = useZeroOrigin(laneTokens)
@@ -320,7 +336,8 @@ export function LaneDetail({
   )
 
   return jsxs('section', {
-    className: 'hsw-drawer',
+    className: cn('hsw-drawer', isCancelledMem && 'is-cancelled'),
+    'data-cancelled': isCancelledMem ? '1' : '0',
     'aria-label': name,
     children: [
       jsxs(
@@ -372,7 +389,7 @@ export function LaneDetail({
                         jsx('span', { className: 'hsw-lane-name', children: `@${name}` }, 'nm'),
                         jsx(StateDot, { m: member }, 'dot'),
                         jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }, 'st'),
-                        !actInfo.isStandby && !retired && !(actInfo.waitingOnWorkers.length > 0 && !working)
+                        !actInfo.isStandby && !retired && !isCancelledMem && !(actInfo.waitingOnWorkers.length > 0 && !working)
                           ? jsx(
                               MascotActivityBubble,
                               {

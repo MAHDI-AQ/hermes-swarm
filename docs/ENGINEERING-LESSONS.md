@@ -1,0 +1,294 @@
+# Engineering Lessons & Meta-RSI Loop
+
+> Living engineering memory for `hermes-swarm-native`. Every mistake caught in live runs,
+> adversarial audits, or CI is distilled here into a **systemic root cause**, a **generalized
+> engineering rule**, and an **automated verification or CI gate** so the same failure class
+> never ships twice.
+
+**Canonical summary rules:** [`AGENTS.md`](../AGENTS.md) (`## Engineering Lessons & Meta-RSI Loop`).  
+**Privacy:** Keep all entries 100% sanitized — use synthetic placeholders (`<user>`,
+`<PROJECT_ROOT>`, `<HERMES_HOME>`, `<scratch_dir>`, `<scope_id>`). Never include real names,
+emails, hostnames, OS user paths, session IDs, or private URLs.
+
+---
+
+## Meta-RSI Loop (How This Repo Improves Itself)
+
+Every failure or audit finding runs through six steps before the cycle closes:
+
+```text
+1. Observe    Capture the concrete symptom + exact file:line evidence (never vague anecdotes).
+2. Classify   Map it to an existing pattern (EL-XX) or mint a new ID if it is a novel class.
+3. Generalize Write the systemic root cause and the reusable engineering rule (not a one-off patch).
+4. Codify     If the rule must survive across sessions, add/tighten its bullet in AGENTS.md.
+5. Gate       Pair the fix with an automated unit, contract, static, or Chromium test so regressions fail CI.
+6. Re-Audit   Re-run the relevant adversarial check before declaring the fix done.
+```
+
+Rules for maintaining this file:
+- Keep entries concise, high-signal, and tied to invariants — avoid changelog narration.
+- Never hardcode repo release versions or schema numbers that drift across bumps (refer to release lines like `v0.30/v0.31` or cite the manifest/module directly).
+- Prefer a failing-first test or static AST/grep gate over prose reminders whenever a rule is mechanically checkable.
+
+---
+
+## Lesson Catalog (`v0.30 / v0.31` Synthesis)
+
+### Quick Index
+
+| ID | Pattern Class | Severity | Primary Automated Gate |
+| --- | --- | --- | --- |
+| **EL-01** | Greenfield vs. Vanished-State Watchdogs | CRITICAL | Launch-vs-watchdog state-machine test (`workspace_ever_seen`) |
+| **EL-02** | Role Capability vs. Prompt Single Source of Truth | CRITICAL | `(role, tool, target)` matrix + `hive_spawn` batch/schema parity tests |
+| **EL-03** | Terminal State Hygiene (`stop`/`cancel` ≠ `close`) | CRITICAL | Stop/cancel/close chaos matrix + UI terminal-state assertions |
+| **EL-04** | Host Contract Verification Against Live Signatures | P0 | `inspect.signature` + `plugin.yaml` capability usage/grant audit tests |
+| **EL-05** | Empty State vs. Auth Error Separation | P0 | Fresh-chat `200 no_room` vs. foreign `403 forbidden` API + UI tests |
+| **EL-06** | Completion vs. Planning Metrics | P0 | Zero-completed-work badge & `domain_tool_calls == 0` overhead tests |
+| **EL-07** | Unbounded UI & Styling Discipline | P0 | 100-worker/20-WS SSR & Chromium scale tests + emitted-CSS-exists static gate |
+| **EL-08** | Cross-Seat KV-Cache & Echo Discipline | P0 | Byte-identical `S0` assertion + tool-return payload size budget tests |
+| **EL-09** | Windows-First Process, Shell & Path Safety | P0 | NT-safe subprocess/ctypes/Job-Object/junction tests + static lint |
+| **EL-10** | Multi-Perspective Adversarial Audit Loop | HIGH | Release checklist gate before any live-swarm verification run |
+| **EL-11** | Bounded Scale, Concurrency & Transaction Discipline | P1 | Concurrency stress, shard-cap, semaphore, and validation-before-create tests |
+| **EL-12** | Single-Source Accounting & Exact Verdict Semantics | P1 | Cross-store token parity + exact verdict enum + `self_verdict` tests |
+
+---
+
+### EL-01 — Greenfield vs. Vanished-State Watchdogs (`LIFE2-07`)
+
+- **Symptom:** Launching a swarm targeting a greenfield subfolder (`<PROJECT_ROOT>/<subfolder>/`) that did not exist yet caused the watchdog (`LIFE2-07`) to pause all initial steps as `paused_workspace_missing` within `< 1s` of launch. The UI displayed *"Swarm paused — Work is frozen"* while agents kept executing. Even after a worker created the folder, the watchdog cleared its own marker without unpausing `loop_spec.suspended` (and the sweep skipped paused scopes, making recovery unreachable). Meanwhile, `pre_tool` blocked initial creation inside the subfolder, and `work_packet.py` climbed into the parent git repo and reviewed parent `HEAD`.
+- **Systemic Root Cause:** Absence on disk was conflated with *disappearance*. The watchdog lacked observed-existence state, bypassed the scope grace period, and had an asymmetric pause/restore transition across `sweep.py` and `discovery.py`. Scope launch also persisted a non-existent root without creating it or scoping initial writes cleanly.
+- **Generalized Engineering Rule:**
+  1. Never fire a "missing/vanished resource" watchdog alert for a path that has never been observed on disk (`root_ever_seen_ts > 0` / `workspace_ever_seen == True`).
+  2. Respect the scope grace period before running destructive or pause watchdogs.
+  3. Every automatic pause owned by a watchdog (`suspended_by == "watchdog"`) must have a reachable auto-recovery path when the condition clears (unless `user_stopped` is set).
+  4. On explicit greenfield subfolder launch inside an allowed parent root, create the subfolder cleanly (or allow initial creation inside it) and never climb silently into a parent git repo.
+- **Verification / CI Gate:**
+  - Launch with a non-existent greenfield subfolder and trigger a sweep at `t = 0.1s` → assert `suspended is False` and steps remain `pending`.
+  - Create the folder, sweep (records `ever_seen`), delete the folder, sweep → assert `LIFE2-07` pauses; recreate the folder, sweep → assert watchdog-owned pause clears automatically (while a user pause stays paused).
+  - Verify `work_packet` does not bind a greenfield subfolder to its parent repo's `HEAD`.
+
+---
+
+### EL-02 — Role Capability vs. Prompt Single Source of Truth
+
+- **Symptom:** A four-way verifier contradiction wasted `> 12 min` and `> 850K` tokens on a single live run and forced a bogus `FAIL` verdict:
+  1. Prompts and `schemas.py` instructed judges to write probe/report scripts (`verify.js`, `REPORT.md`, `results.json`) and call `hive_submit(outcome="blocked")` when blocked.
+  2. `pre_tool.py` blocked `write_file` before scratch redirection, omitted `.js/.mjs/.ts/.py` and relative paths, and omitted non-`is_verifier` judge roles.
+  3. `hive_submit` rejected `outcome="blocked"` for judges with a broken `fix_example: {"outcome": "done"}`.
+  4. `hive_spawn` accepted `paths=["verification"]` for a read-only judge and silently downgraded it to `review_paths` with zero warning, spawned the verifier with `depends_on=[]` alongside writers (racing an empty dir), and injected `"use vision_analyze"` even when the seat lacked that tool.
+- **Systemic Root Cause:** Prompts, tool schemas, spawn wiring, `pre_tool` guards, and `hive_submit` validators evolved independently with no single capability contract or matrix test enforcing agreement.
+- **Generalized Engineering Rule:**
+  1. **Single capability contract:** Never instruct a seat (in system prompts, packets, skills, or tool descriptions) to perform an action that `pre_tool` or the tool handler rejects.
+  2. Judges/verifiers are read-only against `project_root`, may write probes/reports strictly inside their own `<scratch_dir>` (unless explicitly disabled by policy, e.g., `warden.allow_scratch_write=False`), and may submit `outcome="blocked"` when the candidate is missing or unrunnable.
+  3. Error recovery hints (`fix_example`) must be role-aware and valid for the calling role.
+  4. Never silently downgrade or ignore caller arguments (`paths=` on a judge, `steps=` with `needs_coordinator=True`, or a judge batched with writers with empty `depends_on`): either auto-wire safely with an explicit notice or return a typed warning.
+  5. Emit conditional tool instructions (`vision_analyze`) only when the target seat actually holds that tool; scale probe budgets to whether a precomputed verification bundle exists.
+  6. Keep `schemas.py` enums and `SKILL.md` guidance aligned with runtime defaults (e.g., interactive async `wait=False`, `request_helper`, `MICRO_REVIEW.commit`, neutral pseudo-call syntax instead of `bash`/`&&` fences).
+- **Verification / CI Gate:**
+  - Exhaustive `(role, tool, target)` matrix test covering `project_root` vs. `<scratch_dir>`, judge extensions (`.md`, `.json`, `.js`, `.mjs`, `.ts`, `.py`), relative paths, and `allow_scratch_write=False`.
+  - Submit-outcome matrix test verifying every outcome advertised in `schemas.py` and `judge.py` is accepted (or explicitly rejected with a role-valid `fix_example`).
+  - Spawn parity test asserting verifier-with-writers batch auto-wires/warns on `depends_on`, judge `paths=` warns loudly, and `vision_analyze` prose is omitted when the tool is absent.
+
+---
+
+### EL-03 — Terminal State Hygiene (`stop` / `cancel` ≠ `close`)
+
+- **Symptom:** User `/swarm stop` corrupted five subsystems simultaneously:
+  1. `/swarm stop|cancel|kill` routed to `hive_scope(action="close", force=True)` instead of `action="cancel"`, invoking `integrate_scope_worktrees` and never setting `user_stopped=True` / `closed_by="user_stop"`.
+  2. `cancel_scope_runners` missed `_LAUNCHING` threads and `_REDELIVERY_TIMERS`, popped `_INTENTIONAL_CANCELS` on late registration, skipped claim release when `keys` was empty, double-released `_LEAF_CONCURRENCY_SEM`, and left resumption retries armed.
+  3. `wake_steer` allowed delayed/exit-race wakes and actively called `_reopen_closing_scope()` on `closing` scopes; `outer_loop` omitted `"cancelled"` from terminal guards; `wait_member` overwrote `cancelled` with `skipped`/`waiting`; `sync_baton` returned `status: "closed", ok: true`.
+  4. `lifecycle.py` folded every departing subagent with `verified=True` by default.
+  5. Both backend projection and UI emitted `Attention Zones` with live `Approve & land` CTAs and rendered **`✓ Cancelled`** in green across `escalations.py`, `members_liveness.py`, `01-state.js`, `05a-telemetry-hud.js`, `07b-overview-workstreams.js`, and `13-i18n.js` (EN & AR).
+- **Systemic Root Cause:** Cancellation was modelled as a forced variant of normal completion/close rather than its own terminal state, and every consumer defaulted unknown terminal states to `"done"` / `verified=True` / amber or green UI affordances.
+- **Generalized Engineering Rule:**
+  1. Treat `cancelled` as a first-class terminal state distinct from `closed` (`state="cancelled"`, `user_stopped=True`, `closed_by="user_stop"`). Never route user `stop`/`cancel`/`kill` through merge/integration close paths.
+  2. Route `stop`, `cancel`, `close`, and `halt_owner_scopes_on_user_stop` through one shared teardown helper that: fences `_LAUNCHING` with a monotonic `stop_epoch`, preserves `_INTENTIONAL_CANCELS`, cancels `_COOLDOWN_TIMERS` / `_RETIRE_TIMERS` / `_REDELIVERY_TIMERS` / resumption retries, closes lane Job Objects, releases claims regardless of whether active `keys` is empty, and never double-releases semaphores.
+  3. Every wake/retry/outer-loop/wait/baton path must treat `("closed", "closing", "cancelled")`, `closed_ts`, `suspended`, `user_stopped`, and `_INTENTIONAL_CANCELS` as hard stop guards — never auto-reopen a `closing` or `cancelled` scope.
+  4. Never fold departing subagents as `verified=True` unless verification actually succeeded.
+  5. Cancelled scopes never emit actionable `Approve & land` / `Request changes` / `review_receipt` CTAs and never render green `✓` (use muted neutral `⊘ Cancelled` across EN/AR, formatters, mascots, and activity feeds).
+  6. `suspend`/`pause` must refuse `closing` and stop active runners/timers so *"Work is frozen"* is truthful.
+- **Verification / CI Gate:**
+  - Chaos tests for: stop-during-launch (`_LAUNCHING` race), stop-with-armed-`_REDELIVERY_TIMERS`, stop-with-empty-`keys`-and-held-claims, and no-post-stop-reopen.
+  - Lifecycle test asserting cancelled subagents fold with `verified=False` and `/state` omits actionable landing CTAs on cancelled/forced-closed scopes.
+  - UI SSR + i18n test asserting cancelled members render neutral `⊘ Cancelled` (never `✓`, never green tone, never `Approve & land`).
+
+---
+
+### EL-04 — Host Contract Verification Against Live Signatures
+
+- **Symptom:** Against the live Hermes host runtime:
+  1. `ctx.post_card(title=..., body=..., metadata=...)` raised `TypeError` (host expects `post_card(card: dict, *, session_key=None, origin=None)`), lacked `conversation.cards` in `plugin.yaml`, swallowed both errors via `contextlib.suppress(Exception)`, and still reported `card_posted=True`.
+  2. `plugin.yaml` declared three unused capabilities (`llm.side_question`, `llm.session_fork`, `gateway.platform_actions`) with zero call sites, forcing unnecessary consent prompts and per-turn lease overhead if granted.
+  3. `register_idle_task` was called with the wrong signature (RSI silently dead), `config.py` never read `rsi_mode` / `rsi_max_budget_share` / `ui_placement`, `session_maps.py` called `ctx.emit_to_session(target, body)` passing a prompt as an event name, and `__init__.py` scanned deleted `locales/` instead of `i18n/`.
+  4. Multiple hook handlers declared kwargs the host never sends (`session_id`, `conversation_id`, `tool_metadata`) or ignored fields it does send (`deleted_ids` on `on_session_delete`, leaking bulk-delete bindings).
+  5. `14-index.js` called `openSidecar()` unconditionally on blank chats, forcing the host right sidebar open with zero swarm state.
+- **Systemic Root Cause:** Host API boundaries were written from stale assumptions, protected by broad `suppress(Exception)` blocks that hid `TypeError` and consent denials, and never checked against live host signatures or `plugin_api.json`.
+- **Generalized Engineering Rule:**
+  1. Declare in `plugin.yaml` *only* capabilities with real, active call sites; probe `ctx.has_capability(cap)` before calling and degrade honestly (never report `*_posted=True` when the return dict is `ok: False`).
+  2. Verify every `ctx.*` method call and registered hook signature directly against the installed host SDK/API and `VALID_HOOKS` / `plugin_api.json`.
+  3. Never swallow `TypeError` / `AttributeError` silently around host calls — log the contract mismatch once and surface degraded status explicitly.
+  4. Keep `on_subagent_stop` fast (it executes on the caller thread on the host) and guarantee every `subagent_start` pairs with a terminal `subagent_stop` so host UI status notices do not linger.
+  5. Gate `openSidecar()` / workspace reveals on an active swarm room or explicit user click — never hijack blank chats on load.
+  6. Keep host-injected config keys (e.g., `allow_gateway_injection`) surfaced cleanly in diagnostics when missing, and remove stale references to deleted installer scripts.
+- **Verification / CI Gate:**
+  - Static/unit contract test asserting every declared `capabilities:` entry in `plugin.yaml` has at least one real call site and every `ctx.post_card` / `register_idle_task` call site matches the host signature.
+  - Hook-signature test asserting `on_session_delete` handles `deleted_ids` and `_rpc_surfaces()` discovers `i18n/`.
+  - Sidecar load test asserting cold/empty chat load does not invoke `openSidecar()`.
+
+---
+
+### EL-05 — Empty State vs. Auth Error Separation
+
+- **Symptom:** Every cold/fresh chat (before any swarm was launched) polled `/api/plugins/hermes-swarm/state` and `/transcript` and received HTTP `403 forbidden` whenever `swarm_bus.db` already existed. Because Electron's `hermes:api` IPC rejects HTTP `>= 400` with full stack traces (except expected `404`s), the desktop log filled with 403 traces and the UI rendered an orange *"Swarm state unavailable · Error: 403..."* banner because `isNoRoomState(data)` ignored `query.error`.
+- **Systemic Root Cause:** Two distinct states were collapsed into HTTP `403`: (a) *"this session legitimately has no swarm room yet"* (`not ref`) vs. (b) *"caller explicitly asked for another session's swarm room"* (foreign `swarm=`). Clients also inspected only resolved `data`, not rejected IPC errors.
+- **Generalized Engineering Rule:**
+  1. On read routes, an empty/no-room lookup for the caller's own session (`not ref`) returns **`200`** with a typed empty sentinel (`error_code: "no_room"`).
+  2. Reserve **`403 forbidden`** strictly for unauthorized explicit cross-tenant access (foreign `swarm=<other_id>`, unauthorized `/ws`).
+  3. On the client, every surface must handle both resolved `isNoRoomState(data)` and rejected `isNoRoomError(error)` cleanly — rendering a welcoming empty state with zero error banner, while keeping genuine auth errors clearly surfaced.
+  4. Never match foreign-room `403` messages in `isNoRoomError`.
+- **Verification / CI Gate:**
+  - Backend API tests: with a populated `swarm_bus.db`, calling `/state` and `/transcript` with `not ref` returns `200 no_room`; calling with a foreign `swarm=` or unauthorized `/ws` returns `403 forbidden`.
+  - Desktop SSR/unit tests: all surfaces (`SwarmSidecarSurface`, `SwarmSurface`, `SwarmChatOverlaySurface`) render the welcoming empty state for both `200 no_room` and legacy IPC-rejected `"no swarm room in this session"`, and render an error state for generic `403 forbidden`.
+
+---
+
+### EL-06 — Completion vs. Planning Metrics
+
+- **Symptom:** At `0 of 7` tasks done, the cockpit awarded `Zero Error` and `Architect` badges (gating on `steps.length >= 3`, i.e., *planned* steps!) and printed **`100% overhead`** before any worker executed a domain tool (`domain_tool_calls == 0` made `orchestrator / total == 1.0`). Likewise, `PausedScopeCard` displayed *"Work is frozen"* even when `counts.active > 0`.
+- **Systemic Root Cause:** Metrics and trust signals divided by or thresholded on planned/pending inputs instead of completed work, and lacked honest zero-denominator / active-count guards.
+- **Generalized Engineering Rule:**
+  1. Quality/achievement badges (`zero_error`, `architect`, `deep_researcher`) must gate on **completed** outcomes (`done_tasks >= 1`, `member_done >= 1`, never `cancelled`, never raw planned `steps.length`). Enforce in both backend projection and client defense-in-depth (`filterEarnedBadges`).
+  2. Overhead ratios require `domain_tool_calls > 0`; when zero, omit the percentage or display `—` with an explanatory tooltip — never `100% overhead`.
+  3. Status cards must reflect live counts honestly (never say *"frozen"* when `counts.active > 0`; show `suspend_reason` and `suspended_by`).
+- **Verification / CI Gate:**
+  - Backend + UI tests with `7` planned steps, `0` done, `0` domain tool calls → assert zero achievement badges emitted and no `100% overhead` label.
+  - Cancelled member with zero errors → assert `zero_error` badge suppressed.
+  - Watchdog-paused scope with `active=2` → assert card shows watchdog alert + active count, never *"Work is frozen"*.
+
+---
+
+### EL-07 — Unbounded UI & Styling Discipline
+
+- **Symptom:**
+  1. At 100-agent / 20-workstream scale, `MEMBERS_WINDOW = 120` mounted all 100 mascot cards at once; `Overview` workstreams, `teamPreview`, `settled`, `FirstClassWorkstreamsPanel`, `WorkstreamFilterBar`, `AttentionZones`, `OutboxTray`, `FilesTab`, and `TimelineCanvas` had **zero viewport caps**; `10a-graph-hive.js` silently dropped workstreams `> 8` with no overflow pill.
+  2. `12-styles.js` was missing CSS for `.hsw-attn-*`, `.hsw-ws-fc-*`, `.hsw-btn*`, and `.hsw-outbox*`, causing unstyled browser default buttons, purple links, and bare `<ul>` bullets to render on a dark cockpit.
+  3. `Attention Zones` dumped 32 yellow rows of boilerplate prose and raw shell commands (`$ cd "..." && ...`) onto Overview; `22rem` (`352px`) sidecar stacked 4 toolbars on Board and crammed 12 inline items into `WorkstreamCard`.
+- **Systemic Root Cause:** UI components assumed small 3–6 agent demos, omitted pagination/overflow contracts, and had no static check verifying emitted `.hsw-*` class names existed in `12-styles.js`.
+- **Generalized Engineering Rule:**
+  1. **Bound every list, grid, strip, zone, and canvas lane:** apply deterministic priority sorting (blocked/active before done), compact viewport caps (e.g., `3–4` WS / `5–8` team on Overview; `10` cards / `36` matrix cells on Members; `3–5` items per Attention Zone; `5` outbox cards; `8` images / `15` file rows; `15` timeline lanes), summary count pills, and reversible `"Show more"` pagination. Never silently truncate without an overflow indicator.
+  2. **Every emitted CSS class must be defined:** any `.hsw-*` class emitted by `desktop-src/src/*.js` must have a matching rule in `desktop-src/src/12-styles.js` (respecting `ALLOWED_CSS_HEX` and dark-theme tokens — never native `<select>` or `--ui-bg-input`).
+  3. Sanitize and dedupe verbose machine dumps (raw shell commands via `cleanCmdPreview`, boilerplate `why` strings collapsed by count) and design every tab to stay clean at `22rem` (`352px`) sidecar width.
+  4. Preserve lazy tab hydration and the gzip initial-boot budget enforced by `desktop-src/build.mjs`.
+- **Verification / CI Gate:**
+  - Static test gate scanning `desktop-src/src/*.js` for emitted `hsw-*` class names and asserting each is styled in `12-styles.js` (with an explicit allowlist only for pure JS hook classes, if any).
+  - SSR + headless Chromium tests on a synthetic **100-worker / 20-workstream / 200-artifact** fixture verifying bounded DOM mount counts, visible overflow/`Show more` controls, zero silent workstream drops, dark-styled buttons/zones, and zero horizontal overflow at `352px` (`22rem`).
+
+---
+
+### EL-08 — Cross-Seat KV-Cache & Echo Discipline
+
+- **Symptom:** A single 7-seat run burned `11.27M` tokens (`10.26M` cache reads):
+  1. `@coordinator` received `stratum0_block(include_schemas=True)` (`20,115c` embedding all `hive_*` JSON schemas already sent natively via `tools=[]`), while workers received `include_schemas=False` (`8,171c`) — breaking cross-seat KV-cache prefix sharing right at byte `8,171`.
+  2. `BASE_SYSTEM_BLOCK` (`8,112c`) repeated rules 3–4×; `WORK_PACKET_MAX_CHARS` allowed `131 KB` packets.
+  3. `hive_submit` echoed `19,218c` (`lease_fold` + full-prose brief stuffed into `checklist_completed[0]`); `hive_scope(launch)` echoed `6,108c` `goal` verbatim (`63%` pure echo).
+  4. Five workers independently called `read_file` on the same `18.8 KB` `CONTRACT.md` (`94 KB` duplicated across 100+ API calls), plus redundant `COMPASS.md`/`CHECKLIST.json` reads.
+- **Systemic Root Cause:** Token cost scales as `sum_over_turns(context_size)`, so every duplicate byte in `S0`, shared specs, or tool-return echoes multiplies across every subsequent API call — and any per-seat divergence inside `S0` breaks Radix/KV prefix sharing for all downstream turns.
+- **Generalized Engineering Rule:**
+  1. **Byte-identical Stratum-0 (`S0`) across all seats:** set `include_schemas=False` universally whenever the host supplies native `tools=[]` schemas, and keep `BASE_SYSTEM_BLOCK` lean and non-repetitive.
+  2. **Compact, bounded tool-return echoes:** `hive_submit` and `hive_scope(launch)` return summaries/IDs/previews (`<= 1.5 KB` target), never verbatim prose briefs or giant internal lease dicts.
+  3. **Pin shared specs once in Stratum 1** (e.g., `CONTRACT.md`, detected `env_runtime`) instead of making N workers re-read them independently; instruct workers not to re-read `COMPASS.md`/`CHECKLIST.json` when their brief is already in `user[0]`.
+  4. Keep `CHECKLIST.json` structured (split items, not one 6 KB brief blob), enforce a sane `WORK_PACKET_MAX_CHARS` cap with truncation warnings, and fix trimming loops (e.g., `include_goal` guards).
+  5. Tell Primary explicitly not to batch `hive_scope(action="status")` alongside `launch` in the same turn.
+- **Verification / CI Gate:**
+  - Unit test asserting `S0` produced for `@coordinator`, a coder, and a judge is **byte-identical** and stays under the target char ceiling.
+  - Tool-return budget tests asserting `hive_submit` (with a `6 KB` brief) and `hive_scope(launch)` (with a `6 KB` goal) stay compact (`< 1,500c` for `submit`, no verbatim `goal` echo for `launch`).
+  - Packet test verifying `compile_active_seat_capsule` respects `include_goal=False` and `WORK_PACKET_MAX_CHARS` warns on truncation.
+
+---
+
+### EL-09 — Windows-First Process, Shell & Path Safety
+
+- **Symptom:** Multiple Windows-specific failures surfaced across live runs and static audits:
+  1. `shlex.quote(sys.executable)` wrapped Windows paths in POSIX single quotes (`'C:\...\python.exe'`), breaking `cmd.exe` (`shell=True`), and `subprocess.run(..., shell=True, timeout=...)` orphaned child `node`/`pytest`/`http.server` processes on timeout.
+  2. `reap_scope_dev_servers` missed hardcoded-port HTTP servers (`python -m http.server <port>`) because it only tracked leased ports/env vars; `lifecycle.py` passed `kill_tree=False` on stop.
+  3. `shutil.which("bash")` picked WSL `System32\bash.exe` on Windows, mangling paths or stalling WSL boot.
+  4. `worktrees_git.py` called `shutil.rmtree` without Windows readonly-bit `onexc`/retry and only unlinked depth-1 junctions (leaving deep monorepo junctions vulnerable).
+  5. Three ctypes sites (`_bus/pool.py`, `_runner/proc_tree.py`, `scripts/rollback.py`) omitted `OpenProcess.restype = ctypes.c_void_p` (64-bit `HANDLE` truncation risk); fallback `taskkill` lacked `CREATE_NO_WINDOW`; SQLite read-only `file:` URIs failed on `#`/`?`/`%` paths.
+  6. Agents lacked Windows hints and hit `node -e` backslash stripping, mixed `\` vs. `/` claim keys, and foreground `&` rejections.
+- **Systemic Root Cause:** Shell invocation, process-tree cleanup, path quoting, and ctypes defaults assumed POSIX semantics instead of treating Windows as a first-class runtime.
+- **Generalized Engineering Rule:**
+  1. Never call unguarded `os.kill(pid, 0)` on Windows — guard behind `if os.name == "nt":` using `OpenProcess` + `GetExitCodeProcess`.
+  2. Always set `OpenProcess.restype = ctypes.c_void_p` and pass `ctypes.c_void_p(handle)` to `GetExitCodeProcess`/`CloseHandle`.
+  3. Always pass `creationflags=subprocess.CREATE_NO_WINDOW` when spawning helper processes (`taskkill`, etc.) on Windows.
+  4. Never pass POSIX `shlex.quote(...)` into `cmd.exe` (`shell=True`); prefer argv lists (`shell=False`) or `subprocess.list2cmdline(...)` on NT.
+  5. On Windows, explicitly reject `System32\bash.exe` / `Sysnative\bash.exe` when probing for Git Bash; encode SQLite URIs via `Path.resolve().as_uri()`.
+  6. Manage verification/tool child trees via Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so timeouts and `/swarm stop` deterministically reap hardcoded-port servers and descendant trees.
+  7. Worktree removal must unlink junctions at *any* depth (`followlinks=False`), clear read-only attributes on `onexc`, and retry transiently locked files.
+  8. Normalize claim keys to POSIX slashes and include concise Windows forward-slash / `background=true` guidance in static `S0`.
+- **Verification / CI Gate:**
+  - Static AST/regex checks ensuring: zero unguarded `os.kill(..., 0)`, `OpenProcess.restype = c_void_p` everywhere `OpenProcess` is declared, `CREATE_NO_WINDOW` on `taskkill`, and no `shlex.quote` into `shell=True`.
+  - Integration tests covering: timeout child-tree kill, hardcoded-port server reap via lane Job Object, `System32\bash.exe` rejection, `#`/`?` path URI encoding, and depth-2 junction + read-only `rmtree` cleanup.
+
+---
+
+### EL-10 — Multi-Perspective Adversarial Audit Loop
+
+- **Symptom:** The `v0.30/v0.31` unit test suite was green, yet a single real-model live run exposed **10+ critical/high cross-subsystem contradictions** spanning watchdogs, verifier permissions, cancel/stop pipelines, host SDK signatures, KV-cache mismatches, Windows shell traps, and 100-agent UI scale.
+- **Systemic Root Cause:** Unit tests checked individual modules in isolation against mocked contracts, missing cross-subsystem interactions, live host signature drift, and real-scale UX failures.
+- **Generalized Engineering Rule:**
+  1. Treat unit tests as necessary, never sufficient. Before any live-swarm verification or release cut, run the **Multi-Perspective Adversarial Audit Loop**:
+     - **Registry:** inventory real code paths, hooks, tools, capabilities, schemas, UI modules, and host API boundaries.
+     - **Interrogate (parallel, disjoint lenses):** Chaos & Concurrency · Security & Tenant Isolation · Windows & Scale · UI/UX (`22rem` sidecar + 100-agent load) · Prompt & Token Ergonomics · Live Host Contract.
+     - **Synthesize:** resolve cross-subsystem contradictions in one blueprint with strictly disjoint fix lanes.
+     - **Fix + Gate + Re-Audit:** land fixes alongside permanent CI/test gates and re-audit until findings converge before running live validation.
+  2. Never start a live run to discover defects that static/contract interrogation can catch in seconds.
+- **Verification / CI Gate:**
+  - Release-readiness checklist verifies: blueprint contradicts zero active subsystems, every P0/P1 finding maps to a failing-first test or static gate, and all mandatory DevOps gates in `AGENTS.md` exit `0`.
+
+---
+
+### EL-11 — Bounded Scale, Concurrency & Transaction Discipline
+
+- **Symptom:** Audits of 100-agent / 20-workstream scale exposed: live mutation of `ThreadPoolExecutor._max_workers` up to `512` OS threads; `is_unblocker` bypassing *all* concurrency semaphores; `_SCOPE_SEMAPHORES` leaking closed scopes forever; `child_turn.py` holding SQLite connections across semaphore waits (~100 open conns at cap 8); `dashboard/ws_transport.py` silently slicing `shard_paths[:64]` (blind spot for workers 65–100); unbounded `messages` table scans on `/state`; inconsistent `busy_timeout` (`500ms`–`15s`); watchdog N+1 queries inside per-zombie loops; and `hive_scope(launch)` opening orphan scope rows before validating `workflow`/`steps`.
+- **Systemic Root Cause:** Resource limits, SQL queries, and transaction lifecycles were tuned for small runs without hard ceilings, eviction, prefetching, or validate-before-mutate ordering.
+- **Generalized Engineering Rule:**
+  1. Never mutate private executor internals (`_max_workers`) at runtime; cap executor threads, give unblockers a small bounded burst (never unlimited), and evict per-scope semaphores on terminal state.
+  2. Never hold a SQLite connection open across a semaphore wait or network/LLM call.
+  3. Never silently slice dynamic shard/entity lists (`[:64]`) in signature or watermark code; hash all entries or maintain an atomic counter.
+  4. Bound hot-path SQL queries (`GROUP BY` / cursors / persisted seqs), align `busy_timeout` (`>= 5000ms` on read/write paths to avoid silent drops under burst), and prefetch shared tables outside watchdog per-member loops.
+  5. Validate all inputs (`workflow`, `steps`, `plan_steps`) *before* inserting a new scope row (or roll back cleanly on failure).
+  6. Ensure tenant isolation (`WHERE scope_id IN (...)`) on every read query including `audit_chain`, `epochs`, and `backlog_items`.
+- **Verification / CI Gate:**
+  - Synthetic 100-member / 100-step / 20-WS / 500-message / 80-shard stress test verifying zero dropped shards `> 64`, bounded `/state` latency, zero `database is locked` errors under 20 concurrent threads, and clean eviction of closed `_SCOPE_SEMAPHORES`.
+  - Invalid-args `launch` test asserting zero orphan scope rows remain.
+  - Cross-tenant read tests asserting `audit_chain`/`epochs`/`backlog_items` never leak rows across scopes.
+
+---
+
+### EL-12 — Single-Source Accounting & Exact Verdict Semantics
+
+- **Symptom:** Token/cost counts disagreed across five stores (`state.db`, `forensics` with `primary_session_tokens: 0`, `close_capsule`, `budget_json.uncached_tokens`, and `completion-receipt.cost` showing `tokens: 0`). In close gating, `"PASS" in verdict.upper()` matched `"BYPASS"` and `"NOT PASSED"` as passing. And a verifier's `FAIL` verdict defaulted `target_step_id` to its own step, recording `self_verdict: true, verifies: false` while marking the verifier step `done` / Green Zone!
+- **Systemic Root Cause:** Multiple stores re-derived usage totals with inconsistent formulas, verdict checks used loose substring matching instead of canonical enums, and step completion status conflated *"agent finished emitting a verdict"* with *"verdict passed"*.
+- **Generalized Engineering Rule:**
+  1. Compute token/cost accounting from one canonical schema (distinguishing uncached `in + out` from `cache_read` and including Primary where scope totals claim completeness) — never zero out fields silently when pricing is unknown.
+  2. Match verdicts strictly against canonical enums (`pass`, `approved`, `ok` vs. `fail`, `blocked`, `needs_info`) — never substring checks like `"PASS" in s.upper()`.
+  3. Never let a verdict step mark itself as verified (`self_verdict: true` ⇒ `verifies: false`), and never render a `FAIL` verdict's step as Green/verified.
+- **Verification / CI Gate:**
+  - Tests asserting `"BYPASS"`, `"NOT PASSED"`, and `"PASSTHROUGH"` do not satisfy verified close.
+  - Test asserting a `FAIL` verdict targeting its own step never enters Green Zone or sets `verified=True`.
+  - Accounting parity test checking `primary_session_tokens` and `uncached_tokens` match fixture totals across `forensics`, `budget`, and `receipt`.
+
+---
+
+## Template for New Lessons (`EL-XX`)
+
+Append new failure classes below using this exact structure (and add a one-line durable rule to `AGENTS.md` if it applies across sessions):
+
+```markdown
+### EL-XX — <Short Pattern Name>
+
+- **Symptom:** <Concrete failure observed, sanitized — no personal names, paths, or session IDs.>
+- **Systemic Root Cause:** <Why the design allowed this class of bug, not just the typo/line.>
+- **Generalized Engineering Rule:** <Actionable invariant future code must obey.>
+- **Verification / CI Gate:** <Exact test or static check that prevents regression.>
+```

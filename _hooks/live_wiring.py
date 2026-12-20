@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import threading
@@ -770,14 +771,13 @@ def steward_post_close_dispatch(
         closed_runs=closed_runs,
     )
     ctx_eff = ctx if ctx is not None else getattr(_rs, "get_plugin_ctx", lambda: None)()
-    cfg = _runtime_cfg()
-    if "rsi_mode" not in cfg:
-        ctx_rsi = _ctx_config(ctx_eff, "rsi_mode", None)
-        if ctx_rsi is not None:
-            cfg["rsi_mode"] = ctx_rsi
+    cfg = dict(_runtime_cfg() or {})
+    ctx_rsi = _ctx_config(ctx_eff, "rsi_mode", None)
+    if ctx_rsi is not None and str(cfg.get("rsi_mode") or "off").strip().lower() == "off":
+        cfg["rsi_mode"] = ctx_rsi
     db_file = _conn_db_file(conn)
 
-    def _run_dispatch_fresh() -> Any:
+    def _run_dispatch_fresh(_run: Any = None) -> Any:
         """Run canary observation + post-close dispatch on a fresh bus connection."""
         fresh, path = _open_bus_conn(db_file)
         active_conn = fresh if fresh is not None else conn
@@ -803,9 +803,18 @@ def steward_post_close_dispatch(
             if fresh is not None:
                 _close_fresh_conn(fresh, path)
 
-    if ctx_eff is not None and callable(getattr(ctx_eff, "register_idle_task", None)):
+    reg_idle = getattr(ctx_eff, "register_idle_task", None) if ctx_eff is not None else None
+    if callable(reg_idle):
         try:
-            ctx_eff.register_idle_task("hermes-swarm-stewards", _run_dispatch_fresh)
+            try:
+                sig = inspect.signature(reg_idle)
+                needs_interval = "interval_hours" in sig.parameters
+            except (TypeError, ValueError):
+                needs_interval = False
+            if needs_interval:
+                reg_idle(f"hermes-swarm-stewards-{scope_id}"[:64], _run_dispatch_fresh, interval_hours=0.25)
+            else:
+                reg_idle("hermes-swarm-stewards", _run_dispatch_fresh)
             return {
                 "ok": True,
                 "scope_id": scope_id,
@@ -816,8 +825,10 @@ def steward_post_close_dispatch(
                 "llm_calls": 0,
                 "critical_path_wait_ms": 0,
             }
-        except Exception as exc:
-            return {"ok": False, "scheduled": "idle_task_failed", "error": f"{type(exc).__name__}: {exc}", "critical_path_wait_ms": 0}
+        except Exception:
+            # Hermes v1.0.8 signature/policy mismatch: fall back cleanly to daemon thread
+            # instead of dropping post-close @steward dispatch and canary observation.
+            pass
     box: dict[str, Any] = {}
 
     def _run() -> None:
@@ -879,7 +890,7 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
         # `$HERMES_HOME/plugins/hermes-swarm/state/scopes/<scope_id>/close_hooks/` for clean
         # repos; `<project_root>/.swarm/close_hooks/` only when `.swarm/` already exists).
         try:
-            if project_root and os.path.isdir(project_root):
+            if not cancelled and project_root and os.path.isdir(project_root):
                 layout = _mod("_brain.layout")
                 if layout is not None and callable(getattr(layout, "resolve_swarm_dir", None)):
                     swarm_dir = Path(layout.resolve_swarm_dir(project_root, scope_id=scope_id))
