@@ -210,7 +210,7 @@ const AbsorbMetric = memo(function AbsorbMetric({
       'span',
       {
         className: 'hsw-stat-val hsw-absorb-val',
-        style: minCh ? { minWidth: `${minCh}ch`, textAlign: 'right' } : undefined,
+        style: minCh ? { minWidth: `${minCh}ch`, textAlign: 'end' } : undefined,
         children: format(qTarget)
       },
       'val'

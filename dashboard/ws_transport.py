@@ -17,6 +17,7 @@ from .auth import WebSocket, WebSocketDisconnect
 
 _LANE_STREAM_EVENTS = frozenset({"reasoning.delta", "thinking.delta", "stream.delta", "tool.start", "tool.complete", "stream.settled", "stream.clear"})
 _WS_IGNORED_HUB_EVENTS = frozenset({"stream.delta", "reasoning.delta", "thinking.delta"})
+_WS_RESYNC_DEBOUNCE_S = 0.5
 
 
 def _hub_event_matches_viewer(
@@ -598,6 +599,7 @@ async def ws_events(
     watched_aliases: set[str] = {cur_watched} if cur_watched else set()
     last_ping = time.monotonic()
     last_catchup = time.monotonic()
+    last_resync_ts = 0.0
     last_ws_light_sig: tuple[Any, ...] | None = None
     last_ws_bus_path: Path | None = None
 
@@ -794,6 +796,7 @@ async def ws_events(
                             break
 
                 relevant_any = False
+                saw_resync_ev = False
                 for ev in batch:
                     if not isinstance(ev, dict):
                         continue
@@ -807,6 +810,8 @@ async def ws_events(
                         watched_aliases=watched_aliases,
                     ):
                         continue
+                    if ev.get("resync") is True:
+                        saw_resync_ev = True
                     relevant_any = True
                     if (
                         cur_watched
@@ -814,6 +819,13 @@ async def ws_events(
                         and (not ev.get("session_id") or ev.get("session_id") in watched_aliases)
                     ):
                         saw_lane_hub_ev = True
+                if saw_resync_ev and not force_hello and not force_lane:
+                    now_r = time.monotonic()
+                    if (now_r - last_resync_ts) < _WS_RESYNC_DEBOUNCE_S:
+                        # Debounce bursty resync stamps per client so 100-worker storms coalesce cleanly.
+                        relevant_any = False
+                    else:
+                        last_resync_ts = now_r
                 if not relevant_any and not force_hello and not force_lane:
                     saw_hub_event = False
 

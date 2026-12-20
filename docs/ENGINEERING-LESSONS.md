@@ -50,6 +50,8 @@ Rules for maintaining this file:
 | **EL-10** | Multi-Perspective Adversarial Audit Loop | HIGH | Release checklist gate before any live-swarm verification run |
 | **EL-11** | Bounded Scale, Concurrency & Transaction Discipline | P1 | Concurrency stress, shard-cap, semaphore, and validation-before-create tests |
 | **EL-12** | Single-Source Accounting & Exact Verdict Semantics | P1 | Cross-store token parity + exact verdict enum + `self_verdict` tests |
+| **EL-13** | Runtime State Strictly Under `plugin-data/` (Never Plugin Root) | P0 | Static grep/AST gate + `dev-link.py` junction isolation test |
+| **EL-14** | Static CSS Coverage Gate & Mascot Matrix LOD Scaling | P1 | `surface.test.mjs` `.hsw-*` CSS gate + Chromium `INV-F4` DOM budget |
 
 ---
 
@@ -277,6 +279,34 @@ Rules for maintaining this file:
   - Tests asserting `"BYPASS"`, `"NOT PASSED"`, and `"PASSTHROUGH"` do not satisfy verified close.
   - Test asserting a `FAIL` verdict targeting its own step never enters Green Zone or sets `verified=True`.
   - Accounting parity test checking `primary_session_tokens` and `uncached_tokens` match fixture totals across `forensics`, `budget`, and `receipt`.
+
+---
+
+### EL-13 — Runtime State Strictly Under `plugin-data/` (Never Plugin Root)
+
+- **Symptom:** Running a live swarm via a contributor `dev-link.py` junction (`$HERMES_HOME/plugins/hermes-swarm` → `<PROJECT_ROOT>`) wrote runtime files (`state/scopes/<scope_id>/brain/...`, `state/projects/...`, `close_hooks/...`) directly into `<PROJECT_ROOT>/state/`, polluting the git working tree. Five runtime code sites constructed paths under `plugins/hermes-swarm/state/` instead of `$HERMES_HOME/plugin-data/hermes-swarm/state/`.
+- **Systemic Root Cause:** Runtime persistence assumed the plugin installation directory was an isolated, writable, disposable folder rather than a potentially symlinked/junctioned source checkout (or read-only marketplace install).
+- **Generalized Engineering Rule:**
+  1. Write **all** mutable runtime state, caches, ledgers, outboxes, and scope artifacts strictly under `$HERMES_HOME/plugin-data/hermes-swarm/state/` via a single shared resolver (`external_state_root()`).
+  2. Never write runtime state under `plugins/hermes-swarm/` or `Path(__file__).parent` (keep read-only legacy fallback only where needed for migration).
+  3. Never stage or commit leaked runtime `state/` directories from contributor checkouts.
+- **Verification / CI Gate:**
+  - Static grep/AST gate failing if any runtime Python module constructs `plugins/hermes-swarm/state` or `Path("plugins") / "hermes-swarm" / "state"`.
+  - Unit tests verifying `_brain/layout.py`, `_devops/iac_guard.py`, `_hooks/live_wiring.py`, `_runner/spawn.py`, and `_stewards/canary_ledger.py` resolve writable paths under `plugin-data/hermes-swarm/state/` even when `plugins/hermes-swarm` is a junction to a clean checkout.
+
+---
+
+### EL-14 — Static CSS Coverage Gate & Mascot Matrix LOD Scaling
+
+- **Symptom:** A static scan of all 32 desktop modules after Iteration 1 still found **53 emitted `.hsw-*` class tokens** missing direct rules in `desktop-src/src/12-styles.js` (including inline diff review/quick-edit controls, prose diffs, settings wrappers, flamegraph controls, and new Iteration 1 buttons/pills). In parallel, `INV-F4` Chromium verification showed **36 `size: 32` matrix cells** mounting 36 full animated pixel-SVG mascots (~180 `<path>` elements + 36 WAAPI/IO handles each), inflating total DOM nodes to **`6,783`** (and `18,000+` at 100 cells).
+- **Systemic Root Cause:** UI checks validated rendered HTML node counts or spot-checked classes rather than mechanically checking every emitted `.hsw-*` token against `12-styles.js`, and the `'micro'` avatar LOD still serialized the full multi-layer animated SVG tree inside dense matrix grids.
+- **Generalized Engineering Rule:**
+  1. Enforce a mechanical **`.hsw-*` CSS coverage gate** in `desktop-src/tests/surface.test.mjs` with zero unstyled emitted functional classes (any pure JS hook classes require an explicit shrinking allowlist).
+  2. Use a cached, SSR-safe lightweight thumbnail LOD (`staticThumb` → LRU-cached `data:image/svg+xml` `<img>` with `image-rendering: pixelated`, skipping hidden frames, zero WAAPI/IO handles) for dense `size <= 32` matrix cells — preserving crisp pixel art and full animated `Mascot Studio` while slashing DOM nodes ~8–12×.
+  3. Keep inline alignment styles logical (`textAlign: 'end'`, never `'right'`/`'left'`) so Arabic RTL stays symmetric.
+- **Verification / CI Gate:**
+  - `surface.test.mjs` static scan asserting every emitted `.hsw-*` class matches a rule in `12-styles.js`.
+  - `browser_verify.mjs` `INV-F4` 100-worker + 20-WS matrix assertion confirming total DOM nodes stay bounded (`< 1,500` at 36 matrix cells) with zero overflow at `352px` and zero console/page errors.
 
 ---
 

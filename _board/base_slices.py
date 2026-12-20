@@ -604,7 +604,7 @@ def _load_base_room_slices(
         bseq_by_id, board_head_seq = _board_seq_map_for_root(conn, all_scope_ids, msg_cols)
         last_msg_by_sender = {}
         for lm_row in conn.execute(
-            f"SELECT id, sender_session, sender_name, body FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC",
+            f"SELECT id, sender_session, sender_name, body FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 2000",
             target_scope_ids,
         ):
             canon_sid, _ = _resolve_identity(str(lm_row["sender_session"] or ""), str(lm_row["sender_name"] or ""))
@@ -631,7 +631,7 @@ def _load_base_room_slices(
             for m_id, m_sender, m_to in conn.execute(
                 f"SELECT id, sender_session, COALESCE(to_session, '') FROM messages "
                 f"WHERE scope_id IN ({target_marks}) AND id>? AND sender_session IS NOT NULL "
-                f"ORDER BY id ASC",
+                f"ORDER BY id DESC LIMIT 5000",
                 (*target_scope_ids, min_last_read),
             ):
                 mid_i = int(m_id)

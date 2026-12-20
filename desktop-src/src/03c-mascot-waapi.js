@@ -728,6 +728,122 @@ function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant
   }, [animState, idleVariant, size, animated, motionOff, motionMinimal, seed, wrapRef, svgRef, auraRef])
 }
 
+// ── Mascot Matrix LOD: LRU-Cached Static Pixel-Crisp SVG Data-URI Thumbnails ──
+
+const _MICRO_URI_CACHE_CAP = 256
+const _microUriCache = new Map()
+
+const _microLruGet = key => {
+  if (!_microUriCache.has(key)) return undefined
+  const val = _microUriCache.get(key)
+  _microUriCache.delete(key)
+  _microUriCache.set(key, val)
+  return val
+}
+
+const _microLruSet = (key, val) => {
+  if (_microUriCache.has(key)) _microUriCache.delete(key)
+  else if (_microUriCache.size >= _MICRO_URI_CACHE_CAP) {
+    const oldest = _microUriCache.keys().next().value
+    if (oldest !== undefined) _microUriCache.delete(oldest)
+  }
+  _microUriCache.set(key, val)
+  return val
+}
+
+const _pathsToSvgStr = paths => {
+  if (!paths || !paths.length) return ''
+  let out = ''
+  for (let i = 0; i < paths.length; i++) {
+    const p = paths[i]
+    if (!p || !p.d || !p.fill) continue
+    out += `<path d="${p.d}" fill="${p.fill}"/>`
+  }
+  return out
+}
+
+export function getMascotMicroDataUri({
+  role = 'coder',
+  memberName = '',
+  sessionId = '',
+  persona: personaOverride = null,
+  pal: palOverride = null,
+  animState = 'standby',
+  idleVariant = '',
+  seed = ''
+} = {}) {
+  const resolved = personaOverride
+    ? {
+        normRole: personaOverride.role || normalizeAvatarRole(role),
+        persona: personaOverride,
+        pal: palOverride || getAvatarPalette(role, personaOverride)
+      }
+    : resolvePersonaAndPalette(role, memberName, sessionId, palOverride)
+  const { normRole, persona, pal } = resolved
+  const { st, iv } = normalizeAnimAndIdle(animState, idleVariant, seed || sessionId || memberName || normRole)
+  const ivKey = st === 'standby' ? iv : '-'
+  const cacheKey = [
+    persona.variantId || normRole,
+    persona.skinTone || '',
+    persona.hairstyle || '',
+    persona.hairRamp || '',
+    persona.wardrobe || '',
+    persona.accessory || '',
+    persona.faceStyle || '',
+    pal.outfit || '',
+    pal.accent || '',
+    pal.jewel || '',
+    pal.eyeMid || '',
+    st,
+    ivKey
+  ].join('\u0000')
+  const cached = _microLruGet(cacheKey)
+  if (cached) return cached
+
+  const ch = buildCharacterLayers({ persona, pal, animState: st, idleVariant: iv })
+  const ws = buildWorkstationLayers({ animState: st, idleVariant: iv, persona, pal })
+  const eyesSvg =
+    ch.eyeMode === 'happy'
+      ? _pathsToSvgStr(ch.eyesHappy)
+      : ch.eyeMode === 'squint'
+        ? _pathsToSvgStr(ch.eyesSquint)
+        : ch.eyeMode === 'wide'
+          ? _pathsToSvgStr(ch.eyesWide)
+          : _pathsToSvgStr(ch.eyesOpen) + _pathsToSvgStr(ch.iris)
+  const handsSvg = st === 'writing' ? _pathsToSvgStr(ws.poseA) : _pathsToSvgStr(ws.poseAction)
+  const fx = ws.fx || {}
+  const body =
+    _pathsToSvgStr(ws.backdrop) +
+    _pathsToSvgStr(ws.deskBg) +
+    _pathsToSvgStr(ws.screenContent) +
+    _pathsToSvgStr(ws.screenAnim) +
+    _pathsToSvgStr(ch.hairBack) +
+    _pathsToSvgStr(ch.torso) +
+    _pathsToSvgStr(ch.headBase) +
+    eyesSvg +
+    _pathsToSvgStr(ch.brows) +
+    _pathsToSvgStr(ch.mouth) +
+    _pathsToSvgStr(ch.hairFront) +
+    _pathsToSvgStr(ch.accessory) +
+    _pathsToSvgStr(ws.headphonesOverlay) +
+    _pathsToSvgStr(ws.screenGlow) +
+    _pathsToSvgStr(ch.faceLight) +
+    _pathsToSvgStr(ws.faceLight) +
+    _pathsToSvgStr(ws.keyboardFg) +
+    handsSvg +
+    _pathsToSvgStr(ws.keySparks) +
+    _pathsToSvgStr(fx.fxSparkle) +
+    _pathsToSvgStr(fx.fxAlert) +
+    _pathsToSvgStr(fx.fxCheck) +
+    _pathsToSvgStr(fx.fxSteam) +
+    _pathsToSvgStr(fx.fxPackets) +
+    _pathsToSvgStr(fx.fxNotes) +
+    _pathsToSvgStr(fx.fxRadar)
+  const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${MASCOT_VIEWBOX}" shape-rendering="crispEdges">${body}</svg>`
+  const uri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`
+  return _microLruSet(cacheKey, uri)
+}
+
 export const RoleAvatar = memo(function RoleAvatar({
   role = 'coder',
   memberName = '',
@@ -740,6 +856,7 @@ export const RoleAvatar = memo(function RoleAvatar({
   seed = '',
   animated,
   immediate = false,
+  staticThumb = false,
   className = '',
   inspectData = null,
   onInspect = null,
@@ -755,8 +872,9 @@ export const RoleAvatar = memo(function RoleAvatar({
   const resolvedSeed = seed || resolvedMemberName || `${norm}:${size}`
   const resolvedIdle = resolveIdleVariant(resolvedSeed, norm, idleVariant)
   const fxMode = useFxMode()
+  const useStaticThumb = Boolean(staticThumb) && size <= 32
   const isAnimated = animated !== undefined ? Boolean(animated) : true
-  const isLive = isAnimated && fxMode !== 'lite' && mascotMotion !== 'off' && !retired
+  const isLive = !useStaticThumb && isAnimated && fxMode !== 'lite' && mascotMotion !== 'off' && !retired
   const wrapRef = useRef(null)
   const svgRef = useRef(null)
   const auraRef = useRef(null)
@@ -766,10 +884,23 @@ export const RoleAvatar = memo(function RoleAvatar({
     animState,
     idleVariant: resolvedIdle,
     size,
-    animated: isAnimated,
+    animated: isAnimated && !useStaticThumb,
     seed: resolvedSeed,
     mascotMotion
   })
+
+  const thumbUri = useStaticThumb
+    ? getMascotMicroDataUri({
+        role: norm,
+        memberName: resolvedMemberName,
+        sessionId: seed,
+        persona,
+        pal,
+        animState,
+        idleVariant: resolvedIdle,
+        seed: resolvedSeed
+      })
+    : ''
 
   const triggerInspect = e => {
     if (!interactive) return
@@ -791,7 +922,7 @@ export const RoleAvatar = memo(function RoleAvatar({
     }
   }
 
-  return jsxs('span', {
+  return (useStaticThumb ? jsx : jsxs)('span', {
     ref: wrapRef,
     role: interactive ? 'button' : undefined,
     tabIndex: interactive ? 0 : undefined,
@@ -801,6 +932,7 @@ export const RoleAvatar = memo(function RoleAvatar({
     'data-av-state': animState,
     'data-av-idle': animState === 'standby' ? resolvedIdle : undefined,
     'data-av-live': isLive ? '1' : '0',
+    'data-av-thumb': useStaticThumb ? '1' : undefined,
     title: interactive ? inspectLabel || undefined : undefined,
     'aria-label': interactive ? inspectLabel || `Inspect ${norm} mascot` : undefined,
     'aria-hidden': interactive ? undefined : 'true',
@@ -821,24 +953,44 @@ export const RoleAvatar = memo(function RoleAvatar({
       backgroundColor: pal.bg,
       borderColor: animState === 'blocked' ? undefined : pal.bd
     },
-    children: [
-      jsx('span', { ref: auraRef, className: 'hsw-av-aura' }, 'aura'),
-      jsx(
-        RoleAvatarGlyph,
-        {
-          role: norm,
-          memberName: resolvedMemberName,
-          sessionId: seed,
-          persona,
-          svgRef,
-          animState,
-          idleVariant: resolvedIdle,
-          seed: resolvedSeed,
-          size,
-          pal
-        },
-        'glyph'
-      )
-    ]
+    children: useStaticThumb
+      ? jsx('img', {
+          className: 'hsw-av-thumb',
+          src: thumbUri,
+          width: size,
+          height: size,
+          alt: '',
+          'aria-hidden': 'true',
+          draggable: false,
+          decoding: 'async',
+          style: {
+            display: 'block',
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            imageRendering: 'pixelated',
+            pointerEvents: 'none',
+            userSelect: 'none'
+          }
+        }, 'thumb')
+      : [
+          jsx('span', { ref: auraRef, className: 'hsw-av-aura' }, 'aura'),
+          jsx(
+            RoleAvatarGlyph,
+            {
+              role: norm,
+              memberName: resolvedMemberName,
+              sessionId: seed,
+              persona,
+              svgRef,
+              animState,
+              idleVariant: resolvedIdle,
+              seed: resolvedSeed,
+              size,
+              pal
+            },
+            'glyph'
+          )
+        ]
   })
 })

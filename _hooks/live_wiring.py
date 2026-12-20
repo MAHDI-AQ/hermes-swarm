@@ -887,7 +887,7 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
             conn, scope, scope_id, project_root, verified=verified, cancelled=cancelled
         )
         # Persist the close-hook report under the resolved swarm state dir (external
-        # `$HERMES_HOME/plugins/hermes-swarm/state/scopes/<scope_id>/close_hooks/` for clean
+        # `$HERMES_HOME/plugin-data/hermes-swarm/state/scopes/<scope_id>/close_hooks/` for clean
         # repos; `<project_root>/.swarm/close_hooks/` only when `.swarm/` already exists).
         try:
             if not cancelled and project_root and os.path.isdir(project_root):
@@ -899,7 +899,7 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
                 else:
                     env_home = str(os.environ.get("HERMES_HOME") or "").strip()
                     home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
-                    swarm_dir = home / "plugins" / "hermes-swarm" / "state" / "scopes" / str(scope_id)
+                    swarm_dir = home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / str(scope_id)
                 report_dir = swarm_dir / "close_hooks"
                 report_dir.mkdir(parents=True, exist_ok=True)
                 report_path = report_dir / f"{scope_id}.json"

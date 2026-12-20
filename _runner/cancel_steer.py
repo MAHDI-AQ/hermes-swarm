@@ -296,11 +296,9 @@ def _get_executor(ctx: Any = None) -> Any:
                 _pool = pool_cls(max_workers=want_workers)
             set_scalar("_PLUGIN_EXECUTOR", _pool)
         else:
-            cur_max = int(getattr(_PLUGIN_EXECUTOR, "_max_workers", _PLUGIN_EXECUTOR_CAP) or 0)
-            if want_workers > cur_max:
-                with contextlib.suppress(Exception):
-                    _PLUGIN_EXECUTOR._max_workers = want_workers
-                    set_scalar("_PLUGIN_EXECUTOR_CAP", want_workers)
+            # Never mutate private _PLUGIN_EXECUTOR._max_workers on a live ThreadPoolExecutor;
+            # dynamic concurrency throttling is enforced cleanly by _LEAF_CONCURRENCY_SEM / _GLOBAL_CONCURRENCY_SEM.
+            pass
         return _PLUGIN_EXECUTOR
 
 
@@ -409,7 +407,14 @@ def register_active_child(
     tok = int(run_token) if run_token is not None else next(_WAKE_TOKEN_SEQ)
     key = (str(scope_id), str(child_session))
     with _RUNNERS_LOCK:
-        _INTENTIONAL_CANCELS.pop(key, None)
+        # Preserve _INTENTIONAL_CANCELS while a scope is user-stopped so cancel races never reclassify as crashes.
+        _stopped_ram = False
+        with contextlib.suppress(Exception):
+            from . import wake_steer as _ws_chk
+
+            _stopped_ram = bool(_ws_chk._is_scope_user_stopped_ram(str(scope_id)))
+        if not _stopped_ram:
+            _INTENTIONAL_CANCELS.pop(key, None)
         _ABANDONED_THREADS.pop(key, None)
         _ACTIVE_RUNNERS[key] = {
             "agent": child_agent,

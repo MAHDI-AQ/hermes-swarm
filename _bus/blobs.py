@@ -382,7 +382,7 @@ def _host_session_presence(state_db: Path | None, sessions: list[str]) -> tuple[
         return False, set()
     host: sqlite3.Connection | None = None
     try:
-        host = sqlite3.connect(f"file:{Path(state_db).as_posix()}?mode=ro", uri=True, timeout=2.0)
+        host = sqlite3.connect(f"{Path(state_db).resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
         host.execute("PRAGMA busy_timeout=2000")
         tables = {str(r[0]) for r in host.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "sessions" not in tables and "messages" not in tables:
@@ -421,7 +421,7 @@ def _catalog_pinned(base_db: Path, root_ids: list[str]) -> bool:
         if not path.is_file():
             continue
         try:
-            c = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=1.0)
+            c = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
         except Exception:
             continue
         try:

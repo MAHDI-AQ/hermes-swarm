@@ -579,15 +579,20 @@ const WorkstreamCard = memo(function WorkstreamCard({
         {
           className: 'hsw-ws-top',
           children: [
-            jsx(StateDot, { state: wsDisp.state }, 'dot'),
-            jsx('span', { className: 'hsw-ws-title', children: ws.title }, 'title'),
-            jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
-            wsCancelled > 0
-              ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
-              : null,
-            wsDisp.isWorking && wsDisp.hasIssues
-              ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
-              : null,
+            jsxs('div', {
+              className: 'hsw-ws-row-main',
+              children: [
+                jsx(StateDot, { state: wsDisp.state }, 'dot'),
+                jsx('span', { className: 'hsw-ws-title', children: ws.title }, 'title'),
+                jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
+                wsCancelled > 0
+                  ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
+                  : null,
+                wsDisp.isWorking && wsDisp.hasIssues
+                  ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
+                  : null
+              ]
+            }, 'main'),
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
             calls || tok
               ? jsxs(

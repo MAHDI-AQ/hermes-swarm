@@ -1011,11 +1011,29 @@ def _run_builder_tests(cmd: str, candidate_dir: str, timeout_s: float) -> tuple[
     }
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc_obj = None
     try:
-        proc = subprocess.run(exec_cmd, **run_kw)
-        out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        return int(proc.returncode), _bounded_output(out, MAX_TEST_OUTPUT_CHARS)
+        proc_obj = subprocess.Popen(
+            exec_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **{k: v for k, v in run_kw.items() if k not in ("capture_output", "timeout")},
+        )
+        stdout_s, stderr_s = proc_obj.communicate(timeout=max(1.0, float(timeout_s)))
+        out = (stdout_s or "") + (("\n" + stderr_s) if stderr_s else "")
+        return int(proc_obj.returncode or 0), _bounded_output(out, MAX_TEST_OUTPUT_CHARS)
     except subprocess.TimeoutExpired as exc:
+        if proc_obj is not None:
+            if os.name == "nt":
+                tk_kw: dict[str, Any] = {"capture_output": True, "timeout": 5.0, "check": False}
+                if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                    tk_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                with contextlib.suppress(Exception):
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc_obj.pid)], **tk_kw)
+            with contextlib.suppress(Exception):
+                proc_obj.kill()
+            with contextlib.suppress(Exception):
+                proc_obj.communicate(timeout=2.0)
         partial = ""
         for stream in (exc.stdout, exc.stderr):
             if stream:

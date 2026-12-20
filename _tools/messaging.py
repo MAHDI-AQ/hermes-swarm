@@ -114,7 +114,7 @@ def _open_decision_escalation_impl(
         if _t._BUS_CAPS.has(esc_fn, "audience"):
             esc_kw["audience"] = req_aud or (
                 "human"
-                if (is_root_owner and to_ref.lower() in ("human", "all", ""))
+                if (is_root_owner and to_ref.lower() in ("human", "all"))
                 else ""
             )
         res = esc_fn(conn, scope_id, **esc_kw)
@@ -1055,10 +1055,11 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 return _t._fail("message is required", next="Pass message text to post on the board.")
             resolves_ref = _t._int(args.get("resolves"), 0, low=0)
             raw_kind_pre = _t._text(args.get("kind"), "kind").strip().lower()
+            _is_parent_route = explicit_to.lower() == "parent" or "@parent" in body.lower()
             is_decision = (
                 bool(_t._parse_bool(args.get("decision"), False))
                 or explicit_to.lower() == "human"
-                or raw_kind_pre == "need_decision"
+                or (raw_kind_pre == "need_decision" and not _is_parent_route)
             ) and not bool(resolves_ref)
             grant_paths = _t._str_list(args.get("grant_paths"))
             thread_id = _t._text(args.get("thread_id"), "thread_id", limit=128).strip()

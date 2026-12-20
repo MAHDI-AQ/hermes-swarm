@@ -566,8 +566,21 @@ def _hermes_home() -> Path:
     return Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
 
 
+def external_state_root(
+    *,
+    hermes_home: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Canonical runtime state root under ``$HERMES_HOME/plugin-data/hermes-swarm/state``.
+
+    Never writes inside ``$HERMES_HOME/plugins/hermes-swarm/`` (which may be a
+    dev symlink/junction to the contributor's git checkout — see ``EL-13``).
+    """
+    base_home = Path(hermes_home).expanduser() if hermes_home is not None else _hermes_home()
+    return base_home / "plugin-data" / "hermes-swarm" / "state"
+
+
 def external_project_state_dir(project_root: str | os.PathLike[str] | None = None) -> Path:
-    """Project-durable external state dir under ``$HERMES_HOME/plugins/hermes-swarm/state/projects/<hash12>/``.
+    """Project-durable external state dir under ``$HERMES_HOME/plugin-data/hermes-swarm/state/projects/<hash12>/``.
 
     Holds cross-scope durable project state (``wiki/``, ``brain/{NORTH_STAR,HANDOVER,ledger}``,
     ``rubrics/``, ``outbox/``, ``quarantine/``). Pure path resolver (never creates directories).
@@ -581,7 +594,7 @@ def external_scope_state_dir(
     *,
     hermes_home: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """External state dir under ``$HERMES_HOME/plugins/hermes-swarm/state/`` (zero repo pollution).
+    """External state dir under ``$HERMES_HOME/plugin-data/hermes-swarm/state/`` (zero repo pollution).
 
     2-tier external layout:
     - **Scope-ephemeral state** (``leases/``, ``close_hooks/``, ``port_leases.sqlite``):
@@ -593,8 +606,7 @@ def external_scope_state_dir(
 
     Pure path resolver (never creates directories).
     """
-    base_home = Path(hermes_home).expanduser() if hermes_home is not None else _hermes_home()
-    state_root = base_home / "plugins" / "hermes-swarm" / "state"
+    state_root = external_state_root(hermes_home=hermes_home)
     raw_scope = str(scope_id or "").strip() if scope_id is not None else ""
     if raw_scope:
         return state_root / "scopes" / scope_segment(raw_scope)
@@ -621,12 +633,15 @@ def resolve_project_swarm_dir(
 
 
 def _is_external_state_dir(p: Path) -> bool:
-    """True when *p* already points at ``.../state/(scopes|projects)/<id>``."""
+    """True when *p* already points at ``.../plugin-data/hermes-swarm/state/(scopes|projects)/<id>``
+    (or legacy ``.../plugins/hermes-swarm/state/(scopes|projects)/<id>``).
+    """
     try:
         return (
             p.parent.name.lower() in ("scopes", "projects")
             and p.parent.parent.name.lower() == "state"
             and p.parent.parent.parent.name.lower() == "hermes-swarm"
+            and p.parent.parent.parent.parent.name.lower() in ("plugin-data", "plugins")
         )
     except Exception:
         return False
@@ -645,7 +660,7 @@ def resolve_swarm_dir(
     Returns ``<project_root>/.swarm`` only when *in_repo_state* is ``True`` or when
     ``<project_root>/.swarm`` already exists (with *in_repo_state* unset). Clean repos
     without pre-existing ``.swarm/`` route to :func:`external_scope_state_dir` under
-    ``$HERMES_HOME/plugins/hermes-swarm/state/...`` so zero ``.swarm/`` files pollute
+    ``$HERMES_HOME/plugin-data/hermes-swarm/state/...`` so zero ``.swarm/`` files pollute
     deliverables. Never creates directories.
     """
     p = Path(project_root_or_space).expanduser()
@@ -771,7 +786,7 @@ def ensure_project_brain(
     A missing or unwritable project root is a hard no-op: the brain never creates
     the project directory (or a ``.swarm`` tree) for a workspace that does not exist.
     Clean repos without a pre-existing ``.swarm/`` route to the external state dir
-    under ``$HERMES_HOME/plugins/hermes-swarm/state/...``.
+    under ``$HERMES_HOME/plugin-data/hermes-swarm/state/...``.
     """
     raw_root = str(project_root_or_space or "").strip()
     if not raw_root:

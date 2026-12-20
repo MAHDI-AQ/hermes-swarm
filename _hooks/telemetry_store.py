@@ -233,8 +233,9 @@ def _state_db_session_cost(session_ids: tuple[str, ...]) -> float | None:
         return None
     ro = None
     try:
-        uri = f"file:{state_file.as_posix()}?mode=ro"
-        ro = sqlite3.connect(uri, uri=True, timeout=0.5, check_same_thread=False)
+        uri = state_file.resolve().as_uri() + "?mode=ro"
+        ro = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+        ro.execute("PRAGMA busy_timeout=5000")
         marks = ",".join("?" * len(sids))
         row = ro.execute(
             f"SELECT COALESCE(estimated_cost_usd, 0.0) FROM sessions WHERE id IN ({marks}) "

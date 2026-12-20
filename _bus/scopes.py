@@ -748,7 +748,7 @@ def _read_host_member_usage(
     host: sqlite3.Connection | None = None
     out: dict[str, dict[str, Any]] = {}
     try:
-        host = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True, timeout=_STATE_DB_TIMEOUT_S)
+        host = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True, timeout=_STATE_DB_TIMEOUT_S)
         host.execute("PRAGMA busy_timeout=2000")
         marks = ",".join("?" * len(sids))
         smu_cols = _host_columns(host, "session_model_usage")

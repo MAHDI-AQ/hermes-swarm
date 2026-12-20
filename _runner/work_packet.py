@@ -601,31 +601,59 @@ def _is_git_work_tree(cwd: str) -> bool:
     return _git_out(raw, ["rev-parse", "--is-inside-work-tree"], timeout=10).strip().lower() == "true"
 
 
-def _shared_contract_block(conn: Any, scope_id: str, scope: dict[str, Any] | None = None, *, limit: int = 12000) -> str:
+def _shared_contract_block(
+    conn: Any,
+    scope_id: str,
+    scope: dict[str, Any] | None = None,
+    *,
+    project_root: str = "",
+    limit: int = 12000,
+) -> str:
     """Return coordinator's shared CONTRACT.md text once for Stratum-1 pinning (byte-identical)."""
     if conn is None or not scope_id:
         return ""
+    raw_txt = ""
     with contextlib.suppress(Exception):
         row = conn.execute(
-            "SELECT body FROM artifacts WHERE scope_id=? AND lower(name) IN ('contract.md', 'contract') "
-            "AND body IS NOT NULL AND length(trim(body)) > 0 ORDER BY id DESC LIMIT 1",
+            "SELECT body, uri FROM artifacts WHERE scope_id=? AND lower(name) IN ('contract.md', 'contract') "
+            "ORDER BY id DESC LIMIT 1",
             (scope_id,),
         ).fetchone()
-        if row is not None and row[0]:
-            txt = str(row[0]).strip()
-            if txt:
-                return f"## Shared Contract (Stratum 1 — pinned once; do not re-read CONTRACT.md)\n{txt[:limit]}"
-    with contextlib.suppress(Exception):
-        loop_spec = _json_loads((scope or {}).get("loop_spec_json"), {})
-        if isinstance(loop_spec, dict):
-            s_root = str(loop_spec.get("scratch_root") or "").strip()
-            if s_root:
-                cand = Path(s_root) / "coordinator" / "CONTRACT.md"
+        if row is not None:
+            body_val = str(row[0] or "").strip() if len(row) > 0 else ""
+            uri_val = str(row[1] or "").strip() if len(row) > 1 else ""
+            if body_val:
+                raw_txt = body_val
+            elif uri_val:
+                p_uri = Path(uri_val[7:] if uri_val.startswith("file://") else uri_val)
+                if p_uri.is_file():
+                    raw_txt = p_uri.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw_txt:
+        candidates: list[Path] = []
+        with contextlib.suppress(Exception):
+            loop_spec = _json_loads((scope or {}).get("loop_spec_json"), {})
+            if isinstance(loop_spec, dict):
+                s_root = str(loop_spec.get("scratch_root") or "").strip()
+                if s_root:
+                    candidates.append(Path(s_root) / "coordinator" / "CONTRACT.md")
+        if project_root:
+            candidates.append(Path(project_root) / "CONTRACT.md")
+            candidates.append(Path(project_root) / ".swarm" / "CONTRACT.md")
+        hh_raw = os.environ.get("HERMES_HOME", "").strip()
+        hh = Path(hh_raw).expanduser() if hh_raw else (Path.home() / ".hermes")
+        candidates.append(hh / "plugin-data" / "hermes-swarm" / "state" / "scopes" / scope_id / "coordinator" / "CONTRACT.md")
+        for cand in candidates:
+            with contextlib.suppress(Exception):
                 if cand.is_file():
                     txt = cand.read_text(encoding="utf-8", errors="replace").strip()
                     if txt:
-                        return f"## Shared Contract (Stratum 1 — pinned once; do not re-read CONTRACT.md)\n{txt[:limit]}"
-    return ""
+                        raw_txt = txt
+                        break
+    if not raw_txt:
+        return ""
+    if len(raw_txt) > limit:
+        raw_txt = raw_txt[:limit].rstrip() + "\n... [CONTRACT truncated]"
+    return f"## Shared Contract (Stratum 1 — pinned once; do not re-read CONTRACT.md)\n{raw_txt}"
 
 
 def _seat_has_vision_tool(profile: Any, packet: dict[str, Any] | None = None) -> bool:
@@ -2372,7 +2400,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             )
             if _pack_text:
                 _shared_pack_text = str(_pack_text)
-    _contract_s1 = _shared_contract_block(conn, scope_id, scope)
+    _contract_s1 = _shared_contract_block(conn, scope_id, scope, project_root=project_root_pkt)
     if _contract_s1:
         _shared_pack_text = f"{_shared_pack_text}\n\n{_contract_s1}" if _shared_pack_text else _contract_s1
     if _shared_pack_text and "## Pinned Sources (verbatim — authoritative, never paraphrase)" in _shared_pack_text:
@@ -2717,8 +2745,12 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                 parts.append(s0)
                 shared_prefix_chars += len(s0) + 2
         # Stratum 1: identical pinned/north-star/scope-vision + cached Turn-0 workspace pack.
-        if shared_vision_text or _shared_pack_text or project_root_pkt:
+        if shared_vision_text or _shared_pack_text or _contract_s1 or project_root_pkt:
             s1_text = shared_vision_text
+            if _contract_s1:
+                # Include pinned CONTRACT.md in scope_vision so blinded judges receive it too
+                # without exposing the workspace file tree.
+                s1_text = f"{s1_text}\n\n{_contract_s1}" if s1_text else _contract_s1
             if jargon_free_scope and _packets is not None and s1_text:
                 s1_text = _packets.worker.strip_code_jargon(s1_text)
             s1 = _radix.stratum1_block(

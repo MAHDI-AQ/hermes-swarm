@@ -262,7 +262,18 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     {
                         "fact_id": f["id"],
                         "key": f["key"],
-                        "value": f["value"],
+                        "value": (
+                            _t.frame_untrusted_content(
+                                str(f["value"]),
+                                channel="memory-fact",
+                                sender=str(f.get("author_name") or f.get("author_session") or ""),
+                                scope_id=scope_id,
+                                seq=f["id"],
+                            )
+                            if isinstance(f.get("value"), str) and f.get("value")
+                            else f["value"]
+                        ),
+                        "untrusted": True,
                         "kind": f["kind"],
                         "namespace": f["namespace"],
                         "confidence": f["confidence"],
@@ -283,6 +294,7 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     count=len(calm_facts),
                     has_more=bool(res.get("has_more")),
                     last_id=int(res.get("last_id") or since_id),
+                    peer_content_is_untrusted=True,
                 )
 
             if action in ("verify", "dispute"):
@@ -417,14 +429,19 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         (scope_id,),
                     ).fetchall():
                         ann_counts[int(ac["artifact_id"])] = int(ac["cnt"] or 0)
+                # CTX-08 blinding: blinded judges never see maker narrative/report/delta commentary.
+                _art_blinded, _art_makers, _ = _t._blinded_judge_maker_sessions(conn, scope_id, canon_caller or session_id)
+                _art_blind_skip_types = frozenset({"report", "delta", "note", "memo", "summary", "handoff"})
                 items: list[dict[str, Any]] = []
                 for r in rows:
                     meta = _t._driver._json_loads(r.get("meta_json"), {})
                     rk = str(meta.get("kind") or r.get("type") or "file").lower()
                     if kind_filter and kind_filter not in (rk, str(r.get("type") or "").lower()):
                         continue
-                    aid = int(r["id"])
                     prod = str(r.get("producer_session") or "")
+                    if _art_blinded and _art_makers and prod in _art_makers and rk in _art_blind_skip_types:
+                        continue
+                    aid = int(r["id"])
                     pname = labels.get(prod) or (prod[-8:] if len(prod) > 8 else prod)
                     items.append(
                         {
@@ -490,6 +507,18 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 meta = _t._driver._json_loads(rd.get("meta_json"), {})
                 rk = str(meta.get("kind") or rd.get("type") or "file").lower()
                 mime = str(rd.get("mime_type") or meta.get("mime") or "")
+                _f_blinded, _f_makers, _ = _t._blinded_judge_maker_sessions(conn, scope_id, canon_caller or session_id)
+                if (
+                    _f_blinded
+                    and _f_makers
+                    and str(rd.get("producer_session") or "") in _f_makers
+                    and rk in frozenset({"report", "delta", "note", "memo", "summary", "handoff"})
+                ):
+                    return _t._fail(
+                        "Blinded judge cannot read maker narrative/report artifacts directly (CTX-08).",
+                        error_code="unauthorized",
+                        next="Inspect objective files, diffs, logs, or screenshots instead.",
+                    )
                 is_image = mime.startswith("image/") or rk in ("image", "screenshot", "visual_diff")
                 all_annotations = _t._bus.artifact_annotations_list(conn, scope_id, artifact_id)
                 ann_limit = _t._int(args.get("annotations_limit"), 20, low=0, high=500)

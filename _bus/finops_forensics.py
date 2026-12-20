@@ -313,10 +313,13 @@ def finops_token_role_sums(seats: Any, total_tokens: Any = None) -> dict[str, in
 
 def _ff_overhead_ratio(totals: Mapping[str, Any]) -> float | None:
     total = _ff_tokens_total(totals)
-    domain_calls = int(totals.get("domain_tool_calls") or 0)
-    if total <= 0 or domain_calls <= 0:
+    if total <= 0:
         return None
+    domain_calls = int(totals.get("domain_tool_calls") or 0)
     overhead = int(totals.get("orchestrator_seat_tokens") or 0) + int(totals.get("protocol_turn_tokens") or 0)
+    # Guard against pre-build "100% overhead" when zero domain work has run yet.
+    if domain_calls <= 0 and overhead >= total:
+        return None
     return round(overhead / max(1, total), 6)
 
 

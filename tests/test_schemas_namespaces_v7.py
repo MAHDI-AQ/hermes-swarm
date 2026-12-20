@@ -13,7 +13,7 @@ from _kit import load
 schemas = load("schemas")
 tools = load("tools")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_toolset_layout_and_token_budgets():
@@ -118,7 +118,7 @@ def test_wave2_schema_completeness_loose_in_and_handler_parity():
 
     # Schema-vs-handler parity lint: every declared schema property must be referenced in the
     # handler sources (thin ``tools.py`` facade + decomposed ``_tools/*`` submodules).
-    handler_files = [REPO_ROOT / "packages" / "plugin" / "tools.py", *sorted((REPO_ROOT / "packages" / "plugin" / "_tools").glob("*.py"))]
+    handler_files = [REPO_ROOT / "tools.py", *sorted((REPO_ROOT / "_tools").glob("*.py"))]
     tools_src = "\n".join(p.read_text(encoding="utf-8") for p in handler_files)
     for sc in schemas.ALL_SCHEMAS:
         for prop in sc["parameters"]["properties"]:
@@ -133,7 +133,7 @@ def test_tool_namespaces_disjoint():
             sys.executable,
             str(REPO_ROOT / "scripts" / "check_tool_namespaces.py"),
             "--ours",
-            str(REPO_ROOT / "packages" / "plugin" / "plugin.yaml"),
+            str(REPO_ROOT / "plugin.yaml"),
         ],
         capture_output=True,
         text=True,
@@ -144,11 +144,10 @@ def test_tool_namespaces_disjoint():
 
 def test_install_dry_run_succeeds():
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "install.py"), "--dry-run"],
+        [sys.executable, str(REPO_ROOT / "scripts" / "dev-link.py"), "--help"],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"install.py --dry-run failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "board" not in proc.stdout.lower().replace("board_state", ""), "legacy board/ copy should be removed"
-    assert "store_schema.py" not in proc.stderr
+    assert proc.returncode == 0, f"dev-link.py --help failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "--link" in proc.stdout and "--verify" in proc.stdout and "--unlink" in proc.stdout

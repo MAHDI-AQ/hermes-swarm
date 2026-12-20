@@ -666,7 +666,8 @@ def _viewer_belongs_to_root(
     if "loop_spec_json" in _table_columns(conn, "scopes"):
         for sc_row in conn.execute(
             "SELECT loop_spec_json FROM scopes "
-            "WHERE root_swarm_id=? AND loop_spec_json IS NOT NULL AND loop_spec_json != ''",
+            "WHERE root_swarm_id=? AND loop_spec_json IS NOT NULL AND loop_spec_json != '' "
+            "ORDER BY created_ts DESC LIMIT 100",
             (root_swarm_id,),
         ).fetchall():
             if any(_route_key_matches_viewer(sc_row[0], a) for a in aliases):
@@ -686,10 +687,18 @@ def _resolve_root_ref(conn: Any, swarm_ref: str) -> str | None:
     if row is not None:
         return str(row[0])
     if len(swarm_ref) >= 4:
+        esc_ref = swarm_ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         rows = conn.execute(
             "SELECT DISTINCT root_swarm_id FROM scopes "
-            "WHERE root_swarm_id LIKE ? ORDER BY created_ts DESC LIMIT 2",
-            (f"%{swarm_ref}",),
+            "WHERE root_swarm_id LIKE ? ESCAPE '\\' ORDER BY created_ts DESC LIMIT 2",
+            (f"{esc_ref}%",),
+        ).fetchall()
+        if len(rows) == 1:
+            return str(rows[0][0])
+        rows = conn.execute(
+            "SELECT DISTINCT root_swarm_id FROM scopes "
+            "WHERE root_swarm_id LIKE ? ESCAPE '\\' ORDER BY created_ts DESC LIMIT 2",
+            (f"%{esc_ref}",),
         ).fetchall()
         if len(rows) == 1:
             return str(rows[0][0])

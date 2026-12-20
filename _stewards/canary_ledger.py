@@ -223,7 +223,7 @@ def _resolve_swarm_dir(root: Path) -> Path:
     """Resolve the swarm state dir for *root* via ``_brain.layout.resolve_swarm_dir``.
 
     Preserves ``<root>/.swarm`` when it already exists; on clean repos routes
-    to external state under ``$HERMES_HOME/plugins/hermes-swarm/state/...`` so
+    to external state under ``$HERMES_HOME/plugin-data/hermes-swarm/state/...`` so
     Steward canary writes never pollute the user's repository.
     """
     try:
@@ -240,7 +240,7 @@ def _resolve_swarm_dir(root: Path) -> Path:
     env_home = str(os.environ.get("HERMES_HOME") or "").strip()
     home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
     h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(root))).encode("utf-8", "replace")).hexdigest()[:12]
-    return (home / "plugins" / "hermes-swarm" / "state" / "projects" / h12).resolve()
+    return (home / "plugin-data" / "hermes-swarm" / "state" / "projects" / h12).resolve()
 
 
 def _target_file(project_root: Any, rel: Any) -> Path | None:
@@ -281,7 +281,7 @@ def resolve_steward_path(project_root: Any, rel_path: Any) -> Path | None:
 
     For ``.swarm/**`` targets: uses ``<project_root>/.swarm`` when it already
     exists; otherwise routes to external state under
-    ``$HERMES_HOME/plugins/hermes-swarm/state/projects/<hash12>/`` so clean
+    ``$HERMES_HOME/plugin-data/hermes-swarm/state/projects/<hash12>/`` so clean
     repositories are never polluted and every Steward reads back its own writes.
     """
     return _target_file(project_root, rel_path)

@@ -99,7 +99,7 @@ Any convention meant to survive sessions must be written here, not just stated i
 
 ## Engineering Lessons & Meta-RSI Loop
 
-Full catalog, root-cause analyses, and CI gates live in [`docs/ENGINEERING-LESSONS.md`](docs/ENGINEERING-LESSONS.md) (`EL-01`–`EL-12`). Every mistake or audit finding runs through our Recursive Self-Improvement loop: **Observe (exact `file:line`) → Classify (`EL-XX`) → Generalize (systemic rule) → Codify (here if durable) → Gate (automated test/static check) → Re-Audit**.
+Full catalog, root-cause analyses, and CI gates live in [`docs/ENGINEERING-LESSONS.md`](docs/ENGINEERING-LESSONS.md) (`EL-01`–`EL-14`). Every mistake or audit finding runs through our Recursive Self-Improvement loop: **Observe (exact `file:line`) → Classify (`EL-XX`) → Generalize (systemic rule) → Codify (here if durable) → Gate (automated test/static check) → Re-Audit**.
 
 Before modifying or shipping code, enforce these durable rules:
 
@@ -114,6 +114,8 @@ Before modifying or shipping code, enforce these durable rules:
 9. **Windows-first process, shell & path safety (`EL-09`):** Guard every `os.kill(pid, 0)` behind `if os.name == "nt":`, set `OpenProcess.restype = ctypes.c_void_p`, pass `CREATE_NO_WINDOW` on Windows helpers, never pass POSIX `shlex.quote` into `cmd.exe`, reject WSL `System32\bash.exe`, reap child trees/hardcoded-port servers via Job Objects, escape SQLite URIs via `as_uri()`, and unlink deep junctions + clear readonly bits on worktree cleanup.
 10. **Adversarial audit before live testing (`EL-10`):** Before live runs or release cuts, execute **Registry → Parallel Adversarial Interrogation (Chaos, Security, Windows/Scale, UI/UX, Prompt/Tokens, Host Contract) → Disjoint Fix & CI Gates → Re-Audit**.
 11. **Bounded scale, concurrency & exact enums (`EL-11`, `EL-12`):** Never mutate live executor `_max_workers`, hold SQLite conns across semaphore waits, or slice shard lists (`[:64]`); validate args before creating scopes; enforce tenant `WHERE scope_id IN (...)` on every read; align token accounting across stores; match verdicts by exact canonical enum (never `"PASS" in s.upper()`); never turn `self_verdict: true` / `FAIL` green.
+12. **Runtime state strictly under `plugin-data/` (`EL-13`):** Write ALL mutable runtime state, ledgers, outboxes, and scope artifacts strictly under `$HERMES_HOME/plugin-data/hermes-swarm/state/` via a shared resolver — never under `plugins/hermes-swarm/` or `Path(__file__).parent` (junctioned contributor repos and read-only installs must never be polluted).
+13. **Static CSS coverage & matrix LOD scaling (`EL-14`):** Enforce a static `.hsw-*` CSS coverage gate in `surface.test.mjs`, use cached pixel-crisp `staticThumb` `data:image/svg+xml` `<img>` LOD for dense `size <= 32` matrix cells (zero WAAPI/IO handles, bounded total DOM nodes in `browser_verify.mjs`), and use logical alignment (`'start'`/`'end'`, never `'left'`/`'right'`).
 
 When a new failure class occurs, append `EL-XX` to `docs/ENGINEERING-LESSONS.md`, add/tighten its durable rule above, and pair it with a failing-first test or static CI gate.
 

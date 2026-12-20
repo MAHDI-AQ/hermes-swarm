@@ -65,29 +65,7 @@ function fmtTeleMetric(v) {
   return Math.abs(n - Math.round(n)) < 1e-9 ? String(Math.round(n)) : String(Math.round(n * 100) / 100)
 }
 
-function TopologyTelemetryBadge({ data }) {
-  const tele = topologyTelemetry(data)
-  if (!tele.visible) return null
-  const bits = []
-  if (tele.mode) bits.push(`Topology ${tele.mode}`)
-  if (tele.criticalSteps !== null || tele.totalSteps !== null) {
-    const crit = tele.criticalSteps !== null ? fmtTeleMetric(tele.criticalSteps) : '?'
-    const total = tele.totalSteps !== null ? fmtTeleMetric(tele.totalSteps) : '?'
-    bits.push(`critical ${crit} / total ${total} steps`)
-  }
-  if (tele.speedup !== null) bits.push(`${fmtTeleMetric(tele.speedup)}× speedup`)
-  const title = bits.join(' · ')
-  return jsx('span', {
-    className: 'hsw-topology-telemetry',
-    'data-hsw-topology': tele.mode || 'auto',
-    'data-critical-steps': tele.criticalSteps !== null ? String(tele.criticalSteps) : '',
-    'data-total-steps': tele.totalSteps !== null ? String(tele.totalSteps) : '',
-    'data-parallel-speedup-factor': tele.speedup !== null ? String(tele.speedup) : '',
-    title: `CriticalSteps speedup telemetry · ${title}`,
-    'aria-label': `CriticalSteps speedup telemetry: ${title}`,
-    children: title
-  }, 'topology-telemetry')
-}
+// (TopologyTelemetryBadge removed in Iteration 2B — unused vanity telemetry)
 
 // ── the band (collapsed composer strip) ────────────────────────────────────
 

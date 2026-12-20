@@ -5156,8 +5156,9 @@ try {
     clientW: document.querySelector('.hsw-panel')?.clientWidth || 0
   }))
   assertCheck(
-    'INV-F4: 100-worker Members tab at 352px stays bounded (<=10 cards or <=36 matrix, <2500 HTML nodes, zero overflow)',
+    'INV-F4: 100-worker Members tab at 352px stays bounded (<=10 cards or <=36 matrix, <1500 total DOM nodes w/ Mascot Matrix LOD, zero overflow)',
     megaMembersStats.domNodes < 2500 &&
+      megaMembersStats.totalDomNodes < 1500 &&
       megaMembersStats.memberCards <= 10 &&
       megaMembersStats.matrixCells <= 36 &&
       megaMembersStats.scrollW <= megaMembersStats.clientW + 2,

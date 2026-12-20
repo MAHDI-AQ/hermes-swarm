@@ -180,7 +180,8 @@ def test_auto_protocol_only_turn_tracker_attributes_protocol_tokens(clean_env):
         tokens_in=400, tokens_out=100, role="coder-1", role_profile="coder",
     )
     assert res["report"]["totals"]["protocol_turn_tokens"] == 500
-    assert res["report"]["totals"]["orchestration_overhead_ratio"] == pytest.approx(1.0)
+    # EL-06: zero domain work yet -> overhead ratio is None (never bogus 100%).
+    assert res["report"]["totals"]["orchestration_overhead_ratio"] is None
 
     # A mixed turn is NOT protocol-only.
     bus.finops_clear_turn_tools(sid, "coder_1")

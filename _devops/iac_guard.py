@@ -494,7 +494,7 @@ def _resolve_outbox_dir(project_root: str | os.PathLike[str]) -> Path:
     """Resolve the IaC outbox directory via ``_brain.layout.resolve_swarm_dir``.
 
     Preserves ``<project_root>/.swarm/outbox`` when ``.swarm/`` already exists;
-    on clean repos routes to external state under ``$HERMES_HOME/plugins/hermes-swarm/state/...``.
+    on clean repos routes to external state under ``$HERMES_HOME/plugin-data/hermes-swarm/state/...``.
     """
     root = Path(project_root).expanduser()
     try:
@@ -511,7 +511,7 @@ def _resolve_outbox_dir(project_root: str | os.PathLike[str]) -> Path:
     env_home = str(os.environ.get("HERMES_HOME") or "").strip()
     home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
     h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(root))).encode("utf-8", "replace")).hexdigest()[:12]
-    return home / "plugins" / "hermes-swarm" / "state" / "projects" / h12 / "outbox"
+    return home / "plugin-data" / "hermes-swarm" / "state" / "projects" / h12 / "outbox"
 
 
 def _display_outbox_path(path: Path, root: Path) -> str:

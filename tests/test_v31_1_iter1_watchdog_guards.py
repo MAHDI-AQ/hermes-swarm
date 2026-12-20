@@ -324,3 +324,49 @@ def test_shell_lex_windows_trailing_backslash_and_backtick_escapes(monkeypatch):
     assert segs == [r'dir "C:\repo\dir\"', "echo ok"]
     assert shell_lex._opaque_backtick('Write-Host "line1`nline2"') is False
     assert shell_lex._opaque_backtick("echo `whoami`") is True
+
+
+def test_el13_iac_outbox_uses_plugin_data_state_not_plugins_dir(tmp_path, monkeypatch):
+    hh = tmp_path / "hh"
+    clean_proj = tmp_path / "clean_repo"
+    clean_proj.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(hh))
+    outbox = iac_guard._resolve_outbox_dir(clean_proj)
+    norm = str(outbox).replace("\\", "/").lower()
+    assert "plugin-data/hermes-swarm/state/" in norm, norm
+    assert "/plugins/hermes-swarm/state/" not in norm, norm
+
+
+def test_watchdog_s4_prefetches_unread_mentions_once_per_scope(tmp_path, monkeypatch):
+    proj = tmp_path / "s4proj"
+    proj.mkdir()
+    db, conn = _open_scope_db(tmp_path, monkeypatch, str(proj), scope_id="sw-s4")
+    try:
+        for i in range(6):
+            cs = f"sess-w-{i}"
+            bus.roster_upsert(conn, "sw-s4", cs, role_name=f"coder-{i}", role_profile="coder", state="waiting")
+            conn.execute("UPDATE roster SET last_seen_ts=? WHERE scope_id='sw-s4' AND child_session=?", (time.time() - 600, cs))
+        conn.commit()
+        calls = 0
+        orig = bus.unread_mentions_for
+
+        def _counting(*a, **kw):
+            nonlocal calls
+            calls += 1
+            return orig(*a, **kw)
+
+        monkeypatch.setattr(bus, "unread_mentions_for", _counting)
+        wd_sweep._run_scope(
+            conn,
+            bus.scope_get(conn, "sw-s4"),
+            bus.scope_get(conn, "sw-s4"),
+            ctx=None,
+            now_ts=time.time() + 600,
+            rt={},
+            act_map={},
+            mono_ages=False,
+        )
+        assert calls == 0, f"expected prefetched SQL query (0 per-member calls), got {calls}"
+    finally:
+        bus.close_pooled(db)
+

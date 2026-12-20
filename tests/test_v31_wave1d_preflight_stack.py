@@ -104,6 +104,9 @@ def test_preflight_node_package_gates_ruff_and_playwright_local_bin(tmp_path, mo
         "_which",
         lambda name: f"/fake/bin/{name}" if name in ("node", "npm", "ruff", "git") else "",
     )
+    # Isolate host npx cache & Python playwright so this test verifies local node_modules/.bin gating.
+    monkeypatch.setattr(preflight, "_find_npx_playwright", lambda: "")
+    monkeypatch.setattr(preflight, "_module_available", lambda name: False)
 
     manifest = preflight.probe_toolchain(str(app))
     assert manifest["has_python_project"] is False
@@ -133,7 +136,7 @@ def test_preflight_python_project_detects_pytest_and_prefers_project_venv(tmp_pa
     assert m_cfg["has_python_project"] is True
     assert m_cfg["has_test_suite"] is True
     assert m_cfg["runners"]["pytest"]["available"] is True
-    assert "python -m pytest -q" in m_cfg["commands"]
+    assert any(c.endswith(" -m pytest -q") for c in m_cfg["commands"]), m_cfg["commands"]
 
     # Loose app.py (no pyproject.toml) also counts as a Python project.
     py_file_dir = tmp_path / "py_file"

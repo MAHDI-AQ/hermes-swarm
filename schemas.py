@@ -65,7 +65,7 @@ HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
         "Finish a step in one call: outcome+summary (builders: done/blocked; judges: pass/fail/needs_info/blocked). "
-        "Also accepts inline Loose-In keys: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs, partial, blocker."
+        "Also accepts inline Loose-In keys: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs, plus optional metadata flags partial (bool) and blocker (reason string)."
     ),
     "parameters": {
         "type": "object",

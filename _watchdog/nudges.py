@@ -148,6 +148,30 @@ def _next_escalated_target(
     return "", "", "human"
 
 
+def _prefetch_stale_unread_direct(
+    conn: sqlite3.Connection, scope_id: str, cutoff_ts: float
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Prefetch all stale unread direct ``to_session`` messages for *scope_id* in one query."""
+    try:
+        rows = conn.execute(
+            "SELECT m.id, m.to_session, m.ts, m.kind, m.sender_name, m.body, m.resolved_ts, m.steer_delivered_ts "
+            "FROM messages m LEFT JOIN cursors c ON c.scope_id=m.scope_id AND c.child_session=m.to_session "
+            "AND c.channel=COALESCE(m.channel,'main') WHERE m.scope_id=? AND m.to_session IS NOT NULL "
+            "AND m.to_session!='' AND m.ts<? AND m.id>COALESCE(c.last_read,0) "
+            "AND NOT (COALESCE(m.kind,'')='need_decision' AND m.resolved_ts IS NOT NULL) "
+            "AND NOT (COALESCE(m.kind,'')='steer' AND m.steer_delivered_ts IS NOT NULL) ORDER BY m.id ASC",
+            (scope_id, float(cutoff_ts)),
+        ).fetchall()
+    except Exception:
+        return None
+    keys = ("id", "to_session", "ts", "kind", "sender_name", "body", "resolved_ts", "steer_delivered_ts")
+    out: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        d = dict(r) if hasattr(r, "keys") else dict(zip(keys, r))
+        out.setdefault(str(d.get("to_session") or ""), []).append(d)
+    return out
+
+
 def _delivery_ok(res: Any) -> tuple[bool, str]:
     """Classify a nudge transport result as delivered or undelivered (R-05).
 

@@ -717,10 +717,30 @@ def signal_board_event() -> None:
         _BOARD_EVENT_COND.notify_all()
 
 
+_SCOPE_SEMAPHORES_MAX = 256
+
+
+def evict_scope_semaphore(scope_id: str) -> None:
+    """Release a closed/cancelled scope's semaphore entry if idle."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    with _SCOPE_SEMAPHORES_LOCK:
+        sem = _SCOPE_SEMAPHORES.get(sid)
+        if sem is not None and sem.active_count() == 0:
+            _SCOPE_SEMAPHORES.pop(sid, None)
+
+
 def _scope_semaphore(scope_id: str) -> _DynamicSemaphore:
     with _SCOPE_SEMAPHORES_LOCK:
         sem = _SCOPE_SEMAPHORES.get(scope_id)
         if sem is None:
+            if len(_SCOPE_SEMAPHORES) >= _SCOPE_SEMAPHORES_MAX:
+                for old_k, old_sem in list(_SCOPE_SEMAPHORES.items()):
+                    if old_sem.active_count() == 0:
+                        _SCOPE_SEMAPHORES.pop(old_k, None)
+                        if len(_SCOPE_SEMAPHORES) < _SCOPE_SEMAPHORES_MAX:
+                            break
             sem = _DynamicSemaphore(0)
             _SCOPE_SEMAPHORES[scope_id] = sem
         return sem

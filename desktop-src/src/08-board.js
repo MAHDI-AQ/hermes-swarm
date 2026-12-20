@@ -1146,7 +1146,7 @@ const Board = memo(function Board({
       jsxs(
         'div',
         {
-          className: 'hsw-toolbar',
+          className: cn('hsw-toolbar', filterOpen && 'is-filters-open'),
           children: [
             jsx(
               'div',

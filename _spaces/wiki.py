@@ -392,7 +392,7 @@ def resolve_swarm_dir(
     """Resolve a workspace's swarm state directory via ``_brain.layout.resolve_swarm_dir``.
 
     Routes clean repos (no pre-existing ``<project_root>/.swarm``) to
-    ``$HERMES_HOME/plugins/hermes-swarm/state/...``. Preserves Ghost Mode
+    ``$HERMES_HOME/plugin-data/hermes-swarm/state/...``. Preserves Ghost Mode
     (``hidden_in_bus``) and explicit ``in_repo_state=True`` / existing ``.swarm``.
     """
     if swarm_dir is not None and str(swarm_dir).strip():

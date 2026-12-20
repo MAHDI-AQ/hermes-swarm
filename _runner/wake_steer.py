@@ -852,10 +852,11 @@ def _wake_teammate_impl(
         return {"ok": False, "woke": False, "self_wake_blocked": True, "error": f"teammate @{role_name} cannot wake self"}
 
     scope = _bus.scope_get(c, m_scope_id)
-    if not scope or scope.get("state") == "closed" or scope.get("closed_ts"):
-        return {"ok": False, "woke": False, "error": f"scope {m_scope_id!r} is closed"}
-    if scope.get("state") == "closing":
-        _reopen_closing_scope(c, m_scope_id)
+    sc_state = str((scope or {}).get("state") or "").strip().lower()
+    if not scope or sc_state in ("closed", "closing", "cancelled", "canceled", "retired") or scope.get("closed_ts"):
+        return {"ok": False, "woke": False, "error": f"scope {m_scope_id!r} is {sc_state or 'closed'}"}
+    if _is_scope_stopped_by_user(m_scope_id, scope, conn=c):
+        return {"ok": False, "woke": False, "stopped": True, "error": f"scope {m_scope_id!r} is stopped/suspended"}
 
     # SILENT-05: a paused pod is intentionally idle. Waking it would restart work the operator
     # parked, so the wake is acknowledged and dropped (typed, non-error) instead of dispatched.
@@ -2629,13 +2630,13 @@ class ClaimWaitDispatcher:
         waiter = str(rec.get("waiter_session") or "").strip()
         if not waiter:
             return
-        if _is_scope_stopped_by_user(conn, scope_id):
-            with contextlib.suppress(Exception):
-                _bus.claim_release_all_for_session(conn, scope_id, waiter)
-            return
         scope_row = {}
         with contextlib.suppress(Exception):
             scope_row = _bus.scope_get(conn, scope_id) or {}
+        if _is_scope_stopped_by_user(scope_id, scope_row, conn=conn):
+            with contextlib.suppress(Exception):
+                _bus.claim_release_all_for_session(conn, scope_id, waiter)
+            return
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
         holder_label = ""
         holder = str(rec.get("holder_session") or "")

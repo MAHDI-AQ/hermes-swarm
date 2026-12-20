@@ -1236,7 +1236,8 @@ def _submit_persistent_child_turn(
                 global_acq = True
                 _LEAF_CONCURRENCY_SEM.acquire(_effective_leaf_concurrency_cap(ctx))
                 leaf_acq = True
-            sem_scope.acquire(0 if (is_coord_worker or is_unblocker) else _max_scope_active_workers_cap(ctx))
+            # Bound even unblocker lanes so sudden escalations cannot exhaust threads/connections.
+            sem_scope.acquire(4 if is_unblocker else (0 if is_coord_worker else _max_scope_active_workers_cap(ctx)))
             scope_acq = True
             if worker_conn is None:
                 worker_conn, worker_close = _connect_for_scope(worker_db)

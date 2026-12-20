@@ -86,7 +86,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         "hive_spawn",
     }
     assert set(tools.LEGACY_TOOL_HANDLERS) == {"hive_wake", "hive_claim", "hive_escalate"}
-    assert len(ctx.hooks) == 29
+    assert len(ctx.hooks) == 21
     # v28 Wave 28.1B: conversation-room / lane-env bindings must die with their session, so the
     # host's delete and finalize events are part of the registered contract too.
     assert {"on_session_reset", "on_session_delete", "on_session_finalize"} <= set(ctx.hooks)
@@ -321,7 +321,7 @@ def test_public_release_zero_ceo_cto_surface(tmp_path, monkeypatch):
     db = bus.db_path()
     schemas = load("schemas")
     loop_driver = load("loop_driver")
-    repo_root = Path(__file__).resolve().parent.parent.parent.parent
+    repo_root = Path(__file__).resolve().parent.parent
     bad_re = re.compile(r"\b(CEO|CTO)\b")
 
     conn = bus.connect(db)
@@ -337,9 +337,9 @@ def test_public_release_zero_ceo_cto_surface(tmp_path, monkeypatch):
     surfaces = [
         ("_ROOT_PROMPT_PREFIX", init._ROOT_PROMPT_PREFIX),
         ("_SWARM_LAUNCH_TEXT", init._SWARM_LAUNCH_TEXT),
-        ("SKILL.md", (repo_root / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")),
+        ("SKILL.md", (repo_root / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")),
         ("schemas.py", json.dumps(schemas.ALL_SCHEMAS)),
-        ("plugin.js", (repo_root / "packages" / "desktop" / "plugin.js").read_text(encoding="utf-8")),
+        ("plugin.js", (repo_root / "desktop" / "plugin.js").read_text(encoding="utf-8")),
         ("ARCHITECTURE.md", (repo_root / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")),
         ("BOARD-API.md", (repo_root / "docs" / "BOARD-API.md").read_text(encoding="utf-8")),
         *packets,

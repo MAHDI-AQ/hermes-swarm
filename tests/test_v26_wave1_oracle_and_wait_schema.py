@@ -180,7 +180,7 @@ def test_scope_open_persists_toolchain_manifest(env, monkeypatch):
     entry = doc["toolchain"]
     assert entry["cap_ms"] == 200
     assert _same_path(entry["project_root"], ws)
-    assert "python -m pytest -q" in entry["commands"]
+    assert any(str(c).endswith("-m pytest -q") for c in entry["commands"]), entry["commands"]
 
     # Bounded: a later touch reuses the fresh entry, so it is a row read, not a probe.
     bus.scope_oracle_manifest(conn, sid)
@@ -223,7 +223,7 @@ def test_compile_work_packet_renders_oracle_commands(env, monkeypatch):
 
     assert "Checks: python -m pytest -q tests/test_form.py" in text
     assert "Available checks (200 ms preflight):" in text
-    assert "- python -m pytest -q" in text
+    assert "-m pytest -q" in text
     assert text.index("Checks:") < text.index("Available checks"), "oracle lines must follow the Checks line"
     assert calls["n"] == 0, "compiling a packet must never probe the host"
 
@@ -247,7 +247,7 @@ def test_compile_work_packet_without_manifest_still_renders(env):
     text = work_packet.compile_work_packet(conn, sid, step_id)
     assert "You are @coder-2" in text
     # Rendering the lines lazily runs the preflight once; the packet still compiles.
-    assert "- python -m pytest -q" in text
+    assert "-m pytest -q" in text
     assert bus.oracle_packet_lines(conn, sid)
 
 

@@ -1462,7 +1462,7 @@ _ROOT_PROMPT_PREFIX = (
 _HOST_TOOL_DEFER_SUPPORTED = True
 _HOST_DEFERRED_HIVE_HINT = (
     "Host note: the `hive_*` swarm tools are deferred on this host. Invoke them directly by name in ONE "
-    "`tool_call` hop (e.g. `tool_call(calls=[{'name': 'hive_spawn', 'arguments': {...}}])`). "
+    "`tool_call` hop (e.g. `tool_call(calls=[{'name': 'hive_scope', 'arguments': {'action': 'launch', ...}}])`). "
     "Do NOT call `tool_search` first — they are already registered and callable as-is."
 )
 

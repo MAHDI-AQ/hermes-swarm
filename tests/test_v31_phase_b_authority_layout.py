@@ -46,7 +46,7 @@ memory_artifacts = load("_bus.memory_artifacts")
 def _expected_project_state_dir(home: Path, repo: Path) -> Path:
     resolved = os.path.normcase(os.path.realpath(str(repo)))
     h12 = hashlib.sha256(resolved.encode("utf-8", "replace")).hexdigest()[:12]
-    return home / "plugins" / "hermes-swarm" / "state" / "projects" / h12
+    return home / "plugin-data" / "hermes-swarm" / "state" / "projects" / h12
 
 
 @pytest.fixture()
@@ -214,7 +214,7 @@ def test_two_tier_layout_wiki_close_and_onboard_roundtrip(isolated_env, monkeypa
     )
 
     proj_dir = _expected_project_state_dir(home, repo)
-    scope_dir = home / "plugins" / "hermes-swarm" / "state" / "scopes" / scope_id
+    scope_dir = home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / scope_id
 
     # Project-durable: wiki/INDEX.md lives under state/projects/<hash12>/
     assert out["wiki"]["ok"] is True
@@ -255,7 +255,7 @@ def test_ram_flush_and_shift_start_share_project_durable_brain_while_leases_stay
     proj_dir = _expected_project_state_dir(home, repo)
     assert (proj_dir / "brain" / "HANDOVER.md").is_file()
     assert (proj_dir / "brain" / "ledger.json").is_file()
-    assert not (home / "plugins" / "hermes-swarm" / "state" / "scopes" / scope_id / "brain").exists()
+    assert not (home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / scope_id / "brain").exists()
     assert not (repo / ".swarm").exists()
 
     # shift_start_packet reads the exact project-durable HANDOVER + dead ends flushed above.

@@ -20,7 +20,7 @@
 //
 // Run: node packages/desktop/tests/surface.test.mjs
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -3262,13 +3262,47 @@ check('INV-F1: 100-worker + 20-WS Overview stays bounded (<= 6 WS cards, <= 10 t
   `ws=${megaWsCards}, team=${megaTeamCards}`
 )
 
-// INV-S18: static CSS class existence gate for dark-theme buttons & Attention Zones in 12-styles.js
+// INV-S18 / EL-14: static CSS class coverage gate across all desktop-src/src/*.js modules
 const requiredClasses = ['.hsw-btn', '.hsw-btn-primary', '.hsw-btn-danger', '.hsw-attn-zones', '.hsw-attn-zone', '.hsw-attn-item', '.hsw-outbox']
 const missingClasses = requiredClasses.filter(cls => !css.includes(cls))
 check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero unstyled native buttons)',
   missingClasses.length === 0,
   `missing=${missingClasses.join(',')}`
 )
+{
+  const srcDir = join(HERE, '..', 'src')
+  const styleText = readFileSync(join(srcDir, '12-styles.js'), 'utf8')
+  const definedCssClasses = new Set([...styleText.matchAll(/\.(hsw-[a-z0-9_-]+)/g)].map(m => m[1]))
+  const emittedCssClasses = new Map()
+  const recordToken = (tok, file) => {
+    if (!tok || tok.endsWith('-') || /^hsw-(arr-|panel-|adv$|quick$|board2-style)/.test(tok)) return
+    if (!emittedCssClasses.has(tok)) emittedCssClasses.set(tok, file)
+  }
+  for (const file of readdirSync(srcDir).sort()) {
+    if (!file.endsWith('.js') || file === '12-styles.js') continue
+    const src = readFileSync(join(srcDir, file), 'utf8')
+    for (const m of src.matchAll(/className\s*:\s*['"`]([^'"`]+)['"`]/g)) {
+      for (const tok of m[1].split(/\s+/)) {
+        if (/^hsw-[a-z0-9_-]+$/.test(tok)) recordToken(tok, file)
+      }
+    }
+    for (const m of src.matchAll(/\bcn\(([^)]*)\)/g)) {
+      for (const sm of m[1].matchAll(/['"]([^'"]+)['"]/g)) {
+        for (const tok of sm[1].split(/\s+/)) {
+          if (/^hsw-[a-z0-9_-]+$/.test(tok)) recordToken(tok, file)
+        }
+      }
+    }
+  }
+  const missingEmitted = [...emittedCssClasses.entries()]
+    .filter(([tok]) => !definedCssClasses.has(tok))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([tok, file]) => `${tok}(${file})`)
+  check('EL-14: zero unstyled emitted .hsw-* classes across desktop-src/src/*.js vs 12-styles.js',
+    missingEmitted.length === 0,
+    `missing=${missingEmitted.length}: ${missingEmitted.slice(0, 12).join(', ')}${missingEmitted.length > 12 ? ', ...' : ''}`
+  )
+}
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

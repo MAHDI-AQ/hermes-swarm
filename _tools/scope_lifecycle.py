@@ -581,6 +581,37 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
             if hasattr(_t._driver, "cleanup_scope_worktrees"):
                 wt_proj = _t._scope_project_root(conn, csid)
                 if wt_proj:
+                    # Iter 2B: best-effort dirty-diff snapshot before discarding worktrees on cancel
+                    # so uncommitted worker progress is preserved as an inspectable artifact.
+                    with contextlib.suppress(Exception):
+                        import subprocess as _sp_cancel
+                        _wt_rows = conn.execute(
+                            "SELECT role_name, worktree_path FROM roster WHERE scope_id = ? AND COALESCE(worktree_path, '') != ''",
+                            (csid,),
+                        ).fetchall()
+                        for _wtr in _wt_rows:
+                            _wtp = Path(str(_wtr["worktree_path"] or ""))
+                            if not _wtp.is_dir():
+                                continue
+                            _diff_proc = _sp_cancel.run(
+                                ["git", "-C", str(_wtp), "diff", "HEAD"],
+                                capture_output=True,
+                                text=True,
+                                timeout=5.0,
+                                creationflags=int(getattr(_sp_cancel, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0,
+                            )
+                            _diff_txt = str(_diff_proc.stdout or "")
+                            if _diff_proc.returncode == 0 and _diff_txt.strip():
+                                _rnm = str(_wtr["role_name"] or "worker").strip().lstrip("@")
+                                _t._bus.artifact_add(
+                                    conn,
+                                    csid,
+                                    canon_caller or session_id or "owner",
+                                    f"cancel-dirty-diff-{_rnm}",
+                                    type_value="diff",
+                                    body=_diff_txt[:65536],
+                                    meta={"kind": "cancel_snapshot", "lane": _rnm},
+                                )
                     with contextlib.suppress(Exception):
                         _t._driver.cleanup_scope_worktrees(wt_proj, _t._bus_root_for_conn(conn), csid)
             with contextlib.suppress(Exception):

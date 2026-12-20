@@ -668,7 +668,7 @@ const Overview = memo(function Overview({
   const isSidecar = placement === 'sidecar'
   const wsDefaultCap = isSidecar ? 3 : 4
   const teamDefaultCap = isSidecar ? 5 : 6
-  const collapseThreshold = Math.max(1, Math.min(6, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 6) || 6))
+  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 12) || 12)
   const totalSwarmMembers = Math.max(teamPreview.length, Array.isArray(data.members) ? data.members.length : 0)
   const teamGrouped = useMemo(() => {
     const active = []

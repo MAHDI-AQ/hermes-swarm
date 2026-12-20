@@ -727,7 +727,7 @@ def test_windows_pid_liveness_never_calls_os_kill(monkeypatch, label, mod, fn_na
     monkeypatch.setattr(os, "kill", _forbid_kill)
     if label == "proc_tree":
         # Exercise proc_tree's own Windows branch directly (not just delegating to bus._pid_is_alive).
-        from plugin._runner import state as runner_state
+        runner_state = load("_runner.state")
 
         monkeypatch.setattr(runner_state._bus, "_pid_is_alive", None, raising=False)
         monkeypatch.setattr(mod, "is_zombie", lambda _p: False)

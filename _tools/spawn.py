@@ -405,6 +405,30 @@ def _hive_spawn_batch(
     if gate_msg:
         return _t._fail(gate_msg, error_code=gate_code or "coordinator_required", **({"errors": errors} if errors else {}))
 
+    # Iter 2B (EL-02): when a batch spawns read-only judge/verifier seat(s) alongside
+    # sibling writer seat(s) and the judge omits explicit depends_on, auto-wire the judge
+    # behind all sibling writers so judges never race builders on an empty tree.
+    writer_names: list[str] = [
+        str(it.get("name") or "").strip().lstrip("@")
+        for _, it, prof in entries
+        if not bool(getattr(prof, "can_judge", False))
+        and not _t._driver.is_coordinator_role(prof.name)
+        and str(it.get("name") or "").strip().lstrip("@")
+    ]
+    auto_wired_deps: dict[str, list[str]] = {}
+    if writer_names:
+        for _, it, prof in entries:
+            if not bool(getattr(prof, "can_judge", False)):
+                continue
+            existing_deps = it.get("depends_on")
+            if isinstance(existing_deps, (list, tuple)) and any(str(d or "").strip() for d in existing_deps):
+                continue
+            if isinstance(existing_deps, str) and existing_deps.strip():
+                continue
+            j_name = str(it.get("name") or prof.name).strip().lstrip("@")
+            it["depends_on"] = list(writer_names)
+            auto_wired_deps[j_name] = list(writer_names)
+
     ordered_entries, cycle_names = _t._order_batch_by_deps(entries)
     if cycle_names:
         cyc_disp = ", ".join(f"@{c}" for c in cycle_names[:8])
@@ -471,6 +495,7 @@ def _hive_spawn_batch(
         "spawned": spawned,
         "skipped_existing": skipped,
         "errors": errors,
+        **({"auto_wired_depends_on": auto_wired_deps} if auto_wired_deps else {}),
         **extra_fields,
     }
     if ok:

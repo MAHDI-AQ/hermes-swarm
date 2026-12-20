@@ -71,7 +71,8 @@ const resolveMemberIsCancelled = m => {
   if (!m || typeof m !== 'object') return false
   return Boolean(
     isCancelledState(m.display_state || m.state || '') ||
-      isCancelledState(m.final_step_state || '')
+      isCancelledState(m.final_step_state || '') ||
+      isCancelledState(memberFinalStepState(m))
   )
 }
 
@@ -151,7 +152,8 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
                       phase: actInfo.phase || (m.live_stream && m.live_stream.phase) || '',
                       activityKind: actInfo.activityKind || (m.live_activity && m.live_activity.kind) || '',
                       seed: m.session || name,
-                      animated: true
+                      animated: true,
+                      staticThumb: true
                     },
                     'av'
                   ),
@@ -607,7 +609,7 @@ const Members = memo(function Members({
   onWorkstreamFilter = null
 }) {
   const { uiPrefs } = useContext(PaneContext)
-  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 6) || 6)
+  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 12) || 12)
   const defaultDensity = String((uiPrefs && uiPrefs.default_members_density) || 'auto').toLowerCase()
   const memPageCards = typeof MEMBERS_PAGE_CARDS === 'number' && MEMBERS_PAGE_CARDS > 0 ? MEMBERS_PAGE_CARDS : 10
   const memPageMatrix = typeof MEMBERS_PAGE_MATRIX === 'number' && MEMBERS_PAGE_MATRIX > 0 ? MEMBERS_PAGE_MATRIX : 36

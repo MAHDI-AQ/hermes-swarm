@@ -1759,6 +1759,10 @@ def _find_coder_session(conn: Any, root_id: str) -> tuple[str, str]:
     return "", root_id
 
 
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _handle_request_changes(
     conn: Any,
     bus_mod: Any,
@@ -1819,11 +1823,12 @@ def _handle_request_changes(
         if first_path:
             with contextlib.suppress(Exception):
                 base = Path(first_path).name
+                esc_base = _escape_like(base)
                 row = conn.execute(
                     "SELECT a.id, a.scope_id, a.name FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
-                    " WHERE s.root_swarm_id=? AND (a.name=? OR a.name=? OR a.name LIKE ?)"
+                    " WHERE s.root_swarm_id=? AND (a.name=? OR a.name=? OR a.name LIKE ? ESCAPE '\\' OR a.name LIKE ? ESCAPE '\\')"
                     " ORDER BY a.id DESC LIMIT 1",
-                    (root_id, first_path, base, f"%{base}"),
+                    (root_id, first_path, base, f"%/{esc_base}", f"%\\{esc_base}"),
                 ).fetchone()
                 if row is not None:
                     artifact_id, art_scope, art_name = int(row[0]), str(row[1] or ""), str(row[2] or "")
@@ -1993,11 +1998,12 @@ def _resolve_edit_target(
     if art is None and path:
         with contextlib.suppress(Exception):
             base = Path(path).name
+            esc_base = _escape_like(base)
             row = conn.execute(
                 "SELECT a.* FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id"
-                " WHERE s.root_swarm_id=? AND (a.name=? OR a.name=? OR a.name LIKE ?)"
+                " WHERE s.root_swarm_id=? AND (a.name=? OR a.name=? OR a.name LIKE ? ESCAPE '\\' OR a.name LIKE ? ESCAPE '\\')"
                 " ORDER BY COALESCE(a.version, 1) DESC, a.id DESC LIMIT 1",
-                (root_id, path, base, f"%{base}"),
+                (root_id, path, base, f"%/{esc_base}", f"%\\{esc_base}"),
             ).fetchone()
             if row is not None:
                 art = dict(row)

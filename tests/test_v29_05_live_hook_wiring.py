@@ -307,9 +307,9 @@ def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     # Real /swarm stop closes the scope through bus.scope_close (live wrapper).
     env["ctx"].answer = "proceed"
     out = handler("stop", session_key="key-w295b", session_id=SID)
-    assert out and "stopped" in out.lower() or "closed" in out.lower(), out
+    assert out and any(tok in out.lower() for tok in ("cancelled", "stopped", "closed")), out
     after = _scopes()
-    assert after and after[0]["state"] == "closed"
+    assert after and after[0]["state"] in ("closed", "cancelled")
 
     # repo_janitor: litter moved out of the repo into the restorable archive with a manifest.
     assert not (ws / "tmp_wave295_probe.txt").exists()
@@ -324,7 +324,7 @@ def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     index = wiki.resolve_swarm_dir(project_root=ws) / "wiki" / "INDEX.md"
     assert index.is_file(), index
     text = index.read_text(encoding="utf-8")
-    assert scope_id in text and "closed" in text.lower()
+    assert scope_id in text and ("cancelled" in text.lower() or "closed" in text.lower())
     for page in ("MAP", "LESSONS", "DECISIONS"):
         assert (index.parent / f"{page}.md").is_file()
 
@@ -337,13 +337,9 @@ def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     assert report.get("woke"), report
     assert report.get("scope_id") == scope_id
 
-    # The persisted close_hooks report records the janitor, wiki, and SSH reports.
+    # EL-03 / B19: cancelled scopes (/swarm stop) do not write a close_hooks completion report.
     report_path = ws / ".swarm" / "close_hooks" / f"{scope_id}.json"
-    assert report_path.is_file(), f"close hooks must write their report at {report_path}"
-    body = json.loads(report_path.read_text(encoding="utf-8"))
-    assert "tdd_gate" not in body
-    assert body["repo_janitor"]["swept_count"] >= 2
-    assert body["wiki"]["ok"] is True and body["ssh_devbox"]["ok"] is True
+    assert not report_path.exists(), f"cancelled scope must not write close_hooks report at {report_path}"
 
 
 # ── 3. POST /artifact/inline-edit mounted on the gateway router ───────────────

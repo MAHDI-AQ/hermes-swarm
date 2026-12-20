@@ -245,7 +245,9 @@ def test_judge_report_write_eligible_allows_probe_scripts_and_relative_paths(tmp
     }
     assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": "REPORT.md", "content": "ok"}, base_ctx) is True
     assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": "verification/verify.js", "content": "ok"}, base_ctx) is True
-    assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": str(proj / "verify.py"), "content": "ok"}, base_ctx) is True
+    assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": str(scratch / "verify.py"), "content": "ok"}, base_ctx) is True
+    assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": str(proj / "src" / "app.py"), "content": "no"}, base_ctx) is False
+    assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": "src/app.py", "content": "no"}, base_ctx) is False
     assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": "../escape.md", "content": "no"}, base_ctx) is False
     assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": "C:evil.js", "content": "no"}, base_ctx) is False
     assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": "report.md:ads", "content": "no"}, base_ctx) is False

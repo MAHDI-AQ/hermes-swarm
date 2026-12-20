@@ -1772,7 +1772,8 @@ def _baton_dispatch_verifier(
         bpkt = _json_loads(b.get("work_packet_json"), {})
         b_acc = bpkt.get("acceptance_cmd") if isinstance(bpkt, dict) else ""
         acceptance_cmds.append(str(b.get("evidence_cmd") or b_acc or "").strip())
-    acceptance = " && ".join(dict.fromkeys(c for c in acceptance_cmds if c))
+    _acc_sep = "; " if os.name == "nt" else " && "
+    acceptance = _acc_sep.join(dict.fromkeys(c for c in acceptance_cmds if c))
     # Reuse the existing persistent verifier seat when available so its warm
     # context/route is resumed instead of spawning a duplicate verifier.
     existing_v = None
@@ -3324,8 +3325,16 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                     if resolve_role_profile(ps_role).can_judge and not ps_fresh_pkt.get("precomputed_verify_bundle"):
                         all_cur = _steps_in_scope(conn, scope_id)
                         b_list = _baton_builders(all_cur)
-                        tgt_b = b_list[0] if b_list else step
-                        ds_bundle = _precompute_verifier_bundle(ctx, conn, scope, scope_id, tgt_b, b_list or [step])
+                        _ps_deps = {
+                            int(d)
+                            for d in (_json_loads(ps_fresh.get("depends_on_json"), []) or [])
+                            if str(d).strip().isdigit()
+                        }
+                        dep_builders = [b for b in b_list if int(b.get("step_id") or 0) in _ps_deps]
+                        tgt_b = dep_builders[0] if dep_builders else (b_list[0] if b_list else step)
+                        ds_bundle = _precompute_verifier_bundle(
+                            ctx, conn, scope, scope_id, tgt_b, dep_builders or b_list or [step]
+                        )
                         if ds_bundle and isinstance(ds_bundle.get("fields"), dict) and ds_bundle["fields"]:
                             patch_p: dict[str, Any] = {"precomputed_verify_bundle": ds_bundle["fields"]}
                             if not ps_fresh_pkt.get("verify_of_step"):

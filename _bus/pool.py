@@ -281,13 +281,13 @@ def _pid_is_alive(pid: int) -> bool:
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
             k32.OpenProcess.restype = ctypes.c_void_p
+            handle = k32.OpenProcess(0x1000, False, p)
+            if not handle:
+                return ctypes.get_last_error() == 5
             k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
             k32.GetExitCodeProcess.restype = ctypes.c_int
             k32.CloseHandle.argtypes = [ctypes.c_void_p]
             k32.CloseHandle.restype = ctypes.c_int
-            handle = k32.OpenProcess(0x1000, False, p)
-            if not handle:
-                return ctypes.get_last_error() == 5
             try:
                 code = ctypes.c_ulong(0)
                 return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code)) and int(code.value) == 259)
@@ -748,7 +748,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
     target = os.fspath(path) if path is not None else db_path()
     is_uri = target.startswith("file:")
     if read_only or (is_uri and "mode=ro" in target):
-        ro_target = target if (is_uri and "mode=ro" in target) else ((target + ("&mode=ro" if "?" in target else "?mode=ro")) if is_uri else f"file:{Path(target).as_posix()}?mode=ro")
+        ro_target = target if (is_uri and "mode=ro" in target) else ((target + ("&mode=ro" if "?" in target else "?mode=ro")) if is_uri else f"{Path(target).resolve().as_uri()}?mode=ro")
         conn = sqlite3.connect(ro_target, check_same_thread=False, timeout=15.0, uri=True, factory=_SwarmConnection)
         _configure_conn(conn, readonly=True)
         return conn

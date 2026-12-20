@@ -161,16 +161,10 @@ def _run_scope(
         return []
     if int(scope.get("watchdog_muted") or 0) == 1 or int(root_scope.get("watchdog_muted") or 0) == 1:
         return []
-    # Allow auto-recovery strictly for watchdog-owned paused_workspace_missing scopes
-    # (never for user_stopped or user-paused scopes).
-    is_wd_ws_paused = _discovery._is_watchdog_workspace_pause(scope)
-    if is_wd_ws_paused:
-        ws_recover = _discovery.enforce_workspace_present(
-            conn, scope, root_scope, scope_id=scope_id, root_id=root_id, now_ts=now_ts
-        )
-        if ws_recover is not None and ws_recover.get("restored"):
-            return [ws_recover["action"]] if ws_recover.get("action") else []
-        return []
+    # Allow auto-recovery strictly for watchdog-owned paused_workspace_missing scopes.
+    if _discovery._is_watchdog_workspace_pause(scope):
+        ws_rec = _discovery.enforce_workspace_present(conn, scope, root_scope, scope_id=scope_id, root_id=root_id, now_ts=now_ts)
+        return [ws_rec["action"]] if (ws_rec is not None and ws_rec.get("restored") and ws_rec.get("action")) else []
     # TOPO-07: a suspended scope (or one under a suspended root) is deliberately parked by the
     # operator. Nudging, requeueing or abandoning lanes there would fight the pause, so the
     # watchdog stays out of the whole tree until a resume lands in SQLite.
@@ -313,7 +307,8 @@ def _run_scope(
             if not callable(retry_fn):
                 retry_fn = b.step_retry_or_freeze
             ids_set = {x for x in (cs, tip) if x}
-            for st in b.step_list(conn, scope_id):
+            # Prefetched `steps` (updated only when a zombie actually had an active step) avoids O(N) step_list storms.
+            for st in list(steps):
                 if st.get("status") == "active" and str(st.get("child_session") or "") in ids_set:
                     sid_i = int(st["step_id"])
                     cur_att = max(1, int(st.get("attempt") or 1))
@@ -353,10 +348,10 @@ def _run_scope(
                         else:
                             all_froze_already_notified = False
 
-            # Refresh steps/epoch after zombie recovery and wake ONE single unsticker.
-            steps = b.step_list(conn, scope_id)
-            roster_rows = b.roster_list(conn, scope_id)
-            epoch = _scope_progress_epoch(conn, scope_id, steps)
+            # Only re-read steps/epoch if this zombie actually modified a step (avoids O(N) reads across 100 zombies).
+            if recovered_steps:
+                steps = b.step_list(conn, scope_id)
+                epoch = _scope_progress_epoch(conn, scope_id, steps)
             if any_froze and all_froze_already_notified:
                 continue
             u_target, u_scope, u_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope, exclude=zombie_sids)
@@ -478,7 +473,9 @@ def _run_scope(
         elif blocked:
             deferred_to_specific = True
 
-    # S4: Dangling pending_wake=1 or stale unread direct to_session message on parked member.
+    # S4: Dangling pending_wake=1 or stale unread direct to_session message (O(1) scope prefetch).
+    unread_by_sid = _nudges._prefetch_stale_unread_direct(conn, scope_id, float(now_ts - unread_mention_stale_s))
+
     woken_by_s4: set[str] = {str(a.get("target_session") or "") for a in actions}
     for m in roster_rows:
         m_state = str(m.get("state") or "").lower()
@@ -499,14 +496,19 @@ def _run_scope(
         direct_unread: list[dict[str, Any]] = []
         if not pw_ready:
             ids_set = {x for x in (cs, tip) if x}
-            unread = b.unread_mentions_for(conn, scope_id, cs, include_broadcast=False)
-            direct_unread = [
-                um for um in unread
-                if str(um.get("to_session") or "") in ids_set
-                and float(um.get("ts") or 0.0) < now_ts - unread_mention_stale_s
-                and not (str(um.get("kind") or "") == "need_decision" and um.get("resolved_ts") is not None)
-                and not (str(um.get("kind") or "") == "steer" and um.get("steer_delivered_ts") is not None)
-            ]
+            if unread_by_sid is not None:
+                direct_unread = [um for key in ids_set for um in unread_by_sid.get(key, ())]
+                if len(direct_unread) > 1:
+                    direct_unread.sort(key=lambda um: int(um.get("id") or 0))
+            else:
+                unread = b.unread_mentions_for(conn, scope_id, cs, include_broadcast=False)
+                direct_unread = [
+                    um for um in unread
+                    if str(um.get("to_session") or "") in ids_set
+                    and float(um.get("ts") or 0.0) < now_ts - unread_mention_stale_s
+                    and not (str(um.get("kind") or "") == "need_decision" and um.get("resolved_ts") is not None)
+                    and not (str(um.get("kind") or "") == "steer" and um.get("steer_delivered_ts") is not None)
+                ]
         if not pw_ready and not direct_unread:
             continue
         if pw_ready and replayed_roots is not None and root_id in replayed_roots:

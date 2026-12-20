@@ -409,7 +409,7 @@ def test_mod02_malformed_payloads_raise_typed_errors():
 
 def test_fric02_recoverable_failures_name_the_next_call():
     no_scope = json.loads(common._fail("no active scope for this session"))
-    assert no_scope["next"] and "hive_spawn" in no_scope["next"]
+    assert no_scope["next"] and ("hive_scope" in no_scope["next"] or "hive_spawn" in no_scope["next"])
     explicit = json.loads(common._fail("no active scope for this session", next="Open /swarm first."))
     assert explicit["next"] == "Open /swarm first."
     assert json.loads(common._fail("bus is busy"))["next"]

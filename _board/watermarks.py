@@ -166,12 +166,12 @@ def _witness_data_version(db_path: str) -> tuple[int, int]:
                 new_conn: sqlite3.Connection | None = None
                 try:
                     new_conn = sqlite3.connect(
-                        f"file:{p.as_posix()}?mode=ro",
+                        f"{p.resolve().as_uri()}?mode=ro",
                         uri=True,
                         timeout=0.5,
                         check_same_thread=False,
                     )
-                    new_conn.execute("PRAGMA busy_timeout=500")
+                    new_conn.execute("PRAGMA busy_timeout=5000")
                 except Exception:
                     _safe_close_conn(new_conn)
                     return (0, 0)

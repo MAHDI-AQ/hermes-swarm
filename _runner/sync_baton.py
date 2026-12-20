@@ -902,6 +902,9 @@ def _prepare_planned_verifier_bundle(
             not in ("verifier", "critic", "breaker", "auditor", "coordinator", "lead")
         ]
         target_id = int(writers[0]) if writers else (int(deps[0]) if len(deps) == 1 else 0)
+        writer_targets = [int(w) for w in writers] if len(writers) > 1 else []
+    else:
+        writer_targets = []
     if target_id <= 0:
         return
     target = next((s for s in steps if int(s.get("step_id") or 0) == target_id), None)
@@ -912,7 +915,12 @@ def _prepare_planned_verifier_bundle(
     if not callable(fn) or not callable(to_fields):
         return
     try:
-        bundle = fn(conn, scope, scope_id, target)
+        builder_rows = (
+            [s for s in steps if int(s.get("step_id") or 0) in set(writer_targets)]
+            if writer_targets
+            else None
+        )
+        bundle = fn(conn, scope, scope_id, target, builders=builder_rows)
         fields = to_fields(bundle)
     except Exception:
         return

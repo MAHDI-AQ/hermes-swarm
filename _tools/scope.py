@@ -1951,7 +1951,22 @@ def _scope_action_launch(
     _pre_wf = _t._text(args.get("workflow"), "workflow", limit=64).strip()
     if _pre_wf:
         _known_wf = _tool_workflow_names(project_root)
-        if _pre_wf not in _known_wf and not (project_root and (Path(project_root) / ".swarm" / "workflows" / f"{_pre_wf}.yaml").is_file()):
+        _wf_low = _pre_wf.lower()
+        _wf_stem = _pre_wf[:-5] if _wf_low.endswith(".yaml") else (_pre_wf[:-4] if _wf_low.endswith(".yml") else _pre_wf)
+        _wf_dir = (Path(project_root) / ".swarm" / "workflows") if project_root else None
+        _wf_exists = (
+            _pre_wf in _known_wf
+            or _wf_stem in _known_wf
+            or (
+                _wf_dir is not None
+                and ".." not in Path(_pre_wf).parts
+                and any(
+                    (_wf_dir / cand).is_file()
+                    for cand in (_pre_wf, f"{_wf_stem}.yaml", f"{_wf_stem}.yml")
+                )
+            )
+        )
+        if not _wf_exists:
             return _t._fail(
                 f"unknown workflow {_pre_wf!r}",
                 error_code="unknown_workflow",
@@ -3135,7 +3150,7 @@ def _hive_scope_body(
         if not scope:
             return _t._fail(f"scope {scope_id!r} not found")
         st_cur = str(scope.get("state") or "open").strip().lower()
-        if st_cur in ("closed", "cancelled"):
+        if st_cur in ("closed", "cancelled", "closing"):
             return _t._fail(f"scope {scope_id!r} is {st_cur}; cannot {action}")
         canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
         if not canon_caller:
@@ -3218,6 +3233,24 @@ def _hive_scope_body(
         if callable(susp_hook):
             with contextlib.suppress(Exception):
                 susp_hook(scope_id, is_susp)
+        if not is_susp:
+            # Iter 2B (EL-03): resume wakes the scope's live @coordinator (matching dashboard resume)
+            # so resumed swarms don't sit idle waiting for a manual kick.
+            with contextlib.suppress(Exception):
+                coord_row_rs = _t._latest_scope_coordinator(conn, scope_id)
+                if coord_row_rs is not None:
+                    coord_nm = str(coord_row_rs["role_name"] or "coordinator").strip().lstrip("@")
+                    wake_fn_rs = getattr(_t._driver, "wake_member", None)
+                    if callable(wake_fn_rs):
+                        wake_fn_rs(
+                            ctx,
+                            conn,
+                            scope_id,
+                            f"@{coord_nm}",
+                            "steer",
+                            message=f"Swarm resumed{(': ' + reason) if reason else ''}. Continue active/pending work.",
+                            by_session=canon_caller or session_id,
+                        )
         _t._driver.signal_board_event()
         _notify_sync_state(scope_id, reason=("pause" if is_susp else "resume"))
         resp_fields: dict[str, Any] = {

@@ -55,8 +55,8 @@ board_state = load("board_state")
 event_hub = load("event_hub")
 plugin_api = load("dashboard.plugin_api")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = REPO_ROOT
 DESKTOP_DIR = REPO_ROOT / "desktop"
 
 
@@ -605,7 +605,7 @@ def test_v13_front_door_fail_closed_slash_status_blob_uri_and_closed_exclusion(v
     assert init._has_open_or_recent_swarm_ro("stranger_fd_x") is False
 
     stop_msg = cmd_fn("stop", session_id=owner_a)
-    assert "stopped" in stop_msg.lower() and init._is_opted_out_ram(owner_a) is True
+    assert ("cancelled" in stop_msg.lower() or "stopped" in stop_msg.lower()) and init._is_opted_out_ram(owner_a) is True
 
     # Closed scope excluded from bus.scope_of_session & init._resolve_scope_for_session
     conn_a = bus.connect(bus.db_path_for_owner(owner_a))

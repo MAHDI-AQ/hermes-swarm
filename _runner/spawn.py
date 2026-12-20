@@ -337,9 +337,9 @@ def _brain_prepare_launch(
                 _home = Path(_env_h).expanduser() if _env_h else Path.home() / ".hermes"
                 _seg = str(scope_id or "").strip()
                 if _seg:
-                    project_dir = str(_home / "plugins" / "hermes-swarm" / "state" / "scopes" / _seg / "brain")
+                    project_dir = str(_home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / _seg / "brain")
                 else:
-                    project_dir = str(_home / "plugins" / "hermes-swarm" / "state" / "projects" / "default" / "brain")
+                    project_dir = str(_home / "plugin-data" / "hermes-swarm" / "state" / "projects" / "default" / "brain")
         _in_repo_brain = False
         with contextlib.suppress(Exception):
             _in_repo_brain = os.path.normcase(os.path.abspath(project_dir)).startswith(

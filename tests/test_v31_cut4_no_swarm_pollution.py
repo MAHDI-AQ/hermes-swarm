@@ -7,7 +7,7 @@ Hermetic tests with throwaway ``HERMES_HOME`` and temp project directories:
   ``live_wiring.run_close_time_hooks`` (``close_hooks`` + ``wiki``),
   ``_spaces.wiki.resolve_swarm_dir``, ``_runner.spawn._brain_prepare_launch``, and
   ``_devops.container_lease.ComposeLease`` all resolve/write under
-  ``$HERMES_HOME/plugins/hermes-swarm/state/...`` and leave zero ``.swarm/`` inside
+  ``$HERMES_HOME/plugin-data/hermes-swarm/state/...`` and leave zero ``.swarm/`` inside
   the repo.
 - Existing ``.swarm/`` or ``in_repo_state=True``: keeps using ``<project_root>/.swarm/``
   cleanly (preserving explicit ``/swarm init`` and existing repos/tests).
@@ -58,7 +58,7 @@ def isolated_env(tmp_path, monkeypatch):
 def _expected_project_state_dir(home: Path, repo: Path) -> Path:
     resolved = os.path.normcase(os.path.realpath(str(repo)))
     h12 = hashlib.sha256(resolved.encode("utf-8", "replace")).hexdigest()[:12]
-    return home / "plugins" / "hermes-swarm" / "state" / "projects" / h12
+    return home / "plugin-data" / "hermes-swarm" / "state" / "projects" / h12
 
 
 def _make_scope_conn(tmp_path: Path, scope_id: str, project_root: Path) -> sqlite3.Connection:
@@ -85,7 +85,7 @@ def test_clean_repo_routes_layout_and_brain_to_external_state_dir(isolated_env):
     repo = isolated_env["repo"]
 
     ext_scope = layout.external_scope_state_dir(scope_id="sw-clean-1", project_root=repo)
-    assert ext_scope == home / "plugins" / "hermes-swarm" / "state" / "scopes" / "sw-clean-1"
+    assert ext_scope == home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / "sw-clean-1"
 
     ext_proj = layout.external_scope_state_dir(scope_id=None, project_root=repo)
     assert ext_proj == _expected_project_state_dir(home, repo)
@@ -139,7 +139,7 @@ def test_clean_repo_close_hooks_and_wiki_write_externally(isolated_env, monkeypa
     finally:
         conn.close()
 
-    expected_scope_dir = home / "plugins" / "hermes-swarm" / "state" / "scopes" / scope_id
+    expected_scope_dir = home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / scope_id
     expected_proj_dir = _expected_project_state_dir(home, repo)
     report_path = Path(out["report_path"])
     assert report_path == expected_scope_dir / "close_hooks" / f"{scope_id}.json"
@@ -192,7 +192,7 @@ def test_clean_repo_spawn_and_container_lease_write_externally(isolated_env, mon
         project_root=str(repo),
         attempt=1,
     )
-    expected_dir = home / "plugins" / "hermes-swarm" / "state" / "scopes" / scope_id
+    expected_dir = home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / scope_id
     assert Path(info["project_dir"]) == expected_dir / "brain"
     assert not (repo / ".swarm").exists()
     assert not (git_info / "exclude").exists()

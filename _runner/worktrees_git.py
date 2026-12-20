@@ -437,22 +437,28 @@ def _unlink_worktree_junctions(wt_dir: str | os.PathLike[str]) -> list[str]:
         _try_detach(root / dep_name)
 
     top_dirs: list[Path] = []
+    # Walk up to depth 4 (followlinks=False) for nested monorepo junctions (e.g. apps/web/node_modules),
+    # pruning .git and every detached symlink/reparse point so targets are NEVER traversed or deleted.
+    root_depth = len(root.parts)
     with contextlib.suppress(OSError):
-        with os.scandir(root) as it:
-            for entry in it:
-                if entry.name == ".git":
+        for cur_root, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            cur_p = Path(cur_root)
+            depth = len(cur_p.parts) - root_depth
+            keep_dirs: list[str] = []
+            for dname in dirnames:
+                if dname == ".git":
                     continue
-                cand = Path(entry.path)
+                cand = cur_p / dname
                 if _path_utils.is_symlink_or_reparse(cand):
                     _try_detach(cand)
-                elif entry.is_dir(follow_symlinks=False):
-                    top_dirs.append(cand)
-
-    # Also check one level deeper for hydrated dep junctions (e.g. packages/web/node_modules)
-    # without ever recursing into a reparse point or symlink target.
-    for sub in top_dirs:
-        for dep_name in _KNOWN_DEP_JUNCTION_DIRS:
-            _try_detach(sub / dep_name)
+                    continue  # never descend into a junction/symlink
+                if depth < 4:
+                    keep_dirs.append(dname)
+            dirnames[:] = keep_dirs
+            for fname in filenames:
+                fcand = cur_p / fname
+                if _path_utils.is_symlink_or_reparse(fcand):
+                    _try_detach(fcand)
     return unlinked
 
 

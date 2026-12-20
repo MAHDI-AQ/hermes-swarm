@@ -251,15 +251,15 @@ def test_every_stop_alias_ends_the_swarm(ux_env, word):
 
     out = ctx.commands["swarm"]["fn"](word, session_id=sid)
     _assert_no_plumbing(out, f"/swarm {word}")
-    assert "stopped" in out.lower(), out
+    assert ("cancelled" in out.lower() or "stopped" in out.lower()), out
     assert "/swarm <goal>" in out, out
 
     conn = _conn_for(bus, sid)
     try:
-        state = conn.execute("SELECT state FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()[0]
+        state, closed_by = conn.execute("SELECT state, closed_by FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
     finally:
         conn.close()
-    assert state == "closed"
+    assert state == "cancelled" or (state == "closed" and closed_by == "cancelled")
 
 
 @pytest.mark.parametrize("word", ALIASES["status"])

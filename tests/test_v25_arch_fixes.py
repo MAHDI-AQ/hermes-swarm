@@ -28,8 +28,8 @@ RUNTIME_STATE = load("runtime_state")
 BUS = load("bus")
 INIT = load("__init__")
 
-DESKTOP_SRC = REPO_ROOT / "packages" / "desktop" / "src"
-DESKTOP_BUNDLE = REPO_ROOT / "packages" / "desktop" / "plugin.js"
+DESKTOP_SRC = REPO_ROOT / "desktop-src" / "src"
+DESKTOP_BUNDLE = REPO_ROOT / "desktop" / "plugin.js"
 
 TOP_LEVEL_MODULES = tuple(
     sorted(
@@ -51,7 +51,23 @@ def _plugin_manifest() -> dict:
 
 def _fresh_import(module: str, cwd: Path, package_mode: bool) -> subprocess.CompletedProcess[str]:
     if package_mode:
-        code = f"import packages.plugin.{module} as m; print(m.__name__)"
+        # Unified Marketplace root layout: load repo root as a package just like Hermes does.
+        pkg_name = "hermes_swarm_pkg"
+        target_py = PLUGIN_DIR / ("__init__.py" if module == "__init__" else f"{module}.py")
+        full_name = pkg_name if module == "__init__" else f"{pkg_name}.{module}"
+        code = (
+            "import importlib.util, sys, types; "
+            f"pkg = types.ModuleType({pkg_name!r}); "
+            f"pkg.__path__ = [{str(PLUGIN_DIR)!r}]; "
+            f"pkg.__package__ = {pkg_name!r}; "
+            f"sys.modules[{pkg_name!r}] = pkg; "
+            f"spec = importlib.util.spec_from_file_location({full_name!r}, {str(target_py)!r}, "
+            f"{'submodule_search_locations=[' + repr(str(PLUGIN_DIR)) + ']' if module == '__init__' else ''}); "
+            "m = importlib.util.module_from_spec(spec); "
+            f"sys.modules[{full_name!r}] = m; "
+            "spec.loader.exec_module(m); "
+            "print(m.__name__)"
+        )
     elif module == "__init__":
         code = "import __init__ as m; print(m.__name__)"
     else:
@@ -291,7 +307,8 @@ def _assert_full_registration(host: _Host) -> None:
     # `on_session_finalize`) that must drop a session's conversation-room bindings. The count is
     # the same set `plugin.yaml` declares in `provides_hooks`; `hermes plugins doctor` compares the
     # two, so a new hook fails here until the manifest is updated with it.
-    assert len(host.hooks) == 29, host.hooks
+    expected_hooks = _plugin_manifest()["provides_hooks"]
+    assert set(host.hooks) == set(expected_hooks), (set(host.hooks) ^ set(expected_hooks))
     assert set(host.commands) == {
         "swarm",
         "swarm-status",

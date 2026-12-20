@@ -3410,9 +3410,10 @@ _JUDGE_REPORT_EXTS = frozenset(
     {
         ".md", ".markdown", ".txt", ".rst", ".json", ".html", ".htm", ".csv",
         ".log", ".xml", ".yaml", ".yml", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".pdf",
-        ".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".sh",
     }
 )
+_JUDGE_PROBE_EXTS = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".sh"})
+_JUDGE_PROBE_DIRS = frozenset({"verification", "verify", "reports", "report", "probes", "probe", "scratch", "qa"})
 _REPO_MANIFEST_BASENAMES = frozenset(
     {
         "package.json", "package-lock.json", "tsconfig.json", "jsconfig.json",
@@ -3779,7 +3780,10 @@ def _judge_report_write_eligible(tool_name: str, raw_args: Any, ctx_info: Mappin
         if not clean or _ig._has_unsafe_target_path(clean):
             return False
         p = Path(clean)
-        if p.suffix.lower() not in _JUDGE_REPORT_EXTS:
+        ext = p.suffix.lower()
+        is_report_ext = ext in _JUDGE_REPORT_EXTS
+        is_probe_ext = ext in _JUDGE_PROBE_EXTS
+        if not (is_report_ext or is_probe_ext):
             return False
         if p.name.lower() in _REPO_MANIFEST_BASENAMES:
             return False
@@ -3788,16 +3792,25 @@ def _judge_report_write_eligible(tool_name: str, raw_args: Any, ctx_info: Mappin
             # Reject Windows drive-relative ("C:evil.js") and NTFS ADS colon paths ("a:b.js").
             if p.drive or ":" in clean:
                 return False
-            parts = p.parts
+            parts = [part for part in p.parts if part not in ("", ".")]
             if any(part == ".." for part in parts):
                 return False
+            # Probe script extensions (js/py/ts/sh) must target a verification/scratch subfolder — never repo source (e.g. src/app.py).
+            if is_probe_ext and not (len(parts) >= 2 and parts[0].lower() in _JUDGE_PROBE_DIRS):
+                return False
             continue
-        in_project = bool(project_root) and (_virtual_rel_inside(clean, project_root) is not None)
         in_scratch = bool(scratch_dirs) and _ig._is_target_in_dirs(
             clean, scratch_dirs, project_root=project_root
         )
-        if not (in_project or in_scratch):
+        if in_scratch:
+            continue
+        rel_in_proj = _virtual_rel_inside(clean, project_root) if project_root else None
+        if rel_in_proj is None:
             return False
+        if is_probe_ext:
+            rel_parts = [part for part in Path(rel_in_proj).parts if part not in ("", ".")]
+            if not (len(rel_parts) >= 2 and rel_parts[0].lower() in _JUDGE_PROBE_DIRS):
+                return False
     return True
 
 
