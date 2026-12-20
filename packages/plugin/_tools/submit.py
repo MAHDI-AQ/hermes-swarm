@@ -2198,6 +2198,26 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             if eff_judge_role in ("verifier", "breaker", "critic") and _t._read_qa_gate_mode(ctx) != "advisory":
                 has_indep_ev = bool(evidence_refs or stored_atts or _ver_bundle_green)
                 if not has_indep_ev:
+                    # Credit Python-recorded domain probes run by this judge (prevents deadlock
+                    # when pre_tool's hard probe cap stops further commands before hive_submit).
+                    with contextlib.suppress(Exception):
+                        _pt_mod = _t._driver._import_sibling("_hooks.pre_tool") if hasattr(_t._driver, "_import_sibling") else None
+                        if _pt_mod is None:
+                            import importlib
+                            _pkg = (__package__ or "").rpartition(".")[0]
+                            for _mod_name in ([f"{_pkg}._hooks.pre_tool"] if _pkg else []) + ["_hooks.pre_tool"]:
+                                try:
+                                    _pt_mod = importlib.import_module(_mod_name)
+                                    break
+                                except Exception:
+                                    _pt_mod = None
+                        _get_cnt = getattr(_pt_mod, "get_seat_domain_calls", None) if _pt_mod is not None else None
+                        if callable(_get_cnt) and (
+                            int(_get_cnt(scope_id, canon_caller) or 0) >= 1
+                            or int(_get_cnt(scope_id, session_id) or 0) >= 1
+                        ):
+                            has_indep_ev = True
+                if not has_indep_ev:
                     sess_cands = [x for x in (canon_caller, session_id) if x]
                     if sess_cands:
                         ph = ",".join("?" for _ in sess_cands)

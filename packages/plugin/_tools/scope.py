@@ -1596,6 +1596,23 @@ def _resolve_launch_contract(
                         pinned_sources=pin_sources,
                     )
                     origins.append("admission:collapsed_tier1_pair")
+                # Ensure a Tier-1 sole non-judge maker is never trapped in a read-only role
+                # (e.g. analyst/researcher) unless explicitly marked read_only=True.
+                _ro_makers = {"analyst", "researcher", "scout", "explorer", "reader"}
+                _non_judges = [
+                    s for s in raw_steps
+                    if isinstance(s, dict)
+                    and str(s.get("role") or s.get("role_profile") or "").strip().lower()
+                    not in {"verifier", "judge", "auditor", "critic", "breaker", "reviewer"}
+                ]
+                if len(_non_judges) == 1:
+                    _mj = _non_judges[0]
+                    _mr = str(_mj.get("role") or _mj.get("role_profile") or "").strip().lower()
+                    if _mr in _ro_makers and not bool(_mj.get("read_only")):
+                        _mj["role"] = "coder"
+                        if "role_profile" in _mj:
+                            _mj["role_profile"] = "coder"
+                        origins.append("admission:tier1_writable_maker")
             elif adm.tier == "tier_2":
                 nc = False
                 if adm.auto_plan_pair and goal_text:

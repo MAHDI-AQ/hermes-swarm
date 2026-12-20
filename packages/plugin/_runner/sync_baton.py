@@ -1352,6 +1352,18 @@ def _evaluate(
         time.monotonic() - float(state.get("last_replan_ts") or 0.0)
     ) < 30.0:
         return None
+    # All steps are terminal (done/skipped/cancelled) and no coordinator is replanning.
+    # Attempt a strict, gate-respecting close (force=False) so a verified scope never
+    # reports "scope stalled with no active lane able to progress".
+    if all(_step_status(s) in ("done", "skipped", "cancelled", "canceled") for s in steps):
+        bus_mod = _bus_module()
+        close_fn = getattr(bus_mod, "scope_close", None) if bus_mod is not None else None
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                cres = close_fn(conn, scope_id, closed_by="baton", force=False)
+                if isinstance(cres, dict) and cres.get("closed"):
+                    updated = _scope_get(conn, scope_id) or scope
+                    return _closed_payload(conn, scope_id, updated, steps, state)
     return _stalled_payload(conn, scope_id, scope, steps, state)
 
 

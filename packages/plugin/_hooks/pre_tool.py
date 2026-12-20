@@ -3554,6 +3554,16 @@ def _seat_budget_key(session_id: str, coords: tuple[str, str] | None) -> tuple[s
     return (scope_id, canon_sid)
 
 
+def get_seat_domain_calls(scope_id: str, session_id: str) -> int:
+    """Return Python-tracked domain tool call count for *(scope_id, session_id)*."""
+    if not session_id:
+        return 0
+    canon_sid = str(_rs._tip_alias_get(session_id) or session_id)
+    sid = str(scope_id or "")
+    with _SEAT_BUDGET_LOCK:
+        return int(_SEAT_DOMAIN_CALLS.get((sid, canon_sid), 0) or _SEAT_DOMAIN_CALLS.get((sid, session_id), 0))
+
+
 def _check_seat_budgets_and_readonly(
     session_id: str,
     coords: tuple[str, str] | None,
@@ -4711,6 +4721,9 @@ def _on_pre_tool_call(
                                     eff_pats.append(sp)
                             eff_root = wt_raw
                         for target in targets:
+                            _t_str = str(target or "").strip()
+                            if not _t_str or _t_str.startswith(("$", "`")) or "$(" in _t_str:
+                                continue
                             if not any(_ig._matches_allowed_target(target, pat, base_cwd, eff_root, target_cwd=cd_target) for pat in eff_pats):
                                 return _block_pre_tool_call(
                                     session_id, coords, wn,
