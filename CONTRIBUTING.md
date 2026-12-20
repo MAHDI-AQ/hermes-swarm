@@ -44,30 +44,32 @@ Activate the environment if your shell does not pick it up automatically:
 .venv\Scripts\Activate.ps1
 ```
 
-No build step is needed for Python changes. The runtime plugin is imported from `packages/plugin/`
-and installed by `scripts/install.py`.
+No build step is needed for Python changes. The repository root IS the unified Hermes plugin package:
+end users install via `hermes plugins install MAHDI-AQ/hermes-swarm --enable` and contributors link
+with `python scripts/dev-link.py --link`.
 
 ## Commands
 
 | Purpose | Command |
 |---|---|
-| Python test suite | `pytest packages/plugin/tests -q --tb=short` |
-| Bundle desktop source | `node packages/desktop/build.mjs` |
-| Desktop SSR contract | `node packages/desktop/tests/surface.test.mjs` |
-| Desktop headless Chromium checks | `cd packages/desktop/tests && npm install && node browser_verify.mjs` |
-| Tool namespace gate | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` |
+| Python test suite | `pytest tests -q --tb=short` |
+| Version lockstep & AST literal gate | `python scripts/bump_version.py --check` |
+| Bundle desktop source | `node desktop-src/build.mjs` |
+| Desktop SSR contract | `node desktop-src/tests/surface.test.mjs` |
+| Desktop headless Chromium checks | `cd desktop-src/tests && npm install && node browser_verify.mjs` |
+| Tool namespace gate | `python scripts/check_tool_namespaces.py --ours plugin.yaml` |
+| Doc-truth gate | `python scripts/verify_doc_truth.py` |
 | Audit gate self-test | `python scripts/audit_score.py --selftest` |
-| Install preview | `python scripts/install.py --dry-run` |
-| Install and verify | `python scripts/install.py && python scripts/install.py --verify` |
-| Uninstall | `python scripts/uninstall.py` |
+| Contributor link / verify / unlink | `python scripts/dev-link.py --link \| --verify \| --unlink` |
+| Official Marketplace validation | `hermes plugins validate . --install-deps && hermes plugins doctor . --ci` |
 
-`pytest packages/plugin/tests -q --tb=short` runs the whole suite. The last recorded collected,
+`pytest tests -q --tb=short` runs the whole suite. The last recorded collected,
 passed, and skipped numbers live in [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) — that file is
 the only place this repository quotes a count, and the CI `docs` job fails if this file or `README.md`
 starts quoting one again. The tree is moving; re-run the suite after pulling instead of trusting an
 older number.
 
-The desktop browser harness needs its dev dependencies (`npm install` in `packages/desktop/tests`);
+The desktop browser harness needs its dev dependencies (`npm install` in `desktop-src/tests`);
 the SSR surface test uses a local stub and does not need them.
 
 CI is defined in `.github/workflows/ci.yml` and has three jobs: the Windows/macOS/Linux matrix on
@@ -89,17 +91,17 @@ close Hermes Desktop and the gateway before a real install or uninstall; a locke
 
 ## What to change
 
-- **Python runtime** — `packages/plugin/` (`bus.py`, `board_state.py`, `tools.py`, `__init__.py`,
+- **Python runtime** — repo root (`bus.py`, `board_state.py`, `tools.py`, `__init__.py`,
   `dashboard/`, `_bus/`, `_tools/`, `_hooks/`, `_guard/`, `_runner/`, `_board/`, `_hub/`,
-  `_policies/`, `_watchdog/`).
+  `_policies/`, `_watchdog/`, `_stewards/`, `_brain/`, `_spaces/`, `_oracles/`, etc.).
 - **Tools and schemas** — add or change handlers in `_tools/`, schemas in `schemas.py`, and the
-  manifest in `packages/plugin/plugin.yaml` together.
+  manifest in `plugin.yaml` together.
 - **Hooks and commands** — `__init__.py`, `_hooks/`, `_policies/`, `commands.py`.
-- **Desktop cockpit** — `packages/desktop/src/*.js`, then rebuild `packages/desktop/plugin.js` with
-  `node packages/desktop/build.mjs`.
-- **Installer** — `scripts/install.py`; `scripts/uninstall.py` is a thin wrapper over
-  `install.py --uninstall`.
-- **Skills** — `packages/plugin/skills/`; the installer copies them to `$HERMES_HOME/skills/`.
+- **Desktop cockpit** — `desktop-src/src/*.js`, then rebuild `desktop/plugin.js` with
+  `node desktop-src/build.mjs`.
+- **Dev linking & versioning** — `scripts/dev-link.py` and `scripts/bump_version.py` (end users use
+  native `hermes plugins install/update/remove`).
+- **Skills** — `skills/` (registered read-only via `ctx.register_skill()`).
 - **Docs** — `README.md`, `docs/`, and the policy files at the repository root.
 
 ## PR expectations
@@ -108,12 +110,12 @@ close Hermes Desktop and the gateway before a real install or uninstall; a locke
    meet the plugin-only invariant. Do not import `antigravity-hermes-bridge` or reuse its `swarm_*`
    tool namespace.
 2. **Add a regression test.** Every behavior fix or new behavior needs a test in
-   `packages/plugin/tests/` (or the desktop harness for UI behavior). A PR without a test needs a
+   `tests/` (or `desktop-src/tests/` for UI behavior). A PR without a test needs a
    stated reason in the description.
-3. **Keep the version frozen.** `packages/plugin/plugin.yaml` is `0.27.0` at the v0.27.0 release lockstep.
-   Do not bump versions or rewrite the changelog for an unrelated change.
-4. **Keep generated artifacts in sync.** If you change `packages/desktop/src/`, rebuild
-   `plugin.js`. If you change a schema, tool name, or hook list, update `plugin.yaml`.
+3. **Single-source versioning.** `plugin.yaml` is canonical. Bump at the start of a dev/fix cycle
+   using `python scripts/bump_version.py --minor|--patch|--set 0.X.Y` and keep `--check` green.
+4. **Keep generated artifacts in sync.** If you change `desktop-src/src/`, rebuild
+   `desktop/plugin.js`. If you change a schema, tool name, or hook list, update `plugin.yaml`.
 5. **Do not weaken verification.** Do not delete, skip, or loosen assertions to make a change pass.
    Oracle-protected tests and spec paths are intentionally hard to modify.
 6. **No secrets or personal paths.** Do not commit credentials, tokens, private keys, absolute
@@ -131,12 +133,12 @@ close Hermes Desktop and the gateway before a real install or uninstall; a locke
 
 Reviewers should be able to answer yes to all of these:
 
-- The change stays inside `packages/`, `scripts/`, `docs/`, `.github/`, or root policy/docs files.
+- The change stays inside the unified plugin root, `desktop-src/`, `desktop/`, `tests/`, `scripts/`, `docs/`, `.github/`, or root policy/docs files.
 - No `hermes-agent` core file or `antigravity-hermes-bridge` file is modified or imported.
 - The relevant tests pass locally; new behavior has a new test.
 - `plugin.yaml`, tool schemas, and handlers agree.
-- `plugin.js` matches `packages/desktop/src/` after a rebuild.
-- Version strings remain in lockstep at `0.27.0`.
+- `desktop/plugin.js` matches `desktop-src/src/` after a rebuild.
+- `python scripts/bump_version.py --check` exits `0`.
 - The PR description separates verified results from unverified claims.
 
 ## Plugin reload behavior

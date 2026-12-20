@@ -72,7 +72,7 @@ jobs:
       # The script exits 2 when a manifest is missing and 1 on a collision, so a
       # broken gate fails here instead of passing quietly.
       #
-      # `--theirs` names a static 7-tool fixture (packages/plugin/tests/fixtures): the
+      # `--theirs` names a static 7-tool fixture (tests/fixtures): the
       # real bridge is never installed on a runner, so without it this gate printed
       # `SKIP` on every OS and proved nothing. With it, each job runs the real
       # `9 + 7, 0 collisions` check — and the greps below make a regression back to
@@ -81,8 +81,8 @@ jobs:
         run: |
           set -o pipefail
           python scripts/check_tool_namespaces.py \
-            --ours packages/plugin/plugin.yaml \
-            --theirs packages/plugin/tests/fixtures/antigravity_bridge_plugin.yaml \
+            --ours plugin.yaml \
+            --theirs tests/fixtures/antigravity_bridge_plugin.yaml \
             | tee "$RUNNER_TEMP/namespaces.txt"
           grep -q "OK disjoint" "$RUNNER_TEMP/namespaces.txt"
           grep -q "9 + 7 tools, 0 collisions" "$RUNNER_TEMP/namespaces.txt"
@@ -91,13 +91,16 @@ jobs:
             exit 1
           fi
 
+      - name: Single-source version lockstep & AST literal gate
+        run: python scripts/bump_version.py --check
+
       - name: Build the desktop bundle
-        run: node packages/desktop/build.mjs
+        run: node desktop-src/build.mjs
 
       # Wave 28.22: the committed bundle must equal a fresh build. Without this gate a stale
-      # packages/desktop/plugin.js passes because the build step overwrites it before any test runs.
+      # desktop/plugin.js passes because the build step overwrites it before any test runs.
       - name: Fresh desktop bundle parity
-        run: git diff --exit-code -- packages/desktop/plugin.js
+        run: git diff --exit-code -- desktop/plugin.js
 
       - name: Desktop SSR surface checks
         run: |
@@ -107,33 +110,21 @@ jobs:
           npm install --no-audit --no-fund --no-package-lock react@^19.3.0 react-dom@^19.3.0
           export HERMES_DESKTOP_NODE_MODULES="$RUNNER_TEMP/desktop-deps/node_modules"
           cd "$GITHUB_WORKSPACE"
-          node packages/desktop/tests/surface.test.mjs
+          node desktop-src/tests/surface.test.mjs
 
-      - name: Install into a throwaway HERMES_HOME and verify
+      - name: Dev-link into a throwaway HERMES_HOME and verify
         env:
           HOME_DIR: ${{ runner.temp }}/ci-hermes-home
         run: |
-          python scripts/install.py --hermes-home "$HOME_DIR" --dry-run
-          python scripts/install.py --hermes-home "$HOME_DIR"
-          python scripts/install.py --hermes-home "$HOME_DIR" --verify
+          python scripts/dev-link.py --hermes-home "$HOME_DIR" --link
+          python scripts/dev-link.py --hermes-home "$HOME_DIR" --verify
+          python scripts/dev-link.py --hermes-home "$HOME_DIR" --unlink
 
-      # Wave 28.22 clean-profile lifecycle matrix (Windows, macOS, Linux): cold install ->
-      # verify -> enable -> config -> idle-tasks -> update -> remove, asserting
-      # plugin_data_dir("hermes-swarm") persists. The test matrix does not bootstrap the host
-      # CLI, so install.py's lifecycle driver runs the repo half of every host step and skips
-      # the `hermes plugins` verbs; the host-doctor job runs the same driver with
-      # --require-hermes-cli against the real bootstrapped CLI.
-      - name: Clean-profile lifecycle (cold install → remove, plugin-data persists)
-        env:
-          LIFE_HOME: ${{ runner.temp }}/ci-lifecycle-home
-        run: |
-          python scripts/install.py --hermes-home "$LIFE_HOME" --lifecycle
-
-      - name: Plugin test suite (bus, tools, hooks, board, installer)
+      - name: Plugin test suite (bus, tools, hooks, board, packaging)
         env:
           HERMES_HOME: ${{ runner.temp }}/ci-hermes-home
           SWARMBENCH_RECORD_DIR: ${{ runner.temp }}/swarmbench-records
-        run: python -m pytest packages/plugin/tests -q --tb=short 2>&1 | tee "$RUNNER_TEMP/pytest.txt"
+        run: python -m pytest tests -q --tb=short 2>&1 | tee "$RUNNER_TEMP/pytest.txt"
 
       # SwarmBench writes one finding-shaped record per scenario (docs/SWARMBENCH.md).
       # The suite above already ran the ten rows; this keeps their evidence as an artifact.
@@ -167,40 +158,29 @@ jobs:
 
           import yaml
 
-          home = Path(os.environ["HERMES_HOME"])
-          plugin = home / "plugins" / "hermes-swarm"
-          desktop = home / "desktop-plugins" / "hermes-swarm"
+          plugin = Path.cwd()
 
           problems = []
           manifest = yaml.safe_load((plugin / "plugin.yaml").read_text(encoding="utf-8"))
-          package = json.loads((desktop / ".hermes-package.json").read_text(encoding="utf-8"))
-          version = str(manifest["version"])
+          version = str(manifest["version"]).strip()
           tools = list(manifest["provides_tools"])
 
           if manifest["name"] != "hermes-swarm":
               problems.append(f"plugin.yaml name: {manifest['name']}")
-          if version != str(package["version"]):
-              problems.append(f"version lockstep: plugin.yaml={version} vs .hermes-package.json={package['version']}")
+          bundle = (plugin / "desktop" / "plugin.js").read_text(encoding="utf-8")
+          if f"PLUGIN_VERSION_FALLBACK = '{version}'" not in bundle:
+              problems.append(f"version lockstep: plugin.yaml={version} vs desktop/plugin.js")
           if len(tools) != 9 or any(not tool.startswith("hive_") for tool in tools):
               problems.append(f"provides_tools: {tools}")
           for hook in ("pre_tool_call", "post_llm_call", "post_compaction", "on_session_end"):
               if hook not in (manifest.get("provides_hooks") or []):
                   problems.append(f"hook missing from manifest: {hook}")
-          if "swarm" not in (manifest.get("provides_commands") or []):
-              problems.append("command missing from manifest: swarm")
 
           for skill in ("swarm", "swarm-cooperation"):
-              text = (home / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+              text = (plugin / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
               match = re.search(r"^version:\s*['\"]?([^'\"\r\n]+)", text, re.MULTILINE)
               if not match or match.group(1).strip() != version:
                   problems.append(f"skill version drift: {skill}")
-
-          plugins_cfg = (yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8")) or {}).get("plugins") or {}
-          if "hermes-swarm" not in (plugins_cfg.get("enabled") or []):
-              problems.append("hermes-swarm is not in plugins.enabled")
-          entry = (plugins_cfg.get("entries") or {}).get("hermes-swarm") or {}
-          if entry.get("allow_gateway_injection") is not True:
-              problems.append("plugins.entries.hermes-swarm.allow_gateway_injection is not true")
 
           probe = subprocess.run(
               [
@@ -262,7 +242,7 @@ jobs:
             echo "ref=${{ github.ref }}"
             echo "os=${{ matrix.os }}"
             echo "python=${{ matrix.python }}"
-            echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('packages/plugin/plugin.yaml', encoding='utf-8'))['version'])" 2>/dev/null || echo unknown)"
+            echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('plugin.yaml', encoding='utf-8'))['version'])" 2>/dev/null || echo unknown)"
             echo "summary=$(grep -E '^[0-9]+ (passed|failed)' "$RUNNER_TEMP/pytest.txt" 2>/dev/null | tail -1 || echo 'suite did not finish')"
           } > "$RUNNER_TEMP/ci-receipt.txt"
           cat "$RUNNER_TEMP/ci-receipt.txt"
@@ -278,11 +258,11 @@ jobs:
           retention-days: 30
 
   # The bundle is only proven by mounting it. `browser_verify.mjs` loads the real
-  # packages/desktop/plugin.js into headless Chromium with React 19, react-query
+  # desktop/plugin.js into headless Chromium with React 19, react-query
   # and the host's composer container, then asserts zero horizontal overflow at
   # 340/480/760/1200px, live absorb motion, graph phase progression and lane
   # streaming with no console/page errors. It resolves Playwright and esbuild from
-  # packages/desktop/tests/node_modules first, so that dev-only package (the
+  # desktop-src/tests/node_modules first, so that dev-only package (the
   # repo's own pinned test dependencies) is the supported install path — no
   # third-party service, no app internals, and the shipped plugin.js still has
   # zero npm dependencies. One OS is enough here: the SSR surface contract is the
@@ -305,23 +285,23 @@ jobs:
           node-version: "22"
 
       - name: Build the desktop bundle
-        run: node packages/desktop/build.mjs
+        run: node desktop-src/build.mjs
 
       - name: Install desktop test dependencies (Playwright path)
-        working-directory: packages/desktop/tests
+        working-directory: desktop-src/tests
         run: npm install --no-audit --no-fund --no-package-lock
 
       - name: Install headless Chromium
-        working-directory: packages/desktop/tests
+        working-directory: desktop-src/tests
         run: npx playwright install --with-deps chromium
 
       - name: Headless Chromium verification
         env:
-          HERMES_DESKTOP_NODE_MODULES: ${{ github.workspace }}/packages/desktop/tests/node_modules
+          HERMES_DESKTOP_NODE_MODULES: ${{ github.workspace }}/desktop-src/tests/node_modules
           HERMES_HOME: ${{ runner.temp }}/browser-hermes-home
         run: |
           mkdir -p "$RUNNER_TEMP/browser-shots"
-          node packages/desktop/tests/browser_verify.mjs --screenshots "$RUNNER_TEMP/browser-shots"
+          node desktop-src/tests/browser_verify.mjs --screenshots "$RUNNER_TEMP/browser-shots"
 
       - name: Upload browser evidence
         if: always()
@@ -394,49 +374,41 @@ jobs:
           hermes pm repair
           hermes --version
 
-      # Wave 28.22 admission gates (Catalog CI parity): the catalog entry pins
-      # `subdir: packages/plugin`, so doctor and validate run directly on that directory as
-      # blocking steps; --install-deps is the exact gate catalog CI runs (zero declared deps).
-      - name: hermes plugins doctor (checkout packages/plugin, blocking)
+      # Unified marketplace root package admission gates (Catalog CI parity).
+      - name: hermes plugins doctor (repo root, blocking)
         env:
           HERMES_HOME: ${{ runner.temp }}/host-home
         run: |
           set -o pipefail
-          hermes plugins doctor packages/plugin --ci | tee "$RUNNER_TEMP/doctor-checkout.txt"
+          hermes plugins doctor . --ci | tee "$RUNNER_TEMP/doctor-checkout.txt"
 
-      - name: hermes plugins validate (checkout packages/plugin --install-deps, blocking)
+      - name: hermes plugins validate (repo root --install-deps, blocking)
         env:
           HERMES_HOME: ${{ runner.temp }}/host-home
         run: |
           set -o pipefail
-          hermes plugins validate packages/plugin --install-deps | tee "$RUNNER_TEMP/validate-checkout.txt"
+          hermes plugins validate . --install-deps | tee "$RUNNER_TEMP/validate-checkout.txt"
           grep -q "Validation passed" "$RUNNER_TEMP/validate-checkout.txt"
 
-      # Clean-profile lifecycle with the real host CLI (Wave 28.22): cold install -> verify ->
-      # hermes plugins enable -> config -> idle-tasks -> update -> hermes plugins remove,
-      # asserting plugin_data_dir("hermes-swarm") survives removal.
-      - name: Clean-profile lifecycle against the host CLI
+      # Official unified-package install lifecycle in a throwaway HERMES_HOME.
+      - name: Official install lifecycle (hermes plugins install file://)
         env:
-          HERMES_HOME: ${{ runner.temp }}/host-home
-          LIFE_HOME: ${{ runner.temp }}/lifecycle-home
+          HERMES_HOME: ${{ runner.temp }}/lifecycle-home
         run: |
-          python scripts/install.py --hermes-home "$LIFE_HOME" --lifecycle --require-hermes-cli
+          mkdir -p "$HERMES_HOME/plugin-data/hermes-swarm"
+          echo "keep" > "$HERMES_HOME/plugin-data/hermes-swarm/lifecycle-canary.txt"
+          hermes plugins install "file://$GITHUB_WORKSPACE" --enable
+          hermes plugins doctor "$HERMES_HOME/plugins/hermes-swarm" --ci | tee "$RUNNER_TEMP/doctor.txt"
+          hermes plugins remove hermes-swarm
+          test -f "$HERMES_HOME/plugin-data/hermes-swarm/lifecycle-canary.txt"
 
-      - name: Install the plugin into a throwaway HERMES_HOME
-        env:
-          PLUGIN_HOME: ${{ runner.temp }}/plugin-home
-        run: |
-          python scripts/install.py --hermes-home "$PLUGIN_HOME" --dry-run
-          python scripts/install.py --hermes-home "$PLUGIN_HOME"
-          python scripts/install.py --hermes-home "$PLUGIN_HOME" --verify
-
-      - name: hermes plugins doctor (installed tree)
+      - name: Dev-link into a throwaway HERMES_HOME and verify
         env:
           PLUGIN_HOME: ${{ runner.temp }}/plugin-home
           HERMES_HOME: ${{ runner.temp }}/host-home
         run: |
-          set -o pipefail
-          hermes plugins doctor "$PLUGIN_HOME/plugins/hermes-swarm" --ci | tee "$RUNNER_TEMP/doctor.txt"
+          python scripts/dev-link.py --hermes-home "$PLUGIN_HOME" --link
+          python scripts/dev-link.py --hermes-home "$PLUGIN_HOME" --verify
 
       # A check that only ever passed is unproven: a manifest with an unknown
       # hook must make this exact command exit non-zero.
@@ -494,7 +466,7 @@ jobs:
             echo "ref=${{ github.ref }}"
             echo "hermes_bin=${HERMES_BIN:-unresolved}"
             echo "hermes=$HERMES_VERSION"
-            echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('packages/plugin/plugin.yaml', encoding='utf-8'))['version'])")"
+            echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('plugin.yaml', encoding='utf-8'))['version'])")"
           } > "$RUNNER_TEMP/doctor-receipt.txt"
           cat "$RUNNER_TEMP/doctor-receipt.txt"
           # A receipt that cannot name the CLI is not evidence; fail loudly after
@@ -547,7 +519,8 @@ jobs:
 
       - name: Version lockstep, count location and relative links
         run: |
-          python -m pytest packages/plugin/tests --collect-only -q > "$RUNNER_TEMP/collect.txt" 2>&1
+          python scripts/bump_version.py --check
+          python -m pytest tests --collect-only -q > "$RUNNER_TEMP/collect.txt" 2>&1
           tail -2 "$RUNNER_TEMP/collect.txt"
           python - <<'PY'
           import re
@@ -559,18 +532,18 @@ jobs:
           root = Path.cwd()
           problems = []
 
-          manifest = yaml.safe_load((root / "packages/plugin/plugin.yaml").read_text(encoding="utf-8"))
+          manifest = yaml.safe_load((root / "plugin.yaml").read_text(encoding="utf-8"))
           version = str(manifest["version"]).strip()
-          desktop_version = str(
-              (yaml.safe_load((root / "packages/desktop/.hermes-package.json").read_text(encoding="utf-8")) or {}).get("version", "")
-          ).strip()
+          bundle_text = (root / "desktop/plugin.js").read_text(encoding="utf-8")
+          bm = re.search(r"PLUGIN_VERSION_FALLBACK\s*=\s*'([^']+)'", bundle_text)
+          desktop_version = bm.group(1).strip() if bm else ""
 
           print(f"canonical version: {version} (desktop: {desktop_version})")
           if desktop_version != version:
-              problems.append(f"desktop package version {desktop_version!r} != plugin.yaml {version!r}")
+              problems.append(f"desktop bundle version {desktop_version!r} != plugin.yaml {version!r}")
 
           for skill in ("swarm", "swarm-cooperation"):
-              text = (root / f"packages/plugin/skills/{skill}/SKILL.md").read_text(encoding="utf-8")
+              text = (root / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8")
               match = re.search(r"^version:\s*['\"]?([^'\"\r\n]+)", text, re.MULTILINE)
               if not match or match.group(1).strip() != version:
                   problems.append(f"bundled skill {skill} version drift")

@@ -1,6 +1,6 @@
 # hermes-swarm-native — agent instructions
 
-A Hermes-native, 100% plugin-only swarm: `@coordinator` orchestrates `hive_*` teammates (`hive_spawn`), the coordination store is SQLite (`bus.py` + `board_state.py`), the gateway API runs via `dashboard/plugin_api.py`, and the desktop cockpit is a Hermes Desktop plugin (`packages/desktop/src/*` -> `build.mjs` -> `plugin.js`). **Never** import, modify, or depend on `antigravity-hermes-bridge` or modify `hermes-agent` core.
+A Hermes-native, 100% plugin-only swarm packaged at the **repo root** as an official Hermes Marketplace unified package: `@coordinator` orchestrates `hive_*` teammates (`hive_spawn`), the coordination store is SQLite (`bus.py` + `board_state.py`), the gateway API runs via `dashboard/plugin_api.py`, and the desktop cockpit is bundled from `desktop-src/src/*` -> `desktop-src/build.mjs` -> `desktop/plugin.js` (zero `src/`, `tests/`, `.hermes-package.json`, or root `package.json`). **Never** import, modify, or depend on `antigravity-hermes-bridge` or modify `hermes-agent` core.
 
 ## Team-lead orchestration rule
 
@@ -9,12 +9,15 @@ A Hermes-native, 100% plugin-only swarm: `@coordinator` orchestrates `hive_*` te
 ## Commands
 
 ```bash
-pytest packages/plugin/tests -q --tb=short                 # Python bus, tool, hook, and Board API tests
-node packages/desktop/build.mjs                            # Bundle packages/desktop/src/*.js -> plugin.js
-node packages/desktop/tests/surface.test.mjs               # Desktop SSR contract checks
-node packages/desktop/tests/browser_verify.mjs             # Headless Chromium Desktop verification
-python scripts/install.py [--dry-run] [--verify]           # Install into $HERMES_HOME and enable
-python scripts/uninstall.py [--dry-run]                    # Remove installed halves and disable
+pytest tests -q --tb=short                                 # Python bus, tool, hook, Board API, and packaging tests
+python scripts/bump_version.py --check                     # Single-source version lockstep + AST hardcoded-literal gate
+node desktop-src/build.mjs                                 # Bundle desktop-src/src/*.js -> desktop/plugin.js
+node desktop-src/tests/surface.test.mjs                    # Desktop SSR contract checks
+node desktop-src/tests/browser_verify.mjs                  # Headless Chromium Desktop verification
+python scripts/verify_doc_truth.py                         # Schema versions, tag claims, and ARCHITECTURE §2 inventory
+hermes plugins validate . --install-deps                   # Official Marketplace admission gate
+hermes plugins doctor . --ci                               # Official host plugin health check
+python scripts/dev-link.py --link | --verify | --unlink    # Contributor symlink/junction dev workflow
 ```
 
 ## Worktrees & cleanup (standing rule)
@@ -31,15 +34,19 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 
 | path | what |
 |---|---|
-| `packages/plugin/plugin.yaml` | Canonical plugin manifest (single source of truth for version), tools, hooks, commands, and `config_schema` |
-| `packages/plugin/bus.py` | SQLite store (`swarm_bus.db`): scopes, members, steps, messages, notes, claims, verdicts, artifacts |
-| `packages/plugin/board_state.py` | Board API v3 state builder (`API_VERSION = 3`): workstreams, `runtime_liveness`/orphans, `needs_you`, `claim_history`, `verdicts` |
-| `packages/plugin/tools.py` | The 9 `hive_*` tool handlers; every handler returns a JSON string |
-| `packages/plugin/__init__.py` | Lifecycle hooks (`subagent_start/stop`, `pre_llm_call`, `post_compaction`, etc.) & `/swarm*` commands |
-| `packages/plugin/dashboard/plugin_api.py` | FastAPI gateway router `/api/plugins/hermes-swarm/`: `/state`, event-driven SSE `/events`, WS `/ws`, `/flamegraph`, `/say` |
-| `packages/desktop/src/*.js` + `build.mjs` | Modular ES source bundled cleanly into `packages/desktop/plugin.js` (`composer.top` band + 6-tab ADE cockpit: Overview, Board, Members, Files, Graph, Past) |
-| `packages/plugin/skills/` | Bundled `swarm` and `swarm-cooperation` skills installed to `$HERMES_HOME/skills/` |
-| `scripts/install.py` + `scripts/uninstall.py` | Idempotent installer/uninstaller & `--verify` parity check |
+| `plugin.yaml` | Canonical unified plugin manifest (SINGLE source of truth for version), tools, hooks, middleware, locales, and `config_schema` |
+| `pyproject.toml` | Zero-dependency packaging declaration (`dependencies = []`, `requires-python >=3.11`, no `[build-system]`) |
+| `bus.py` | SQLite store (`swarm_bus.db`): scopes, members, steps, messages, notes, claims, verdicts, artifacts |
+| `board_state.py` | Board API v3 state builder (`API_VERSION = 3`): workstreams, `runtime_liveness`/orphans, `needs_you`, `claim_history`, `verdicts` |
+| `tools.py` | The 9 `hive_*` tool handlers; every handler returns a JSON string |
+| `__init__.py` | Lifecycle hooks (`subagent_start/stop`, `pre_llm_call`, `post_compaction`, etc.) & `/swarm*` commands |
+| `dashboard/plugin_api.py` | FastAPI gateway router `/api/plugins/hermes-swarm/`: `/state`, event-driven SSE `/events`, WS `/ws`, `/flamegraph`, `/say`, `/fork` |
+| `desktop/plugin.js` | Built ESM Desktop bundle ONLY (no `src/`, `tests/`, `build.mjs`, or `.hermes-package.json`) |
+| `desktop-src/` | Modular ES source (`src/*.js`), `build.mjs` (reads root `plugin.yaml`), and `tests/*.mjs` |
+| `skills/` | Bundled `swarm` and `swarm-cooperation` skills registered read-only via `ctx.register_skill()` |
+| `tests/` | Python test suite (hermetic unit, integration, SwarmBench, packaging compliance) |
+| `scripts/bump_version.py` | Single-source version bumper & lockstep/AST-literal CI gate (`--patch`/`--minor`/`--set`/`--sync`/`--check`) |
+| `scripts/dev-link.py` | Minimal contributor symlink/Windows-junction helper (`--link`/`--unlink`/`--verify`); end users use `hermes plugins install` |
 
 ## Isolated live testing
 
@@ -79,8 +86,12 @@ substitute. Follow the full runbook and report template in
 - **Single trunk `main`**: all work lands on `main`; release cuts are tags, not branches. Never create version-named trunk branches (`v28-master`, `v30-master`, …) or long-lived `release/x.y.z` branches.
 - **Patch octet for fixes**: `0.28.0 -> 0.28.1` for fixes; do not bump the middle number on every change.
 - **Release tags**: `v0.<minor>.<patch>` (for example `v0.28.0`).
+- **Unified Marketplace package root**: `<repo-root>` IS the plugin package (`plugin.yaml`, `__init__.py`, `pyproject.toml`, `dashboard/`, `desktop/plugin.js`, `skills/`). Keep `desktop-src/` outside `desktop/`. **Never** commit `.hermes-package.json` (Electron generates it) or a root `package.json` (avoids `node_modules` prompts).
+- **Single-source lockstep & cycle-start bump**: `plugin.yaml` is the ONLY canonical version source. Always bump immediately at the start of a new dev/fix cycle via `python scripts/bump_version.py --minor` (or `--patch` for fixes / `--set 0.X.Y`). Never hand-edit version strings across carriers and **never** hardcode semver literals in runtime `.py` files (fallbacks must use `"0.0.0-unknown"`).
+- **Mandatory pre-install / pre-push DevOps gate** (all must exit `0`):
+  `python scripts/bump_version.py --check`, `node desktop-src/build.mjs` + `git diff --exit-code -- desktop/plugin.js`, `python scripts/verify_doc_truth.py`, `hermes plugins validate . --install-deps`, `hermes plugins doctor . --ci`, `pytest tests -q --tb=short`, `node desktop-src/tests/surface.test.mjs`, and `node desktop-src/tests/browser_verify.mjs`.
+- **End-user vs contributor install**: End users run `hermes plugins install MAHDI-AQ/hermes-swarm --enable` / `update` / `remove`. Contributors run `python scripts/dev-link.py --link` / `--verify` / `--unlink` (Windows junction / POSIX symlink for instant Desktop reload on every `desktop/plugin.js` build).
 - **Legacy tags** are mapped in [`docs/VERSION-MAP.md`](docs/VERSION-MAP.md); old tags (`v27.0.0`, `v28.0.0`, …) are aliases/replacements, not separate releases.
-- **Lockstep**: update every version carrier in lockstep (`packages/plugin/plugin.yaml` is canonical; keep `__init__.py`, `bus.py`, `skills/*/SKILL.md`, and `packages/desktop/.hermes-package.json` aligned) and bump only when the release wave requires it.
 
 ## Durable rules belong in AGENTS.md
 
@@ -89,7 +100,7 @@ Any convention meant to survive sessions must be written here, not just stated i
 ## Invariants
 
 - **100% Plugin-Only**: Zero edits to `hermes-agent` core. A plugin loads once per session: code changes require a new chat, config changes require a gateway restart.
-- **Canonical Version Lockstep**: `packages/plugin/plugin.yaml` is the single source of truth for the version; keep `__init__.py`, `bus.py`, `skills/*/SKILL.md`, and `packages/desktop/.hermes-package.json` in lockstep with it. Never hardcode a version in docs or tests.
+- **Canonical Version Lockstep**: `plugin.yaml` at the repo root is the single source of truth for the version; `pyproject.toml`, `skills/*/SKILL.md`, and `desktop/plugin.js` are synced exclusively via `python scripts/bump_version.py` and verified by `--check` (including an AST ban on hardcoded runtime semver literals). Never hardcode a version in runtime Python, docs, or tests.
 - **Session & Scope Isolation**: Every row is addressed by `swarm_id` / `scope_id`; a session never leaks into another session's rows.
 - **Fail-Safe Handlers & Sandbox**: Tool handlers never raise (return `{"ok": false, "error": "…"}`). Hooks never raise and are no-ops without a swarm. The desktop plugin runs in-process via `ctx.rest` and `ctx.socket('/ws')`, never importing app internals.
 - **No Idle Polling / Append-Only Messages**: `/events` SSE and `/ws` wake via `EVENT_HUB` + `PRAGMA data_version` checks (zero 1s idle SQLite polling). Messages are append-only.

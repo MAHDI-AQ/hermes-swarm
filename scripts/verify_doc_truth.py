@@ -52,29 +52,29 @@ EXCLUDED_PREFIXES = ("docs/consultation/",)
 
 #: Areas measured for the §2 inventory: (label, directory, glob, recursive).
 AREAS = (
-    ("`packages/plugin/*.py` (top level)", "packages/plugin", "*.py", False),
-    ("`_board/`", "packages/plugin/_board", "*.py", True),
-    ("`_brain/`", "packages/plugin/_brain", "*.py", True),
-    ("`_bus/`", "packages/plugin/_bus", "*.py", True),
-    ("`_devops/`", "packages/plugin/_devops", "*.py", True),
-    ("`_guard/`", "packages/plugin/_guard", "*.py", True),
-    ("`_hooks/`", "packages/plugin/_hooks", "*.py", True),
-    ("`_host/`", "packages/plugin/_host", "*.py", True),
-    ("`_hub/`", "packages/plugin/_hub", "*.py", True),
-    ("`_hygiene/`", "packages/plugin/_hygiene", "*.py", True),
-    ("`_oracles/`", "packages/plugin/_oracles", "*.py", True),
-    ("`_policies/`", "packages/plugin/_policies", "*.py", True),
-    ("`_protocols/`", "packages/plugin/_protocols", "*.py", True),
-    ("`_runner/`", "packages/plugin/_runner", "*.py", True),
-    ("`_se/`", "packages/plugin/_se", "*.py", True),
-    ("`_spaces/`", "packages/plugin/_spaces", "*.py", True),
-    ("`_stewards/`", "packages/plugin/_stewards", "*.py", True),
-    ("`_tools/`", "packages/plugin/_tools", "*.py", True),
-    ("`_watchdog/`", "packages/plugin/_watchdog", "*.py", True),
-    ("`dashboard/`", "packages/plugin/dashboard", "*.py", True),
+    ("`*.py` (top level)", ".", "*.py", False),
+    ("`_board/`", "_board", "*.py", True),
+    ("`_brain/`", "_brain", "*.py", True),
+    ("`_bus/`", "_bus", "*.py", True),
+    ("`_devops/`", "_devops", "*.py", True),
+    ("`_guard/`", "_guard", "*.py", True),
+    ("`_hooks/`", "_hooks", "*.py", True),
+    ("`_host/`", "_host", "*.py", True),
+    ("`_hub/`", "_hub", "*.py", True),
+    ("`_hygiene/`", "_hygiene", "*.py", True),
+    ("`_oracles/`", "_oracles", "*.py", True),
+    ("`_policies/`", "_policies", "*.py", True),
+    ("`_protocols/`", "_protocols", "*.py", True),
+    ("`_runner/`", "_runner", "*.py", True),
+    ("`_se/`", "_se", "*.py", True),
+    ("`_spaces/`", "_spaces", "*.py", True),
+    ("`_stewards/`", "_stewards", "*.py", True),
+    ("`_tools/`", "_tools", "*.py", True),
+    ("`_watchdog/`", "_watchdog", "*.py", True),
+    ("`dashboard/`", "dashboard", "*.py", True),
     ("`scripts/`", "scripts", "*.py", True),
-    ("`packages/desktop/src/`", "packages/desktop/src", "*.js", True),
-    ("`packages/plugin/tests/`", "packages/plugin/tests", "*.py", True),
+    ("`desktop-src/src/`", "desktop-src/src", "*.js", True),
+    ("`tests/`", "tests", "*.py", True),
 )
 
 _VERSION_RE = re.compile(r"\bv(\d+)\.(\d+)\.(\d+)\b")
@@ -140,7 +140,7 @@ def release_key(version: tuple[int, int, int]) -> tuple[int, int, int]:
 
 def current_version(root: Path) -> tuple[int, int, int]:
     """Read the canonical version out of ``plugin.yaml`` without needing PyYAML."""
-    path = root / "packages/plugin/plugin.yaml"
+    path = root / "plugin.yaml"
     if not path.is_file():
         raise Missing(f"missing manifest: {path}")
     match = re.search(r'^version:\s*["\']?([0-9][0-9.]*)', path.read_text(encoding="utf-8"), re.M)
@@ -153,7 +153,7 @@ def current_version(root: Path) -> tuple[int, int, int]:
 
 
 def load_store_schema(root: Path):
-    path = root / "packages/plugin/store_schema.py"
+    path = root / "store_schema.py"
     if not path.is_file():
         raise Missing(f"missing schema module: {path}")
     spec = importlib.util.spec_from_file_location("_doc_truth_store_schema", path)
@@ -360,19 +360,42 @@ def _loc(path: Path) -> int:
     return data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
 
 
+_NON_RUNTIME_ROOT_DIRS = frozenset(
+    {
+        "tests",
+        "scripts",
+        "desktop",
+        "desktop-src",
+        "docs",
+        ".git",
+        ".github",
+        ".pytest_cache",
+        ".swarm",
+        ".venv",
+        ".venv311",
+        ".venv-check",
+        "hermes-swarm-brain-locks",
+        "hermes-swarm-mem-blobs",
+    }
+)
+
+
 def measure(root: Path) -> tuple[dict[str, tuple[int, int]], int, int, int, int]:
     rows: dict[str, tuple[int, int]] = {}
     for label, directory, pattern, recursive in AREAS:
         files = _files(root / directory, pattern, recursive)
         rows[label] = (len(files), sum(_loc(p) for p in files))
-    # Runtime = every Python module the plugin ships, i.e. the plugin package without its
-    # test package. Measured from the tree rather than summed from the rows above, because
-    # the rows are display groups and a new group would silently drop out of the total.
-    plugin = root / "packages/plugin"
+    # Runtime = every Python module the plugin ships at repo root, excluding tests,
+    # scripts, desktop sources, docs, and local virtualenv/temp directories.
     runtime = [
         path
-        for path in _files(plugin, "*.py", True)
-        if "tests" not in path.relative_to(plugin).parts
+        for path in _files(root, "*.py", True)
+        if not any(
+            part in _NON_RUNTIME_ROOT_DIRS
+            or part.startswith("pytest-of-")
+            or part.startswith("swarm-golden-repo-")
+            for part in path.relative_to(root).parts
+        )
     ]
     schema = load_store_schema(root)
     tables = len(getattr(schema, "ALL_TABLES", ()))

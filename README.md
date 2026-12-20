@@ -64,18 +64,20 @@ it is a standalone plugin with no bridge runtime dependency.
    judges, and the six Steward Guild roles) plus the Primary session, spawned through the `hive_spawn` tool.
 4. **Local coordination** — SQLite stores scopes, steps, messages, claims, verdicts, artifacts, and
    an audit chain under `$HERMES_HOME/plugin-data/swarm-bus/`.
-5. **Optional cockpit** — a Hermes Desktop plugin (`packages/desktop/plugin.js`) adds live status,
+5. **Optional cockpit** — a Hermes Desktop plugin (`desktop/plugin.js`) adds live status,
    board, members, files, and graph views. The plugin tools and hooks work without it.
 
 It is not a hosted service, a replacement for Hermes Agent, or a general workflow engine.
 
 ## Try it in 60 seconds
 
-Install the plugin (from the repository root — Python with `PyYAML` is the only prerequisite):
+Install the unified plugin with Hermes CLI:
 
 ```bash
-python scripts/install.py
+hermes plugins install MAHDI-AQ/hermes-swarm --enable
 ```
+
+Contributors developing locally can link their checkout with `python scripts/dev-link.py --link`.
 
 Open a **new** chat and type a goal after `/swarm`:
 
@@ -101,7 +103,7 @@ success looks like and what to do when something goes wrong.
 
 | Requirement | Notes |
 |---|---|
-| **Hermes Agent** | `>=0.21.4` per `packages/plugin/plugin.yaml`. Resolved against an installed Hermes Agent `1.0.0` on Windows; live in-chat registration is not verified in this tree. |
+| **Hermes Agent** | `>=0.21.4` per `plugin.yaml`. Verified against Hermes Agent `v1.0.8` on Windows. |
 | **Python** | CPython with `PyYAML`. Verified with Python `3.11` (full test suite) and `3.14.9` (installer and helper scripts); other versions are unverified. |
 | **Hermes Desktop** | Optional. Needed only for the cockpit UI. The plugin works from the Hermes CLI/gateway without it. |
 | **Git** | Recommended. Worktree isolation uses Git when available; otherwise the plugin falls back to shared file claims. |
@@ -172,22 +174,25 @@ install also produces drift until the next install.
 ## Install, verify, uninstall
 
 ```bash
-python scripts/install.py --dry-run   # show the plan; modify nothing
-python scripts/install.py             # install and enable
-python scripts/install.py --verify    # SHA-256 parity, manifests, config, versions, namespaces, imports
-python scripts/uninstall.py           # remove both halves and bundled skills; disable in config.yaml
-python scripts/rollback.py --to <tag>  # return to a previous release (see docs/ROLLBACK.md)
+# End users (official Marketplace unified package)
+hermes plugins install MAHDI-AQ/hermes-swarm --enable
+hermes plugins update hermes-swarm
+hermes plugins remove hermes-swarm
+
+# Contributors (symlink / Windows junction for live Desktop reload)
+python scripts/dev-link.py --link     # link repo root into $HERMES_HOME/plugins/hermes-swarm
+python scripts/dev-link.py --verify   # verify link target, required files, and version lockstep
+python scripts/dev-link.py --unlink   # remove link (never deletes repo or plugin-data)
+python scripts/rollback.py --to <tag> # return to a previous release (see docs/ROLLBACK.md)
 python scripts/support_bundle.py      # redacted diagnostics zip (see docs/SUPPORT-BUNDLE.md)
 ```
 
-`--verify` checks:
+`dev-link.py --verify` checks:
 
-- required files exist in the installed plugin, desktop package, and skills;
-- installed file hashes match the repository;
-- `plugin.yaml`, `.hermes-package.json`, and both `SKILL.md` versions are in lockstep;
-- `hermes-swarm` is enabled and gateway injection is allowed in `config.yaml`;
-- the `hive_*` tool namespace does not collide with the bridge's `swarm_*` tools;
-- the installed `board_state.py` imports and exposes `API_VERSION`.
+- `$HERMES_HOME/plugins/hermes-swarm` points directly to the repository checkout;
+- `plugin.yaml`, `desktop/plugin.js`, and `dashboard/plugin_api.py` exist;
+- `desktop/plugin.js`'s injected `PLUGIN_VERSION_FALLBACK` matches `plugin.yaml`;
+- no stale duplicate sibling manifest directories (`*.old-*`, `*.staging-*`) exist.
 
 `uninstall.py` removes the installed plugin, desktop half, and bundled skills, and disables the
 plugin in `config.yaml`. It does **not** delete `$HERMES_HOME/plugin-data/swarm-bus/` or any files in
@@ -215,11 +220,12 @@ Full setup, test commands, and PR expectations are in [CONTRIBUTING.md](CONTRIBU
 version:
 
 ```bash
-pytest packages/plugin/tests -q --tb=short
-node packages/desktop/build.mjs
-node packages/desktop/tests/surface.test.mjs
-node packages/desktop/tests/browser_verify.mjs   # needs npm install in packages/desktop/tests
-python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
+pytest tests -q --tb=short
+python scripts/bump_version.py --check
+node desktop-src/build.mjs
+node desktop-src/tests/surface.test.mjs
+node desktop-src/tests/browser_verify.mjs   # needs npm install in desktop-src/tests
+python scripts/check_tool_namespaces.py --ours plugin.yaml
 python scripts/audit_score.py --selftest
 ```
 
@@ -336,20 +342,26 @@ this plugin's control. Full details, retention, and deletion steps are in [PRIVA
 ## Layout
 
 ```text
-packages/plugin/     Python plugin: SQLite bus, hive_* tools, hooks, policies, dashboard API, skills
-packages/desktop/    Hermes Desktop plugin: modular src/*.js -> build.mjs -> plugin.js
-scripts/             install.py, uninstall.py, rollback.py, support_bundle.py, audit/gate helpers
-docs/                architecture, Board API, v25 audit kit, support matrix, marketplace checklist
+plugin.yaml          Canonical unified plugin manifest (SINGLE source of truth for version)
+pyproject.toml       Zero-dependency packaging declaration (dependencies = [], no build-system)
+__init__.py, *.py    Python plugin runtime: SQLite bus, hive_* tools, hooks, policies, skills
+dashboard/           FastAPI gateway router (/api/plugins/hermes-swarm/)
+desktop/plugin.js    Built ESM Hermes Desktop bundle ONLY (no src/, tests/, or marker files)
+desktop-src/         Modular Desktop ES source (src/*.js), build.mjs, and tests/*.mjs
+skills/              Bundled swarm & swarm-cooperation skills (registered via ctx.register_skill)
+tests/               Python test suite
+scripts/             bump_version.py, dev-link.py, rollback.py, support_bundle.py, audit/gate helpers
+docs/                Architecture, Board API, audit kit, support matrix, marketplace checklist
 LICENSE              MIT
 CHANGELOG.md         Versioned release notes
 ```
 
 ## Versions
 
-`packages/plugin/plugin.yaml` is canonical (`0.29.0`). The desktop package manifest, bundled skill
-frontmatter, `pyproject.toml`, and generated `plugin.js` must stay on the same version.
-`scripts/install.py --verify` checks the manifest, desktop package, and skill versions; it does not
-rewrite them.
+`plugin.yaml` at the repository root is canonical (`0.31.0`). Run `python scripts/bump_version.py`
+(`--minor`, `--patch`, `--set 0.X.Y`, `--sync`, or `--check`) to keep `pyproject.toml`,
+`skills/*/SKILL.md`, and generated `desktop/plugin.js` in lockstep with zero hardcoded Python
+version literals.
 
 ## License
 

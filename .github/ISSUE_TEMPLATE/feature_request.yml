@@ -50,8 +50,8 @@ body:
     attributes:
       label: Scope
       options:
-        - Plugin runtime (packages/plugin)
-        - Desktop cockpit (packages/desktop)
+        - Plugin runtime (repo root)
+        - Desktop cockpit (desktop-src / desktop/plugin.js)
         - Installer or scripts
         - Skills or docs
         - Not sure

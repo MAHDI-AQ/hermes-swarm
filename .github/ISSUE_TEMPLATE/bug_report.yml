@@ -21,8 +21,8 @@ body:
     id: plugin-version
     attributes:
       label: Hermes Swarm version
-      description: From `packages/plugin/plugin.yaml`, the installed `.install-manifest.json`, or the manifest line plugin doctor prints.
-      placeholder: "24.0.0"
+      description: From `plugin.yaml` or the manifest line `hermes plugins doctor . --ci` prints.
+      placeholder: "0.31.0"
     validations:
       required: true
 
@@ -49,9 +49,9 @@ body:
     attributes:
       label: Where did it fail?
       options:
-        - Installer (scripts/install.py or uninstall.py)
+        - Installer / dev-link (hermes plugins / scripts/dev-link.py)
         - Hermes CLI / gateway (tools, hooks, /swarm commands)
-        - Desktop cockpit (packages/desktop)
+        - Desktop cockpit (desktop-src / desktop/plugin.js)
         - Bundled skill (swarm / swarm-cooperation)
         - Docs or support matrix
         - Something else
@@ -75,8 +75,8 @@ body:
         If it needs a live swarm, say which `/swarm` goal and how many specialists were running.
       render: shell
       placeholder: |
-        python scripts/install.py --dry-run
-        hermes plugins doctor packages/plugin --ci
+        python scripts/dev-link.py --verify
+        hermes plugins doctor . --ci
     validations:
       required: true
 

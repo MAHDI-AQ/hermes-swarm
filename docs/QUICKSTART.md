@@ -11,12 +11,17 @@ need it to start.
 From the repository root:
 
 ```bash
-python scripts/install.py            # add --dry-run first if you want to see the plan
+hermes plugins install MAHDI-AQ/hermes-swarm --enable
 ```
 
-The installer copies the plugin, the desktop half, and the bundled skills, then turns the plugin on
-in `$HERMES_HOME/config.yaml`. Its last screen tells you the two things to do next; they are steps
-1 and 2 below.
+Contributors developing locally can link the repository checkout instead:
+
+```bash
+python scripts/dev-link.py --link    # symlink / Windows junction into $HERMES_HOME/plugins/hermes-swarm
+```
+
+Both install the unified root package (Python runtime, dashboard API, bundled skills, and Desktop
+cockpit `desktop/plugin.js`) and enable it in `$HERMES_HOME/config.yaml`.
 
 ## 0:30 — Open a new chat
 

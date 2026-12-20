@@ -1,6 +1,6 @@
 # Support Matrix
 
-**Current tree: `0.30.0` released** — annotated tag `v0.30.0` (tag object
+**Current tree: `0.31.0` in development** (unified Marketplace root package; previous release: `0.30.0` — annotated tag `v0.30.0` (tag object
 `88b90acedf09028d7fa4aa578cbdfc98e2e37182`) peeled to release commit R1
 `a9cfbd28560eec240a40f3ab4dce369d8732c421`, R1 push CI run `50490364638` 8/8 green, published
 non-draft GitHub Release (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0>); R2
@@ -144,7 +144,7 @@ reads; `install.py` imports it unconditionally.
 | Hermes Agent `<0.21.4` | **Unsupported** | Excluded by the manifest requirement. |
 | Hermes CLI / gateway | **Tested at process level only** | The host process runs; live Board API/SSE/WS E2E was not run in this pass. |
 | Hermes Desktop app | **Unverified** | The SSR surface contract passes, but a real Desktop mount was not exercised. |
-| Hermes Desktop versions other than the verification host | **Unverified** | No minimum Desktop version is declared in `.hermes-package.json`. |
+| Hermes Desktop versions other than the verification host | **Unverified** | No minimum Desktop version is declared; unified `desktop/plugin.js` targets Hermes Desktop v1.0.8+. |
 | `antigravity-hermes-bridge` installed alongside | **Tested for namespace only** | `check_tool_namespaces.py` reports 9 `hive_*` + 7 `swarm_*`, 0 collisions. Runtime coexistence was not exercised. |
 
 ## Components
@@ -155,10 +155,10 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 |---|---|---|
 | Python plugin test suite | **Tested (CI)** | Tagged tree CI run `50055656162` at `405e468` (`v0.28.0`): Windows `2231 passed, 25 skipped` (`2256 collected`), macOS `2224 passed, 32 skipped`, Ubuntu 3.11/3.13/3.14 `2223 passed, 33 skipped`. The `0.29.0` waves are measured by their own pushed runs (`50202550332`, `50217501502`, `50241494262`, `50269433147`, `50275786784`, `50286930485`) and the R1 release commit by its own green 8/8 run (recorded in `docs/v29/COMPLETION-REPORT.md` §11). Previous: tagged `v27.0.0` CI run 49189565557 at `5aad76d`: Windows `1676 passed, 21 skipped` (`1697 collected`), macOS `1669 passed, 28 skipped`, Linux `1668 passed, 29 skipped`. |
 | Python plugin test suite on macOS / Linux | **Tested (CI)** | Tagged tree CI run `50055656162` at `405e468` (`v0.28.0`): `2224 passed, 32 skipped` on macOS, `2223 passed, 33 skipped` on each of Ubuntu 3.11/3.13/3.14. Previous: tagged `v27.0.0` run 49189565557 at `5aad76d`: `1669 passed, 28 skipped` on macOS, `1668 passed, 29 skipped` on Linux. |
-| Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (`139` checks on this `0.29.0` release tree) locally (Node 26.4.0); CI at the v0.28.0 release commit measured `138` checks (Node 20). |
+| Desktop SSR surface | **Tested** | `node desktop-src/tests/surface.test.mjs` → `ALL CHECKS PASSED` (Wave 4 Pillar 5 unified root layout). |
 | Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at R1 (run `50055656162`); earlier at `d13d2d5` (run 48961535052). |
-| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v0.29.0`, `32` modules, `node --check OK`, `PLUGIN_VERSION_FALLBACK = '0.29.0'` (rebuilt for the `0.29.0` lockstep; the `0.28.0` lockstep also built 32 modules). |
-| Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (`135` checks at R1, CI run `50055656162`), including the capacity/profile strip and windowed member grid. Now a CI gate (`desktop-browser` job, ubuntu-latest) as well as a local run. A real Hermes Desktop app mount remains unverified. |
+| Desktop bundle build | **Tested** | `node desktop-src/build.mjs` → `v0.31.0`, reads canonical version from root `plugin.yaml`, emits `desktop/plugin.js` (`node --check OK`). |
+| Desktop headless Chromium suite | **Tested** | `node desktop-src/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (including Pillar 5 live placement switching & WS lease preservation). |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
 | Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes at `d13d2d5`. |
@@ -193,11 +193,12 @@ python -m venv .venv
 . .venv/bin/activate            # Windows: .venv\Scripts\activate
 python -m pip install pytest pyyaml fastapi httpx ruamel.yaml jsonschema
 
-pytest packages/plugin/tests -q --tb=short
-node packages/desktop/tests/surface.test.mjs
-python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml
+pytest tests -q --tb=short
+python scripts/bump_version.py --check
+node desktop-src/tests/surface.test.mjs
+python scripts/check_tool_namespaces.py --ours plugin.yaml
 python scripts/audit_score.py --selftest
-python scripts/install.py --dry-run
+python scripts/dev-link.py --verify
 ```
 
 `install.py --verify` is only meaningful immediately after installing the same tree it will compare.

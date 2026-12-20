@@ -7,7 +7,7 @@ Proves, offline and in a few seconds:
   * telemetry reconciliation from `summary.json` matches the frozen fields the canary reads;
   * the repo `scripts/canary_v30_speed.py` threshold evaluator passes/fails correctly at every
     boundary (pure function + offline CLI, no live model calls);
-  * the plugin version gate is derived from `packages/plugin/plugin.yaml` (never hardcoded);
+  * the plugin version gate is derived from `plugin.yaml` (never hardcoded);
   * protocol v1.1 pure prompt symmetry (Arm A exact body, Arm B literal '/swarm ' + body);
   * the preserved `v29-bench` tree was not modified.
 
@@ -33,7 +33,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CANARY = ROOT / "scripts" / "canary_v30_speed.py"
-PLUGIN_YAML = ROOT / "packages" / "plugin" / "plugin.yaml"
+PLUGIN_YAML = ROOT / "plugin.yaml"
 PROMPT_BODY = (
     "Implement the demo widget library in this repository.\n\n"
     "Requirements:\n"

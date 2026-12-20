@@ -9,12 +9,11 @@ Keep it short; delete sections that do not apply.
 
 ## Scope check
 
-- [ ] The change stays inside `packages/`, `scripts/`, `docs/`, `.github/`, or root policy/docs files.
+- [ ] The change stays inside the unified plugin root, `desktop-src/`, `desktop/`, `tests/`, `scripts/`, `docs/`, `.github/`, or root policy/docs files.
 - [ ] No `hermes-agent` core file and no `antigravity-hermes-bridge` file is modified or imported.
-- [ ] `packages/plugin/plugin.yaml` is still `0.27.0` (no version bump, no changelog rewrite for an
-      unreleased branch).
-- [ ] If `packages/desktop/src/` changed, `node packages/desktop/build.mjs` was run and
-      `packages/desktop/plugin.js` is in this diff.
+- [ ] Version lockstep passes (`python scripts/bump_version.py --check`); bump at the start of a cycle with `python scripts/bump_version.py --minor|--patch`.
+- [ ] If `desktop-src/src/` changed, `node desktop-src/build.mjs` was run and
+      `desktop/plugin.js` is in this diff.
 - [ ] If a tool, schema, hook, or command changed, `plugin.yaml`, the schema, and the handler agree.
 - [ ] No credentials, tokens, private keys, or personal absolute paths were added.
 
@@ -23,23 +22,26 @@ Keep it short; delete sections that do not apply.
 Paste the exact commands and their result lines. Do not write "tests pass" without them.
 
 ```text
-$ python -m pytest packages/plugin/tests -q --tb=short
+$ python -m pytest tests -q --tb=short
 …
 
-$ node packages/desktop/build.mjs
+$ python scripts/bump_version.py --check
 …
 
-$ node packages/desktop/tests/surface.test.mjs
+$ node desktop-src/build.mjs
 …
 
-$ python scripts/install.py --dry-run
+$ node desktop-src/tests/surface.test.mjs
+…
+
+$ python scripts/dev-link.py --verify
 …
 ```
 
 ## Tests for the behavior
 
 <!-- Which test covers this change? A behavior fix or a new behavior needs a new test in
-     packages/plugin/tests/ (or the desktop harness). If there is no test, say why here. -->
+     tests/ (or the desktop harness in desktop-src/tests/). If there is no test, say why here. -->
 
 ## Docs
 

@@ -1,6 +1,0 @@
-{
-  "package": "hermes-swarm",
-  "name": "Hermes Swarm",
-  "version": "0.30.0",
-  "description": "In-session persistent-teammates ADE cockpit above this session’s composer: Overview, Board, Members, Files, Graph, and Past."
-}

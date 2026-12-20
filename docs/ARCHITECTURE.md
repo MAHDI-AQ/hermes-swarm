@@ -49,39 +49,39 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `cac954c`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `b47e434`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
 
 | Area | Files | LOC |
 |---|---:|---:|
-| `packages/plugin/*.py` (top level) | 19 | 10,950 |
-| `_board/` | 14 | 12,414 |
-| `_brain/` | 8 | 5,862 |
+| `*.py` (top level) | 19 | 11,220 |
+| `_board/` | 14 | 12,622 |
+| `_brain/` | 8 | 6,628 |
 | `_bus/` | 26 | 32,614 |
 | `_devops/` | 3 | 1,327 |
-| `_guard/` | 9 | 6,842 |
-| `_hooks/` | 19 | 21,484 |
+| `_guard/` | 9 | 7,112 |
+| `_hooks/` | 19 | 22,004 |
 | `_host/` | 6 | 4,854 |
 | `_hub/` | 5 | 3,018 |
 | `_hygiene/` | 7 | 3,126 |
-| `_oracles/` | 14 | 9,335 |
-| `_policies/` | 7 | 3,994 |
+| `_oracles/` | 14 | 9,824 |
+| `_policies/` | 7 | 3,999 |
 | `_protocols/` | 4 | 2,416 |
-| `_runner/` | 32 | 33,257 |
+| `_runner/` | 32 | 33,997 |
 | `_se/` | 3 | 937 |
-| `_spaces/` | 10 | 6,562 |
-| `_stewards/` | 10 | 4,359 |
-| `_tools/` | 13 | 21,034 |
+| `_spaces/` | 10 | 6,658 |
+| `_stewards/` | 10 | 5,287 |
+| `_tools/` | 13 | 21,357 |
 | `_watchdog/` | 7 | 5,100 |
-| `dashboard/` | 7 | 7,963 |
-| `scripts/` | 9 | 6,105 |
-| `packages/desktop/src/` | 31 | 30,447 |
-| `packages/plugin/tests/` | 238 | 109,261 |
-| **runtime Python (no tests)** | **223** | **197,448** |
+| `dashboard/` | 7 | 8,067 |
+| `scripts/` | 9 | 3,609 |
+| `desktop-src/src/` | 32 | 32,009 |
+| `tests/` | 249 | 112,588 |
+| **runtime Python (no tests)** | **223** | **202,167** |
 
-`store_schema.py`: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `25` tables in `ALL_TABLES` (measured by import, not transcribed).
+`store_schema.py`: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `26` tables in `ALL_TABLES` (measured by import, not transcribed).
 <!-- END GENERATED INVENTORY -->
 
 ### 2.2 Current inventory at `cf2d47e` (the v25 record, superseded by §2.1)

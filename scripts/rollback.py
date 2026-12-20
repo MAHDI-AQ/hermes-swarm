@@ -7,7 +7,7 @@
     python scripts/rollback.py --drill --to v24.0.0 --candidate .   # two-version drill
 
 ``--to`` accepts a git ref (``git archive`` is extracted to a temp dir) or a
-directory that contains ``scripts/install.py`` and ``packages/plugin``.
+directory that contains ``plugin.yaml`` (or legacy ``scripts/install.py`` + ``packages/plugin``).
 
 What a rollback does (OPS-04)
 -----------------------------
@@ -55,7 +55,80 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import _prereq  # noqa: E402
-import uninstall as _uninstall  # noqa: E402
+
+_DEFAULT_SKILLS = ("swarm", "swarm-cooperation")
+
+
+def _resolve_home(raw: str | Path | None) -> Path:
+    if raw:
+        return Path(raw).expanduser().resolve()
+    env = (os.environ.get("HERMES_HOME") or "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        return (Path(os.environ["LOCALAPPDATA"]) / "hermes").resolve()
+    return (Path.home() / ".hermes").resolve()
+
+
+def _skill_names(home: Path) -> list[str]:
+    names = list(_DEFAULT_SKILLS)
+    manifest = home / "plugins" / ID / ".install-manifest.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            for item in data.get("skills") or []:
+                s = str(item).strip()
+                if s and s not in names:
+                    names.append(s)
+        except Exception:
+            pass
+    return names
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _live_processes(home: Path) -> list[dict[str, Any]]:
+    live: list[dict[str, Any]] = []
+    for rel, kind in (("gateway.pid", "gateway"), ("desktop.pid", "desktop")):
+        pidfile = home / rel
+        if not pidfile.is_file():
+            continue
+        try:
+            text = pidfile.read_text(encoding="utf-8", errors="ignore").strip()
+            pid = int(json.loads(text)["pid"]) if text.startswith("{") else int(text.split()[0])
+        except Exception:
+            continue
+        if _pid_alive(pid):
+            live.append({"kind": kind, "pid": pid, "pidfile": str(pidfile)})
+    return live
 
 ID = "hermes-swarm"
 BACKUP_DIRNAME = ".hermes-swarm-backups"
@@ -123,8 +196,8 @@ def _run(
 def _read_version(tree: Path) -> str:
     """Version from ``plugin.yaml`` (regex, no PyYAML needed).
 
-    Accepts either a plugin directory or a full release tree whose manifest sits
-    at ``packages/plugin/plugin.yaml``.
+    Accepts either a unified root plugin directory (``plugin.yaml``) or a legacy
+    release tree whose manifest sits at ``packages/plugin/plugin.yaml``.
     """
     for candidate in (tree / "plugin.yaml", tree / "packages" / "plugin" / "plugin.yaml"):
         ver = _read_yaml_version(candidate)
@@ -146,6 +219,7 @@ def installed_version(home: Path) -> str:
     ver = _read_yaml_version(home / "plugins" / ID / "plugin.yaml")
     if ver:
         return ver
+    # Note: legacy fallback only for pre-v0.31 installs that still carry .hermes-package.json.
     try:
         data = json.loads((home / "desktop-plugins" / ID / ".hermes-package.json").read_text(encoding="utf-8"))
         return str(data.get("version") or "")
@@ -156,6 +230,8 @@ def installed_version(home: Path) -> str:
 def resolve_source(spec: str) -> tuple[Path, Path | None]:
     """Return ``(tree, temp_dir_to_clean)`` for a directory or a git ref."""
     candidate = Path(spec).expanduser()
+    if candidate.is_dir() and (candidate / "plugin.yaml").is_file():
+        return candidate.resolve(), None
     if candidate.is_dir() and (candidate / "scripts" / "install.py").is_file():
         return candidate.resolve(), None
     if candidate.is_dir() and (candidate / "packages" / "plugin" / "plugin.yaml").is_file():
@@ -174,7 +250,7 @@ def resolve_source(spec: str) -> tuple[Path, Path | None]:
                 "SOURCE_UNRESOLVED",
                 f"cannot resolve {spec!r} as a directory or git ref: "
                 f"{(proc.stderr or b'').decode('utf-8', 'replace').strip()[:300]}",
-                next_step="pass --to <dir-with-scripts/install.py> or a tagged git ref",
+                next_step="pass --to <dir-with-plugin.yaml> or a tagged git ref",
             )
         import io
 
@@ -325,7 +401,7 @@ def snapshot(home: Path, *, label: str) -> Path:
         (home / "plugins" / ID, dest / "plugin"),
         (home / "desktop-plugins" / ID, dest / "desktop"),
     ]
-    for name in _uninstall._skill_names(home):
+    for name in _skill_names(home):
         pairs.append((home / "skills" / name, dest / "skills" / name))
     copied: list[str] = []
     for src, dst in pairs:
@@ -358,7 +434,7 @@ def restore(home: Path, backup: Path) -> list[str]:
     """Put a snapshot back in place. Best effort; returns the paths restored."""
     restored: list[str] = []
     pairs = [("plugin", home / "plugins" / ID), ("desktop", home / "desktop-plugins" / ID)]
-    for name in _uninstall._skill_names(home):
+    for name in _skill_names(home):
         pairs.append((f"skills/{name}", home / "skills" / name))
     for rel, target in pairs:
         src = backup / rel
@@ -432,7 +508,7 @@ def _verify(tree: Path, home: Path) -> int:
 
 
 def _refuse_if_live(home: Path, *, force: bool) -> int:
-    live = _uninstall.live_processes(home)
+    live = _live_processes(home)
     if not live or force:
         return EXIT_OK
     print(f"ERROR: rollback refused (exit {EXIT_LIVE} / LIVE_PROCESS).", file=sys.stderr)
@@ -454,7 +530,7 @@ def rollback(*, to_spec: str, home: Path, dry_run: bool, force: bool, allow_sche
         if not target_ver:
             raise RollbackError(
                 "SOURCE_INVALID",
-                f"{tree} declares no version in packages/plugin/plugin.yaml",
+                f"{tree} declares no version in plugin.yaml",
                 next_step="use a release tree with a versioned plugin.yaml",
             )
         print(f"rollback: {current_ver or '(not installed)'} -> {target_ver}  (source={tree})")
@@ -564,7 +640,7 @@ def drill(*, previous_spec: str, candidate_spec: str, home: Path, force: bool, k
         if not prev_ver or not cand_ver:
             raise RollbackError(
                 "SOURCE_INVALID",
-                "both drill trees must declare a version in packages/plugin/plugin.yaml",
+                "both drill trees must declare a version in plugin.yaml",
                 next_step="pass two release trees with plugin.yaml versions",
             )
         print(f"drill: {prev_ver} -> {cand_ver} -> {prev_ver}  (home={home})")
@@ -647,7 +723,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_prereq.format_missing(missing), file=sys.stderr)
         return EXIT_DEPENDENCY
 
-    home = _uninstall._resolve_home(args.hermes_home)
+    home = _resolve_home(args.hermes_home)
     try:
         if args.drill:
             return drill(

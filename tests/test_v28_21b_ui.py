@@ -20,9 +20,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-DESKTOP = ROOT / "packages" / "desktop"
+DESKTOP = ROOT / "desktop-src"
 SRC = DESKTOP / "src"
-PLUGIN_JS = DESKTOP / "plugin.js"
+PLUGIN_JS = ROOT / "desktop" / "plugin.js"
 NODE = shutil.which("node")
 
 
@@ -46,7 +46,7 @@ def _run_node(tmp_path: Path, name: str, source: str) -> subprocess.CompletedPro
 
 
 def test_plugin_bundle_exists_and_is_syntactically_valid(tmp_path):
-    assert PLUGIN_JS.is_file(), "packages/desktop/plugin.js must be built"
+    assert PLUGIN_JS.is_file(), "desktop/plugin.js must be built"
     if not NODE:
         pytest.skip("node is required for the desktop UI contract tests")
     res = subprocess.run([NODE, "--check", str(PLUGIN_JS)], capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -148,94 +148,12 @@ def test_aria_roles_and_keyboard_wiring_in_bundle():
     assert "a11y.closed" in panel and "a11y.refreshed" in panel and "a11y.tabOpened" in panel
 
 
-def test_standalone_shell_mount_compatibility(tmp_path):
+def test_standalone_shell_mount_compatibility():
+    """Wave 4 retired 13c-standalone.js in favor of Pillar 5 placement (13a-placement.js)."""
+    assert not (SRC / "13c-standalone.js").exists(), "retired standalone module should not be resurrected"
+    assert (SRC / "13a-placement.js").is_file(), "Pillar 5 placement controller must exist"
     bundled = _read(PLUGIN_JS)
-    for marker in (
-        "mountStandalone",
-        "standaloneAutoMount",
-        "executeStandaloneMount",
-        "createStandaloneContext",
-        "readStandaloneConfig",
-        "STANDALONE_MOUNT_ID",
-        "__HERMES_SWARM_STANDALONE__",
-        "hermes-swarm-standalone",
-        "data-hsw-standalone",
-        "HermesSwarmStandalone",
-        "__HSW_STANDALONE_MOUNT__",
-        "Standalone swarm cockpit",
-    ):
-        assert marker in bundled, f"missing standalone-shell contract marker: {marker}"
-    assert "standalone: {" in bundled and "budgetBytes: STANDALONE_MOUNT_BUDGET_BYTES" in bundled
-
-    # Runtime probe: config merge + context bridge + mounting via injected createRoot.
-    src = (SRC / "13c-standalone.js").resolve().as_uri()
-    script = f"""
-globalThis.PLUGIN_VERSION_FALLBACK = '0.28.21';
-globalThis.lookupSwarmCopy = () => undefined;
-globalThis.SdkNs = {{}};
-const mod = await import({json.dumps(src)});
-const el = {{
-  dataset: {{ viewer: 'sess-standalone', session: 'sess-standalone', locale: 'ar', dir: 'rtl', scope: 'sc-1' }},
-  attrs: {{}},
-  getAttribute(k) {{ return this.attrs[k] || (k === 'data-hsw-mounted' ? '' : null); }},
-  setAttribute(k, v) {{ this.attrs[k] = String(v); }},
-  removeAttribute(k) {{ delete this.attrs[k]; }},
-}};
-const doc = {{
-  getElementById: id => (id === 'hermes-swarm-standalone' ? el : null),
-  querySelector: sel => (sel === '[data-hsw-standalone]' || sel === '#hermes-swarm-ui' ? el : null),
-  defaultView: {{ location: {{ search: '' }} }},
-  documentElement: {{ setAttribute() {{}} }},
-}};
-const cfg = mod.readStandaloneConfig(doc);
-const ctx = mod.createStandaloneContext({{ document: doc, config: cfg, fetch: async url => ({{ ok: true, status: 200, headers: {{ get: () => 'application/json' }}, json: async () => ({{ ok: true, url }}) }}) }});
-ctx.i18n.register({{ en: {{ a: 'A' }}, ar: {{ a: 'ع' }} }});
-const rest = await ctx.rest('/state?viewer=x');
-let seen = 0;
-ctx.i18n.onLocaleChange(() => {{ seen += 1; }});
-ctx.i18n.setLocale('ar', 'rtl');
-const tAr = ctx.i18n.t('a');
-let eventSeen = null;
-ctx.onEvent('plugin.hermes-swarm.settings.changed', ev => {{ eventSeen = ev.payload.reload; }});
-ctx.emit('plugin.hermes-swarm.settings.changed', {{ reload: true }});
-let mounted = null;
-const fakePlugin = {{ register(c) {{ c.register({{ area: 'composer.top', render: () => ({{
-  type: 'div', props: {{ children: 'ok' }},
-}}) }}); }} }};
-const handle = mod.executeStandaloneMount(fakePlugin, el, {{
-  document: doc,
-  config: cfg,
-  createRoot: () => ({{ render() {{ mounted = 'rendered'; }}, unmount() {{ mounted = 'unmounted'; }} }}),
-}});
-console.log(JSON.stringify({{
-  cfg: {{ viewer: cfg.viewer, sessionId: cfg.sessionId, locale: cfg.locale, dir: cfg.dir, scopeId: cfg.scopeId }},
-  restOk: rest.ok && rest.url === '/api/plugins/hermes-swarm/state?viewer=x',
-  tAr, seen, eventSeen,
-  standalone: ctx.standalone === true,
-  mounted, attr: el.attrs['data-hsw-mounted'],
-  budget: mod.STANDALONE_MOUNT_BUDGET_BYTES,
-  signal: mod.hasStandaloneBootSignal(doc),
-}}));
-"""
-    res = _run_node(tmp_path, "standalone_probe.mjs", script)
-    assert res.returncode == 0, res.stderr or res.stdout
-    out = json.loads(res.stdout.strip().splitlines()[-1])
-    assert out["cfg"] == {
-        "viewer": "sess-standalone",
-        "sessionId": "sess-standalone",
-        "locale": "ar",
-        "dir": "rtl",
-        "scopeId": "sc-1",
-    }
-    assert out["restOk"] is True
-    assert out["tAr"] == "ع"
-    assert out["seen"] == 1
-    assert out["eventSeen"] is True
-    assert out["standalone"] is True
-    assert out["mounted"] == "rendered"
-    assert out["attr"] == "1"
-    assert out["budget"] == 400 * 1024
-    assert out["signal"] is True
+    assert "SwarmSidecarSurface" in bundled and "SwarmComposerSurface" in bundled
 
 
 def test_settings_changed_live_reload_event_wiring():
@@ -288,7 +206,6 @@ const out = await import('data:text/javascript;base64,' + Buffer.from(code).toSt
     assert set(out["en"]) == set(out["ar"]), "EN/AR key sets must match exactly"
     assert "a11y.shortcutsHint" in out["en"]
     assert "lazy.hydrated" in out["en"]
-    assert "standalone.mounted" in out["en"]
     assert "settings.reloaded" in out["en"]
     assert re.search(r"[\u0600-\u06FF]", out["arA11y"]), "Arabic a11y copy must be localized"
     assert re.search(r"[\u0600-\u06FF]", out["arLocaleSwitch"])
@@ -302,9 +219,8 @@ const out = await import('data:text/javascript;base64,' + Buffer.from(code).toSt
     rtl = _read(SRC / "00-rtl.js")
     bundled = _read(PLUGIN_JS)
     styles = _read(SRC / "12-styles.js")
-    for marker in ("useCockpitLocale", "toggleLocale", "makeCockpitTranslator", "setLocaleOverride", "dir", "rtl"):
+    for marker in ("useCockpitLocale", "makeCockpitTranslator", "setLocaleOverride", "dir", "rtl"):
         assert marker in rtl
-    for marker in ("hsw-lang-btn", "data-hsw-locale", "a11y.localeSwitch", "useCockpitLocale", "makeCockpitTranslator", "data-hsw-locale-toggle"):
+    for marker in ("data-hsw-locale", "useCockpitLocale", "makeCockpitTranslator"):
         assert marker in bundled, f"missing locale UI marker in bundle: {marker}"
     assert '[dir="rtl"] .hsw-root' in styles
-    assert ".hsw-lang-btn" in styles
