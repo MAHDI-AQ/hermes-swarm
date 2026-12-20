@@ -283,24 +283,25 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId, uiKey, expanded }
           ? committedRef.current.data.members.find(m => m && (m.session === sid || m.tip_session_id === sid))
           : null
       const effScope = (memMatch && memMatch.scope_id) || targetScope
-      const cacheKey = `${viewer || ''}|${(memMatch && memMatch.session) || sid}|${effScope || ''}`
+      const memberSid = (memMatch && memMatch.session) || sid
+      const cacheKey = laneCacheKey(viewer, memberSid, effScope, storedSessionId)
       const cached = txCacheByKey.get(cacheKey)
       const prevHead = Number((cached && cached.head) || 0)
       const mergedOk = tail.length > 0 && Boolean(cached && cached.ok)
       if (mergedOk) {
         const merged = mergeTranscriptData(cached, { ok: true, items: tail, head: newHead }, cacheKey, { isIncremental: true })
         if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-          SdkQueryClient.setQueryData([ID, 'lane', viewer, (memMatch && memMatch.session) || sid, effScope || ''], merged)
+          SdkQueryClient.setQueryData(laneQueryKey(viewer, memberSid, effScope, storedSessionId), merged)
         }
       }
       const lastTailId = tail.length ? Number((tail[tail.length - 1] && tail[tail.length - 1].id) || 0) : 0
       const hasHiddenToolRow = newHead > lastTailId && tail.some(it => Array.isArray(it.tool_calls) && it.tool_calls.length > 0)
       if (!mergedOk ? newHead > prevHead : hasHiddenToolRow) {
-        const notify = laneSyncListeners.get((memMatch && memMatch.session) || sid) || laneSyncListeners.get(sid)
+        const notify = laneSyncListeners.get(memberSid) || laneSyncListeners.get(sid)
         if (notify) notify()
       }
     },
-    [viewer, scopeId]
+    [viewer, scopeId, storedSessionId]
   )
 
   const curCommitted = committedRef.current.key === scopeKey ? committedRef.current.data : null
@@ -668,16 +669,37 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
   const handlePushPatch = useCallback(
     msg => {
       if (!msg || typeof msg !== 'object') return
-      const payload = msg.type === 'hello' ? msg.state : msg.data || msg.patch
-      if (payload && payload.ok === true) {
-        setLiveRoomData(payload)
-        if (!(payload.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
-          controller.notifyRoomAvailable()
+      if (msg.type === 'hello') {
+        const payload = msg.state
+        if (payload && payload.ok === true) {
+          setLiveRoomData(prev => reconcileStateData(prev, payload))
+          if (!(payload.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+            controller.notifyRoomAvailable()
+          }
+          return
         }
+        if (typeof refetchProbeRef.current === 'function') refetchProbeRef.current()
         return
       }
-      if (msg.type === 'hello' && typeof refetchProbeRef.current === 'function') {
-        refetchProbeRef.current()
+      if (msg.type === 'patch') {
+        setLiveRoomData(prev => {
+          const merged = mergeStatePatch(prev, msg)
+          if (merged && merged.ok === true) {
+            if (!(merged.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+              controller.notifyRoomAvailable()
+            }
+            return merged
+          }
+          const raw = msg.data || msg.patch
+          if (raw && raw.ok === true && !prev) {
+            if (!(raw.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+              controller.notifyRoomAvailable()
+            }
+            return raw
+          }
+          if (typeof refetchProbeRef.current === 'function') refetchProbeRef.current()
+          return prev
+        })
       }
     },
     [controller]

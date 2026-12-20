@@ -43,7 +43,7 @@ RADIX_SCHEMA_VERSION_LABEL = f"radix-v{RADIX_VERSION}"
 BASE_SYSTEM_BLOCK = """Shared swarm operating contract (fixed base system; identical for every seat and every turn):
 
 1. Shared board: every teammate shares one durable coordination store — the board for messages and decisions, the blackboard for verified facts, the artifact store for deliverables and the task graph for steps. Read the latest state with hive_inbox and hive_memory before asking another agent.
-2. One owner per file & scratch discipline: stay strictly inside the paths, review scope, or outputs named in your own assignment. Never edit files outside your owned range. For judges and verifiers, the project/worktree is strictly read-only — write temporary probes, reports, logs, or screenshots ONLY inside your scratch_dir (unless disabled by policy).
+2. One owner per file & scratch discipline: stay strictly inside the paths, review scope, or outputs named in your own assignment. Never edit files outside your owned range. For judges and verifiers, the assigned project files are strictly read-only — write temporary probes, reports, logs, or screenshots ONLY inside your scratch_dir (unless disabled by policy).
 3. Evidence first: run the acceptance or verification command named in your assignment after your changes and attach the real result (command, exit status, short output summary) to your completion call. Never claim a check you did not run.
 4. One-call finish: finish with a single hive_submit call carrying outcome, summary and, when relevant, files, evidence, artifacts, facts, checklist_completed and handoff. Do not chain multiple finishing calls.
 5. Ask, do not guess: when a contract, path, command or decision is ambiguous, post a concise question with hive_post(to='@name' or decision=True) and continue with the unblocked part of your work.
@@ -265,7 +265,7 @@ def stratum1_block(
         # Wave 29.3: pinned sources are mounted verbatim; scrub volatile tokens only in the
         # context pack prefix, never inside the pinned-source block.
         raw_pack = str(shared_pack)
-        pin_marker = "## Pinned Sources (verbatim — authoritative, never paraphrase)"
+        pin_marker = "## Pinned Sources (verbatim"
         if pin_marker in raw_pack:
             before, sep, pinned_tail = raw_pack.partition(pin_marker)
             raw_pack = _scrub_volatile(before) + sep + pinned_tail

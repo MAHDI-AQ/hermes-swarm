@@ -3438,6 +3438,23 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
   )
 }
 
+// UX5-07: ban legacy dark-only rgba(42,30,10,...) and standalone rgb(11,11,12) outside token definitions (lines 1-64) in 12-styles.js
+{
+  const rawStyleLines = readFileSync(join(HERE, '..', 'src', '12-styles.js'), 'utf8').split(/\r?\n/)
+  const bodyLines = rawStyleLines.slice(64)
+  const darkLeaks = []
+  bodyLines.forEach((line, idx) => {
+    const clean = line.replace(/\/\*[\s\S]*?\*\//g, '')
+    if (/rgba\(\s*42\s*,\s*30\s*,\s*10\s*,/.test(clean) || /(?<!#)\brgb\(\s*11\s*,\s*11\s*,\s*12\s*\)/.test(clean)) {
+      darkLeaks.push(`${idx + 65}:${clean.trim().slice(0, 60)}`)
+    }
+  })
+  check('UX5-07: zero dark rgba(42,30,10,...) or standalone rgb(11,11,12) outside lines 1-64 of 12-styles.js',
+    darkLeaks.length === 0,
+    `leaks=${darkLeaks.length}: ${darkLeaks.slice(0, 5).join(' | ')}`
+  )
+}
+
 // Iter-3B P0 / MF-13: behavioral mount test for SwarmCompanionPill (open room vs empty room)
 {
   queryHandler = () => ({ data: { ok: false, error: 'no swarm room in this session yet' }, isError: false })

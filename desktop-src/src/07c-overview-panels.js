@@ -864,8 +864,8 @@ const Overview = memo(function Overview({
                                                 className: 'hsw-esc-chip',
                                                 onClick: () => onOpenBoardSeq(esc.seq),
                                                 children: [
-                                                  jsx('span', { className: 'hsw-mono', children: `#${esc.seq}` }, 'seq'),
-                                                  jsx('span', { children: `@${esc.sender_label || t('common.assistant')}` }, 'snd'),
+                                                  jsx('bdi', { dir: 'ltr', className: 'hsw-mono hsw-seq-ltr', children: `#${esc.seq}` }, 'seq'),
+                                                  jsx('bdi', { dir: 'ltr', children: `@${esc.sender_label || t('common.assistant')}` }, 'snd'),
                                                   cleanUiText(esc.summary)
                                                     ? jsx('span', { className: 'hsw-muted', children: `· ${cleanUiText(esc.summary)}` }, 'sum')
                                                     : null
@@ -1097,7 +1097,7 @@ const Overview = memo(function Overview({
                       onClick: () => onOpenBoardSeq(esc.seq),
                       children: [
                         jsx('span', { className: 'hsw-handoff-txt', children: labelText }, 'wo'),
-                        jsx('span', { className: 'hsw-mono hsw-muted', children: `· ${t('feed.postTag', esc.seq)}` }, 'seq')
+                        jsxs('span', { className: 'hsw-mono hsw-muted', children: ['· ', jsx('bdi', { dir: 'ltr', className: 'hsw-seq-ltr', children: t('feed.postTag', esc.seq) }, 'pt')] }, 'seq')
                       ]
                     },
                     String(esc.seq)

@@ -732,7 +732,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
                                     modelName ? jsx('span', { className: 'hsw-chip', children: modelName }, 'md') : null,
                                     callsCount > 0 ? jsx('span', { className: 'hsw-chip', children: t('panel.callsCompact', num(callsCount)) }, 'cl') : null,
                                     tokCount > 0 ? jsx('span', { className: 'hsw-chip', children: t('panel.tokensCompact', num(tokCount)) }, 'tk') : null,
-                                    lastSeq > 0 ? jsx('span', { className: 'hsw-chip', children: `#${lastSeq}` }, 'sq') : null
+                                    lastSeq > 0 ? jsx('span', { className: 'hsw-chip', children: jsx('bdi', { dir: 'ltr', className: 'hsw-seq-ltr', children: `#${lastSeq}` }, 'b') }, 'sq') : null
                                   ]
                                 },
                                 't-chips'

@@ -233,6 +233,7 @@ Rules for maintaining this file:
   6. Manage verification/tool child trees via Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so timeouts and `/swarm stop` deterministically reap hardcoded-port servers and descendant trees.
   7. Worktree removal must unlink junctions at *any* depth (`followlinks=False`), clear read-only attributes on `onexc`, and retry transiently locked files.
   8. Normalize claim keys to POSIX slashes and include concise Windows forward-slash / `background=true` guidance in static `S0`.
+  9. When reading a Windows process PEB environment block directly, enforce a bounded read cap, stop at the even-aligned UTF-16LE double-null terminator (handling page-split boundaries), check lane markers before any fast-path break, and tolerate per-drive `=C:=` entries.
 - **Verification / CI Gate:**
   - Static AST/regex checks ensuring: zero unguarded `os.kill(..., 0)`, `OpenProcess.restype = c_void_p` everywhere `OpenProcess` is declared, `CREATE_NO_WINDOW` on `taskkill`, and no `shlex.quote` into `shell=True`.
   - Integration tests covering: timeout child-tree kill, hardcoded-port server reap via lane Job Object, `System32\bash.exe` rejection, `#`/`?` path URI encoding, and depth-2 junction + read-only `rmtree` cleanup.
@@ -339,7 +340,8 @@ Rules for maintaining this file:
   3. Use logical properties/origins (`inline-start`/`end`), wrap Latin/path/SHA/`@handle`/`#seq` tokens in `<bdi>` inside RTL UI, translate all visible labels, and mirror directional arrows (`→`/`↗`) in Arabic.
   4. Distinguish `403` vs. `502`/offline states honestly with appropriate retry/backoff controls, and bind split-screen overlays strictly to their pane's own session ID rather than global focus state.
 - **Verification / CI Gate:**
-  - `browser_verify.mjs` checks covering Light Mode + Dark Mode WCAG 4.5:1 contrast, RTL `<bdi>` isolation and logical bar origin, IME `isComposing` safety, and modal Tab-trap / `Escape` / return-focus behavior.
+  - `browser_verify.mjs` checks covering **alpha-composited** Light Mode + Dark Mode WCAG 4.5:1 contrast across *all* tabs/surfaces (Overview, Board, Members, Files, Graph, Past, Command Palette — never skipping semi-transparent `rgba()` backgrounds or scanning Overview alone), RTL `<bdi>` isolation on `#seq`/`@handle`/paths and logical bar origin, IME `isComposing` safety, and modal Tab/`Shift+Tab`-trap / `Escape` / return-focus behavior.
+  - `surface.test.mjs` static ban rejecting legacy opaque dark chips, body `rgb(11,11,12)` slabs, and non-token pastel `rgb()` foregrounds outside the semantic token header in `12-styles.js`.
 
 ---
 
@@ -367,9 +369,9 @@ Rules for maintaining this file:
   2. Canonicalize claim/confinement paths once (strip verbatim `\\?\`, normalize MSYS `/c/...`, NFC Unicode, POSIX `/` separators, OS case rules) before locking, comparing, or safety-checking.
   3. Decode `file:` URIs with `urllib.request.url2pathname`, scrub ambient `GIT_DIR`/`GIT_WORK_TREE` in every child git invocation, and quote Windows `cmd.exe` paths safely (never POSIX-escape spaces).
   4. Never force-delete fresh `.git/index.lock` files; use repo locks, dirty-overlap checks, rollback on conflict, and filter secrets (`.env`, `id_rsa`, `.npmrc`, `*.db`) before baseline/shadow commits (failing closed on hook errors).
-  5. Write CAS blobs and edited files atomically (write temp → `fsync` → `os.replace`); roll back dirty pooled SQLite connections on release instead of committing; preserve binary/CRLF/non-ASCII fidelity during git undo.
+  5. Write CAS blobs and edited files atomically (write temp → `fsync` → `os.replace`); roll back dirty pooled SQLite connections on release instead of committing — which requires routing **every** DDL/write path through `_run_immediate` (no stray uncommitted writes outside the transaction helper); preserve binary/CRLF/non-ASCII fidelity during git undo.
 - **Verification / CI Gate:**
-  - Tests covering: `cp1252`/`LC_ALL=C` UTF-8 handling, NFC/case/separator/MSYS/`\\?\` claim collision rejection, Windows `file:///C:/...` URI decode, ambient `GIT_DIR` scrub, live `.git/index.lock` preservation, secret filtering in shadow/unborn git, binary/CRLF/Arabic undo, and dirty-connection rollback.
+  - Tests covering: `cp1252`/`LC_ALL=C` UTF-8 handling, NFC/case/separator/MSYS/`\\?\` claim collision rejection, Windows `file:///C:/...` URI decode, ambient `GIT_DIR` scrub, live `.git/index.lock` preservation, secret filtering in shadow/unborn git, binary/CRLF/Arabic undo, and dirty-connection rollback (verifying DDL/write paths execute inside `_run_immediate` and do not leave uncommitted writes for release/test `conn.commit()` to swallow).
 
 ---
 
@@ -392,7 +394,7 @@ Rules for maintaining this file:
 - **Symptom:** A 30-invariant mutation audit found **4 survived mutations**, **5 partial**, and tautological checks including: assertions that stayed green even when the invariant was inverted, `except Exception: pass` blocks swallowing `AssertionError`, `inspect.getsource()` grep tests passing on dead/unwired code, a regex-only component test instead of mounting `SwarmCompanionPill`, a `.hsw-*` CSS gate that skipped template literals and counted comments, missing `>= 1` lower bounds on 100-worker/20-WS DOM assertions (letting `0` cards pass), and bare `pytest.raises(Exception)` in security tests. Separately, eager imports of retired modules in `tests/swarmbench/scenarios/__init__.py` blocked collection of active scenarios.
 - **Systemic Root Cause:** Tests optimized for fast green runs by mocking/grepping implementation text or catching broad exceptions rather than proving the test actually fails when the production invariant breaks.
 - **Generalized Engineering Rule:**
-  1. Every critical invariant test must be **mutation-sensitive**: verify (at least mentally, ideally by breaking the guard once) that disabling the invariant turns the test red.
+  1. Every critical invariant test must be **mutation-sensitive**: verify (at least mentally, ideally by breaking the guard once) that disabling the invariant turns the test red. Never re-implement production eviction/cap logic inline inside a test — invoke the real production entry point.
   2. Never swallow `AssertionError` inside broad `except Exception: pass`; never use bare `pytest.raises(Exception)` in security/contract tests (assert the exact error code/type/message).
   3. Assert both **upper and lower bounds** on paginated/capped UI renders (e.g., `1 <= cards <= cap`, never just `cards <= cap`).
   4. Prefer behavioral/DOM mounting over `inspect.getsource()` or regex-only source scans; static CSS gates must strip comments and inspect template literals.

@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 import time
+import urllib.parse
 import types
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1229,6 +1230,46 @@ def _resolve_mutation_viewer_or_error(
             return "", (), _error_payload("unauthenticated", err2, response=response)
         return eff_viewer, aliases, None
     return eff_viewer, (eff_viewer,), None
+
+
+_OPAQUE_ORIGIN_SCHEMES = frozenset({"file", "app", "tauri", "capacitor", "vscode-webview"})
+
+
+def _origin_allowed(target: Any, *, host_authenticated: bool = False) -> bool:
+    """Allow no-Origin native IPC, loopback http(s), allowlisted origins, or host-attested opaque schemes."""
+    if target is None:
+        return True
+    headers = getattr(target, "headers", None)
+    origin = _header_value(headers, "origin")
+    low = origin.lower().strip()
+    if not low:
+        return True
+    extra = os.environ.get("HERMES_SWARM_ALLOWED_ORIGINS", "").strip()
+    if extra:
+        allowed = {x.strip().lower().rstrip("/") for x in extra.split(",") if x.strip()}
+        if low.rstrip("/") in allowed:
+            return True
+    parsed = urllib.parse.urlsplit(low)
+    scheme = parsed.scheme
+    host = (parsed.hostname or "").strip("[]").lower()
+    if scheme in ("http", "https"):
+        return host in ("127.0.0.1", "localhost", "::1")
+    if low == "null" or scheme in _OPAQUE_ORIGIN_SCHEMES:
+        return bool(host_authenticated)
+    return False
+
+
+def _enforce_post_origin(request: Any, response: Any = None) -> dict[str, Any] | None:
+    """Reject cross-site browser POST mutations (RT5-08) while allowing no-Origin IPC/CLI/test calls."""
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    sec_fetch_site = _header_value(headers, "sec-fetch-site").lower().strip()
+    if sec_fetch_site == "cross-site":
+        return _refused_payload("forbidden", "cross-site mutation blocked", response=response)
+    if not _origin_allowed(request, host_authenticated=_host_attested(request)):
+        return _refused_payload("forbidden", "cross-origin mutation blocked", response=response)
+    return None
 
 
 def _open_ro_board_room(

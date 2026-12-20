@@ -125,7 +125,7 @@ def run(room, case: Case) -> None:
     unlimited_review = warden.review(
         {"steward": "coach", "target_path": ".swarm/roles/coder.memory.md", "content": long_role},
         project_root=str(room.project),
-        config={"role_memory_soft_lines": 0},
+        config={"role_memory_soft_lines": 0, "rsi_mode": "canary_auto"},
     )
     case.check("role_memory_zero_skips_compaction", unlimited_review.get("allowed") is True and unlimited_review.get("compacted") is False and len(str(unlimited_review.get("proposal", {}).get("content") or "").splitlines()) == 47, as_json({k: unlimited_review.get(k) for k in ("allowed", "compacted")}))
     case.check("rsi_budget_zero_is_off_not_error", warden.resolve_rsi_max_budget_share(0) == 0.0 and warden.resolve_rsi_max_budget_share(0.05) == 0.05, "budget share")

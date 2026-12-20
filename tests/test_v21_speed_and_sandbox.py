@@ -108,11 +108,14 @@ def test_v21_lockstep_and_worktree_cwd_safe_and_venv_readonly(v21_env):
     try:
         st_c = bus.step_create(conn, "sw-v21-wt", "coder-1", role_profile="coder")
         conn.execute("UPDATE steps SET status='active', child_session='sess_v21_c1' WHERE scope_id=? AND step_id=?", ("sw-v21-wt", st_c))
+        conn.commit()
         bus.roster_upsert(conn, "sw-v21-wt", "sess_v21_c1", role_name="coder-1", role_profile="coder", state="active")
         conn.execute("UPDATE roster SET worktree_path=? WHERE scope_id=? AND child_session=?", (str(wt_path), "sw-v21-wt", "sess_v21_c1"))
+        conn.commit()
 
         st_v = bus.step_create(conn, "sw-v21-wt", "verifier-1", role_profile="verifier")
         conn.execute("UPDATE steps SET status='active', child_session='sess_v21_v1' WHERE scope_id=? AND step_id=?", ("sw-v21-wt", st_v))
+        conn.commit()
         bus.roster_upsert(conn, "sw-v21-wt", "sess_v21_v1", role_name="verifier-1", role_profile="verifier", state="active")
         conn.commit()
     finally:
@@ -226,6 +229,7 @@ def test_v21_handback_integrate_domain_profile_campaign_and_noncode_evidence(v21
         # Non-code briefer hive_submit with wc/attachments evidence
         st_br = bus.step_create(conn, "sw-v21-int", "briefer-1", role_profile="briefer")
         conn.execute("UPDATE steps SET status='active', child_session='sess_v21_br' WHERE scope_id=? AND step_id=?", ("sw-v21-int", st_br))
+        conn.commit()
         bus.roster_upsert(conn, "sw-v21-int", "sess_v21_br", role_name="briefer-1", role_profile="briefer", state="active")
         conn.commit()
     finally:

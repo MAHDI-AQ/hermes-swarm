@@ -1244,13 +1244,15 @@ def register_lane_scratch(scope_id: str, session_id: str, path: str) -> bool:
 
 
 def forget_lane_scratch(scope_id: str, session_id: str) -> int:
-    """Drop cached scratch directories for a finished lane (LEAK-06)."""
+    """Drop cached scratch directories for a finished lane (and scope once last lane exits)."""
     sid = str(scope_id or "").strip()
     cs = str(session_id or "").strip()
     if not (sid and cs):
         return 0
     with _SWEEP_LOCK:
         removed = _LANE_SCRATCH.pop((sid, cs), None)
+        if not any(k[0] == sid for k in _LANE_SCRATCH):
+            _SCOPE_SCRATCH.pop(sid, None)
         return len(removed) if removed else 0
 
 

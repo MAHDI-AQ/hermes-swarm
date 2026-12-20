@@ -133,9 +133,12 @@ _SHELL_WRAPPER_NAMES: frozenset[str] = frozenset({
     "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish",
     "powershell", "pwsh", "cmd",
 })
-_INTERP_NAMES: frozenset[str] = frozenset({"python", "python3", "py", "node"})
+_PYTHON_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$", re.IGNORECASE)
+_NODE_INTERP_RE = re.compile(r"^(?:node|nodejs)$", re.IGNORECASE)
 _INTERP_EXEC_RE = re.compile(
-    r"\b(?:subprocess|os\.system|os\.popen|popen|check_call|check_output|execsync|execfile|spawn|spawnsync|child_process)\b",
+    r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|pty\.spawn|popen|"
+    r"check_call|check_output|execsync|execfile|spawn|spawnsync|child_process|"
+    r"execvp|execve|execl)\b",
     re.IGNORECASE,
 )
 _IAC_TOOL_WORD_RE = re.compile(
@@ -196,6 +199,13 @@ def _strip_obfuscation_escapes(text: str) -> str:
     return "".join(out)
 
 
+def _unwrap_single_token_quotes(expr: str) -> str:
+    s = str(expr or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1].strip()
+    return s
+
+
 def _extract_command_substitutions(text: str) -> list[str]:
     """Extract ``$(...)`` and command-like `` `...` `` bodies outside single quotes."""
     subs: list[str] = []
@@ -227,6 +237,7 @@ def _extract_command_substitutions(text: str) -> list[str]:
                     depth -= 1
                 j += 1
             inner = text[i + 2 : j - 1].strip() if depth == 0 else text[i + 2 :].strip()
+            inner = _unwrap_single_token_quotes(inner)
             if inner:
                 subs.append(inner)
             i = j
@@ -234,9 +245,10 @@ def _extract_command_substitutions(text: str) -> list[str]:
         if not in_single and ch == "`":
             j = text.find("`", i + 1)
             if j > i + 1:
-                inner = text[i + 1 : j].strip()
+                inner = _unwrap_single_token_quotes(text[i + 1 : j])
+                inner_norm = _strip_obfuscation_escapes(inner)
                 # Distinguish POSIX backtick command substitution from PS char escapes (e.g. p`w`s`h).
-                if inner and (any(c.isspace() for c in inner) or _IAC_TOOL_WORD_RE.search(inner)):
+                if inner and (any(c.isspace() for c in inner_norm) or _IAC_TOOL_WORD_RE.search(inner_norm)):
                     subs.append(inner)
                     i = j + 1
                     continue
@@ -312,16 +324,30 @@ def _extract_wrapper_payload(tokens: list[str], raw_segment: str) -> tuple[list[
                 continue
             break
         return [], False
-    if head in _INTERP_NAMES:
+    is_py = bool(_PYTHON_INTERP_RE.match(head))
+    is_node = bool(_NODE_INTERP_RE.match(head))
+    if is_py or is_node:
         body = ""
         for idx, tok in enumerate(args):
-            if (head.startswith("py") and tok == "-c") or (
-                head == "node" and tok in ("-e", "--eval", "-p", "--print")
-            ):
-                if idx + 1 < len(args):
+            if is_py:
+                if tok == "-c":
                     body = " ".join(args[idx + 1 :])
-                break
-        if body and _IAC_TOOL_WORD_RE.search(body) and _INTERP_EXEC_RE.search(body):
+                    break
+                if tok.startswith("-c") and len(tok) > 2:
+                    body = " ".join([_unwrap_single_token_quotes(tok[2:]), *args[idx + 1 :]])
+                    break
+            else:
+                if tok in ("-e", "--eval", "-p", "--print"):
+                    body = " ".join(args[idx + 1 :])
+                    break
+                if tok.startswith(("--eval=", "--print=")):
+                    body = " ".join([_unwrap_single_token_quotes(tok.split("=", 1)[1]), *args[idx + 1 :]])
+                    break
+                if (tok.startswith("-e") or tok.startswith("-p")) and not tok.startswith("--") and len(tok) > 2:
+                    body = " ".join([_unwrap_single_token_quotes(tok[2:]), *args[idx + 1 :]])
+                    break
+        body_norm = _strip_obfuscation_escapes(body)
+        if body_norm and _IAC_TOOL_WORD_RE.search(body_norm) and _INTERP_EXEC_RE.search(body_norm):
             return [], True
     return [], False
 
@@ -419,10 +445,17 @@ def _strip_wrappers(tokens: list[str]) -> list[str]:
     return toks
 
 
+_POSIX_INLINE_RE = re.compile(
+    r"^\s*(?:(?:sudo|env|command|nohup|exec)\s+)*(?:bash|sh|zsh|dash|ksh|mksh|ash|fish)\s+(?:-[A-Za-z-]+\s+)*(?:-[A-Za-z]*c[A-Za-z]*|--command)\b",
+    re.IGNORECASE,
+)
+
+
 def _split_tokens(segment: str) -> list[str]:
+    use_posix = (os.name != "nt") or bool(_POSIX_INLINE_RE.match(segment))
     try:
-        toks = shlex.split(segment, posix=(os.name != "nt"))
-        if os.name == "nt":
+        toks = shlex.split(segment, posix=use_posix)
+        if not use_posix:
             toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in toks]
         return toks
     except ValueError:
@@ -544,7 +577,7 @@ def _helm_like(tokens: list[str]) -> dict[str, Any]:
         return {"tool": "helm", "verb": "repo", "subverb": sub, "decision": decision, "reason": f"helm repo {sub or '?'} is {'read-only' if allowed else 'config-mutating'}"}
     if verb == "dependency":
         sub = args[idx + 1].lower() if idx + 1 < len(args) else ""
-        allowed = sub in ("list", "ls", "build", "update")
+        allowed = sub in ("list", "ls")
         decision = _ALLOW if allowed else _MUTATE
         return {"tool": "helm", "verb": "dependency", "subverb": sub, "decision": decision, "reason": f"helm dependency {sub}"}
     if not verb:
@@ -654,8 +687,9 @@ def classify_segment(segment: str, *, _depth: int = 0) -> dict[str, Any]:
         return {"segment": raw, "is_iac": False, "tool": "", "verb": "", "subverb": "", "decision": DECISION_PASS, "reason": "empty"}
     nested_results: list[dict[str, Any]] = []
     subs = _extract_command_substitutions(raw)
+    norm_raw = _strip_obfuscation_escapes(raw)
     if subs:
-        if _depth >= _MAX_RECURSION_DEPTH and _IAC_TOOL_WORD_RE.search(raw):
+        if _depth >= _MAX_RECURSION_DEPTH and _IAC_TOOL_WORD_RE.search(norm_raw):
             return {
                 "segment": raw, "is_iac": True, "tool": "shell", "verb": "nested",
                 "subverb": "", "decision": _MUTATE, "allowed": False,
@@ -663,7 +697,6 @@ def classify_segment(segment: str, *, _depth: int = 0) -> dict[str, Any]:
             }
         for sub in subs:
             nested_results.extend(_classify_command_inner(sub, _depth=_depth + 1))
-    norm_raw = _strip_obfuscation_escapes(raw)
     tokens = _strip_wrappers(_split_tokens(norm_raw))
     if not tokens:
         return _pick_nested_or_pass(raw, nested_results)
@@ -676,7 +709,7 @@ def classify_segment(segment: str, *, _depth: int = 0) -> dict[str, Any]:
         }
     if payloads:
         if _depth >= _MAX_RECURSION_DEPTH:
-            if _IAC_TOOL_WORD_RE.search(" ".join(payloads)):
+            if _IAC_TOOL_WORD_RE.search(_strip_obfuscation_escapes(" ".join(payloads))):
                 return {
                     "segment": raw, "is_iac": True, "tool": _basename(_strip_obfuscation_escapes(tokens[0])),
                     "verb": "nested", "subverb": "", "decision": _MUTATE, "allowed": False,

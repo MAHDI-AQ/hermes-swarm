@@ -8,7 +8,7 @@ Owns three additive layers over ``session_lineage.db``:
 """
 from __future__ import annotations
 
-import collections, contextlib, hashlib, json, os, re, sqlite3, tempfile, threading, time
+import collections, contextlib, hashlib, json, os, re, sqlite3, tempfile, threading, time, weakref
 from pathlib import Path
 from typing import Any
 
@@ -1969,7 +1969,7 @@ CROSS_PROFILE_LOCK_NAME = "hermes-swarm.lock"
 CROSS_PROFILE_LOCK_DIRNAME = "hermes-swarm-locks"
 _CROSS_PROFILE_LOCK_STALE_S = 60.0
 _CROSS_PROFILE_RLOCKS_GUARD = threading.Lock()
-_CROSS_PROFILE_RLOCKS: dict[str, threading.RLock] = {}
+_CROSS_PROFILE_RLOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _CROSS_PROFILE_DEPTH: dict[str, int] = {}
 
 

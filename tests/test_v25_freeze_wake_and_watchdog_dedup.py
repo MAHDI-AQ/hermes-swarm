@@ -343,6 +343,7 @@ def _watchdog_scope(env, *, now_ts: float) -> int:
         scope_id=env.root,
     )
     conn.execute("UPDATE scopes SET created_ts=? WHERE scope_id=?", (now_ts - 200.0, env.root))
+    conn.commit()
     bus.roster_upsert(conn, env.root, COORD, role_name="coordinator", role_profile="coordinator", parent_session=PRIMARY)
     bus.roster_park(conn, env.root, COORD, next_state="waiting")
     step_id = bus.step_create(

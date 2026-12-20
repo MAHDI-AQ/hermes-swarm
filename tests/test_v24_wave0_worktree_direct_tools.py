@@ -527,6 +527,7 @@ def test_nc22_nc16_nc18_nc27_nc6_loop_driver_hardening(wave0_env, monkeypatch):
         edges=[{"when": "failed", "action": "warm_reassign", "target": "@coder-1", "brief": "Fix bug", "max_loops": 2}],
     )
     conn.execute("UPDATE steps SET status='failed', child_session='sess_qa' WHERE scope_id=? AND step_id=?", (scope_id, st_qa))
+    conn.commit()
     bus.roster_upsert(conn, scope_id, "sess_qa", role_name="qa-1", role_profile="verifier", state="waiting")
     conn.execute("UPDATE roster SET state='waiting' WHERE scope_id=? AND child_session='sess_c1'", (scope_id,))
     conn.commit()
@@ -559,6 +560,7 @@ def test_nc22_nc16_nc18_nc27_nc6_loop_driver_hardening(wave0_env, monkeypatch):
     # 4. NC-27: Coordinator lookup selects newest active/standby/waiting coordinator (not stale old one)
     bus.roster_upsert(conn, scope_id, "sess_coord_old", role_name="coordinator-old", role_profile="coordinator", state="waiting")
     conn.execute("UPDATE roster SET started_ts = 100.0 WHERE scope_id=? AND child_session='sess_coord_old'", (scope_id,))
+    conn.commit()
     bus.roster_upsert(conn, scope_id, "sess_coord_new", role_name="coordinator-new", role_profile="coordinator", state="active")
     conn.execute("UPDATE roster SET started_ts = 200.0 WHERE scope_id=? AND child_session='sess_coord_new'", (scope_id,))
     conn.commit()

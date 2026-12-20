@@ -5181,115 +5181,148 @@ try {
   if ((await ovTab.count()) > 0) await ovTab.click()
   await page.waitForTimeout(100)
 
-  const lightContrast = await page.evaluate(() => {
-    const root = document.documentElement
-    const prevTheme = root.getAttribute('data-theme')
-    const tokens = {
-      '--ui-bg-base': '#ffffff',
-      '--ui-bg-chrome': '#f4f4f6',
-      '--ui-bg-elevated': '#ececef',
-      '--ui-bg-card': '#ffffff',
-      '--ui-bg-secondary': '#f7f7f9',
-      '--ui-bg-tertiary': '#ececf0',
-      '--ui-bg-quaternary': '#e2e2e8',
-      '--ui-row-hover-background': 'rgba(17, 17, 19, 0.05)',
-      '--ui-text-primary': '#111113',
-      '--ui-text-secondary': '#3a3a42',
-      '--ui-text-tertiary': '#5c5c66',
-      '--ui-text-quaternary': '#767680',
-      '--ui-stroke-primary': 'rgba(17, 17, 19, 0.22)',
-      '--ui-stroke-secondary': 'rgba(17, 17, 19, 0.14)',
-      '--ui-stroke-tertiary': 'rgba(17, 17, 19, 0.08)',
-      '--ui-accent': '#1d4ed8',
-      '--ui-green': '#15803d',
-      '--ui-yellow': '#b45309',
-      '--ui-red': '#b91c1c',
-      '--ui-cyan': '#0369a1',
-      '--ui-blue': '#1d4ed8',
-      '--ui-orange': '#c2410c',
-      '--ui-purple': '#6d28d9',
-      'color-scheme': 'light'
-    }
-    const prevVals = {}
-    const prevBodyBg = document.body.style.backgroundColor
-    const prevTransitionStyle = document.createElement('style')
-    prevTransitionStyle.textContent = '.hsw-panel, .hsw-panel * { transition: none !important; animation: none !important; }'
-    document.head.appendChild(prevTransitionStyle)
-    root.setAttribute('data-theme', 'light')
-    document.body.style.backgroundColor = '#ffffff'
-    for (const [k, v] of Object.entries(tokens)) {
-      prevVals[k] = root.style.getPropertyValue(k)
-      root.style.setProperty(k, v)
-    }
-    void root.offsetHeight
-    const parseRgb = s => {
-      const str = String(s || '')
-      const mSrgb = str.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)/)
-      if (mSrgb) {
-        return [Number(mSrgb[1]) * 255, Number(mSrgb[2]) * 255, Number(mSrgb[3]) * 255, mSrgb[4] === undefined ? 1 : Number(mSrgb[4])]
+  const measureLightContrast = async (rootSel = '.hsw-panel') =>
+    page.evaluate(sel => {
+      const root = document.documentElement
+      const prevTheme = root.getAttribute('data-theme')
+      const tokens = {
+        '--ui-bg-base': '#ffffff',
+        '--ui-bg-chrome': '#f4f4f6',
+        '--ui-bg-elevated': '#ececef',
+        '--ui-bg-card': '#ffffff',
+        '--ui-bg-secondary': '#f7f7f9',
+        '--ui-bg-tertiary': '#ececf0',
+        '--ui-bg-quaternary': '#e2e2e8',
+        '--ui-row-hover-background': 'rgba(17, 17, 19, 0.05)',
+        '--ui-text-primary': '#111113',
+        '--ui-text-secondary': '#3a3a42',
+        '--ui-text-tertiary': '#5c5c66',
+        '--ui-text-quaternary': '#767680',
+        '--ui-stroke-primary': 'rgba(17, 17, 19, 0.22)',
+        '--ui-stroke-secondary': 'rgba(17, 17, 19, 0.14)',
+        '--ui-stroke-tertiary': 'rgba(17, 17, 19, 0.08)',
+        '--ui-accent': '#1d4ed8',
+        '--ui-green': '#15803d',
+        '--ui-yellow': '#b45309',
+        '--ui-red': '#b91c1c',
+        '--ui-cyan': '#0369a1',
+        '--ui-blue': '#1d4ed8',
+        '--ui-orange': '#c2410c',
+        '--ui-purple': '#6d28d9',
+        'color-scheme': 'light'
       }
-      const m = str.match(/rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\)/)
-      if (!m) return null
-      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])]
-    }
-    const lin = c => {
-      const v = c / 255
-      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
-    }
-    const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-    const contrast = (fg, bg) => {
-      const l1 = lum(fg)
-      const l2 = lum(bg)
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
-    }
-    const effectiveBg = el => {
-      let cur = el
-      while (cur && cur.nodeType === 1) {
-        const bg = parseRgb(getComputedStyle(cur).backgroundColor)
-        if (bg && bg[3] > 0.85) return bg
-        cur = cur.parentElement
+      const prevVals = {}
+      const prevBodyBg = document.body.style.backgroundColor
+      const prevTransitionStyle = document.createElement('style')
+      prevTransitionStyle.textContent = `${sel}, ${sel} * { transition: none !important; animation: none !important; }`
+      document.head.appendChild(prevTransitionStyle)
+      root.setAttribute('data-theme', 'light')
+      document.body.style.backgroundColor = '#ffffff'
+      for (const [k, v] of Object.entries(tokens)) {
+        prevVals[k] = root.style.getPropertyValue(k)
+        root.style.setProperty(k, v)
       }
-      return [255, 255, 255, 1]
-    }
-    const panel = document.querySelector('.hsw-panel')
-    let checked = 0
-    const fails = []
-    if (panel) {
-      for (const el of panel.querySelectorAll('*')) {
-        if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) continue
-        const directText = [...el.childNodes].filter(n => n.nodeType === 3 && n.textContent.trim()).map(n => n.textContent.trim()).join(' ')
-        if (!directText || /^[·|•/,()\-⌄⌃▸▾›‹↗↖→←✓⊘!]+$/.test(directText)) continue
-        const st = getComputedStyle(el)
-        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.5) continue
-        const rect = el.getBoundingClientRect()
-        if (rect.width === 0 || rect.height === 0) continue
-        const fg = parseRgb(st.color)
-        if (!fg) continue
-        const bg = effectiveBg(el)
-        const ratio = contrast(fg, bg)
-        checked++
-        if (ratio < 4.5) {
-          fails.push({ text: directText.slice(0, 24), cls: String(el.className || '').slice(0, 32), ratio: Number(ratio.toFixed(2)) })
+      void root.offsetHeight
+      const parseRgb = s => {
+        const str = String(s || '')
+        const mSrgb = str.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)/)
+        if (mSrgb) {
+          return [Number(mSrgb[1]) * 255, Number(mSrgb[2]) * 255, Number(mSrgb[3]) * 255, mSrgb[4] === undefined ? 1 : Number(mSrgb[4])]
+        }
+        const m = str.match(/rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\)/)
+        if (!m) return null
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])]
+      }
+      const blendOver = (src, dst) => {
+        const a = Math.max(0, Math.min(1, src[3]))
+        return [
+          src[0] * a + dst[0] * (1 - a),
+          src[1] * a + dst[1] * (1 - a),
+          src[2] * a + dst[2] * (1 - a),
+          1
+        ]
+      }
+      const lin = c => {
+        const v = c / 255
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+      }
+      const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+      const contrast = (fg, bg) => {
+        const l1 = lum(fg)
+        const l2 = lum(bg)
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+      }
+      // Full RGBA bottom-up alpha compositing across all ancestor layers (no skipped alpha <= 0.85)
+      const effectiveBg = el => {
+        const layers = []
+        let cur = el
+        while (cur && cur.nodeType === 1) {
+          const bg = parseRgb(getComputedStyle(cur).backgroundColor)
+          if (bg && bg[3] > 0) {
+            layers.push(bg)
+            if (bg[3] >= 0.999) break
+          }
+          cur = cur.parentElement
+        }
+        let acc = [255, 255, 255, 1]
+        for (let i = layers.length - 1; i >= 0; i--) {
+          acc = blendOver(layers[i], acc)
+        }
+        return acc
+      }
+      const container = document.querySelector(sel)
+      let checked = 0
+      const fails = []
+      if (container) {
+        for (const el of container.querySelectorAll('*')) {
+          if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) continue
+          const directText = [...el.childNodes].filter(n => n.nodeType === 3 && n.textContent.trim()).map(n => n.textContent.trim()).join(' ')
+          if (!directText || /^[·|•/,()\-⌄⌃▸▾›‹↗↖→←✓⊘!]+$/.test(directText)) continue
+          const st = getComputedStyle(el)
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.5) continue
+          const rect = el.getBoundingClientRect()
+          if (rect.width === 0 || rect.height === 0) continue
+          const rawFg = parseRgb(st.color)
+          if (!rawFg) continue
+          const bg = effectiveBg(el)
+          const fg = rawFg[3] < 0.999 ? blendOver(rawFg, bg) : rawFg
+          const ratio = contrast(fg, bg)
+          checked++
+          if (ratio < 4.5) {
+            fails.push({ text: directText.slice(0, 24), cls: String(el.className || '').slice(0, 32), ratio: Number(ratio.toFixed(2)) })
+          }
         }
       }
-    }
-    prevTransitionStyle.remove()
-    document.body.style.backgroundColor = prevBodyBg
-    if (prevTheme === null) root.removeAttribute('data-theme')
-    else root.setAttribute('data-theme', prevTheme)
-    for (const [k, v] of Object.entries(prevVals)) {
-      if (v) root.style.setProperty(k, v)
-      else root.style.removeProperty(k)
-    }
-    return { checked, failCount: fails.length, worst: fails.sort((a, b) => a.ratio - b.ratio).slice(0, 5) }
-  })
-  assertCheck(
-    'A11Y-01: Light Mode Overview meets WCAG AA 4.5:1 across visible text nodes',
-    lightContrast.checked > 0 && lightContrast.failCount === 0,
-    JSON.stringify(lightContrast)
-  )
+      prevTransitionStyle.remove()
+      document.body.style.backgroundColor = prevBodyBg
+      if (prevTheme === null) root.removeAttribute('data-theme')
+      else root.setAttribute('data-theme', prevTheme)
+      for (const [k, v] of Object.entries(prevVals)) {
+        if (v) root.style.setProperty(k, v)
+        else root.style.removeProperty(k)
+      }
+      return { checked, failCount: fails.length, worst: fails.sort((a, b) => a.ratio - b.ratio).slice(0, 5) }
+    }, rootSel)
 
-  // RTL <bdi> isolation check
+  for (const tabLabel of ['Overview', 'Board', 'Members', 'Files', 'Graph', 'Past']) {
+    const tabBtn = page.getByRole('tab', { name: new RegExp(`^${tabLabel}`, 'i') })
+    if ((await tabBtn.count()) > 0) {
+      await tabBtn.first().click()
+      await page.waitForTimeout(100)
+    }
+    const res = await measureLightContrast('.hsw-panel')
+    assertCheck(
+      `A11Y-01: Light Mode ${tabLabel} meets WCAG AA 4.5:1 (alpha-composited)`,
+      res.checked > 0 && res.failCount === 0,
+      JSON.stringify(res)
+    )
+  }
+
+  // Return to Overview for RTL <bdi> isolation + Palette modal contrast & Tab-trap checks
+  if ((await ovTab.count()) > 0) await ovTab.click()
+  await page.waitForTimeout(100)
+
+  // RTL <bdi> isolation check (MF5-13: >= 4 isolated <bdi dir="ltr"> elements incl. #seq or @handle)
   await page.evaluate(() => {
     window.__HSW_TEST.setLocale('ar', 'rtl')
     window.__HSW_TEST.setWidth(352)
@@ -5301,33 +5334,42 @@ try {
       const st = getComputedStyle(el)
       return st.direction !== 'ltr' || !st.unicodeBidi.includes('isolate')
     })
-    return { count: bdis.length, badCount: bad.length }
+    const hasSeqOrHandle = bdis.some(el => /(@\S+|#\d+)/.test(el.textContent || ''))
+    return { count: bdis.length, badCount: bad.length, hasSeqOrHandle }
   })
   assertCheck(
-    'A11Y-06: RTL Arabic cockpit wraps identifiers in <bdi dir="ltr"> with unicode-bidi: isolate',
-    rtlBdi.count > 0 && rtlBdi.badCount === 0,
+    'A11Y-06: RTL Arabic cockpit wraps >=4 identifiers (incl. @handle/#seq) in <bdi dir="ltr"> with unicode-bidi: isolate',
+    rtlBdi.count >= 4 && rtlBdi.badCount === 0 && rtlBdi.hasSeqOrHandle,
     JSON.stringify(rtlBdi)
   )
 
-  // Modal Tab focus trap & Escape check (Palette dialog)
+  // Modal Tab/Shift+Tab focus trap, return-focus, Light Mode contrast & Escape check (Palette + PastSwarmsDrawer)
   await page.evaluate(() => {
     window.__HSW_TEST.setLocale('en', 'ltr')
     window.__HSW_TEST.setWidth(900)
   })
   await page.waitForTimeout(100)
-  const trapResult = await page.evaluate(() => {
+  const openedPalette = await page.evaluate(() => {
     const trigger =
       document.querySelector('.hsw-panel [aria-keyshortcuts="Meta+K"], .hsw-panel button[aria-label*="Palette" i], .hsw-panel button[title*="Palette" i]')
-    if (trigger) trigger.click()
-    return Boolean(trigger)
+    if (trigger) {
+      trigger.focus()
+      trigger.setAttribute('data-hsw-trap-trigger', '1')
+      trigger.click()
+      return true
+    }
+    return false
   })
-  if (!trapResult) {
+  if (!openedPalette) {
     await page.keyboard.press('Control+k')
   }
   await page.waitForTimeout(100)
   const dialogVisible = (await page.locator('[role="dialog"][aria-modal="true"]').count()) > 0
-  let escapedTrap = false
+  let escapedTab = false
+  let escapedShiftTab = false
+  let paletteContrast = { checked: 0, failCount: -1 }
   if (dialogVisible) {
+    paletteContrast = await measureLightContrast('[role="dialog"][aria-modal="true"]')
     for (let i = 0; i < 6; i++) {
       await page.keyboard.press('Tab')
       const inside = await page.evaluate(() => {
@@ -5335,18 +5377,40 @@ try {
         return Boolean(dlg && dlg.contains(document.activeElement))
       })
       if (!inside) {
-        escapedTrap = true
+        escapedTab = true
+        break
+      }
+    }
+    for (let i = 0; i < 6; i++) {
+      await page.keyboard.press('Shift+Tab')
+      const inside = await page.evaluate(() => {
+        const dlg = document.querySelector('[role="dialog"][aria-modal="true"]')
+        return Boolean(dlg && dlg.contains(document.activeElement))
+      })
+      if (!inside) {
+        escapedShiftTab = true
         break
       }
     }
     await page.keyboard.press('Escape')
     await page.waitForTimeout(100)
   }
-  const dialogClosedAfterEsc = (await page.locator('[role="dialog"][aria-modal="true"]').count()) === 0
   assertCheck(
-    'A11Y-03: modal dialog traps Tab focus inside aria-modal and closes on Escape',
-    dialogVisible && !escapedTrap && dialogClosedAfterEsc,
-    JSON.stringify({ dialogVisible, escapedTrap, dialogClosedAfterEsc })
+    'A11Y-01: Light Mode Command Palette meets WCAG AA 4.5:1 (alpha-composited)',
+    dialogVisible && paletteContrast.checked > 0 && paletteContrast.failCount === 0,
+    JSON.stringify(paletteContrast)
+  )
+  const dialogClosedAfterEsc = (await page.locator('[role="dialog"][aria-modal="true"]').count()) === 0
+  const focusReturned = await page.evaluate(() => {
+    const trig = document.querySelector('[data-hsw-trap-trigger="1"]')
+    const ok = !trig || document.activeElement === trig
+    if (trig) trig.removeAttribute('data-hsw-trap-trigger')
+    return ok
+  })
+  assertCheck(
+    'A11Y-03: modal dialog traps Tab & Shift+Tab, closes on Escape, and returns focus to trigger',
+    dialogVisible && !escapedTab && !escapedShiftTab && dialogClosedAfterEsc && focusReturned,
+    JSON.stringify({ dialogVisible, escapedTab, escapedShiftTab, dialogClosedAfterEsc, focusReturned })
   )
 } finally {
   await closeBrowserSafely(browser, browserPid)

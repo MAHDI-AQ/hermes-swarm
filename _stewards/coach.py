@@ -273,32 +273,40 @@ def run(event: Mapping[str, Any] | None = None, project_root: Any = None, *, ctx
             r = role_slug(d.get("role") or ev.get("role") or ev.get("role_profile") or "coder")
             by_role.setdefault(r, []).append(d)
         for role_name, role_deltas in by_role.items():
-            current = read_memory(root, role_name)
+            base_memory = read_memory(root, role_name)
+            current = base_memory
             changed_any = False
+            clean_deltas: list[dict[str, Any]] = []
             last_delta = role_deltas[-1]
+            target_rel = role_memory_target(role_name)
             for d in role_deltas:
                 lesson = str(d.get("lesson") or "").strip()
                 if not lesson:
+                    continue
+                if warden.is_tainted(d) or warden.weakening_reasons(d) or warden.weakening_reasons(
+                    {"content": lesson, "target_path": target_rel}
+                ):
                     continue
                 next_text, changed = render_memory(current, lesson, role=role_name)
                 if changed:
                     current = next_text
                     changed_any = True
                     last_delta = d
-            if changed_any:
-                prop = lesson_proposal(root, last_delta, role=role_name, existing_memory=read_memory(root, role_name))
-                if len(role_deltas) > 1:
+                    clean_deltas.append(d)
+            if changed_any and clean_deltas:
+                prop = lesson_proposal(root, last_delta, role=role_name, existing_memory=base_memory)
+                if prop and len(clean_deltas) > 1:
                     prop = {
-                        **(prop or {}),
+                        **prop,
                         "content": current,
-                        "summary": f"distill {len(role_deltas)} {LESSON_MARKER} lessons for {role_name}",
+                        "summary": f"distill {len(clean_deltas)} {LESSON_MARKER} lessons for {role_name}",
                     }
                     if isinstance(prop.get("metadata"), dict):
                         prop["metadata"] = {
                             **prop["metadata"],
-                            "lessons": [str(d.get("lesson") or "") for d in role_deltas if d.get("lesson")],
+                            "lessons": [str(d.get("lesson") or "") for d in clean_deltas if d.get("lesson")],
                         }
-                if prop:
+                if prop and not warden.is_tainted(prop) and not warden.weakening_reasons(prop):
                     proposals.append(prop)
         return {
             "ok": True,

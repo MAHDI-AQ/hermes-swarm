@@ -348,6 +348,7 @@ def test_wave31_compacted_worker_reloads_paths(ax_env, monkeypatch, tmp_path):
         "UPDATE steps SET child_session=?, status='active', attempt=2 WHERE scope_id=? AND step_id=?",
         ("coder_3", sid, step_id),
     )
+    conn.commit()
     bus.roster_park(conn, sid, "coder_3", next_state="waiting")
     bus.close_pooled(db)
 

@@ -35,6 +35,7 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
   const storedParam = storedSessionQueryParam(viewer, storedSessionId)
   const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
   let closed = false
+  let terminalError = false
   let wsOpened = false
   let wsFrameSeen = false
   let wsFailCount = 0
@@ -145,7 +146,7 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
   }
 
   const startFallbackSse = () => {
-    if (closed || stream) return
+    if (closed || terminalError || stream) return
     const gwBase = resolveGatewayHttpBase(ctx)
     if (typeof EventSource === 'undefined' || gwBase === null) {
       startHttpPollFallback()
@@ -212,7 +213,7 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
   }
 
   const scheduleWsRetry = () => {
-    if (closed || wsRetryTimer || !(ctx && typeof ctx.socket === 'function')) return
+    if (closed || terminalError || wsRetryTimer || !(ctx && typeof ctx.socket === 'function')) return
     const jitter = 0.8 + Math.random() * 0.4
     const wait = Math.min(30000, Math.round(wsRetryDelay * jitter))
     wsRetryDelay = Math.min(30000, wsRetryDelay * 2)
@@ -223,7 +224,8 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
   }
 
   const openWs = () => {
-    if (closed || !(ctx && typeof ctx.socket === 'function')) {
+    if (closed || terminalError) return
+    if (!(ctx && typeof ctx.socket === 'function')) {
       startFallbackSse()
       return
     }
@@ -240,6 +242,36 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
       disposeSocket = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`, msg => {
         if (closed || !msg || typeof msg !== 'object') return
         if (msg.type === 'error' || msg.type === 'close') {
+          const errCode = String(msg.error_code || msg.code || '').toLowerCase()
+          const httpStatus = Number(msg.http_status || msg.status || 0)
+          const isTerminalAuthOrMissing =
+            msg.type === 'error' &&
+            (errCode === 'forbidden' ||
+              errCode === 'scope_not_found' ||
+              errCode === 'unauthorized' ||
+              httpStatus === 401 ||
+              httpStatus === 403 ||
+              httpStatus === 404)
+          if (isTerminalAuthOrMissing) {
+            terminalError = true
+            roomReady = false
+            wsFrameSeen = false
+            setStatus(false, 'poll')
+            closeFallbackSse()
+            if (wsRetryTimer) {
+              clearTimeout(wsRetryTimer)
+              wsRetryTimer = null
+            }
+            if (typeof disposeSocket === 'function') {
+              try {
+                disposeSocket()
+              } catch {
+                /* already closed */
+              }
+              disposeSocket = null
+            }
+            return
+          }
           wsFailCount += 1
           roomReady = false
           wsFrameSeen = false
@@ -416,6 +448,8 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
         return
       }
       if (msg.type === 'lane_delta') {
+        const liveBinding = (mountId && mountedSessions.get(mountId)) || bindingRef.current
+        if (!payloadMatchesBinding(liveBinding, msg.type, msg, { isStream: true })) return
         if (msg.session_id) {
           setLiveStreamSnapshot(msg.session_id, msg.live_stream || null, Number(msg.ts) || 0)
         }
@@ -523,12 +557,22 @@ function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false, storedSe
   })
 }
 
+const laneCacheKey = (viewer, member, scopeId = '', storedSessionId = '') => {
+  const effStored = resolveStoredSessionForViewer(viewer, storedSessionId)
+  return `${viewer || ''}|${member || ''}|${scopeId || ''}|${effStored || ''}`
+}
+
+const laneQueryKey = (viewer, member, scopeId = '', storedSessionId = '') => {
+  const effStored = resolveStoredSessionForViewer(viewer, storedSessionId)
+  return [ID, 'lane', viewer, member, scopeId || '', effStored || '']
+}
+
 function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, streaming = false, storedSessionId = '') {
   const scopeParam = effectiveScopeId ? `&scope_id=${encodeURIComponent(effectiveScopeId)}` : ''
   const effStored = resolveStoredSessionForViewer(viewer, storedSessionId)
   const storedParam = storedSessionQueryParam(viewer, effStored)
-  const cacheKey = `${viewer || ''}|${member || ''}|${effectiveScopeId || ''}|${effStored || ''}`
-  const qKey = [ID, 'lane', viewer, member, effectiveScopeId || '', effStored || '']
+  const cacheKey = laneCacheKey(viewer, member, effectiveScopeId, effStored)
+  const qKey = laneQueryKey(viewer, member, effectiveScopeId, effStored)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [pageOverride, setPageOverride] = useState({ key: '', data: null })
   const activeKeyRef = useRef(cacheKey)

@@ -101,10 +101,9 @@ def _mini_repo(tmp: Path) -> Path:
     doc_truth = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(doc_truth)
     root = tmp / "mini-repo"
-    (root / "packages/plugin").mkdir(parents=True)
-    (root / "docs").mkdir()
-    shutil.copy2(manifest_path, root / "packages/plugin/plugin.yaml")
-    shutil.copy2(plugin_dir / "store_schema.py", root / "packages/plugin/store_schema.py")
+    (root / "docs").mkdir(parents=True)
+    shutil.copy2(manifest_path, root / "plugin.yaml")
+    shutil.copy2(plugin_dir / "store_schema.py", root / "store_schema.py")
     schema = doc_truth.load_store_schema(root)
     (root / "README.md").write_text(
         "# mini tree\n\n"

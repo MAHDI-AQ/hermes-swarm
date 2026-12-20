@@ -510,11 +510,11 @@ function SwarmBandStandby({ t, expanded = false, loading = false, error = '', tr
   const allowRetry = failed && onRetry && errKind !== 'auth' && errKind !== 'forbidden'
   const errTitle =
     errKind === 'auth'
-      ? 'Session expired'
+      ? t('band.authExpired')
       : errKind === 'forbidden'
-        ? 'Access denied to this swarm room'
+        ? t('band.forbiddenRoom')
         : errKind === 'restarting'
-          ? 'Gateway restarting…'
+          ? t('band.gatewayRestarting')
           : t('band.loadErrorTitle')
   return jsx('div', {
     className: 'hsw-root hsw-root--standby',

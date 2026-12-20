@@ -13,6 +13,7 @@ import shutil
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -32,21 +33,25 @@ from .post_tool import _flush_pending_evidence, _step_has_open_escalation
 _capacity_sentinel = object()
 _capacity_cache: Any = _capacity_sentinel
 
-# ── v0.31 Wave 1A: thread-safe user-STOP fence ─────────────────────────────
+# ── v0.31 Wave 1A: thread-safe bounded user-STOP fence (END5-04) ────────────
 _USER_STOPPED_LOCK = threading.Lock()
-_USER_STOPPED_SCOPES: set[str] = set()
+_USER_STOPPED_CAP = 512
+_USER_STOPPED_SCOPES: "OrderedDict[str, float]" = OrderedDict()
 _USER_STOP_EXIT_REASONS = frozenset(
     {"interrupted", "interrupted_during_api_call", "aborted", "cancelled", "canceled"}
 )
 
 
 def mark_scope_user_stopped(scope_id: str) -> None:
-    """Mark *scope_id* stopped by an explicit user STOP / interrupt action."""
+    """Mark *scope_id* stopped by an explicit user STOP / interrupt action (bounded LRU)."""
     sid = str(scope_id or "").strip()
     if not sid:
         return
     with _USER_STOPPED_LOCK:
-        _USER_STOPPED_SCOPES.add(sid)
+        _USER_STOPPED_SCOPES[sid] = time.monotonic()
+        _USER_STOPPED_SCOPES.move_to_end(sid)
+        while len(_USER_STOPPED_SCOPES) > _USER_STOPPED_CAP:
+            _USER_STOPPED_SCOPES.popitem(last=False)
 
 
 def clear_scope_user_stopped(scope_id: str) -> None:
@@ -55,7 +60,7 @@ def clear_scope_user_stopped(scope_id: str) -> None:
     if not sid:
         return
     with _USER_STOPPED_LOCK:
-        _USER_STOPPED_SCOPES.discard(sid)
+        _USER_STOPPED_SCOPES.pop(sid, None)
 
 
 def is_scope_user_stopped(scope_id: str) -> bool:
@@ -120,6 +125,26 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
 
     halted: list[str] = []
     try:
+        # CI5-03: expand rotated Primary sessions via lineage_resolve so deleting A2 halts A1's scope.
+        bus_m_lin = _rs._bus_mod()
+        lin_res_fn = getattr(bus_m_lin, "lineage_resolve", None)
+        cand_list: list[str] = list(owner_candidates)
+        lineage_roots: set[str] = set()
+        if callable(lin_res_fn):
+            base_db = db_file or str(_rs._db_path())
+            for cand in list(owner_candidates):
+                with contextlib.suppress(Exception):
+                    route = lin_res_fn(cand, base_db_path=base_db)
+                    if isinstance(route, Mapping):
+                        ro = str(route.get("root_owner_session") or "").strip()
+                        if ro and ro not in cand_list:
+                            cand_list.append(ro)
+                        for rk in (route.get("root_swarm_id"), route.get("scope_id")):
+                            rv = str(rk or "").strip()
+                            if rv:
+                                lineage_roots.add(rv)
+        owner_candidates = tuple(cand_list)
+
         ph = ",".join("?" * len(owner_candidates))
         rows = conn.execute(
             f"SELECT scope_id, root_swarm_id, loop_spec_json FROM scopes "
@@ -140,6 +165,24 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
                 matched.append((sc_id, rt_id))
             if rt_id:
                 seen_roots.add(rt_id)
+        if lineage_roots:
+            ph_lr = ",".join("?" * len(lineage_roots))
+            with contextlib.suppress(Exception):
+                lr_rows = conn.execute(
+                    f"SELECT scope_id, root_swarm_id FROM scopes "
+                    f"WHERE (scope_id IN ({ph_lr}) OR root_swarm_id IN ({ph_lr})) "
+                    f"  AND COALESCE(state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired') "
+                    f"  AND closed_ts IS NULL",
+                    (*lineage_roots, *lineage_roots),
+                ).fetchall()
+                for r in lr_rows or []:
+                    sc_id = str(r["scope_id"] or "").strip()
+                    rt_id = str(r["root_swarm_id"] or sc_id).strip()
+                    if sc_id and sc_id not in seen_sids:
+                        seen_sids.add(sc_id)
+                        matched.append((sc_id, rt_id))
+                    if rt_id:
+                        seen_roots.add(rt_id)
 
         # Fallback for messaging /stop or /new where only owner_route_key (session_key) is known.
         if not matched:
@@ -269,6 +312,25 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
             if callable(park_fn):
                 with contextlib.suppress(Exception):
                     park_fn(sc_id, reason="stop")
+            # CI5-03 / END5-02: evict live streams + settled timers for halted scope and members.
+            stream_store = getattr(_event_hub, "LIVE_MEMBER_STREAM", None)
+            if stream_store is not None:
+                clear_scope_fn = getattr(stream_store, "clear_scope", None)
+                clear_sess_fn = getattr(stream_store, "clear_session", None)
+                if callable(clear_scope_fn):
+                    with contextlib.suppress(Exception):
+                        clear_scope_fn(sc_id)
+                elif callable(clear_sess_fn):
+                    for msid in (*member_sids, *owner_candidates):
+                        with contextlib.suppress(Exception):
+                            clear_sess_fn(msid)
+            with contextlib.suppress(Exception):
+                from . import activity as _act_lc  # type: ignore[import-not-found]
+                cancel_timer_fn = getattr(_act_lc, "_cancel_settle_timer", None)
+                if callable(cancel_timer_fn):
+                    for msid in (*member_sids, *owner_candidates):
+                        with contextlib.suppress(Exception):
+                            cancel_timer_fn(msid)
             halted.append(sc_id)
 
         if callable(sig_board_fn):

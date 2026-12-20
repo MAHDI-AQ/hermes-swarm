@@ -169,35 +169,8 @@ class _WsFatal(Exception):
 
 
 def _ws_origin_allowed(websocket: Any, *, host_authenticated: bool = False) -> bool:
-    """Reject cross-site and opaque-origin handshakes unless the host vouched for the caller.
-
-    * no ``Origin`` at all -> a native/Desktop IPC client (``ctx.socket``), allowed;
-    * ``http(s)`` on loopback -> the local cockpit, allowed;
-    * ``null``, ``file:``, ``app:``, ``tauri:`` and other opaque schemes -> accepted only
-      when the host authenticated the socket (or an operator allowlist names it), because
-      any website can frame a document with an opaque origin;
-    * everything else (a real cross-site origin) -> refused.
-    """
-    headers = getattr(websocket, "headers", None)
-    origin = _auth._header_value(headers, "origin")
-    low = origin.lower().strip()
-    if not low:
-        return True
-
-    extra = os.environ.get("HERMES_SWARM_ALLOWED_ORIGINS", "").strip()
-    if extra:
-        allowed = {x.strip().lower().rstrip("/") for x in extra.split(",") if x.strip()}
-        if low.rstrip("/") in allowed:
-            return True
-
-    parsed = urllib.parse.urlsplit(low)
-    scheme = parsed.scheme
-    host = (parsed.hostname or "").strip("[]").lower()
-    if scheme in ("http", "https"):
-        return host in ("127.0.0.1", "localhost", "::1")
-    if low == "null" or scheme in _OPAQUE_WS_SCHEMES:
-        return bool(host_authenticated)
-    return False
+    """Reject cross-site and opaque-origin handshakes unless the host vouched for the caller."""
+    return _auth._origin_allowed(websocket, host_authenticated=host_authenticated)
 
 
 def _tele_signature(tele: dict[str, Any] | None) -> Any:
@@ -600,6 +573,7 @@ async def ws_events(
     last_ping = time.monotonic()
     last_catchup = time.monotonic()
     last_resync_ts = 0.0
+    resync_deferred = False
     last_ws_light_sig: tuple[Any, ...] | None = None
     last_ws_bus_path: Path | None = None
 
@@ -822,23 +796,35 @@ async def ws_events(
                         and (not ev.get("session_id") or ev.get("session_id") in watched_aliases)
                     ):
                         saw_lane_hub_ev = True
-                # RACE-07: never drop critical scope/lifecycle/escalation events inside resync debounce.
+                # RACE-07 / CI5-10: never drop critical scope/lifecycle/escalation events inside resync debounce,
+                # and mark resync_deferred so a debounced resync still triggers on the next catchup tick.
                 if saw_resync_ev and not saw_critical_ev and not force_hello and not force_lane:
                     now_r = time.monotonic()
                     if (now_r - last_resync_ts) < _WS_RESYNC_DEBOUNCE_S:
                         relevant_any = False
+                        resync_deferred = True
                     else:
                         last_resync_ts = now_r
+                        resync_deferred = False
+                elif saw_resync_ev:
+                    last_resync_ts = time.monotonic()
+                    resync_deferred = False
                 if not relevant_any and not force_hello and not force_lane:
                     saw_hub_event = False
 
             if force_hello:
                 await _push_hello(reset_lane=True)
                 last_catchup = time.monotonic()
+                resync_deferred = False
                 continue
 
             now = time.monotonic()
-            need_catchup = (now - last_catchup) >= float(_auth.WS_CATCHUP_S)
+            need_catchup = resync_deferred or (now - last_catchup) >= float(_auth.WS_CATCHUP_S)
+            if resync_deferred and (now - last_resync_ts) >= _WS_RESYNC_DEBOUNCE_S:
+                resync_deferred = False
+                last_resync_ts = now
+            elif resync_deferred:
+                need_catchup = (now - last_catchup) >= float(_auth.WS_CATCHUP_S)
             if need_catchup and not saw_hub_event and not force_lane and last_sent_ok:
                 sp = _ws_state_db_path()
                 cur_ws_sig = _lightweight_rev_sig(
@@ -870,6 +856,7 @@ async def ws_events(
                 resolved_room = str((st.get("root_swarm") or {}).get("id") or last_room)
                 _sync_ws_hub_root(resolved_room)
                 if resolved_room != last_room:
+                    last_room = resolved_room
                     _refresh_ws_light_sig(resolved_room)
 
                 if st.get("ok"):

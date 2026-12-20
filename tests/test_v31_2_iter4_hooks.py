@@ -204,6 +204,17 @@ def test_race02_post_compaction_skips_stopped_excludes_primary_worker_lines_and_
         assert owner_new not in rs._REARM  # noqa: SLF001
         assert owner_old not in rs._REARM  # noqa: SLF001
 
+    # MF5-07: open scope with user_stopped=True or suspended=True must also never be re-armed.
+    for flag in ("user_stopped", "suspended"):
+        flag_sid = f"sw-r02-{flag}"
+        f_old, f_new = f"sess_r02_{flag}_old", f"sess_r02_{flag}_new"
+        bus.scope_open(conn, root_swarm_id=flag_sid, owner_session=f_old, tier="B", vision_anchor=flag, scope_id=flag_sid, loop_spec={flag: True})
+        hooks_opt_in._rearm_put(f_old, "")  # noqa: SLF001
+        hooks_session_maps._clear_rearm(f_old, f_new)  # noqa: SLF001
+        hooks_pre_llm._on_post_compaction(session_id=f_new, old_session_id=f_old, kind="auto")  # noqa: SLF001
+        with rs._REARM_LOCK:  # noqa: SLF001
+            assert f_new not in rs._REARM and f_old not in rs._REARM, flag  # noqa: SLF001
+
     # 2. Open scope owned by Primary (member is None) must NOT receive worker edit/hive_submit lines
     #    and must write at most ONE handover entry across [session_id, old_session_id].
     open_sid = "sw-r02-open"
@@ -255,12 +266,19 @@ def test_mf03_armed_unbound_blocks_and_closed_scope_unlocks(hooks_env):
         assert isinstance(blocked, dict) and blocked.get("action") == "block"
         assert "fail-closed" in str(blocked.get("message") or "")
 
-        # Open then close scope -> Primary normal writes unlock.
+        # Open then close scope -> real post_tool_call unlocks Primary writes without manual RAM clearing (MF5-04).
         sc = "sw-mf03-ended"
         bus.scope_open(conn, root_swarm_id=sc, owner_session=sid, tier="B", vision_anchor="End", scope_id=sc)
         bus.scope_close(conn, sc, summary="done", force=True)
-        hooks_activity._session_coords_pop(sid)  # noqa: SLF001
-        hooks_session_maps._clear_swarm_discovery(sid)  # noqa: SLF001
+        from _hooks import post_tool as hooks_post_tool
+
+        hooks_post_tool._on_post_tool_call(  # noqa: SLF001
+            tool_name="hive_scope",
+            args={"action": "close", "scope_id": sc},
+            result=json.dumps({"ok": True, "scope_id": sc, "closed": True}),
+            status="ok",
+            session_id=sid,
+        )
 
         allowed = hooks_pre_tool._on_pre_tool_call(  # noqa: SLF001
             tool_name="write_file",
@@ -343,13 +361,34 @@ def test_rt08_allow_scratch_write_false_blocks_judge_write_and_scratch_route(hoo
         return SimpleNamespace(**{**prof.__dict__, "allow_scratch_write": False})
 
     monkeypatch.setattr(policies, "resolve_role_profile", _no_scratch_profile)
-    # Judge with allow_scratch_write=False must be blocked even on QA report write.
+    # MF5-03: verify allow_scratch_write=False blocks BOTH project_root AND judge own_scratch_dir + scratch routing,
+    # and positive control with allow_scratch_write=True allows/routes.
+    own_scratch = Path(bus.scratch_root_for_owner(owner, sc, "verifier-1"))
+    own_scratch.mkdir(parents=True, exist_ok=True)
+    ctx_no_scratch = {
+        "is_verifier": True,
+        "is_readonly_judge": True,
+        "is_spec_test_author": False,
+        "allow_scratch_write": False,
+        "project_root": str(ws),
+        "scratch_dir": str(own_scratch),
+        "role_profile": "verifier",
+    }
+    assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": str(own_scratch / "probe.py"), "content": "print(1)\n"}, ctx_no_scratch) is False  # noqa: SLF001
+    assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": "qa-report.md", "content": "verdict: PASS\n"}, ctx_no_scratch) is False  # noqa: SLF001
+    assert hooks_pre_tool._judge_report_write_eligible("write_file", {"path": str(own_scratch / "probe.py"), "content": "print(1)\n"}, {**ctx_no_scratch, "allow_scratch_write": True}) is True  # noqa: SLF001
     res = hooks_pre_tool._on_pre_tool_call(  # noqa: SLF001
         tool_name="write_file",
         args={"path": str(ws / "qa-report.md"), "content": "verdict: PASS\n"},
         session_id=judge,
     )
     assert isinstance(res, dict) and res.get("action") == "block"
+    res_scratch = hooks_pre_tool._on_pre_tool_call(  # noqa: SLF001
+        tool_name="write_file",
+        args={"path": str(own_scratch / "probe.py"), "content": "print(1)\n"},
+        session_id=judge,
+    )
+    assert isinstance(res_scratch, dict) and res_scratch.get("action") == "block"
 
 
 def test_leak09_bounded_caches_and_fifo_budget_eviction():
@@ -390,15 +429,36 @@ def test_leak09_bounded_caches_and_fifo_budget_eviction():
         with hooks_tier3._BLOCK_SPIKE_LOCK:  # noqa: SLF001
             hooks_tier3._BLOCK_SPIKE_TS.clear()  # noqa: SLF001
 
-    # 3. _SEAT_MAKER_REMINDED eviction guard stays bounded at <= _SEAT_BUDGET_CAP.
+    # 3. MF5-02: drive the REAL _check_seat_budgets_and_readonly path past _SEAT_BUDGET_CAP.
     hooks_pre_tool.reset_seat_budgets_for_tests()
     try:
         cap = hooks_pre_tool._SEAT_BUDGET_CAP  # noqa: SLF001
         with hooks_pre_tool._SEAT_BUDGET_LOCK:  # noqa: SLF001
             for i in range(cap):
                 hooks_pre_tool._SEAT_MAKER_REMINDED.add((f"sc_{i}", f"m_{i}"))  # noqa: SLF001
-        # Trigger guard via static contract: cap is enforced before .add in pre_tool.
-        assert len(hooks_pre_tool._SEAT_MAKER_REMINDED) == cap  # noqa: SLF001
+            hooks_pre_tool._SEAT_DOMAIN_CALLS[(f"sc_{cap + 1}", f"m_{cap + 1}")] = 25  # noqa: SLF001
+        coords_cap = (f"sc_{cap + 1}", f"sc_{cap + 1}")
+        from _hooks import session_maps as _sm  # noqa: PLC0415
+        orig_ctx = hooks_pre_tool._resolve_seat_gate_context  # noqa: SLF001
+        hooks_pre_tool._resolve_seat_gate_context = lambda *_a, **_kw: {  # noqa: SLF001
+            "is_maker": True,
+            "is_tier1": True,
+            "is_readonly_judge": False,
+            "is_verifier": False,
+            "is_spec_test_author": False,
+            "role_profile": "coder",
+        }
+        try:
+            hooks_pre_tool._check_seat_budgets_and_readonly(  # noqa: SLF001
+                f"m_{cap + 1}",
+                coords_cap,
+                [("read_file", {"path": "a.py"})],
+                is_new_call=True,
+            )
+        finally:
+            hooks_pre_tool._resolve_seat_gate_context = orig_ctx  # noqa: SLF001
+        assert len(hooks_pre_tool._SEAT_MAKER_REMINDED) <= cap  # noqa: SLF001
+        assert (f"sc_{cap + 1}", f"m_{cap + 1}") in hooks_pre_tool._SEAT_MAKER_REMINDED  # noqa: SLF001
     finally:
         hooks_pre_tool.reset_seat_budgets_for_tests()
 

@@ -556,7 +556,7 @@ def run(room, case: Case) -> None:
     popen_offenders: list[str] = []
     for path in sorted(plugin_dir.rglob("*.py")):
         rel = path.relative_to(plugin_dir)
-        if (rel.parts and rel.parts[0] == "tests") or "__pycache__" in rel.parts:
+        if (rel.parts and (rel.parts[0] == "tests" or rel.parts[0].startswith("pytest-of-"))) or "__pycache__" in rel.parts:
             continue
         body = "\n".join(
             line

@@ -141,7 +141,7 @@ def run(room, case: Case) -> None:
     }
     direct = kaizen.run(kaizen_event, str(steward_project))
     case.check("kaizen_proposal_uses_protea_fault", direct["ok"] is True and direct["fault"]["fault_step_id"] == 2 and direct["hints"]["coupling"] == "strict" and direct["hints"]["routes"]["coder"] == "reasoning" and "rsi_hints:" in direct["proposal"]["content"], as_json(direct.get("hints"))[:300])
-    kaizen_report = dispatcher.dispatch(None, kaizen_event, project_root=str(steward_project), conn=room.conn)
+    kaizen_report = dispatcher.dispatch(None, kaizen_event, project_root=str(steward_project), conn=room.conn, config={"rsi_mode": "canary_auto"})
     mutation = ledger.get_mutation(room.conn, kaizen_report["mutations"][0]) if kaizen_report.get("mutations") else {}
     yaml_text = project_yaml.read_text(encoding="utf-8")
     case.check("kaizen_hints_land_via_canary", kaizen_report["woke"] == ["kaizen"] and len(kaizen_report["applied"]) == 1 and kaizen_report["applied"][0]["status"] == "canary" and mutation.get("status") == "canary" and mutation.get("before_snapshot") == initial and "rsi_hints:" in yaml_text and 'coupling: "strict"' in yaml_text and "interaction_mode: pyramid" in yaml_text, as_json(kaizen_report)[:400])
@@ -164,17 +164,17 @@ def run(room, case: Case) -> None:
         "attempt1_error": error, "attempt2_fix": "sys.path insert for app", "role": "coder",
         "baseline_metrics": {"retries": 2},
     }
-    coach_report = dispatcher.dispatch(None, coach_event, project_root=str(steward_project), conn=room.conn)
+    coach_report = dispatcher.dispatch(None, coach_event, project_root=str(steward_project), conn=room.conn, config={"rsi_mode": "canary_auto"})
     memory = steward_project / ".swarm" / "roles" / "coder.memory.md"
     memory_text = memory.read_text(encoding="utf-8") if memory.is_file() else ""
     run2_retries = fake_run(error)
     case.check("coach_lesson_applied_as_canary", coach_report["woke"] == ["coach"] and coach_report["applied"][0]["status"] == "canary" and memory.is_file() and memory_text.count("[Fail vs. Fix]") == 1 and error in memory_text, as_json(coach_report)[:400])
     case.check("coach_lesson_cuts_run2_retries", run1_retries == 2 and run2_retries == 0 and run2_retries < run1_retries and len(coach.matched_lessons(steward_project, "coder", error)) == 1 and coach.guidance_for(steward_project, "coder").count("[Fail vs. Fix]") == 1, f"run1={run1_retries} run2={run2_retries}")
-    replay = dispatcher.dispatch(None, coach_event, project_root=str(steward_project), conn=room.conn)
+    replay = dispatcher.dispatch(None, coach_event, project_root=str(steward_project), conn=room.conn, config={"rsi_mode": "canary_auto"})
     case.check("coach_replay_no_duplicate_lesson", replay["woke"] == ["coach"] and replay["applied"] == [] and replay["mutations"] == [] and memory.read_text(encoding="utf-8").count("[Fail vs. Fix]") == 1, as_json(replay)[:300])
 
     # ── @warden <= 3% RSI budget share, 0 = off ──
-    case.check("warden_budget_share_default_three_percent", warden.DEFAULT_RSI_MAX_BUDGET_SHARE == 0.03 and warden.resolve_rsi_max_budget_share() == 0.03 and warden.resolve_rsi_max_budget_share(0) == 0.0 and warden.resolve_rsi_max_budget_share("off") == 0.0 and warden.resolve_rsi_mode() == "canary_auto", "default share 0.03 / 0 off")
+    case.check("warden_budget_share_default_three_percent", warden.DEFAULT_RSI_MAX_BUDGET_SHARE == 0.03 and warden.resolve_rsi_max_budget_share() == 0.03 and warden.resolve_rsi_max_budget_share(0) == 0.0 and warden.resolve_rsi_max_budget_share("off") == 0.0 and warden.resolve_rsi_mode() == "off", "default share 0.03 / mode off")
     within = warden.check_budget(rsi_spent_usd=2.0, total_spent_usd=100.0)
     over = warden.check_budget(rsi_spent_usd=3.01, total_spent_usd=100.0)
     off = warden.check_budget(rsi_spent_usd=0.0, total_spent_usd=100.0, share=0)

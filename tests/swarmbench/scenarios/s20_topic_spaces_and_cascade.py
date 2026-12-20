@@ -89,7 +89,7 @@ def run(room, case: Case) -> None:
         fb = pool.submit(_open, "conv-beta-bench", "Beta launch plan")
         a, b = fa.result(), fb.result()
 
-    spaces_root = room.home / "plugin-data" / "hermes-swarm" / "spaces"
+    spaces_root = room.home / "swarm-spaces"
     case.check(
         "concurrent_folderless_chats_get_isolated_topic_spaces",
         bool(a.get("ok"))

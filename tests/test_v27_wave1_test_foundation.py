@@ -251,11 +251,11 @@ def test_event_hub_subscribers_are_clean_after_polluter():
 
 def test_polluter_leaks_a_pooled_connection():
     conn = bus.connect(PROBE_DB)
-    key = str(pathlib.Path(PROBE_DB).resolve())
+    key = os.path.normcase(str(pathlib.Path(PROBE_DB).resolve()))
     assert key in _pool_conns(), sorted(_pool_conns())
     assert conn is not None
 
 
 def test_pooled_connection_is_closed_and_forgotten_after_polluter():
-    key = str(pathlib.Path(PROBE_DB).resolve())
+    key = os.path.normcase(str(pathlib.Path(PROBE_DB).resolve()))
     assert key not in _pool_conns(), "a test's pooled SQLite handle survived into the next test"

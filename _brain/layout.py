@@ -38,6 +38,8 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -313,7 +315,7 @@ def is_helper_role(role: Any) -> bool:
 
 
 # ── atomic IO & cross-process locks ─────────────────────────────────────────
-_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_PROCESS_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCAL = threading.local()
 
@@ -1080,10 +1082,27 @@ def ownership_report(paths: Iterable[str | os.PathLike[str]]) -> dict[str, list[
 # classified ``disk_durable`` and get the full 3-tier physical durability.
 
 _RAM_LOCK = threading.RLock()
-_RAM_BRAIN: dict[str, dict[str, Any]] = {}
-_SCOPE_MODE_OVERRIDES: dict[str, str] = {}
-_COMPACTED_SCOPES: set[str] = set()
-_PROMOTED_SCOPES: set[str] = set()
+_RAM_BRAIN_MAX = 256
+_SCOPE_MODE_OVERRIDES_MAX = 512
+_SCOPE_MARKER_MAX = 512
+_RAM_BRAIN: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_SCOPE_MODE_OVERRIDES: OrderedDict[str, str] = OrderedDict()
+_COMPACTED_SCOPES: OrderedDict[str, None] = OrderedDict()
+_PROMOTED_SCOPES: OrderedDict[str, None] = OrderedDict()
+
+
+def _lru_put(mapping: OrderedDict[str, Any], key: str, value: Any, max_size: int) -> None:
+    mapping[key] = value
+    mapping.move_to_end(key)
+    while len(mapping) > max_size:
+        mapping.popitem(last=False)
+
+
+def _lru_mark(mapping: OrderedDict[str, None], key: str, max_size: int) -> None:
+    mapping[key] = None
+    mapping.move_to_end(key)
+    while len(mapping) > max_size:
+        mapping.popitem(last=False)
 
 _PROMOTING_TOPOLOGIES = frozenset({"iterative_refinement", "magentic"})
 _RETRY_STATUSES = frozenset({"failed", "replaced", "retry", "retried", "blocked"})
@@ -1235,9 +1254,9 @@ def register_scope_storage_mode(scope_id: Any, mode: str | None = None) -> str:
         else:
             norm = str(mode).strip().lower()
             if norm in ("ram_ephemeral", "disk_durable"):
-                _SCOPE_MODE_OVERRIDES[sid] = norm
+                _lru_put(_SCOPE_MODE_OVERRIDES, sid, norm, _SCOPE_MODE_OVERRIDES_MAX)
                 if norm == "disk_durable":
-                    _PROMOTED_SCOPES.add(sid)
+                    _lru_mark(_PROMOTED_SCOPES, sid, _SCOPE_MARKER_MAX)
                 return norm
     return str(mode or "").strip().lower()
 
@@ -1248,9 +1267,9 @@ def note_scope_compaction(scope_id: Any, *, bus_root: Any = None) -> str:
     if not sid:
         return ""
     with _RAM_LOCK:
-        _COMPACTED_SCOPES.add(sid)
-        _PROMOTED_SCOPES.add(sid)
-        _SCOPE_MODE_OVERRIDES[sid] = "disk_durable"
+        _lru_mark(_COMPACTED_SCOPES, sid, _SCOPE_MARKER_MAX)
+        _lru_mark(_PROMOTED_SCOPES, sid, _SCOPE_MARKER_MAX)
+        _lru_put(_SCOPE_MODE_OVERRIDES, sid, "disk_durable", _SCOPE_MODE_OVERRIDES_MAX)
     flush_ram_brain_to_disk(sid, bus_root=bus_root, reason="post_compaction")
     return "disk_durable"
 
@@ -1381,7 +1400,7 @@ def resolve_scope_storage_mode(
     if mode == "disk_durable":
         with _RAM_LOCK:
             was_ram = sid in _RAM_BRAIN
-            _PROMOTED_SCOPES.add(sid)
+            _lru_mark(_PROMOTED_SCOPES, sid, _SCOPE_MARKER_MAX)
         if was_ram:
             flush_ram_brain_to_disk(sid, bus_root=bus_root, scope=scope, reason="promotion")
     return mode
@@ -1444,7 +1463,9 @@ def ram_brain_state(scope_id: Any, *, create: bool = False) -> dict[str, Any]:
                 "carry": {},
                 "created_ts": utc_ts(),
             }
-            _RAM_BRAIN[sid] = st
+            _lru_put(_RAM_BRAIN, sid, st, _RAM_BRAIN_MAX)
+        elif st is not None:
+            _RAM_BRAIN.move_to_end(sid)
         return dict(st) if st is not None else {}
 
 
@@ -1454,9 +1475,9 @@ def ram_brain_init(scope_id: Any, *, project_root: str = "", goal: str = "", sco
     if not sid:
         return {}
     with _RAM_LOCK:
-        st = _RAM_BRAIN.setdefault(
-            sid,
-            {
+        st = _RAM_BRAIN.get(sid)
+        if st is None:
+            st = {
                 "scope_id": sid,
                 "project_root": "",
                 "objective": "",
@@ -1468,8 +1489,10 @@ def ram_brain_init(scope_id: Any, *, project_root: str = "", goal: str = "", sco
                 "evidence": [],
                 "carry": {},
                 "created_ts": utc_ts(),
-            },
-        )
+            }
+            _lru_put(_RAM_BRAIN, sid, st, _RAM_BRAIN_MAX)
+        else:
+            _RAM_BRAIN.move_to_end(sid)
         root = str(project_root or "").strip()
         if not root and isinstance(scope, dict):
             lp = _parse_json_obj(scope.get("loop_spec_json")) or _parse_json_obj(scope.get("loop_spec"))
@@ -1696,8 +1719,8 @@ def clear_ram_brain(scope_id: Any) -> None:
     with _RAM_LOCK:
         _RAM_BRAIN.pop(sid, None)
         _SCOPE_MODE_OVERRIDES.pop(sid, None)
-        _COMPACTED_SCOPES.discard(sid)
-        _PROMOTED_SCOPES.discard(sid)
+        _COMPACTED_SCOPES.pop(sid, None)
+        _PROMOTED_SCOPES.pop(sid, None)
 
 
 def reset_ram_brain_for_tests() -> None:
@@ -1833,8 +1856,8 @@ def promote_scope_to_disk(
     if not sid:
         return {"ok": False, "error": "scope_id required"}
     with _RAM_LOCK:
-        _PROMOTED_SCOPES.add(sid)
-        _SCOPE_MODE_OVERRIDES[sid] = "disk_durable"
+        _lru_mark(_PROMOTED_SCOPES, sid, _SCOPE_MARKER_MAX)
+        _lru_put(_SCOPE_MODE_OVERRIDES, sid, "disk_durable", _SCOPE_MODE_OVERRIDES_MAX)
     res = flush_ram_brain_to_disk(sid, bus_root=bus_root, project_root=project_root, scope=scope, reason=reason)
     res["mode"] = "disk_durable"
     return res

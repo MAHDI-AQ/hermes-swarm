@@ -174,10 +174,12 @@ def _row_to_record(conn: Any, row: Any, *, refresh: bool = True) -> dict[str, An
             out["contracts_unlocked"] = bool(gate.get("unlocked"))
             out["contracts_pending"] = int(gate.get("pending_count") or 0)
             if _auto_state_change_allowed(out["state"]):
-                new_state = _state_from_gate(out["state"], gate)
-                if new_state != out["state"]:
-                    _set_state_only(conn, ws_id, new_state)
-                    out["state"] = new_state
+                has_land_conflict = bool(int(((out.get("health") or {}).get("last_land") or {}).get("conflicts") or 0) > 0)
+                if not (out["state"] == "blocked" and has_land_conflict):
+                    new_state = _state_from_gate(out["state"], gate)
+                    if new_state != out["state"]:
+                        _set_state_only(conn, ws_id, new_state)
+                        out["state"] = new_state
     return out
 
 
@@ -846,6 +848,29 @@ def workstream_land(
         landed: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         seen: set[str] = set()
+        any_merged_this_run = False
+        rolled_back = False
+        # Pre-load active claims outside this workstream's own done steps so we never merge over a live lease.
+        foreign_claims: list[tuple[str, str]] = []
+        with contextlib.suppress(Exception):
+            ws_holders: set[str] = set()
+            for srow in conn.execute(
+                "SELECT step_id, child_session, work_packet_json FROM steps WHERE scope_id=?",
+                (scope_id,),
+            ).fetchall():
+                spkt = _json_dict(srow["work_packet_json"])
+                if str(spkt.get("workstream") or "").strip() == slug:
+                    ws_holders.add(f"step:{int(srow['step_id'] or 0)}")
+                    if str(srow["child_session"] or "").strip():
+                        ws_holders.add(str(srow["child_session"]).strip())
+            now_cl = _now()
+            for crow in conn.execute(
+                "SELECT item, holder_session FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!=''",
+                (scope_id, now_cl),
+            ).fetchall():
+                hs = str(crow["holder_session"] or "").strip()
+                if hs and hs not in ws_holders:
+                    foreign_claims.append((str(crow["item"] or ""), hs))
         for cand in candidates:
             if not cand or cand in seen:
                 continue
@@ -879,25 +904,46 @@ def workstream_land(
             if _git_ancestor(proj, cand, "HEAD"):
                 landed.append({"branch": cand, "commit": _git_rev(proj, cand), "already_landed": True})
                 continue
+            diff_chk = _git(["diff", "--name-only", f"HEAD...{cand}"], proj, timeout=15)
+            cand_files = [
+                ln.strip().replace("\\", "/")
+                for ln in (diff_chk.stdout or "").splitlines()
+                if ln.strip()
+            ]
             if dirty_paths:
-                diff_chk = _git(["diff", "--name-only", f"HEAD...{cand}"], proj, timeout=15)
-                cand_files = {
-                    os.path.normcase(ln.strip().replace("\\", "/"))
-                    for ln in (diff_chk.stdout or "").splitlines()
-                    if ln.strip()
-                }
-                overlap = sorted(dirty_paths & cand_files)
+                cand_norm = {os.path.normcase(p) for p in cand_files}
+                overlap = sorted(dirty_paths & cand_norm)
                 if overlap:
                     conflicts.append({"branch": cand, "reason": "dirty_overlap", "conflict_files": overlap})
                     continue
+            if foreign_claims and cand_files:
+                claim_hits: list[str] = []
+                overlap_fn = getattr(_b, "_paths_overlap", None)
+                for cf_path in cand_files:
+                    for cl_item, _cl_holder in foreign_claims:
+                        hit = bool(overlap_fn(cf_path, cl_item)) if callable(overlap_fn) else (os.path.normcase(cf_path) == os.path.normcase(cl_item.replace("\\", "/")))
+                        if hit and cf_path not in claim_hits:
+                            claim_hits.append(cf_path)
+                            break
+                if claim_hits:
+                    conflicts.append({"branch": cand, "reason": "claim_conflict", "conflict_files": sorted(claim_hits)})
+                    continue
             res = _git([*id_args, "merge", "--no-ff", "--no-edit", cand], proj, timeout=60)
             if int(res.returncode or 0) == 0:
+                any_merged_this_run = True
                 landed.append({"branch": cand, "commit": _git_rev(proj, "HEAD"), "already_landed": False})
                 continue
             cf = _git(["diff", "--name-only", "--diff-filter=U"], proj, timeout=15)
             cfiles = [ln.strip() for ln in (cf.stdout or "").splitlines() if ln.strip()]
             _git(["merge", "--abort"], proj, timeout=15)
             conflicts.append({"branch": cand, "reason": "merge conflict", "conflict_files": cfiles})
+        # CI5-05: multi-branch harvest must be atomic — roll back any earlier merges in this run
+        # if a later branch conflicted, preserving unrelated dirty edits via `reset --merge`.
+        if conflicts and any_merged_this_run and head_before:
+            rb_res = _git(["reset", "--merge", head_before], proj, timeout=30)
+            if int(rb_res.returncode or 0) == 0:
+                rolled_back = True
+                landed = []
         if not landed and not conflicts:
             return {
                 "ok": False,
@@ -920,6 +966,7 @@ def workstream_land(
         "landed": landed,
         "landed_count": len(landed),
         "conflicts": conflicts,
+        "rolled_back": rolled_back,
         "reason": str(reason or "partial harvest from /swarm land --workstream")[:500],
         "ts": _now(),
     }
@@ -938,11 +985,18 @@ def workstream_land(
                     meta={"kind": "workstream_land", "workstream": slug, "landed": len(landed)},
                 )
                 artifact_id = int((art or {}).get("id") or 0)
-    if landed:
-        is_clean_land = len(conflicts) == 0
+    if landed or (conflicts and rolled_back):
+        is_clean_land = bool(landed) and len(conflicts) == 0
         health_patch = {
             "landed_sha": head_after,
-            "last_land": {"head_before": head_before, "head_after": head_after, "landed_count": len(landed), "conflicts": len(conflicts), "artifact_id": artifact_id},
+            "last_land": {
+                "head_before": head_before,
+                "head_after": head_after,
+                "landed_count": len(landed),
+                "conflicts": len(conflicts),
+                "rolled_back": rolled_back,
+                "artifact_id": artifact_id,
+            },
         }
         workstream_update(
             conn,
@@ -961,13 +1015,14 @@ def workstream_land(
             payload={"scope_id": scope_id, "workstream": slug, "landed_count": len(landed), "head_after": head_after},
         )
     return {
-        "ok": bool(landed),
+        "ok": bool(landed) and len(conflicts) == 0,
         "scope_id": scope_id,
         "workstream": slug,
         "landed": landed,
         "landed_count": len(landed),
         "conflicts": conflicts,
         "conflict_count": len(conflicts),
+        "rolled_back": rolled_back,
         "head_before": head_before,
         "head_after": head_after,
         "manifest": manifest,

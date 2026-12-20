@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import importlib, importlib.util
-import ast, base64, contextlib, hashlib, inspect, json, logging, math, os, re, socket, subprocess, sys, threading, time
+import ast, base64, contextlib, hashlib, inspect, json, logging, math, os, re, socket, subprocess, sys, threading, time, weakref
 from pathlib import Path
 from typing import Any
 
@@ -211,7 +211,7 @@ _PLUGIN_CTX: Any = None
 
 _AUTO_OPEN_LOCK = threading.Lock()
 
-_SESSION_OPEN_LOCKS: dict[str, threading.Lock] = {}
+_SESSION_OPEN_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 
 def _session_open_lock(session_id: str) -> threading.Lock:
     key = (session_id or "__default__").strip() or "__default__"

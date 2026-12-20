@@ -194,14 +194,36 @@ def test_leak06_lane_and_scope_scratch_evicted():
 
 def test_leak10_abandoned_threads_capped_and_compact_timer_cancelled():
     cancel_steer.clear_abandoned_threads()
-    with cancel_steer._RUNNERS_LOCK:
-        for i in range(cancel_steer._ABANDONED_THREADS_MAX + 25):
-            cancel_steer._ABANDONED_THREADS[(f"s-{i}", "c")] = {"run_token": i}
-            cancel_steer._ABANDONED_THREADS.move_to_end((f"s-{i}", "c"))
-            while len(cancel_steer._ABANDONED_THREADS) > cancel_steer._ABANDONED_THREADS_MAX:
-                cancel_steer._ABANDONED_THREADS.popitem(last=False)
-        assert len(cancel_steer._ABANDONED_THREADS) == cancel_steer._ABANDONED_THREADS_MAX
-    cancel_steer.clear_abandoned_threads()
+    # MF5-01: drive the real detach_stuck_runner_threads() production path past _ABANDONED_THREADS_MAX.
+    alive_ev = threading.Event()
+    dummy_t = threading.Thread(target=alive_ev.wait, daemon=True)
+    dummy_t.start()
+    try:
+        total = cancel_steer._ABANDONED_THREADS_MAX + 25
+        stale_ts = time.time() - 120.0
+        for i in range(total):
+            key = (f"s-{i}", "c")
+            with cancel_steer._RUNNERS_LOCK:
+                cancel_steer._ACTIVE_RUNNERS[key] = {
+                    "agent": None,
+                    "subagent_id": "",
+                    "cancel_event": threading.Event(),
+                    "run_token": i + 1,
+                    "exiting": False,
+                    "leaf_sem_held": False,
+                    "thread_ident": dummy_t.ident,
+                    "thread_name": dummy_t.name,
+                    "cancel_requested_ts": stale_ts,
+                }
+            cancel_steer.detach_stuck_runner_threads(stuck_s=1.0, release_slot=False)
+        with cancel_steer._RUNNERS_LOCK:
+            assert len(cancel_steer._ABANDONED_THREADS) == cancel_steer._ABANDONED_THREADS_MAX
+            assert ("s-0", "c", 1) not in cancel_steer._ABANDONED_THREADS
+            assert (f"s-{total - 1}", "c", total) in cancel_steer._ABANDONED_THREADS
+    finally:
+        alive_ev.set()
+        dummy_t.join(timeout=2.0)
+        cancel_steer.clear_abandoned_threads()
 
     fired = threading.Event()
     tm = threading.Timer(5.0, fired.set)
@@ -472,12 +494,20 @@ def test_fsm07_and_fsm19_outer_loop_guards(tmp_path):
         )
         scope = bus.scope_get(conn, sid)
         assert outer_loop._baton_verified_close(None, conn, scope, verified_step_id=1) is None
+        import json
+        # MF5-05: runtime exact canonical enum check (not source grep).
+        for bad_verdict in ("PASS_WITH_WARNINGS", "NOT_PASS", "BYPASS", "UNFAILING", "FAIL_SOFT", "MAYBE_FAIL"):
+            st = bus.step_create(conn, "sw-fsm07", f"v-{bad_verdict}", role_profile="coder") if bus.scope_get(conn, "sw-fsm07") else None
+            if st is None:
+                bus.scope_open(conn, root_swarm_id="sw-fsm07", scope_id="sw-fsm07", owner_session="p2", tier="B", vision_anchor={"goal": "enum"})
+                st = bus.step_create(conn, "sw-fsm07", f"v-{bad_verdict}", role_profile="coder")
+            conn.execute("UPDATE steps SET status='done', child_session='w_e', work_packet_json=? WHERE scope_id='sw-fsm07' AND step_id=?", (json.dumps({"verdict": bad_verdict}), st))
+            conn.commit()
+            res = outer_loop._on_step_completed_impl(None, conn, "sw-fsm07", st)
+            assert res.get("action") != "baton_verified_close", f"{bad_verdict} must not close as verified PASS: {res}"
+            assert res.get("action") != "baton_retry_triggered", f"{bad_verdict} must not match exact FAIL: {res}"
     finally:
         conn.close()
-    # Confirm substring verdict checks are gone from outer_loop.py.
-    src = Path(outer_loop.__file__).read_text(encoding="utf-8")
-    assert '"FAIL" in verdict_val' not in src
-    assert '"PASS" in verdict_val' not in src
 
 
 def test_win_read_pages_stops_at_env_terminator_and_fast_path():

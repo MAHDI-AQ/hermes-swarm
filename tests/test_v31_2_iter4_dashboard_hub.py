@@ -200,17 +200,18 @@ def test_race11_write_say_closing_and_idempotency(tmp_path: Path, monkeypatch):
     assert r1["ok"] is True and r2["ok"] is True
     assert r1["message_id"] == r2["message_id"]
 
-    conn = m["bus"].connect(db_path)
-    try:
-        conn.execute("UPDATE scopes SET state='closing' WHERE scope_id='sw-r11'")
-        conn.commit()
-    finally:
-        conn.close()
-    r3 = m["routes_write"]._write_say(
-        {"viewer": "sess_r11", "scope_id": "sw-r11", "action": "say", "body": "late"}
-    )
-    assert r3["ok"] is False
-    assert r3["error_code"] == "scope_closed"
+    for bad_state in ("closing", "cancelled", "closed"):
+        conn = m["bus"].connect(db_path)
+        try:
+            conn.execute("UPDATE scopes SET state=? WHERE scope_id='sw-r11'", (bad_state,))
+            conn.commit()
+        finally:
+            conn.close()
+        r3 = m["routes_write"]._write_say(
+            {"viewer": "sess_r11", "scope_id": "sw-r11", "action": "say", "body": f"late-{bad_state}"}
+        )
+        assert r3["ok"] is False, bad_state
+        assert r3["error_code"] == "scope_closed", bad_state
 
 
 # ── LEAK-02: Backend stale unsettled turn TTL eviction & LRU _root_bus_dirs ──

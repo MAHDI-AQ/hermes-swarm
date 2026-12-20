@@ -476,6 +476,7 @@ def _ask_primary(conn, sid: str, *, question: str, tried: str = "", step_id: int
             "UPDATE steps SET child_session=?, status='active' WHERE scope_id=? AND step_id=?",
             ("coord_q", sid, int(coord_step)),
         )
+    conn.commit()
     esc = bus.escalation_open(
         conn, sid, step_id=int(coord_step), asked_by="coord_q", question=question, tried=tried, audience="primary",
     )
@@ -669,6 +670,7 @@ def test_primary_self_questions_are_left_to_the_primary(env):
     conn.execute(
         "UPDATE steps SET child_session=?, status='active' WHERE scope_id=? AND step_id=?", ("prim_arb", sid, int(st))
     )
+    conn.commit()
     bus.escalation_open(
         conn, sid, step_id=int(st), asked_by="prim_arb", question="Should I split this into two turns?", audience="primary",
     )

@@ -146,8 +146,8 @@ _PS_ENCODED_FLAGS: frozenset[str] = frozenset(
 )
 _PS_ENCODED_FLAG_TOKEN_RE = re.compile(r"^[-/]{1,2}([A-Za-z][\w-]*)(?::(.*))?$")
 _PS_ENCODED_CMD_RE = re.compile(
-    r"(?:^|[\s;|&(/\\])(?:powershell|pwsh)(?:\.exe)?\s+(?:[^\r\n]*?\s)?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s+|:)(['\"]?)([A-Za-z0-9+/=]{8,})\1",
-    re.IGNORECASE,
+    r"(?:^|[\s;|&(/\\])(?:powershell|pwsh)(?:\.exe)?\s+(?:[^;&|\r\n]*?\s)?[-/]{1,2}(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s*:\s*|\s+)(['\"]?)([A-Za-z0-9+/=]{8,})\1",
+    re.IGNORECASE | re.DOTALL,
 )
 _PYTHON_INLINE_RE = re.compile(
     r"(?:^|[\s;|&(/\\])(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?\s+(?:-\S+\s+)*(?:-c|-(?=\s|$))",
@@ -500,11 +500,13 @@ def _analyze_shell(cmd: str) -> dict[str, Any]:
 
 
 def _strip_shell_char_escapes(text: str) -> str:
-    """Strip cmd.exe caret (``^``) and PowerShell backtick (`` ` ``) char escapes for head/flag inspection."""
-    if not text or ("^" not in text and "`" not in text):
+    """Strip cmd.exe caret (``^``), PS backtick (`` ` ``)/line continuations, and empty quote pairs."""
+    if not text or not any(ch in text for ch in ("^", "`", '"', "'")):
         return text
-    out = re.sub(r"\^(?=[^\r\n])", "", text)
+    out = re.sub(r"`\r?\n", "", text)
+    out = re.sub(r"\^(?=[^\r\n])", "", out)
     out = re.sub(r"`(?=[A-Za-z0-9_.\-/:=+])", "", out)
+    out = re.sub(r'""|\'\'', "", out)
     return out
 
 

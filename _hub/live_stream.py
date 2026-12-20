@@ -712,6 +712,42 @@ class LiveMemberStreamStore:
         )
         return snap
 
+    def _clear_matching(self, field: str, value: str, *, clear_root_meta: bool = False) -> int:
+        val = str(value or "").strip()
+        if not val:
+            return 0
+        removed, roots, bound_dir = 0, set(), ""
+        with self._lock:
+            drop_sids = {k for k, v in self._entries.items() if str(v.get(field) or "").strip() == val}
+            drop_sids |= {k for k, v in self._active_turns.items() if str(v.get(field) or "").strip() == val}
+            for sid in drop_sids:
+                ent = self._entries.pop(sid, None)
+                meta = self._active_turns.pop(sid, None)
+                removed += 1 if (ent is not None or meta is not None) else 0
+                rid = str((ent or meta or {}).get("root_swarm_id") or "").strip()
+                if rid:
+                    roots.add(rid)
+                if self._hub is None:
+                    self._local_cleared.add(sid)
+            if clear_root_meta:
+                for room_map in self._sidecar_roots.values():
+                    if isinstance(room_map, dict):
+                        room_map.pop(val, None)
+                bound_dir = self._root_bus_dirs.pop(val, "")
+            is_empty = len(self._active_turns) == 0
+        if clear_root_meta and bound_dir:
+            _sidecar.write_live_state_sidecar(bound_dir, None, force=is_empty)
+        else:
+            for rid in roots:
+                self._maybe_mirror_sidecar(root_swarm_id=rid, force=is_empty)
+        return removed
+
+    def clear_scope(self, scope_id: str) -> int:
+        return self._clear_matching("scope_id", scope_id)
+
+    def clear_root(self, root_swarm_id: str) -> int:
+        return self._clear_matching("root_swarm_id", root_swarm_id, clear_root_meta=True)
+
     def has_active_turn(self, session_id: str) -> bool:
         sid = str(session_id or "").strip()
         if not sid:

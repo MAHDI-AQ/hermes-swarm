@@ -1937,7 +1937,8 @@ function SwarmSurface({ ctx }) {
           ? committedRef.current.data.members.find(m => m && (m.session === sid || m.tip_session_id === sid))
           : null
       const effScope = (memMatch && memMatch.scope_id) || targetScope
-      const cacheKey = `${viewer || ''}|${(memMatch && memMatch.session) || sid}|${effScope || ''}`
+      const memberKey = (memMatch && memMatch.session) || sid
+      const cacheKey = laneCacheKey(viewer, memberKey, effScope, effStoredSession)
       const cached = txCacheByKey.get(cacheKey)
       const prevHead = Number((cached && cached.head) || 0)
 
@@ -1945,18 +1946,18 @@ function SwarmSurface({ ctx }) {
       if (mergedOk) {
         const merged = mergeTranscriptData(cached, { ok: true, items: tail, head: newHead }, cacheKey, { isIncremental: true })
         if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-          SdkQueryClient.setQueryData([ID, 'lane', viewer, (memMatch && memMatch.session) || sid, effScope || ''], merged)
+          SdkQueryClient.setQueryData(laneQueryKey(viewer, memberKey, effScope, effStoredSession), merged)
         }
       }
       const lastTailId = tail.length ? Number((tail[tail.length - 1] && tail[tail.length - 1].id) || 0) : 0
       const hasHiddenToolRow = newHead > lastTailId && tail.some(it => Array.isArray(it.tool_calls) && it.tool_calls.length > 0)
       const needsToolSync = !mergedOk ? newHead > prevHead : hasHiddenToolRow
       if (needsToolSync) {
-        const notify = laneSyncListeners.get((memMatch && memMatch.session) || sid) || laneSyncListeners.get(sid)
+        const notify = laneSyncListeners.get(memberKey) || laneSyncListeners.get(sid)
         if (notify) notify()
       }
     },
-    [viewer, scopeId]
+    [viewer, scopeId, effStoredSession]
   )
 
   const curCommitted = committedRef.current.key === scopeKey ? committedRef.current.data : null
@@ -2267,6 +2268,8 @@ function SwarmSurface({ ctx }) {
     const failed = Boolean(query.isError) || Boolean(resolved && resolved.ok === false)
     return jsx(SwarmBandStandby, {
       t,
+      dir,
+      locale,
       expanded,
       loading: !failed,
       error: failed ? stateErrorMessage(query) : '',

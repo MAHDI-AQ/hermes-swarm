@@ -242,6 +242,7 @@ def test_v80_lifecycle_reload_respawn_reconcile_verdicts_and_wal_concurrency(v80
     st_wake = bus.step_create(conn, sid, name="coder-1", role_profile="coder", work_packet={"objective": "Resume me"})
     assert bus.step_claim_cas(conn, sid, "c_old", role_name="coder-1", step_id=st_wake) is not None
     conn.execute("UPDATE roster SET owner_pid=999999 WHERE scope_id=? AND child_session='c_old'", (sid,))
+    conn.commit()
     bus.roster_try_reserve_spawn(conn, sid, "ghost", "coder", "spawning:dead", parent_session="prim_l")
     st_ghost = bus.step_create(conn, sid, name="ghost", role_profile="coder", work_packet={"objective": "Ghost"})
     bus.step_claim_cas(conn, sid, "spawning:dead", role_name="ghost", step_id=st_ghost)

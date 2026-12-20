@@ -113,6 +113,7 @@ def run(room, case: Case) -> None:
     # ── close-time Repo Litter Janitor (separate litter tree) ──
     litter = room.tmp / "litter-project"
     (litter / "src").mkdir(parents=True, exist_ok=True)
+    git(litter, "init", "-q", "-b", "main")
     (litter / ".swarm").mkdir(parents=True, exist_ok=True)
     (litter / "src" / "main.py").write_text("main\n", encoding="utf-8")
     (litter / "README.md").write_text("# readme\n", encoding="utf-8")
@@ -142,6 +143,7 @@ def run(room, case: Case) -> None:
     hygiene_proj = room.tmp / "hygiene-project"
     (hygiene_proj / ".swarm").mkdir(parents=True, exist_ok=True)
     (hygiene_proj / "src").mkdir(parents=True, exist_ok=True)
+    git(hygiene_proj, "init", "-q", "-b", "main")
     (hygiene_proj / "AGENTS.md").write_text("# Agents\nkeep\n", encoding="utf-8")
     (hygiene_proj / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
     (hygiene_proj / ".swarm" / "PINNED.md").write_text("# PINNED\n- rule 0 keep this short\n", encoding="utf-8")

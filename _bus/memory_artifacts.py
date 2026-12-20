@@ -238,14 +238,22 @@ def guard_behavioral_promotion(
 
 def _ensure_facts_trust_column(conn: sqlite3.Connection) -> None:
     """Idempotently add ``facts.trust_origin`` on databases created before Wave 28.14."""
-    try:
+    def _ddl() -> None:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
         if cols and "trust_origin" not in cols:
             conn.execute(
                 "ALTER TABLE facts ADD COLUMN trust_origin TEXT NOT NULL DEFAULT 'human_direct'"
             )
-            if not conn.in_transaction:
-                conn.commit()
+    try:
+        cols_now = {str(r[1]) for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
+        if not cols_now or "trust_origin" in cols_now:
+            return
+        if conn.in_transaction:
+            conn.execute(
+                "ALTER TABLE facts ADD COLUMN trust_origin TEXT NOT NULL DEFAULT 'human_direct'"
+            )
+        else:
+            _b._run_immediate(conn, _ddl)
     except sqlite3.Error:
         pass
 
@@ -593,8 +601,8 @@ def fact_put(
     pk = (project_key or "").strip()[:160]
     stored_value = fence_untrusted_value(value) if trust == TRUST_UNTRUSTED_EXTERNAL else value
     val_json = json.dumps(stored_value, ensure_ascii=False)
-    _ensure_facts_trust_column(conn)
     def _op() -> dict[str, Any]:
+        _ensure_facts_trust_column(conn)
         scope = _b.scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
@@ -721,6 +729,7 @@ def fact_verify(
     v_low = (verdict or "confirmed").strip().lower()
     is_confirm = v_low in ("confirmed", "verified", "confirm", "pass", "ok", "true")
     def _op() -> dict[str, Any]:
+        _ensure_facts_trust_column(conn)
         row = conn.execute("SELECT * FROM facts WHERE scope_id=? AND id=?", (scope_id, int(fact_id))).fetchone()
         if row is None:
             raise ValueError(f"fact #{fact_id} not found in scope {scope_id!r}")
@@ -747,8 +756,8 @@ def fact_retract(conn: sqlite3.Connection, scope_id: str, fact_id: int, *, reaso
     """Retract a stale or incorrect fact so subsequent queries stop surfacing it."""
     if not scope_id or int(fact_id or 0) <= 0:
         raise ValueError("scope_id and fact_id are required")
-    _ensure_facts_trust_column(conn)
     def _op() -> dict[str, Any]:
+        _ensure_facts_trust_column(conn)
         row = conn.execute("SELECT * FROM facts WHERE scope_id=? AND id=?", (scope_id, int(fact_id))).fetchone()
         if row is None:
             raise ValueError(f"fact #{fact_id} not found in scope {scope_id!r}")

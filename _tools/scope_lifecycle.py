@@ -7,6 +7,18 @@ from typing import Any
 
 from ._ref import tools_ref as _t
 
+def _clear_scope_ram_brain(scope_id: str) -> None:
+    """Evict ephemeral RAM brain state on scope close/cancel (END5-01)."""
+    if not scope_id:
+        return
+    with contextlib.suppress(Exception):
+        from .common import _import_parent_sibling
+        _bl = _import_parent_sibling("_brain.layout", "_brain/layout.py", required=False)
+        fn = getattr(_bl, "clear_ram_brain", None) if _bl is not None else None
+        if callable(fn):
+            fn(scope_id)
+
+
 def _cleanup_scope_headless_tabs(scope_id: str) -> None:
     if not scope_id:
         return
@@ -566,6 +578,7 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
         )
         for csid in affected_scopes:
             _cleanup_scope_headless_tabs(csid)
+            _clear_scope_ram_brain(csid)
             with contextlib.suppress(Exception):
                 _set_susp_fn = getattr(_t._driver, "set_scope_suspended", None)
                 if callable(_set_susp_fn):
@@ -986,6 +999,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             return json.dumps({**res, "scope_id": scope_id})
     for closed_sid in [*descendants, scope_id]:
         _cleanup_scope_headless_tabs(closed_sid)
+        _clear_scope_ram_brain(closed_sid)
         _handback_scope_worktrees(conn, closed_sid)
         # Integration already ran (pre-close). Never re-run it here with a suppressed result.
         if hasattr(_t._driver, "cleanup_scope_worktrees"):
@@ -3663,11 +3677,17 @@ def import_snapshot(
             continue
         imported_steps += 1
         status = str(st.get("status") or "pending")
-        with contextlib.suppress(Exception):
-            conn.execute(
-                "UPDATE steps SET status=?, attempt=? WHERE scope_id=? AND step_id=?",
-                (status, max(1, int(st.get("attempt") or 1)), new_scope, int(new_step)),
+        attempt_val = max(1, int(st.get("attempt") or 1))
+        try:
+            _t._driver._db_write(
+                conn,
+                lambda _st=status, _att=attempt_val, _sc=new_scope, _sid=int(new_step): conn.execute(
+                    "UPDATE steps SET status=?, attempt=? WHERE scope_id=? AND step_id=?",
+                    (_st, _att, _sc, _sid),
+                ),
             )
+        except Exception as exc:
+            _t.logger.warning("import_snapshot step status update failed for %s#%s: %s", new_scope, new_step, exc)
     imported_members = 0
     for m in snapshot.get("members") or []:
         if not isinstance(m, dict):

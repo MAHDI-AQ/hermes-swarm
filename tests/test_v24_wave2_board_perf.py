@@ -345,10 +345,12 @@ def test_v24_flamegraph_kahn_topo_tip_telemetry_and_subspans(tmp_path: Path, mon
         t0 = time.time() - 20.0
         bus.scope_open(conn, root_swarm_id=root_id, owner_session=pri, vision_anchor="Flamegraph Reparented DAG")
         conn.execute("UPDATE scopes SET created_ts=? WHERE scope_id=?", (t0, root_id))
+        conn.commit()
 
         # Roster: worker 5 has tip_session_id != child_session
         bus.roster_upsert(conn, root_id, "sess_w5", role_name="w5", role_profile="coder", state="dormant")
         conn.execute("UPDATE roster SET tip_session_id=? WHERE scope_id=? AND child_session=?", ("sess_w5_tip", root_id, "sess_w5"))
+        conn.commit()
         bus.roster_upsert(conn, root_id, "sess_w2", role_name="w2", role_profile="coder", state="dormant")
         bus.roster_upsert(conn, root_id, "sess_w1", role_name="w1", role_profile="coder", state="dormant")
         bus.roster_upsert(conn, root_id, "sess_w3", role_name="w3", role_profile="coder", state="dormant")

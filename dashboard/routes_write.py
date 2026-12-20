@@ -1019,11 +1019,17 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
 
 def say(payload: dict, request: Request = None, response: Response = None) -> dict[str, Any]:
     """Speak into the room as its root primary: strictly ``viewer == root_scope.owner_session``."""
+    origin_err = _auth._enforce_post_origin(request, response)
+    if origin_err is not None:
+        return origin_err
     return _write_say(payload or {}, request=request, response=response)
 
 
 def campaign_control(payload: dict, request: Request = None, response: Response = None) -> dict[str, Any]:
     """Pause, resume, or inject backlog into the root owner's campaign."""
+    origin_err = _auth._enforce_post_origin(request, response)
+    if origin_err is not None:
+        return origin_err
     body_in = payload or {}
     eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
         request, str(body_in.get("viewer") or ""), str(body_in.get("stored_session") or ""), response
@@ -1160,6 +1166,9 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
 
 async def approvals_resolve(request: Request, response: Response = None) -> dict[str, Any]:
     """Resolve a pending Tier-3 action in the Morning Approval Queue (root-owner only)."""
+    origin_err = _auth._enforce_post_origin(request, response)
+    if origin_err is not None:
+        return origin_err
     board = _auth._board_state()
     body_in = await _auth._read_json_body(request)
 
@@ -1314,6 +1323,9 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
 
 async def fork_endpoint(request: Request, response: Response = None) -> dict[str, Any]:
     """Counterfactual time-travel fork from ``at_seq`` (root-owner authenticated + audited)."""
+    origin_err = _auth._enforce_post_origin(request, response)
+    if origin_err is not None:
+        return origin_err
     board = _auth._board_state()
     body_in = await _auth._read_json_body(request)
 
@@ -1580,6 +1592,9 @@ async def swarms_pin(request: Request, response: Response = None) -> dict[str, A
     opens the archived database and never creates one. Fenced like the history read: a routed
     worker's request is refused before the catalog is touched.
     """
+    origin_err = _auth._enforce_post_origin(request, response)
+    if origin_err is not None:
+        return origin_err
     board = _auth._board_state()
     body_in = await _auth._read_json_body(request)
     viewer = str(body_in.get("viewer") or "").strip()
@@ -2112,7 +2127,8 @@ def _handle_inline_edit_payload(
     art, art_scope = _resolve_edit_target(conn, bus_mod, root_id, artifact_id, path)
     if art is not None and not artifact_id:
         artifact_id = int(art.get("id") or 0)
-    scope_for_root = str(payload.get("scope_id") or art_scope or target_scope or root_id)
+    # RT5-10: never fall back to caller-supplied payload["scope_id"] when resolving the bound room root.
+    scope_for_root = str(art_scope or target_scope or root_id)
     # RT-01: NEVER trust caller-supplied project_root over the DB room's bound root.
     bound_root = _room_project_root(conn, art_scope or scope_for_root or root_id)
     caller_root = str(payload.get("project_root") or "").strip()
@@ -2377,6 +2393,9 @@ def _handle_outbox_action(
 
 async def artifact_inline_edit(request: Request, response: Response = None) -> dict[str, Any]:
     """``POST /artifact/inline-edit`` — root-owner-authenticated Direct Inline Quick-Edit before landing."""
+    origin_err = _auth._enforce_post_origin(request, response)
+    if origin_err is not None:
+        return origin_err
     board = _auth._board_state()
     body_in = await _auth._read_json_body(request)
     viewer = str(body_in.get("viewer") or "").strip()

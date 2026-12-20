@@ -1273,6 +1273,7 @@ def claim_transfer(
     to_session: str = "",
     actor_session: str = "",
     project_root: str = "",
+    exclude_children: bool = False,
 ) -> int | dict[str, Any]:
     """Transfer claims between holders: supports whole-holder (returns int) or item-scoped multi-sender transfer (returns dict)."""
     pos_items_mode = isinstance(old_holder, (list, tuple, set))
@@ -1358,9 +1359,14 @@ def claim_transfer(
         ).fetchall()
         active_rows = [r for r in all_scope_rows if float(r["expires_ts"] or 0.0) > ref and str(r["holder_session"] or "")]
         for norm_item, cmp_key in wanted_pairs:
-            # Match by canonical comparison key (case/separator/NFC-NFD insensitive when applicable)
-            # so transferring 'src/app.js' finds and updates an existing 'src/App.js' row in-place.
+            # Match by canonical comparison key, preferring active rows over stale expired ones (CI5-08).
             existing = next(
+                (r for r in active_rows if str(r["item"]) == norm_item),
+                None,
+            ) or next(
+                (r for r in active_rows if _claim_match_key(str(r["item"]), project_root) == cmp_key),
+                None,
+            ) or next(
                 (r for r in all_scope_rows if str(r["item"]) == norm_item),
                 None,
             ) or next(
@@ -1438,22 +1444,45 @@ def claim_transfer(
                 and str(r["holder_session"]) not in from_ids
                 and str(r["holder_session"]) not in to_ids
             ]
+            carved_children: list[dict[str, Any]] = []
+            if blockers and exclude_children:
+                norm_pref = _claim_fold(norm_item, fold=fold_tr).rstrip("/") + "/"
+                non_child_blockers = []
+                for b in blockers:
+                    b_cmp = _claim_fold(str(b["item"]), fold=fold_tr).rstrip("/")
+                    if b_cmp.startswith(norm_pref):
+                        carved_children.append({"item": str(b["item"]), "holder_session": str(b["holder_session"])})
+                    else:
+                        non_child_blockers.append(b)
+                blockers = non_child_blockers
             if blockers:
                 b0 = blockers[0]
-                conflicts.append({
+                norm_pref = _claim_fold(norm_item, fold=fold_tr).rstrip("/") + "/"
+                child_list = [
+                    {"item": str(b["item"]), "holder_session": str(b["holder_session"])}
+                    for b in blockers
+                    if _claim_fold(str(b["item"]), fold=fold_tr).rstrip("/").startswith(norm_pref)
+                ]
+                c_entry: dict[str, Any] = {
                     "item": norm_item, "held_by": b0["holder_session"], "conflict_item": b0["item"],
                     "lease_gen": int(b0["lease_gen"] or 1), "expires_in": max(0, int(float(b0["expires_ts"]) - now)),
                     "reason": "overlap_conflict",
-                })
+                }
+                if child_list:
+                    c_entry["carved_children"] = child_list
+                conflicts.append(c_entry)
                 continue
             nxt_gen = int(existing["lease_gen"] or 1) + 1
             conn.execute(
                 "UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
                 (to_canon, nxt_gen, expires, now, now, scope_id, existing_key),
             )
-            _log_claim_history(conn, scope_id, existing_key, holder_session=to_canon, action="transfer", actor_session=actor_session or holder_now, lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": holder_now, "to": to_canon})
+            _log_claim_history(conn, scope_id, existing_key, holder_session=to_canon, action="transfer", actor_session=actor_session or holder_now, lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": holder_now, "to": to_canon, **({"excluded_children": carved_children} if carved_children else {})})
             _mono_lease_forget(scope_id, existing_key)
-            transferred.append({"item": existing_key, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
+            t_entry: dict[str, Any] = {"item": existing_key, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped}
+            if carved_children:
+                t_entry["excluded_children"] = carved_children
+            transferred.append(t_entry)
         ok = len(transferred) > 0 and len(conflicts) == 0
         out: dict[str, Any] = {"ok": ok, "transferred": transferred, "conflicts": conflicts, "from": from_canons[0], "to": to_canon, "ttl": ttl_clamped}
         if not ok:

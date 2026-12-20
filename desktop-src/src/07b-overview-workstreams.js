@@ -1035,7 +1035,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectM
                           placement: 'compact',
                           animateFrom: seqOrigin,
                           metricKey: `tm:${tm.session || name}:seq`,
-                          className: 'hsw-mono hsw-dim'
+                          className: 'hsw-mono hsw-dim hsw-seq-ltr'
                         },
                         'seq'
                       )
@@ -1533,7 +1533,7 @@ const BlackboardPanel = memo(function BlackboardPanel({
                                       type: 'button',
                                       className: 'hsw-esc-chip hsw-mono',
                                       onClick: () => onOpenBoardSeq && onOpenBoardSeq(seq),
-                                      children: `#${seq}`
+                                      children: jsx('bdi', { dir: 'ltr', className: 'hsw-seq-ltr', children: `#${seq}` }, 'b')
                                     },
                                     'seq'
                                   )

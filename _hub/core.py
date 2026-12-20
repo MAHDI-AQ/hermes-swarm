@@ -252,6 +252,8 @@ class EventHub:
         # The next delivered event carries ``resync: True`` so WS/SSE clients refetch ``/state``.
         self._resync_pending: dict[str, Any] | None = None
         self._resync_pending_by_room: dict[str, dict[str, Any]] = {}
+        self._global_resync_epoch: int = 0
+        self._global_resync_seen: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._resync_count: int = 0
         self._resync_dropped: list[dict[str, Any]] = []
 
@@ -322,9 +324,10 @@ class EventHub:
         with self._lock:
             if rkey:
                 self._resync_pending_by_room[rkey] = marker
-                if len(self._resync_pending_by_room) > 512:
+                while len(self._resync_pending_by_room) > 512:
                     self._resync_pending_by_room.pop(next(iter(self._resync_pending_by_room)), None)
             else:
+                self._global_resync_epoch += 1
                 self._resync_pending = marker
 
     def resync_snapshot(self) -> dict[str, Any]:
@@ -583,7 +586,10 @@ class EventHub:
                         oldest,
                         reason="bridge_overflow",
                     )
+                    while len(self._resync_pending_by_room) > 512:
+                        self._resync_pending_by_room.pop(next(iter(self._resync_pending_by_room)), None)
                 else:
+                    self._global_resync_epoch += 1
                     self._resync_pending = _resync_stamped(
                         dict(self._resync_pending or {}),
                         oldest,
@@ -776,13 +782,22 @@ class EventHub:
             elif "seq" not in event_obj:
                 event_obj["seq"] = rev
 
-            # RACE-06 / SILENT-07: per-room resync markers so Swarm A never consumes Swarm B's resync.
+            # CI5-04 / RACE-06 / SILENT-07: per-room resync + epoch-scoped global resync so Swarm A never starves Swarm B.
             pending: dict[str, Any] | None = None
             if root_key and root_key in self._resync_pending_by_room:
                 pending = self._resync_pending_by_room.pop(root_key, None)
-            elif self._resync_pending:
-                pending = dict(self._resync_pending)
-                self._resync_pending = None
+            elif self._global_resync_epoch > 0 and self._resync_pending:
+                if root_key:
+                    seen_ep = self._global_resync_seen.get(root_key, 0)
+                    if seen_ep < self._global_resync_epoch:
+                        self._global_resync_seen[root_key] = self._global_resync_epoch
+                        self._global_resync_seen.move_to_end(root_key)
+                        while len(self._global_resync_seen) > 512:
+                            self._global_resync_seen.popitem(last=False)
+                        pending = dict(self._resync_pending)
+                else:
+                    pending = dict(self._resync_pending)
+                    self._resync_pending = None
             if pending:
                 self._resync_count += 1
                 self._resync_dropped.append(

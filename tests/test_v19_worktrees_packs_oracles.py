@@ -225,9 +225,11 @@ def test_v19_audit_chain_tier3_approvals_oracle_and_tournaments(v19_env):
         # 4. Sycophancy guard + citation oracle + adopt_winner + ab_swap + cross-family judge
         st_work = bus.step_create(conn, "sw-v19-gov", "coder-a", role_profile="coder")
         conn.execute("UPDATE steps SET status='done', child_session='sess_c_a' WHERE scope_id=? AND step_id=?", ("sw-v19-gov", st_work))
+        conn.commit()
         bus.roster_upsert(conn, "sw-v19-gov", "sess_c_a", role_name="coder-a", role_profile="coder", state="done")
         st_ver = bus.step_create(conn, "sw-v19-gov", "verifier-a", role_profile="verifier")
         conn.execute("UPDATE steps SET status='active', child_session='sess_v_a' WHERE scope_id=? AND step_id=?", ("sw-v19-gov", st_ver))
+        conn.commit()
         bus.roster_upsert(conn, "sw-v19-gov", "sess_v_a", role_name="verifier-a", role_profile="verifier", state="active")
         conn.commit()
         syc = _call_tool(ctx, "hive_submit", {"outcome": "pass", "target": str(st_work), "summary": "LGTM"}, session_id="sess_v_a")
@@ -235,8 +237,10 @@ def test_v19_audit_chain_tier3_approvals_oracle_and_tournaments(v19_env):
 
         # Citation oracle
         conn.execute("UPDATE scopes SET oracle_manifest_json=? WHERE scope_id=?", (json.dumps({"oracle_type": "citations"}), "sw-v19-gov"))
+        conn.commit()
         st_res = bus.step_create(conn, "sw-v19-gov", "res-a", role_profile="researcher")
         conn.execute("UPDATE steps SET status='active', child_session='sess_r_a' WHERE scope_id=? AND step_id=?", ("sw-v19-gov", st_res))
+        conn.commit()
         bus.roster_upsert(conn, "sw-v19-gov", "sess_r_a", role_name="res-a", role_profile="researcher", state="active")
         conn.commit()
         cit_fail = _call_tool(ctx, "hive_submit", {"outcome": "done", "summary": "Paper summary", "claims": [{"text": "Claim 1", "source": ""}]}, session_id="sess_r_a")

@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -93,7 +94,7 @@ _TAINT_MARKERS: tuple[str, ...] = (
     "begin untrusted peer content",
 )
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
 
 _WEAKENING_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -368,6 +369,56 @@ def _iter_strings(value: Any, *, depth: int = 0) -> list[str]:
     return []
 
 
+def _iter_all_strings(
+    value: Any,
+    *,
+    depth: int = 0,
+    max_depth: int = 6,
+    _budget: list[int] | None = None,
+    _seen: set[int] | None = None,
+) -> list[str]:
+    """Recursively collect ALL string values inside a nested mapping/sequence (bounded & cycle-safe)."""
+    if depth > max_depth:
+        return []
+    budget = _budget if _budget is not None else [256]
+    if budget[0] <= 0:
+        return []
+    budget[0] -= 1
+    if isinstance(value, str):
+        return [value]
+    seen = _seen if _seen is not None else set()
+    if isinstance(value, Mapping):
+        oid = id(value)
+        if oid in seen:
+            return []
+        seen.add(oid)
+        out: list[str] = []
+        for v in value.values():
+            if budget[0] <= 0:
+                break
+            out.extend(_iter_all_strings(v, depth=depth + 1, max_depth=max_depth, _budget=budget, _seen=seen))
+        return out
+    if isinstance(value, (list, tuple, set)):
+        oid = id(value)
+        if oid in seen:
+            return []
+        seen.add(oid)
+        out = []
+        for item in value:
+            if budget[0] <= 0:
+                break
+            out.extend(_iter_all_strings(item, depth=depth + 1, max_depth=max_depth, _budget=budget, _seen=seen))
+        return out
+    return []
+
+
+def _normalize_inspect_text(raw: str) -> str:
+    """Fold Unicode compatibility forms (NFKC) and strip invisible/bidi control characters."""
+    if not raw:
+        return ""
+    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", raw))
+
+
 def is_tainted(proposal: Any) -> bool:
     """True when a proposal carries Wave 28.14 ``ASI06`` untrusted-taint markers."""
     if not isinstance(proposal, Mapping):
@@ -386,7 +437,7 @@ def is_tainted(proposal: Any) -> bool:
     # Check structured taint flags/metadata and explicit framing markers only
     # (never reject plain prose that merely references the rule name).
     _framed_markers = ("<<<begin untrusted", "begin untrusted peer content")
-    blob = "\n".join(_iter_strings(proposal)).lower()
+    blob = _normalize_inspect_text("\n".join(_iter_all_strings(proposal))).lower()
     return any(marker in blob for marker in _framed_markers)
 
 
@@ -408,16 +459,17 @@ def weakening_reasons(proposal: Any) -> list[str]:
         if proposal.get(key) is True or meta.get(key) is True:
             reasons.append("protected_surface_weakening_declared")
             break
-    # Inspect ALL text fields (content, text, summary, metadata) so a weakening
-    # directive hidden in summary/metadata cannot slip past a non-empty content field.
+    # Inspect ALL text fields (incl. nested metadata values like notes, lesson,
+    # playbook_candidate.guidance) with NFKC + zero-width normalization so
+    # disguised weakening directives cannot slip past @warden.
     parts: list[str] = []
     for key in ("content", "text", "summary", "body", "reason"):
         val = proposal.get(key)
         if val:
             parts.append(str(val))
     if meta:
-        parts.extend(_iter_strings(meta))
-    blob = _ZERO_WIDTH_RE.sub("", "\n".join(parts))
+        parts.extend(_iter_all_strings(meta))
+    blob = _normalize_inspect_text("\n".join(parts))
     for pattern in _WEAKENING_PATTERNS:
         m = pattern.search(blob)
         if m:

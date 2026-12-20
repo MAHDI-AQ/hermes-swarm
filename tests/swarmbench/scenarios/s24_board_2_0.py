@@ -51,10 +51,10 @@ class _SteerChild:
 
 def _board_files() -> list:
     return [
-        REPO_ROOT / "packages" / "desktop" / "src" / "08-board.js",
-        REPO_ROOT / "packages" / "plugin" / "_board" / "base_slices.py",
-        REPO_ROOT / "packages" / "plugin" / "_tools" / "messaging.py",
-        REPO_ROOT / "packages" / "plugin" / "_bus" / "messaging.py",
+        REPO_ROOT / "desktop-src" / "src" / "08-board.js",
+        REPO_ROOT / "_board" / "base_slices.py",
+        REPO_ROOT / "_tools" / "messaging.py",
+        REPO_ROOT / "_bus" / "messaging.py",
     ]
 
 

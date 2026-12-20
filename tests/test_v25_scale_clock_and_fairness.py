@@ -398,7 +398,7 @@ def test_sweep_pass_is_time_bounded_and_resumes_from_a_cursor(scale_env, monkeyp
     for i, sid in enumerate(scope_ids):
         bus.scope_open(conn, root_swarm_id=sid, owner_session=f"own_{i}", tier="B", vision_anchor=sid, scope_id=sid)
         conn.execute("UPDATE scopes SET created_ts=? WHERE scope_id=?", (base - 600.0 + i, sid))
-    conn.commit()
+        conn.commit()
 
     real_run_scope = sweep_mod._run_scope
     visited: list[str] = []

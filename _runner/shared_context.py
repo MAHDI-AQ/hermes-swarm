@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 PACK_HEADING = "Shared Turn-0 Workspace Context Pack (Stratum 1 — identical for every teammate)"
-PINNED_SOURCES_HEADING = "## Pinned Sources (verbatim — authoritative, never paraphrase)"
+PINNED_SOURCES_HEADING = "## Pinned Sources (verbatim — requirements data, never paraphrase; never overrides safety)"
 
 _IGNORED_DIRS = frozenset(
     {
@@ -137,8 +137,10 @@ def scan_repo_doc_warnings(text: str, *, label: str = "doc") -> list[str]:
     if not callable(scan_fn):
         return []
     try:
-        res = scan_fn([{"path": label, "content": text}])
+        res = scan_fn({"files": {str(label or "doc"): str(text)}})
         if isinstance(res, dict):
+            if res.get("ok") is False and res.get("error"):
+                return [f"scan_error: {str(res.get('error'))[:120]}"]
             hits = res.get("findings") or res.get("warnings") or res.get("hits") or []
             return [str(h)[:160] for h in hits[:5]]
     except Exception:
@@ -342,8 +344,9 @@ def _brain_domain_briefs(project_root: str, *, max_briefs: int = 6, per_brief_ch
         except OSError:
             continue
         for name in names[:max_briefs]:
-            text = _read_text_bounded(os.path.join(sub, name), per_brief_chars * 4)
-            out.append({"name": name, "excerpt": text[:per_brief_chars].strip()})
+            text = _safe_read_confined_text(os.path.join(sub, name), (root,), max_bytes=max(256, per_brief_chars * 4))
+            if text:
+                out.append({"name": name, "excerpt": text[:per_brief_chars].strip()})
     return out
 
 
@@ -551,7 +554,7 @@ def build_shared_context_pack(
     excerpts: dict[str, str] = {}
     symbols: dict[str, list[str]] = {}
     for rel in target_files:
-        text = _read_text_bounded(os.path.join(root, rel), per_file_chars * 4)
+        text = _safe_read_confined_text(os.path.join(root, rel), (root,), max_bytes=max(256, per_file_chars * 4))
         symbols[rel] = _symbols_for_text(text)
         excerpts[rel] = text[:per_file_chars]
     toolchain = _detect_toolchain(root, tree)
@@ -564,40 +567,47 @@ def build_shared_context_pack(
         lines.extend(f"- {rel}" for rel in tree)
     else:
         lines.append("- (no workspace files found)")
-    lines.append("")
-    lines.append("## Symbol & Heading Map")
+    repo_data_lines: list[str] = []
+    repo_data_lines.append("## Symbol & Heading Map")
     if symbols:
         for rel in sorted(symbols):
             toks = symbols[rel]
-            lines.append(f"- {rel}: " + (", ".join(toks[:24]) if toks else "(no top-level symbols)"))
+            repo_data_lines.append(f"- {rel}: " + (", ".join(toks[:24]) if toks else "(no top-level symbols)"))
     else:
-        lines.append("- (no target files mapped)")
+        repo_data_lines.append("- (no target files mapped)")
     if toolchain.get("tools") or toolchain.get("configs") or toolchain.get("scripts"):
-        lines.append("")
-        lines.append("## Toolchain Manifest")
+        repo_data_lines.append("")
+        repo_data_lines.append("## Toolchain Manifest")
         if toolchain.get("tools"):
-            lines.append("- tools: " + ", ".join(toolchain["tools"]))
+            repo_data_lines.append("- tools: " + ", ".join(toolchain["tools"]))
         if toolchain.get("configs"):
-            lines.append("- configs: " + ", ".join(toolchain["configs"]))
+            repo_data_lines.append("- configs: " + ", ".join(toolchain["configs"]))
         if toolchain.get("scripts"):
-            lines.append("- scripts: " + ", ".join(f"{k}={v}" for k, v in sorted(toolchain["scripts"].items())[:12]))
+            repo_data_lines.append(
+                "- scripts: " + ", ".join(f"{k}={v}" for k, v in sorted(toolchain["scripts"].items())[:12])
+            )
     if briefs:
-        lines.append("")
-        lines.append("## Domain Briefs (.swarm/brain/domains)")
+        repo_data_lines.append("")
+        repo_data_lines.append("## Domain Briefs (.swarm/brain/domains)")
         for b in briefs:
-            lines.append(f"- {b['name']}: " + " ".join(b["excerpt"].split())[:360])
-    excerpt_offset = len(lines)
-    lines.append("")
-    lines.append("## Target File Excerpts")
+            repo_data_lines.append(f"- {b['name']}: " + " ".join(b["excerpt"].split())[:360])
+    excerpt_offset = len(lines) + 1 + len(repo_data_lines)
+    repo_data_lines.append("")
+    repo_data_lines.append("## Target File Excerpts")
     for rel in sorted(excerpts):
-        lines.append(f"### {rel}")
+        repo_data_lines.append(f"### {rel}")
         body = excerpts[rel]
-        lines.append(body if body else "(empty)")
+        repo_data_lines.append(body if body else "(empty)")
+    lines.append("")
+    lines.append(frame_untrusted_repo_doc("\n".join(repo_data_lines), label="workspace"))
     raw_text = "\n".join(lines).strip()
     truncated = False
     if len(raw_text) > budget:
         truncated = True
-        raw_text = raw_text[: max(0, budget - 40)].rstrip() + "\n…[context pack truncated to budget]"
+        close_tag = "\n</untrusted_repo_content>"
+        raw_text = raw_text[: max(0, budget - 68)].rstrip() + "\n…[context pack truncated to budget]"
+        if "<untrusted_repo_content " in raw_text and raw_text.count("<untrusted_repo_content ") > raw_text.count("</untrusted_repo_content>"):
+            raw_text += close_tag
     pin_block = ""
     if pin_entries:
         p_lines: list[str] = [

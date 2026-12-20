@@ -382,7 +382,7 @@ def test_git01_workstream_land_refuses_cancelled_branch_and_dirty_overlap(tmp_pa
     res = workstreams.workstream_land(
         conn, "s_ws", ws["slug"], project_root=str(repo), branch="swarm/s_ws/cancelled-lane"
     )
-    assert res["ok"] is False or len(res.get("conflicts") or []) > 0
+    assert res["ok"] is False and not res.get("verified")
     assert (repo / "a.txt").read_text(encoding="utf-8") == "base\n"
 
 

@@ -2130,12 +2130,19 @@ def _scope_action_launch(
     #    Python estimate_profile guessing: Primary sized the DAG explicitly; use a lean default.
     if not needs_coordinator:
         explicit_prof = _t._text(args.get("profile"), "profile", limit=32).strip() or str(contract.get("profile_pref") or "").strip()
-        prof_name = explicit_prof.upper() if explicit_prof.upper().startswith("P") else (explicit_prof or "P3")
+        if explicit_prof and explicit_prof.lower() != "auto":
+            prof_name = explicit_prof.upper() if explicit_prof.upper().startswith("P") else explicit_prof
+            prof_source = "explicit"
+            prof_requested = explicit_prof
+        else:
+            prof_name = "P3"
+            prof_source = "auto" if explicit_prof.lower() == "auto" else "primary_direct"
+            prof_requested = explicit_prof or "primary_direct"
         choice = {
             "profile": prof_name,
-            "source": "explicit" if explicit_prof else "primary_direct",
+            "source": prof_source,
             "estimate": None,
-            "requested": explicit_prof or "primary_direct",
+            "requested": prof_requested,
         }
     else:
         choice = _launch_profile_choice(args, ctx, goal=goal, paths=paths, project_root=project_root)

@@ -2146,36 +2146,6 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 note="Replay of an already-recorded submission for this step/attempt; no new board message was posted.",
                 next="End your turn now to wait for review or follow-up updates.",
             )
-        if str(step.get("status") or "").strip().lower() == "done":
-            _dup_art_id, _dup_msg_id, _dup_bseq = 0, 0, 0
-            with contextlib.suppress(Exception):
-                _r_art = conn.execute(
-                    "SELECT id FROM artifacts WHERE scope_id=? AND step_id=? AND type='delta' AND name='submit' ORDER BY id DESC LIMIT 1",
-                    (scope_id, int(step_id)),
-                ).fetchone()
-                if _r_art is not None:
-                    _dup_art_id = int(_r_art["id"])
-                _head = f"step #{int(step_id)} ("
-                for _m in conn.execute(
-                    "SELECT id, board_seq, body FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT 200",
-                    (scope_id,),
-                ).fetchall():
-                    if str(_m["body"] or "").startswith(_head):
-                        _dup_msg_id, _dup_bseq = int(_m["id"]), int(_m["board_seq"] or 0)
-                        break
-            if _dup_art_id > 0 or _dup_msg_id > 0:
-                return _t._ok(
-                    scope_id=scope_id,
-                    step_id=step_id,
-                    status="done",
-                    message_id=_dup_msg_id,
-                    board_seq=_dup_bseq,
-                    artifact_id=_dup_art_id,
-                    idempotent_replay=True,
-                    deduplicated=True,
-                    note="Step is already done; no duplicate board message was posted.",
-                    next="End your turn now to wait for review or follow-up updates.",
-                )
     ctx = kwargs.get("ctx") or _t.get_ctx()
     submit_attempt_hint = max(1, int(step.get("attempt") or 1))
     stored_atts = _t._ingest_attachments(

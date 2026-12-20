@@ -293,18 +293,25 @@ def test_chaos10_submit_rejects_blank_summary_and_dedups_done(swarm_env):
     )
     assert first["ok"] is True
 
-    # Slightly reworded repeat done on already-done step must deduplicate without new board row.
+    # Exact replay deduplicates without appending a new board row; distinct follow-up appends (LIFE-05 / A-03).
     before_msgs = conn.execute("SELECT COUNT(*) FROM messages WHERE scope_id=?", (sid,)).fetchone()[0]
-    repeat = _strict_loads(
+    replay = _strict_loads(
+        tools.hive_submit(
+            {"scope_id": sid, "step_id": st, "outcome": "done", "summary": "Implemented widget in widget.py"},
+            session_id="sess_w1",
+        )
+    )
+    after_replay = conn.execute("SELECT COUNT(*) FROM messages WHERE scope_id=?", (sid,)).fetchone()[0]
+    assert replay["ok"] is True and replay.get("deduplicated") is True and after_replay == before_msgs
+
+    followup = _strict_loads(
         tools.hive_submit(
             {"scope_id": sid, "step_id": st, "outcome": "done", "summary": "Widget finished again"},
             session_id="sess_w1",
         )
     )
-    after_msgs = conn.execute("SELECT COUNT(*) FROM messages WHERE scope_id=?", (sid,)).fetchone()[0]
-    assert repeat["ok"] is True
-    assert repeat.get("deduplicated") is True
-    assert after_msgs == before_msgs
+    after_followup = conn.execute("SELECT COUNT(*) FROM messages WHERE scope_id=?", (sid,)).fetchone()[0]
+    assert followup["ok"] is True and not followup.get("idempotent_replay") and after_followup == before_msgs + 1
 
 
 # ── MF-02: hive_review(vote) accepts string and list evidence ────────────────
@@ -436,9 +443,16 @@ def test_mf08_init_reports_actual_project_yaml_path(tmp_path: Path, monkeypatch:
     assert "mode        room" in out
     if (proj / ".swarm" / "project.yaml").is_file():
         assert "saved to .swarm/project.yaml" in out
+        cfg_file = proj / ".swarm" / "project.yaml"
     else:
         assert "saved to .swarm/project.yaml" not in out
         assert "project.yaml" in out
+        import _spaces.cascade as _csc
+
+        sdir = _csc.resolve_swarm_dir(proj)
+        assert sdir is not None
+        cfg_file = sdir / "project.yaml"
+    assert cfg_file.is_file() and "interaction_mode: room" in cfg_file.read_text(encoding="utf-8")
 
 
 # ── GIT-06 / GIT-07 / GIT-08: binary/CRLF/Arabic undo, rename, staged, env ───

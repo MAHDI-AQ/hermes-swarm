@@ -176,9 +176,24 @@ def test_runner_cmd_shell_plan_preserves_quotes_and_utf8(monkeypatch):
 # OS-08: scripts reconfigure stdout/stderr to UTF-8
 # ---------------------------------------------------------------------------
 def test_scripts_reconfigure_stdio_utf8():
+    import os, subprocess, sys
+
+    env = {**os.environ, "PYTHONIOENCODING": "ascii", "LC_ALL": "C"}
     for rel in ("scripts/verify_doc_truth.py", "scripts/check_tool_namespaces.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "reconfigure(" in src and 'encoding="utf-8"' in src, rel
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / rel)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{rel} failed under PYTHONIOENCODING=ascii: {proc.stdout}\n{proc.stderr}"
 
 
 # ---------------------------------------------------------------------------

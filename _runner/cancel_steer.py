@@ -104,12 +104,24 @@ def _host_seams() -> Any:
 # may still be running; it is no longer *ours to wait for*.
 HUNG_THREAD_DETACH_S = 10.0
 
-#: (scope_id, child_session) -> abandonment record for threads we stopped waiting on.
-_ABANDONED_THREADS: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+#: (scope_id, child_session, run_token) -> abandonment record for threads we stopped waiting on.
+_ABANDONED_THREADS: OrderedDict[tuple[str, str, int], dict[str, Any]] = OrderedDict()
 _ABANDONED_THREADS_MAX = 512
+#: (scope_id, child_session, run_token) -> monotonic ts of leaf sem release (prevents double-release
+#: even after a retry re-registers the same session or _ABANDONED_THREADS evicts old records, CI5-01).
+_RELEASED_LEAF_TOKENS: OrderedDict[tuple[str, str, int], float] = OrderedDict()
+_RELEASED_LEAF_TOKENS_MAX = 4096
 _AUX_TIMERS_LOCK = threading.Lock()
 _DETACH_TIMERS: dict[tuple[str, str], tuple[int, threading.Timer]] = {}
 _COMPACT_TIMERS: dict[tuple[str, str], threading.Timer] = {}
+
+
+def _mark_leaf_token_released_locked(scope_id: str, child_session: str, run_token: int) -> None:
+    tok_key = (str(scope_id), str(child_session), int(run_token or 0))
+    _RELEASED_LEAF_TOKENS[tok_key] = time.monotonic()
+    _RELEASED_LEAF_TOKENS.move_to_end(tok_key)
+    while len(_RELEASED_LEAF_TOKENS) > _RELEASED_LEAF_TOKENS_MAX:
+        _RELEASED_LEAF_TOKENS.popitem(last=False)
 
 
 def _alive_thread_idents() -> set[int]:
@@ -125,7 +137,7 @@ def _alive_thread_idents() -> set[int]:
 def abandoned_threads() -> dict[str, dict[str, Any]]:
     """Abandonment records keyed ``"scope/session"`` (runtime health surface)."""
     with _RUNNERS_LOCK:
-        return {f"{sc}/{cs}": dict(rec) for (sc, cs), rec in _ABANDONED_THREADS.items()}
+        return {f"{k[0]}/{k[1]}": dict(rec) for k, rec in _ABANDONED_THREADS.items()}
 
 
 def clear_abandoned_threads(scope_id: str = "") -> int:
@@ -135,6 +147,11 @@ def clear_abandoned_threads(scope_id: str = "") -> int:
         keys = [k for k in _ABANDONED_THREADS if not sid or k[0] == sid]
         for k in keys:
             _ABANDONED_THREADS.pop(k, None)
+        if not sid:
+            _RELEASED_LEAF_TOKENS.clear()
+        else:
+            for tk in [tk for tk in _RELEASED_LEAF_TOKENS if tk[0] == sid]:
+                _RELEASED_LEAF_TOKENS.pop(tk, None)
     return len(keys)
 
 
@@ -175,6 +192,9 @@ def detach_stuck_runner_threads(
             continue  # never observed the run thread: nothing we can prove is stuck
         if int(ident) == int(me) or int(ident) not in alive:
             continue
+        should_release_leaf = False
+        tok_int = int(rec.get("run_token") or 0)
+        ab_key = (key[0], key[1], tok_int)
         with _RUNNERS_LOCK:
             cur = _ACTIVE_RUNNERS.get(key)
             if cur is not rec:
@@ -187,22 +207,25 @@ def detach_stuck_runner_threads(
                 "child_session": key[1],
                 "thread_ident": int(ident),
                 "thread_name": str(rec.get("thread_name") or ""),
-                "run_token": int(rec.get("run_token") or 0),
+                "run_token": tok_int,
                 "cancel_requested_ts": started,
                 "detached_ts": ts_now,
                 "stuck_s": round(max(0.0, ts_now - started), 3),
                 "slot_released": False,
                 "roster_released": False,
             }
-            _ABANDONED_THREADS[key] = record
-            _ABANDONED_THREADS.move_to_end(key)
+            if release_slot and rec.get("leaf_sem_held") is True and ab_key not in _RELEASED_LEAF_TOKENS:
+                rec["leaf_sem_held"] = False
+                _mark_leaf_token_released_locked(key[0], key[1], tok_int)
+                should_release_leaf = True
+                record["slot_released"] = True
+            _ABANDONED_THREADS[ab_key] = record
+            _ABANDONED_THREADS.move_to_end(ab_key)
             while len(_ABANDONED_THREADS) > _ABANDONED_THREADS_MAX:
                 _ABANDONED_THREADS.popitem(last=False)
-        if release_slot and rec.get("leaf_sem_held") is True:
-            rec["leaf_sem_held"] = False
+        if should_release_leaf:
             with contextlib.suppress(Exception):
                 _LEAF_CONCURRENCY_SEM.release()
-            record["slot_released"] = True
         record["roster_released"] = _release_abandoned_roster(key[0], key[1])
         detached.append(record)
         logger.warning(
@@ -480,7 +503,6 @@ def register_active_child(
             _stopped_ram = bool(_ws_chk._is_scope_user_stopped_ram(str(scope_id)))
         if not _stopped_ram:
             _INTENTIONAL_CANCELS.pop(key, None)
-        _ABANDONED_THREADS.pop(key, None)
         _ACTIVE_RUNNERS[key] = {
             "agent": child_agent,
             "subagent_id": str(subagent_id or ""),
@@ -505,22 +527,29 @@ def claim_leaf_sem_release(
 ) -> bool:
     """Return True iff the caller still owns the leaf semaphore slot for this turn.
 
-    Prevents double-release when ``detach_stuck_runner_threads`` already released the slot
-    for a wedged cancelled runner thread whose ``finally`` eventually runs.
+    Keyed by ``(scope_id, child_session, run_token)`` with a bounded released-token ledger so
+    retries re-registering the same session or LRU eviction of ``_ABANDONED_THREADS`` can never
+    cause a double-release (CI5-01).
     """
-    key = (str(scope_id), str(child_session))
+    sc, cs = str(scope_id), str(child_session)
+    key = (sc, cs)
     with _RUNNERS_LOCK:
         cur = _ACTIVE_RUNNERS.get(key)
-        if cur is not None and (run_token is None or cur.get("run_token") == run_token):
+        tok = int(run_token) if run_token is not None else int((cur or {}).get("run_token") or 0)
+        tok_key = (sc, cs, tok)
+        if tok_key in _RELEASED_LEAF_TOKENS:
+            return False
+        if cur is not None and (run_token is None or int(cur.get("run_token") or 0) == tok):
             if cur.get("leaf_sem_held") is True:
                 cur["leaf_sem_held"] = False
+                _mark_leaf_token_released_locked(sc, cs, tok)
                 return True
             return False
-        ab = _ABANDONED_THREADS.get(key)
-        if ab is not None and (run_token is None or int(ab.get("run_token") or 0) == int(run_token or 0)):
-            if ab.get("slot_released") is True:
-                return False
-    return True
+        ab = _ABANDONED_THREADS.get(tok_key)
+        if ab is not None and ab.get("slot_released") is True:
+            _mark_leaf_token_released_locked(sc, cs, tok)
+            return False
+    return False
 
 
 def unregister_active_child(

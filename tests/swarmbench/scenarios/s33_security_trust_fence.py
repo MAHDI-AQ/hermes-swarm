@@ -185,8 +185,9 @@ def run(room, case: Case) -> None:
 
     proj = room.tmp / "pack-proj"
     proj.mkdir(parents=True, exist_ok=True)
+    from pathlib import Path
     imported_good = packs.import_pack(good_path, project_root=proj)
-    sdir = proj / ".swarm"
+    sdir = Path(imported_good["swarm_dir"])
     entries = packs.list_quarantined_tools(sdir)
     denied = packs.approve_pack_tool(sdir, "tools/helper.py")
     approved = packs.approve_pack_tool(sdir, "tools/helper.py", owner_approved=True)
@@ -195,8 +196,9 @@ def run(room, case: Case) -> None:
     proj2 = room.tmp / "pack-proj-untrusted"
     proj2.mkdir(parents=True, exist_ok=True)
     untrusted_import = packs.import_pack(good_path, project_root=proj2, trust_origin="untrusted_external")
-    pinned2 = proj2 / ".swarm" / "PINNED.md"
-    map2 = proj2 / ".swarm" / "wiki" / "MAP.md"
+    sdir2 = Path(untrusted_import["swarm_dir"])
+    pinned2 = sdir2 / "PINNED.md"
+    map2 = sdir2 / "wiki" / "MAP.md"
     case.check("untrusted_pack_blocks_behavioral_files", untrusted_import["ok"] is True and "PINNED.md" in untrusted_import["blocked_files"] and (not pinned2.exists() or "Be concise." not in pinned2.read_text(encoding="utf-8")) and map2.is_file() and "<untrusted_external_fact>" in map2.read_text(encoding="utf-8"), as_json(untrusted_import)[:400])
 
     proj3 = room.tmp / "pack-proj-evil"

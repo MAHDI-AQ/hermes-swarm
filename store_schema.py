@@ -173,7 +173,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         kind TEXT NOT NULL DEFAULT 'env', confidence REAL NOT NULL DEFAULT 0.8,
         status TEXT NOT NULL DEFAULT 'active', author_session TEXT NOT NULL DEFAULT '',
         author_name TEXT NOT NULL DEFAULT '', evidence_ref TEXT NOT NULL DEFAULT '',
-        supersedes_id INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
+        supersedes_id INTEGER NOT NULL DEFAULT 0,
+        trust_origin TEXT NOT NULL DEFAULT 'human_direct', created_ts REAL NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope_id, status, namespace, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_key, status, id DESC)",
@@ -324,6 +325,9 @@ _V11_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 _V12_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "messages": (
         ("wake_exempt", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "facts": (
+        ("trust_origin", "TEXT NOT NULL DEFAULT 'human_direct'"),
     ),
     # Wave 28.10: blind commit-before-read rounds and the Protected Minority Dissent Box.
     "reviews": (
@@ -699,7 +703,8 @@ def ensure_v12_schema(conn: sqlite3.Connection) -> None:
             kind TEXT NOT NULL DEFAULT 'env', confidence REAL NOT NULL DEFAULT 0.8,
             status TEXT NOT NULL DEFAULT 'active', author_session TEXT NOT NULL DEFAULT '',
             author_name TEXT NOT NULL DEFAULT '', evidence_ref TEXT NOT NULL DEFAULT '',
-            supersedes_id INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
+            supersedes_id INTEGER NOT NULL DEFAULT 0,
+            trust_origin TEXT NOT NULL DEFAULT 'human_direct', created_ts REAL NOT NULL
         )""",
         "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope_id, status, namespace, id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_key, status, id DESC)",

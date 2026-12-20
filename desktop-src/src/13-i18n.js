@@ -13,6 +13,9 @@ const EN = {
     connecting: 'Connecting to swarm…',
     connectingHint: 'waiting for the first state payload',
     loadErrorTitle: 'Swarm state unavailable',
+    authExpired: 'Session expired',
+    forbiddenRoom: 'Access denied to this swarm room',
+    gatewayRestarting: 'Gateway restarting…',
     retry: 'Retry',
     open: 'Open',
     pillLabel: (room, active, total) =>
@@ -833,6 +836,9 @@ const AR = {
     connecting: 'جارٍ الاتصال بالسرب…',
     connectingHint: 'بانتظار أول حزمة حالة',
     loadErrorTitle: 'حالة السرب غير متاحة',
+    authExpired: 'انتهت صلاحية الجلسة',
+    forbiddenRoom: 'لا تملك صلاحية الوصول إلى غرفة السرب هذه',
+    gatewayRestarting: 'جارٍ إعادة تشغيل البوابة…',
     retry: 'إعادة المحاولة',
     open: 'فتح',
     pillLabel: (room, active, total) =>

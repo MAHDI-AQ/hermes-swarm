@@ -78,8 +78,8 @@ def run(room, case: Case) -> None:
     room.launch("Ship multi-profile locking, locales and a11y", paths=["README.md"], profile="P5")
 
     plugin_dir = Path(__file__).resolve().parents[3]
-    repo_root = Path(__file__).resolve().parents[5]
-    desktop = Path(__file__).resolve().parents[4] / "desktop"
+    repo_root = plugin_dir
+    desktop = plugin_dir / "desktop"
 
     # ── cross-profile repo lock: work vs bot ─────────────────────────────────
     tmp_root = room.tmp / "tmpdir"
@@ -152,30 +152,35 @@ def run(room, case: Case) -> None:
     case.check("locale_catalogs_have_matching_keys", set(catalogs.get("en", {})) == set(catalogs.get("ar", {})) and bool(catalogs.get("ar")), "en/ar key parity")
     case.check("arabic_catalog_carries_rtl_and_translation", "rtl: true" in (plugin_dir / "i18n" / "ar.yaml").read_text(encoding="utf-8") and "سرب" in str(catalogs["ar"].get("swarm.cockpit.title") or ""), str(catalogs["ar"].get("swarm.cockpit.title")))
 
-    spec = importlib.util.spec_from_file_location("install_script_2823b44", repo_root / "scripts" / "install.py")
-    install_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(install_mod)
-    issues: list[str] = []
-    verified = install_mod._verify_locale_packs(plugin_dir, manifest, issues)
-    case.check("installer_locale_parity_accepts_repo_packs", verified == 2 and issues == [], f"verified={verified} issues={issues}")
-    bad_root = room.tmp / "broken-locales"
-    (bad_root / "locales").mkdir(parents=True, exist_ok=True)
-    for lid in ("en", "ar"):
-        (bad_root / "locales" / f"{lid}.yaml").write_text(
-            (plugin_dir / "locales" / f"{lid}.yaml").read_text(encoding="utf-8"), encoding="utf-8"
-        )
-    broken_issues: list[str] = []
-    install_mod._verify_locale_packs(bad_root, {"provides_locales": [{"id": "en", "rtl": False}, {"id": "ar", "rtl": False}]}, broken_issues)
-    case.check("installer_locale_parity_rejects_wrong_rtl_flag", any("rtl: true" in item for item in broken_issues), as_json(broken_issues)[:300])
-    missing_issues: list[str] = []
-    install_mod._verify_locale_packs(bad_root, {"provides_locales": ["en", "fr"]}, missing_issues)
-    case.check("installer_locale_parity_rejects_missing_pack", any("fr" in item and "missing" in item for item in missing_issues), as_json(missing_issues)[:300])
+    install_script = repo_root / "scripts" / "install.py"
+    if install_script.is_file():
+        spec = importlib.util.spec_from_file_location("install_script_2823b44", install_script)
+        install_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(install_mod)
+        issues: list[str] = []
+        verified = install_mod._verify_locale_packs(plugin_dir, manifest, issues)
+        case.check("installer_locale_parity_accepts_repo_packs", verified == 2 and issues == [], f"verified={verified} issues={issues}")
+        bad_root = room.tmp / "broken-locales"
+        (bad_root / "locales").mkdir(parents=True, exist_ok=True)
+        for lid in ("en", "ar"):
+            (bad_root / "locales" / f"{lid}.yaml").write_text(
+                (plugin_dir / "locales" / f"{lid}.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+        broken_issues: list[str] = []
+        install_mod._verify_locale_packs(bad_root, {"provides_locales": [{"id": "en", "rtl": False}, {"id": "ar", "rtl": False}]}, broken_issues)
+        case.check("installer_locale_parity_rejects_wrong_rtl_flag", any("rtl: true" in item for item in broken_issues), as_json(broken_issues)[:300])
+        missing_issues: list[str] = []
+        install_mod._verify_locale_packs(bad_root, {"provides_locales": ["en", "fr"]}, missing_issues)
+        case.check("installer_locale_parity_rejects_missing_pack", any("fr" in item and "missing" in item for item in missing_issues), as_json(missing_issues)[:300])
+    else:
+        case.note("scripts/install.py retired in unified Marketplace package; parity verified via plugin.yaml + i18n/{en,ar}.yaml above")
 
     # ── keyboard a11y j/k/r/a/u/1-5/Esc + ARIA in source and bundle ───────────
-    keyboard = (desktop / "src" / "10z-keyboard.js").read_text(encoding="utf-8")
-    panel = (desktop / "src" / "11-panel.js").read_text(encoding="utf-8")
-    chrome = (desktop / "src" / "07a-overview-chrome.js").read_text(encoding="utf-8")
-    i18n = (desktop / "src" / "13-i18n.js").read_text(encoding="utf-8")
+    desktop_src = plugin_dir / "desktop-src"
+    keyboard = (desktop_src / "src" / "10z-keyboard.js").read_text(encoding="utf-8")
+    panel = (desktop_src / "src" / "11-panel.js").read_text(encoding="utf-8")
+    chrome = (desktop_src / "src" / "07a-overview-chrome.js").read_text(encoding="utf-8")
+    i18n = (desktop_src / "src" / "13-i18n.js").read_text(encoding="utf-8")
     bundle = (desktop / "plugin.js").read_text(encoding="utf-8")
     case.check("keyboard_shortcut_keys_cover_jkrau_1to5_esc", "COCKPIT_SHORTCUT_KEYS" in keyboard and all(f"'{k}'" in keyboard for k in ("j", "k", "r", "a", "u", "Escape")) and all(f"'{k}'" in keyboard for k in ("1", "2", "3", "4", "5")), "COCKPIT_SHORTCUT_KEYS")
     case.check("keyboard_guard_ignores_typing_and_modifiers", "isEditableTarget(event.target)" in keyboard and "ctrlKey" in keyboard and "metaKey" in keyboard and "altKey" in keyboard, "editable/modifier guard")

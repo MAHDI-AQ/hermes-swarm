@@ -169,7 +169,9 @@ def run(room, case: Case) -> None:
     for idx, sample in enumerate(samples, 1):
         write_text(room.project, f"voice-sample-{idx}.txt", sample)
     learned = commands._learn_voice_text(room.ctx, room.owner, " ".join(f"voice-sample-{i}.txt" for i in range(1, 5)))
-    case.check("learn_voice_command_writes_rubric", "Voice rubric learned" in learned and (room.project / ".swarm" / "rubrics" / "voice.md").is_file(), learned[:300])
+    _voice_dir = load("_spaces.cascade").resolve_swarm_dir(room.project)
+    _voice_file = (_voice_dir / "rubrics" / "voice.md") if _voice_dir else (room.project / ".swarm" / "rubrics" / "voice.md")
+    case.check("learn_voice_command_writes_rubric", "Voice rubric learned" in learned and _voice_file.is_file(), learned[:300])
     case.check("voice_rubric_loads", voice.load_voice_rubric(room.project)["ok"] is True and len(voice.voice_rules(room.project)) >= 4, "voice rubric readable")
 
     # ── forensics badges ──

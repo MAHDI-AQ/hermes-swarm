@@ -123,11 +123,9 @@ def _strip_verbatim_prefix_local(raw: str) -> str:
     return text
 
 
-_FALLBACK_WIN_SYS_PREFIXES: tuple[str, ...] = (
-    "c:/windows/",
-    "c:/program files/",
-    "c:/program files (x86)/",
-    "c:/programdata/",
+_WIN_SYS_PREFIX_RE = re.compile(
+    r"^[a-z]:/(?:windows|program files|program files \(x86\)|programdata)/",
+    re.IGNORECASE,
 )
 _FALLBACK_POSIX_SYS_PREFIXES: tuple[str, ...] = (
     "/etc/",
@@ -142,7 +140,7 @@ _FALLBACK_POSIX_SYS_PREFIXES: tuple[str, ...] = (
 
 
 def _is_dangerous_dep_target(resolved: Path) -> bool:
-    """Reject dep symlinks/junctions pointing to OS system directories (even via ``\\\\?\\``)."""
+    """Reject dep symlinks/junctions pointing to OS system directories (even via ``\\\\?\\`` or non-C: drives)."""
     norm = _strip_verbatim_prefix_local(str(resolved)).replace("\\", "/").rstrip("/") + "/"
     low = norm.lower()
     pu_danger = getattr(_t._path_utils, "_is_dangerous_symlink_target", None) if _t._path_utils is not None else None
@@ -153,7 +151,7 @@ def _is_dangerous_dep_target(resolved: Path) -> bool:
             stripped_path = Path(_strip_verbatim_prefix_local(str(resolved)))
             if pu_danger(stripped_path):
                 return True
-    if any(low.startswith(pref) for pref in _FALLBACK_WIN_SYS_PREFIXES):
+    if _WIN_SYS_PREFIX_RE.match(low):
         return True
     if any(low.startswith(pref) for pref in _FALLBACK_POSIX_SYS_PREFIXES):
         return True
@@ -228,7 +226,7 @@ def _is_safe_workspace_dir(p: Path) -> bool:
             norm = str(cand).replace("\\", "/").lower().rstrip("/") + "/"
             if any(norm.startswith(sp) for sp in _SYSTEM_WS_DIRS):
                 return False
-            if re.match(r"^[a-z]:/(?:windows|program files|program files \(x86\))/", norm):
+            if _WIN_SYS_PREFIX_RE.match(norm):
                 return False
             if len(cand.parts) == 2 and cand.parts[1].lower() in ("users", "home", "tmp", "var", "opt", "mnt"):
                 return False
@@ -595,6 +593,8 @@ def _has_symlink_component(abs_cand: Path, lex_root: Path, *, allow_readonly_dep
     for idx, part in enumerate(rel.parts):
         cur = cur / part
         if allow_readonly_deps and str(part or "").strip().lower() in _READONLY_DEP_DIRS and idx < len(rel.parts) - 1:
+            if _is_symlink_or_reparse_point(cur) and _is_dangerous_dep_target(cur.resolve(strict=False)):
+                return True
             continue
         if _is_symlink_or_reparse_point(cur):
             return True

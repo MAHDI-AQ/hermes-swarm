@@ -1140,7 +1140,10 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
         }
         if msg_id > 0:
             esc.update({"msg_id": msg_id, "board_seq": bseq})
-        conn.execute("UPDATE steps SET status='waiting', escalation_json=? WHERE scope_id=? AND step_id=?", (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)))
+        conn.execute(
+            "UPDATE steps SET status='waiting', ended_ts=NULL, escalation_json=? WHERE scope_id=? AND step_id=?",
+            (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)),
+        )
         out = {"ok": True, "action": "freeze", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": "waiting", "holder": holder, "audience": aud, "level": aud_level, "reason": reason, "escalated": True}
         if msg_id > 0:
             out.update({"message_id": msg_id, "board_seq": bseq})

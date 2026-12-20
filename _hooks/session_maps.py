@@ -18,12 +18,12 @@ from .state import (
     _NUDGED_TURNS_LOCK, _NUDGED_TURNS_TTL_SECONDS, _OPT_IN_LOCK, _OPT_OUT_HYDRATED, _OPT_OUT_SESSIONS, _REARM, _REARM_LOCK,
     _RECENT_SWARM_CAP, _RECENT_SWARM_LOCK, _RECENT_SWARM_SESSIONS, _RECENT_SWARM_TTL_SECONDS,
     _ROLE_HINT_LOCK, _ROLE_HINT_QUEUE, _SEEN_STEERS, _SEEN_STEER_LOCK, _SESSION_COORDS,
-    _SESSION_COORDS_LOCK, _SLASH_OPT_IN_SESSIONS, _STICKY_PROMPT_MODE, _SUSPENDED_SCOPES,
+    _SESSION_COORDS_LOCK, _SESSION_KEY_TO_IDS, _SLASH_OPT_IN_SESSIONS, _STICKY_PROMPT_MODE, _SUSPENDED_SCOPES,
     _SWARM_ARMED_HINT, _SWARM_DISCOVERY_SESSIONS, _SWARM_OPT_IN_SESSIONS, _TELEMETRY_CAP, _TOOL_CALL_COUNTED,
     _TOOL_CALL_ERR_COUNTED, _TOOL_CALL_INNER, _TOOL_CALL_LOCK, _TURN_MUTATING_CWD, _TURN_MUTATING_TERMINAL,
-    _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_get, _tip_alias_set, _bus_mod, REARM_CAP, REARM_MAX_CHARS,
-    _SESSION_ROLE_PROFILES, _TERMINAL_CAP, _TERMINAL_TTL_SECONDS, _TIP_ALIAS_LOCK, _TIP_ALIAS_MAP,
-    _loop_driver,
+    _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_clear, _tip_alias_get, _tip_alias_set, _bus_mod,
+    REARM_CAP, REARM_MAX_CHARS, _SESSION_ROLE_PROFILES, _TERMINAL_CAP, _TERMINAL_TTL_SECONDS, _TIP_ALIAS_LOCK,
+    _TIP_ALIAS_MAP, _event_hub, _loop_driver,
 )
 
 def _clear_seen_steers(*session_ids: str) -> None:
@@ -832,19 +832,38 @@ def _on_session_delete(
         halt_fn = getattr(_lc, "halt_owner_scopes_on_user_stop", None) if _lc is not None else None
         clear_act_fn = getattr(_act, "_clear_live_activity", None) if _act is not None else None
         pop_coords_fn = getattr(_act, "_session_coords_pop", None) if _act is not None else None
+        cancel_timer_fn = getattr(_act, "_cancel_settle_timer", None) if _act is not None else None
+        stream_store = getattr(_event_hub, "LIVE_MEMBER_STREAM", None)
+        clear_stream_fn = getattr(stream_store, "clear_session", None) if stream_store is not None else None
         for sid in ids:
+            # Resolve alias chain BEFORE clearing so halt_owner_scopes sees A2->A1.
             if callable(halt_fn):
                 with contextlib.suppress(Exception):
                     halt_fn(sid, reason="session_deleted")
+            if callable(cancel_timer_fn):
+                with contextlib.suppress(Exception):
+                    cancel_timer_fn(sid)
+            if callable(clear_stream_fn):
+                with contextlib.suppress(Exception):
+                    clear_stream_fn(sid)
             if callable(clear_act_fn):
                 with contextlib.suppress(Exception):
                     clear_act_fn(sid, reason="session_deleted")
             if callable(pop_coords_fn):
                 with contextlib.suppress(Exception):
                     pop_coords_fn(sid)
+            # CI5-03 / END5-05: clear BOTH forward & reverse tip aliases and session_key_to_ids.
             with contextlib.suppress(Exception):
-                with _TIP_ALIAS_LOCK:
-                    _TIP_ALIAS_MAP.pop(sid, None)
+                _tip_alias_clear(sid)
+            with contextlib.suppress(Exception):
+                with _SESSION_COORDS_LOCK:
+                    _SESSION_KEY_TO_IDS.pop(sid, None)
+                    for skey in [k for k, v in _SESSION_KEY_TO_IDS.items() if isinstance(v, set) and sid in v]:
+                        v = _SESSION_KEY_TO_IDS.get(skey)
+                        if isinstance(v, set):
+                            v.discard(sid)
+                            if not v:
+                                _SESSION_KEY_TO_IDS.pop(skey, None)
             _clear_opt_in(sid)
             _clear_seen_steers(sid)
             _clear_rearm(sid)

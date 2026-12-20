@@ -718,15 +718,59 @@ class Room:
             {"outcome": outcome, "summary": summary, **kwargs},
         )
 
-    def claim(self, name: str, *, role: str = "coder") -> dict[str, Any]:
+    def claim(self, name: str, *, role: str = "") -> dict[str, Any]:
         """Claim the lane's step for this member and bind the member to the lane worktree.
 
         Real spawns reserve the worktree before the child's first turn; the roster row is
         what the guard reads (``member.worktree_path``), so the bench binds it here. The
         write-policy clamp then comes from the packet's ``allowed_paths``.
         """
-        sess = self.members.get(name) or self.member(name, role=role)
+        eff_role = role
+        if not eff_role:
+            existing_sess = self.members.get(name, "")
+            if existing_sess:
+                mrow = bus.member_row(self.conn, self.scope_id, existing_sess) or {}
+                eff_role = str(mrow.get("role_profile") or "")
+        eff_role = eff_role or "coder"
+        sess = self.members.get(name) or self.member(name, role=eff_role)
         planned = next((s for s in self.step_rows() if str(s.get("name") or "") == name), None)
+        _judge_roles = ("verifier", "critic", "breaker", "auditor", "security")
+        def _is_unclaimed(step: Mapping[str, Any]) -> bool:
+            if str(step.get("status") or "") != "pending":
+                return False
+            cs = str(step.get("child_session") or "")
+            return (not cs) or cs.startswith("spawning:")
+
+        if planned is None and eff_role:
+            role_low = eff_role.lower()
+            planned = next(
+                (
+                    s
+                    for s in self.step_rows()
+                    if _is_unclaimed(s)
+                    and str(s.get("role_profile") or "").lower() == role_low
+                ),
+                None,
+            )
+            if planned is None and role_low not in _judge_roles:
+                planned = next(
+                    (
+                        s
+                        for s in self.step_rows()
+                        if _is_unclaimed(s)
+                        and str(s.get("role_profile") or "").lower() not in _judge_roles + ("coordinator", "lead")
+                    ),
+                    None,
+                )
+        if planned is None and eff_role and eff_role.lower() not in _judge_roles:
+            unclaimed_judge = any(
+                _is_unclaimed(s)
+                and str(s.get("role_profile") or "").lower() in _judge_roles
+                for s in self.step_rows()
+            )
+            if unclaimed_judge:
+                step_id_new = bus.step_create(self.conn, self.scope_id, name=name, role_profile=eff_role, lane_key=name)
+                planned = bus.step_get(self.conn, self.scope_id, int(step_id_new))
         res = bus.step_claim_cas(
             self.conn,
             self.scope_id,
@@ -734,6 +778,7 @@ class Room:
             name,
             step_id=int(planned["step_id"]) if planned else None,
         ) or {}
+        role = eff_role
         wt = ""
         allowed: list[str] = []
         with contextlib.suppress(Exception):

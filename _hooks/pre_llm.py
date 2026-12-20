@@ -1284,10 +1284,14 @@ def _on_post_compaction(
                     _rs.mark_swarm_opt_out(session_id, persist=False)
                 if _rs._is_turn_status_only(old_session_id):
                     _rs._mark_turn_status_only(session_id, True)
+                # CI5-06: route rotation copy through _rearm_put to enforce REARM_CAP / REARM_MAX_CHARS.
                 with _rs._REARM_LOCK:
                     old_rearm = _rs._REARM.get(old_session_id)
-                    if old_rearm and session_id not in _rs._REARM:
-                        _rs._REARM[session_id] = old_rearm
+                    already_has_new = session_id in _rs._REARM
+                if old_rearm and not already_has_new:
+                    old_rearm_txt = old_rearm[1] if isinstance(old_rearm, tuple) and len(old_rearm) >= 2 else old_rearm
+                    if old_rearm_txt:
+                        _rearm_put(session_id, str(old_rearm_txt))
                 with contextlib.suppress(Exception):
                     old_room = _rs._room_key_for_session(old_session_id)
                     if old_room and old_room != old_session_id:
@@ -1316,6 +1320,28 @@ def _on_post_compaction(
                     _rec_comp = _brain_focus_module("recitation")
                     if _rec_comp is not None:
                         _rec_comp.note_compaction(sid)
+                scope_state = str(scope.get("state") or "").strip().lower()
+                closed_by = str(scope.get("closed_by") or "").strip().lower()
+                raw_lp_comp = scope.get("loop_spec_json")
+                if isinstance(raw_lp_comp, Mapping):
+                    _lp_comp = raw_lp_comp
+                elif isinstance(raw_lp_comp, str) and raw_lp_comp.strip():
+                    try:
+                        _lp_comp = json.loads(raw_lp_comp)
+                    except Exception:
+                        _lp_comp = {}
+                else:
+                    _lp_comp = {}
+                _is_user_stopped_comp = bool(isinstance(_lp_comp, Mapping) and _lp_comp.get("user_stopped"))
+                # RACE-02 / CI5-06 / MF5-07: never re-arm or register lineage on closed/closing/cancelled/suspended/user-stopped scopes.
+                if (
+                    scope_state in ("closed", "closing", "cancelled", "canceled", "suspended")
+                    or scope.get("closed_ts")
+                    or closed_by in ("user_stop", "user_cancel", "cancelled", "canceled")
+                    or _is_user_stopped_comp
+                    or _rs.is_scope_suspended(scope)
+                ):
+                    continue
                 if old_session_id and session_id and old_session_id != session_id:
                     lin_reg = getattr(bus_m, "lineage_register", None)
                     if callable(lin_reg):
@@ -1344,16 +1370,6 @@ def _on_post_compaction(
                             )
                         except Exception:
                             pass
-                scope_state = str(scope.get("state") or "").strip().lower()
-                closed_by = str(scope.get("closed_by") or "").strip().lower()
-                # RACE-02: never re-arm closed/closing/cancelled/suspended/user-stopped scopes.
-                if (
-                    scope_state in ("closed", "closing", "cancelled", "canceled", "suspended")
-                    or scope.get("closed_ts")
-                    or closed_by in ("user_stop", "user_cancel", "cancelled", "canceled")
-                    or _rs.is_scope_suspended(scope)
-                ):
-                    continue
                 if not _rs._is_explicit_swarm_scope(conn, scope):
                     continue
                 parts: list[str] = [f"swarm ({scope.get('state', 'open')})"]
@@ -1376,10 +1392,14 @@ def _on_post_compaction(
                 if goal:
                     parts.append(f"goal: {goal}")
 
-                # RACE-02: never send worker edit/hive_submit instructions to the Vision-Only Primary.
+                # RACE-02 / CI5-06: never send worker edit/hive_submit instructions to Primary or coordinators.
+                _is_coord_member = bool(
+                    member is not None
+                    and _policies.is_coordinator_role(str((member or {}).get("role_profile") or ""))
+                )
                 worker_bits = (
                     _compaction_worker_rearm_lines(conn, scope_id, sid, member, scope, bus_m)
-                    if member is not None
+                    if (member is not None and not _is_coord_member)
                     else []
                 )
                 if worker_bits:

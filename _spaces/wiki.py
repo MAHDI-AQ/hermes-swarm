@@ -33,6 +33,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -296,7 +297,7 @@ _PAGE_TEMPLATES: dict[str, str] = {
 }
 
 # ── locking / atomic writes ───────────────────────────────────────────────────
-_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _LOCKS_GUARD = threading.Lock()
 
 

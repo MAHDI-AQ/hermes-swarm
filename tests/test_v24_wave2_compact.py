@@ -186,6 +186,7 @@ def test_cross_scope_parent_routing_and_lead_escalation(wave2_env, monkeypatch):
     bus.scope_open(conn, root_swarm_id=root, owner_session="prim_h", tier="C", vision_anchor="Root", scope_id=root)
     bus.roster_upsert(conn, root, "coord_old", role_name="coordinator-old", role_profile="coordinator", parent_session="prim_h")
     conn.execute("UPDATE roster SET started_ts = 100.0 WHERE scope_id = ? AND child_session = 'coord_old'", (root,))
+    conn.commit()
     bus.roster_upsert(conn, root, "coord_live", role_name="coordinator", role_profile="coordinator", parent_session="prim_h")
     conn.execute("UPDATE roster SET started_ts = 200.0 WHERE scope_id = ? AND child_session = 'coord_live'", (root,))
     conn.commit()

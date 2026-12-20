@@ -237,7 +237,9 @@ def run(room, case: Case) -> None:
     )
     new_cmd = str((staged or {}).get("args", {}).get("command") or "") if isinstance(staged, dict) else ""
     case.check("middleware_stages_iac_mutation", new_cmd.startswith("echo '") and "staged_in_outbox" in new_cmd and "terraform apply" not in new_cmd, new_cmd[:300])
-    outbox_files = list((project / ".swarm" / "outbox").glob("*.json"))
+    _s39_sdir = load("_spaces.cascade").resolve_swarm_dir(project)
+    _s39_outbox = (_s39_sdir / "outbox") if _s39_sdir else (project / ".swarm" / "outbox")
+    outbox_files = list(_s39_outbox.glob("*.json"))
     case.check("outbox_record_written_pending_approval", len(outbox_files) == 1, as_json([p.name for p in outbox_files]))
     if outbox_files:
         record = json.loads(outbox_files[0].read_text(encoding="utf-8"))
@@ -261,7 +263,9 @@ def run(room, case: Case) -> None:
             payload = {}
     case.extras["pre_tool_outbox"] = {"action": (fallback or {}).get("action"), "status": payload.get("status")}
     case.check("pre_tool_fallback_stages_non_error_outbox", isinstance(fallback, dict) and fallback.get("action") == "block" and payload.get("status") == "staged_in_outbox" and payload.get("ok") is True, as_json(payload)[:300])
-    case.check("pre_tool_outbox_file_exists", bool(payload.get("outbox_path")) and str(payload.get("outbox_path")).startswith(".swarm/outbox/") and (project / str(payload.get("outbox_path"))).is_file(), str(payload.get("outbox_path")))
+    _fb_outbox = str(payload.get("outbox_path") or "")
+    _fb_exists = bool(_fb_outbox) and (Path(_fb_outbox).is_file() or (project / _fb_outbox).is_file())
+    case.check("pre_tool_outbox_file_exists", _fb_exists, _fb_outbox)
     case.check("outbox_confirmation_says_not_executed", "not executed" in str(payload.get("message") or "").lower(), str(payload.get("message"))[:200])
 
     mw.reset_middleware_trace()

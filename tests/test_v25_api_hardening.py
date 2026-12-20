@@ -327,7 +327,7 @@ def test_api03_ws_ignores_forged_session_header_on_loopback_and_keeps_mid_socket
 
         ws.send_json({"type": "subscribe", "root": room_b})
         switched = ws.receive_json()
-        assert switched.get("type") == "ready" and switched.get("ok") is False, switched
+        assert switched.get("type") == "error" and switched.get("error_code") == "forbidden", switched
         assert env["sentinel"] not in json.dumps(switched)
 
 
@@ -369,14 +369,17 @@ def _seed_replay_room(env: dict[str, Any]) -> dict[str, Any]:
         # Room R's own spans come next (global seq 6, 7) and precede every message.
         _append_event(conn, room, "span.tool", t0 + 2, {"tool_name": "search", "step_id": 1})
         _append_event(conn, room, "span.tool", t0 + 3, {"tool_name": "patch", "step_id": 1})
+        conn.commit()
 
         mids = [int(bus.post_msg(conn, room, env["owner_a"], "owner", "info", f"m{i}")) for i in (1, 2, 3)]
         for i, mid in enumerate(mids, start=1):
             conn.execute("UPDATE messages SET ts=? WHERE id=?", (t0 + 10 * i, mid))
+        conn.commit()
 
         for i, ts in enumerate((t0 + 5, t0 + 15, t0 + 25), start=1):
             bus.fact_put(conn, room, f"fact{i}", f"value{i}")
             conn.execute("UPDATE facts SET created_ts=? WHERE scope_id=? AND key=?", (ts, room, f"fact{i}"))
+            conn.commit()
 
         added = bus.artifact_add(conn, room, env["owner_a"], "tree.md", "report", body="tree", git_tree_sha="deadbeefcafe")
         conn.execute(

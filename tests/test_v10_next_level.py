@@ -264,7 +264,7 @@ def test_v10_bug1_live_stream_iteration_reset_block_activity_and_transcript_comm
     assert live_snap["w_b1"]["kind"] == "thinking"
 
     # 3. /transcript emits is_commentary=True on tool-call turns and False + finish_reason='stop' on final reply
-    _seed_state_db_for_transcript(tmp_path / "state.db", "w_b1")
+    _seed_state_db_for_transcript(tmp_path / "hermes_home" / "state.db", "w_b1")
     app = FastAPI()
     app.include_router(plugin_api.router)
     client = TestClient(app)
