@@ -242,7 +242,7 @@ def test_onboard_import_memory_and_learn_voice_surfaces(env):
         samples.append(p.name)
     learned = handler(f"learn-voice {' '.join(samples)}", session_id="sess-mem-1")
     assert "Voice rubric learned" in learned, learned
-    assert (project / ".swarm" / "rubrics" / "voice.md").is_file()
+    assert (layout.resolve_swarm_dir(project) / "rubrics" / "voice.md").is_file()
 
 
 # ── 28.15 hygiene + 28.16 evolution ───────────────────────────────────────────

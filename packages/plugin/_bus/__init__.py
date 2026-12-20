@@ -120,6 +120,10 @@ for _sym, _owner in SYMBOL_OWNERS.items():
     setattr(_DEFAULT_NS, _sym, getattr(_owner, _sym))
 bus_ref._bind(_DEFAULT_NS)
 
+# Explicit package-level re-exports for atomic JSON-blob mutators
+scope_patch_loop_spec = _scopes_mod.scope_patch_loop_spec
+step_patch_packet = _steps_mod.step_patch_packet
+
 
 def install_bus_facade(facade_mod: types.ModuleType) -> None:
     """Upgrade ``facade_mod`` in-place into a monkeypatch-propagating facade."""

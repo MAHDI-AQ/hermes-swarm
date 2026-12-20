@@ -66,77 +66,63 @@ _IMPORT_SECTION = "## Imported memory"
 _DAY_SECONDS = 86400.0
 
 # ── Wave 28.14 (ASI06): trust-origin stamping & behavioral write guards ───────
-TRUST_ORIGINS: tuple[str, ...] = ("human_direct", "verified_local_tool", "untrusted_external")
-TRUST_HUMAN_DIRECT = "human_direct"
-TRUST_VERIFIED_LOCAL_TOOL = "verified_local_tool"
-TRUST_UNTRUSTED_EXTERNAL = "untrusted_external"
-UNTRUSTED_FACT_START = "<untrusted_external_fact>"
-UNTRUSTED_FACT_END = "</untrusted_external_fact>"
-_TRUST_ALIASES = {
-    "human_direct": TRUST_HUMAN_DIRECT, "human": TRUST_HUMAN_DIRECT, "user": TRUST_HUMAN_DIRECT,
-    "direct": TRUST_HUMAN_DIRECT, "primary": TRUST_HUMAN_DIRECT,
-    "verified_local_tool": TRUST_VERIFIED_LOCAL_TOOL, "verified_local": TRUST_VERIFIED_LOCAL_TOOL,
-    "verified": TRUST_VERIFIED_LOCAL_TOOL, "local_tool": TRUST_VERIFIED_LOCAL_TOOL,
-    "local": TRUST_VERIFIED_LOCAL_TOOL, "tool": TRUST_VERIFIED_LOCAL_TOOL,
-    "untrusted_external": TRUST_UNTRUSTED_EXTERNAL, "untrusted": TRUST_UNTRUSTED_EXTERNAL,
-    "external": TRUST_UNTRUSTED_EXTERNAL, "web": TRUST_UNTRUSTED_EXTERNAL,
-    "pdf": TRUST_UNTRUSTED_EXTERNAL, "mcp": TRUST_UNTRUSTED_EXTERNAL, "scraped": TRUST_UNTRUSTED_EXTERNAL,
-}
-_BEHAVIORAL_FILENAMES = frozenset({"pinned.md", "north_star.md", "taste.md", "triggers.yaml", "triggers.yml", "playbooks.db"})
-_EXTERNAL_SOURCE_BITS = (
-    "web", "http://", "https://", "pdf", "mcp", "scrape", "scraped", "crawl", "browser",
-    "web_extract", "web_search", "external", "upload", "email", "rss", "internet", "remote", "url", "fetch",
+# Single source of truth lives in ``_bus.memory_artifacts``; re-export and delegate cleanly.
+TRUST_ORIGINS: tuple[str, ...] = getattr(
+    _trust, "TRUST_ORIGINS", ("human_direct", "verified_local_tool", "untrusted_external")
 )
-_LOCAL_SOURCE_BITS = ("local", "tool", "file", "repo", "git", "pytest", "test", "shell", "terminal", "workspace", "verified")
+TRUST_HUMAN_DIRECT: str = getattr(_trust, "TRUST_HUMAN_DIRECT", "human_direct")
+TRUST_VERIFIED_LOCAL_TOOL: str = getattr(_trust, "TRUST_VERIFIED_LOCAL_TOOL", "verified_local_tool")
+TRUST_UNTRUSTED_EXTERNAL: str = getattr(_trust, "TRUST_UNTRUSTED_EXTERNAL", "untrusted_external")
+UNTRUSTED_FACT_START: str = getattr(_trust, "UNTRUSTED_FACT_START", "<untrusted_external_fact>")
+UNTRUSTED_FACT_END: str = getattr(_trust, "UNTRUSTED_FACT_END", "</untrusted_external_fact>")
+
+
+def _trust_mod() -> Any:
+    global _trust
+    if _trust is None:
+        try:
+            from .._bus import memory_artifacts as _m
+            _trust = _m
+        except Exception:
+            try:
+                from _bus import memory_artifacts as _m  # type: ignore
+                _trust = _m
+            except Exception:
+                _trust = None
+    return _trust
 
 
 def _normalize_trust(raw: Any = "", *, default: str = TRUST_HUMAN_DIRECT) -> str:
-    if _trust is not None:
-        try:
-            return str(_trust.normalize_trust_origin(raw, default=default))
-        except Exception:
-            pass
+    mod = _trust_mod()
+    if mod is not None:
+        return str(mod.normalize_trust_origin(raw, default=default))
     if raw is None or not str(raw).strip():
         return default if default in TRUST_ORIGINS else TRUST_HUMAN_DIRECT
-    text = str(raw).strip().lower().replace(" ", "_").replace("-", "_")
-    return _TRUST_ALIASES.get(text, TRUST_UNTRUSTED_EXTERNAL)
+    return TRUST_UNTRUSTED_EXTERNAL
 
 
 def triage_trust_origin(
     source: Any = "", *, source_type: str = "", tool: str = "", explicit: Any = "", default: str = TRUST_HUMAN_DIRECT
 ) -> str:
-    """Classify a source string into an ASI06 trust tier (delegates to the shared triage)."""
-    if _trust is not None:
-        try:
-            return str(_trust.triage_trust_origin(source, source_type=source_type, tool=tool, explicit=explicit, default=default))
-        except Exception:
-            pass
-    if explicit is not None and str(explicit).strip():
-        return _normalize_trust(explicit)
-    blob = " ".join(str(x or "").strip().lower() for x in (source_type, tool, source))
-    if not blob.strip():
-        return _normalize_trust(default)
-    if any(bit in blob for bit in _EXTERNAL_SOURCE_BITS):
-        return TRUST_UNTRUSTED_EXTERNAL
-    if any(bit in blob for bit in _LOCAL_SOURCE_BITS):
-        return TRUST_VERIFIED_LOCAL_TOOL
-    return _normalize_trust(default)
+    """Classify a source string into an ASI06 trust tier (delegates to ``_bus.memory_artifacts``)."""
+    mod = _trust_mod()
+    if mod is not None:
+        return str(
+            mod.triage_trust_origin(source, source_type=source_type, tool=tool, explicit=explicit, default=default)
+        )
+    return _normalize_trust(explicit or default, default=default)
 
 
-def _fence_untrusted(text: Any) -> str:
-    if _trust is not None:
-        try:
-            return str(_trust.fence_untrusted_external(text))
-        except Exception:
-            pass
+def fence_untrusted_external(text: Any) -> str:
+    """Wrap untrusted content in ``<untrusted_external_fact>`` delimiters (delegates to ``_bus.memory_artifacts``)."""
+    mod = _trust_mod()
+    if mod is not None:
+        return str(mod.fence_untrusted_external(text))
     s = str(text if text is not None else "")
-    stripped = s.strip()
-    if stripped.startswith(UNTRUSTED_FACT_START) and stripped.endswith(UNTRUSTED_FACT_END):
-        return stripped
-    safe = s.replace(UNTRUSTED_FACT_START, "&lt;untrusted_external_fact&gt;").replace(
-        UNTRUSTED_FACT_END, "&lt;/untrusted_external_fact&gt;"
-    )
-    return f"{UNTRUSTED_FACT_START}\n{safe}\n{UNTRUSTED_FACT_END}"
+    return f"{UNTRUSTED_FACT_START}\n{s}\n{UNTRUSTED_FACT_END}"
+
+
+_fence_untrusted = fence_untrusted_external
 
 
 def _fence_untrusted_inline(text: Any) -> str:
@@ -167,18 +153,10 @@ def _stamp_body(text: str, trust: str, *, sdir_target: Any = "", untrusted_fence
 
 def is_behavioral_target(target: Any) -> bool:
     """True for instruction surfaces where untrusted content requires human diff sign-off."""
-    if _trust is not None:
-        try:
-            return bool(_trust.is_behavioral_instruction_target(target))
-        except Exception:
-            pass
-    raw = str(target or "").strip().replace("\\", "/").lower()
-    if not raw:
-        return False
-    name = raw.rsplit("/", 1)[-1]
-    if name in _BEHAVIORAL_FILENAMES:
-        return True
-    return "/roles/" in f"/{raw}/" and name.endswith(".md")
+    mod = _trust_mod()
+    if mod is not None:
+        return bool(mod.is_behavioral_instruction_target(target))
+    return False
 
 
 def guard_behavioral_promotion(
@@ -189,40 +167,30 @@ def guard_behavioral_promotion(
     human_approved: bool = False,
     content: Any = "",
 ) -> dict[str, Any]:
-    """ASI06 hard-block helper for ``PINNED.md``/``NORTH_STAR.md``/``taste.md``/roles/triggers."""
-    if _trust is not None:
-        try:
-            return dict(
-                _trust.guard_behavioral_promotion(
-                    target,
-                    trust_origin=trust_origin,
-                    human_diff_signoff=human_diff_signoff,
-                    human_approved=human_approved,
-                    content=content,
-                )
+    """ASI06 hard-block helper (delegates to ``_bus.memory_artifacts.guard_behavioral_promotion``)."""
+    mod = _trust_mod()
+    if mod is not None:
+        return dict(
+            mod.guard_behavioral_promotion(
+                target,
+                trust_origin=trust_origin,
+                human_diff_signoff=human_diff_signoff,
+                human_approved=human_approved,
+                content=content,
             )
-        except Exception:
-            pass
+        )
     origin = _normalize_trust(trust_origin)
-    behavioral = is_behavioral_target(target)
-    signoff = bool(human_diff_signoff or human_approved)
-    blocked = bool(behavioral and origin == TRUST_UNTRUSTED_EXTERNAL and not signoff)
     return {
         "ok": True,
-        "allowed": not blocked,
-        "blocked": blocked,
-        "behavioral": behavioral,
+        "allowed": origin != TRUST_UNTRUSTED_EXTERNAL or bool(human_diff_signoff or human_approved),
+        "blocked": bool(origin == TRUST_UNTRUSTED_EXTERNAL and not (human_diff_signoff or human_approved)),
+        "behavioral": False,
         "target": str(target or ""),
         "trust_origin": origin,
-        "requires_human_diff_signoff": bool(behavioral and origin == TRUST_UNTRUSTED_EXTERNAL),
-        "human_diff_signoff": signoff,
-        "reason": "untrusted_external_hard_blocked_without_human_diff_signoff" if blocked else "allowed",
-        "error": (
-            f"ASI06: untrusted_external content is hard-blocked from {target}; "
-            "explicit human diff sign-off is required"
-            if blocked
-            else ""
-        ),
+        "requires_human_diff_signoff": origin == TRUST_UNTRUSTED_EXTERNAL,
+        "human_diff_signoff": bool(human_diff_signoff or human_approved),
+        "reason": "allowed" if origin != TRUST_UNTRUSTED_EXTERNAL else "untrusted_external_hard_blocked_without_human_diff_signoff",
+        "error": "",
     }
 
 
@@ -385,6 +353,7 @@ def _layout_resolve_swarm_dir(
     *,
     scope_id: Any = None,
     in_repo_state: bool | None = None,
+    hermes_home: str | os.PathLike[str] | None = None,
 ) -> Path | None:
     """Delegate to ``_brain.layout.resolve_swarm_dir`` (package or flat mode)."""
     try:
@@ -396,6 +365,15 @@ def _layout_resolve_swarm_dir(
             _layout = None  # type: ignore[assignment]
     if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
         try:
+            return Path(
+                _layout.resolve_swarm_dir(
+                    project_root,
+                    scope_id=scope_id,
+                    in_repo_state=in_repo_state,
+                    hermes_home=hermes_home,
+                )
+            )
+        except TypeError:
             return Path(_layout.resolve_swarm_dir(project_root, scope_id=scope_id, in_repo_state=in_repo_state))
         except Exception:
             pass
@@ -411,18 +389,16 @@ def resolve_swarm_dir(
     scope_id: Any = None,
     in_repo_state: bool | None = None,
 ) -> Path:
-    """Resolve a workspace's swarm state directory without polluting clean repos.
+    """Resolve a workspace's swarm state directory via ``_brain.layout.resolve_swarm_dir``.
 
     Routes clean repos (no pre-existing ``<project_root>/.swarm``) to
-    ``_brain.layout.resolve_swarm_dir`` under ``$HERMES_HOME/plugins/hermes-swarm/state/...``.
-    Preserves Ghost Mode (``hidden_in_bus``) and explicit ``in_repo_state=True`` / existing ``.swarm``.
+    ``$HERMES_HOME/plugins/hermes-swarm/state/...``. Preserves Ghost Mode
+    (``hidden_in_bus``) and explicit ``in_repo_state=True`` / existing ``.swarm``.
     """
     if swarm_dir is not None and str(swarm_dir).strip():
         return normalize_swarm_dir(str(swarm_dir))
-    if project_root is not None and str(project_root).strip():
-        root = Path(str(project_root)).expanduser()
-        if in_repo_state is True:
-            return root / ".swarm"
+    root = Path(str(project_root)).expanduser() if (project_root is not None and str(project_root).strip()) else Path.cwd()
+    if in_repo_state is not True and project_root is not None and str(project_root).strip():
         try:
             mode = _cascade.project_storage_mode(root, home=home)
         except Exception:
@@ -432,27 +408,10 @@ def resolve_swarm_dir(
                 return Path(_cascade.project_dna_dir(root, data_dir=data_dir))
             except Exception:
                 pass
-        routed = _layout_resolve_swarm_dir(root, scope_id=scope_id, in_repo_state=in_repo_state)
-        if routed is not None:
-            return routed
-        if (root / ".swarm").exists():
-            return root / ".swarm"
-        base = Path(home).expanduser() if home is not None else _cascade.hermes_home_dir()
-        if scope_id is not None and str(scope_id).strip():
-            return base / "plugins" / "hermes-swarm" / "state" / "scopes" / str(scope_id).strip()
-        h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(root))).encode("utf-8", "replace")).hexdigest()[:12]
-        return base / "plugins" / "hermes-swarm" / "state" / "projects" / h12
-    cwd = Path.cwd()
-    routed_cwd = _layout_resolve_swarm_dir(cwd, scope_id=scope_id, in_repo_state=in_repo_state)
-    if routed_cwd is not None:
-        return routed_cwd
-    if (cwd / ".swarm").exists():
-        return normalize_swarm_dir(cwd / ".swarm")
-    base = Path(home).expanduser() if home is not None else _cascade.hermes_home_dir()
-    if scope_id is not None and str(scope_id).strip():
-        return base / "plugins" / "hermes-swarm" / "state" / "scopes" / str(scope_id).strip()
-    h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(cwd))).encode("utf-8", "replace")).hexdigest()[:12]
-    return base / "plugins" / "hermes-swarm" / "state" / "projects" / h12
+    routed = _layout_resolve_swarm_dir(root, scope_id=scope_id, in_repo_state=in_repo_state, hermes_home=home)
+    if routed is not None:
+        return routed
+    return root / ".swarm"
 
 
 def wiki_dir(swarm_dir: str | os.PathLike[str]) -> Path:

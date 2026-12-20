@@ -17,9 +17,15 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import logging
+import os
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger("hermes_swarm.sync_baton")
 
 try:  # package relative (the normal plugin + _kit load path)
     from .v30_contracts import PrecomputedVerifyBundle, SyncLaunchOptions
@@ -81,16 +87,6 @@ class _ScopeSignal:
         self.rev = 0
 
 
-_REG_LOCK = threading.RLock()
-_SIGNALS: dict[str, _ScopeSignal] = {}
-_PARK_REQUESTS: dict[str, str] = {}
-_ACTIVE_WAITS: dict[str, int] = {}
-#: Count of in-flight ``on_step_completed`` calls per scope (guards premature verdicts).
-_OUTER_ACTIVE: dict[str, int] = {}
-#: Pod B seam state recorded at launch (lazy module; absent during parallel builds).
-_PV_STATE: dict[str, dict[str, Any]] = {}
-
-
 # ── lazy module lookups (no circular imports, tolerate bare/package load modes) ──
 
 
@@ -101,10 +97,42 @@ def _state_module() -> Any:
         return _st
     except Exception:
         pass
+    target = (Path(__file__).resolve().parent / "state.py").resolve()
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        mfile = getattr(mod, "__file__", None)
+        if not mfile or os.path.basename(str(mfile)) != "state.py":
+            continue
+        try:
+            if Path(mfile).resolve() == target:
+                return mod
+        except Exception:
+            continue
     try:
         return importlib.import_module("_runner.state")
     except Exception:
         return None
+
+
+_RUNNER_STATE_MOD = _state_module()
+_RUNNER_STATE = getattr(_RUNNER_STATE_MOD, "STATE", None) if _RUNNER_STATE_MOD is not None else None
+if _RUNNER_STATE is not None:
+    _REG_LOCK = _RUNNER_STATE.sync_reg_lock
+    _SIGNALS: dict[str, _ScopeSignal] = _RUNNER_STATE.sync_signals
+    _PARK_REQUESTS: dict[str, str] = _RUNNER_STATE.sync_park_requests
+    _ACTIVE_WAITS: dict[str, int] = _RUNNER_STATE.sync_active_waits
+    #: Count of in-flight ``on_step_completed`` calls per scope (guards premature verdicts).
+    _OUTER_ACTIVE: dict[str, int] = _RUNNER_STATE.sync_outer_active
+    #: Pod B seam state recorded at launch (lazy module; absent during parallel builds).
+    _PV_STATE: dict[str, dict[str, Any]] = _RUNNER_STATE.sync_pv_state
+else:  # pragma: no cover - defensive fallback if state module absent
+    _REG_LOCK = threading.RLock()
+    _SIGNALS = {}
+    _PARK_REQUESTS = {}
+    _ACTIVE_WAITS = {}
+    _OUTER_ACTIVE = {}
+    _PV_STATE = {}
 
 
 def _bus_module() -> Any:
@@ -315,6 +343,9 @@ def parallel_verify_spec_step_id(conn: Any, scope_id: str) -> int:
 
 def reset_for_tests() -> None:
     """Drop all sync-wait registry state (test isolation helper)."""
+    if _RUNNER_STATE is not None and hasattr(_RUNNER_STATE, "reset_sync_state"):
+        _RUNNER_STATE.reset_sync_state()
+        return
     with _REG_LOCK:
         _SIGNALS.clear()
         _PARK_REQUESTS.clear()
@@ -1211,7 +1242,8 @@ def _pod_b_launch_seams(ctx: Any, conn: Any, scope: dict[str, Any], scope_id: st
             builders = list(builders_fn(steps))
     try:
         plan = plan_fn(conn, scope, steps)
-    except Exception:
+    except Exception as exc:
+        logger.warning("plan_parallel_verify failed for scope=%s: %s", scope_id, exc)
         return
     if plan is None:
         return
@@ -1227,7 +1259,8 @@ def _pod_b_launch_seams(ctx: Any, conn: Any, scope: dict[str, Any], scope_id: st
         if callable(maybe_fn):
             try:
                 res = maybe_fn(ctx, conn, scope, scope_id, builders, plan)
-            except Exception:
+            except Exception as exc:
+                logger.warning("maybe_dispatch_spec_tester failed for scope=%s: %s", scope_id, exc)
                 res = None
             if isinstance(res, dict):
                 for key in ("spec_tester_step_id", "step_id"):
@@ -1366,12 +1399,48 @@ def _evaluate(
         bus_mod = _bus_module()
         close_fn = getattr(bus_mod, "scope_close", None) if bus_mod is not None else None
         if callable(close_fn):
-            with contextlib.suppress(Exception):
+            try:
                 cres = close_fn(conn, scope_id, closed_by="baton", force=False)
                 if isinstance(cres, dict) and cres.get("closed"):
                     updated = _scope_get(conn, scope_id) or scope
+                    _fallback_close_side_effects(
+                        ctx,
+                        conn,
+                        updated,
+                        scope_id,
+                        verified=bool(cres.get("verified", True)),
+                    )
                     return _closed_payload(conn, scope_id, updated, steps, state)
+            except Exception as exc:
+                logger.warning("sync_baton fallback scope_close failed for scope=%s: %s", scope_id, exc)
     return _stalled_payload(conn, scope_id, scope, steps, state)
+
+
+def _fallback_close_side_effects(
+    ctx: Any,
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    *,
+    verified: bool = True,
+) -> None:
+    """Invoke shared verified-close cleanup helpers after a fallback close."""
+    outer = _outer_module()
+    fin_fn = getattr(outer, "_finalize_verified_close_side_effects", None) if outer is not None else None
+    if callable(fin_fn):
+        try:
+            fin_fn(conn, scope, scope_id, ctx=ctx, verified=bool(verified))
+            return
+        except Exception as exc:
+            logger.warning("fallback close side effects failed for scope=%s: %s", scope_id, exc)
+    ws = _wake_steer_module()
+    cancel_fn = getattr(ws, "cancel_resumption_retries", None) if ws is not None else None
+    if callable(cancel_fn):
+        try:
+            cancel_fn(scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or ""))
+        except Exception as exc:
+            logger.warning("cancel_resumption_retries failed for scope=%s: %s", scope_id, exc)
+    notify_scope_state_changed(scope_id, reason="scope_closed")
 
 
 def _finish_state(state: dict[str, Any], elapsed: float) -> None:
@@ -1433,11 +1502,15 @@ def run_scope_until_settled_or_blocked(
         if not scope0:
             return _error_payload(sid, f"scope {sid!r} not found", state)
         # Pod B t=0 seam: plan the overlap and dispatch @spec_test_author concurrently.
-        with contextlib.suppress(Exception):
+        try:
             _pod_b_launch_seams(ctx, conn, scope0, sid)
+        except Exception as exc:
+            logger.warning("_pod_b_launch_seams failed for scope=%s: %s", sid, exc)
         # Make the advisory gateway active-work lease know a sync wait is in flight.
-        with contextlib.suppress(Exception):
+        try:
             _renew_gateway_lease(conn, ctx)
+        except Exception as exc:
+            logger.warning("_renew_gateway_lease failed for scope=%s: %s", sid, exc)
 
         first = True
         notified = False

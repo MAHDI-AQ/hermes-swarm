@@ -236,37 +236,32 @@ def test_register_exposes_namespaced_skills_and_tool_request_middleware(env):
     assert len(ctx.hooks) == 29 and len(ctx.tools) == 9
 
 
-# ── 3. tool_request path virtualization + middleware_trace ───────────────────
+# ── 3. pre_tool owns path virtualization + populates middleware_trace ────────
 def test_tool_request_virtualizes_paths_and_populates_middleware_trace(env):
     setup = _setup_worker(env, scope_id="sc2818b-virt", session_id="w-virt", worktree=True)
     project = setup["project"]
     worktree = setup["worktree"]
     assert worktree is not None
     target = project / "src" / "auth" / "rotate.py"
-    res = mw.on_tool_request(
+    # Phase B: middleware no longer duplicates worktree virtualization; pre_tool owns it.
+    assert mw.on_tool_request(
         tool_name="read_file",
         args={"path": str(target)},
         session_id="w-virt",
+    ) is None
+    res = pre_tool._on_pre_tool_call(
+        tool_name="read_file",
+        args={"path": str(target)},
+        session_id="w-virt",
+        tool_call_id="tc-virt-1",
     )
-    assert isinstance(res, dict), res
+    assert isinstance(res, dict) and res.get("action") == "modify", res
     raw_path = str(res["args"]["path"]).replace("\\", "/")
     assert raw_path == (worktree / "src" / "auth" / "rotate.py").as_posix()
-    assert res["source"] == "hermes-swarm" and res["name"] == "path_virtualization"
 
     trace = mw.get_middleware_trace("w-virt")
     assert trace and trace[-1]["changed"] is True
     assert any(e.get("name") == "path_virtualization" for e in trace[-1]["entries"])
-
-    # Patch edit lists are virtualized too; unrelated/outside paths stay untouched.
-    res_edit = mw.on_tool_request(
-        tool_name="multi_edit",
-        args={"edits": [{"file_path": str(target), "old": "a", "new": "b"}], "path": "relative/ok.py"},
-        session_id="w-virt",
-    )
-    assert str(res_edit["args"]["edits"][0]["file_path"]).replace("\\", "/") == (
-        worktree / "src" / "auth" / "rotate.py"
-    ).as_posix()
-    assert res_edit["args"]["path"] == "relative/ok.py"
 
     # Host-supplied middleware_trace is audited in the same store.
     mw.audit_host_trace("w-virt", "read_file", [{"source": "hermes-swarm", "name": "path_virtualization"}])
@@ -351,7 +346,8 @@ def test_external_mutation_staged_in_outbox_confirmation(env):
     new_cmd = res["args"]["command"]
     assert new_cmd.startswith("echo '") and "staged_in_outbox" in new_cmd
     assert "terraform apply" not in new_cmd  # the real mutation is neutralized
-    records = list((project / ".swarm" / "outbox").glob("*.json"))
+    outbox_dir = brain.resolve_swarm_dir(project) / "outbox"
+    records = list(outbox_dir.glob("*.json"))
     assert len(records) == 1
     record = json.loads(records[0].read_text(encoding="utf-8"))
     assert record["requires_approval"] is True and record["status"] == "pending"
@@ -376,8 +372,12 @@ def test_pre_tool_fallback_stages_iac_mutation_to_outbox(env):
     message = str(res.get("message") or "")
     payload = json.loads(message)
     assert payload["status"] == "staged_in_outbox" and payload["ok"] is True
-    assert "requires_approval" in payload and payload["outbox_path"].startswith(".swarm/outbox/")
-    assert (project / payload["outbox_path"]).is_file()
+    assert "requires_approval" in payload
+    outbox_p = Path(payload["outbox_path"])
+    if not outbox_p.is_absolute():
+        outbox_p = project / outbox_p
+    assert outbox_p.is_file()
+    assert "outbox" in outbox_p.parts
     assert "not executed" in payload["message"].lower()
 
 

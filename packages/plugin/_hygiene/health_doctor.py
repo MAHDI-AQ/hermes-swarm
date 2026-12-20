@@ -297,6 +297,25 @@ def restore_backup(
 
 
 # ── scanning ────────────────────────────────────────────────────────────────
+def _resolve_swarm_dir(project_root: Path, home: Path | None = None) -> Path:
+    """Resolve swarm state dir via ``_brain.layout.resolve_swarm_dir`` (Cut-4 clean-repo aware)."""
+    try:
+        from .._brain import layout as _layout  # type: ignore
+    except Exception:
+        try:
+            from _brain import layout as _layout  # type: ignore
+        except Exception:
+            _layout = None  # type: ignore[assignment]
+    if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
+        try:
+            return Path(_layout.resolve_swarm_dir(project_root, hermes_home=home))
+        except TypeError:
+            return Path(_layout.resolve_swarm_dir(project_root))
+        except Exception:
+            pass
+    return project_root / ".swarm"
+
+
 def _memory_docs(
     project_root: Path | None,
     home: Path,
@@ -304,9 +323,10 @@ def _memory_docs(
 ) -> list[tuple[str, Path]]:
     docs: list[tuple[str, Path]] = []
     if project_root is not None:
-        docs.append(("pinned", project_root / ".swarm" / "PINNED.md"))
-        for p in sorted((project_root / ".swarm" / "roles").glob("*.memory.md")) if (
-            project_root / ".swarm" / "roles"
+        swarm = _resolve_swarm_dir(project_root, home=home)
+        docs.append(("pinned", swarm / "PINNED.md"))
+        for p in sorted((swarm / "roles").glob("*.memory.md")) if (
+            swarm / "roles"
         ).is_dir() else []:
             docs.append(("role_memory", p))
     docs.append(("taste", home / "swarm" / "taste.md"))
@@ -320,7 +340,7 @@ def _memory_docs(
 def _ref_docs(project_root: Path | None, home: Path) -> list[Path]:
     docs: list[Path] = []
     if project_root is not None:
-        swarm = project_root / ".swarm"
+        swarm = _resolve_swarm_dir(project_root, home=home)
         candidates = [
             swarm / "PINNED.md",
             *(sorted((swarm / "brain").glob("*.md")) if (swarm / "brain").is_dir() else []),
@@ -385,8 +405,13 @@ def scan_hygiene(
                 }
             )
 
+    proj_swarm = _resolve_swarm_dir(proj, home=home) if proj is not None else None
     for doc in _ref_docs(proj, home):
-        root = proj if (proj is not None and _common.is_within(doc, proj)) else doc.parent
+        is_proj_doc = proj is not None and (
+            _common.is_within(doc, proj)
+            or (proj_swarm is not None and _common.is_within(doc, proj_swarm))
+        )
+        root = proj if is_proj_doc else doc.parent
         try:
             report = ref_fsck.fsck_markdown_file(doc, project_root=root, apply=False)
         except Exception:
@@ -580,7 +605,8 @@ def run_hygiene(
         )
 
     seen_mem: set[tuple[str, str]] = set()
-    wiki_path = (proj / ".swarm" / "wiki" / "LESSONS.md") if proj is not None else None
+    proj_swarm = _resolve_swarm_dir(proj, home=home) if proj is not None else None
+    wiki_path = (proj_swarm / "wiki" / "LESSONS.md") if proj_swarm is not None else None
     for finding in before["findings"]:
         if finding.get("code") != "soft_target_exceeded":
             continue
@@ -589,7 +615,11 @@ def run_hygiene(
         if not doc or (kind, doc) in seen_mem:
             continue
         seen_mem.add((kind, doc))
-        archive = wiki_path if (wiki_path is not None and _common.is_within(doc, proj or wiki_path.parent)) else None
+        in_proj_tree = (
+            _common.is_within(doc, proj or (wiki_path.parent if wiki_path is not None else Path(doc).parent))
+            or (proj_swarm is not None and _common.is_within(doc, proj_swarm))
+        )
+        archive = wiki_path if (wiki_path is not None and in_proj_tree) else None
         result = budget_compactor.apply_soft_target(
             doc,
             kind=kind,

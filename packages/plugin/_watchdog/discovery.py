@@ -28,6 +28,50 @@ _THINKING_TOOL_NAMES: frozenset[str] = frozenset({"thinking", "reasoning"})
 _THINKING_HEARTBEAT_S = 300.0
 
 
+def _sync_baton_mod() -> Any:
+    """Resolve ``_runner.sync_baton`` lazily without circular imports (fail-safe)."""
+    try:
+        from .._runner import sync_baton as _sb  # type: ignore[import-not-found]
+        return _sb
+    except Exception:
+        pass
+    try:
+        from _runner import sync_baton as _sb  # type: ignore[no-redef]
+        return _sb
+    except Exception:
+        pass
+    ld = _state._loop_driver()
+    if ld is not None and (hasattr(ld, "sync_wait_active") or hasattr(ld, "notify_scope_state_changed")):
+        return ld
+    return None
+
+
+def _sync_wait_active(scope_id: str = "") -> bool:
+    """True when a synchronous wait=True baton is actively blocked on *scope_id*."""
+    sb = _sync_baton_mod()
+    fn = getattr(sb, "sync_wait_active", None) if sb is not None else None
+    if callable(fn):
+        try:
+            return bool(fn(str(scope_id or "")))
+        except Exception as exc:
+            _state._log.debug("watchdog sync_wait_active check failed (%s): %s", scope_id, exc)
+    return False
+
+
+def _notify_sync_baton(scope_id: str, *, reason: str = "") -> None:
+    """Wake any synchronous baton waiter after watchdog mutates step/scope state."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    sb = _sync_baton_mod()
+    fn = getattr(sb, "notify_scope_state_changed", None) if sb is not None else None
+    if callable(fn):
+        try:
+            fn(sid, reason=str(reason or ""))
+        except Exception as exc:
+            _state._log.debug("watchdog notify_scope_state_changed failed (%s): %s", sid, exc)
+
+
 def _scope_row_suspended(scope: dict[str, Any] | None) -> bool:
     """True when a scope row is parked at scope level (TOPO-07).
 
@@ -457,18 +501,30 @@ def revive_stranded_waiting(
         last = max([s for s in stamps if s > 0.0] or [0.0])
         if last > 0.0 and (now - last) < grace:
             continue  # a retry/close may still be racing this revive
-        try:
+        step_i = int(step.get("step_id") or 0)
+        b = _state._bus()
+        run_imm = getattr(b, "_run_immediate", None) if b is not None else None
+
+        def _revive_tx(_sid: str = scope_id, _step_id: int = step_i) -> int:
             cur = conn.execute(
                 "UPDATE steps SET status = 'pending', child_session = NULL, subagent_id = NULL "
                 "WHERE scope_id = ? AND step_id = ? AND status = 'waiting'",
-                (scope_id, int(step.get("step_id") or 0)),
+                (_sid, _step_id),
             )
-            conn.commit()
+            return int(cur.rowcount or 0)
+
+        try:
+            if callable(run_imm):
+                changed = int(run_imm(conn, _revive_tx) or 0)
+            else:
+                changed = _revive_tx()
+                conn.commit()
         except Exception as exc:
             _state._log.debug("revive stranded step %s failed: %s", step.get("step_id"), exc)
             continue
-        if int(cur.rowcount or 0) <= 0:
+        if changed <= 0:
             continue
+        _notify_sync_baton(scope_id, reason="watchdog_revived_step")
         out.append(
             {
                 "rule": "stranded_waiting_revived",
@@ -660,6 +716,8 @@ def _pause_missing_workspace(conn: sqlite3.Connection, scope: dict[str, Any], sc
         try:
             res = pause_fn(conn, scope_id, reason=reason, actor_session="watchdog", pause_open_steps=True)
             if isinstance(res, dict):
+                if res.get("ok"):
+                    _notify_sync_baton(scope_id, reason="pause")
                 return res
             return {"ok": False, "error": "scope_pause returned a non-dict result"}
         except Exception as exc:  # noqa: BLE001 - one scope never stops the sweep
@@ -668,13 +726,31 @@ def _pause_missing_workspace(conn: sqlite3.Connection, scope: dict[str, Any], sc
     # Fallback for a bus without ``scope_pause``: write the same SQLite suspension flag
     # ``scope_is_paused``/``_scope_row_suspended`` read, so the scope still stops being swept.
     try:
-        spec = _state._parse_json_obj(scope.get("loop_spec_json"))
-        spec["suspended"] = True
-        spec["suspended_ts"] = float(time.time())
-        spec["suspend_reason"] = reason
-        spec["suspended_by"] = "watchdog"
-        conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id))
-        conn.commit()
+        patch = {
+            "suspended": True,
+            "suspended_ts": float(time.time()),
+            "suspend_reason": reason,
+            "suspended_by": "watchdog",
+        }
+        patch_fn = getattr(b, "scope_patch_loop_spec", None) if b is not None else None
+        if callable(patch_fn):
+            patch_fn(conn, scope_id, patch)
+        else:
+            spec = _state._parse_json_obj(scope.get("loop_spec_json"))
+            spec.update(patch)
+            run_imm = getattr(b, "_run_immediate", None) if b is not None else None
+            if callable(run_imm):
+                run_imm(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                        (json.dumps(spec, ensure_ascii=False), scope_id),
+                    ),
+                )
+            else:
+                conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id))
+                conn.commit()
+        _notify_sync_baton(scope_id, reason="pause")
         return {"ok": True, "scope_id": scope_id, "paused": True, "paused_step_ids": []}
     except (sqlite3.Error, ValueError, TypeError) as exc:
         _state._log.debug("watchdog workspace pause fallback failed (%s): %s", scope_id, exc)

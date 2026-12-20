@@ -203,12 +203,23 @@ def _layout_resolve_swarm_dir(
     *,
     scope_id: Any = None,
     in_repo_state: bool | None = None,
+    hermes_home: str | os.PathLike[str] | None = None,
 ) -> Path | None:
     try:
         layout = plugin_module("_brain.layout")
         fn = getattr(layout, "resolve_swarm_dir", None)
         if callable(fn):
-            return Path(fn(project_root, scope_id=scope_id, in_repo_state=in_repo_state))
+            try:
+                return Path(
+                    fn(
+                        project_root,
+                        scope_id=scope_id,
+                        in_repo_state=in_repo_state,
+                        hermes_home=hermes_home,
+                    )
+                )
+            except TypeError:
+                return Path(fn(project_root, scope_id=scope_id, in_repo_state=in_repo_state))
     except Exception:
         pass
     return None
@@ -223,16 +234,25 @@ def resolve_swarm_dir(
     scope_id: Any = None,
     in_repo_state: bool | None = None,
 ) -> Path:
-    """The swarm state directory for *project_root* (external state dir by default for clean repos)."""
-    del home  # kept for call-site symmetry; storage mode is resolved by the caller.
+    """The swarm state directory for *project_root* (external state dir by default for clean repos).
+
+    Only uses ``<project_root>/.swarm`` when *in_repo_state* is ``True`` or when
+    ``<project_root>/.swarm`` already exists (with *in_repo_state* unset). Never bypasses
+    ``_brain.layout.resolve_swarm_dir`` on a clean repo merely because ``project_storage``
+    defaults to ``"project_dir"``.
+    """
     mode = str(project_storage or "").strip().lower()
     if mode == "hidden_in_bus":
         return project_dna_dir(project_root, data_dir=data_dir)
     if in_repo_state is True:
         return Path(project_root).expanduser() / ".swarm"
-    if mode == "project_dir" and in_repo_state is not False:
-        return Path(project_root).expanduser() / ".swarm"
-    routed = _layout_resolve_swarm_dir(project_root, scope_id=scope_id, in_repo_state=in_repo_state)
+    eff_home = home if isinstance(home, (str, os.PathLike)) else None
+    routed = _layout_resolve_swarm_dir(
+        project_root,
+        scope_id=scope_id,
+        in_repo_state=in_repo_state,
+        hermes_home=eff_home,
+    )
     if routed is not None:
         return routed
     return Path(project_root).expanduser() / ".swarm"

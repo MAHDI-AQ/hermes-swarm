@@ -140,14 +140,16 @@ def test_clean_repo_close_hooks_and_wiki_write_externally(isolated_env, monkeypa
     finally:
         conn.close()
 
-    expected_dir = home / "plugins" / "hermes-swarm" / "state" / "scopes" / scope_id
+    expected_scope_dir = home / "plugins" / "hermes-swarm" / "state" / "scopes" / scope_id
+    expected_proj_dir = _expected_project_state_dir(home, repo)
     report_path = Path(out["report_path"])
-    assert report_path == expected_dir / "close_hooks" / f"{scope_id}.json"
+    assert report_path == expected_scope_dir / "close_hooks" / f"{scope_id}.json"
     assert report_path.is_file()
 
     assert out["wiki"]["ok"] is True
     wiki_index = Path(out["wiki"]["path"])
-    assert wiki_index == expected_dir / "wiki" / "INDEX.md"
+    # Phase B 2-tier layout: wiki/INDEX.md is project-durable so /swarm onboard reads across scopes.
+    assert wiki_index == expected_proj_dir / "wiki" / "INDEX.md"
     assert wiki_index.is_file()
     assert scope_id in wiki_index.read_text(encoding="utf-8")
 
@@ -156,8 +158,8 @@ def test_clean_repo_close_hooks_and_wiki_write_externally(isolated_env, monkeypa
     assert [p.name for p in repo.iterdir()] == ["README.md"]
 
     # Direct wiki.resolve_swarm_dir on clean repo (with and without scope_id).
-    assert wiki.resolve_swarm_dir(project_root=repo) == _expected_project_state_dir(home, repo)
-    assert wiki.resolve_swarm_dir(project_root=repo, scope_id=scope_id) == expected_dir
+    assert wiki.resolve_swarm_dir(project_root=repo) == expected_proj_dir
+    assert wiki.resolve_swarm_dir(project_root=repo, scope_id=scope_id) == expected_scope_dir
 
 
 def test_clean_repo_spawn_and_container_lease_write_externally(isolated_env, monkeypatch):

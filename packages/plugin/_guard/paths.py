@@ -15,6 +15,7 @@ from ._compat import import_plugin_module as _import_plugin_module
 
 _path_utils = _import_plugin_module(__package__, "path_utils")
 _rs = _import_plugin_module(__package__, "runtime_state")
+_capability = _import_plugin_module(__package__, "_policies.capability")
 _PLUGIN_PKG_ROOT = _rs._PLUGIN_PKG_ROOT
 _WRITE_ARG_KEYS = _rs._WRITE_ARG_KEYS
 WRITE_TOOLS = _rs.WRITE_TOOLS
@@ -564,14 +565,12 @@ def _matches_pattern(target: str, pattern: str, cwd: str = "") -> bool:
     if not t or not p:
         return False
     if any(ch in p for ch in "*?["):
-        if fnmatch.fnmatch(t, p):
-            return True
-        try:
-            if PurePosixPath(t).match(p):
-                return True
-        except Exception:
-            pass
-        return fnmatch.fnmatch(os.path.basename(t), p)
+        match_glob = getattr(_capability, "match_path_glob", None)
+        if callable(match_glob):
+            # Segment-aware glob matching: '*' stays inside one segment, '**' crosses directories.
+            # ``_fold`` already applies OS-appropriate case folding and Unicode NFC normalization.
+            return bool(match_glob(t, p, case_insensitive=False))
+        return fnmatch.fnmatchcase(t, p)
     p_clean = p.rstrip("/")
     return t == p_clean or t.startswith(p_clean + "/")
 
@@ -671,6 +670,11 @@ def _matches_allowed_target(
         if p_norm and p_norm not in (".", "..") and ".." not in p_norm.split("/"):
             t_norm = _fold(_norm_posix(raw_t, ""))
             if any(ch in p_norm for ch in "*?["):
+                match_glob = getattr(_capability, "match_path_glob", None)
+                if callable(match_glob):
+                    if "/" in p_norm:
+                        return bool(match_glob(t_norm, f"**/{p_norm}", case_insensitive=False))
+                    return fnmatch.fnmatchcase(os.path.basename(t_norm), p_norm)
                 if "/" in p_norm and fnmatch.fnmatch(t_norm, f"*/{p_norm}"):
                     return True
                 return fnmatch.fnmatch(os.path.basename(t_norm), p_norm)

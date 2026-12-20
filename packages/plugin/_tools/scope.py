@@ -847,29 +847,33 @@ def _scope_record_repo(
         key = ""
     tag_key = _scope_repo_tag_key(mode)
     if tag_key or key:
-        with contextlib.suppress(Exception):
-            lp = _t._driver._json_loads((_t._bus.scope_get(conn, sc_id) or {}).get("loop_spec_json"), {})
-            if not isinstance(lp, dict):
-                lp = {}
-            changed = False
-            if key and lp.get("project_root") != repo:
-                lp["project_root"] = repo
-                lp["cwd"] = repo
-                changed = True
+        try:
+            lp_patch: dict[str, Any] = {}
+            if key:
+                lp_patch["project_root"] = repo
+                lp_patch["cwd"] = repo
             if mode:
-                lp["repo_mode"] = mode
-                changed = True
+                lp_patch["repo_mode"] = mode
             if tag_key and decision.get("holder_root"):
-                lp[tag_key] = str(decision["holder_root"])
-                changed = True
-            if changed:
-                _t._driver._db_write(
-                    conn,
-                    lambda: conn.execute(
-                        "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
-                        (json.dumps(lp, ensure_ascii=False), sc_id),
-                    ),
-                )
+                lp_patch[tag_key] = str(decision["holder_root"])
+            if lp_patch:
+                patch_fn = getattr(_t._bus, "scope_patch_loop_spec", None)
+                if callable(patch_fn):
+                    patch_fn(conn, sc_id, lp_patch)
+                else:
+                    lp = _t._driver._json_loads((_t._bus.scope_get(conn, sc_id) or {}).get("loop_spec_json"), {})
+                    if not isinstance(lp, dict):
+                        lp = {}
+                    lp.update(lp_patch)
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                            (json.dumps(lp, ensure_ascii=False), sc_id),
+                        ),
+                    )
+        except Exception as exc:
+            _t.logger.warning("_scope_record_repo loop_spec patch failed for scope=%s: %s", sc_id, exc)
     collision = decision.get("collision")
     if isinstance(collision, dict):
         out["repo_collision"] = True
@@ -1139,24 +1143,33 @@ def _record_scope_profile(
         }
     if not scope_id:
         return record
-    with contextlib.suppress(Exception):
-        row = _t._bus.scope_get(conn, scope_id) or {}
-        lp = _t._driver._json_loads(row.get("loop_spec_json"), {})
-        if not isinstance(lp, dict):
-            lp = {}
-        lp["profile"] = profile
-        lp["profile_source"] = source
+    try:
+        lp_patch: dict[str, Any] = {
+            "profile": profile,
+            "profile_source": source,
+        }
         if surface:
-            lp["ui_surface"] = surface
+            lp_patch["ui_surface"] = surface
         if record.get("estimate"):
-            lp["profile_estimate"] = record["estimate"]
-        _t._driver._db_write(
-            conn,
-            lambda: conn.execute(
-                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
-                (json.dumps(lp, ensure_ascii=False), scope_id),
-            ),
-        )
+            lp_patch["profile_estimate"] = record["estimate"]
+        patch_fn = getattr(_t._bus, "scope_patch_loop_spec", None)
+        if callable(patch_fn):
+            patch_fn(conn, scope_id, lp_patch)
+        else:
+            row = _t._bus.scope_get(conn, scope_id) or {}
+            lp = _t._driver._json_loads(row.get("loop_spec_json"), {})
+            if not isinstance(lp, dict):
+                lp = {}
+            lp.update(lp_patch)
+            _t._driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                    (json.dumps(lp, ensure_ascii=False), scope_id),
+                ),
+            )
+    except Exception as exc:
+        _t.logger.warning("_record_scope_profile loop_spec patch failed for scope=%s: %s", scope_id, exc)
     return record
 
 
@@ -1567,7 +1580,7 @@ def _resolve_launch_contract(
     allow_spec_tester = False
     tgate = _topology_gate_mod()
     if tgate is not None:
-        with contextlib.suppress(Exception):
+        try:
             adm = tgate.admit_topology(
                 project_root=project_root,
                 args=args,
@@ -1624,6 +1637,8 @@ def _resolve_launch_contract(
                     )
             elif adm.tier == "tier_3":
                 nc = True
+        except Exception as exc:
+            _t.logger.warning("admit_topology failed for project_root=%s: %s", project_root, exc)
     return {
         "needs_coordinator": nc,
         "explicit_needs_coordinator": explicit_nc or ("needs_coordinator" in prefs),
@@ -1762,26 +1777,24 @@ def _scope_action_launch(
     topology_contract = str(contract.get("topology") or "")
     pin_sources = list(contract.get("pin_sources") or [])
     pin_budget_chars = int(contract.get("pin_budget_chars") or 0)
-    # Persist the contract on the scope row before any packet compiles.
-    if isinstance(existing_lp, dict):
-        lp_contract = dict(existing_lp)
-    else:
-        lp_contract = {}
-    lp_contract["needs_coordinator"] = needs_coordinator
-    lp_contract["launch_mode"] = "primary_direct" if not needs_coordinator else "coordinator"
+    # Persist the contract on the scope row atomically before any packet compiles.
+    lp_patch: dict[str, Any] = {
+        "needs_coordinator": needs_coordinator,
+        "launch_mode": "primary_direct" if not needs_coordinator else "coordinator",
+        "pin_budget_chars": pin_budget_chars,
+        "allow_spec_tester": bool(contract.get("allow_spec_tester")),
+    }
     if topology_contract:
         for _tk in ("topology", "selected_topology", "orchestration_mode", "topology_requested"):
-            lp_contract[_tk] = topology_contract
+            lp_patch[_tk] = topology_contract
     if pin_sources:
-        lp_contract["pin_sources"] = pin_sources
-    lp_contract["pin_budget_chars"] = pin_budget_chars
-    lp_contract["allow_spec_tester"] = bool(contract.get("allow_spec_tester"))
+        lp_patch["pin_sources"] = pin_sources
     if isinstance(contract.get("admission"), dict) and contract["admission"]:
-        lp_contract["admission"] = dict(contract["admission"])
+        lp_patch["admission"] = dict(contract["admission"])
     for _opt_flag in ("operator_opt_in", "allow_coordinator", "coordinator_opt_in"):
         if _t._parse_bool(args.get(_opt_flag), False):
-            lp_contract[_opt_flag] = True
-    lp_contract["launch_contract"] = {
+            lp_patch[_opt_flag] = True
+    lp_patch["launch_contract"] = {
         "needs_coordinator": needs_coordinator,
         "topology": topology_contract,
         "pin_sources": pin_sources,
@@ -1790,14 +1803,22 @@ def _scope_action_launch(
         "origins": list(contract.get("origins") or []),
         "steps": len(contract.get("steps") or []),
     }
-    with contextlib.suppress(Exception):
-        _t._driver._db_write(
-            conn,
-            lambda: conn.execute(
-                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
-                (json.dumps(lp_contract, ensure_ascii=False), scope_id),
-            ),
-        )
+    try:
+        patch_fn = getattr(_t._bus, "scope_patch_loop_spec", None)
+        if callable(patch_fn):
+            patch_fn(conn, scope_id, lp_patch)
+        else:
+            lp_contract = dict(existing_lp) if isinstance(existing_lp, dict) else {}
+            lp_contract.update(lp_patch)
+            _t._driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                    (json.dumps(lp_contract, ensure_ascii=False), scope_id),
+                ),
+            )
+    except Exception as exc:
+        _t.logger.warning("launch contract loop_spec patch failed for scope=%s: %s", scope_id, exc)
 
     # 2. Size the team. For a Primary Lean Direct Graph (needs_coordinator=False) do NOT run
     #    Python estimate_profile guessing: Primary sized the DAG explicitly; use a lean default.
@@ -1891,7 +1912,7 @@ def _scope_action_launch(
                 )
             plan_fn = getattr(_t._bus, "plan_steps", None)
             if callable(plan_fn):
-                with contextlib.suppress(Exception):
+                try:
                     res = plan_fn(
                         conn,
                         scope_id,
@@ -1906,6 +1927,9 @@ def _scope_action_launch(
                         "created_step_ids": list(res.get("created_step_ids") or []),
                         "error": str(res.get("error") or "") if not res.get("ok") else "",
                     }
+                except Exception as exc:
+                    _t.logger.warning("plan_steps failed for scope=%s (primary_direct): %s", scope_id, exc)
+                    plan = {"planned": False, "created_step_ids": [], "error": str(exc)}
             if not plan.get("planned"):
                 return _t._fail(
                     f"steps could not be planned: {plan.get('error') or 'plan_steps refused'}",
@@ -1959,7 +1983,7 @@ def _scope_action_launch(
             )
         plan_fn = getattr(_t._bus, "plan_steps", None)
         if callable(plan_fn) and subtasks:
-            with contextlib.suppress(Exception):
+            try:
                 res = plan_fn(
                     conn,
                     scope_id,
@@ -1974,6 +1998,9 @@ def _scope_action_launch(
                     "created_step_ids": list(res.get("created_step_ids") or []),
                     "error": str(res.get("error") or "") if not res.get("ok") else "",
                 }
+            except Exception as exc:
+                _t.logger.warning("plan_steps failed for scope=%s (coordinator): %s", scope_id, exc)
+                plan = {"planned": False, "created_step_ids": [], "error": str(exc)}
 
     # 4. Dispatch turn 1 in the same call. A re-launch of a scope with planned lanes but no
     #    live lane at all retries the turn instead of dead-ending on "already running".
@@ -2014,8 +2041,17 @@ def _scope_action_launch(
             spawn_fn2 = getattr(spawn_mod, "spawn_step", None) if spawn_mod is not None else None
             spawned: list[dict[str, Any]] = []
             first_res: dict[str, Any] = {}
+            adm_info = contract.get("admission") if isinstance(contract.get("admission"), dict) else {}
+            if "max_workers" in adm_info and adm_info.get("max_workers") is not None:
+                try:
+                    raw_max_w = int(adm_info.get("max_workers"))
+                except (TypeError, ValueError):
+                    raw_max_w = 8
+                launch_rows = ready_rows if raw_max_w <= 0 else ready_rows[:raw_max_w]
+            else:
+                launch_rows = ready_rows[:8]
             if callable(spawn_fn2):
-                for row in ready_rows[:8]:
+                for row in launch_rows:
                     step_i = int(row["step_id"])
                     try:
                         res_sp = spawn_fn2(ctx, conn, scope_id, step_i)
@@ -2843,22 +2879,29 @@ def _hive_scope_body(
             if not is_priv:
                 return _t._fail(f"Only the swarm owner or @coordinator may {action} this swarm.", error_code="unauthorized")
         is_susp = action == "suspend"
-        lp = _t._driver._json_loads(scope.get("loop_spec_json"), {})
-        if not isinstance(lp, dict):
-            lp = {}
-        lp["suspended"] = is_susp
-        lp["primary_unlocked"] = is_susp
-        lp["suspended_ts" if is_susp else "resumed_ts"] = time.time()
+        lp_patch: dict[str, Any] = {
+            "suspended": is_susp,
+            "primary_unlocked": is_susp,
+            "suspended_ts" if is_susp else "resumed_ts": time.time(),
+        }
         reason = _t._text(args.get("reason") or args.get("summary"), "reason", limit=2000).strip()
         if reason:
-            lp["suspend_reason" if is_susp else "resume_reason"] = reason
-        _t._driver._db_write(
-            conn,
-            lambda: conn.execute(
-                "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
-                (json.dumps(lp, ensure_ascii=False), scope_id),
-            ),
-        )
+            lp_patch["suspend_reason" if is_susp else "resume_reason"] = reason
+        patch_fn = getattr(_t._bus, "scope_patch_loop_spec", None)
+        if callable(patch_fn):
+            lp = patch_fn(conn, scope_id, lp_patch) or dict(lp_patch)
+        else:
+            lp = _t._driver._json_loads(scope.get("loop_spec_json"), {})
+            if not isinstance(lp, dict):
+                lp = {}
+            lp.update(lp_patch)
+            _t._driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                    (json.dumps(lp, ensure_ascii=False), scope_id),
+                ),
+            )
         # TOPO-07: the step-level half of a suspension is persisted too, so a suspend/resume
         # round trip survives a restart and restores every open lane it parked (mark_spec=False
         # because the loop_spec write above already carries the suspension flags).
@@ -2867,13 +2910,17 @@ def _hive_scope_body(
         pause_fn = getattr(_t._bus, "scope_pause", None)
         resume_fn = getattr(_t._bus, "scope_resume", None)
         if is_susp and callable(pause_fn):
-            with contextlib.suppress(Exception):
+            try:
                 p_res = pause_fn(conn, scope_id, reason=reason, actor_session=canon_caller or session_id, mark_spec=False)
                 paused_steps = [int(x) for x in (p_res.get("paused_step_ids") or [])]
+            except Exception as exc:
+                _t.logger.warning("scope_pause failed for scope=%s: %s", scope_id, exc)
         elif not is_susp and callable(resume_fn):
-            with contextlib.suppress(Exception):
+            try:
                 r_res = resume_fn(conn, scope_id, reason=reason, actor_session=canon_caller or session_id, mark_spec=False)
                 resumed_steps = list(r_res.get("resumed_steps") or [])
+            except Exception as exc:
+                _t.logger.warning("scope_resume failed for scope=%s: %s", scope_id, exc)
         # LIFE2-03/LIFE2-08: work made in normal chat while the swarm was paused (a commit, a branch
         # move) makes every warm lane stale. On resume, clean worktrees are rebased onto the current
         # HEAD immediately; dirty/conflicting lanes are reported and left untouched.

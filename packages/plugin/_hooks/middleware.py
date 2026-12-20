@@ -615,90 +615,10 @@ def maybe_stage_terminal_calls(
 
 
 # ── tool_request middleware ──────────────────────────────────────────────────
-_PATH_KEYS = (
-    "path", "file_path", "target", "target_file", "notebook_path", "directory", "dir", "folder",
-    "root", "search_path", "base_path", "file", "filename",
-)
-
-
-def _map_operand(raw: str, project_root: str, lane_root: str) -> str:
-    pt = _pre_tool_module()
-    if pt is None:
-        return ""
-    rel = pt._virtual_rel_inside(raw, project_root)
-    if rel is None:
-        return ""
-    return pt._virtual_join(lane_root, rel)
-
-
-def _virtualize_args(
-    tool_name: str,
-    args: dict[str, Any],
-    *,
-    project_root: str,
-    lane_root: str,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    entries: list[dict[str, Any]] = []
-    if not project_root or not lane_root:
-        return args, entries
-    new_args = dict(args)
-    for key in _PATH_KEYS:
-        val = new_args.get(key)
-        if not isinstance(val, str) or not val.strip():
-            continue
-        mapped = _map_operand(val.strip(), project_root, lane_root)
-        if mapped and mapped != val:
-            new_args[key] = mapped
-            entries.append(
-                {
-                    "source": MIDDLEWARE_SOURCE,
-                    "name": "path_virtualization",
-                    "reason": f"{key} -> {mapped}",
-                }
-            )
-    edits = new_args.get("edits")
-    if isinstance(edits, list):
-        new_edits = []
-        changed_edits = False
-        for idx, item in enumerate(edits):
-            if isinstance(item, Mapping):
-                fp = item.get("file_path")
-                if isinstance(fp, str) and fp.strip():
-                    mapped = _map_operand(fp.strip(), project_root, lane_root)
-                    if mapped and mapped != fp:
-                        patched = dict(item)
-                        patched["file_path"] = mapped
-                        item = patched
-                        changed_edits = True
-                        entries.append(
-                            {
-                                "source": MIDDLEWARE_SOURCE,
-                                "name": "path_virtualization",
-                                "reason": f"edits[{idx}].file_path -> {mapped}",
-                            }
-                        )
-            new_edits.append(item)
-        if changed_edits:
-            new_args["edits"] = new_edits
-    content = new_args.get("content")
-    if tool_name in ("patch", "apply_patch") and isinstance(content, str) and content:
-        pt = _pre_tool_module()
-        if pt is not None:
-            with contextlib.suppress(Exception):
-                rewritten, mapped_headers, _refusal = pt._virtual_patch_headers(
-                    content, project_root, lane_root
-                )
-                if mapped_headers and rewritten != content:
-                    new_args["content"] = rewritten
-                    for src, dest in mapped_headers.items():
-                        entries.append(
-                            {
-                                "source": MIDDLEWARE_SOURCE,
-                                "name": "path_virtualization",
-                                "reason": f"patch_header {src} -> {dest}",
-                            }
-                        )
-    return new_args, entries
+# Path/worktree virtualization and policy enforcement are owned exclusively by
+# ``_hooks/pre_tool.py`` (single source of truth for symlink, ADS, allowed_paths,
+# and scratch-routing checks). This middleware handles only pre-guardrail
+# ``tool_call`` envelope/role-as-tool repair and external IaC outbox staging.
 
 
 def _repair_role_as_tool(
@@ -771,21 +691,8 @@ def _on_tool_request(
                 changed = True
             entries.extend(role_entries)
 
-        # 2. Structured file path virtualization into the lane's worktree / scratch.
-        pt = _pre_tool_module()
-        structured = set(getattr(pt, "_VIRTUAL_STRUCTURED_TOOLS", ()) or ()) if pt is not None else set()
-        if tool_name in structured:
-            ctx = resolve_context(sid)
-            project_root = str(ctx.get("project_root") or "").strip()
-            worktree_root = str(ctx.get("worktree_root") or "").strip()
-            if project_root and worktree_root:
-                work2, virt_entries = _virtualize_args(
-                    tool_name, work, project_root=project_root, lane_root=worktree_root
-                )
-                if virt_entries:
-                    work = work2
-                    changed = True
-                    entries.extend(virt_entries)
+        # 2. Worktree/path virtualization is owned exclusively by ``_hooks/pre_tool.py``
+        #    so every rewrite runs through symlink, NTFS ADS, allowed_paths, and judge guards.
 
         # 3. External mutation (mutating IaC terminal) staged to Outbox as a confirmation.
         cmd = _terminal_command_of(tool_name, work)

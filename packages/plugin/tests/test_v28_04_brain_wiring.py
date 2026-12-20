@@ -497,7 +497,9 @@ def test_scope_close_folds_flips_invokes_cartographer_and_removes_mission(tmp_pa
     by_id = {e["id"]: e for e in ledger_after}
     assert by_id["M-01"]["passes"] is True
     assert by_id["M-02"]["passes"] is False
-    assert fake_brain["calls"]["carto"], "cartographer hook must be invoked when available"
+    # Phase B: duplicate synchronous cartographer invocation removed from lifecycle.py
+    # (stewards dispatch asynchronously via live_wiring.py when enabled).
+    assert not fake_brain["calls"]["carto"]
     assert not mission.exists(), "mission tree (leases included) must be removed on close"
     assert (proj / ".swarm" / "brain").is_dir(), "durable project brain must remain"
 

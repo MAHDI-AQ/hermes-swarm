@@ -229,8 +229,45 @@ class RunnerState:
         self.launching: dict[tuple[str, str], float] = {}
         self.cancel_reports: dict[str, dict[str, Any]] = {}
 
+        # Wave 30.1A / Phase B: sync_baton process-local state unified on RunnerState.
+        self.sync_reg_lock = threading.RLock()
+        self.sync_signals: dict[str, Any] = {}
+        self.sync_park_requests: dict[str, str] = {}
+        self.sync_active_waits: dict[str, int] = {}
+        self.sync_outer_active: dict[str, int] = {}
+        self.sync_pv_state: dict[str, dict[str, Any]] = {}
 
-STATE = RunnerState()
+    def reset_sync_state(self) -> None:
+        """Clear all sync_baton registries in place (preserving dict identity across aliases)."""
+        with self.sync_reg_lock:
+            self.sync_signals.clear()
+            self.sync_park_requests.clear()
+            self.sync_active_waits.clear()
+            self.sync_outer_active.clear()
+            self.sync_pv_state.clear()
+
+
+def _existing_canonical_state() -> RunnerState | None:
+    """Reuse an already-loaded ``RunnerState`` for this exact ``state.py`` file (no split-brain)."""
+    target = Path(__file__).resolve()
+    cur_mod = sys.modules.get(__name__)
+    for mod in list(sys.modules.values()):
+        if mod is None or mod is cur_mod:
+            continue
+        mfile = getattr(mod, "__file__", None)
+        if not mfile or os.path.basename(str(mfile)) != target.name:
+            continue
+        try:
+            if Path(mfile).resolve() == target:
+                existing = getattr(mod, "STATE", None)
+                if existing is not None:
+                    return existing
+        except Exception:
+            continue
+    return None
+
+
+STATE = _existing_canonical_state() or RunnerState()
 
 # Backward-compatible module-level aliases sharing exact object identity with STATE.
 _PoolCls: Any = STATE.pool_cls
@@ -280,6 +317,12 @@ _COOLDOWN_LOCK = STATE.cooldown_lock
 _COOLDOWN_TIMERS = STATE.cooldown_timers
 _LAUNCHING = STATE.launching
 _CANCEL_REPORTS = STATE.cancel_reports
+_SYNC_REG_LOCK = STATE.sync_reg_lock
+_SYNC_SIGNALS = STATE.sync_signals
+_SYNC_PARK_REQUESTS = STATE.sync_park_requests
+_SYNC_ACTIVE_WAITS = STATE.sync_active_waits
+_SYNC_OUTER_ACTIVE = STATE.sync_outer_active
+_SYNC_PV_STATE = STATE.sync_pv_state
 
 #: Run generation of the child turn executing in this thread (R-08). A submit can only
 #: transition a step it still owns; a late runner carries its own (older) token here.
@@ -338,6 +381,12 @@ _STATE_ATTR_MAP: dict[str, str] = {
     "_BOARD_EVENT_GEN": "board_event_gen",
     "_COOLDOWN_LOCK": "cooldown_lock",
     "_COOLDOWN_TIMERS": "cooldown_timers",
+    "_SYNC_REG_LOCK": "sync_reg_lock",
+    "_SYNC_SIGNALS": "sync_signals",
+    "_SYNC_PARK_REQUESTS": "sync_park_requests",
+    "_SYNC_ACTIVE_WAITS": "sync_active_waits",
+    "_SYNC_OUTER_ACTIVE": "sync_outer_active",
+    "_SYNC_PV_STATE": "sync_pv_state",
 }
 
 _FACADE_MODS: list[types.ModuleType] = []

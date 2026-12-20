@@ -776,20 +776,50 @@ def resolve_role_profile(name: str, *, strict: bool = False) -> RoleProfile:
 get_role_profile = resolve_role_profile
 
 
-def is_coordinator_role(role_profile: str) -> bool:
-    """Return True if role_profile represents a coordinator/lead orchestrator."""
-    key = (role_profile or "").strip().lower()
+def is_judge_role(role: str) -> bool:
+    """Return True iff *role* resolves to a profile with ``can_judge=True``."""
+    key = str(role or "").strip().lower().lstrip("@")
+    if not key:
+        return False
+    return bool(resolve_role_profile(key).can_judge)
+
+
+def is_manager_role(role: str) -> bool:
+    """Return True iff *role* resolves to a profile with ``can_manage=True``."""
+    key = str(role or "").strip().lower().lstrip("@")
     if not key:
         return False
     return bool(resolve_role_profile(key).can_manage)
 
 
-def is_leaf_role(role_profile: str) -> bool:
-    """Return True if role_profile represents a non-orchestrator leaf teammate."""
-    key = (role_profile or "").strip().lower()
+def is_maker_role(role: str) -> bool:
+    """Return True iff *role* resolves to a writable non-judge, non-manager profile."""
+    key = str(role or "").strip().lower().lstrip("@")
     if not key:
         return False
-    return not resolve_role_profile(key).can_manage
+    prof = resolve_role_profile(key)
+    return bool(prof.allow_write_by_default and not prof.can_judge and not prof.can_manage)
+
+
+def is_readonly_role(role: str) -> bool:
+    """Return True iff *role* resolves to a profile with ``allow_write_by_default=False``."""
+    key = str(role or "").strip().lower().lstrip("@")
+    if not key:
+        return False
+    return not bool(resolve_role_profile(key).allow_write_by_default)
+
+
+def is_coordinator_role(role_profile: str) -> bool:
+    """Return True if role_profile represents a coordinator/lead orchestrator."""
+    return is_manager_role(role_profile)
+
+
+def is_leaf_role(role_profile: str) -> bool:
+    """Return True if role_profile represents a non-orchestrator leaf teammate."""
+    key = str(role_profile or "").strip().lower().lstrip("@")
+    if not key:
+        return False
+    return not is_manager_role(key)
 
 
 # ── MOD-06: runaway protection for $0.00 local/custom endpoints ───────────────

@@ -50,6 +50,24 @@ from .runtime_kv import (
 from . import proc_tree as _proc_tree
 
 
+def _sync_wait_active(scope_id: str = "") -> bool:
+    """True when a synchronous wait=True baton is blocked on *scope_id* (fail-safe)."""
+    try:
+        from . import sync_baton as _sb  # type: ignore[attr-defined]
+    except Exception:
+        try:
+            from _runner import sync_baton as _sb  # type: ignore[no-redef]
+        except Exception:
+            return False
+    fn = getattr(_sb, "sync_wait_active", None)
+    if callable(fn):
+        try:
+            return bool(fn(str(scope_id or "")))
+        except Exception as exc:
+            logger.warning("sync_wait_active check failed for scope=%s: %s", scope_id, exc)
+    return False
+
+
 def _notify_sync_wait(scope_id: str = "", *, reason: str = "") -> None:
     """Wake any synchronous wait=True launch waiter blocked on *scope_id* (fail-safe)."""
     try:
@@ -2022,6 +2040,18 @@ def resume_coordinator_after_seat(
         return {**res, "coordinator": True, "target": coord_cs, "seat": seat_sid, "scope_id": sc}
 
     if owner_sid and owner_sid != seat_sid:
+        if _sync_wait_active(sc):
+            _notify_sync_wait(sc, reason="seat_finished")
+            signal_board_event()
+            return {
+                "ok": True,
+                "woke": False,
+                "skipped": "sync_wait_active",
+                "coordinator": True,
+                "target": owner_sid,
+                "seat": seat_sid,
+                "scope_id": sc,
+            }
         is_root = not scope.get("parent_scope_id")
         label = "primary" if is_root else "coordinator"
         msg = f"@{label} {body_core}"

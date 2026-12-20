@@ -623,17 +623,13 @@ def scope_pause(
         # ``hive_scope(action='suspend')`` path) only loses the extra reason/actor fields — it can
         # never leave steps parked while ``scope_is_paused`` still reads False, which would let a
         # step-level pause win the runner's precedence check.
-        spec = _b._parse_meta(scope.get("loop_spec_json"))
-        if not isinstance(spec, dict):
-            spec = {}
-        spec["suspended"] = True
-        spec["suspended_ts"] = now
+        spec_patch: dict[str, Any] = {"suspended": True, "suspended_ts": now}
         if mark_spec:
             if reason:
-                spec["suspend_reason"] = str(reason).strip()[:900]
+                spec_patch["suspend_reason"] = str(reason).strip()[:900]
             if actor_session:
-                spec["suspended_by"] = str(actor_session)[:128]
-        conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id))
+                spec_patch["suspended_by"] = str(actor_session)[:128]
+        _b.scope_patch_loop_spec(conn, scope_id, spec_patch)
         if pause_open_steps and callable(pause_step_fn):
             rows = conn.execute(
                 "SELECT * FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting') ORDER BY step_id ASC",
@@ -691,14 +687,10 @@ def scope_resume(
         # TOPO-07 precedence: clearing the flag is unconditional for the same reason the pause
         # writes it unconditionally — a resumed scope must never keep reading as suspended, and a
         # caller that wrote its own loop_spec first must not be able to desynchronise the two.
-        spec = _b._parse_meta(scope.get("loop_spec_json"))
-        if not isinstance(spec, dict):
-            spec = {}
-        spec["suspended"] = False
-        spec["resumed_ts"] = now
+        spec_patch: dict[str, Any] = {"suspended": False, "resumed_ts": now}
         if mark_spec and reason:
-            spec["resume_reason"] = str(reason).strip()[:900]
-        conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(spec, ensure_ascii=False), scope_id))
+            spec_patch["resume_reason"] = str(reason).strip()[:900]
+        _b.scope_patch_loop_spec(conn, scope_id, spec_patch)
         if resume_paused_steps and callable(resume_step_fn):
             rows = conn.execute(
                 "SELECT * FROM steps WHERE scope_id=? AND status=? ORDER BY step_id ASC",

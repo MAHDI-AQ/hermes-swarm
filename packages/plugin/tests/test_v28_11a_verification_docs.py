@@ -725,9 +725,10 @@ def test_voice_distiller_enforces_three_to_ten_samples():
 def test_voice_distiller_writes_voice_md_and_reads_files(tmp_path):
     written = voice.write_voice_rubric(tmp_path, samples=VOICE_SAMPLES)
     assert written["ok"] is True
-    target = tmp_path / ".swarm" / "rubrics" / "voice.md"
+    target = Path(written["path"])
     assert target.is_file()
-    assert written["rel"] == ".swarm/rubrics/voice.md"
+    assert target.name == "voice.md" and target.parent.name == "rubrics"
+    assert not (tmp_path / ".swarm").exists()
     text = target.read_text(encoding="utf-8")
     assert "# Voice Profile" in text and "## Rules" in text and "## Metrics" in text
     assert "avg_sentence_words" in text

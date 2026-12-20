@@ -14,6 +14,7 @@ from .state import (
     SCOPE_DIGEST_MAX_CHARS,
     _bus,
     _db_write,
+    _find_loaded_by_path,
     _json_loads,
     _mark_step_terminal,
     _read_config_value,
@@ -40,13 +41,20 @@ from .spawn import spawn_step
 from .wake_steer import cancel_resumption_retries, notify_owner_or_wake, wake_teammate
 from .wait_member import wake_member
 
+try:
+    from .parallel_verify import (
+        short_circuit_retry_decision as _default_short_circuit_retry_decision,
+    )
+except Exception:  # pragma: no cover - optional Pod B module
+    _default_short_circuit_retry_decision = None
+
 
 # ── Wave 28.9B: topology selection/planning + CriticalSteps telemetry ────────
 TOPOLOGY_METRIC_KEYS = ("critical_steps", "total_steps", "parallel_speedup_factor")
 
 
 def _topologies_module() -> Any:
-    """Load ``_protocols.topologies`` (Wave 28.9A) in package or bare load mode."""
+    """Load ``_protocols.topologies`` (Wave 28.9A) canonically, cached in ``sys.modules``."""
     try:
         from .._protocols import topologies as _topo  # type: ignore[import-not-found]
         return _topo
@@ -59,13 +67,21 @@ def _topologies_module() -> Any:
         pass
     try:
         import importlib.util
+        import sys
         from pathlib import Path
 
-        path = Path(__file__).resolve().parent.parent / "_protocols" / "topologies.py"
+        path = (Path(__file__).resolve().parent.parent / "_protocols" / "topologies.py").resolve()
+        loaded = _find_loaded_by_path(path)
+        if loaded is not None:
+            return loaded
+        cached = sys.modules.get("_hermes_swarm_topologies_wiring")
+        if cached is not None:
+            return cached
         spec = importlib.util.spec_from_file_location("_hermes_swarm_topologies_wiring", path)
         if spec is None or spec.loader is None:
             return None
         mod = importlib.util.module_from_spec(spec)
+        sys.modules["_hermes_swarm_topologies_wiring"] = mod
         spec.loader.exec_module(mod)
         return mod
     except Exception:
@@ -357,28 +373,40 @@ def record_topology_telemetry(conn: Any, scope: dict, steps: list[dict] | None =
     with contextlib.suppress(Exception):
         _write_runtime_kv(conn, scope_id, "topology_state", state)
     # 2. Persist the effective topology on loop_spec so status/why/desktop read it directly.
-    lp = _json_loads(scope.get("loop_spec_json"), {})
+    # Phase B: never clobber topology_gate's admission decision when loop_spec_json["admission"] is present;
+    # CriticalSteps telemetry above is still recorded in runtime_kv.
+    fresh_sc = None
+    with contextlib.suppress(Exception):
+        fresh_sc = _bus.scope_get(conn, scope_id)
+    lp = _json_loads((fresh_sc or scope).get("loop_spec_json"), {})
     lp = dict(lp) if isinstance(lp, dict) else {}
-    changed = False
-    for key, val in (
-        ("topology", mode),
-        ("selected_topology", mode),
-        ("topology_reason", state["reason"]),
-        ("topology_requested", requested),
-    ):
-        if val and lp.get(key) != val:
-            lp[key] = val
-            changed = True
-    if changed:
-        lp["topology_updated_ts"] = now
-        with contextlib.suppress(Exception):
-            _db_write(
-                conn,
-                lambda: conn.execute(
-                    "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
-                    (json.dumps(lp, ensure_ascii=False), scope_id),
-                ),
-            )
+    if not lp.get("admission"):
+        patch_lp: dict[str, Any] = {}
+        for key, val in (
+            ("topology", mode),
+            ("selected_topology", mode),
+            ("topology_reason", state["reason"]),
+            ("topology_requested", requested),
+        ):
+            if val and lp.get(key) != val:
+                patch_lp[key] = val
+        if patch_lp:
+            patch_lp["topology_updated_ts"] = now
+            patch_fn = getattr(_bus, "scope_patch_loop_spec", None)
+            try:
+                if callable(patch_fn):
+                    patch_fn(conn, scope_id, patch_lp)
+                else:
+                    lp.update(patch_lp)
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                            (json.dumps(lp, ensure_ascii=False), scope_id),
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning("record_topology_telemetry loop_spec patch failed for scope=%s: %s", scope_id, exc)
     return state
 
 
@@ -1032,10 +1060,7 @@ def promote_primary_led_scope(
             "from_step_id": int(step_id or 0),
         },
     )
-    lp = _scope_loop_spec(scope)
-    lp["needs_coordinator"] = True
-    lp["launch_mode"] = "promoted"
-    lp["promotion"] = {
+    promo_meta = {
         "trigger": trigger,
         "reason": _clip(reason, 1000),
         "from_step_id": int(step_id or 0),
@@ -1043,14 +1068,28 @@ def promote_primary_led_scope(
         "notes_path": notes_path,
         "ts": time.time(),
     }
-    with contextlib.suppress(Exception):
-        _db_write(
-            conn,
-            lambda: conn.execute(
-                "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
-                (json.dumps(lp, ensure_ascii=False), scope_id),
-            ),
-        )
+    promo_patch = {
+        "needs_coordinator": True,
+        "launch_mode": "promoted",
+        "promotion": promo_meta,
+    }
+    patch_fn = getattr(_bus, "scope_patch_loop_spec", None)
+    try:
+        if callable(patch_fn):
+            lp = patch_fn(conn, scope_id, promo_patch) or dict(promo_patch)
+        else:
+            lp = _scope_loop_spec(scope)
+            lp.update(promo_patch)
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+                    (json.dumps(lp, ensure_ascii=False), scope_id),
+                ),
+            )
+    except Exception as exc:
+        logger.warning("promote_primary_led_scope loop_spec patch failed for scope=%s: %s", scope_id, exc)
+        lp = dict(promo_patch)
     setter = getattr(_bus, "runtime_kv_set", None)
     if callable(setter):
         with contextlib.suppress(Exception):
@@ -1370,6 +1409,13 @@ def _p3_finalize_verified_close(
         return None
     if not isinstance(res, dict) or not res.get("closed"):
         return None
+    _finalize_verified_close_side_effects(
+        conn,
+        scope,
+        scope_id,
+        ctx=ctx,
+        verified=bool(res.get("verified", True)),
+    )
     return {
         "ok": True,
         "action": "p3_verified_close",
@@ -1543,7 +1589,7 @@ def _baton_run_chore(
 ) -> dict[str, Any] | None:
     """Run the @chore auto-format sweep once before verifier dispatch (when enabled)."""
     spec = _json_loads(scope.get("loop_spec_json"), {})
-    if isinstance(spec, dict) and spec.get("chore_sweep") is False:
+    if isinstance(spec, dict) and (spec.get("chore_sweep") is False or spec.get("auto_format") is False):
         return None
     if not _runtime_cfg_flag(ctx, "chore_sweep", True):
         return None
@@ -1663,35 +1709,53 @@ def _baton_dispatch_verifier(
     )
     bundle_obj = bundle_info.get("bundle") if isinstance(bundle_info, dict) else None
     if bundle_obj is not None:
-        bt_cmd = str(getattr(bundle_obj, "builder_test_cmd", "") or "").strip()
-        try:
-            bt_rc = int(getattr(bundle_obj, "builder_test_rc", 0))
-        except Exception:
-            bt_rc = 0
-        # Only a command that actually RAN and failed (rc > 0) short-circuits to a retry.
-        # rc=-1 means precompute could not execute it (no candidate dir / no command): the
-        # deterministic failure is unproven, so let the verifier judge with the bundle.
-        if bt_cmd and bt_rc > 0:
-            fail_txt = (
-                f"Builder's declared tests failed (rc={bt_rc}): {bt_cmd}\n"
-                f"{str(getattr(bundle_obj, 'builder_test_output', '') or '')[:1600]}"
-            )
-            with contextlib.suppress(Exception):
+        decision: dict[str, Any] = {}
+        pv_mod = _parallel_verify_module()
+        sc_fn = getattr(pv_mod, "short_circuit_retry_decision", None) if pv_mod is not None else None
+        if not callable(sc_fn):
+            sc_fn = _default_short_circuit_retry_decision
+        if callable(sc_fn):
+            try:
+                raw_dec = sc_fn(bundle_obj)
+                if isinstance(raw_dec, dict):
+                    decision = raw_dec
+            except Exception as exc:
+                logger.warning("short_circuit_retry_decision failed for scope=%s: %s", scope_id, exc)
+        if decision.get("short_circuit") and decision.get("retry"):
+            fail_txt = str(decision.get("failure_text") or "").strip()
+            if not fail_txt:
+                fail_txt = "; ".join(str(r) for r in (decision.get("reasons") or []) if r) or "precomputed verification failed"
+            src_tag = str(decision.get("source") or "builder_test").strip()
+            reason_code = "obligation_probe_failed" if src_tag == "obligation_probe" else "builder_tests_failed"
+            try:
                 retry_res = _retry_or_freeze_coder(
                     ctx,
                     conn,
                     scope,
                     int(target_sid),
-                    "builder_tests_failed",
-                    failure_delta=fail_txt,
+                    reason_code,
+                    failure_delta=fail_txt[:2400],
                     attempt_hint=int(target_att),
                     allow_reshape=False,
                 )
                 if isinstance(retry_res, dict):
                     retry_res.setdefault("baton_engine", True)
                     retry_res.setdefault("owned_by_step_id", int(target_sid))
-                    retry_res["precomputed_verify"] = {"builder_test_rc": bt_rc}
+                    retry_res["precomputed_verify"] = {
+                        "builder_test_rc": getattr(bundle_obj, "builder_test_rc", -1),
+                        "obligation_rc": getattr(bundle_obj, "obligation_rc", None),
+                        "short_circuit_source": src_tag,
+                        "short_circuit_sources": list(decision.get("sources") or []),
+                    }
                     return retry_res
+            except Exception as exc:
+                logger.warning(
+                    "short-circuit _retry_or_freeze_coder failed for scope=%s step=%s (%s): %s",
+                    scope_id,
+                    target_sid,
+                    reason_code,
+                    exc,
+                )
     v_step_id = _create_step(
         conn,
         scope_id,
@@ -1932,6 +1996,129 @@ def _baton_record_completion_receipt(
     return receipt
 
 
+def _load_record_scope_git_landing() -> Any:
+    """Resolve ``_tools.scope_lifecycle.record_scope_git_landing`` without circular imports."""
+    try:
+        from .._tools import scope_lifecycle as _sl  # type: ignore[import-not-found]
+        fn = getattr(_sl, "record_scope_git_landing", None)
+        if callable(fn):
+            return fn
+    except Exception:
+        pass
+    try:
+        import importlib
+
+        _sl = importlib.import_module("_tools.scope_lifecycle")
+        fn = getattr(_sl, "record_scope_git_landing", None)
+        if callable(fn):
+            return fn
+    except Exception:
+        pass
+    return None
+
+
+def _finalize_verified_close_side_effects(
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    *,
+    ctx: Any = None,
+    project_root: str = "",
+    integration: dict[str, Any] | None = None,
+    verified: bool = True,
+    primary_message: str = "",
+    primary_by_session: str = "baton",
+) -> dict[str, Any]:
+    """Unified post-close side effects shared across all verified close paths.
+
+    Invoked by ``_baton_verified_close``, ``_p3_finalize_verified_close``, and
+    ``sync_baton`` fallback close so every verified close consistently:
+      1. Cancels queued resumption retries for the scope/root.
+      2. Calls ``record_scope_git_landing`` when a landing SHA exists.
+      3. Notifies sync waiters (``notify_scope_state_changed``) and board subscribers.
+      4. Gates Primary resume strictly on ``not sync_wait_active(scope_id)``.
+    """
+    sid = str(scope_id or "").strip()
+    sc = (_bus.scope_get(conn, sid) if sid else None) or dict(scope or {})
+    root_id = str(sc.get("root_swarm_id") or sid)
+
+    try:
+        cancel_resumption_retries(scope_id=sid, root_swarm_id=root_id)
+    except Exception as exc:
+        logger.warning("cancel_resumption_retries failed after close for scope=%s: %s", sid, exc)
+
+    landing_info: dict[str, Any] = {}
+    integ = integration if isinstance(integration, dict) else {}
+    landed_sha = str(
+        integ.get("landed_sha")
+        or integ.get("head_sha")
+        or integ.get("commit_sha")
+        or integ.get("merge_sha")
+        or ""
+    ).strip()
+    base_sha = str(integ.get("base_sha") or integ.get("pre_land_head") or "").strip()
+    if not landed_sha:
+        kv_get = getattr(_bus, "runtime_kv_get", None)
+        if callable(kv_get):
+            with contextlib.suppress(Exception):
+                kv_landed = kv_get(conn, root_id, "landed_sha", default="")
+                if isinstance(kv_landed, str) and kv_landed.strip():
+                    landed_sha = kv_landed.strip()
+                if not base_sha:
+                    kv_base = kv_get(conn, root_id, "base_sha", default="")
+                    if isinstance(kv_base, str) and kv_base.strip():
+                        base_sha = kv_base.strip()
+    if landed_sha:
+        rec_fn = _load_record_scope_git_landing()
+        if callable(rec_fn):
+            try:
+                promote_pb = bool(_runtime_cfg_flag(ctx, "playbooks_opt_in", False))
+                landing_info = rec_fn(
+                    conn,
+                    sid,
+                    project_root=str(project_root or _baton_project_root(sc) or ""),
+                    base_sha=base_sha,
+                    landed_sha=landed_sha,
+                    verified=bool(verified),
+                    promote_toolchain=promote_pb,
+                ) or {}
+            except Exception as exc:
+                logger.warning("record_scope_git_landing failed for scope=%s: %s", sid, exc)
+
+    _notify_sync_wait(sid, reason="scope_closed")
+    try:
+        signal_board_event()
+    except Exception as exc:
+        logger.warning("signal_board_event failed after close for scope=%s: %s", sid, exc)
+
+    primary_resumed = False
+    owner_sid = str(sc.get("owner_session") or "")
+    if primary_message and owner_sid and not _sync_wait_active(sid):
+        try:
+            wres = notify_owner_or_wake(
+                conn,
+                root_id,
+                sid,
+                owner_sid,
+                primary_message,
+                ctx=ctx,
+                audience="primary",
+                by_session=primary_by_session,
+                allow_closed=True,
+                bypass_dedup=True,
+            )
+            primary_resumed = bool(
+                isinstance(wres, dict) and (wres.get("woke") or wres.get("steered") or wres.get("queued"))
+            )
+        except Exception as exc:
+            logger.warning("primary resume after close failed for scope=%s: %s", sid, exc)
+
+    return {
+        "landing": landing_info,
+        "primary_resumed": primary_resumed,
+    }
+
+
 def _baton_verified_close(
     ctx: Any,
     conn: Any,
@@ -2045,9 +2232,6 @@ def _baton_verified_close(
             "baton_engine": True,
         }
     scope_after = _bus.scope_get(conn, scope_id) or scope
-    # Drop any resumption queued before this close so it cannot fire after a later reopen.
-    with contextlib.suppress(Exception):
-        cancel_resumption_retries(scope_id=scope_id, root_swarm_id=str(scope_after.get("root_swarm_id") or ""))
     closed_by = str(res.get("closed_by") or "verifier")
     verified = bool(res.get("verified", True))
     # Persist the root scope digest (closed child scopes already write one into the parent).
@@ -2086,35 +2270,24 @@ def _baton_verified_close(
         verdict_text=verdict_text,
         closed_by=closed_by,
     )
-    # Resume Primary exactly once with the final deliverable receipt. When a synchronous
-    # wait=True launch is blocked inside hive_scope, that tool return IS the Primary's
-    # one wake-up — injecting a second turn would spend a duplicate Primary call.
-    owner_sid = str(scope_after.get("owner_session") or "")
-    root_id = str(scope_after.get("root_swarm_id") or scope_id)
-    primary_resumed = False
-    if owner_sid and not _sync_wait_active(scope_id):
-        message = (
-            f"[System note: swarm scope={scope_id} final=1 kind=scope_closed]\n"
-            f"Swarm completed, verified, and closed by the Python baton engine.\n\n"
-            f"Summary:\n{summary_txt}\n\n"
-            f"Receipt: completion-receipt.json (artifact #{int(receipt.get('receipt_artifact_id') or 0)})"
-        )
-        wres = notify_owner_or_wake(
-            conn,
-            root_id,
-            scope_id,
-            owner_sid,
-            message,
-            ctx=ctx,
-            audience="primary",
-            by_session="baton",
-            allow_closed=True,
-            bypass_dedup=True,
-        )
-        primary_resumed = bool(isinstance(wres, dict) and (wres.get("woke") or wres.get("steered") or wres.get("queued")))
-        signal_board_event()
-    elif owner_sid:
-        signal_board_event()
+    primary_message = (
+        f"[System note: swarm scope={scope_id} final=1 kind=scope_closed]\n"
+        f"Swarm completed, verified, and closed by the Python baton engine.\n\n"
+        f"Summary:\n{summary_txt}\n\n"
+        f"Receipt: completion-receipt.json (artifact #{int(receipt.get('receipt_artifact_id') or 0)})"
+    )
+    side_fx = _finalize_verified_close_side_effects(
+        conn,
+        scope_after,
+        scope_id,
+        ctx=ctx,
+        project_root=proj,
+        integration=integration,
+        verified=verified,
+        primary_message=primary_message,
+        primary_by_session="baton",
+    )
+    primary_resumed = bool(side_fx.get("primary_resumed"))
     return {
         "ok": True,
         "action": "baton_verified_close",
@@ -2469,6 +2642,19 @@ def _sync_wait_active(scope_id: str = "") -> bool:
     return False
 
 
+def _parallel_verify_module() -> Any:
+    """Lazy ``_runner.parallel_verify`` seam in package or bare load mode."""
+    import importlib
+
+    pkg = __package__ or ""
+    if pkg:
+        with contextlib.suppress(Exception):
+            return importlib.import_module(".parallel_verify", pkg)
+    with contextlib.suppress(Exception):
+        return importlib.import_module("_runner.parallel_verify")
+    return None
+
+
 def _precompute_verifier_bundle(
     ctx: Any,
     conn: Any,
@@ -2483,18 +2669,7 @@ def _precompute_verifier_bundle(
     fails. When present the returned dict carries ``bundle`` and JSON-safe ``fields``.
     """
     try:
-        pv = None
-        pkg = __package__ or ""
-        if pkg:
-            import importlib
-
-            with contextlib.suppress(Exception):
-                pv = importlib.import_module(".parallel_verify", pkg)
-        if pv is None:
-            import importlib
-
-            with contextlib.suppress(Exception):
-                pv = importlib.import_module("_runner.parallel_verify")
+        pv = _parallel_verify_module()
         if pv is None:
             return {}
         fn = getattr(pv, "precompute_verify_bundle", None)
@@ -3314,59 +3489,13 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                 **({"campaign": campaign_res} if campaign_res else {}),
             }
 
-        # Wave 28.8 post-wave @chore pit crew: formatters/autofixers on touched files, debug
-        # print cleanup, and export/i18n parity pre-verify. Recorded as an artifact when it acts.
+        # Wave 28.8 post-wave @chore pit crew: route solely through _baton_run_chore
+        # so chore_sweep=False and auto_format=False opt-outs and idempotency are honored.
         chore_summary: dict | None = None
-        with contextlib.suppress(Exception):
-            chore_mod = None
-            try:
-                from . import chore_crew as chore_mod  # type: ignore[import-not-found]
-            except Exception:
-                try:
-                    from _runner import chore_crew as chore_mod  # type: ignore[no-redef]
-                except Exception:
-                    chore_mod = None
-            if chore_mod is not None:
-                ls_ch = _json_loads(scope.get("loop_spec_json"), {})
-                proj_ch = str(
-                    (ls_ch.get("project_root") if isinstance(ls_ch, dict) else "")
-                    or (ls_ch.get("cwd") if isinstance(ls_ch, dict) else "")
-                    or ""
-                ).strip()
-                if not proj_ch:
-                    for st_ch in steps:
-                        pkt_ch = _json_loads(st_ch.get("work_packet_json"), {})
-                        proj_ch = str(
-                            pkt_ch.get("project_root") or pkt_ch.get("cwd") or pkt_ch.get("workspace_root") or ""
-                        ).strip()
-                        if proj_ch:
-                            break
-                if proj_ch and os.path.isdir(proj_ch):
-                    sweep = chore_mod.run_chore_sweep(proj_ch)
-                    chore_summary = {
-                        "ok": bool(sweep.get("ok")),
-                        "summary": str(sweep.get("summary") or ""),
-                        "ran": [r.get("tool") for r in (sweep.get("ran") or [])],
-                        "debug_prints_removed": int((sweep.get("debug_cleanup") or {}).get("removed_count") or 0),
-                        "parity_ok": bool((sweep.get("parity") or {}).get("ok")),
-                    }
-                    if (
-                        chore_summary["ran"]
-                        or chore_summary["debug_prints_removed"]
-                        or not chore_summary["parity_ok"]
-                    ):
-                        with contextlib.suppress(Exception):
-                            art_ch = getattr(_bus, "artifact_add", None)
-                            if callable(art_ch):
-                                art_ch(
-                                    conn,
-                                    scope_id,
-                                    "swarm-chore",
-                                    f"chore_sweep:{scope_id}",
-                                    "report",
-                                    json.dumps({"summary": chore_summary, "sweep": sweep}, ensure_ascii=False)[:20000],
-                                    meta={"kind": "chore_sweep", **chore_summary},
-                                )
+        try:
+            chore_summary = _baton_run_chore(ctx, conn, scope, scope_id, steps)
+        except Exception as exc:
+            logger.warning("post-wave _baton_run_chore failed for scope=%s: %s", scope_id, exc)
 
         digest = _compile_scope_digest(conn, scope, steps)
         target_scope = scope.get("parent_scope_id") or scope_id
@@ -3432,12 +3561,16 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     begin = getattr(sb, "begin_outer_step", None) if sb is not None else None
     end = getattr(sb, "end_outer_step", None) if sb is not None else None
     if callable(begin):
-        with contextlib.suppress(Exception):
+        try:
             begin(sid)
+        except Exception as exc:
+            logger.warning("begin_outer_step failed for scope=%s: %s", sid, exc)
     try:
         return _on_step_completed_impl(ctx, conn, scope_id, step_id)
     finally:
         if callable(end):
-            with contextlib.suppress(Exception):
+            try:
                 end(sid)
+            except Exception as exc:
+                logger.warning("end_outer_step failed for scope=%s: %s", sid, exc)
         _notify_sync_wait(sid, reason="step_completed")

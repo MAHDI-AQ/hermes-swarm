@@ -572,7 +572,8 @@ def wiki_close_update(
     if wiki is None:
         return {"ok": False, "skipped": "module_unavailable"}
     try:
-        swarm_dir = wiki.resolve_swarm_dir(project_root=project_root, scope_id=scope_id)
+        # Project-durable wiki state (no scope_id) so /swarm onboard reads across scopes.
+        swarm_dir = wiki.resolve_swarm_dir(project_root=project_root)
         ensured = wiki.ensure_wiki(swarm_dir)
         stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
         outcome = "verified close" if verified else ("cancelled" if cancelled else "closed")

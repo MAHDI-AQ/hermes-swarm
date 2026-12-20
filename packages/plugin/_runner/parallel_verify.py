@@ -50,20 +50,42 @@ import time
 from pathlib import Path
 from typing import Any
 
-try:  # package import (production + _kit loader)
-    from .v30_contracts import ParallelVerifyPlan, PrecomputedVerifyBundle
-except Exception:  # pragma: no cover - bare loading fallback
-    try:
-        from v30_contracts import ParallelVerifyPlan, PrecomputedVerifyBundle  # type: ignore[no-redef]
+def _load_v30_contracts() -> Any:
+    """Resolve ``v30_contracts`` canonically so ``isinstance(..., PrecomputedVerifyBundle)`` never splits."""
+    try:  # package import (production + _kit loader)
+        from . import v30_contracts as _mod
+
+        return _mod
     except Exception:
-        _contracts_path = Path(__file__).resolve().parent / "v30_contracts.py"
-        _spec = importlib.util.spec_from_file_location("_v30_contracts_pv", _contracts_path)
-        assert _spec is not None and _spec.loader is not None
-        _mod = importlib.util.module_from_spec(_spec)
-        sys.modules["_v30_contracts_pv"] = _mod
-        _spec.loader.exec_module(_mod)
-        ParallelVerifyPlan = _mod.ParallelVerifyPlan  # type: ignore[misc,assignment]
-        PrecomputedVerifyBundle = _mod.PrecomputedVerifyBundle  # type: ignore[misc,assignment]
+        pass
+    contracts_path = (Path(__file__).resolve().parent / "v30_contracts.py").resolve()
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        mfile = getattr(mod, "__file__", None)
+        if not mfile or os.path.basename(str(mfile)) != "v30_contracts.py":
+            continue
+        try:
+            if Path(mfile).resolve() == contracts_path:
+                return mod
+        except Exception:
+            continue
+    for mod_name in ("_runner.v30_contracts", "v30_contracts"):
+        try:
+            return importlib.import_module(mod_name)
+        except Exception:
+            continue
+    spec = importlib.util.spec_from_file_location("_runner.v30_contracts", contracts_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_runner.v30_contracts"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_v30_contracts = _load_v30_contracts()
+ParallelVerifyPlan = _v30_contracts.ParallelVerifyPlan
+PrecomputedVerifyBundle = _v30_contracts.PrecomputedVerifyBundle
 
 __all__ = [
     "plan_parallel_verify",
@@ -1310,6 +1332,21 @@ def bundle_from_packet_fields(fields: Any) -> PrecomputedVerifyBundle:
         nested = fields.get("precomputed_verify_bundle")
         if isinstance(nested, (dict, PrecomputedVerifyBundle)):
             return bundle_from_packet_fields(nested)
+    if not isinstance(fields, dict) and fields is not None and any(
+        hasattr(fields, k)
+        for k in ("builder_test_cmd", "builder_test_rc", "obligation_script_path", "obligation_rc", "tamper_warnings")
+    ):
+        fields = {
+            "diff_stat": getattr(fields, "diff_stat", ""),
+            "unified_diff": getattr(fields, "unified_diff", ""),
+            "builder_test_cmd": getattr(fields, "builder_test_cmd", ""),
+            "builder_test_rc": getattr(fields, "builder_test_rc", -1),
+            "builder_test_output": getattr(fields, "builder_test_output", ""),
+            "obligation_script_path": getattr(fields, "obligation_script_path", ""),
+            "obligation_rc": getattr(fields, "obligation_rc", None),
+            "obligation_output": getattr(fields, "obligation_output", ""),
+            "tamper_warnings": getattr(fields, "tamper_warnings", ()),
+        }
     if isinstance(fields, dict):
 
         def _s(key: str) -> str:
@@ -1447,7 +1484,7 @@ def short_circuit_retry_decision(bundle: Any) -> dict[str, Any]:
         hard_reasons: list[str] = []
         sources: list[str] = []
         text_parts: list[str] = []
-        if b.builder_test_cmd and b.builder_test_rc != 0:
+        if b.builder_test_cmd and b.builder_test_rc not in (0, -1):
             hard_reasons.append(f"builder tests failed (rc={b.builder_test_rc}): {b.builder_test_cmd}")
             sources.append("builder_test")
             body = str(b.builder_test_output or "").strip()[:MAX_TEST_OUTPUT_CHARS]
@@ -1455,7 +1492,7 @@ def short_circuit_retry_decision(bundle: Any) -> dict[str, Any]:
                 f"Builder tests failed (rc={b.builder_test_rc}): {b.builder_test_cmd}"
                 + (f"\n{body}" if body else "")
             )
-        if b.has_obligation and b.obligation_rc != 0:
+        if b.has_obligation and b.obligation_rc is not None and b.obligation_rc not in (0, -1):
             hard_reasons.append(
                 f"obligation probe failed (rc={b.obligation_rc}): {b.obligation_script_path}"
             )

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json, os, sqlite3
+from collections.abc import Mapping
 from typing import Any
 
 from ._ref import bus_ref as _b
@@ -86,6 +87,44 @@ def step_create(conn: sqlite3.Connection, scope_id: str, name: str = "", *, role
 def step_get(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM steps WHERE scope_id=? AND step_id=?", (scope_id, int(step_id))).fetchone()
     return dict(row) if row else None
+
+
+def step_patch_packet(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    patch: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Atomically read-modify-write ``steps.work_packet_json`` inside ``BEGIN IMMEDIATE``."""
+    sid = str(scope_id or "").strip()
+    try:
+        step_i = int(step_id or 0)
+    except (TypeError, ValueError):
+        step_i = 0
+    if not sid or step_i <= 0 or conn is None:
+        return {}
+    patch_d = dict(patch) if isinstance(patch, Mapping) else {}
+
+    def _op() -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT work_packet_json FROM steps WHERE scope_id=? AND step_id=?",
+            (sid, step_i),
+        ).fetchone()
+        if row is None:
+            return {}
+        raw_val = row["work_packet_json"] if hasattr(row, "keys") else row[0]
+        pkt = _b._parse_meta(raw_val)
+        if not isinstance(pkt, dict):
+            pkt = {}
+        if patch_d:
+            pkt.update(patch_d)
+        conn.execute(
+            "UPDATE steps SET work_packet_json=? WHERE scope_id=? AND step_id=?",
+            (json.dumps(pkt, ensure_ascii=False), sid, step_i),
+        )
+        return pkt
+
+    return _b._run_immediate(conn, _op)
 
 def step_list(conn: sqlite3.Connection, scope_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
     sql = "SELECT * FROM steps WHERE scope_id=?" + (" AND status=?" if status else "") + " ORDER BY step_id ASC"

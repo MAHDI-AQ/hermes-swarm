@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import hashlib, json, os, sqlite3, threading, time, uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,41 @@ from ._ref import bus_ref as _b
 def scope_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
     return dict(row) if row else None
+
+
+def scope_patch_loop_spec(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    patch: Mapping[str, Any],
+    *,
+    delete_keys: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Atomically read-modify-write ``scopes.loop_spec_json`` inside ``BEGIN IMMEDIATE``."""
+    sid = str(scope_id or "").strip()
+    if not sid or conn is None:
+        return {}
+    patch_d = dict(patch) if isinstance(patch, Mapping) else {}
+    del_keys = tuple(str(k) for k in (delete_keys or ()) if k is not None)
+
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()
+        if row is None:
+            return {}
+        raw_val = row["loop_spec_json"] if hasattr(row, "keys") else row[0]
+        spec = _b._parse_meta(raw_val)
+        if not isinstance(spec, dict):
+            spec = {}
+        if patch_d:
+            spec.update(patch_d)
+        for key in del_keys:
+            spec.pop(key, None)
+        conn.execute(
+            "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
+            (json.dumps(spec, ensure_ascii=False), sid),
+        )
+        return spec
+
+    return _b._run_immediate(conn, _op)
 
 def _norm_domain_profile(raw: Any) -> str:
     txt = str(raw or "auto").strip().lower()

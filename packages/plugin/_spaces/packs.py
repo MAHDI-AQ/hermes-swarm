@@ -443,6 +443,7 @@ def _resolve_swarm_dir(
     data_dir: str | os.PathLike[str] | None,
     home: str | os.PathLike[str] | None,
     project_storage: str | None,
+    in_repo_state: bool | None = None,
 ) -> Path | None:
     if swarm_dir is not None:
         return Path(swarm_dir).expanduser().resolve()
@@ -450,10 +451,14 @@ def _resolve_swarm_dir(
     if root is None:
         return None
     base = Path(root).expanduser().resolve()
-    if space_path is not None and project_root is None:
-        return base / ".swarm"
     mode = project_storage or _cascade.project_storage_mode(base, home=home)
-    return _cascade.resolve_swarm_dir(base, project_storage=mode, data_dir=data_dir, home=home).resolve()
+    return _cascade.resolve_swarm_dir(
+        base,
+        project_storage=mode,
+        data_dir=data_dir,
+        home=home,
+        in_repo_state=in_repo_state,
+    ).resolve()
 
 
 def _resolve_target_workspace(
@@ -700,11 +705,14 @@ def import_pack(
     )
     if target_root is not None:
         mode = project_storage or _cascade.project_storage_mode(target_root, home=home)
+        in_repo = sdir.resolve() == (target_root / ".swarm").resolve()
         _cascade.ensure_swarm_tree(
             project_root=target_root,
+            swarm_dir=sdir,
             project_storage=mode,
             data_dir=data_dir,
             home=home,
+            create_excludes=in_repo,
         )
     else:
         with contextlib.suppress(OSError):

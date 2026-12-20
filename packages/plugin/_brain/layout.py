@@ -458,17 +458,35 @@ def _hermes_home() -> Path:
     return Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
 
 
+def external_project_state_dir(project_root: str | os.PathLike[str] | None = None) -> Path:
+    """Project-durable external state dir under ``$HERMES_HOME/plugins/hermes-swarm/state/projects/<hash12>/``.
+
+    Holds cross-scope durable project state (``wiki/``, ``brain/{NORTH_STAR,HANDOVER,ledger}``,
+    ``rubrics/``, ``outbox/``, ``quarantine/``). Pure path resolver (never creates directories).
+    """
+    return external_scope_state_dir(scope_id=None, project_root=project_root)
+
+
 def external_scope_state_dir(
     scope_id: Any = None,
     project_root: str | os.PathLike[str] | None = None,
+    *,
+    hermes_home: str | os.PathLike[str] | None = None,
 ) -> Path:
     """External state dir under ``$HERMES_HOME/plugins/hermes-swarm/state/`` (zero repo pollution).
 
-    When *scope_id* is given, resolves to ``.../state/scopes/<scope_id>/``.
-    Otherwise derives a stable 12-char hash slug from resolved *project_root* under
-    ``.../state/projects/<hash12>/``. Pure path resolver (never creates directories).
+    2-tier external layout:
+    - **Scope-ephemeral state** (``leases/``, ``close_hooks/``, ``port_leases.sqlite``):
+      when *scope_id* is given, resolves to ``.../state/scopes/<scope_id>/``.
+    - **Project-durable state** (``wiki/``, ``brain/{NORTH_STAR,HANDOVER,ledger}``,
+      ``rubrics/``, ``outbox/``, ``quarantine/``): when *scope_id* is omitted/``None``,
+      derives a stable 12-char hash slug from resolved *project_root* under
+      ``.../state/projects/<hash12>/``.
+
+    Pure path resolver (never creates directories).
     """
-    state_root = _hermes_home() / "plugins" / "hermes-swarm" / "state"
+    base_home = Path(hermes_home).expanduser() if hermes_home is not None else _hermes_home()
+    state_root = base_home / "plugins" / "hermes-swarm" / "state"
     raw_scope = str(scope_id or "").strip() if scope_id is not None else ""
     if raw_scope:
         return state_root / "scopes" / scope_segment(raw_scope)
@@ -477,6 +495,21 @@ def external_scope_state_dir(
         h12 = hashlib.sha256(resolved.encode("utf-8", "replace")).hexdigest()[:12]
         return state_root / "projects" / h12
     return state_root / "projects" / "default"
+
+
+def resolve_project_swarm_dir(
+    project_root_or_space: str | os.PathLike[str],
+    *,
+    in_repo_state: bool | None = None,
+    swarm_dir: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Resolve the **project-durable** swarm state dir (always omits ``scope_id``)."""
+    return resolve_swarm_dir(
+        project_root_or_space,
+        scope_id=None,
+        in_repo_state=in_repo_state,
+        swarm_dir=swarm_dir,
+    )
 
 
 def _is_external_state_dir(p: Path) -> bool:
@@ -497,6 +530,7 @@ def resolve_swarm_dir(
     in_repo_state: bool | None = None,
     *,
     swarm_dir: str | os.PathLike[str] | None = None,
+    hermes_home: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Resolve the swarm state dir for *project_root_or_space*.
 
@@ -518,7 +552,7 @@ def resolve_swarm_dir(
         return Path(swarm_dir).expanduser()
     if in_repo_state is True or (in_repo_state is None and (p / SWARM_DIRNAME).exists()):
         return p / SWARM_DIRNAME
-    return external_scope_state_dir(scope_id=scope_id, project_root=p)
+    return external_scope_state_dir(scope_id=scope_id, project_root=p, hermes_home=hermes_home)
 
 
 def brain_dir(
@@ -1553,10 +1587,13 @@ def flush_ram_brain_to_disk(
         root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
     written: list[str] = []
     if root and Path(root).is_dir():
-        info = ensure_project_brain(root, scope_id=sid)
+        # Project-durable Tier-1 brain (HANDOVER.md / ledger.json / NORTH_STAR.md) resolves
+        # without scope_id so shift_start_packet and subsequent scopes read the same brain dir,
+        # while scope-ephemeral leases below stay isolated under leases_root(bus_root, sid).
+        info = ensure_project_brain(root)
         if info.get("ok"):
             written.extend(info.get("created") or [])
-        bd = Path(info.get("brain_dir") or brain_dir(root, scope_id=sid))
+        bd = Path(info.get("brain_dir") or brain_dir(root))
         goal_txt = str(st.get("goal") or st.get("objective") or "").strip()
         dead = _dedupe_strs(st.get("dead_ends"))
         findings = _dedupe_strs(st.get("findings"))

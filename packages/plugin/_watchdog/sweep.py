@@ -320,6 +320,7 @@ def _run_scope(
                             return bool(cur.rowcount)
 
                         if b._run_immediate(conn, _requeue_orphan_tx):
+                            _discovery._notify_sync_baton(scope_id, reason="watchdog_step_requeued")
                             recovered_steps.append({
                                 "step_id": sid_i,
                                 "restart_orphan": True,
@@ -328,6 +329,7 @@ def _run_scope(
                             all_froze_already_notified = False
                     elif b.step_mark_failed_if_active(conn, scope_id, sid_i, reason="teammate exited unexpectedly"):
                         r_res = retry_fn(conn, scope_id, sid_i, f"@{role_label} exited before submitting")
+                        _discovery._notify_sync_baton(scope_id, reason="watchdog_step_failed_or_retried")
                         recovered_steps.append({"step_id": sid_i, "restart_orphan": is_restart_orphan, "retry": r_res})
                         r_act = str((r_res or {}).get("action") or "").lower() if isinstance(r_res, dict) else ""
                         # ``step_retry_or_freeze`` reports ``action="freeze"`` (older buses said
@@ -721,7 +723,12 @@ def _run_scope(
                     stranded.append(s)
             u_target, u_scope, u_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope)
             if u_target:
-                if all_done:
+                if u_tier == "primary" and (
+                    _discovery._sync_wait_active(scope_id)
+                    or (root_id != scope_id and _discovery._sync_wait_active(root_id))
+                ):
+                    _discovery._notify_sync_baton(scope_id, reason="watchdog_s2_primary_gated")
+                elif all_done:
                     summary = _step_summary_text(scope, active_view)
                     msg = f"The team finished all tasks ({summary}). Review the work, update the user, and close the swarm when ready."
                     act, _ = _nudges._dispatch_with_ladder(
@@ -830,6 +837,8 @@ def reconcile_closing_conn(conn: sqlite3.Connection, *, reason: str = CLOSING_RE
         return []
     recovered = [str(x) for x in (res.get("recovered") or []) if x] if isinstance(res, dict) else []
     if recovered:
+        for rec_sid in recovered:
+            _discovery._notify_sync_baton(rec_sid, reason="watchdog_reopened_closing")
         _state._log.info(
             "watchdog reopened %d scope(s) stranded in closing: %s",
             len(recovered),

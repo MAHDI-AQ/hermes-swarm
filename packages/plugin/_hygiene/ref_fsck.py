@@ -237,6 +237,24 @@ def _entry_refs(entry: Any) -> list[str]:
     return extract_path_refs(str(entry or ""))
 
 
+def _resolve_swarm_dir(project_root: str | os.PathLike[str]) -> Path:
+    """Resolve swarm state dir via ``_brain.layout.resolve_swarm_dir`` (external on clean repos)."""
+    p = Path(project_root)
+    try:
+        from .._brain import layout as _layout  # type: ignore
+    except Exception:
+        try:
+            from _brain import layout as _layout  # type: ignore
+        except Exception:
+            _layout = None  # type: ignore[assignment]
+    if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
+        try:
+            return Path(_layout.resolve_swarm_dir(p))
+        except Exception:
+            pass
+    return p / ".swarm"
+
+
 def quarantine_dead_rules(
     rules: Iterable[Any],
     *,
@@ -263,7 +281,7 @@ def quarantine_dead_rules(
     qdir = (
         Path(quarantine_dir)
         if quarantine_dir is not None
-        else Path(project_root) / ".swarm" / "quarantine"
+        else _resolve_swarm_dir(project_root) / "quarantine"
     )
     quarantined = quarantine_rules(dead, quarantine_dir=qdir, now=now) if dead else {
         "ok": True,
@@ -331,7 +349,7 @@ def fsck_markdown_file(
         qdir = (
             Path(quarantine_dir)
             if quarantine_dir is not None
-            else Path(root) / ".swarm" / "quarantine"
+            else _resolve_swarm_dir(root) / "quarantine"
         )
         report = quarantine_rules(dead_rows, quarantine_dir=qdir, now=now)
         quarantined_path = report.get("path", "")

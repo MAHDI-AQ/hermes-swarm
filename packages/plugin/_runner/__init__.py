@@ -45,6 +45,10 @@ from . import (
     wait_member as _wait_member_mod,
     outer_loop as _outer_loop_mod,
     v30_contracts as _v30_contracts_mod,
+    host_adapter as _host_adapter_mod,
+    topology_gate as _topology_gate_mod,
+    parallel_verify as _parallel_verify_mod,
+    sync_baton as _sync_baton_mod,
 )
 
 _SUBMODULES: tuple[types.ModuleType, ...] = (
@@ -64,6 +68,10 @@ _SUBMODULES: tuple[types.ModuleType, ...] = (
     _wait_member_mod,
     _outer_loop_mod,
     _v30_contracts_mod,
+    _host_adapter_mod,
+    _topology_gate_mod,
+    _parallel_verify_mod,
+    _sync_baton_mod,
 )
 
 _state_mod.register_submodules(_SUBMODULES)

@@ -3124,22 +3124,28 @@ def resume_paused_scope(
     state = str(scope.get("state") or "open").strip().lower()
     if state in ("closed", "cancelled"):
         return {"ok": False, "error": f"scope is {state}; resume is not possible", "error_code": "scope_closed"}
-    lp = _t._driver._json_loads(scope.get("loop_spec_json"), {})
-    if not isinstance(lp, dict):
-        lp = {}
-    was_suspended = bool(lp.get("suspended"))
-    lp["suspended"] = False
-    lp["primary_unlocked"] = False
-    lp["resumed_ts"] = time.time()
+    lp_before = _t._driver._json_loads(scope.get("loop_spec_json"), {})
+    was_suspended = bool(lp_before.get("suspended")) if isinstance(lp_before, dict) else False
+    lp_patch: dict[str, Any] = {
+        "suspended": False,
+        "primary_unlocked": False,
+        "resumed_ts": time.time(),
+    }
     if reason:
-        lp["resume_reason"] = _redact_secrets(reason, 500)
-    _t._driver._db_write(
-        conn,
-        lambda: conn.execute(
-            "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
-            (json.dumps(lp, ensure_ascii=False), scope_id),
-        ),
-    )
+        lp_patch["resume_reason"] = _redact_secrets(reason, 500)
+    patch_fn = getattr(_t._bus, "scope_patch_loop_spec", None)
+    if callable(patch_fn):
+        lp = patch_fn(conn, scope_id, lp_patch) or dict(lp_patch)
+    else:
+        lp = dict(lp_before) if isinstance(lp_before, dict) else {}
+        lp.update(lp_patch)
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                (json.dumps(lp, ensure_ascii=False), scope_id),
+            ),
+        )
     resumed_steps: list[dict[str, Any]] = []
     resume_fn = getattr(_t._bus, "scope_resume", None)
     if callable(resume_fn):

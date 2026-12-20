@@ -729,15 +729,34 @@ def _on_pre_llm_call(
                     if eff_sc:
                         _mark_final_notice_delivered(session_id, eff_sc, notice_details[1])
 
-            if not is_subagent:
+            session_armed_for_replay = bool(
+                (was_armed_before_hook or explicit_opt_in or _rs._is_opted_in_ram(session_id) or _rs._is_user_armed(session_id))
+                and not _rs._is_opted_out(session_id)
+            )
+            if not is_subagent and session_armed_for_replay:
                 try:
-                    owned = conn.execute("SELECT DISTINCT root_swarm_id FROM scopes WHERE owner_session=? AND state='open'", (session_id,)).fetchall()
-                    if owned:
+                    owned_rows = conn.execute(
+                        "SELECT scope_id, root_swarm_id, loop_spec_json FROM scopes WHERE owner_session=? AND state='open'",
+                        (session_id,),
+                    ).fetchall()
+                    active_roots: list[str] = []
+                    for r in owned_rows:
+                        row_d = dict(r) if (isinstance(r, Mapping) or hasattr(r, "keys")) else {
+                            "scope_id": r[0], "root_swarm_id": r[1], "loop_spec_json": r[2],
+                        }
+                        if _rs.is_scope_suspended(row_d):
+                            continue
+                        rid = str(row_d.get("root_swarm_id") or row_d.get("scope_id") or "").strip()
+                        if rid and rid not in active_roots:
+                            active_roots.append(rid)
+                    if active_roots:
                         ld = _rs._loop_driver()
                         rem_fn = getattr(ld, "remember_scope_owner", None) if ld is not None else None
                         replay_fn = getattr(ld, "replay_pending_wakes", None) if ld is not None else None
-                        for r in owned:
-                            root_id = str(r[0] if not isinstance(r, Mapping) and not hasattr(r, "keys") else r["root_swarm_id"])
+                        snap_fn = getattr(ld, "resumption_retry_snapshot", None) if ld is not None else None
+                        flush_fn = getattr(ld, "flush_resumption_retries", None) if ld is not None else None
+                        replay_targets: list[str] = []
+                        for root_id in active_roots:
                             if callable(rem_fn):
                                 rem_fn(root_id)
                             if callable(replay_fn):
@@ -756,35 +775,42 @@ def _on_pre_llm_call(
                                     if has_pending:
                                         with _rs._REPLAY_LOCK:
                                             _rs._REPLAY_COOLDOWN[root_id] = now_m
+                                        replay_targets.append(root_id)
+                        retry_targets: list[str] = []
+                        if callable(snap_fn) and callable(flush_fn):
+                            pending_q: list[Any] = []
+                            with contextlib.suppress(Exception):
+                                pending_q = list(snap_fn() or [])
+                            if pending_q:
+                                for root_id in active_roots:
+                                    if any(
+                                        isinstance(q, Mapping)
+                                        and (
+                                            str(q.get("root_swarm_id") or "") in (root_id, "")
+                                            or str(q.get("scope_id") or "") == root_id
+                                        )
+                                        for q in pending_q
+                                    ):
+                                        retry_targets.append(root_id)
+                        # Open a single RW connection ONLY when an armed session actually has
+                        # pending wakes or matching resumption retries; otherwise stay 100% RO.
+                        if replay_targets or retry_targets:
+                            rw_conn, rw_close = _rs._open_hook_conn(session_id)
+                            if rw_conn is not None:
+                                try:
+                                    if replay_targets and callable(replay_fn):
                                         try:
                                             params = inspect.signature(replay_fn).parameters
                                         except Exception:
                                             params = {}
-                                        # The hot pre-LLM path holds a read-only handle; a replay
-                                        # mutates, so it borrows a write connection for the call.
-                                        rw_conn, rw_close = _rs._open_hook_conn(session_id)
-                                        try:
+                                        for root_id in replay_targets:
                                             if "ctx" in params:
                                                 replay_fn(rw_conn, root_id, ctx=_rs.get_plugin_ctx())
                                             else:
                                                 replay_fn(rw_conn, root_id)
-                                        finally:
-                                            _rs._close_conn(rw_conn, force_close=rw_close)
-                        # Wave 29.1: flush timed resumption retries immediately on re-attach.
-                        snap_fn = getattr(ld, "resumption_retry_snapshot", None) if ld is not None else None
-                        flush_fn = getattr(ld, "flush_resumption_retries", None) if ld is not None else None
-                        if callable(snap_fn) and callable(flush_fn):
-                            pending_q = []
-                            with contextlib.suppress(Exception):
-                                pending_q = list(snap_fn() or [])
-                            if any(
-                                str(q.get("root_swarm_id") or "") in (root_id, "")
-                                or str(q.get("scope_id") or "") == root_id
-                                for q in pending_q
-                            ):
-                                rw_conn, rw_close = _rs._open_hook_conn(session_id)
-                                try:
-                                    flush_fn(rw_conn, root_id, ctx=_rs.get_plugin_ctx())
+                                    if retry_targets and callable(flush_fn):
+                                        for root_id in retry_targets:
+                                            flush_fn(rw_conn, root_id, ctx=_rs.get_plugin_ctx())
                                 finally:
                                     _rs._close_conn(rw_conn, force_close=rw_close)
                 except Exception as exc:
@@ -1056,21 +1082,31 @@ def _on_pre_llm_call(
             except Exception as exc:
                 logger.debug("interaction/concierge context skipped: %s", exc)
 
-            ctx_parts = [
+            # KV-cache hygiene: place stable session/project orientation blocks first and
+            # volatile per-turn notices (pulse, role_hint, rearmed, cold_hint, steer) strictly
+            # in the trailing tail so any shared prefix stays byte-stable across turns.
+            stable_parts = [
+                p
+                for p in (
+                    shift_packet,
+                    dyn_reminder,
+                    interaction_line,
+                    concierge_line,
+                )
+                if p
+            ]
+            volatile_tail_parts = [
                 p
                 for p in (
                     role_hint,
                     rearmed,
-                    shift_packet,
                     cold_hint,
                     pulse_line,
-                    dyn_reminder,
-                    interaction_line,
-                    concierge_line,
                     steer_line[: _rs.REARM_MAX_CHARS] if steer_line else "",
                 )
                 if p
             ]
+            ctx_parts = [*stable_parts, *volatile_tail_parts]
             if ctx_parts:
                 combined = "\n\n".join(ctx_parts)
                 return {"context": combined[: max(256, _rs.REARM_MAX_CHARS * 2)]}

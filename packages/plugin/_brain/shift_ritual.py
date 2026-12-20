@@ -307,10 +307,15 @@ def _resolve_brain_dir_for_write(
         root_raw = str(target).strip()
     if root_raw:
         root = Path(root_raw).expanduser()
-        if root.name.lower() == layout.BRAIN_DIRNAME or (
-            root.name.lower() == layout.SWARM_DIRNAME and (root / layout.BRAIN_DIRNAME).is_dir()
+        if (
+            root.name.lower() == layout.BRAIN_DIRNAME
+            or (root.name.lower() == layout.SWARM_DIRNAME and (root / layout.BRAIN_DIRNAME).is_dir())
+            or layout._is_external_state_dir(root)
         ):
-            return layout.resolve_brain_dir(root)
+            bd = layout.resolve_brain_dir(root)
+            with contextlib.suppress(OSError):
+                bd.mkdir(parents=True, exist_ok=True)
+            return bd
         if not root.is_dir():
             return None
         info = layout.ensure_project_brain(root)

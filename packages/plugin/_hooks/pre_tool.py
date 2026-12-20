@@ -2614,8 +2614,51 @@ def _register_routed_verifier_artifact(
         return None
 
 
+@contextlib.contextmanager
+def _pre_tool_conn_scope(session_id: str):
+    """Pool at most one SQLite connection across an entire ``pre_tool_call`` invocation."""
+    prev_slot = getattr(_ACTIVE_HOOK_TLS, "pool_slot", None)
+    prev_conn = getattr(_ACTIVE_HOOK_TLS, "conn", None)
+    slot: dict[str, Any] = {"session_id": str(session_id or ""), "conn": None, "must_close": False}
+    _ACTIVE_HOOK_TLS.pool_slot = slot
+    try:
+        yield slot
+    finally:
+        _ACTIVE_HOOK_TLS.pool_slot = prev_slot
+        _ACTIVE_HOOK_TLS.conn = prev_conn
+        pooled = slot.get("conn")
+        if pooled is not None:
+            with contextlib.suppress(Exception):
+                _rs._close_conn(pooled, force_close=bool(slot.get("must_close")))
+
+
+def _release_gate_conn(conn: Any, must_close: bool) -> None:
+    """Release a connection from ``_open_gate_conn`` unless owned by the active invocation pool."""
+    if conn is None:
+        return
+    slot = getattr(_ACTIVE_HOOK_TLS, "pool_slot", None)
+    if isinstance(slot, dict) and slot.get("conn") is conn:
+        return
+    _rs._close_conn(conn, force_close=must_close)
+
+
 def _open_gate_conn(session_id: str) -> tuple[Any, bool]:
-    """Open the hook DB for session_id, falling back to its compaction alias when the tip is unrouted."""
+    """Open (or borrow from the active ``pre_tool_call`` pool) the hook DB for *session_id*."""
+    sid = str(session_id or "")
+    slot = getattr(_ACTIVE_HOOK_TLS, "pool_slot", None)
+    if isinstance(slot, dict) and slot.get("session_id") == sid:
+        if slot.get("conn") is not None:
+            return slot["conn"], False
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is None:
+            alias = str(_rs._tip_alias_get(session_id) or "").strip()
+            if alias and alias != session_id:
+                conn, must_close = _rs._open_hook_conn(alias)
+        if conn is not None:
+            slot["conn"] = conn
+            slot["must_close"] = must_close
+            _ACTIVE_HOOK_TLS.conn = conn
+        return conn, False
     conn, must_close = _rs._open_hook_conn(session_id)
     if conn is None:
         alias = str(_rs._tip_alias_get(session_id) or "").strip()
@@ -3335,13 +3378,7 @@ _SEAT_DOMAIN_CALLS: dict[tuple[str, str], int] = {}
 _SEAT_MAKER_REMINDED: set[tuple[str, str]] = set()
 _SEAT_BUDGET_CAP = 4096
 
-_VERIFIER_GATE_ROLES = frozenset(
-    {"verifier", "judge", "critic", "auditor", "breaker", "reviewer", "security"}
-)
 _SPEC_TEST_ROLES = frozenset({"spec_test_author", "spec-tester", "spec_tester"})
-_MAKER_GATE_ROLES = frozenset(
-    {"coder", "builder", "maker", "implementer", "developer", "engineer", "fixer", "worker", "writer", "refactorer"}
-)
 _SEAT_BUDGET_EXEMPT_TOOLS = frozenset({"hive_submit", "hive_post", "hive_escalate"})
 _READONLY_BLOCKED_WRITE_TOOLS = frozenset(
     {
@@ -3563,30 +3600,45 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
                         is_tier1 = (not has_coord) and (tier in _TIER1_GATE_NAMES or topo in _TIER1_FLAT_TOPOLOGIES)
                 with contextlib.suppress(Exception):
                     scratch_dir = str(_rs._step_scratch_dir(step, tuple(allowed_paths)) or "").strip()
-                with contextlib.suppress(Exception):
-                    own_scratch_dirs = list(
-                        _ig._caller_own_scratch_dirs(
-                            canon_sid, coords, step, member, write_paths=tuple(allowed_paths)
-                        )
-                        or ()
+                # Scratch dirs are only inspected for readonly judges (spec_test_author / verifier
+                # report routing); skip the extra DB lookup for makers and coordinators.
+                if (
+                    not is_owner
+                    and (
+                        _policies.is_judge_role(role_profile)
+                        or is_spec_author
+                        or lane_key in _SPEC_TEST_ROLES
+                        or "spec_test" in lane_key
                     )
+                ):
+                    with contextlib.suppress(Exception):
+                        own_scratch_dirs = list(
+                            _ig._caller_own_scratch_dirs(
+                                canon_sid, coords, step, member, write_paths=tuple(allowed_paths)
+                            )
+                            or ()
+                        )
         except Exception:
             pass
         finally:
-            _rs._close_conn(conn, force_close=must_close)
+            _release_gate_conn(conn, must_close)
     if lane_key in _SPEC_TEST_ROLES or "spec_test" in lane_key:
         is_spec_author = True
-    is_verifier = (role_profile in _VERIFIER_GATE_ROLES) and not is_owner
+    is_verifier = _policies.is_judge_role(role_profile) and not is_owner
     is_readonly_judge = (is_verifier or is_spec_author) and not is_owner
     is_coordinator = (
         not is_owner
-        and ("coordinator" in role_profile or "orchestrator" in role_profile or role_profile in ("lead", "manager"))
+        and (
+            _policies.is_manager_role(role_profile)
+            or "coordinator" in role_profile
+            or "orchestrator" in role_profile
+        )
     )
     is_maker = (
         not is_owner
         and not is_coordinator
         and not is_readonly_judge
-        and role_profile in _MAKER_GATE_ROLES
+        and _policies.is_maker_role(role_profile)
     )
     return {
         "scope_id": scope_id,
@@ -3954,10 +4006,31 @@ def _is_primary_owner_and_not_awaiting_human(session_id: str, scope_id: str) -> 
     except Exception:
         return False
     finally:
-        _rs._close_conn(conn, force_close=must_close)
+        _release_gate_conn(conn, must_close)
 
 
 def _on_pre_tool_call(
+    *,
+    tool_name: str = "",
+    args: Any = None,
+    session_id: str = "",
+    tool_call_id: Any = "",
+    tool_metadata: Any = None,
+    **kwargs: Any,
+) -> dict[str, Any] | None:
+    """Repair malformed tool_call envelopes, enforce circuit breaker, budget, Primary guard, write policy, and claims."""
+    with _pre_tool_conn_scope(session_id):
+        return _on_pre_tool_call_inner(
+            tool_name=tool_name,
+            args=args,
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            tool_metadata=tool_metadata,
+            **kwargs,
+        )
+
+
+def _on_pre_tool_call_inner(
     *,
     tool_name: str = "",
     args: Any = None,
@@ -4061,7 +4134,11 @@ def _on_pre_tool_call(
                 with contextlib.suppress(Exception):
                     threshold = int(spin_mod.get_repeat_error_threshold())
             _role_low = str(_rs._get_session_role_profile(session_id) or "").strip().lower()
-            _is_coord_break = "coordinator" in _role_low or "orchestrator" in _role_low
+            _is_coord_break = (
+                _policies.is_manager_role(_role_low)
+                or "coordinator" in _role_low
+                or "orchestrator" in _role_low
+            )
             # ``repeat_error_threshold=0`` = unlimited/off: no spin intervention at all.
             # @coordinator gets the advisory anti-hero nudge, never a blocking breaker.
             if threshold > 0 and not _is_coord_break:
@@ -4522,7 +4599,7 @@ def _on_pre_tool_call(
                         own_scratch_dirs = minted
                 judge_scratch_route = bool(judge_report_write and (scratch_dir or own_scratch_dirs))
                 allow_scratch_only = (
-                    not _policies.is_coordinator_role(canon_role)
+                    not _policies.is_manager_role(canon_role)
                     and bool(
                         getattr(
                             profile,
@@ -4531,7 +4608,6 @@ def _on_pre_tool_call(
                                 getattr(profile, "allow_scratch_write", False)
                                 or profile.allow_write_by_default
                                 or profile.can_judge
-                                or canon_role in ("verifier", "critic", "auditor", "breaker")
                             ),
                         )
                     )
@@ -4619,6 +4695,21 @@ def _on_pre_tool_call(
                             return _block_pre_tool_call(session_id, coords, wn, _v_reason)
                         _v_mapped = e.pop("virtualized", None)
                         if _v_mapped:
+                            if mw_mod is not None:
+                                with contextlib.suppress(Exception):
+                                    mw_mod.record_middleware_trace(
+                                        session_id,
+                                        wn,
+                                        [
+                                            {
+                                                "source": getattr(mw_mod, "MIDDLEWARE_SOURCE", "hermes-swarm"),
+                                                "name": "path_virtualization",
+                                                "reason": f"{k} -> {v}" if isinstance(_v_mapped, Mapping) else str(_v_mapped),
+                                            }
+                                            for k, v in (_v_mapped.items() if isinstance(_v_mapped, Mapping) else [("path", _v_mapped)])
+                                        ],
+                                        changed=True,
+                                    )
                             if bool(e.get("scratch_routed")):
                                 _register_routed_verifier_artifact(
                                     conn,
@@ -4668,7 +4759,7 @@ def _on_pre_tool_call(
                         if git_targets:
                             git_claim_targets.extend(git_targets)
                             e["git_targets"] = list(git_targets)
-                    if role_profile in ("coordinator", "lead") and e["is_shell"] and _ig._is_coordinator_sleep_poll(e["cmd"]):
+                    if _policies.is_manager_role(role_profile) and e["is_shell"] and _ig._is_coordinator_sleep_poll(e["cmd"]):
                         return _block_pre_tool_call(
                             session_id, coords, wn,
                             "[swarm] Avoid sleep-polling loops in the terminal. End your turn cleanly — "
@@ -5016,7 +5107,7 @@ def _on_pre_tool_call(
             return _allow_or_modify()
         finally:
             _ACTIVE_HOOK_TLS.conn = prev_tls_conn
-            _rs._close_conn(conn, force_close=must_close)
+            _release_gate_conn(conn, must_close)
     except Exception as exc:
         _rs._log_hook_warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
         return None

@@ -317,6 +317,23 @@ def distill_files(paths: Iterable[Any]) -> dict[str, Any]:
     return profile
 
 
+def _resolve_swarm_dir(project_root: Path) -> Path:
+    """Resolve swarm state dir via ``_brain.layout.resolve_swarm_dir`` (no .swarm/ leak on clean repos)."""
+    try:
+        from .._brain import layout as _layout  # type: ignore
+    except Exception:
+        try:
+            from _brain import layout as _layout  # type: ignore
+        except Exception:
+            _layout = None  # type: ignore[assignment]
+    if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
+        try:
+            return Path(_layout.resolve_swarm_dir(project_root))
+        except Exception:
+            pass
+    return project_root / ".swarm"
+
+
 def write_voice_rubric(
     project_root: Any,
     *,
@@ -324,7 +341,7 @@ def write_voice_rubric(
     samples: Iterable[Any] | None = None,
     filename: str = "voice.md",
 ) -> dict[str, Any]:
-    """Distill samples/files and write ``<project_root>/.swarm/rubrics/voice.md``."""
+    """Distill samples/files and write ``<swarm_dir>/rubrics/voice.md`` (external on clean repos)."""
     try:
         root_text = str(project_root or "").strip()
         if not root_text:
@@ -340,12 +357,16 @@ def write_voice_rubric(
         if not profile.get("ok"):
             return profile
         base = Path(root_text)
-        target = base / ".swarm" / "rubrics" / filename
+        sdir = _resolve_swarm_dir(base)
+        target = sdir / "rubrics" / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         markdown = render_voice_markdown(profile)
         target.write_text(markdown, encoding="utf-8")
         profile["path"] = str(target)
-        profile["rel"] = target.relative_to(base).as_posix()
+        try:
+            profile["rel"] = target.relative_to(base).as_posix()
+        except ValueError:
+            profile["rel"] = f"rubrics/{filename}"
         profile["markdown"] = markdown
         return profile
     except Exception as exc:  # pragma: no cover - defensive
@@ -353,12 +374,12 @@ def write_voice_rubric(
 
 
 def load_voice_rubric(project_root: Any) -> dict[str, Any]:
-    """Read the existing ``.swarm/rubrics/voice.md`` (or return ``ok: False``)."""
+    """Read the existing ``<swarm_dir>/rubrics/voice.md`` (or return ``ok: False``)."""
     try:
         root_text = str(project_root or "").strip()
         if not root_text:
             return {"ok": False, "error": "project_root is required", "text": ""}
-        path = Path(root_text) / ".swarm" / "rubrics" / "voice.md"
+        path = _resolve_swarm_dir(Path(root_text)) / "rubrics" / "voice.md"
         if not path.is_file():
             return {"ok": False, "error": "voice.md not found", "text": ""}
         return {"ok": True, "path": str(path), "text": path.read_text(encoding="utf-8", errors="replace")}

@@ -42,6 +42,50 @@ _NON_EVIDENCE_SHELL_FALLBACK_VERBS = frozenset(
 )
 
 
+_POST_TOOL_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def _post_tool_conn_scope(session_id: str):
+    """Pool at most one SQLite connection across an entire ``post_tool_call`` invocation."""
+    prev_slot = getattr(_POST_TOOL_TLS, "pool_slot", None)
+    slot: dict[str, Any] = {"session_id": str(session_id or ""), "conn": None, "must_close": False}
+    _POST_TOOL_TLS.pool_slot = slot
+    try:
+        yield slot
+    finally:
+        _POST_TOOL_TLS.pool_slot = prev_slot
+        pooled = slot.get("conn")
+        if pooled is not None:
+            with contextlib.suppress(Exception):
+                _rs._close_conn(pooled, force_close=bool(slot.get("must_close")))
+
+
+def _borrow_post_tool_conn(session_id: str) -> tuple[Any, bool]:
+    """Open (or borrow from the active ``post_tool_call`` pool) a hook DB connection."""
+    sid = str(session_id or "")
+    slot = getattr(_POST_TOOL_TLS, "pool_slot", None)
+    if isinstance(slot, dict) and slot.get("session_id") == sid:
+        if slot.get("conn") is not None:
+            return slot["conn"], False
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is not None:
+            slot["conn"] = conn
+            slot["must_close"] = must_close
+        return conn, False
+    return _rs._open_hook_conn(session_id)
+
+
+def _release_post_tool_conn(conn: Any, must_close: bool) -> None:
+    """Release a connection from ``_borrow_post_tool_conn`` unless owned by the active pool."""
+    if conn is None:
+        return
+    slot = getattr(_POST_TOOL_TLS, "pool_slot", None)
+    if isinstance(slot, dict) and slot.get("conn") is conn:
+        return
+    _rs._close_conn(conn, force_close=must_close)
+
+
 # ── GIT-02 post-tool project_root integrity assertion ────────────────────────
 
 
@@ -67,7 +111,7 @@ def _post_escape_board_note(session_id: str, detail: Mapping[str, Any]) -> None:
     conn = None
     must_close = False
     try:
-        conn, must_close = _rs._open_hook_conn(session_id)
+        conn, must_close = _borrow_post_tool_conn(session_id)
     except Exception:
         return
     if conn is None:
@@ -90,7 +134,7 @@ def _post_escape_board_note(session_id: str, detail: Mapping[str, Any]) -> None:
         logger.debug("project_root_escape board note skipped: %s", exc)
     finally:
         with contextlib.suppress(Exception):
-            _rs._close_conn(conn, force_close=must_close)
+            _release_post_tool_conn(conn, must_close)
 
 
 def _head_change_paths(root: str, head_before: str, head_after: str) -> list[str] | None:
@@ -103,7 +147,7 @@ def _swarm_claimed_rel_paths(session_id: str, root: str) -> set[str]:
     conn = None
     must_close = False
     try:
-        conn, must_close = _rs._open_hook_conn(session_id)
+        conn, must_close = _borrow_post_tool_conn(session_id)
     except Exception:
         return set()
     if conn is None:
@@ -118,7 +162,7 @@ def _swarm_claimed_rel_paths(session_id: str, root: str) -> set[str]:
         return set()
     finally:
         with contextlib.suppress(Exception):
-            _rs._close_conn(conn, force_close=must_close)
+            _release_post_tool_conn(conn, must_close)
 
 
 def _record_human_edits(session_id: str, root: str, rel_paths: list[str]) -> list[str]:
@@ -132,7 +176,7 @@ def _record_human_edits(session_id: str, root: str, rel_paths: list[str]) -> lis
     conn = None
     must_close = False
     try:
-        conn, must_close = _rs._open_hook_conn(session_id)
+        conn, must_close = _borrow_post_tool_conn(session_id)
         if conn is None:
             return []
         scope_id = _rs._resolve_scope_for_session(conn, session_id)
@@ -147,7 +191,7 @@ def _record_human_edits(session_id: str, root: str, rel_paths: list[str]) -> lis
         return []
     finally:
         with contextlib.suppress(Exception):
-            _rs._close_conn(conn, force_close=must_close)
+            _release_post_tool_conn(conn, must_close)
 
 
 # Test/build caches a runner legitimately leaves behind in the project root. They are ignored
@@ -601,7 +645,7 @@ def _record_finops_after_tool(
     finops = _finops_module()
     if finops is None or not coords or not session_id or not entry_meta:
         return
-    conn, must_close = _rs._open_hook_conn(session_id)
+    conn, must_close = _borrow_post_tool_conn(session_id)
     if conn is None:
         return
     try:
@@ -644,7 +688,7 @@ def _record_finops_after_tool(
         logger.debug("hermes-swarm finops tool attribution skipped: %s", exc)
     finally:
         with contextlib.suppress(Exception):
-            _rs._close_conn(conn, force_close=must_close)
+            _release_post_tool_conn(conn, must_close)
 
 
 def _result_text_size(result: Any) -> int:
@@ -700,7 +744,7 @@ def _observe_focus_after_tool(
                 rec_mod.note_spill(session_id)
     if spin_mod is None and shift_mod is None:
         return
-    conn, must_close = _rs._open_hook_conn(session_id)
+    conn, must_close = _borrow_post_tool_conn(session_id)
     if conn is None:
         return
     try:
@@ -794,7 +838,7 @@ def _observe_focus_after_tool(
                         )
     finally:
         with contextlib.suppress(Exception):
-            _rs._close_conn(conn, force_close=must_close)
+            _release_post_tool_conn(conn, must_close)
 
 
 def _result_is_error(tool_name: str, result: Any, status: str, term_rc: int | None) -> bool:
@@ -821,6 +865,30 @@ def _result_is_error(tool_name: str, result: Any, status: str, term_rc: int | No
 
 
 def _on_post_tool_call(
+    *,
+    tool_name: str = "",
+    args: Any = None,
+    result: Any = None,
+    task_id: str = "",
+    session_id: str = "",
+    tool_call_id: Any = "",
+    status: str = "",
+    **kwargs: Any,
+) -> None:
+    with _post_tool_conn_scope(session_id):
+        _on_post_tool_call_inner(
+            tool_name=tool_name,
+            args=args,
+            result=result,
+            task_id=task_id,
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            status=status,
+            **kwargs,
+        )
+
+
+def _on_post_tool_call_inner(
     *,
     tool_name: str = "",
     args: Any = None,
@@ -1046,7 +1114,7 @@ def _on_post_tool_call(
             if em["is_write"] or em["is_mut_term"]:
                 _invalidate_git_sha_cache(_ig._cwd_for_args(em["args"]))
 
-        conn, must_close = _rs._open_hook_conn(session_id)
+        conn, must_close = _borrow_post_tool_conn(session_id)
         if conn is None:
             return
         try:
@@ -1146,7 +1214,7 @@ def _on_post_tool_call(
                                 },
                             )
         finally:
-            _rs._close_conn(conn, force_close=must_close)
+            _release_post_tool_conn(conn, must_close)
     except Exception as exc:
         _rs._log_hook_warning("hermes-swarm post_tool_call error (fail-open): %s", exc)
 

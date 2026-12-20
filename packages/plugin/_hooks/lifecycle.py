@@ -1372,69 +1372,6 @@ def _brain_fn(*names: str) -> Any:
     return None
 
 
-def _brain_invoke(
-    fn: Any,
-    candidates: dict[str, Any],
-    positional_variants: tuple[tuple[Any, ...], ...] = (),
-) -> Any:
-    """Call a brain function tolerantly across plausible signatures; never raises."""
-    if not callable(fn):
-        return None
-    try:
-        sig = inspect.signature(fn)
-        params = list(sig.parameters.values())
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-        if has_varkw:
-            try:
-                return fn(**candidates)
-            except Exception:
-                pass
-        kw: dict[str, Any] = {}
-        for p in params:
-            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) and p.name in candidates:
-                kw[p.name] = candidates[p.name]
-        missing = [
-            p
-            for p in params
-            if p.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-            and p.default is inspect.Parameter.empty
-            and p.name not in kw
-        ]
-        if not missing:
-            try:
-                return fn(**kw)
-            except Exception:
-                pass
-        kw_only = {p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY}
-        for pos in positional_variants:
-            try:
-                extra = {k: v for k, v in kw.items() if k in kw_only}
-                return fn(*pos, **extra)
-            except Exception:
-                continue
-        if kw:
-            try:
-                return fn(**kw)
-            except Exception:
-                pass
-    except Exception:
-        pass
-    for pos in positional_variants:
-        try:
-            return fn(*pos)
-        except Exception:
-            continue
-    try:
-        return fn(**candidates)
-    except Exception:
-        return None
-
-
 def _brain_result_path(result: Any, keys: tuple[str, ...]) -> str:
     if isinstance(result, Mapping):
         for key in keys:
@@ -1450,15 +1387,19 @@ def _brain_result_path(result: Any, keys: tuple[str, ...]) -> str:
 
 
 def _brain_role_tier(role_profile: Any = "", profile_obj: Any = None) -> str:
-    """Classify a seat: ``helper`` (stateless) / ``coordinator`` / ``judge`` / ``worker``."""
-    low = str(role_profile or "").strip().lower()
+    """Classify a seat via canonical ``_policies`` predicates: helper / coordinator / judge / worker."""
+    low = str(role_profile or "").strip().lower().lstrip("@")
     if profile_obj is None and low:
         with contextlib.suppress(Exception):
             profile_obj = _policies.resolve_role_profile(low)
     name = str(getattr(profile_obj, "name", low) or low).strip().lower()
+    is_steward = False
+    with contextlib.suppress(Exception):
+        is_steward = bool(getattr(profile_obj, "steward", False) or _policies.is_steward_role(low))
     if (
         name in _HELPER_ROLE_NAMES
         or low in _HELPER_ROLE_NAMES
+        or is_steward
         or name.startswith("steward")
         or low.startswith("steward")
     ):
@@ -1469,9 +1410,9 @@ def _brain_role_tier(role_profile: Any = "", profile_obj: Any = None) -> str:
         if bool(getattr(profile_obj, "can_judge", False)):
             return "judge"
         return "worker"
-    if low in ("coordinator", "lead"):
+    if _policies.is_manager_role(low):
         return "coordinator"
-    if low in ("verifier", "critic", "security", "breaker", "auditor"):
+    if _policies.is_judge_role(low):
         return "judge"
     return "worker"
 
@@ -1569,43 +1510,43 @@ def _brain_ensure_project(
     vision_anchor: Any = None,
 ) -> dict[str, Any]:
     """Ensure the Tier-1 project brain exists (no-op when ``_brain`` is absent)."""
+    del vision_anchor
     root = str(project_root or "").strip()
     if not root and conn is not None and scope_id:
         root = _brain_scope_project_root(conn, scope_id, scope)
     if not root or not os.path.isdir(root):
         # Never materialize (or create) a project brain for a missing/unwritable root.
         return {"available": False, "project_dir": "", "result": None}
-    fn = _brain_fn("ensure_project_brain", "ensure_brain", "ensure_project")
+    fn = _brain_fn("ensure_project_brain")
     if scope is None and conn is not None and scope_id:
         with contextlib.suppress(Exception):
             scope = _rs._scope_get(conn, scope_id) or _rs._bus_mod().scope_get(conn, scope_id)
-    anchor = vision_anchor if vision_anchor is not None else _brain_vision_anchor(scope)
-    result = _brain_invoke(
-        fn,
-        {
-            "project_root": root,
-            "project_root_or_space": root,
-            "root": root,
-            "project": root,
-            "cwd": root,
-            "scope_id": scope_id,
-            "scope": scope,
-            "conn": conn,
-            "primary_session": str((scope or {}).get("owner_session") or "") if isinstance(scope, Mapping) else "",
-            "vision_anchor": anchor,
-            "goal": anchor.get("goal") if isinstance(anchor, Mapping) else anchor,
-            "scope_row": scope,
-        },
-        ((root,), (root, scope_id)),
-    )
+    primary_session = str((scope or {}).get("owner_session") or "") if isinstance(scope, Mapping) else ""
+    result: Any = None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            # Project-durable Tier-1 brain resolves without scope_id so all scopes share it.
+            result = fn(root, primary_session=primary_session)
     path = _brain_result_path(
         result,
         ("project_dir", "brain_dir", "project_brain", "project_brain_dir", "path", "root"),
     )
     if not path:
+        bd_fn = _brain_fn("brain_dir")
+        if callable(bd_fn):
+            with contextlib.suppress(Exception):
+                path = str(bd_fn(root))
+    if not path:
         path = os.path.join(root, ".swarm", "brain")
     if fn is not None:
-        _brain_add_git_exclude(root)
+        try:
+            in_repo_swarm = os.path.normcase(os.path.abspath(path)).startswith(
+                os.path.normcase(os.path.abspath(os.path.join(root, ".swarm")))
+            )
+        except Exception:
+            in_repo_swarm = False
+        if in_repo_swarm:
+            _brain_add_git_exclude(root)
     return {"available": fn is not None, "project_dir": path, "result": result if isinstance(result, Mapping) else {}}
 
 
@@ -1613,36 +1554,23 @@ def _brain_mission_root(scope_id: str) -> str:
     sid = str(scope_id or "").strip()
     if not sid:
         return ""
-    fn = _brain_fn("mission_root", "mission_dir", "mission_path")
+    fn = _brain_fn("mission_root")
     if fn is None:
         return ""
-    result = _brain_invoke(
-        fn,
-        {"bus_root": None, "scope_id": sid, "scope": sid, "mission_id": sid},
-        ((sid,),),
-    )
+    result: Any = None
+    with contextlib.suppress(Exception):
+        result = fn(None, sid)
     return _brain_result_path(result, ("mission_root", "mission_dir", "path", "dir"))
 
 
 def _brain_lease_dir(scope_id: str, step_id: int, role_profile: str, *, workstream: str = "") -> str:
-    fn = _brain_fn("lease_dir", "lease_path", "lease_folder")
+    del workstream
+    fn = _brain_fn("lease_dir")
     if fn is None:
         return ""
-    result = _brain_invoke(
-        fn,
-        {
-            "bus_root": None,
-            "scope_id": str(scope_id or ""),
-            "scope": str(scope_id or ""),
-            "step_id": int(step_id or 0),
-            "step": int(step_id or 0),
-            "role": str(role_profile or "worker"),
-            "role_profile": str(role_profile or "worker"),
-            "role_name": str(role_profile or "worker"),
-            "workstream": str(workstream or ""),
-        },
-        ((str(scope_id or ""), int(step_id or 0), str(role_profile or "worker")),),
-    )
+    result: Any = None
+    with contextlib.suppress(Exception):
+        result = fn(None, str(scope_id or ""), int(step_id or 0), str(role_profile or "worker"))
     return _brain_result_path(result, ("lease_dir", "lease_path", "path", "dir"))
 
 
@@ -1715,41 +1643,22 @@ def _brain_fold_member_lease(
     lease_path = str(pkt.get("brain_lease_dir") or pkt.get("lease_dir") or "").strip()
     if not lease_path and step_id:
         lease_path = _brain_lease_dir(scope_id, step_id, role_profile, workstream=workstream)
-    fn = _brain_fn("fold_up_lease", "fold_lease", "fold_up")
+    fn = _brain_fn("fold_up_lease")
     if fn is None:
         return {}
-    result = _brain_invoke(
-        fn,
-        {
-            "conn": conn,
-            "bus_root": None,
-            "scope_id": str(scope_id or ""),
-            "scope": str(scope_id or ""),
-            "step_id": step_id,
-            "step": step_id,
-            "role": role_profile,
-            "role_profile": role_profile,
-            "role_name": lp or role_profile,
-            "lane_key": lp,
-            "workstream": workstream,
-            "ws_slug": workstream,
-            "reason": reason,
-            "outcome": outcome or reason,
-            "status": outcome or reason,
-            "summary": str(summary or ""),
-            "project_root": project_root,
-            "lease_dir": lease_path,
-            "lease_path": lease_path,
-            "attempt": int(step_row.get("attempt") or 0) or None,
-            "delete": True,
-            "remove": True,
-        },
-        (
-            (conn, str(scope_id or ""), step_id, role_profile),
-            (str(scope_id or ""), step_id, role_profile),
-            (str(scope_id or ""), step_id, lease_path),
-        ),
-    )
+    result: Any = None
+    with contextlib.suppress(Exception):
+        result = fn(
+            None,
+            str(scope_id or ""),
+            step_id,
+            role_profile,
+            ws_slug=workstream,
+            lease_path=lease_path or None,
+            outcome=outcome or reason,
+            attempt=int(step_row.get("attempt") or 0) or None,
+            remove=True,
+        )
     dead = []
     if isinstance(result, Mapping):
         raw_dead = (
@@ -1772,20 +1681,12 @@ def _brain_fold_member_lease(
 
 
 def _brain_read_ledger(project_root: str) -> list[Any]:
-    fn = _brain_fn("read_ledger", "ledger_read", "load_ledger", "read")
+    fn = _brain_fn("read_ledger")
     if fn is None:
         return []
-    result = _brain_invoke(
-        fn,
-        {
-            "target": project_root,
-            "project_root": project_root,
-            "root": project_root,
-            "project": project_root,
-            "path": project_root,
-        },
-        ((project_root,),),
-    )
+    result: Any = None
+    with contextlib.suppress(Exception):
+        result = fn(project_root)
     if isinstance(result, Mapping):
         for key in ("items", "entries", "ledger", "requirements"):
             if isinstance(result.get(key), list):
@@ -1795,110 +1696,18 @@ def _brain_read_ledger(project_root: str) -> list[Any]:
 
 
 def _brain_flip_ledger(project_root: str, ids: list[str], *, verified_by: str = "", evidence_ref: str = "") -> Any:
-    fn = _brain_fn("flip_ledger_items", "flip_ledger", "ledger_flip", "flip", "mark_passed", "flip_verified")
+    fn = _brain_fn("flip_ledger_items")
     if fn is None or not ids:
         return None
-    return _brain_invoke(
-        fn,
-        {
-            "target": project_root,
-            "project_root": project_root,
-            "root": project_root,
-            "project": project_root,
-            "path": project_root,
-            "item_ids": list(ids),
-            "ids": list(ids),
-            "items": list(ids),
-            "ledger_ids": list(ids),
-            "verified_by": verified_by,
-            "evidence_ref": evidence_ref,
-            "passes": True,
-            "verified": True,
-        },
-        (
-            (project_root, list(ids)),
-            (project_root, list(ids), verified_by),
-            (list(ids), project_root),
-            (project_root,),
-        ),
-    )
-
-
-def _brain_cartographer_hook() -> Any:
-    """Find an optional cartographer hook (``_stewards.cartographer`` or brain export)."""
-    for root in _brain_pkg_roots():
-        for mname in (f"{root}._stewards.cartographer", f"{root}._brain.cartographer"):
-            mod = sys.modules.get(mname)
-            if mod is None:
-                try:
-                    mod = importlib.import_module(mname)
-                except Exception:
-                    mod = None
-            if mod is None:
-                continue
-            for fname in (
-                "on_scope_close",
-                "on_scope_closed",
-                "cartograph_scope",
-                "update_domain_briefs",
-                "update_briefs",
-                "wake_cartographer",
-                "cartographer_hook",
-                "run",
-                "handle",
-            ):
-                fn = getattr(mod, fname, None)
-                if callable(fn):
-                    return fn
-    for mod in _brain_modules():
-        for fname in (
-            "cartographer_hook",
-            "invoke_cartographer",
-            "on_scope_close_cartographer",
-            "wake_cartographer",
-        ):
-            fn = getattr(mod, fname, None)
-            if callable(fn):
-                return fn
+    with contextlib.suppress(Exception):
+        return fn(
+            project_root,
+            list(ids),
+            verified_by=verified_by,
+            evidence_ref=evidence_ref,
+            passes=True,
+        )
     return None
-
-
-def _brain_invoke_cartographer(
-    conn: Any,
-    scope_id: str,
-    project_root: str,
-    *,
-    result: Any = None,
-    domains: list[str] | None = None,
-    verified: bool = False,
-) -> Any:
-    fn = _brain_cartographer_hook()
-    if not callable(fn):
-        return None
-    return _brain_invoke(
-        fn,
-        {
-            "conn": conn,
-            "scope_id": scope_id,
-            "scope": scope_id,
-            "project_root": project_root,
-            "root": project_root,
-            "project": project_root,
-            "result": result,
-            "close_result": result,
-            "domains": list(domains or []),
-            "verified": bool(verified),
-            "ctx": _rs.get_plugin_ctx(),
-        },
-        (
-            (conn, scope_id, project_root),
-            (scope_id, project_root),
-            (project_root, scope_id),
-            (conn, scope_id),
-            (scope_id,),
-            (project_root,),
-        ),
-    )
 
 
 def _brain_scope_descendants(conn: Any, scope_id: str) -> list[str]:
@@ -2025,45 +1834,19 @@ def _brain_close_scope_one(
             if not pre_domains or not dom or dom in pre_domains:
                 pre_verified_ids.append(eid)
     verified_domains.update(pre_domains)
-    close_fn = _brain_fn("close_scope_fold", "close_scope", "fold_scope_close", "fold_scope")
+    close_fn = _brain_fn("close_scope_fold")
     if close_fn is not None and project_root:
-        fold_result = _brain_invoke(
-            close_fn,
-            {
-                "conn": conn,
-                "bus_root": None,
-                "scope_id": sid,
-                "scope": sid,
-                "scope_row": scope,
-                "project_root": project_root,
-                "root": project_root,
-                "project": project_root,
-                "verified": bool(verified),
-                "verified_ids": list(pre_verified_ids),
-                "verified_items": [{"id": i, "verified_by": str(closed_by or "scope_close")} for i in pre_verified_ids],
-                "domains": sorted(pre_domains),
-                "summary": str(summary or ""),
-                "verified_by": str(closed_by or "scope_close"),
-                "closed_by": str(closed_by or ""),
-                "cancelled": bool(cancelled),
-                "close_result": close_result,
-                "result": close_result,
-                "include_descendants": bool(include_descendants),
-                "brain": ensure_info,
-            },
-            (
-                (None, sid, project_root),
-                (None, sid),
-                (conn, sid, project_root),
-                (sid, project_root, conn),
-                (project_root, conn, sid),
-                (conn, sid),
-                (sid, project_root),
-                (project_root, sid),
-                (sid,),
-                (project_root,),
-            ),
-        )
+        with contextlib.suppress(Exception):
+            fold_result = close_fn(
+                None,
+                sid,
+                project_root,
+                verified_ids=list(pre_verified_ids),
+                verified_items=[{"id": i, "verified_by": str(closed_by or "scope_close")} for i in pre_verified_ids],
+                domains=sorted(pre_domains),
+                summary=str(summary or ""),
+                verified_by=str(closed_by or "scope_close"),
+            )
         if isinstance(fold_result, Mapping):
             for key in ("verified_workstreams", "verified_domains", "domains", "domains_updated", "workstreams"):
                 val = fold_result.get(key)
@@ -2125,16 +1908,8 @@ def _brain_close_scope_one(
                 evidence_ref=str((fold_result or {}).get("handover_path") if isinstance(fold_result, Mapping) else ""),
             )
 
-    # Optional cartographer hook for new domain truths.
-    domains_list = sorted(d for d in verified_domains if not d.startswith("__id__:"))
-    carto = _brain_invoke_cartographer(
-        conn,
-        sid,
-        project_root,
-        result=fold_result if isinstance(fold_result, Mapping) else close_result,
-        domains=domains_list,
-        verified=bool(verified),
-    )
+    # Stewards (including @cartographer) dispatch asynchronously via live_wiring.py when enabled;
+    # no duplicate synchronous cartographer invocation here.
 
     # Garbage-collect the dispensable mission tree (leases + desks).
     mission = _brain_mission_root(sid)
@@ -2157,7 +1932,6 @@ def _brain_close_scope_one(
         "scope_id": sid,
         "project_root": project_root,
         "fold": fold_result if isinstance(fold_result, Mapping) else {},
-        "cartographer": bool(carto is not None or callable(_brain_cartographer_hook())),
         "mission_dir": mission,
         "mission_removed": removed_mission,
     }

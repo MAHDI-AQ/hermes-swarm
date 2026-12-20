@@ -540,12 +540,10 @@ def record_wasted_turn_ratio(conn: Any, scope_id: str) -> dict[str, Any]:
 BUDGET_CLOSE_RESERVE_FRACTION = 0.15
 BUDGET_DOWNSHIFT_FRACTION = 0.75
 BUDGET_WRAPUP_FRACTION = 0.85
-BUDGET_HELPER_ROLES = frozenset(
-    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "planner", "librarian"}
+_BUDGET_HELPER_CANONICAL_ROLES = frozenset(
+    {"briefer", "chore", "secretary", "refinery", "planner", "librarian"}
 )
-BUDGET_RESERVE_ROLES = frozenset(
-    {"verifier", "judge", "reviewer", "tester", "qa", "critic", "auditor", "breaker", "synthesizer", "synth", "distiller"}
-)
+_BUDGET_HELPER_LEGACY_NAMES = frozenset({"toolsmith", "steward", "stewards"})
 _BUDGET_EFFORT_LADDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 _BUDGET_MIN_EFFORT_FLOOR = "low"
 _BUDGET_TOKEN_OFF = frozenset({"", "0", "off", "none", "unlimited", "false", "no", "disable", "disabled"})
@@ -555,6 +553,48 @@ _BUDGET_RAM: dict[str, dict[str, Any]] = {}
 _BUDGET_PHASE_RECORDED: dict[str, str] = {}
 _BUDGET_WRAPUP_NOTIFIED: set[str] = set()
 _ACTIVE_BUDGET_SCOPE = ""
+_API_HOOK_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def _api_hook_conn_scope(session_id: str):
+    """Pool at most one SQLite connection across an entire ``post_api_request`` invocation."""
+    prev_slot = getattr(_API_HOOK_TLS, "pool_slot", None)
+    slot: dict[str, Any] = {"session_id": str(session_id or ""), "conn": None, "must_close": False}
+    _API_HOOK_TLS.pool_slot = slot
+    try:
+        yield slot
+    finally:
+        _API_HOOK_TLS.pool_slot = prev_slot
+        pooled = slot.get("conn")
+        if pooled is not None:
+            with contextlib.suppress(Exception):
+                _rs._close_conn(pooled, force_close=bool(slot.get("must_close")))
+
+
+def _borrow_api_conn(session_id: str) -> tuple[Any, bool]:
+    """Open (or borrow from the active ``post_api_request`` pool) a hook DB connection."""
+    sid = str(session_id or "")
+    slot = getattr(_API_HOOK_TLS, "pool_slot", None)
+    if isinstance(slot, dict) and slot.get("session_id") == sid:
+        if slot.get("conn") is not None:
+            return slot["conn"], False
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is not None:
+            slot["conn"] = conn
+            slot["must_close"] = must_close
+        return conn, False
+    return _rs._open_hook_conn(session_id)
+
+
+def _release_api_conn(conn: Any, must_close: bool) -> None:
+    """Release a connection from ``_borrow_api_conn`` unless owned by the active pool."""
+    if conn is None:
+        return
+    slot = getattr(_API_HOOK_TLS, "pool_slot", None)
+    if isinstance(slot, dict) and slot.get("conn") is conn:
+        return
+    _rs._close_conn(conn, force_close=must_close)
 
 
 def _coerce_nonneg_float(raw: Any, default: float = 0.0) -> float:
@@ -742,28 +782,50 @@ def evaluate_scope_budget(
 
 
 def is_reserve_role(role_profile: Any) -> bool:
-    """True for the close roles that may spend the 15% reserve (judges/verifier/synthesizer)."""
+    """True for the close roles that may spend the 15% reserve (canonical judges + synthesizer)."""
     raw = str(role_profile or "").strip().lower().lstrip("@")
     if not raw:
         return False
-    if raw in BUDGET_RESERVE_ROLES:
-        return True
     pol = _plugin_module("policies")
-    fn = getattr(pol, "resolve_role_profile", None) if pol is not None else None
-    if callable(fn):
-        with contextlib.suppress(Exception):
-            prof = fn(raw)
-            if bool(getattr(prof, "can_judge", False)):
-                return True
-            if str(getattr(prof, "name", "") or "").lower() == "synthesizer":
-                return True
+    if pol is not None:
+        judge_fn = getattr(pol, "is_judge_role", None)
+        if callable(judge_fn):
+            with contextlib.suppress(Exception):
+                if bool(judge_fn(raw)):
+                    return True
+        res_fn = getattr(pol, "resolve_role_profile", None)
+        if callable(res_fn):
+            with contextlib.suppress(Exception):
+                prof = res_fn(raw)
+                if bool(getattr(prof, "can_judge", False)):
+                    return True
+                if str(getattr(prof, "name", "") or "").lower() == "synthesizer":
+                    return True
     return False
 
 
 def is_helper_role(role_profile: Any) -> bool:
-    """True for helper seats that downshift first when a scope reaches 75% spend."""
+    """True for helper/steward seats that downshift first when a scope reaches 75% spend."""
     raw = str(role_profile or "").strip().lower().lstrip("@")
-    return bool(raw and raw in BUDGET_HELPER_ROLES)
+    if not raw:
+        return False
+    if raw in _BUDGET_HELPER_LEGACY_NAMES:
+        return True
+    pol = _plugin_module("policies")
+    if pol is not None:
+        steward_fn = getattr(pol, "is_steward_role", None)
+        if callable(steward_fn):
+            with contextlib.suppress(Exception):
+                if bool(steward_fn(raw)):
+                    return True
+        res_fn = getattr(pol, "resolve_role_profile", None)
+        if callable(res_fn):
+            with contextlib.suppress(Exception):
+                prof = res_fn(raw, strict=True)
+                if str(getattr(prof, "name", "") or "").lower() in _BUDGET_HELPER_CANONICAL_ROLES:
+                    return True
+            return False
+    return raw in _BUDGET_HELPER_CANONICAL_ROLES
 
 
 def budget_wrapup_directive(snapshot: Any = None) -> str:
@@ -1622,7 +1684,7 @@ def _note_post_api_budget(
     conn = None
     must_close = False
     try:
-        conn, must_close = _rs._open_unpooled(session_id)
+        conn, must_close = _borrow_api_conn(session_id)
     except Exception:
         conn = None
     try:
@@ -1636,7 +1698,7 @@ def _note_post_api_budget(
     finally:
         if conn is not None:
             with contextlib.suppress(Exception):
-                _rs._close_conn(conn, force_close=must_close)
+                _release_api_conn(conn, must_close)
     return sn
 
 
@@ -1847,6 +1909,24 @@ def _on_post_api_request(
     usage: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> None:
+    with _api_hook_conn_scope(session_id):
+        _on_post_api_request_inner(
+            session_id=session_id,
+            model=model,
+            provider=provider,
+            usage=usage,
+            **kwargs,
+        )
+
+
+def _on_post_api_request_inner(
+    *,
+    session_id: str = "",
+    model: str = "",
+    provider: str = "",
+    usage: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> None:
     try:
         if model or provider or kwargs.get("response_model"):
             from . import live_wiring as _live_wiring
@@ -1974,7 +2054,7 @@ def _on_post_api_request(
                 uncached_tokens=uncached_tok,
                 emit_span=(t0 is not None),
             )
-            _note_post_api_budget(eff_sid, canon_sid, root_id, scope_id, cost_delta, uncached_tok)
+            _note_post_api_budget(sid_str, canon_sid, root_id, scope_id, cost_delta, uncached_tok)
     except Exception as exc:
         _rs._log_hook_warning("hermes-swarm post_api_request telemetry failed: %s", exc)
 
@@ -1998,7 +2078,7 @@ def _record_finops_request_usage(
     conn = None
     must_close = False
     try:
-        conn, must_close = _rs._open_hook_conn(sid_str)
+        conn, must_close = _borrow_api_conn(sid_str)
     except Exception:
         conn = None
     if conn is None:
@@ -2047,7 +2127,7 @@ def _record_finops_request_usage(
         return {}
     finally:
         with contextlib.suppress(Exception):
-            _rs._close_conn(conn, force_close=must_close)
+            _release_api_conn(conn, must_close)
 
 
 def _on_api_request_error(
